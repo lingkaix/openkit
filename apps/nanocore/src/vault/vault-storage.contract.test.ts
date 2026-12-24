@@ -10,14 +10,12 @@ import { getGate, respondGate } from '../runtime/gate.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread } from '../runtime/work-history-writes.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import type { CoreDb } from '../storage/db.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../storage/test-support/local-user.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+import {
+  createLocalWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
 import { createVaultOperationImplementations } from './vault-operation-implementations.js';
@@ -41,7 +39,7 @@ import {
 } from './vault-storage.js';
 import { createVaultUnlockState } from './vault-unlock-state.js';
 
-const fixtures: StorageFixture[] = [];
+const fixtures: WorkspaceFixture[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -59,11 +57,10 @@ async function setupVaultFixture(): Promise<{
   unlockState: ReturnType<typeof createVaultUnlockState>;
   masterKey: Uint8Array;
 }> {
-  const ownerUserId = FIXTURE_LOCAL_USER_ID;
-  const fixture = createStorageFixture([ownerUserId]);
+  const fixture = await createLocalWorkspaceFixture();
   fixtures.push(fixture);
+  const ownerUserId = fixture.memberIds[0]!;
   const { dataRoot, workspaceId } = fixture;
-  ensureLocalUser({ dataRoot, sqlite: fixture.core } as CoreDb);
 
   const localActor: Actor = { kind: 'local', userId: ownerUserId };
   const context: AdmittedOperationContext = {

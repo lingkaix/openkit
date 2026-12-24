@@ -6,14 +6,12 @@ import { createGatewayModule, type GatewayModule } from '../composition/gateway.
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import type { CoreDb } from '../storage/db.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../storage/test-support/local-user.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
+import {
+  createLocalWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
 import * as vaultStorage from './vault-storage.js';
 import { createVaultUnlockState, type VaultUnlockState } from './vault-unlock-state.js';
@@ -35,7 +33,7 @@ const writes = {
 } as const;
 type Change = keyof typeof writes;
 
-let fixture: StorageFixture;
+let fixture: WorkspaceFixture;
 let server: McpHttpStub;
 let vault: VaultUnlockState;
 let gateway: GatewayModule;
@@ -45,10 +43,9 @@ let context: AdmittedOperationContext;
 let asAdministrator: (run: () => Promise<void>) => Promise<void>;
 
 beforeEach(async () => {
-  const userId = FIXTURE_LOCAL_USER_ID;
-  fixture = createStorageFixture([userId]);
+  fixture = await createLocalWorkspaceFixture();
+  const userId = fixture.memberIds[0]!;
   const { dataRoot } = fixture;
-  ensureLocalUser({ dataRoot, sqlite: fixture.core } as CoreDb);
   received = [];
   server = await createMcpHttpStub({ onCall: (message) => received.push(message) });
   vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });

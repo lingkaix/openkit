@@ -2,14 +2,20 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { recordedTurnRevision } from '../storage/recorded-turn-revision.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { answerGate, createGate, type GateRecord, getGate, respondGate } from './gate.js';
+import {
+  createWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
+import {
+  answerGate,
+  createGate,
+  type GateRecord,
+  getGate,
+  readGateLineage,
+  respondGate,
+} from './gate.js';
 import { deliverOutcomes, onThreadSettled, waitingWorker } from './gate-delivery.js';
 import { changeThread, openThread } from './thread-commands.js';
 import {
@@ -35,14 +41,14 @@ const actorAuthority = {
   policyVersionId: 'pol_v1',
 };
 
-let fixture: StorageFixture;
+let fixture: WorkspaceFixture;
 let threadId: string;
 /** What each delivery told its listeners about starting another Turn. */
 let held: boolean[];
 let stopListening: () => void;
 
 beforeEach(async () => {
-  fixture = createStorageFixture([USER, OTHER_USER]);
+  fixture = await createWorkspaceFixture([USER, OTHER_USER]);
   const thread = { userId: USER, visibility: 'workspace' as const, name: 'Plan' };
   const sender = { actor: ACTOR, authentication: null };
   threadId = (await openThread(person(), { ...sender, ...thread, requestId: randomUUID() })).id;
@@ -118,7 +124,16 @@ async function decidedRequest(title: string): Promise<GateRecord> {
   return deny(await ask(title));
 }
 
-const revisionOf = (turnId: string) => recordedTurnRevision(fixture.workspace, turnId);
+/** Birth writes revision 1 and the start writes the next one. */
+const STARTED_TURN_REVISION = 2;
+const revisionOf = async (gate: GateRecord) => {
+  const lineage = await readGateLineage(fixture.dataRoot, await target(), gate.requestId, {
+    actorId: USER,
+    actorAuthority,
+  });
+  expect(lineage?.parentTurnRevision).toEqual(expect.any(Number));
+  return lineage!.parentTurnRevision!;
+};
 
 /** A Worker asks on behalf of a person, and its Turn ends. */
 async function ask(
@@ -139,7 +154,7 @@ async function ask(
     ...(requesterKind === 'worker' ? { agentId: AGENT } : {}),
     responsibleUserId: userId,
     expectedGeneration: 1,
-    expectedTurnRevision: revisionOf(raisingTurnId),
+    expectedTurnRevision: STARTED_TURN_REVISION,
     ...(question
       ? { kind: 'user-input', ...question }
       : {
@@ -164,7 +179,7 @@ async function answer(gate: GateRecord, answers: Record<string, readonly [string
     requestId: randomUUID(),
     expectedUpdatedAt: gate.updatedAt,
     expectedGeneration: 1,
-    expectedTurnRevision: revisionOf(gate.raisingTurnId),
+    expectedTurnRevision: await revisionOf(gate),
   });
 }
 
@@ -180,7 +195,7 @@ async function deny(gate: GateRecord): Promise<GateRecord> {
     requestId: randomUUID(),
     expectedUpdatedAt: gate.updatedAt,
     expectedGeneration: 1,
-    expectedTurnRevision: revisionOf(gate.raisingTurnId),
+    expectedTurnRevision: await revisionOf(gate),
   });
   held = [];
   return gate;

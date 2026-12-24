@@ -11,9 +11,9 @@ import { markItemsSeen } from '../runtime/thread-read-receipts.js';
 import { getTurn, workspaceHistory } from '../runtime/work-history.js';
 import { createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { addUserDatabase, createStorageFixture } from '../storage/test-support/storage-fixture.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { readConversationNavigation } from './navigation.js';
 
 let core: Core;
@@ -92,10 +92,9 @@ const [OWNER, MEMBER] = [1, 2].map((n) => `usr_00000000-0000-7000-8000-000000000
 const TIME = '2026-12-22T00:00:00.000Z';
 
 /** One Workspace without a running Core, so that a case can arrange Turns that no command makes. */
-function arrange() {
-  const fixture = createStorageFixture([OWNER, MEMBER]);
+async function arrange() {
+  const fixture = await createWorkspaceFixture([OWNER, MEMBER]);
   const { dataRoot, workspaceId } = fixture;
-  for (const userId of [OWNER, MEMBER]) addUserDatabase(fixture, userId);
   const as = (userId: string) =>
     workspaceHistory(dataRoot, workspaceId, {
       kind: 'user',
@@ -170,7 +169,7 @@ function arrange() {
 }
 
 it('names the kind of work from the current Turn, and only when an Agent is recorded', async () => {
-  const { fixture, openThread, addTurn, end, list } = arrange();
+  const { fixture, openThread, addTurn, end, list } = await arrange();
   try {
     const threadId = await openThread();
     const unassigned = await addTurn(threadId, null);
@@ -193,7 +192,7 @@ it.each([
   { what: 'long messages together', texts: Array(30).fill('x'.repeat(2_400)), unread: null },
   { what: 'too many messages', texts: Array(65).fill('x'), unread: null },
 ])('counts unread messages only while the count can be proved: $what', async (sample) => {
-  const { fixture, as, openThread, addTurn, end, list } = arrange();
+  const { fixture, as, openThread, addTurn, end, list } = await arrange();
   try {
     const threadId = await openThread();
     const turnId = await addTurn(threadId, 'builder');
@@ -212,7 +211,7 @@ it.each([
 });
 
 it('shows a Thread as needing the person who can decide, and only that person', async () => {
-  const { fixture, openThread, addTurn, end, list } = arrange();
+  const { fixture, openThread, addTurn, end, list } = await arrange();
   try {
     const { dataRoot, workspaceId } = fixture;
     const threadId = await openThread();

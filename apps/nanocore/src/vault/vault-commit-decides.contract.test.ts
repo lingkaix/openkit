@@ -26,7 +26,6 @@ import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread } from '../runtime/work-history-writes.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import type { CoreDb } from '../storage/db.js';
 import {
   FileWorkerError,
   fileWorkerVault,
@@ -34,15 +33,18 @@ import {
 } from '../storage/file-worker-client.js';
 import { ensureConfigTemplateSurface, userDbPath } from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../storage/test-support/local-user.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
 import { vaultCredentialWriterOf } from '../storage/vault-native-codecs.js';
-import { makeVaultHistoryInert } from '../storage/vault-portable.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { rotateSecret } from '../test-support/vault-files.js';
+import {
+  createLocalWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
+import { archiveWorkspaceOffMain } from '../workspace-lifecycle-service.js';
+import {
+  captureWorkspaceBackupOffMain,
+  restoreWorkspaceBackupOffMain,
+} from '../workspace-snapshot-service.js';
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
 import { recordVaultAdminAuditEvent } from './vault-admin-audit-events.js';
 import {
@@ -80,10 +82,10 @@ vi.mock('./vault-admin-audit-events.js', { spy: true });
 const FIRST = 'FAKE-first';
 const SECOND = 'FAKE-second';
 const MASTER_KEY = Buffer.alloc(32, 7);
-const userId = FIXTURE_LOCAL_USER_ID;
+let userId: string;
 const { ops } = vaultStorageOperations;
 
-let fixture: StorageFixture;
+let fixture: WorkspaceFixture;
 let vault: ReturnType<typeof createVaultUnlockState>;
 let context: AdmittedOperationContext;
 
@@ -96,9 +98,9 @@ const asAdministrator = (run: () => Promise<void>) =>
   );
 
 beforeEach(async () => {
-  fixture = createStorageFixture([userId]);
+  fixture = await createLocalWorkspaceFixture();
+  userId = fixture.memberIds[0]!;
   const { dataRoot, workspaceId } = fixture;
-  ensureLocalUser({ dataRoot, sqlite: fixture.core } as CoreDb);
   ensureConfigTemplateSurface(dataRoot);
   vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
   await vault.unlock({ masterKey: MASTER_KEY });
@@ -374,6 +376,28 @@ async function approveGrant(asked: {
   });
 }
 
+/** Captures and restores the Workspace, which leaves its Vault references imported and unbound. */
+async function restoreWorkspaceWithImportedVault(): Promise<void> {
+  const { dataRoot, workspaceId } = fixture;
+  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: true };
+  const backupId = allocateEntityId('wsbak');
+  await captureWorkspaceBackupOffMain(dataRoot, {
+    caller,
+    workspaceId,
+    backupId,
+    purpose: 'backup',
+    requestId: randomUUID(),
+  });
+  await archiveWorkspaceOffMain(dataRoot, { caller, workspaceId, requestId: randomUUID() });
+  await restoreWorkspaceBackupOffMain(dataRoot, {
+    caller,
+    workspaceId,
+    backupId,
+    requestId: randomUUID(),
+    acknowledgeLostSafety: true,
+  });
+}
+
 /** Makes what the change needs. `target` is the reference that it changes, when it changes one. */
 async function prepareChange(
   operation: VaultChangeCase
@@ -428,18 +452,21 @@ async function prepareChange(
     return { change: async () => changes[operation]!(), target: referenceId };
   }
 
-  // An imported Workspace knows its secret and has no material for it.
+  // An imported Workspace knows its secret and has no material for it. Capture and restore make
+  // exactly that shape, because a portable backup omits the material of the Vault.
   const unbound = allocateEntityId('vault');
-  await createVaultReferenceOffMain(dataRoot, {
-    referenceId: unbound,
-    ownerScope: 'workspace',
-    workspaceId,
-    displayName: 'Imported secret',
-    secretKind: 'api-key',
-    backendKind: 'encrypted-file',
-    backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${unbound}`,
-  });
-  makeVaultHistoryInert(fixture.workspace);
+  if (operation === 'reference-rebind') {
+    await createVaultReferenceOffMain(dataRoot, {
+      referenceId: unbound,
+      ownerScope: 'workspace',
+      workspaceId,
+      displayName: 'Imported secret',
+      secretKind: 'api-key',
+      backendKind: 'encrypted-file',
+      backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${unbound}`,
+    });
+    await restoreWorkspaceWithImportedVault();
+  }
 
   const secret = { workspaceId, secretKind: 'api-key', material: FIRST } as const;
   const { referenceId } = await vaultOps['vault.secret-create'](secret, context);

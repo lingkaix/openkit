@@ -8,16 +8,13 @@ import { openThread } from './runtime/thread-commands.js';
 import { getTurn, workspaceHistory } from './runtime/work-history.js';
 import { createTurn, endTurn } from './runtime/work-history-writes.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from './storage/test-support/storage-fixture.js';
+import { createWorkspaceFixture, type WorkspaceFixture } from './test-support/workspace-fixture.js';
 import { createTurnOperations } from './turn-operations.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
 
-let fixture: StorageFixture;
+let fixture: WorkspaceFixture;
 let privateThread: string;
 let turnId: string;
 
@@ -33,7 +30,7 @@ const contextOf = (userId: string) => {
 };
 
 beforeEach(async () => {
-  fixture = createStorageFixture([OWNER, MEMBER]);
+  fixture = await createWorkspaceFixture([OWNER, MEMBER]);
   const { dataRoot, workspaceId } = fixture;
   ({ id: privateThread } = await openThread(
     workspaceHistory(dataRoot, workspaceId, contextOf(OWNER).caller),

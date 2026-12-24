@@ -10,9 +10,9 @@ import { createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
+  createWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 import {
   ControlMaterialCommandInputSchema,
   executeControlMaterialCommand,
@@ -23,7 +23,7 @@ const sha256 = (text: string) => `sha256:${createHash('sha256').update(text).dig
 
 /** Internal test (V-9): exercises the Evaluation implementation factory and storage operations directly. */
 describe('Evaluation internal storage checks', () => {
-  const fixtures: StorageFixture[] = [];
+  const fixtures: WorkspaceFixture[] = [];
 
   afterEach(async () => {
     while (fixtures.length > 0) {
@@ -34,7 +34,7 @@ describe('Evaluation internal storage checks', () => {
   it('omits candidate sets containing a private-thread Artifact from other members and refuses model delivery on restricted Materials', async () => {
     const OWNER = 'usr_00000000-0000-7000-8000-000000000011';
     const MEMBER = 'usr_00000000-0000-7000-8000-000000000012';
-    const fixture = createStorageFixture([OWNER, MEMBER]);
+    const fixture = await createWorkspaceFixture([OWNER, MEMBER]);
     fixtures.push(fixture);
 
     const scopeFor = (userId: string) =>

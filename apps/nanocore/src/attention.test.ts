@@ -14,21 +14,18 @@ import { type CreateGateInput, createGate, readGateLineage, withdrawGate } from 
 import { workspaceHistory } from './runtime/work-history.js';
 import { createThread, createTurn } from './runtime/work-history-writes.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from './storage/test-support/storage-fixture.js';
 import { workspaceTarget } from './storage/workspace-target.js';
+import { createWorkspaceFixture, type WorkspaceFixture } from './test-support/workspace-fixture.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
 const ADMINISTRATOR = 'usr_00000000-0000-7000-8000-000000000003';
 const TIME = '2026-12-22T00:00:00.000Z';
 
-let fixture: StorageFixture;
+let fixture: WorkspaceFixture;
 
-beforeEach(() => {
-  fixture = createStorageFixture([OWNER, MEMBER, ADMINISTRATOR]);
+beforeEach(async () => {
+  fixture = await createWorkspaceFixture([OWNER, MEMBER, ADMINISTRATOR]);
 });
 afterEach(() => fixture.close());
 

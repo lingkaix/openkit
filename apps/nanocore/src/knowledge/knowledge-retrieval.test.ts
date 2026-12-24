@@ -23,12 +23,12 @@ import {
   writeRetrievalTrace,
 } from '../storage/retrieval-traces.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { startPrivateTurn } from '../storage/test-support/running-turn.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
+import { startPrivateTurn } from '../test-support/running-turn.js';
 import { page } from '../test-support/workspace-content.js';
+import {
+  createWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 import { type KnowledgeAsker, retrieveKnowledge } from './knowledge-retrieval.js';
 import { searchedRanges } from './notebook-page-read.js';
 import type { NotebookPage, NotebookPages } from './notebook-pages.js';
@@ -36,24 +36,19 @@ import { parseOkfDocument } from './okf.js';
 
 /* What one retrieval promises about its answer and its record, with the real Retrieval Kernel. */
 
-const fixtures: StorageFixture[] = [];
-let fixture: StorageFixture;
+const fixtures: WorkspaceFixture[] = [];
+let fixture: WorkspaceFixture;
 let userId: string;
 
-beforeEach(() => {
+beforeEach(async () => {
   userId = allocateEntityId('usr');
-  fixture = createStorageFixture([userId]);
+  fixture = await createWorkspaceFixture([userId]);
   fixtures.push(fixture);
   mkdirSync(workspaceRoot(), { recursive: true });
 });
 
 afterAll(async () => {
   await closeRetrievalServices();
-  // Core closes a database only when no other connection has it open.
-  for (const { core, workspace } of fixtures) {
-    workspace.close();
-    core.close();
-  }
   await shutdownAllCoreStorageClients();
   await shutdownFileWorker();
   for (const used of fixtures) await used.close();
@@ -355,9 +350,6 @@ it('keeps a good index when the question is cancelled during the search', async 
 it('waits with its index while the Workspace is frozen, as it is for a backup', async () => {
   const notebook = notebookOf(1);
   const from = await asker();
-  // A freeze closes the database, which another open connection would prevent.
-  fixture.workspace.close();
-  fixture.core.close();
   const searches: ReturnType<typeof retrieveKnowledge>[] = [];
   await getCoreStorageClient(fixture.dataRoot).withWorkspaceFreeze(
     fixture.workspaceId,

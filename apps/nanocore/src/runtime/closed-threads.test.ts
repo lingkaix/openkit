@@ -5,11 +5,11 @@ import { listArtifacts } from '../artifacts.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { type ClosedThreads, CORE_CALLER } from '../storage/storage-caller.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import {
+  createWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 import { knowledgeWorkOperations } from './knowledge-work-operations.js';
 import { openThread } from './thread-commands.js';
 import {
@@ -23,9 +23,9 @@ import { createThread } from './work-history-writes.js';
 const USER = 'usr_00000000-0000-7000-8000-000000000001';
 const TIME = '2026-12-22T00:00:00.000Z';
 
-let fixture: StorageFixture;
-beforeEach(() => {
-  fixture = createStorageFixture([USER]);
+let fixture: WorkspaceFixture;
+beforeEach(async () => {
+  fixture = await createWorkspaceFixture([USER]);
 });
 afterEach(() => fixture.close());
 

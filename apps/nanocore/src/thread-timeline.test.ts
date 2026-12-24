@@ -11,19 +11,15 @@ import { openThread } from './runtime/thread-commands.js';
 import { mayReadItem, workspaceHistory } from './runtime/work-history.js';
 import { createTurn, endTurn, recordTurn } from './runtime/work-history-writes.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
-import {
-  addUserDatabase,
-  createStorageFixture,
-  type StorageFixture,
-} from './storage/test-support/storage-fixture.js';
 import { workspaceTarget } from './storage/workspace-target.js';
+import { createWorkspaceFixture, type WorkspaceFixture } from './test-support/workspace-fixture.js';
 import { createThreadOperations } from './thread-operations.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
 const TIME = '2026-12-22T00:00:00.000Z';
 
-let fixture: StorageFixture;
+let fixture: WorkspaceFixture;
 let threadId: string;
 let artifactsOpen: boolean;
 let itemsOnTheirWay: string[];
@@ -38,8 +34,7 @@ const as = (userId: string) =>
 const core = () => workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
 
 beforeEach(async () => {
-  fixture = createStorageFixture([OWNER, MEMBER]);
-  for (const userId of fixture.memberIds) addUserDatabase(fixture, userId);
+  fixture = await createWorkspaceFixture([OWNER, MEMBER]);
   artifactsOpen = true;
   itemsOnTheirWay = [];
   threadId = await startThread('workspace');

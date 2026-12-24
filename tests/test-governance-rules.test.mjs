@@ -295,8 +295,7 @@ test('validateTestGovernance refuses a new use of the test support of the storag
     { path: `${nanocore}/test-support/around.ts`, source: uses('../storage'), refused: true },
     { path: `${nanocore}/storage/rows.test.ts`, source: uses('.'), refused: false },
     { path: `${nanocore}/contract/public.test.ts`, source: uses('..'), refused: false },
-    // A known gap that is named in the check.
-    { path: `${nanocore}/attention.test.ts`, source: uses('./storage'), refused: false },
+    { path: `${nanocore}/attention.test.ts`, source: uses('./storage'), refused: true },
     // The moved raw-row files no longer have importer exceptions at their old paths.
     { path: `${nanocore}/artifact-reviews.test.ts`, source: uses('./storage'), refused: true },
     {

@@ -1,11 +1,11 @@
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import {
+  createWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 import { createGate, getGate } from './gate.js';
 import {
   getThread,
@@ -32,11 +32,11 @@ const MEMBER = {
 };
 const OTHER_MEMBER = { ...MEMBER, userId: 'usr_00000000-0000-7000-8000-000000000002' };
 
-let fixture: StorageFixture;
+let fixture: WorkspaceFixture;
 let owner: { kind: 'workspace'; workspaceId: string };
 
-beforeEach(() => {
-  fixture = createStorageFixture([MEMBER.userId, OTHER_MEMBER.userId]);
+beforeEach(async () => {
+  fixture = await createWorkspaceFixture([MEMBER.userId, OTHER_MEMBER.userId]);
   owner = { kind: 'workspace', workspaceId: fixture.workspaceId };
 });
 afterEach(() => fixture.close());

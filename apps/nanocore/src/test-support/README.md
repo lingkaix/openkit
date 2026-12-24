@@ -16,6 +16,8 @@ This directory holds what several tests of NanoCore share. No production code us
 - Content: `notebook.ts`, `knowledge-page.ts`, `workspace-content.ts`, `workspace-skills.ts`, `app-actions.ts`, `git-repository.ts`.
 - Secrets: `stored-credentials.ts`, `vault-files.ts`.
 - Damage: `damaged-turn-record.ts`.
+- Workspace fixtures: `workspace-fixture.ts` creates canonical Users, one Workspace and its active memberships through identity, provisioning and invitation owner operations. It exposes no database handle. `createLocalWorkspaceFixture` uses the production local-identity initializer.
+- Running Turns: `running-turn.ts` starts a private Thread and Turn through work-history owner operations, for cases that need a controlled running Turn without a Worker execution.
 
 ## Smaller helpers
 

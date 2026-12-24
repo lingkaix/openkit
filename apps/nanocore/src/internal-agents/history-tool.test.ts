@@ -8,9 +8,9 @@ import { workspaceHistory } from '../runtime/work-history.js';
 import { createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
+  createWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 import { createHistoryReader } from './history-tool.js';
 
 /*
@@ -24,10 +24,10 @@ import { createHistoryReader } from './history-tool.js';
 
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000001';
 
-let fixture: StorageFixture;
+let fixture: WorkspaceFixture;
 
-beforeEach(() => {
-  fixture = createStorageFixture([MEMBER]);
+beforeEach(async () => {
+  fixture = await createWorkspaceFixture([MEMBER]);
 });
 afterEach(() => fixture.close());
 

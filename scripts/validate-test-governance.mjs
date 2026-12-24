@@ -13,25 +13,9 @@ import ts from 'typescript6';
 
 const STORAGE_OWNER_TEST_ROOTS = ['apps/nanocore/src/storage/', 'packages/storage/'];
 const STORAGE_TEST_SUPPORT = 'apps/nanocore/src/storage/test-support/';
-// Test files outside the storage owner that still arrange rows through its test support. Names only
-// leave this set; docs/decisions/20261224-one_storage_rule_for_tests_and_their_support.md owns the gap.
-const STORAGE_TEST_SUPPORT_IMPORTERS = new Set([
-  'apps/nanocore/src/attention.test.ts',
-  'apps/nanocore/src/conversation/navigation.test.ts',
-  'apps/nanocore/src/evaluation/evaluation-storage.test.ts',
-  'apps/nanocore/src/internal-agents/history-tool.test.ts',
-  'apps/nanocore/src/knowledge/knowledge-retrieval.test.ts',
-  'apps/nanocore/src/llm/provider-subscription-accounts.contract.test.ts',
-  'apps/nanocore/src/runtime/closed-threads.test.ts',
-  'apps/nanocore/src/runtime/work-history-writes.test.ts',
-  'apps/nanocore/src/runtime/worker-outcomes.test.ts',
-  'apps/nanocore/src/thread-timeline.test.ts',
-  'apps/nanocore/src/vault/vault-commit-decides.contract.test.ts',
-  'apps/nanocore/src/vault/vault-storage.contract.test.ts',
-  'apps/nanocore/src/vault/vault-unlock-state.test.ts',
-  'apps/nanocore/src/vault/withdrawn-server-mcp-credentials.contract.test.ts',
-  'apps/nanocore/src/work-evidence-reads.test.ts',
-]);
+// The known outside-owner fixture gap is closed. docs/decisions/20261224-one_storage_rule_for_tests_and_their_support.md
+// requires independent review before a name enters this empty set as an exception.
+const STORAGE_TEST_SUPPORT_IMPORTERS = new Set();
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const NANOCORE_ROOT = 'apps/nanocore';
 // Shared NanoCore test setup: test-support directories, fixtures and storage test-support modules.

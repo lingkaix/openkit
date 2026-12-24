@@ -2,8 +2,8 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { getTurn, getTurnKnowledge, workspaceHistory } from '../runtime/work-history.js';
 import { endTurn, recordTurn } from '../runtime/work-history-writes.js';
+import { startPrivateTurn } from '../test-support/running-turn.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { startPrivateTurn } from './test-support/running-turn.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 /* A Turn names what it was given of Knowledge. What nobody knows never reads as nothing given. */

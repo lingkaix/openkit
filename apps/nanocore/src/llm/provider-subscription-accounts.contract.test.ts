@@ -17,9 +17,9 @@ import {
 } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
+  createWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 import * as vaultStorage from '../vault/vault-storage.js';
 import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { ProviderSubscriptionAccountManager } from './provider-subscription-accounts.js';
@@ -46,7 +46,7 @@ interface ProviderCall {
  * A-FLT-60 and A-FLT-63 in docs/core/fault-tolerance.md.
  */
 describe('the use of limit resets that expire soon', () => {
-  let fixture: StorageFixture;
+  let fixture: WorkspaceFixture;
   let gateway: GatewayModule;
   let vault: VaultUnlockState;
   let stopping: AbortController;
@@ -71,7 +71,7 @@ describe('the use of limit resets that expire soon', () => {
   const passTime = () => vi.advanceTimersByTime(CHECK_MS);
 
   beforeEach(async () => {
-    fixture = createStorageFixture([allocateEntityId('usr')]);
+    fixture = await createWorkspaceFixture([allocateEntityId('usr')]);
     const { dataRoot } = fixture;
     calls = [];
     stopping = new AbortController();
