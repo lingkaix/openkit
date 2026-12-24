@@ -76,7 +76,7 @@ test('the retained result is explicitly incomplete while execution has not finis
 
 if (process.platform === 'linux') {
   // scripts/README.md (ci-shard-run.sh): byte and inode capacity is sampled during execution,
-  // and each sample also prints one memory line.
+  // and each sample also prints one memory line with root free bytes and free inodes.
   test('instrumented evidence keeps periodic byte and inode samples', () => {
     const { root } = fixture();
     const bin = join(root, 'bin');
@@ -102,13 +102,44 @@ if (process.platform === 'linux') {
     for (const line of memLines) {
       assert.match(
         line,
-        /^mem shard=nanocore-1 avail=\d+kB node=\d+ rss=\d+kB top=(?:-|[A-Za-z0-9._-]+:\d+(?:,[A-Za-z0-9._-]+:\d+){0,2})$/u
+        /^mem shard=nanocore-1 avail=\d+kB node=\d+ rss=\d+kB top=(?:-|[A-Za-z0-9._-]+:\d+(?:,[A-Za-z0-9._-]+:\d+){0,2}) free=\d+B inodes=\d+$/u
       );
       assert.doesNotMatch(line, /Core[0-9]|\.ts[0-9]/u);
+      assert.equal(line.includes('/'), false);
     }
     assert.equal(result.stdout.includes(token), false);
     assert.equal(result.stderr.includes(token), false);
     assert.equal(evidence(root, 'nanocore-1').includes(token), false);
+  });
+
+  test('a failed root df prints dashes and keeps the command status', () => {
+    const { root } = fixture();
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(bin, 'df'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const waitForSample = [
+      'log=temp/ci-shards/nanocore-1-disk-evidence.log',
+      'for _ in $(seq 100000); do',
+      '  grep -q "^--- sample " "$log" && exit 0',
+      'done',
+      'exit 9',
+    ].join('\n');
+    const result = run(root, 'nanocore-1', ['sh', '-c', waitForSample], {
+      env: { PATH: `${bin}:${process.env.PATH}` },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const memLines = result.stdout.split('\n').filter((line) => line.startsWith('mem '));
+    assert.ok(memLines.length >= 1, result.stdout);
+    for (const line of memLines) {
+      assert.match(
+        line,
+        /^mem shard=nanocore-1 avail=\d+kB node=\d+ rss=\d+kB top=(?:-|[A-Za-z0-9._-]+:\d+(?:,[A-Za-z0-9._-]+:\d+){0,2}) free=- inodes=-$/u
+      );
+    }
+    const log = evidence(root, 'nanocore-1');
+    assert.match(log, /df -B1 root status=unavailable/u);
+    assert.match(log, /df -i root status=unavailable/u);
   });
 }
 

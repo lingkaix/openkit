@@ -8,7 +8,8 @@ fi
 shard_id=$1
 shift
 
-# Disk evidence stays on the disk-sensitive shards. Every shard samples memory on stdout.
+# Disk evidence stays on the disk-sensitive shards. Every shard samples memory,
+# root free bytes, and root free inodes on one stdout line.
 sensitive=0
 case "${shard_id}" in
   static | native-nanohost | nanocore-*) sensitive=1 ;;
@@ -150,6 +151,7 @@ record_sizes() {
 }
 
 # One stdout line. A name is a test-file basename or Core. No other argument and no environment.
+# free is available bytes on the root filesystem. inodes is its free inode count. A failed df prints a dash.
 record_mem() {
   avail=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo 2>/dev/null) || return 0
   case "${avail}" in
@@ -195,7 +197,34 @@ record_mem() {
   case "${top}" in
     '') top='-' ;;
   esac
-  printf 'mem shard=%s avail=%skB node=%s rss=%skB top=%s\n' "${shard_safe}" "${avail}" "${node_count}" "${node_rss}" "${top}"
+  free_bytes='-'
+  free_inodes='-'
+  disk_bytes=$(df_numbers -B1 /) || disk_bytes=''
+  case "${disk_bytes}" in
+    '' | *[!0-9\ ]*) ;;
+    *)
+      disk_rest=${disk_bytes#* }
+      disk_rest=${disk_rest#* }
+      case "${disk_rest}" in
+        '' | *[!0-9]*) ;;
+        *) free_bytes=${disk_rest}B ;;
+      esac
+      ;;
+  esac
+  disk_inodes=$(df_numbers -i /) || disk_inodes=''
+  case "${disk_inodes}" in
+    '' | *[!0-9\ ]*) ;;
+    *)
+      disk_rest=${disk_inodes#* }
+      disk_rest=${disk_rest#* }
+      case "${disk_rest}" in
+        '' | *[!0-9]*) ;;
+        *) free_inodes=${disk_rest} ;;
+      esac
+      ;;
+  esac
+  printf 'mem shard=%s avail=%skB node=%s rss=%skB top=%s free=%s inodes=%s\n' \
+    "${shard_safe}" "${avail}" "${node_count}" "${node_rss}" "${top}" "${free_bytes}" "${free_inodes}"
 }
 
 sampler_pid=''
