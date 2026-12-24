@@ -1,5 +1,16 @@
 import MarkdownIt from 'markdown-it';
 
+/** The rule that a parser registers under this name. A bundle renames the function itself. */
+function onlyRule<T>(
+  ruler: { enableOnly(names: string[]): unknown; getRules(chain: string): T[] },
+  name: string
+): T {
+  ruler.enableOnly([name]);
+  const [rule] = ruler.getRules('');
+  if (!rule) throw new Error('Knowledge package Markdown parser is unavailable.');
+  return rule;
+}
+
 /** Rewrites parsed Markdown destinations while preserving prose, code, labels and original line endings. */
 export function remintKnowledgeMarkdown(body: string, rewrite: (href: string) => string): string {
   const markdown = new MarkdownIt({ html: false });
@@ -50,8 +61,7 @@ export function remintKnowledgeMarkdown(body: string, rewrite: (href: string) =>
     }
   };
   for (const name of ['link', 'image'] as const) {
-    const rule = markdown.inline.ruler.getRules('').find((candidate) => candidate.name === name);
-    if (!rule) throw new Error('Knowledge package Markdown parser is unavailable.');
+    const rule = onlyRule(new MarkdownIt().inline.ruler, name);
     markdown.inline.ruler.at(name, (state, silent) => {
       // Links inside image alt text are displayed text, not independently fetched destinations.
       const suppressed = frames.some((frame) => frame.image);
@@ -70,10 +80,7 @@ export function remintKnowledgeMarkdown(body: string, rewrite: (href: string) =>
       }
     });
   }
-  const reference = markdown.block.ruler
-    .getRules('')
-    .find((candidate) => candidate.name === 'reference');
-  if (!reference) throw new Error('Knowledge package Markdown parser is unavailable.');
+  const reference = onlyRule(new MarkdownIt().block.ruler, 'reference');
   markdown.block.ruler.at('reference', (state, start, end, silent) => {
     const frame = { line: start, image: false, src: state.src, destinations: [] as Destination[] };
     frames.push(frame);
