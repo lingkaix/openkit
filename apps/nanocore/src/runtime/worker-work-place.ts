@@ -190,6 +190,13 @@ function recovery(message: string): OperationError {
   return new OperationError('recovery_required', `${message} ${NEW_TASK}`, 409);
 }
 
+/** The one answer for chosen storage that is not there, is in use, or is closed to this person. */
+export const chosenStorageUnavailable = () =>
+  new OperationError('worker_storage_unavailable', 'Requested Worker storage is unavailable.', 409);
+
+export const conversationStorageUnavailable = () =>
+  recovery('The storage with the conversation of this Thread is not available now.');
+
 const isSame = (one: WorkerSoftware, other: WorkerSoftware) =>
   one.agentId === other.agentId &&
   one.adapterId === other.adapterId &&
@@ -259,8 +266,7 @@ export async function selectWorkerPlace(
     let binding = await bindingOf(storageRef);
     const isInUse = () => binding?.state === 'attached' || binding?.state === 'unknown';
     while (isInUse() && (await input.mayLookAgain())) binding = await bindingOf(storageRef);
-    if (binding?.state !== 'idle')
-      throw recovery('The storage with the conversation of this Thread is not available now.');
+    if (binding?.state !== 'idle') throw conversationStorageUnavailable();
     return existing(binding, workSlotRef, { locator: launchId, digest });
   }
 
@@ -271,12 +277,7 @@ export async function selectWorkerPlace(
     const isOwn = binding?.contributors.every(
       (one) => one.responsibleUserId === input.responsibleUserId
     );
-    if (binding?.state !== 'idle' || !isOwn)
-      throw new OperationError(
-        'worker_storage_unavailable',
-        'Requested Worker storage is unavailable.',
-        409
-      );
+    if (binding?.state !== 'idle' || !isOwn) throw chosenStorageUnavailable();
     return existing(
       binding,
       resolveWorkerStorageWorkSlotRef(binding, { ...input, ...choice }),

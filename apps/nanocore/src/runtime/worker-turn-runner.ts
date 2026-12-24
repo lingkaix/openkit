@@ -80,6 +80,7 @@ import {
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
 import type { ReplaceSecretFile, SecretFileReplacement } from '../vault/worker-secret-bindings.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
+import { readWorkerEnvironmentAudienceAndWorkOffMain } from '../worker-environments/worker-environment-storage-ops.js';
 import {
   admittedPolicyDigest,
   findAgentEnvironmentPackageSnapshotOffMain,
@@ -129,6 +130,7 @@ import {
   type ContextFile,
   inWorkspace,
   prepareWorkerContext,
+  readerOf,
   type WorkerContext,
 } from './worker-context.js';
 import { WorkerReleaseIncompatibleError } from './worker-contract-check.js';
@@ -156,6 +158,7 @@ import { WorkerStartRefusedError } from './worker-startup-refusal.js';
 import {
   type WorkerStorageBinding,
   type WorkerStorageCarriage,
+  type WorkerStorageContributor,
   type WorkerStorageLayout,
   workerStorageCarriage,
   workerStorageLayoutDigest,
@@ -180,6 +183,8 @@ import {
 } from './worker-transcript-evidence.js';
 import { CREDENTIAL_WITHDRAWN, endOfReportedTurn, lacksGatewayFeature } from './worker-turn-end.js';
 import {
+  chosenStorageUnavailable,
+  conversationStorageUnavailable,
   recordConversation,
   selectWorkerPlace,
   type WorkerWorkPlace,
@@ -2005,12 +2010,40 @@ export function createWorkerTurnRunner(deps: {
       maxActiveTurns: 1,
     };
 
-    const authorizeAllContributors = async (
-      contributors: readonly { readonly contributorRef: string }[]
-    ) => ({
-      authorizedContributorRefs: contributors.map((c) => c.contributorRef),
-      proof: null,
-    });
+    /**
+     * The files of a storage come from every Thread that worked in it. So new work gets them only while
+     * its person and its Agent may read each of these Threads, as a person who chooses the storage must.
+     */
+    const authorizeContributors = async (contributors: readonly WorkerStorageContributor[]) => {
+      const others = contributors.map((one) => one.threadId).filter((id) => id !== threadId);
+      if (others.length > 0) {
+        const { caller } = await readerOf(
+          { dataRoot, runtimeConfig },
+          {
+            workspaceId,
+            turn: storedTurn,
+            agentId: agent.id,
+            launchId,
+            packageSnapshotId,
+            requestId: start.requestId,
+            authority: launchAuthority,
+          }
+        );
+        const { visibleThreadIds } = await readWorkerEnvironmentAudienceAndWorkOffMain(dataRoot, {
+          workspaceId,
+          caller,
+          threadIds: others,
+          turnIds: [],
+          signal: shutdown,
+        });
+        if (!others.every((id) => visibleThreadIds.includes(id)))
+          throw place.resume ? conversationStorageUnavailable() : chosenStorageUnavailable();
+      }
+      return {
+        authorizedContributorRefs: contributors.map((one) => one.contributorRef),
+        proof: null,
+      };
+    };
 
     let binding: WorkerStorageBinding;
     try {
@@ -2022,7 +2055,7 @@ export function createWorkerTurnRunner(deps: {
         threadId,
         launchId,
         sandboxBindingRef,
-        authorizeContributors: authorizeAllContributors,
+        authorizeContributors,
         sandboxAllocation,
       };
       binding = place.storage
