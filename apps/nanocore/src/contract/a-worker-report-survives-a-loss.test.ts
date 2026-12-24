@@ -1,0 +1,264 @@
+// openkit-test-platform: posix
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  endOfTask,
+  type OutsideHost,
+  openWorkers,
+  seedWorkers,
+  startTask,
+  type WorkerSeed,
+  type WorkerTask,
+  type WorkerTurn,
+  workerTurn,
+} from '../test-support/outside-host.js';
+
+/*
+ * Core accepts the final report of a Worker, and then it, or the Host, is lost before the Turn has its
+ * end. The report stays the end of the Turn (A-FLT-48, A-FLT-57). Core gets what the Worker left from
+ * where it still is, and the Worker never runs again (A-FLT-1, A-FLT-2). What is gone for good is named
+ * and not called complete (A-FLT-87).
+ */
+
+const ANSWER = 'The harbour is quiet.';
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+});
+
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+/** A Worker that says one answer and reports that it completed its work. */
+const answering = async (turn: WorkerTurn) => {
+  await turn.start();
+  turn.say(ANSWER);
+  await turn.finish();
+};
+
+const again = (core: Core) =>
+  startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+
+const answers = (turn: { items: { type: string; text?: string }[] }) =>
+  turn.items.filter(({ type }) => type === 'assistant-message').map(({ text }) => text);
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The moments after the report of the Worker at which a case can lose a process. */
+const MOMENTS = {
+  'nothing of its files is here': (host: OutsideHost, lose: () => Promise<void>) => {
+    host.exported = async () => {
+      await lose();
+      return null;
+    };
+  },
+  'one file of its answer is here': (host: OutsideHost, lose: () => Promise<void>) => {
+    host.exported = async (path, turn) => {
+      if (!path.endsWith('/items.jsonl')) return turn.transcript(path);
+      await lose();
+      return null;
+    };
+  },
+  'its answer is here, and its changed files are not': (
+    host: OutsideHost,
+    lose: () => Promise<void>
+  ) => {
+    host.beforeChecks = async (mode) => {
+      if (mode === 'capture') await lose();
+    };
+  },
+  'everything is here, and the Turn has no end yet': (
+    host: OutsideHost,
+    lose: () => Promise<void>
+  ) => {
+    host.answer = async ({ operation }) => {
+      if (operation === 'session.close') await lose();
+      return undefined;
+    };
+  },
+};
+type Moment = keyof typeof MOMENTS;
+
+/** Runs one Task until Core has the report of its Worker, and loses Core at the moment that the case names. */
+async function loseCoreAfterTheReport(moment: Moment, count = 1) {
+  const { workspaceId, owner } = seed.team;
+  const { core, host } = await openWorkers(seed);
+  const { exported, beforeChecks, answer } = host;
+  let running = core;
+  let losses = 0;
+  let lost = () => {};
+  const isLost = new Promise<void>((resolve) => {
+    lost = resolve;
+  });
+  host.worker = answering;
+  MOMENTS[moment](host, async () => {
+    losses += 1;
+    if (losses === count) Object.assign(host, { exported, beforeChecks, answer });
+    await running.kill();
+    lost();
+  });
+  const task = await startTask(core, workspaceId, owner);
+  await isLost;
+  await host.disconnect();
+  return {
+    ...{ core, host, task, losses: () => losses },
+    /** Starts Core again, and its Host connects when the case says so. */
+    restart: async (away = 0) => {
+      running = await again(core);
+      await pause(away);
+      await host.connect();
+      return running;
+    },
+  };
+}
+
+async function expectTheReportedEnd(core: Core, host: OutsideHost, task: WorkerTask) {
+  const { owner, workspaceId } = seed.team;
+  const turn = await endOfTask(core, host, task, owner);
+  expect(turn).toMatchObject({ status: 'completed', error: null });
+  expect(answers(turn)).toEqual([ANSWER]);
+  expect(host.turns).toHaveLength(1);
+  // The place and the Thread are free, and the next Turn of the Thread starts from this one.
+  const next = await startTask(core, workspaceId, owner, task.threadId);
+  expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+}
+
+describe('a Worker that reported its end before Core died', () => {
+  it.each(Object.keys(MOMENTS) as Moment[])(
+    'has completed its Turn with its answer when %s',
+    async (moment) => {
+      // A-FLT-1, A-FLT-48, A-FLT-57
+      const { host, task, restart } = await loseCoreAfterTheReport(moment);
+      await expectTheReportedEnd(await restart(), host, task);
+    },
+    180_000
+  );
+
+  it('has completed its Turn also when the Host comes back later than Core', async () => {
+    // A-FLT-48, A-FLT-57
+    const { host, task, restart } = await loseCoreAfterTheReport('nothing of its files is here');
+    await expectTheReportedEnd(await restart(15_000), host, task);
+  }, 180_000);
+
+  it('has completed its Turn also when Core dies again while it gets the answer', async () => {
+    // A-FLT-15, A-FLT-57
+    const { host, task, restart, losses } = await loseCoreAfterTheReport(
+      'nothing of its files is here',
+      2
+    );
+    await restart();
+    await expect.poll(losses, { timeout: 60_000 }).toBe(2);
+    await host.disconnect();
+    await expectTheReportedEnd(await restart(), host, task);
+  }, 240_000);
+
+  it('has completed its Turn also when another Turn already waits for its place', async () => {
+    // A-FLT-48, A-FLT-57
+    const { workspaceId, owner } = seed.team;
+    const { host, task, restart } = await loseCoreAfterTheReport('nothing of its files is here');
+    host.reads = true;
+    const core = await restart();
+    const other = await startTask(core, workspaceId, owner);
+    const turn = await endOfTask(core, host, task, owner);
+    expect(turn).toMatchObject({ status: 'completed', error: null });
+    expect(answers(turn)).toEqual([ANSWER]);
+    expect((await endOfTask(core, host, other, owner)).status).toBe('completed');
+  }, 180_000);
+
+  it('has not completed its Turn when its answer is gone with the Host, and the Turn says so', async () => {
+    // A-FLT-59, A-FLT-87
+    const { owner } = seed.team;
+    const { core, host, task } = await loseCoreAfterTheReport('nothing of its files is here');
+    const next = await again(core);
+    await host.restart();
+    const turn = await endOfTask(next, host, task, owner);
+    expect(turn.status).toBe('failed');
+    expect(turn.error.code).not.toBe('worker_outcome_unknown');
+    expect(answers(turn)).toEqual([]);
+    expect(host.turns).toHaveLength(1);
+  }, 180_000);
+
+  it('has not completed its Turn when the Host never comes back, and its Thread is not held for it', async () => {
+    // A-FLT-54, A-FLT-59, A-FLT-87
+    const { owner } = seed.team;
+    const { core, host, task } = await loseCoreAfterTheReport('nothing of its files is here');
+    const next = await again(core);
+    await pause(45_000);
+    const turn = await endOfTask(next, host, task, owner);
+    expect(turn.status).toBe('failed');
+    expect(turn.error.code).not.toBe('worker_outcome_unknown');
+    expect(answers(turn)).toEqual([]);
+  }, 240_000);
+});
+
+describe('a Turn that a person stopped before Core died', () => {
+  it('is stopped, also when its Worker had reported that it completed the work', async () => {
+    // A-FLT-41, A-FLT-77
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const ordinary = host.exported;
+    let died = () => {};
+    const isDead = new Promise<void>((resolve) => {
+      died = resolve;
+    });
+    host.exported = async () => {
+      host.exported = ordinary;
+      await core.kill();
+      died();
+      return null;
+    };
+    host.worker = (turn) => turn.start();
+    const task = await startTask(core, workspaceId, owner);
+    const worker = await workerTurn(host, task);
+    ok(await core.call('turn.interrupt', { ...task }, owner.session));
+    worker.say(ANSWER);
+    await worker.finish();
+    await isDead;
+    await host.disconnect();
+
+    const next = await again(core);
+    await host.connect();
+    expect(await endOfTask(next, host, task, owner)).toMatchObject({
+      ...{ status: 'interrupted', error: { code: 'turn_interrupted' } },
+    });
+    expect(host.turns).toHaveLength(1);
+  }, 180_000);
+});
+
+describe('a Worker that reported its end before its Host died', () => {
+  it('has not completed its Turn, and the Turn does not say that its end is unknown', async () => {
+    // A-FLT-59, A-FLT-87
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const ordinary = host.exported;
+    let reached = () => {};
+    const isAsked = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    let letGo = () => {};
+    host.exported = () => {
+      reached();
+      return new Promise((resolve) => {
+        letGo = () => resolve(null);
+      });
+    };
+    host.worker = answering;
+    const task = await startTask(core, workspaceId, owner);
+    await isAsked;
+    host.exported = ordinary;
+    const restarted = host.restart();
+    letGo();
+    await restarted;
+    const turn = await endOfTask(core, host, task, owner);
+    expect(turn.status).toBe('failed');
+    expect(turn.error.code).not.toBe('worker_outcome_unknown');
+    expect(answers(turn)).toEqual([]);
+  }, 180_000);
+});
