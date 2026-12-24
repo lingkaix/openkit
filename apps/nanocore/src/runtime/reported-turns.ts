@@ -3,11 +3,7 @@ import type { Item } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { workerTurnCapturePaths } from '@openkit/worker-protocol';
 import type { HostsCoreModule } from '../composition/hosts.js';
-import {
-  type AbsoluteMonotonicDeadline,
-  deadlineFromTimeoutMs,
-  remainingTimeMs,
-} from '../storage/core-write-time.js';
+import { type AbsoluteMonotonicDeadline, remainingTimeMs } from '../storage/core-write-time.js';
 import {
   type CollectedWorker,
   readSandboxCaptureStateOffMain,
@@ -299,7 +295,7 @@ export function createReportedTurns(deps: {
       // Sandbox tells that.
       if (files.length === 2 || (files.length > 0 && !sandbox?.isHeld)) {
         const subject = await readSubject(turn, signal);
-        const kept = await readKeptTranscript(dataRoot, worker, files, subject);
+        const kept = await readKeptTranscript(dataRoot, worker, files, subject, signal);
         const problem = kept.problem ?? (files.length === 2 ? null : ANSWER_GONE);
         const transcript = { ...identityOf(turn), files: kept.files, problem };
         turn.answer = { items: kept.messages, transcript, problem, isCredentialGone: false };

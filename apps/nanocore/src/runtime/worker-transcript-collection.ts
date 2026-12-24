@@ -1,4 +1,5 @@
 import { dirname, join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import type { Item } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { removePrivateTree } from '@openkit/storage';
@@ -28,6 +29,10 @@ import type {
 
 /** How long the end of a Turn waits for a storage that cannot take its transcript now. */
 const KEEP_MS = 60_000;
+
+/** How often Core looks at files that it kept when a look fails, and how long it waits between two looks. */
+const KEPT_LOOKS = 5;
+const LOOK_AGAIN_MS = 1_000;
 
 const EXPORT_MAX_BYTES = 256 * 1024 * 1024;
 
@@ -148,7 +153,8 @@ export async function readKeptTranscript(
   dataRoot: string,
   worker: { readonly workspaceId: string; readonly packageSnapshotId: string },
   kept: readonly KeptTranscriptFile[],
-  subject: TranscriptSubject
+  subject: TranscriptSubject,
+  signal: AbortSignal
 ): Promise<{
   readonly files: WorkerTranscriptCheck['files'];
   readonly messages: readonly Item[];
@@ -159,15 +165,24 @@ export async function readKeptTranscript(
   const directory = transcriptDirectory(root, packageSnapshotId);
   const pathOf = (name: TranscriptFile['name']) =>
     kept.some((file) => file.name === name) ? join(directory, name) : null;
-  const read = await fileWorkerReadWorkerTranscript({
+  const look = {
     eventsPath: pathOf('events.jsonl'),
     itemsPath: pathOf('items.jsonl'),
     credentials: { secrets: [] },
     subject,
-  }).catch((error) => {
-    logRedactedErrorCause('worker_transcript_not_read', error, { turnId: subject.turn.id });
-    return { events: null, items: null, messages: [], problem: NOT_READ };
-  });
+  };
+  let read: ReadTranscriptResult = { events: null, items: null, messages: [], problem: NOT_READ };
+  for (let looksLeft = KEPT_LOOKS; looksLeft > 0; looksLeft -= 1) {
+    try {
+      read = await fileWorkerReadWorkerTranscript(look);
+      break;
+    } catch (error) {
+      // The files are still there. The file worker can have ended on the work of somebody else.
+      signal.throwIfAborted();
+      logRedactedErrorCause('worker_transcript_not_read', error, { turnId: subject.turn.id });
+      if (looksLeft > 1) await pause(LOOK_AGAIN_MS, undefined, { signal });
+    }
+  }
   const files = kept.map(({ name, contentDigest }) => {
     const facts = name === 'events.jsonl' ? read.events : read.items;
     const isWhole = facts && 'contentDigest' in facts && facts.contentDigest === contentDigest;

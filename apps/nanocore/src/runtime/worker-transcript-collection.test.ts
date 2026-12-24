@@ -1,15 +1,20 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { setTimeout as pause } from 'node:timers/promises';
 import { canonicalJsonText } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { expect, it, onTestFinished } from 'vitest';
+import { contentMount } from '../storage/content-body.js';
+import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import {
+  readKeptTranscript,
   readTransferredTranscript,
   type TransferredTranscript,
   transferTranscript,
 } from './worker-transcript-collection.js';
+import { transcriptDirectory } from './worker-transcript-evidence.js';
 
 const LINEAGE = {
   workspaceId: 'ws_11111111-1111-7111-8111-111111111111',
@@ -107,6 +112,48 @@ it.each(['events.jsonl', 'items.jsonl'] as const)(
     expect(read.problem).toMatchObject({ code: 'worker_transcript_transfer_failed' });
   }
 );
+
+/** The transcript of a Worker as an earlier Core kept it, and one read of it. */
+function keptTranscript() {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-transcript-'));
+  onTestFinished(() => rmSync(dataRoot, { recursive: true, force: true }));
+  const { workspaceId, packageSnapshotId } = LINEAGE;
+  const { root } = contentMount(dataRoot, { kind: 'workspace', workspaceId });
+  const directory = transcriptDirectory(root, packageSnapshotId);
+  mkdirSync(directory, { recursive: true });
+  const bodies = {
+    'events.jsonl': completed(1),
+    'items.jsonl': answer(1, 'It is done.'),
+  };
+  const files = (['events.jsonl', 'items.jsonl'] as const).map((name) => {
+    writeFileSync(join(directory, name), bodies[name]);
+    return { name, contentDigest: `sha256:${sha256Hex(bodies[name])}` };
+  });
+  const { signal } = new AbortController();
+  return readKeptTranscript(dataRoot, LINEAGE, files, subject([completed(1)], 1), signal);
+}
+
+it('reads a kept answer again when its look ended with the file worker', async () => {
+  const read = keptTranscript();
+  await shutdownFileWorker();
+  expect(await read).toMatchObject({ messages: [{ text: 'It is done.' }], problem: null });
+});
+
+it('says that a kept answer was not read when each look ends with the file worker', async () => {
+  let isOver = false;
+  const read = keptTranscript().finally(() => {
+    isOver = true;
+  });
+  while (!isOver) {
+    await shutdownFileWorker();
+    await pause(5);
+  }
+  expect(await read).toMatchObject({
+    files: [{ byteLength: null }, { byteLength: null }],
+    messages: [],
+    problem: { code: 'worker_transcript_missing' },
+  });
+}, 30_000);
 
 it('keeps a credential out of the answer, and does not take bytes that are no text for text', async () => {
   const events = await arrived('events.jsonl', completed(1));
