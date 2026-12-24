@@ -1,6 +1,6 @@
 import type { SCHEDULER_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { ListSchedulerAdmissionsResponseSchema } from '@openkit/app-api-schemas';
-import type { ActorRef, ReasoningEffort } from '@openkit/protocol';
+import { type ActorRef, isSealedTurnTerminal, type ReasoningEffort } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
@@ -38,7 +38,7 @@ type SchedulerCredentialRef = z.infer<typeof SchedulerCredentialRefSchema>;
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import type { WorkInputRef } from '../storage/workspace-work-inputs-storage-ops.js';
 import { mayUseThread, requireThreadAccess, type ThreadAccessEntry } from './thread-access.js';
-import { getThreadAudience, workspaceHistory } from './work-history.js';
+import { getThreadAudience, getTurnMetadata, workspaceHistory } from './work-history.js';
 import { endTurn } from './work-history-writes.js';
 
 /** External trigger attribution carried on a scheduled admission. */
@@ -297,25 +297,37 @@ export function createSchedulerAdmissionOperationImplementations(
           }
         );
         const cancelled = published.entry;
+        // A denied entry's attempt closes in the same write as the denial; the end of its Turn is a
+        // separate write in History that usually follows with definite nonacceptance, and the first
+        // ending stands. When that ending was never written, the cancellation ends the Turn now:
+        // no open Turn outlives its queue row.
         if (!publicationIssue) {
+          const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+          const isAbsent = (error: unknown) =>
+            error instanceof StoreRecordNotFoundError ||
+            (error instanceof OperationError && error.code === 'not_found');
+          let ended = false;
           try {
-            await endTurn(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), cancelled.turnId, {
-              outcome: 'cancelled',
-              error: {
-                code: 'turn_cancelled',
-                message: 'Queued Turn was cancelled before preparation.',
-              },
-              completedAt: new Date().toISOString(),
-              items: [],
-              requestId: cancelled.requestId,
-            });
+            ended = isSealedTurnTerminal((await getTurnMetadata(history, cancelled.turnId)).status);
           } catch (error) {
-            // If no product Turn was created yet (pre-anchor cancel), cancelling the queue entry suffices.
-            if (
-              !(error instanceof StoreRecordNotFoundError) &&
-              !(error instanceof OperationError && error.code === 'not_found')
-            ) {
-              throw error;
+            // No product Turn exists yet (pre-anchor cancel); cancelling the queue entry suffices.
+            if (!isAbsent(error)) throw error;
+            ended = true;
+          }
+          if (!ended) {
+            try {
+              await endTurn(history, cancelled.turnId, {
+                outcome: 'cancelled',
+                error: {
+                  code: 'turn_cancelled',
+                  message: 'Queued Turn was cancelled before preparation.',
+                },
+                completedAt: new Date().toISOString(),
+                items: [],
+                requestId: cancelled.requestId,
+              });
+            } catch (error) {
+              if (!isAbsent(error)) throw error;
             }
           }
         }

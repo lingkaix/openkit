@@ -104,7 +104,7 @@ describe('a running Worker of a person who loses access', () => {
 });
 
 describe('a waiting Task of a person who loses access', () => {
-  it('ends without a Worker, and its entry stays denied', async () => {
+  it('ends without a Worker, and its entry stays denied until a person cancels it', async () => {
     const { workspaceId, owner, member } = seed.team;
     const { core, host } = await openBeforeTheHost(seed);
     const task = await startTask(core, workspaceId, member);
@@ -119,6 +119,11 @@ describe('a waiting Task of a person who loses access', () => {
     expect(refused).toMatchObject([
       { turnId: task.turnId, status: 'denied', denialReason: 'authority-denied' },
     ]);
+    expect(host.turns).toEqual([]);
+    // An ended Turn never runs again, so the entry only waits for a person: cancel releases it.
+    const [{ queueEntryId }] = refused;
+    ok(await core.call('scheduler.cancel', { workspaceId, queueEntryId }, owner.session));
+    expect(await entries()).toEqual([]);
     expect(host.turns).toEqual([]);
   });
 });
