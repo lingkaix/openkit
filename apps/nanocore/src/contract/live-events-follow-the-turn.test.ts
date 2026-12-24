@@ -62,12 +62,14 @@ async function watch(
     session
   );
   expect(response.status).toBe(200);
-  const seen = { text: '', ended: false };
+  const seen: { text: string; ended: boolean; failure?: unknown } = { text: '', ended: false };
   void (async () => {
     const decoder = new TextDecoder();
     for await (const chunk of response.body!) seen.text += decoder.decode(chunk, { stream: true });
     seen.ended = true;
-  })().catch(() => {});
+  })().catch((error) => {
+    seen.failure = error;
+  });
   return seen;
 }
 
@@ -140,6 +142,8 @@ describe('two people who watch the same running Worker', () => {
       event: 'turn.completed',
       data: { turn: { status: 'completed' } },
     });
-    expect(memberSees.text).toBe(before);
+    // Core ends the stream of the one who was removed, so nothing can still be on its way.
+    await expect.poll(() => memberSees.ended, { timeout: 20_000 }).toBe(true);
+    expect(memberSees).toEqual({ text: before, ended: true });
   });
 });
