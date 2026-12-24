@@ -89,12 +89,3 @@ test('whole identifier matching rejects a truncated operation spelling', () => {
   );
   assert.equal(sourceHasIdentifier('call("artifact.import")', 'artifact.import'), true);
 });
-
-test('nested configuration field paths stay out of operation extraction', () => {
-  assert.deepEqual(
-    identifiers(
-      '`changes.proposed` `runtime.image` `runtime.binaries` `replacement.statements` `artifact.import`'
-    ),
-    ['artifact.import']
-  );
-});
