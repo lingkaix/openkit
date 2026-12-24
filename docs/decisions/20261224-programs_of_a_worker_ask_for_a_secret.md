@@ -25,7 +25,7 @@ An Agent can declare a stored secret for a credential program (Git, Docker, AWS,
 
 ## Criteria
 
-Engineering Doctrine D-P5, D-P6, D-P13 and D-P15. Core anchors A-VLT-3, A-VLT-9 to A-VLT-15 and A-VLT-17 to A-VLT-20.
+Engineering Doctrine D-P5, D-P6, D-P13 and D-P15. Core anchors A-VLT-3, A-VLT-9 to A-VLT-15 and A-VLT-17 to A-VLT-20 and A-VLT-22.
 
 ## Choice
 
@@ -33,7 +33,7 @@ Engineering Doctrine D-P5, D-P6, D-P13 and D-P15. Core anchors A-VLT-3, A-VLT-9 
 - **Request.** `POST /worker-control/credential-helper` counts only with the control token of the Worker, the exact place of its Turn, the run that this process works on, and time left. The target in the request must be the one that the Agent declares. Then Core checks the grant, the secret and the rights of the person, asks the saved Policy, opens the current version, checks the run and the grant again, writes the receipt and answers.
 - **Refusal.** Every refusal has one answer, so a program learns nothing about the reason. The log of the operator has the reason.
 - **SSH.** The key stays in Core. The agent gets the public key or one signature, and its receipt has the exposure `mediated-handle`.
-- **Rotation and withdrawal.** The next request gets the rotated version. After the end of the grant the next request is refused, and the Worker goes on. Core cannot call back what a program already got.
+- **Rotation and withdrawal.** The next request gets the rotated version. After the end of the grant the next request is refused, and the Worker goes on. Core cannot call back what a program already got. So the withdrawal of the grant or the secret answers `credential_containment_unresolved` while a Worker that got the credential still has a Sandbox. The answer names the Turn, and a person can stop it. The use record of the Vault is the evidence, and it is written before the value leaves Core. A Worker that never asked, or that only used the SSH agent, does not keep the withdrawal from succeeding.
 - **The files of the Worker.** The Host looks for every value that a program got, also for user names and access key names, because some systems put a token there. After a restart Core reads them again from the versions in the records of the uses.
 - **Saved Policy.** A gate for `vault.binding-deliver` decides about each opening of a secret for a Worker: at its start for an environment value or a file, and at each request of a program.
 

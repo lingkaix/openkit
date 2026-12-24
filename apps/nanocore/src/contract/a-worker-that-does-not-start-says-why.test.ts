@@ -9,6 +9,18 @@ import {
   startTask,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
+import { openWorkersWithSecrets } from '../test-support/worker-secret.js';
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+});
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
 
 /*
  * A Harness can refuse to start its Worker because the repository could not be fetched. The person
@@ -17,17 +29,6 @@ import {
  * Durable Git Fetch Failure Explanation).
  */
 describe('a Worker that could not fetch its repository', () => {
-  let provider: ModelProvider;
-  let seed: WorkerSeed;
-  beforeAll(async () => {
-    provider = await startModelProvider();
-    seed = await seedWorkers(provider);
-  });
-  afterAll(async () => {
-    await disposeCores();
-    await provider?.close();
-  });
-
   const explanation = {
     code: 'git_fetch_http_refused',
     stage: 'workspace_materialization',
@@ -89,4 +90,38 @@ describe('a Worker that could not fetch its repository', () => {
     },
     120_000
   );
+});
+
+/*
+ * An Agent can declare a secret that the Sandbox puts into the requests of its Worker, so that the
+ * Worker sees only a placeholder (legacy:docs/specs/20260703-vault_secret_injection.md). This version
+ * does not offer that delivery, and the Worker never gets the secret in another way instead.
+ */
+describe('a Worker whose secret has to come through a provider of the Sandbox', () => {
+  it('does not start, and the person reads that this version does not offer the delivery', async () => {
+    const material = 'a-key-for-the-api-of-the-team';
+    const { core, host } = await openWorkersWithSecrets(seed, [
+      {
+        id: 'team-api',
+        material,
+        way: {
+          visibility: 'sandbox-provider',
+          provider: {
+            ...{ instanceId: 'team-api', type: 'generic' },
+            ...{ credentialKey: 'TEAM_API_KEY', profileId: 'team-api' },
+          },
+        },
+      },
+    ]);
+    const { workspaceId, owner } = seed.team;
+    const task = await startTask(core, workspaceId, owner);
+    const { status, error } = await endOfTask(core, host, task, owner);
+    expect(status).toBe('failed');
+    expect(error.message).toContain('team-api');
+    expect(error.message).toContain('sandbox-provider');
+    expect(error.message).toContain('This version of OpenKit does not offer that delivery');
+    expect(host.turns).toEqual([]);
+    expect(host.given).toEqual([]);
+    expect(core.output()).not.toContain(material);
+  });
 });

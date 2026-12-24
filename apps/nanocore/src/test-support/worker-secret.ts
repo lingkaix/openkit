@@ -36,7 +36,8 @@ export interface DeclaredSecret {
         readonly consumer: string;
         readonly helper?: object;
       }
-    | { readonly visibility: 'runtime-file'; readonly targetPath: string };
+    | { readonly visibility: 'runtime-file'; readonly targetPath: string }
+    | { readonly visibility: 'sandbox-provider'; readonly provider: object };
 }
 
 /** A secret in the Vault of the seeded Workspace, and a grant that gives it to Workers in one way. */
@@ -134,10 +135,18 @@ export async function openWorkersWithSecrets(
   for (const { id, material, way } of declared) {
     const secret = { secretKind: id, material };
     const { referenceId } = await call('vault.secret-create', secret);
-    const { grantId } =
-      way.visibility === 'runtime-file'
-        ? await call('vault.grant-create', { referenceId, injectionPath: way.visibility })
-        : await requestGrant(before, seed, { referenceId, injectionPath: way.visibility });
+    let grantId: string;
+    if (way.visibility === 'runtime-file' || way.visibility === 'sandbox-provider')
+      // Nobody can give a grant for a provider of the Sandbox, so the Agent names one for a file.
+      ({ grantId } = await call('vault.grant-create', {
+        referenceId,
+        injectionPath: 'runtime-file',
+      }));
+    else
+      ({ grantId } = await requestGrant(before, seed, {
+        referenceId,
+        injectionPath: way.visibility,
+      }));
     stored.set(id, { referenceId, grantId });
   }
   await before.stop();

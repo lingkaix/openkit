@@ -13,6 +13,7 @@ import {
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
+  CANCELLED,
   endOfTask,
   type OutsideHost,
   seedWorkers,
@@ -31,7 +32,7 @@ import {
 /*
  * A program in the Sandbox of a Worker can ask for a stored credential when it needs one: the
  * credential programs of Git, Docker, AWS, Kubernetes and Google, and the SSH agent. The anchors are
- * A-VLT-9 to A-VLT-15 and A-VLT-17 to A-VLT-20 in docs/core/vault.md.
+ * A-VLT-9 to A-VLT-15, A-VLT-17 to A-VLT-20 and A-VLT-22 in docs/core/vault.md.
  */
 
 const SECRET = 'value-behind-the-credential-program-7c21';
@@ -129,6 +130,16 @@ const asAdministrator = async (core: Core, operation: string, input = {}) => {
   return ok(
     await core.call(operation, { workspaceId, ...input }, administrator.session, requestId)
   );
+};
+const PATIENCE = { timeout: 45_000, interval: 200 };
+/** An administrator withdraws the grant of a secret, or the secret itself. */
+const withdraw = (
+  core: Core,
+  target: { readonly grantId: string | undefined } | { readonly referenceId: string | undefined }
+) => {
+  const { workspaceId, administrator } = seed.team;
+  const operation = 'grantId' in target ? 'vault.grant-revoke' : 'vault.secret-revoke';
+  return core.call(operation, { workspaceId, ...target }, administrator.session);
 };
 const receiptsOf = async (core: Core) =>
   (await asAdministrator(core, 'vault.injection-receipt-list')).items;
@@ -243,7 +254,7 @@ describe('a credential that a program of a Worker asks for', () => {
     expect(await receiptsOf(core)).toEqual([]);
   });
 
-  it('is the rotated one after a rotation, and none after the grant ended', async () => {
+  it('is the rotated one after a rotation, and none after the grant ended, although the Worker goes on', async () => {
     const opened = await openWorkersWithSecrets(seed, [GIT]);
     const { core, host, stored } = opened;
     const { referenceId, grantId } = stored.get('git') ?? {};
@@ -252,8 +263,15 @@ describe('a credential that a program of a Worker asks for', () => {
       const material = JSON.stringify(git(ROTATED));
       await asAdministrator(core, 'vault.secret-rotate', { referenceId, material });
       expect((await ask(turn, 'git', ASK_GIT)).body.credential).toEqual(git(ROTATED));
-      // The next request is refused, and the Worker goes on.
-      await asAdministrator(core, 'vault.grant-revoke', { grantId });
+      // Nobody can take back what the Worker got, so the withdrawal does not say that it is done.
+      const left = await withdraw(core, { grantId });
+      expect(left.status).toBe(409);
+      expect(left.body).toMatchObject({
+        code: 'credential_containment_unresolved',
+        message: expect.stringMatching(
+          new RegExp(`is withdrawn.*credential program.*Stop its Turn.*${turn.lineage.turnId}`)
+        ),
+      });
       expect(await ask(turn, 'git', ASK_GIT)).toEqual(REFUSED);
     });
     expect(end).toMatchObject({ status: 'completed' });
@@ -261,6 +279,54 @@ describe('a credential that a program of a Worker asks for', () => {
     const receipts = await receiptsOf(core);
     expect(receipts).toHaveLength(2);
     for (const { revocationStatus } of receipts) expect(revocationStatus).toBe('revoked');
+    await expect.poll(async () => (await withdraw(core, { grantId })).status, PATIENCE).toBe(200);
+  });
+
+  it('is taken away from the Worker that got it when a person stops its Turn', async () => {
+    const { core, host, stored } = await openWorkersWithSecrets(seed, [GIT]);
+    const { workspaceId, owner } = seed.team;
+    let interrupt = () => {};
+    const interrupted = new Promise<void>((resolve) => {
+      interrupt = resolve;
+    });
+    host.answer = ({ operation }) => {
+      if (operation === 'turn.interrupt') interrupt();
+      return undefined;
+    };
+    let hasAsked = () => {};
+    const asked = new Promise<void>((resolve) => {
+      hasAsked = resolve;
+    });
+    host.worker = async (turn) => {
+      await turn.start();
+      await ask(turn, 'git', ASK_GIT);
+      hasAsked();
+      await interrupted;
+      accepted(await turn.finish(CANCELLED));
+    };
+    const task = await startTask(core, workspaceId, owner);
+    await workerTurn(host, task);
+    await asked;
+    const { referenceId } = stored.get('git') ?? {};
+    expect((await withdraw(core, { referenceId })).status).toBe(409);
+    ok(await core.call('turn.interrupt', { ...task }, owner.session));
+    await expect
+      .poll(async () => (await withdraw(core, { referenceId })).status, PATIENCE)
+      .toBe(200);
+    expect(await countOpenSandboxes(core, seed)).toBe(0);
+  }, 120_000);
+
+  it('is withdrawn at once while a Worker never asked for it, or only let the SSH agent sign with it', async () => {
+    const opened = await openWorkersWithSecrets(seed, [GIT, SSH]);
+    const { core, stored } = opened;
+    const identities = { protocol: 'ssh-agent', operation: 'identities' };
+    const { end } = await runWorker(opened, async (turn) => {
+      expect((await ask(turn, 'ssh', identities)).status).toBe(200);
+      for (const { grantId } of stored.values()) ok(await withdraw(core, { grantId }));
+      expect(await ask(turn, 'ssh', identities)).toEqual(REFUSED);
+      expect(await ask(turn, 'git', ASK_GIT)).toEqual(REFUSED);
+    });
+    expect(end).toMatchObject({ status: 'completed' });
   });
 
   it('is looked for in the files also when Core started again after the request', async () => {

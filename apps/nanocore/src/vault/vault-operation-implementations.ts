@@ -217,8 +217,29 @@ async function readUseOf(dataRoot: string, credential: WithdrawnCredential) {
 }
 
 /**
+ * Fails when one of these Workers still has a Sandbox. A credential program can have given it the
+ * withdrawn credential, and that alone does not stop a Worker (A-VLT-13).
+ */
+async function requireNoneAtWork(dataRoot: string, launchIds: ReadonlySet<string>): Promise<void> {
+  if (launchIds.size === 0) return;
+  const members = (await listOpenExecutionSandboxesOffMain(dataRoot)).flatMap(
+    (sandbox) => sandbox.members
+  );
+  const turns = members.flatMap(({ launchId, threadId, turnId }) =>
+    launchIds.has(launchId) ? [`${turnId} of Thread ${threadId}`] : []
+  );
+  if (turns.length === 0) return;
+  throw new OperationError(
+    UNPROVED,
+    `A Worker that still works can have it from a credential program, and OpenKit does not stop the Worker for that. Stop its Turn to end this: Turn ${turns.join(', Turn ')}.`,
+    409
+  );
+}
+
+/**
  * Ends every use of a credential that was withdrawn. The withdrawal is stored before this runs, so no
- * new use begins. A Worker that already got the value is stopped, because nobody can take it back.
+ * new use begins. A Worker that got the value at its start or in a file is stopped, because nobody can
+ * take it back. A Worker that got it from a credential program goes on, and this fails until it is done.
  */
 export async function closeRevokedCredentialBindings(
   dependencies: {
@@ -238,11 +259,13 @@ export async function closeRevokedCredentialBindings(
   else {
     const { grantIds, evidence, unread } = await readUseOf(dataRoot, credential);
     const launchIds = new Set<string>();
+    const askedLaunchIds = new Set<string>();
     let missingSession = false;
     let gatewayExposure = false;
     // VaultUse precedes private material delivery; a receipt follows acknowledged completion.
     // Either can identify an affected owner, but neither proves physical exposure or removal.
-    for (const { grantId, planId, launchId } of evidence) {
+    for (const item of evidence) {
+      const { grantId, planId, launchId } = item;
       if (grantId === null || !grantIds.has(grantId)) continue;
       let plan: VaultInjectionPlanRecord | null = null;
       try {
@@ -256,14 +279,18 @@ export async function closeRevokedCredentialBindings(
           gatewayExposure = true;
           continue;
         }
-        // Core rechecks helper authority on every call. A grant fence stops future calls,
-        // not the use of an already returned bearer outside the custody boundary.
+        // Core decides about each request of a program, so the next one is refused.
         if (
           plan.backendCapabilityRequirement === 'worker-control' &&
           (plan.injectionVisibility === 'external-handle' ||
             plan.injectionVisibility === 'runtime-token')
-        )
+        ) {
+          // The use is recorded before the value leaves Core, and the key of the SSH agent never does.
+          const isGiven = !('outcome' in item) || item.outcome === 'succeeded';
+          if (launchId && isGiven && plan.injectionVisibility === 'runtime-token')
+            askedLaunchIds.add(launchId);
           continue;
+        }
       }
       if (launchId) launchIds.add(launchId);
       else missingSession = true;
@@ -287,6 +314,8 @@ export async function closeRevokedCredentialBindings(
         if (missingSession) throw new Error('Runtime credential lineage requires inspection.');
       })(),
     ]);
+    // The Workers that this withdrawal stopped are gone now, so the person reads only of the others.
+    results.push(...(await Promise.allSettled([requireNoneAtWork(dataRoot, askedLaunchIds)])));
     for (const result of results) if (result.status === 'rejected') failures.push(result.reason);
     if (unread.length > 0)
       failures.push(
@@ -301,11 +330,11 @@ export async function closeRevokedCredentialBindings(
   if (failures.length === 0) return;
   const cause = failures.length === 1 ? failures[0] : new AggregateError(failures);
   // A Worker that can still have the credential is what the person has to know first.
-  const unproved = failures.find(isUnproved);
-  if (unproved)
+  const unproved = failures.filter(isUnproved).map(({ message }) => message);
+  if (unproved.length > 0)
     throw new OperationError(
       UNPROVED,
-      `${endedBy(credential, 'gets')} ${unproved.message} ${askAgain} to ask for the proof.`,
+      `${endedBy(credential, 'gets')} ${unproved.join(' ')} ${askAgain} to ask for the proof.`,
       409,
       { cause }
     );

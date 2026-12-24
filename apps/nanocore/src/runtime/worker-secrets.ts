@@ -143,8 +143,9 @@ class SecretFileUnknownError extends VaultChangeUnknownError {
 
 /** The ways to hand over a secret that an Agent can declare and this Core does not have. */
 const WITHOUT_ROUTE = {
-  'codex-login': 'as a Codex login',
-  'sandbox-provider': 'through a provider of the Sandbox',
+  'codex-login': 'as a Codex login. This Core cannot hand it over that way.',
+  'sandbox-provider':
+    'through a provider of the Sandbox (sandbox-provider). This version of OpenKit does not offer that delivery. Let the Agent declare another one.',
 } as const;
 
 const refused = (message: string, cause?: unknown) =>
@@ -156,9 +157,7 @@ function requireRoute(declaration: Declaration): RoutedSecret {
   } else if (declaration.visibility !== 'sandbox-provider') return declaration;
   const way =
     declaration.visibility === 'runtime-token' ? declaration.consumer : declaration.visibility;
-  throw refused(
-    `This Agent needs the secret ${declaration.id} ${WITHOUT_ROUTE[way]}. This Core cannot hand it over that way.`
-  );
+  throw refused(`This Agent needs the secret ${declaration.id} ${WITHOUT_ROUTE[way]}`);
 }
 
 /** The grant and the secret behind it, when a Worker of this Agent may have them now. */
