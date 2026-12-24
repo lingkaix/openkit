@@ -387,6 +387,7 @@ const UpdateAttemptInputSchema = z.discriminatedUnion('kind', [
     attemptId: z.string().min(1),
     terminalCause: z.string().min(1).nullable().optional(),
     admissionStatus: z.enum(['admitted', 'denied', 'cancelled']).optional(),
+    denialReason: z.enum(['queue-full', 'authority-denied', 'invalid-request']).optional(),
   }),
   z.strictObject({
     caller: z.unknown().transform(parseStorageCaller),
@@ -1636,9 +1637,10 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       if (input.admissionStatus) {
         ctx.tx.run(
           `UPDATE scheduler_admission_entries
-           SET status = ?
+           SET status = ?, denial_reason = ?
            WHERE queue_entry_id = ?`,
           input.admissionStatus,
+          input.admissionStatus === 'denied' ? (input.denialReason ?? null) : null,
           current.queueEntryId
         );
       }

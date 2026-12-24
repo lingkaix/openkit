@@ -116,7 +116,9 @@ describe('a waiting Task of a person who loses access', () => {
     const entries = async () =>
       ok(await core.call('scheduler.list', { workspaceId }, owner.session)).items;
     const refused = await entries();
-    expect(refused).toMatchObject([{ turnId: task.turnId, status: 'denied' }]);
+    expect(refused).toMatchObject([
+      { turnId: task.turnId, status: 'denied', denialReason: 'authority-denied' },
+    ]);
     expect(host.turns).toEqual([]);
   });
 });

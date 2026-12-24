@@ -1575,7 +1575,9 @@ export function createWorkerTurnRunner(deps: {
         kind: 'close',
         attemptId,
         terminalCause: 'authority_denied',
-        ...(storedTurn.triggerActor.kind === 'automation' ? {} : { admissionStatus: 'denied' }),
+        ...(storedTurn.triggerActor.kind === 'automation'
+          ? {}
+          : { admissionStatus: 'denied' as const, denialReason: 'authority-denied' as const }),
       }).catch(() => {});
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
