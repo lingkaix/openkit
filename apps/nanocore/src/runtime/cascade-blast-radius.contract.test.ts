@@ -352,8 +352,9 @@ describe('#978 Cascade blast-radius contract', () => {
     expect(turnPreview.affected.workers).toHaveLength(1);
     expect(turnPreview.affected.pendingRequests).toHaveLength(1);
 
-    // Workspace archive preview includes the running work and NEVER leaks member's private thread,
-    // while noting via hiddenWorkNotice that hidden work (member's private thread) exists (A5).
+    // Workspace archive preview includes the running work and NEVER leaks member's private thread.
+    // Because member's private thread is idle (no stopping Turn, Worker, Task, card, Goal, or
+    // open request), hiddenWorkNotice MUST be absent (N5-A1).
     const wsPreview = ok(
       await core.call(
         'work.cascade-preview',
@@ -362,9 +363,7 @@ describe('#978 Cascade blast-radius contract', () => {
       )
     );
     expect(wsPreview.affected.hasRunningDescendants).toBe(true);
-    expect(wsPreview.affected.hiddenWorkNotice).toBe(
-      'Other work that you cannot view will also be stopped.'
-    );
+    expect(wsPreview.affected.hiddenWorkNotice).toBeUndefined();
     expect(
       wsPreview.affected.threads.some(
         (t: { threadId: string }) => t.threadId === memberPrivateThread.id
@@ -1239,5 +1238,119 @@ describe('#978 Cascade blast-radius contract', () => {
     );
 
     await runningWorker.finish().catch(() => {});
+  }, 120_000);
+
+  it('omits hiddenWorkNotice for an idle private Thread and keeps archive confirmationDigest valid when an idle Thread is created in between (N5-A1 + N5-B2)', async () => {
+    // Part 1 (N5-A1): Idle Workspace with an empty private Thread of another member -> NO hiddenWorkNotice
+    // in either preview or the successful 200 archive response.
+    const { core: idleCore } = await openWorkers(seed);
+    const { workspaceId, owner, member } = seed.team;
+    ok(
+      await idleCore.call(
+        'thread.create',
+        { workspaceId, name: 'Idle private thread', visibility: 'private' },
+        member.session
+      )
+    );
+    const idlePreview = ok(
+      await idleCore.call(
+        'work.cascade-preview',
+        { workspaceId, action: 'workspace.archive' },
+        owner.session
+      )
+    );
+    expect(idlePreview.confirmationRequired).toBe(false);
+    expect(idlePreview.affected.hiddenWorkNotice).toBeUndefined();
+
+    const idleArchived = ok(
+      await idleCore.call('workspace.archive', { workspaceId }, owner.session, randomUUID())
+    );
+    expect(idleArchived.affected.hiddenWorkNotice).toBeUndefined();
+
+    // Part 2 (N5-B2): Running Turn -> preview digest -> member creates an idle private Thread in between ->
+    // digest stays identical and confirming with the original digest succeeds (200) with NO hiddenWorkNotice.
+    const { core } = await openWorkers(seed);
+    const openThread = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Active assistant work', visibility: 'private' },
+        owner.session
+      )
+    );
+    const previousAnswer = provider.answer;
+    provider.answer = () => ({ text: 'Working...', hold: true });
+    const targets = ok(
+      await core.call(
+        'conversation.targets',
+        { workspaceId, threadId: openThread.id },
+        owner.session
+      )
+    );
+    const assistantTarget = targets.targets.find((t: { kind: string }) => t.kind === 'assistant');
+    expect(assistantTarget).toBeDefined();
+    const activeSubmit = core.call(
+      'conversation.submit',
+      {
+        workspaceId,
+        threadId: openThread.id,
+        targetRef: assistantTarget.targetRef,
+        input: 'Keep running while we test archive confirmation.',
+        artifactRefs: [],
+      },
+      owner.session,
+      randomUUID()
+    );
+    activeSubmit.catch(() => {});
+    try {
+      await expect
+        .poll(() => provider.waiting(), { timeout: 15_000, interval: 100 })
+        .toBeGreaterThanOrEqual(1);
+
+      const previewBeforeIdleThread = ok(
+        await core.call(
+          'work.cascade-preview',
+          { workspaceId, action: 'workspace.archive' },
+          owner.session
+        )
+      );
+      expect(previewBeforeIdleThread.confirmationRequired).toBe(true);
+      expect(previewBeforeIdleThread.affected.runningCount).toBe(1);
+      expect(previewBeforeIdleThread.affected.hiddenWorkNotice).toBeUndefined();
+
+      // Another member opens a brand-new idle private Thread after the preview.
+      ok(
+        await core.call(
+          'thread.create',
+          { workspaceId, name: 'New idle private thread', visibility: 'private' },
+          member.session
+        )
+      );
+
+      const previewAfterIdleThread = ok(
+        await core.call(
+          'work.cascade-preview',
+          { workspaceId, action: 'workspace.archive' },
+          owner.session
+        )
+      );
+      expect(previewAfterIdleThread.confirmationDigest).toBe(
+        previewBeforeIdleThread.confirmationDigest
+      );
+      expect(previewAfterIdleThread.affected.hiddenWorkNotice).toBeUndefined();
+
+      const archived = ok(
+        await core.call(
+          'workspace.archive',
+          { workspaceId, confirmCascadeDigest: previewBeforeIdleThread.confirmationDigest },
+          owner.session,
+          randomUUID()
+        )
+      );
+      expect(archived.affected.hiddenWorkNotice).toBeUndefined();
+    } finally {
+      provider.answer = previousAnswer;
+      provider.settle('complete');
+      await activeSubmit.catch(() => {});
+    }
   }, 120_000);
 });

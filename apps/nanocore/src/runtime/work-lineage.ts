@@ -646,11 +646,12 @@ export function projectCascadeForCaller(
     running: visibleRunningThreads.has(g.threadId) || visibleRunningGoals.has(g.goalId),
   }));
 
+  // N5-A1: Only real stopping work (Goal, card, Task, Turn, Worker, or open request) counts as
+  // hidden work that will be stopped; an idle hidden Thread alone does not trigger this notice.
   const hasHiddenWork =
     projectedGoals.length < full.goals.length ||
     cards.length < full.cards.length ||
     tasks.length < full.tasks.length ||
-    threads.length < full.threads.length ||
     turns.length < full.turns.length ||
     workers.length < full.workers.length ||
     pendingRequests.length < full.pendingRequests.length;
@@ -1068,7 +1069,6 @@ export function computeCascadeConfirmationDigest(
     goalIds: sorted(affected.goals.map((g) => g.goalId)),
     cardIds: sorted(affected.cards.map((c) => c.cardId)),
     taskIds: sorted(affected.tasks.map((t) => t.taskId)),
-    threadIds: sorted(affected.threads.map((t) => t.threadId)),
     turnIds: sorted(affected.turns.map((t) => t.turnId)),
     workerKeys: sorted(
       affected.workers.map((w) => `${w.role}:${w.threadId}:${w.turnId ?? ''}:${w.workerId}`)
