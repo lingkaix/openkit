@@ -195,7 +195,8 @@ export async function revokeSecretBinding(
       404
     );
   const isRevoked = plan.status === 'revoked';
-  if (!isRevoked && receipt.revocationStatus !== 'active')
+  // A withdrawal leaves the receipt that counted then as a stale session. A replacement revokes the one before.
+  if (receipt.revocationStatus !== (isRevoked ? 'stale-session' : 'active'))
     throw new OperationError(
       'credential_binding_changed',
       'This receipt does not count any more. Read vault.injection-receipt-list and name the active one of this plan. When it has none, OpenKit already asked the Worker to stop.',
@@ -232,9 +233,9 @@ export async function revokeSecretBinding(
             outcome,
             summary: {
               succeeded:
-                'A person took a secret back from one Worker, and OpenKit stops that Worker.',
-              failed: 'A secret was not taken back from a Worker.',
-              unknown: 'Nobody knows whether a secret was taken back from a Worker.',
+                'A person revoked the use of a secret by one Worker. The Worker can have the value until the stop of its Sandbox is proved.',
+              failed: 'The use of a secret by one Worker was not revoked.',
+              unknown: 'Nobody knows whether the use of a secret by one Worker was revoked.',
             }[outcome],
           })
       ),
