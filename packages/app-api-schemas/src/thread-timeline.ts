@@ -201,6 +201,7 @@ export const TimelineStatisticsSchema = z.object({
   failedStepCount: z.number().int().nonnegative(),
   failedCommandCount: z.number().int().nonnegative(),
   filesChanged: z.number().int().nonnegative(),
+  collectedFilesChanged: z.number().int().nonnegative().optional(),
   messages: z.number().int().nonnegative(),
   itemCounts: z.partialRecord(ItemTypeSchema, z.number().int().nonnegative()),
   coverage: z.enum(['complete', 'partial']),

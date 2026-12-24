@@ -81,7 +81,9 @@ import {
   isChangeSetSuperseded,
   isCollectionReviewSuperseded,
   listCollectionOriginsByChangeSetIds,
+  type ReviewProjectionMeta,
   readCollectionByChangeSetId,
+  readReviewProjectionMeta,
   readTurnWorkspaceChangesInDb,
   type StoredTurnWorkspaceChanges,
   stageCapturedCandidateInDb,
@@ -1028,7 +1030,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         readonly query: FilesSyncListQuery;
       }
     ):
-      | (WorkspaceSyncReviewItem & { readonly superseded?: boolean })[]
+      | (WorkspaceSyncReviewItem & Partial<ReviewProjectionMeta>)[]
       | {
           readonly reviews: readonly WorkspaceSyncReviewItem[];
           readonly conflictingArtifactIds: readonly string[];
@@ -1037,7 +1039,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             { readonly threadId: string; readonly turnId: string }
           >;
         }
-      | (WorkspaceSyncReviewItem & { readonly superseded?: boolean })
+      | (WorkspaceSyncReviewItem & Partial<ReviewProjectionMeta>)
       | FilesSyncReviewDecisionContext
       | StoredTurnWorkspaceChanges
       | WorkspaceInputSnapshot[]
@@ -1061,14 +1063,9 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         );
         switch (input.query.kind) {
           case 'reviews':
-            return listWorkspaceSyncReviews(db, input.workspaceId)
-              .filter((item) =>
-                visibility.canReadReview(item.review.id, item.changeSet.id, item.artifactId)
-              )
-              .map((item) => ({
-                ...item,
-                superseded: isChangeSetSuperseded(ctx.tx, input.workspaceId, item.changeSet.id),
-              }));
+            return listWorkspaceSyncReviews(db, input.workspaceId).filter((item) =>
+              visibility.canReadReview(item.review.id, item.changeSet.id, item.artifactId)
+            );
           case 'attention-reviews': {
             const reviews = listWorkspaceSyncReviews(db, input.workspaceId).filter(
               (item) =>
@@ -1102,7 +1099,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             }
             return {
               ...item,
-              superseded: isChangeSetSuperseded(ctx.tx, input.workspaceId, item.changeSet.id),
+              ...readReviewProjectionMeta(ctx.tx, input.workspaceId, item.changeSet.id),
             };
           }
           case 'review-decision-context': {

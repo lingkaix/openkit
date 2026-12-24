@@ -26,6 +26,12 @@ function reviewStatusTone(status: string): StatusTone {
 
 function decisionErrorCopy(error: unknown): string {
   if (error instanceof ApiCallError) {
+    if (error.code === 'review_superseded') {
+      return 'This review was replaced by a newer change. Open the latest change to decide.';
+    }
+    if (error.code === 'slot_collection_active') {
+      return error.message || 'Cannot accept while another run still has uncollected files.';
+    }
     if (error.code === 'base_changed') {
       return 'These files changed since the review was collected. Reload to check the latest state.';
     }
@@ -37,6 +43,17 @@ function decisionErrorCopy(error: unknown): string {
     }
   }
   return "Couldn't record that decision. Try again.";
+}
+
+function comparisonScopeCopy(scope: TurnWorkspaceChanges['comparisonScope']): string | null {
+  if (scope === 'since_last_accepted') return 'Changes since the last accepted state';
+  if (scope === 'since_work_start') return 'Changes since the start of the work (Git)';
+  return null;
+}
+
+function pathStatusLabel(status: string): string {
+  if (status === 'reverted') return 'Reverted';
+  return workspaceSyncStatusLabel(status);
 }
 
 function unavailableCauseCopy(cause: string | null): string {
@@ -152,7 +169,18 @@ function TurnChangesPanelConnected({
   const busy = decide.isPending || query.isFetching || disconnected;
   const review = data.review;
   const patchText = decodePatchText(data.patchPayload);
-  const filesChanged = data.diffSummary?.filesChanged ?? data.changedPaths.length;
+  const scopeLabel = comparisonScopeCopy(data.comparisonScope);
+  const turnPaths = data.turnChangedPaths ?? [];
+  const cumulativePaths = data.changedPaths ?? [];
+  const showSeparateCumulative =
+    data.turnAttribution === 'exact' &&
+    turnPaths.length > 0 &&
+    cumulativePaths.length > 0 &&
+    (turnPaths.length !== cumulativePaths.length ||
+      turnPaths.some((entry, idx) => entry.path !== cumulativePaths[idx]?.path));
+  const filesChanged =
+    data.diffSummary?.filesChanged ??
+    (cumulativePaths.length > 0 ? cumulativePaths.length : turnPaths.length);
   const additions = data.diffSummary?.additions ?? 0;
   const deletions = data.diffSummary?.deletions ?? 0;
 
@@ -168,12 +196,16 @@ function TurnChangesPanelConnected({
           <Badge tone="neutral">
             {filesChanged} {filesChanged === 1 ? 'file' : 'files'}
           </Badge>
-          <span className="font-mono text-xs text-fg-muted">
-            +{additions} -{deletions}
-          </span>
+          {additions > 0 || deletions > 0 ? (
+            <span className="font-mono text-xs text-fg-muted">
+              +{additions} -{deletions}
+            </span>
+          ) : null}
         </div>
         {data.sourceKind === 'git' ? (
           <Badge tone="neutral">Git · read-only</Badge>
+        ) : review?.superseded ? (
+          <Badge tone="neutral">Replaced by a later change</Badge>
         ) : review ? (
           <StatusLight tone={reviewStatusTone(review.status)}>
             {workspaceSyncStatusLabel(review.status)}
@@ -181,9 +213,22 @@ function TurnChangesPanelConnected({
         ) : null}
       </div>
 
+      {scopeLabel ? <p className="text-xs text-fg-muted">{scopeLabel}.</p> : null}
+
+      {data.turnAttribution === 'unavailable_prior_turn' ? (
+        <p className="text-xs text-fg-muted">
+          An earlier run&apos;s files were unavailable, so OpenKit cannot tell which run made each
+          change below.
+        </p>
+      ) : null}
+
       {data.sourceKind === 'git' ? (
         <p className="text-xs text-fg-muted">
           Git changes are read-only here. Publish them through a pull request.
+        </p>
+      ) : review?.superseded ? (
+        <p className="text-xs text-fg-muted">
+          Replaced by a later change on this workspace slot. Decide on the latest review instead.
         </p>
       ) : review?.status === 'pending' ? (
         <p className="text-xs text-fg-muted">
@@ -192,30 +237,85 @@ function TurnChangesPanelConnected({
       ) : review?.status === 'accepted' ? (
         <p className="text-xs text-fg-muted">Accepted — these changes are now the baseline.</p>
       ) : review?.status === 'rejected' ? (
-        <p className="text-xs text-fg-muted">Rejected — these changes were refused.</p>
+        <p className="text-xs text-fg-muted">
+          Rejected — these changes were refused. Files remain in the Worker&apos;s directory and
+          will return in the next candidate unless changed or reverted.
+        </p>
       ) : null}
 
-      <ul className="flex min-w-0 flex-col gap-1.5" aria-label="Changed file list">
-        {data.changedPaths.map((entry) => (
-          <li
-            key={entry.path}
-            className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 text-xs"
-          >
-            <span className="min-w-0 break-all font-mono text-fg">{entry.path}</span>
-            <span className="flex shrink-0 items-center gap-1">
-              <Badge tone="neutral">{workspaceSyncStatusLabel(entry.status)}</Badge>
-              {entry.binary ? <Badge tone="neutral">binary</Badge> : null}
-              {entry.oldPermissions &&
-              entry.newPermissions &&
-              entry.oldPermissions !== entry.newPermissions ? (
-                <span className="font-mono text-fg-muted">
-                  {entry.oldPermissions}→{entry.newPermissions}
+      {review && review.previouslyRefused && review.previouslyRefused.paths.length > 0 ? (
+        <p className="text-xs text-fg-muted" data-testid="previously-refused-notice">
+          Includes previously refused change(s):{' '}
+          <span className="font-mono">{review.previouslyRefused.paths.join(', ')}</span>. Accepting
+          this review accepts the full diff shown.
+        </p>
+      ) : null}
+
+      {data.turnAttribution === 'exact' && turnPaths.length > 0 ? (
+        <div className="flex min-w-0 flex-col gap-1">
+          {showSeparateCumulative ? (
+            <p className="text-xs font-medium text-fg">Changed in this run</p>
+          ) : null}
+          <ul className="flex min-w-0 flex-col gap-1.5" aria-label="Changed file list">
+            {turnPaths.map((entry) => (
+              <li
+                key={`turn:${entry.path}`}
+                className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 text-xs"
+              >
+                <span className="min-w-0 break-all font-mono text-fg">{entry.path}</span>
+                <span className="flex shrink-0 items-center gap-1">
+                  <Badge tone="neutral">{pathStatusLabel(entry.status)}</Badge>
+                  {entry.binary ? <Badge tone="neutral">binary</Badge> : null}
+                  {entry.oldPermissions &&
+                  entry.newPermissions &&
+                  entry.oldPermissions !== entry.newPermissions ? (
+                    <span className="font-mono text-fg-muted">
+                      {entry.oldPermissions}→{entry.newPermissions}
+                    </span>
+                  ) : null}
                 </span>
-              ) : null}
-            </span>
-          </li>
-        ))}
-      </ul>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {cumulativePaths.length > 0 &&
+      (data.turnAttribution !== 'exact' || showSeparateCumulative || turnPaths.length === 0) ? (
+        <div className="flex min-w-0 flex-col gap-1">
+          {showSeparateCumulative ? (
+            <p className="text-xs font-medium text-fg-muted">
+              All unaccepted changes in this review
+            </p>
+          ) : null}
+          <ul
+            className="flex min-w-0 flex-col gap-1.5"
+            aria-label={
+              showSeparateCumulative ? 'Cumulative review file list' : 'Changed file list'
+            }
+          >
+            {cumulativePaths.map((entry) => (
+              <li
+                key={`cum:${entry.path}`}
+                className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 text-xs"
+              >
+                <span className="min-w-0 break-all font-mono text-fg">{entry.path}</span>
+                <span className="flex shrink-0 items-center gap-1">
+                  <Badge tone="neutral">{pathStatusLabel(entry.status)}</Badge>
+                  {entry.binary ? <Badge tone="neutral">binary</Badge> : null}
+                  {entry.oldPermissions &&
+                  entry.newPermissions &&
+                  entry.oldPermissions !== entry.newPermissions ? (
+                    <span className="font-mono text-fg-muted">
+                      {entry.oldPermissions}→{entry.newPermissions}
+                    </span>
+                  ) : null}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
 
       {patchText ? (
         <div className="min-w-0">
@@ -236,9 +336,9 @@ function TurnChangesPanelConnected({
             </div>
           ) : null}
         </div>
-      ) : (
+      ) : cumulativePaths.length > 0 ? (
         <p className="text-xs text-fg-muted">No text diff was recorded for these changes.</p>
-      )}
+      ) : null}
 
       {decide.isError ? (
         <InlineAlert
@@ -252,7 +352,7 @@ function TurnChangesPanelConnected({
 
       {data.sourceKind === 'non_git' && review ? (
         <div className="flex min-w-0 flex-wrap items-center gap-2 pt-1">
-          {review.status === 'pending' && review.canDecide ? (
+          {review.status === 'pending' && !review.superseded && review.canDecide ? (
             <>
               <Button
                 size="sm"

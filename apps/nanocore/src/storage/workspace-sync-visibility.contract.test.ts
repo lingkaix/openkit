@@ -947,4 +947,120 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const acceptedNow = ok(await tryAccept());
     expect(acceptedNow.review.status).toBe('accepted');
   }, 120_000);
+
+  it('marks turnAttribution unavailable_prior_turn after an unavailable collection on the same slot (B2)', async () => {
+    const { core } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const now = new Date().toISOString();
+    const threadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Unavailable prior turn attribution', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+    const appendTurn = async (text: string) => {
+      const reqId = randomUUID();
+      return ok(
+        await core.call(
+          'thread.message-append',
+          { workspaceId, threadId, text, requestId: reqId },
+          owner.session,
+          reqId
+        )
+      ).turnId as string;
+    };
+    const t1 = await appendTurn('Turn 1 unavailable');
+    const t2 = await appendTurn('Turn 2 captured after unavailable');
+
+    const storageRef = allocateEntityId('wst');
+    const scopeDigest = `sha256:${'6'.repeat(64)}`;
+    const workSlot = 'slot-unavail-b2';
+    const sandboxId = allocateEntityId('sbxi');
+    const base = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
+    const head2 = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
+
+    const client = getCoreStorageClient(core.dataRoot);
+    const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
+    const id1 = {
+      workspaceId,
+      storageRef,
+      scopeDigest,
+      workSlot,
+      attachmentGeneration: 1,
+      sandboxId,
+      collectionId: 'col_unavail_1',
+      launchId: allocateEntityId('launch'),
+      threadId,
+      turnId: t1,
+      packageSnapshotId: 'pkg_u1',
+    };
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: { action: 'initialize', identity: id1 },
+    });
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: {
+        action: 'accept',
+        identity: id1,
+        head: base,
+        expectedTree: base.tree,
+        acceptedCommit: null,
+      },
+    });
+    const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
+    try {
+      const tx = {
+        get: <T>(sql: string, ...params: unknown[]) =>
+          wsDb.sqlite.prepare(sql).get(...params) as T | undefined,
+        all: <T>(sql: string, ...params: unknown[]) =>
+          wsDb.sqlite.prepare(sql).all(...params) as T[],
+        run: (sql: string, ...params: unknown[]) => wsDb.sqlite.prepare(sql).run(...params),
+      };
+      recordUnavailableWorkerFiles(tx, id1, 'host_could_not_read', now);
+    } finally {
+      wsDb.sqlite.close();
+    }
+
+    const diff2 = Buffer.from(
+      'diff --git a/ambiguous.txt b/ambiguous.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n--- /dev/null\n+++ b/ambiguous.txt\n@@ -0,0 +1 @@\n+from who?\n'
+    );
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: {
+          ...id1,
+          collectionId: 'col_unavail_2',
+          launchId: allocateEntityId('launch'),
+          turnId: t2,
+          packageSnapshotId: 'pkg_u2',
+        },
+        source: null,
+        result: {
+          outcome: 'candidate',
+          previousHead: base,
+          head: head2,
+          acceptedBase: base,
+          unstable: false,
+          sha256: `sha256:${createHash('sha256').update(diff2).digest('hex')}`,
+          byteLength: diff2.byteLength,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: diff2,
+    });
+
+    const tc2 = ok(
+      await core.call('sync.turn-changes', { workspaceId, threadId, turnId: t2 }, owner.session)
+    );
+    expect(tc2.comparisonScope).toBe('since_last_accepted');
+    expect(tc2.turnAttribution).toBe('unavailable_prior_turn');
+    expect(tc2.turnChangedPaths).toEqual([]);
+    expect(tc2.changedPaths.map((p: { path: string }) => p.path)).toEqual(['ambiguous.txt']);
+  }, 120_000);
 });

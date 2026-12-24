@@ -45,8 +45,18 @@ function deterministicId(prefix: string, parts: readonly string[]): string {
   return `${prefix}_${sha256CanonicalJson([prefix, ...parts]).slice(0, 24)}`;
 }
 
+export interface CandidatePathFingerprint {
+  readonly path: string;
+  readonly status: WorkspaceChangedPath['status'];
+  readonly binary: boolean;
+  readonly postBlobId: string | null;
+  readonly oldPermissions?: string | undefined;
+  readonly newPermissions?: string | undefined;
+}
+
 export interface ParsedCandidateDiff {
   readonly changedPaths: readonly WorkspaceChangedPath[];
+  readonly pathFingerprints: ReadonlyMap<string, CandidatePathFingerprint>;
   readonly additions: number;
   readonly deletions: number;
   readonly patchBytes: Buffer;
@@ -57,6 +67,8 @@ interface MutablePathEntry {
   path: string;
   status: WorkspaceChangedPath['status'];
   binary: boolean;
+  postBlobId: string | null;
+  diffLines: string[];
   oldPermissions?: string | undefined;
   newPermissions?: string | undefined;
   hasContentChange: boolean;
@@ -256,13 +268,25 @@ export function parseWorkspaceCandidateDiff(candidate: Buffer): ParsedCandidateD
           path,
           status: 'modified',
           binary: false,
+          postBlobId: null,
+          diffLines: [],
           hasContentChange: false,
         };
         byPath.set(path, current);
         continue;
       }
       if (!current) continue;
+      current.diffLines.push(line);
       if (!inHunk) {
+        if (line.startsWith('index ')) {
+          const token = line.slice('index '.length).trim().split(' ')[0] ?? '';
+          const dotDot = token.indexOf('..');
+          if (dotDot > 0) {
+            const post = token.slice(dotDot + 2);
+            if (post.length > 0) current.postBlobId = post;
+          }
+          continue;
+        }
         if (line.startsWith('new file mode ')) {
           current.status = 'added';
           current.newPermissions = normalizeGitMode(line.slice('new file mode '.length));
@@ -312,6 +336,8 @@ export function parseWorkspaceCandidateDiff(candidate: Buffer): ParsedCandidateD
         path: record.path,
         status: record.oldPermissions ? 'mode_changed' : 'added',
         binary: false,
+        postBlobId: null,
+        diffLines: [],
         oldPermissions: record.oldPermissions,
         newPermissions: record.newPermissions,
         hasContentChange: false,
@@ -319,6 +345,7 @@ export function parseWorkspaceCandidateDiff(candidate: Buffer): ParsedCandidateD
     }
   }
 
+  const pathFingerprints = new Map<string, CandidatePathFingerprint>();
   const changedPaths: WorkspaceChangedPath[] = [...byPath.values()]
     .sort((left, right) => compareCodeUnits(left.path, right.path))
     .map((entry) => {
@@ -330,6 +357,17 @@ export function parseWorkspaceCandidateDiff(candidate: Buffer): ParsedCandidateD
         entry.oldPermissions !== entry.newPermissions
           ? 'mode_changed'
           : entry.status;
+      const postBlobId =
+        entry.postBlobId ??
+        (entry.diffLines.length > 0 ? sha256Hex(Buffer.from(entry.diffLines.join('\n'))) : null);
+      pathFingerprints.set(entry.path, {
+        path: entry.path,
+        status,
+        binary: entry.binary,
+        postBlobId,
+        ...(entry.oldPermissions ? { oldPermissions: entry.oldPermissions } : {}),
+        ...(entry.newPermissions ? { newPermissions: entry.newPermissions } : {}),
+      });
       return WorkspaceChangedPathSchema.parse({
         path: entry.path,
         status,
@@ -345,7 +383,7 @@ export function parseWorkspaceCandidateDiff(candidate: Buffer): ParsedCandidateD
       ? buildPatchPayload(patchBytes)
       : null;
 
-  return { changedPaths, additions, deletions, patchBytes, patchPayload };
+  return { changedPaths, pathFingerprints, additions, deletions, patchBytes, patchPayload };
 }
 
 function buildPatchPayload(patchBytes: Buffer): WorkspaceSyncReviewPatchPayload {
@@ -1225,14 +1263,238 @@ export function listCollectionOriginsByChangeSetIds(
   return origins;
 }
 
+export interface TurnAttributedPath {
+  readonly path: string;
+  readonly status: 'added' | 'modified' | 'deleted' | 'renamed' | 'mode_changed' | 'reverted';
+  readonly binary: boolean;
+  readonly oldPermissions?: string | undefined;
+  readonly newPermissions?: string | undefined;
+}
+
+export interface PreviouslyRefusedChanges {
+  readonly paths: string[];
+  readonly reviewIds: string[];
+}
+
+export interface ReviewProjectionMeta {
+  readonly superseded: boolean;
+  readonly comparisonScope?: 'since_last_accepted' | 'since_work_start' | undefined;
+  readonly previouslyRefused?: PreviouslyRefusedChanges | undefined;
+}
+
+function samePathPostImage(a: CandidatePathFingerprint, b: CandidatePathFingerprint): boolean {
+  return (
+    a.status === b.status &&
+    a.postBlobId === b.postBlobId &&
+    (a.newPermissions ?? null) === (b.newPermissions ?? null)
+  );
+}
+
+/**
+ * Computes live which paths in `currentFingerprints` still carry the exact post-image of an
+ * earlier refused (`rejected`) review on the same slot sharing the same `acceptedBase` (B-4).
+ * Never written into stored `riskSummary`.
+ */
+export function computePreviouslyRefusedChanges(
+  tx: StorageReadTx,
+  workspaceId: string,
+  slot: {
+    readonly rowid: number;
+    readonly storageRef: string;
+    readonly workSlot: string;
+    readonly acceptedBase: { readonly tree: string; readonly manifest: string };
+  },
+  currentFingerprints: ReadonlyMap<string, CandidatePathFingerprint>
+): PreviouslyRefusedChanges {
+  if (currentFingerprints.size === 0) return { paths: [], reviewIds: [] };
+  const rows = tx.all<{
+    readonly review_id: string;
+    readonly result_json: string;
+    readonly candidate: Buffer | null;
+  }>(
+    `SELECT r.review_id, c.result_json, c.candidate
+     FROM workspace_snapshot_collections c
+     JOIN staged_workspace_reviews r
+       ON r.workspace_id = c.workspace_id AND r.change_set_id = c.change_set_id
+     WHERE c.workspace_id = ?
+       AND c.storage_ref = ?
+       AND c.work_slot = ?
+       AND c.rowid < ?
+       AND r.status = 'rejected'
+     ORDER BY c.rowid ASC`,
+    workspaceId,
+    slot.storageRef,
+    slot.workSlot,
+    slot.rowid
+  );
+  const matchedPaths = new Set<string>();
+  const matchedReviewIds = new Set<string>();
+  for (const row of rows) {
+    if (!row.candidate) continue;
+    let parsedResult: Record<string, unknown>;
+    try {
+      parsedResult = JSON.parse(row.result_json) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const baseParsed = SnapshotPairSchema.safeParse(parsedResult.acceptedBase);
+    if (!baseParsed.success || !sameWorkspaceSnapshot(baseParsed.data, slot.acceptedBase)) {
+      continue;
+    }
+    const earlierFingerprints = parseWorkspaceCandidateDiff(row.candidate).pathFingerprints;
+    for (const [path, currentFp] of currentFingerprints) {
+      const earlierFp = earlierFingerprints.get(path);
+      if (earlierFp && samePathPostImage(currentFp, earlierFp)) {
+        matchedPaths.add(path);
+        matchedReviewIds.add(row.review_id);
+      }
+    }
+  }
+  return {
+    paths: [...matchedPaths].sort(compareCodeUnits),
+    reviewIds: [...matchedReviewIds].sort(compareCodeUnits),
+  };
+}
+
+/** Reads derived read-time review metadata (superseded, comparisonScope, previouslyRefused). */
+export function readReviewProjectionMeta(
+  tx: StorageReadTx,
+  workspaceId: string,
+  changeSetId: string
+): ReviewProjectionMeta {
+  const origin = readCollectionByChangeSetId(tx, workspaceId, changeSetId);
+  if (!origin) return { superseded: false };
+  const superseded = isCollectionReviewSuperseded(tx, workspaceId, origin);
+  const comparisonScope: 'since_last_accepted' | 'since_work_start' =
+    origin.acceptedCommit !== null ? 'since_work_start' : 'since_last_accepted';
+  const row = tx.get<{ readonly candidate: Buffer | null }>(
+    `SELECT candidate FROM workspace_snapshot_collections
+     WHERE workspace_id = ? AND rowid = ?`,
+    workspaceId,
+    origin.rowid
+  );
+  const previouslyRefused =
+    origin.acceptedCommit === null && row?.candidate
+      ? computePreviouslyRefusedChanges(
+          tx,
+          workspaceId,
+          origin,
+          parseWorkspaceCandidateDiff(row.candidate).pathFingerprints
+        )
+      : { paths: [], reviewIds: [] };
+  return { superseded, comparisonScope, previouslyRefused };
+}
+
+/**
+ * Derives per-Turn attributed paths (B2 + B-1) by comparing the current collection against the
+ * immediately preceding state on the same slot (handling intervening accepts and full `empty`
+ * reverts, and reporting `unavailable_prior_turn` when an earlier Turn's files were unavailable).
+ */
+function computeTurnAttribution(
+  tx: StorageReadTx,
+  workspaceId: string,
+  current: {
+    readonly rowid: number;
+    readonly storageRef: string;
+    readonly workSlot: string;
+    readonly outcome: string;
+    readonly acceptedBase: { readonly tree: string; readonly manifest: string } | null;
+    readonly fingerprints: ReadonlyMap<string, CandidatePathFingerprint>;
+  }
+): {
+  readonly turnAttribution: 'exact' | 'unavailable_prior_turn';
+  readonly turnChangedPaths: TurnAttributedPath[];
+} {
+  if (current.outcome === 'no_new_head') {
+    return { turnAttribution: 'exact', turnChangedPaths: [] };
+  }
+  const priorRows = tx.all<{
+    readonly result_json: string;
+    readonly candidate: Buffer | null;
+  }>(
+    `SELECT result_json, candidate
+     FROM workspace_snapshot_collections
+     WHERE workspace_id = ?
+       AND storage_ref = ?
+       AND work_slot = ?
+       AND rowid < ?
+     ORDER BY rowid DESC`,
+    workspaceId,
+    current.storageRef,
+    current.workSlot,
+    current.rowid
+  );
+
+  let priorCandidateFingerprints: ReadonlyMap<string, CandidatePathFingerprint> | null = null;
+  for (const prior of priorRows) {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(prior.result_json) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const priorOutcome = String(parsed.outcome ?? '');
+    if (priorOutcome === 'unavailable') {
+      return { turnAttribution: 'unavailable_prior_turn', turnChangedPaths: [] };
+    }
+    if (priorOutcome === 'candidate' || priorOutcome === 'empty') {
+      const priorBase = SnapshotPairSchema.safeParse(parsed.acceptedBase);
+      if (
+        current.acceptedBase &&
+        priorBase.success &&
+        sameWorkspaceSnapshot(priorBase.data, current.acceptedBase) &&
+        priorOutcome === 'candidate' &&
+        prior.candidate
+      ) {
+        priorCandidateFingerprints = parseWorkspaceCandidateDiff(prior.candidate).pathFingerprints;
+      }
+      // If an accept moved acceptedBase in between (or prior was 'empty'), the preceding state
+      // relative to current.acceptedBase is empty (priorCandidateFingerprints stays null).
+      break;
+    }
+  }
+
+  const attributed: TurnAttributedPath[] = [];
+  for (const [path, cur] of current.fingerprints) {
+    const prev = priorCandidateFingerprints?.get(path);
+    if (!prev || !samePathPostImage(cur, prev)) {
+      attributed.push({
+        path,
+        status: cur.status,
+        binary: cur.binary,
+        ...(cur.oldPermissions ? { oldPermissions: cur.oldPermissions } : {}),
+        ...(cur.newPermissions ? { newPermissions: cur.newPermissions } : {}),
+      });
+    }
+  }
+  if (priorCandidateFingerprints) {
+    for (const [path, prev] of priorCandidateFingerprints) {
+      if (!current.fingerprints.has(path)) {
+        attributed.push({
+          path,
+          status: 'reverted',
+          binary: prev.binary,
+          ...(prev.oldPermissions ? { oldPermissions: prev.oldPermissions } : {}),
+          ...(prev.newPermissions ? { newPermissions: prev.newPermissions } : {}),
+        });
+      }
+    }
+  }
+  attributed.sort((left, right) => compareCodeUnits(left.path, right.path));
+  return { turnAttribution: 'exact', turnChangedPaths: attributed };
+}
+
 export interface StoredTurnWorkspaceChanges {
   readonly workspaceId: string;
   readonly threadId: string;
   readonly turnId: string;
   readonly status: 'changed' | 'unchanged' | 'unavailable' | 'none';
   readonly sourceKind: 'git' | 'non_git' | null;
+  readonly comparisonScope: 'since_last_accepted' | 'since_work_start' | null;
+  readonly turnAttribution: 'exact' | 'unavailable_prior_turn' | null;
   readonly unavailableCause: string | null;
   readonly collectionId: string | null;
+  readonly turnChangedPaths: TurnAttributedPath[];
   readonly changedPaths: WorkspaceChangedPath[];
   readonly diffSummary: {
     readonly filesChanged: number;
@@ -1247,6 +1509,7 @@ export interface StoredTurnWorkspaceChanges {
     readonly status: 'pending' | 'accepted' | 'needs_refinement' | 'rejected' | 'blocked';
     readonly superseded: boolean;
     readonly canDecide: boolean;
+    readonly previouslyRefused: PreviouslyRefusedChanges;
     readonly updatedAt: string;
   } | null;
 }
@@ -1260,14 +1523,17 @@ export function readTurnWorkspaceChangesInDb(
   turnId: string
 ): StoredTurnWorkspaceChanges {
   const row = tx.get<{
+    readonly rowid: number;
     readonly schemaVersion: unknown;
+    readonly storage_ref: string;
+    readonly work_slot: string;
     readonly collection_id: string;
     readonly identity_json: string;
     readonly result_json: string;
     readonly candidate: Buffer | null;
     readonly change_set_id: string | null;
   }>(
-    `SELECT schema_version AS schemaVersion, collection_id, identity_json, result_json, candidate, change_set_id
+    `SELECT rowid, schema_version AS schemaVersion, storage_ref, work_slot, collection_id, identity_json, result_json, candidate, change_set_id
      FROM workspace_snapshot_collections
      WHERE workspace_id = ?
        AND json_extract(identity_json, '$.threadId') = ?
@@ -1285,8 +1551,11 @@ export function readTurnWorkspaceChangesInDb(
       turnId,
       status: 'none',
       sourceKind: null,
+      comparisonScope: null,
+      turnAttribution: null,
       unavailableCause: null,
       collectionId: null,
+      turnChangedPaths: [],
       changedPaths: [],
       diffSummary: null,
       patchPayload: null,
@@ -1307,8 +1576,11 @@ export function readTurnWorkspaceChangesInDb(
       turnId,
       status: 'unavailable',
       sourceKind: null,
+      comparisonScope: null,
+      turnAttribution: null,
       unavailableCause: typeof result.cause === 'string' ? result.cause : 'unknown',
       collectionId: identity.collectionId,
+      turnChangedPaths: [],
       changedPaths: [],
       diffSummary: null,
       patchPayload: null,
@@ -1318,6 +1590,37 @@ export function readTurnWorkspaceChangesInDb(
 
   const sourceKind: 'git' | 'non_git' =
     typeof result.acceptedCommit === 'string' ? 'git' : 'non_git';
+  const comparisonScope: 'since_last_accepted' | 'since_work_start' =
+    sourceKind === 'git' ? 'since_work_start' : 'since_last_accepted';
+  const parsedAcceptedBase = SnapshotPairSchema.safeParse(result.acceptedBase);
+  const acceptedBase = parsedAcceptedBase.success ? parsedAcceptedBase.data : null;
+
+  if (outcome === 'empty') {
+    const attribution = computeTurnAttribution(tx, workspaceId, {
+      rowid: row.rowid,
+      storageRef: row.storage_ref,
+      workSlot: row.work_slot,
+      outcome: 'empty',
+      acceptedBase,
+      fingerprints: new Map(),
+    });
+    return {
+      workspaceId,
+      threadId,
+      turnId,
+      status: attribution.turnChangedPaths.length > 0 ? 'changed' : 'unchanged',
+      sourceKind,
+      comparisonScope,
+      turnAttribution: attribution.turnAttribution,
+      unavailableCause: null,
+      collectionId: identity.collectionId,
+      turnChangedPaths: attribution.turnChangedPaths,
+      changedPaths: [],
+      diffSummary: null,
+      patchPayload: null,
+      review: null,
+    };
+  }
 
   if (outcome !== 'candidate' || !row.candidate) {
     return {
@@ -1326,8 +1629,11 @@ export function readTurnWorkspaceChangesInDb(
       turnId,
       status: 'unchanged',
       sourceKind,
+      comparisonScope,
+      turnAttribution: 'exact',
       unavailableCause: null,
       collectionId: identity.collectionId,
+      turnChangedPaths: [],
       changedPaths: [],
       diffSummary: null,
       patchPayload: null,
@@ -1336,6 +1642,29 @@ export function readTurnWorkspaceChangesInDb(
   }
 
   const parsed = parseWorkspaceCandidateDiff(row.candidate);
+  const attribution = computeTurnAttribution(tx, workspaceId, {
+    rowid: row.rowid,
+    storageRef: row.storage_ref,
+    workSlot: row.work_slot,
+    outcome: 'candidate',
+    acceptedBase,
+    fingerprints: parsed.pathFingerprints,
+  });
+  const previouslyRefused =
+    sourceKind === 'non_git' && acceptedBase
+      ? computePreviouslyRefusedChanges(
+          tx,
+          workspaceId,
+          {
+            rowid: row.rowid,
+            storageRef: row.storage_ref,
+            workSlot: row.work_slot,
+            acceptedBase,
+          },
+          parsed.pathFingerprints
+        )
+      : { paths: [], reviewIds: [] };
+
   let changedPaths: WorkspaceChangedPath[] = [...parsed.changedPaths];
   let patchPayload = parsed.patchPayload;
   let diffSummary =
@@ -1371,21 +1700,25 @@ export function readTurnWorkspaceChangesInDb(
           status: reviewItem.review.status,
           superseded,
           canDecide: false,
+          previouslyRefused,
           updatedAt: reviewItem.review.updatedAt,
         };
       }
     }
   }
 
-  if (changedPaths.length === 0) {
+  if (changedPaths.length === 0 && attribution.turnChangedPaths.length === 0) {
     return {
       workspaceId,
       threadId,
       turnId,
       status: 'unchanged',
       sourceKind,
+      comparisonScope,
+      turnAttribution: attribution.turnAttribution,
       unavailableCause: null,
       collectionId: identity.collectionId,
+      turnChangedPaths: [],
       changedPaths: [],
       diffSummary: null,
       patchPayload: null,
@@ -1399,8 +1732,11 @@ export function readTurnWorkspaceChangesInDb(
     turnId,
     status: 'changed',
     sourceKind,
+    comparisonScope,
+    turnAttribution: attribution.turnAttribution,
     unavailableCause: null,
     collectionId: identity.collectionId,
+    turnChangedPaths: attribution.turnChangedPaths,
     changedPaths,
     diffSummary,
     patchPayload,

@@ -166,12 +166,13 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
       canDecide: true,
     });
 
-    // 2. Thread timeline reports filesChanged count for the Turn.
+    // 2. Thread timeline keeps filesChanged for file-change Items (0) and reports collectedFilesChanged separately (N2).
     const timeline = ok(
       await core.call('thread.timeline', { workspaceId, threadId: task1.threadId }, owner.session)
     );
     const run1 = timeline.runs.find((r: { id: string }) => r.id === task1.turnId);
-    expect(run1?.statistics.filesChanged).toBe(2);
+    expect(run1?.statistics.filesChanged).toBe(0);
+    expect(run1?.statistics.collectedFilesChanged).toBe(2);
 
     // 3. sync.review-list and attention.list expose the exact pending review with Thread/Turn lineage.
     const reviews = ok(await core.call('sync.review-list', { workspaceId }, owner.session));
@@ -846,14 +847,17 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     expect(turn2Changes.review.superseded).toBe(false);
     expect(turn2Changes.review.canDecide).toBe(true);
 
-    const reviewList = ok(
-      await core.call('sync.review-list', { workspaceId }, owner.session)
-    ).items;
-    expect(reviewList.find((r: { review: { id: string } }) => r.review.id === r1Id)).toMatchObject({
+    const r1Read = ok(
+      await core.call('sync.review-read', { workspaceId, reviewId: r1Id }, owner.session)
+    );
+    expect(r1Read).toMatchObject({
       superseded: true,
       review: { status: 'pending' },
     });
-    expect(reviewList.find((r: { review: { id: string } }) => r.review.id === r2Id)).toMatchObject({
+    const r2Read = ok(
+      await core.call('sync.review-read', { workspaceId, reviewId: r2Id }, owner.session)
+    );
+    expect(r2Read).toMatchObject({
       superseded: false,
       review: { status: 'pending' },
     });
@@ -1006,5 +1010,234 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     );
     expect(rejectR3.status).toBe(409);
     expect(rejectR3.body.code).toBe('review_superseded');
+  }, 120_000);
+
+  it('attributes per-Turn changes including partial and empty reverts, separates timeline collectedFilesChanged, and flags previously refused changes live (B2 + B-1 + B-4 + N2)', async () => {
+    const { core } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const threadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Attribution and refused reappearance', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+
+    const appendTurn = async (text: string) => {
+      const reqId = randomUUID();
+      return ok(
+        await core.call(
+          'thread.message-append',
+          { workspaceId, threadId, text, requestId: reqId },
+          owner.session,
+          reqId
+        )
+      ).turnId as string;
+    };
+
+    const t1 = await appendTurn('Turn 1 adds a.txt');
+    const t2 = await appendTurn('Turn 2 adds b.txt while a.txt remains');
+    const t3 = await appendTurn('Turn 3 reverts a.txt while keeping b.txt');
+    const t4 = await appendTurn('Turn 4 reverts b.txt (empty outcome)');
+    const t5 = await appendTurn('Turn 5 adds c.txt and is accepted');
+    const t6 = await appendTurn('Turn 6 adds d.txt after accept');
+
+    const storageRef = allocateEntityId('wst');
+    const scopeDigest = `sha256:${'8'.repeat(64)}`;
+    const workSlot = 'slot-b2-b4';
+    const sandboxId = allocateEntityId('sbxi');
+    const base = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
+    const h1 = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
+    const h2 = { tree: '5'.repeat(40), manifest: '6'.repeat(40) };
+    const h3 = { tree: '7'.repeat(40), manifest: '8'.repeat(40) };
+    const h5 = { tree: '9'.repeat(40), manifest: 'a'.repeat(40) };
+    const h6 = { tree: 'b'.repeat(40), manifest: 'c'.repeat(40) };
+
+    const client = getCoreStorageClient(core.dataRoot);
+    const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
+    const mkId = (collectionId: string, turnId: string) => ({
+      workspaceId,
+      storageRef,
+      scopeDigest,
+      workSlot,
+      attachmentGeneration: 1,
+      sandboxId,
+      collectionId,
+      launchId: allocateEntityId('launch'),
+      threadId,
+      turnId,
+      packageSnapshotId: `pkg_${collectionId}`,
+    });
+
+    const id1 = mkId('col_b2_1', t1);
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: { action: 'initialize', identity: id1 },
+    });
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: {
+        action: 'accept',
+        identity: id1,
+        head: base,
+        expectedTree: base.tree,
+        acceptedCommit: null,
+      },
+    });
+
+    const diffA =
+      'diff --git a/a.txt b/a.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+alpha\n';
+    const diffB =
+      'diff --git a/b.txt b/b.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+beta\n';
+    const diffC =
+      'diff --git a/c.txt b/c.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..cccccccccccccccccccccccccccccccccccccccc\n--- /dev/null\n+++ b/c.txt\n@@ -0,0 +1 @@\n+gamma\n';
+    const diffD =
+      'diff --git a/d.txt b/d.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..dddddddddddddddddddddddddddddddddddddddd\n--- /dev/null\n+++ b/d.txt\n@@ -0,0 +1 @@\n+delta\n';
+
+    const publishCandidate = async (
+      identity: ReturnType<typeof mkId>,
+      previousHead: { tree: string; manifest: string },
+      head: { tree: string; manifest: string },
+      acceptedBase: { tree: string; manifest: string },
+      diffText: string
+    ) => {
+      const buf = Buffer.from(diffText);
+      await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+        workspaceId,
+        caller: CORE_CALLER,
+        capture: {
+          action: 'accept',
+          identity,
+          source: null,
+          result: {
+            outcome: 'candidate',
+            previousHead,
+            head,
+            acceptedBase,
+            unstable: false,
+            sha256: `sha256:${createHash('sha256').update(buf).digest('hex')}`,
+            byteLength: buf.byteLength,
+          },
+          idleAnchor: null,
+        },
+        candidateBytes: buf,
+      });
+    };
+
+    // Turn 1: adds a.txt, then person REJECTS R1.
+    await publishCandidate(id1, base, h1, base, diffA);
+    const tc1 = ok(
+      await core.call('sync.turn-changes', { workspaceId, threadId, turnId: t1 }, owner.session)
+    );
+    expect(tc1.comparisonScope).toBe('since_last_accepted');
+    expect(tc1.turnAttribution).toBe('exact');
+    expect(tc1.turnChangedPaths.map((p: { path: string }) => p.path)).toEqual(['a.txt']);
+    expect(tc1.review.previouslyRefused).toEqual({ paths: [], reviewIds: [] });
+    const r1Id = tc1.review.reviewId as string;
+
+    // N2: thread.timeline separates filesChanged (file-change Items = 0) from collectedFilesChanged (= 1).
+    const timeline = ok(
+      await core.call('thread.timeline', { workspaceId, threadId }, owner.session)
+    );
+    const run1 = timeline.runs.find((r: { id: string }) => r.id === t1);
+    expect(run1?.statistics.filesChanged).toBe(0);
+    expect(run1?.statistics.collectedFilesChanged).toBe(1);
+
+    const rejectR1Req = randomUUID();
+    ok(
+      await core.call(
+        'sync.review-decide',
+        { workspaceId, reviewId: r1Id, decision: 'rejected', requestId: rejectR1Req },
+        owner.session,
+        rejectR1Req
+      )
+    );
+
+    // Turn 2: adds b.txt while refused a.txt remains in Sandbox.
+    await publishCandidate(mkId('col_b2_2', t2), h1, h2, base, `${diffA}${diffB}`);
+    const tc2 = ok(
+      await core.call('sync.turn-changes', { workspaceId, threadId, turnId: t2 }, owner.session)
+    );
+    expect(tc2.comparisonScope).toBe('since_last_accepted');
+    expect(tc2.turnAttribution).toBe('exact');
+    expect(tc2.turnChangedPaths.map((p: { path: string }) => p.path)).toEqual(['b.txt']);
+    expect(tc2.changedPaths.map((p: { path: string }) => p.path)).toEqual(['a.txt', 'b.txt']);
+    expect(tc2.review.previouslyRefused).toEqual({ paths: ['a.txt'], reviewIds: [r1Id] });
+
+    const r2Id = tc2.review.reviewId as string;
+    const r2Read = ok(
+      await core.call('sync.review-read', { workspaceId, reviewId: r2Id }, owner.session)
+    );
+    expect(r2Read.previouslyRefused).toEqual({ paths: ['a.txt'], reviewIds: [r1Id] });
+    // B-4: stored riskSummary must NEVER embed "refused".
+    expect(r2Read.review.riskSummary.toLowerCase()).not.toContain('refused');
+
+    // Turn 3: reverts a.txt back to acceptedBase while keeping b.txt -> previouslyRefused clears!
+    await publishCandidate(mkId('col_b2_3', t3), h2, h3, base, diffB);
+    const tc3 = ok(
+      await core.call('sync.turn-changes', { workspaceId, threadId, turnId: t3 }, owner.session)
+    );
+    expect(tc3.turnAttribution).toBe('exact');
+    expect(tc3.turnChangedPaths).toEqual([
+      expect.objectContaining({ path: 'a.txt', status: 'reverted' }),
+    ]);
+    expect(tc3.changedPaths.map((p: { path: string }) => p.path)).toEqual(['b.txt']);
+    expect(tc3.review.previouslyRefused).toEqual({ paths: [], reviewIds: [] });
+
+    // Turn 4: reverts b.txt completely (outcome: 'empty') -> B-1 lists b.txt as reverted!
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: mkId('col_b2_4', t4),
+        source: null,
+        result: {
+          outcome: 'empty',
+          previousHead: h3,
+          head: base,
+          acceptedBase: base,
+          unstable: false,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: null,
+    });
+    const tc4 = ok(
+      await core.call('sync.turn-changes', { workspaceId, threadId, turnId: t4 }, owner.session)
+    );
+    expect(tc4.status).toBe('changed');
+    expect(tc4.turnAttribution).toBe('exact');
+    expect(tc4.changedPaths).toEqual([]);
+    expect(tc4.turnChangedPaths).toEqual([
+      expect.objectContaining({ path: 'b.txt', status: 'reverted' }),
+    ]);
+    expect(tc4.review).toBeNull();
+
+    // Turn 5: adds c.txt -> accept moves acceptedBase to h5 -> Turn 6 adds d.txt (post-accept comparison).
+    await publishCandidate(mkId('col_b2_5', t5), base, h5, base, diffC);
+    const tc5 = ok(
+      await core.call('sync.turn-changes', { workspaceId, threadId, turnId: t5 }, owner.session)
+    );
+    const r5Id = tc5.review.reviewId as string;
+    const acceptR5Req = randomUUID();
+    ok(
+      await core.call(
+        'sync.review-decide',
+        { workspaceId, reviewId: r5Id, decision: 'accepted', requestId: acceptR5Req },
+        owner.session,
+        acceptR5Req
+      )
+    );
+    await publishCandidate(mkId('col_b2_6', t6), h5, h6, h5, diffD);
+    const tc6 = ok(
+      await core.call('sync.turn-changes', { workspaceId, threadId, turnId: t6 }, owner.session)
+    );
+    expect(tc6.comparisonScope).toBe('since_last_accepted');
+    expect(tc6.turnAttribution).toBe('exact');
+    expect(tc6.turnChangedPaths.map((p: { path: string }) => p.path)).toEqual(['d.txt']);
+    expect(tc6.changedPaths.map((p: { path: string }) => p.path)).toEqual(['d.txt']);
   }, 120_000);
 });

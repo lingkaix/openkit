@@ -26,15 +26,42 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
+/** Live-computed summary of paths in a cumulative candidate that still match an earlier refused review. */
+export const PreviouslyRefusedChangesSchema = z
+  .object({
+    paths: z.array(z.string().min(1)),
+    reviewIds: z.array(z.string().min(1)),
+  })
+  .strict();
+
+/** What baseline a candidate diff compares against. */
+export const TurnComparisonScopeSchema = z.enum(['since_last_accepted', 'since_work_start']);
+
+/** Whether Core can attribute exact paths to this Turn or an earlier Turn's files were unavailable. */
+export const TurnAttributionStatusSchema = z.enum(['exact', 'unavailable_prior_turn']);
+
+/** One path attributed to a single Turn, including paths reverted back to the baseline. */
+export const TurnAttributedPathSchema = z
+  .object({
+    path: z.string().min(1),
+    status: z.enum(['added', 'modified', 'deleted', 'renamed', 'mode_changed', 'reverted']),
+    binary: z.boolean(),
+    oldPermissions: z.string().optional(),
+    newPermissions: z.string().optional(),
+  })
+  .strict();
+
 /** App API review projection carrying derived read-time status without mutating retained records. */
 export const WorkspaceSyncReviewViewSchema = WorkspaceSyncReviewItemSchema.extend({
   superseded: z.boolean().optional(),
+  comparisonScope: TurnComparisonScopeSchema.optional(),
+  previouslyRefused: PreviouslyRefusedChangesSchema.optional(),
 }).strict();
 
-/** App API response listing workspace synchronization reviews for one workspace. */
+/** App API response listing workspace synchronization reviews for one workspace (settled contract). */
 export const ListWorkspaceSyncReviewsResponseSchema = z
   .object({
-    items: z.array(WorkspaceSyncReviewViewSchema),
+    items: z.array(WorkspaceSyncReviewItemSchema),
   })
   .strict();
 
@@ -156,6 +183,7 @@ export const TurnWorkspaceChangesReviewSummarySchema = z
     status: StagedWorkspaceReviewStatusSchema,
     superseded: z.boolean(),
     canDecide: z.boolean(),
+    previouslyRefused: PreviouslyRefusedChangesSchema,
     updatedAt: TimestampSchema,
   })
   .strict();
@@ -168,8 +196,11 @@ export const GetTurnWorkspaceChangesResponseSchema = z
     turnId: TurnIdSchema,
     status: z.enum(['changed', 'unchanged', 'unavailable', 'none']),
     sourceKind: z.enum(['git', 'non_git']).nullable(),
+    comparisonScope: TurnComparisonScopeSchema.nullable(),
+    turnAttribution: TurnAttributionStatusSchema.nullable(),
     unavailableCause: z.string().min(1).nullable(),
     collectionId: z.string().min(1).nullable(),
+    turnChangedPaths: z.array(TurnAttributedPathSchema),
     changedPaths: z.array(WorkspaceChangedPathSchema),
     diffSummary: StagedWorkspaceReviewDiffSummarySchema.nullable(),
     patchPayload: WorkspaceSyncReviewPatchPayloadSchema.nullable(),

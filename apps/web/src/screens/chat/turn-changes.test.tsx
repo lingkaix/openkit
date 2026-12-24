@@ -52,15 +52,18 @@ function renderPanel(client: CoreClient, hideWhenEmpty = false) {
 }
 
 describe('TurnChangesPanel (#1114)', () => {
-  it('shows Git changes as read-only with an expandable diff and no accept/reject buttons', async () => {
+  it('shows Git changes as read-only with comparisonScope, expandable diff, and no accept/reject buttons', async () => {
     const turnChanges = vi.fn().mockResolvedValue({
       workspaceId: WORKSPACE_ID,
       threadId: THREAD_ID,
       turnId: TURN_ID,
       status: 'changed',
       sourceKind: 'git',
+      comparisonScope: 'since_work_start',
+      turnAttribution: 'exact',
       unavailableCause: null,
       collectionId: 'col_git_1',
+      turnChangedPaths: [{ path: 'src/app.ts', status: 'modified', binary: false }],
       changedPaths: [{ path: 'src/app.ts', status: 'modified', binary: false }],
       diffSummary: { filesChanged: 1, additions: 2, deletions: 1 },
       patchPayload: {
@@ -74,6 +77,7 @@ describe('TurnChangesPanel (#1114)', () => {
 
     expect(await screen.findByText('src/app.ts')).toBeInTheDocument();
     expect(screen.getByText('Git · read-only')).toBeInTheDocument();
+    expect(screen.getByText('Changes since the start of the work (Git).')).toBeInTheDocument();
     expect(screen.getByText('+2 -1')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Accept changes' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Reject changes' })).not.toBeInTheDocument();
@@ -82,7 +86,7 @@ describe('TurnChangesPanel (#1114)', () => {
     expect(screen.getByText(/\+line2/)).toBeInTheDocument();
   });
 
-  it('allows accepting or rejecting a pending non-Git change and refreshes after the decision', async () => {
+  it('allows accepting or rejecting a pending non-Git change and explains files stay in directory after reject', async () => {
     let status: 'pending' | 'rejected' = 'pending';
     const turnChanges = vi.fn().mockImplementation(async () => ({
       workspaceId: WORKSPACE_ID,
@@ -90,8 +94,13 @@ describe('TurnChangesPanel (#1114)', () => {
       turnId: TURN_ID,
       status: 'changed',
       sourceKind: 'non_git',
+      comparisonScope: 'since_last_accepted',
+      turnAttribution: 'exact',
       unavailableCause: null,
       collectionId: 'col_fs_1',
+      turnChangedPaths: [
+        { path: 'notes/draft.md', status: 'added', binary: false, newPermissions: '0644' },
+      ],
       changedPaths: [
         { path: 'notes/draft.md', status: 'added', binary: false, newPermissions: '0644' },
       ],
@@ -105,7 +114,9 @@ describe('TurnChangesPanel (#1114)', () => {
         changeSetId: 'wcs_fs_1',
         artifactId: ARTIFACT_ID,
         status,
+        superseded: false,
         canDecide: true,
+        previouslyRefused: { paths: [], reviewIds: [] },
         updatedAt: '2026-12-24T00:00:00.000Z',
       },
     }));
@@ -117,6 +128,7 @@ describe('TurnChangesPanel (#1114)', () => {
     renderPanel(makeClient({ turnChanges, reviewDecide }));
 
     expect(await screen.findByText('notes/draft.md')).toBeInTheDocument();
+    expect(screen.getByText('Changes since the last accepted state.')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Reject changes' }));
 
     await waitFor(() => {
@@ -129,40 +141,84 @@ describe('TurnChangesPanel (#1114)', () => {
       );
     });
 
-    expect(await screen.findByText('Rejected — these changes were refused.')).toBeInTheDocument();
+    expect(
+      await screen.findByText(/Rejected — these changes were refused\. Files remain in the Worker/)
+    ).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Accept changes' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Reject changes' })).not.toBeInTheDocument();
   });
 
-  it('hides decision buttons when canDecide is false and shows credential-withheld guidance', async () => {
+  it('shows turn-specific vs cumulative changes, previouslyRefused warning, superseded state, and unavailable_prior_turn copy', async () => {
     const turnChanges = vi.fn().mockResolvedValueOnce({
       workspaceId: WORKSPACE_ID,
       threadId: THREAD_ID,
       turnId: TURN_ID,
       status: 'changed',
       sourceKind: 'non_git',
+      comparisonScope: 'since_last_accepted',
+      turnAttribution: 'exact',
       unavailableCause: null,
       collectionId: 'col_fs_2',
-      changedPaths: [{ path: 'README.md', status: 'modified', binary: false }],
-      diffSummary: { filesChanged: 1, additions: 1, deletions: 0 },
+      turnChangedPaths: [{ path: 'b.txt', status: 'added', binary: false }],
+      changedPaths: [
+        { path: 'a.txt', status: 'added', binary: false },
+        { path: 'b.txt', status: 'added', binary: false },
+      ],
+      diffSummary: { filesChanged: 2, additions: 2, deletions: 0 },
       patchPayload: {
         mediaType: 'text/x-diff',
-        text: 'diff --git a/README.md b/README.md\n+update\n',
+        text: 'diff --git a/b.txt b/b.txt\n+two\n',
       },
       review: {
         reviewId: 'wsr_fs_2',
         changeSetId: 'wcs_fs_2',
         artifactId: ARTIFACT_ID,
         status: 'pending',
-        canDecide: false,
+        superseded: false,
+        canDecide: true,
+        previouslyRefused: { paths: ['a.txt'], reviewIds: ['wsr_fs_1'] },
         updatedAt: '2026-12-24T00:00:00.000Z',
       },
     });
 
     const first = renderPanel(makeClient({ turnChanges }));
-    expect(await screen.findByText('README.md')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Accept changes' })).not.toBeInTheDocument();
+    expect(await screen.findByText('Changed in this run')).toBeInTheDocument();
+    expect(screen.getByText('All unaccepted changes in this review')).toBeInTheDocument();
+    expect(screen.getByTestId('previously-refused-notice')).toHaveTextContent(
+      'Includes previously refused change(s): a.txt. Accepting this review accepts the full diff shown.'
+    );
     first.unmount();
+
+    const supersededMock = vi.fn().mockResolvedValueOnce({
+      workspaceId: WORKSPACE_ID,
+      threadId: THREAD_ID,
+      turnId: TURN_ID,
+      status: 'changed',
+      sourceKind: 'non_git',
+      comparisonScope: 'since_last_accepted',
+      turnAttribution: 'unavailable_prior_turn',
+      unavailableCause: null,
+      collectionId: 'col_fs_3',
+      turnChangedPaths: [],
+      changedPaths: [{ path: 'a.txt', status: 'added', binary: false }],
+      diffSummary: { filesChanged: 1, additions: 1, deletions: 0 },
+      patchPayload: null,
+      review: {
+        reviewId: 'wsr_fs_3',
+        changeSetId: 'wcs_fs_3',
+        artifactId: ARTIFACT_ID,
+        status: 'pending',
+        superseded: true,
+        canDecide: false,
+        previouslyRefused: { paths: [], reviewIds: [] },
+        updatedAt: '2026-12-24T00:00:00.000Z',
+      },
+    });
+    const second = renderPanel(makeClient({ turnChanges: supersededMock }));
+    expect(await screen.findByText('Replaced by a later change')).toBeInTheDocument();
+    expect(screen.getByText(/cannot tell which run made each change below/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Accept changes' })).not.toBeInTheDocument();
+    second.unmount();
 
     const withheld = vi.fn().mockResolvedValue({
       workspaceId: WORKSPACE_ID,
@@ -170,8 +226,11 @@ describe('TurnChangesPanel (#1114)', () => {
       turnId: TURN_ID,
       status: 'unavailable',
       sourceKind: null,
+      comparisonScope: null,
+      turnAttribution: null,
       unavailableCause: 'credential_in_files',
       collectionId: null,
+      turnChangedPaths: [],
       changedPaths: [],
       diffSummary: null,
       patchPayload: null,
