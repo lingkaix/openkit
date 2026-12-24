@@ -362,7 +362,22 @@ describe('the authority of a call', () => {
 
   it('leaves out what does not fit an agent, and what only a person decides', async () => {
     const { workspaceId } = team;
-    const agent = await connect(shared, (await issue(shared, { scope: 'user' })).token);
+    const { token } = await issue(shared, { scope: 'user' });
+    const agent = await connect(shared, token);
+    const openApiReply = await shared.request(
+      '/api/openapi.json',
+      { method: 'GET' },
+      { authorization: `Bearer ${token}` }
+    );
+    expect(openApiReply.status).toBe(200);
+    const openApi = openApiReply.body as {
+      paths: Record<string, Record<string, { operationId?: string }>>;
+    };
+    const published = new Set(
+      Object.values(openApi.paths).flatMap((methods) =>
+        Object.values(methods).map((operation) => operation.operationId)
+      )
+    );
     const eligible = Object.keys(definitions).filter((id) =>
       operationMcpEligible(definitions[id]!)
     );
@@ -371,6 +386,12 @@ describe('the authority of a call', () => {
       const tool = definition.mutating ? agent.call : agent.read;
       const { answer } = await tool(id);
       expect(answer.code, id).toMatch(/^mcp_(secret_returning|streaming|person_only)_operation$/);
+      if (definition.binding !== 'json') {
+        expect(answer.code, id).toBe('mcp_streaming_operation');
+        expect(answer.message, id).toContain('published App API');
+        expect(answer.message, id).not.toContain('Web App');
+        expect(published.has(id), id).toBe(true);
+      }
       expect((await agent.use('openkit_search', { query: id })).texts[0], id).not.toContain(
         `"id":"${id}"`
       );

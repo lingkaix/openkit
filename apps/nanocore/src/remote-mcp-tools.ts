@@ -161,7 +161,7 @@ export function requireOffered({ definition }: OfferedOperation): void {
   if (definition.binding !== 'json')
     throw new OperationError(
       'mcp_streaming_operation',
-      'This operation carries files as a stream, so it is not available over MCP. Use the Web App.',
+      'This operation carries files as a stream, so it is not available over MCP. Use the published App API for this operation.',
       400
     );
   throw new OperationError(
