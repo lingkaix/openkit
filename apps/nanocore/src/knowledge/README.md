@@ -18,6 +18,8 @@ Knowledge Manager runs have a 300-second default budget. Workspace, Server and U
 
 - A page in `knowledgeMaintenance.reviewRequiredPageIds` of the Workspace changes only through an accepted Proposal. Every direct change, also a restore, a reversal and the import of a package, answers `review_required`. The setting is read before the change is made and again just before it is stored. Without the settings of the Workspace nothing changes.
 
+- `user-memory-service.ts` serves personal Memory, including `memory.forget.prepare` and `memory.forget`. The confirmation names the page, the notebook revision and the digest of the page. It does not store the page text. The person reads the exact page from their own notebook under their present right. Confirm refuses when that page is no longer the one that was named. An approval that still holds the old shape, with the page text, is refused; there is no compatibility path.
+
 - `server-knowledge.ts` serves the operations on the notebook of the server, for people who administer the deployment. `server-knowledge-service.ts` reads and changes its files, and `../storage-operations/server-knowledge.ts` keeps the published head, the Proposals and the decisions in the Core database. Maintenance is the same as for a Workspace (`MaintainedNotebook`), but only a person asks for it, because every administrator reads its Thread. `knowledge.retrieval` reads this notebook when the request names it.
 
 ## Verification

@@ -174,23 +174,24 @@ const SuppressionEnvelopeSchema = z.object({
 
 type MemorySuppressionRecord = z.infer<typeof SuppressionEnvelopeSchema>;
 
-const MemoryForgetIntentSchema = z.object({
-  operation: z.literal('memory.forget'),
-  requestId: z.uuid(),
-  ownerScope: z.object({ kind: z.literal('user'), userId: z.string() }),
-  pageId: z.string().min(1),
-  notebookRevision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
-  digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-  content: z.string(),
-  sourceFingerprints: z.array(MemorySourceFingerprintSchema),
-  disclosure: z.object({
-    suppression: z.literal(RETENTION.suppression),
-    git: z.literal(RETENTION.git),
-    source: z.enum([RETENTION.source, SOURCE_RETENTION]),
-    evidence: z.literal(RETENTION.evidence),
-    backup: z.literal(RETENTION.backup),
-  }),
-});
+const MemoryForgetIntentSchema = z
+  .object({
+    operation: z.literal('memory.forget'),
+    requestId: z.uuid(),
+    ownerScope: z.object({ kind: z.literal('user'), userId: z.string() }),
+    pageId: z.string().min(1),
+    notebookRevision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+    digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    sourceFingerprints: z.array(MemorySourceFingerprintSchema),
+    disclosure: z.object({
+      suppression: z.literal(RETENTION.suppression),
+      git: z.literal(RETENTION.git),
+      source: z.enum([RETENTION.source, SOURCE_RETENTION]),
+      evidence: z.literal(RETENTION.evidence),
+      backup: z.literal(RETENTION.backup),
+    }),
+  })
+  .strict();
 
 type MemoryForgetIntent = z.infer<typeof MemoryForgetIntentSchema>;
 
@@ -808,7 +809,6 @@ function parseMemoryForgetIntent(record: GateRecord): MemoryForgetIntent {
     record.serverId !== null ||
     parsed.data.ownerScope.userId !== record.responsibleUserId ||
     parsed.data.requestId !== record.requestId ||
-    sha256Digest(parsed.data.content) !== parsed.data.digest ||
     parsed.data.disclosure.source !==
       (parsed.data.sourceFingerprints.length ? SOURCE_RETENTION : RETENTION.source)
   ) {
@@ -1084,7 +1084,8 @@ export function checkMemoryForgetCommandIntent(dependencies: {
     }
     const files = await loaded.notebook.readContentAsync(loaded.notebookRevision);
     const path = `${intent.pageId}.md`;
-    if (files[path] !== intent.content) {
+    const content = files[path];
+    if (content === undefined || sha256Digest(content) !== intent.digest) {
       throw new PendingRequestCommandError(
         'grant_conflict',
         'The exact Memory target changed after confirmation.',
@@ -1099,7 +1100,7 @@ export function checkMemoryForgetCommandIntent(dependencies: {
       rawSources,
     });
     try {
-      const admitted = admitUserPageSources({ [path]: intent.content }, pointers);
+      const admitted = admitUserPageSources({ [path]: content }, pointers);
       if (
         JSON.stringify(admitted.sourceFingerprints) !== JSON.stringify(intent.sourceFingerprints)
       ) {
@@ -3441,7 +3442,6 @@ export function createUserMemoryOperationImplementations(dependencies: {
           pageId: input.pageId,
           notebookRevision: input.notebookRevision,
           digest: input.digest,
-          content,
           sourceFingerprints,
           disclosure: {
             ...RETENTION,
@@ -3765,7 +3765,8 @@ export function createUserMemoryOperationImplementations(dependencies: {
                   );
                 },
                 computeChanges: async ({ baseFiles }) => {
-                  if (baseFiles[path] !== intent.content) {
+                  const current = baseFiles[path];
+                  if (current === undefined || sha256Digest(current) !== intent.digest) {
                     throw new NotebookError('conflict');
                   }
                   return { [path]: null };
