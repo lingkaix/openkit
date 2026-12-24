@@ -4,7 +4,7 @@ id: rc6_ci_collects_no_coverage
 date: "2026-12-24"
 level: L2
 decider: engineer
-ruling: "ENG-RC6-METRICS-REFERENCE-1224: for rc6 coverage is a reference value and not a release condition; the way by SUP-RC6-COVERAGE-OFF-FALLBACK-1224"
+ruling: "ENG-RC6-METRICS-REFERENCE-1224: for rc6 coverage is a reference value and not a release condition; the way by SUP-RC6-COVERAGE-OFF-FALLBACK-1224 and SUP-RC6-COVERAGE-FALLBACK-USE-1224"
 discussion: "CLEAN-BASE-1222; plan row coverage-quality-record-1224"
 supersedes: none
 ---
@@ -13,7 +13,7 @@ supersedes: none
 
 ## Question
 
-Since the coverage counts the started Core processes, the full CI fails without a failed case: a report of a process that ends is cut off, and a shard cannot write its coverage. The repair is not proved for the merge of all shards in time for 0.2.0-rc.6. For rc6 coverage is a reference value. What does the CI do until the repair is in?
+Since the coverage counts the started Core processes, the full CI fails without a failed case: a report of a process that ends is cut off, and a shard cannot write its coverage. The repair is approved, and no run has proved it for all shards together. For rc6 coverage is a reference value. What does the CI do until the repair is in?
 
 ## Options
 
