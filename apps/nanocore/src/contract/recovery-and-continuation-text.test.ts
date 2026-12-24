@@ -12,9 +12,10 @@ import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 
 /*
- * A recovery that still needs a person is in attention.list until they abandon it
- * (docs/core/work-model.md, recovery choice). Search finds continuation text the caller may read,
- * and not a status note or a private Thread (A-POL-54, A-POL-111).
+ * A retained recovery that still needs a person is in attention.list until they abandon it
+ * (docs/core/work-model.md, recovery choice). The record keeps the Thread, and that Thread
+ * still takes a message. Search finds continuation text the caller may read, and not a status
+ * note or a private Thread (A-POL-54, A-POL-111).
  */
 
 let core: Core;
@@ -29,7 +30,7 @@ afterAll(disposeCores);
 const call = (operation: string, input: object, person = team.owner) =>
   core.call(operation, input, person.session, randomUUID());
 
-async function claimRecovery(): Promise<string> {
+async function claimRecovery(threadId: string): Promise<string> {
   const { dataRoot, workspaceId } = team;
   const packageSnapshotId = 'pkg_recovery';
   const hash = createHash('sha256').update(packageSnapshotId).digest('hex');
@@ -43,7 +44,7 @@ async function claimRecovery(): Promise<string> {
     sandboxId,
     collectionId: `turn-end-${hash}`,
     launchId: allocateEntityId('launch'),
-    threadId: allocateEntityId('th'),
+    threadId,
     turnId: allocateEntityId('tu'),
     packageSnapshotId,
   };
@@ -71,9 +72,16 @@ async function claimRecovery(): Promise<string> {
   return written.value.record.id;
 }
 
-it('shows a recovery that needs a person, and drops it when they abandon it', async () => {
+it('shows a retained recovery, and its Thread stays open until the person abandons it', async () => {
   const { workspaceId, owner, member, outsider } = team;
-  const recordId = await claimRecovery();
+  const thread = ok(
+    await call('thread.create', {
+      workspaceId,
+      name: 'Recovery notes',
+      visibility: 'workspace',
+    })
+  ) as { id: string };
+  const recordId = await claimRecovery(thread.id);
   const list = async (person = owner) =>
     ok(await call('attention.list', { workspaceId }, person)).items as {
       id: string;
@@ -94,21 +102,63 @@ it('shows a recovery that needs a person, and drops it when they abandon it', as
   expect((await list(member)).some((item) => item.id === row!.id)).toBe(true);
   expect((await call('attention.list', { workspaceId }, outsider)).status).toBe(403);
 
+  const retained = (
+    ok(await call('sync.reconciliation-list', { workspaceId })).items as {
+      id: string;
+      stateAfter: string;
+      retentionDecision: string;
+      requiredHumanDecision: string | null;
+      backendHandleSummary: { identity?: { threadId?: string } };
+    }[]
+  ).find((item) => item.id === recordId);
+  expect(retained).toMatchObject({
+    stateAfter: 'requires-human',
+    retentionDecision: 'retain-backend',
+    requiredHumanDecision: 'inspect_recovery',
+  });
+  expect(retained!.backendHandleSummary.identity?.threadId).toBe(thread.id);
+  expect(ok(await call('thread.read', { workspaceId, threadId: thread.id })).id).toBe(thread.id);
+
+  const noteId = randomUUID();
+  expect(
+    ok(
+      await core.call(
+        'thread.message-append',
+        {
+          workspaceId,
+          threadId: thread.id,
+          requestId: noteId,
+          text: 'The notes stay open while recovery waits.',
+        },
+        owner.session,
+        noteId
+      )
+    ).threadId
+  ).toBe(thread.id);
+
   const requestId = randomUUID();
-  ok(
-    await core.call(
-      'sync.recovery-decide',
-      {
-        workspaceId,
-        reconciliationRecordId: recordId,
-        decision: 'abandon',
-        requestId,
-      },
-      owner.session,
-      requestId
-    )
-  );
+  expect(
+    ok(
+      await core.call(
+        'sync.recovery-decide',
+        {
+          workspaceId,
+          reconciliationRecordId: recordId,
+          decision: 'abandon',
+          requestId,
+        },
+        owner.session,
+        requestId
+      )
+    ).reconciliationRecord
+  ).toMatchObject({
+    id: recordId,
+    stateAfter: 'unrecoverable',
+    retentionDecision: 'teardown-backend',
+    requiredHumanDecision: null,
+  });
   expect((await list()).some((item) => item.id === `workspace-recovery:${recordId}`)).toBe(false);
+  expect(ok(await call('thread.read', { workspaceId, threadId: thread.id })).id).toBe(thread.id);
 });
 
 it('finds continuation text of a Turn, and not a status note or a private Thread', async () => {
