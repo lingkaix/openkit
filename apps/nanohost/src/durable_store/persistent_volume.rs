@@ -4657,10 +4657,10 @@ mod tests {
         assert!(!path_exists_nofollow(&association));
 
         // A volume that a Sandbox still has is not removed, whatever generation the command names.
-        let (attached, volume) = stored_association(&store, "storage-attached", "sandbox-works", 4);
+        let (attached, volume) = stored_association(&store, "storage-held", "sandbox-works", 4);
         fs::write(volume.join("work.txt"), b"work").unwrap();
         for generation in [3, 4, 5] {
-            assert_eq!(store.purge("storage-attached", generation)["state"], "retained");
+            assert_eq!(store.purge("storage-held", generation)["state"], "retained");
         }
         assert!(attached.is_dir());
         assert_eq!(fs::read(volume.join("work.txt")).unwrap(), b"work");
