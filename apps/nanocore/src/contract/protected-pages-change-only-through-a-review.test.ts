@@ -2,12 +2,13 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   type Reply,
+  runningCore,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -24,6 +25,11 @@ beforeAll(async () => {
   team = await seedTeam();
   core = await start();
   notebook = openNotebook(() => core, team.workspaceId, team.owner);
+});
+
+// A case that changes the protection starts Core again, and that Core ends with the case.
+beforeEach(async () => {
+  core = await runningCore(core);
 });
 
 afterAll(disposeCores);
