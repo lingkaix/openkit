@@ -444,11 +444,11 @@ describe('Vault Tier 1 storage contracts', () => {
       backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
     });
 
-    // 1. The plan is written while the grant is live. The receipt is judged after that expiry.
+    // 1. Short-lived grant: plan created before expiry, then deadline passes -> receipt refuses.
     const expiringGrantId = allocateEntityId('grant');
     const expiringPlanId = `plan_${randomUUID()}`;
-    const expiryMs = Date.now() + 60 * 60 * 1000;
-    const afterExpiry = new Date(expiryMs + 1000).toISOString();
+    // The plan has to be stored before the limit, also on a slow machine.
+    const expiresAtMs = Date.now() + 3_000;
     await createVaultGrantOffMain(dataRoot, {
       grantId: expiringGrantId,
       vaultReferenceId: referenceId,
@@ -456,7 +456,7 @@ describe('Vault Tier 1 storage contracts', () => {
       workspaceId,
       allowedInjectionPaths: ['gateway-only'],
       lifetime: 'workspace',
-      expiresAt: new Date(expiryMs).toISOString(),
+      expiresAt: new Date(expiresAtMs).toISOString(),
     });
     await createVaultInjectionPlanOffMain(dataRoot, {
       planId: expiringPlanId,
@@ -468,6 +468,8 @@ describe('Vault Tier 1 storage contracts', () => {
       backendCapabilityRequirement: 'gateway',
       now,
     });
+    await new Promise((resolve) => setTimeout(resolve, expiresAtMs - Date.now() + 50));
+
     const lateReceiptId = `receipt_${randomUUID()}`;
     await expect(
       createVaultInjectionReceiptOffMain(dataRoot, {
@@ -476,8 +478,7 @@ describe('Vault Tier 1 storage contracts', () => {
         grantId: expiringGrantId,
         capabilityCallId: allocateEntityId('cap'),
         backendSummary: 'encrypted-file',
-        injectedAt: afterExpiry,
-        now: afterExpiry,
+        injectedAt: new Date().toISOString(),
         revocationStatus: 'active',
       })
     ).rejects.toMatchObject({ code: 'vault_grant_not_active', status: 409 });
