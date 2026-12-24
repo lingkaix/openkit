@@ -20,6 +20,7 @@ import {
   connectAgent,
   issueToken,
 } from '../test-support/outside-agent.js';
+import { dailyBackupIsMade } from '../test-support/outside-host.js';
 import {
   type ContentRead,
   importFile,
@@ -32,19 +33,30 @@ let content: readonly ContentRead[];
 
 beforeAll(async () => {
   team = await seedTeam();
-  const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  const core = await startWithBackup(team.dataRoot);
   content = await writeWorkspaceContent(core, team.workspaceId, team.owner);
   await core.stop();
-});
+}, 60_000);
 
 afterAll(async () => {
   await closeAgents();
   await disposeCores();
 });
 
+/**
+ * Starts Core and waits until the Workspace has its backup of the day, because the Workspace refuses
+ * changes while Core makes it. The copies of the seed have one already, unless the day has changed.
+ */
+async function startWithBackup(dataRoot: string): Promise<Core> {
+  const day = new Date().toISOString().slice(0, 10);
+  const core = await startCore({ dataRoot, mode: 'server' });
+  await dailyBackupIsMade(core, team, day);
+  return core;
+}
+
 /** Starts one case on its own copy of the same deployment. */
 async function openDeployment(): Promise<Core> {
-  return startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+  return startWithBackup(await copyRoot(team.dataRoot));
 }
 
 /** Ends the process as a crash does and starts the same deployment again. */

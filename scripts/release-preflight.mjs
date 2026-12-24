@@ -6,11 +6,15 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkWorkflows } from './check-workflows.mjs';
 import { NANOHOST_TARGETS } from './lib/nanohost-elf.mjs';
-import { isDirectStableTag, parseVersionTag } from './lib/release-version.mjs';
+import {
+  isDirectStableTag,
+  isFreshInstallCandidateTag,
+  parseVersionTag,
+} from './lib/release-version.mjs';
 import { readReleaseNotesInput } from './release-notes.mjs';
 import { canonical, sha as digestHex, noSecrets } from './release-safety.mjs';
 
-export { isDirectStableTag, parseVersionTag };
+export { isDirectStableTag, isFreshInstallCandidateTag, parseVersionTag };
 
 const drizzleScopes = ['app', 'core', 'user', 'workspace'];
 const drizzleRoot = 'apps/nanocore/drizzle';
@@ -203,12 +207,12 @@ export function compatibleTransitionFacts(facts) {
   );
 }
 
-/** The v0.2.0 fresh install names no recovery value and binds no predecessor image. */
+/** v0.2.0 and its candidates install fresh: no recovery value and no bound predecessor image. */
 export function isFreshInstallRelease(tag) {
-  return tag === 'v0.2.0';
+  return tag === 'v0.2.0' || isFreshInstallCandidateTag(tag);
 }
 
-/** Admit the v0.2.0 fresh install separately from compatible updates and historical prerelease resets. */
+/** Admit the fresh install of v0.2.0 separately from compatible updates and historical prerelease resets. */
 export function admittedTransitionFacts(facts, tag) {
   if (isFreshInstallRelease(tag))
     return (

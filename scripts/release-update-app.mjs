@@ -3,6 +3,7 @@
 import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isFreshInstallRelease } from './release-preflight.mjs';
 import { validateReleaseManifest } from './release-record.mjs';
 import { canonical, noSecrets, once, save, sha } from './release-safety.mjs';
 
@@ -67,7 +68,7 @@ export function validateUpdate(target, p, deployment) {
   const m = p.manifest;
   requireFact(m?.schemaVersion === 1, 'unknown release manifest core');
   validateReleaseManifest(m);
-  requireFact(m.tag !== 'v0.2.0', 'fresh Data Root installation required');
+  requireFact(!isFreshInstallRelease(m.tag), 'fresh Data Root installation required');
   requireFact(
     !m.assertions.forwardMigration,
     'forward migration requires the separate manual backup and update procedure'

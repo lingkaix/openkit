@@ -13,6 +13,8 @@ The current workflow policy is:
 
 - On a failed-job rerun, test layer L0-L2 coverage merges and the final aggregate use the newest non-expired artifact from a successful job for each expected input, within the same run and head SHA. If required evidence is not available, use **Re-run all jobs**.
 
+- A tag `v0.2.0-rc.N` publishes a prerelease for a new installation, and it is the only 0.x prerelease that this repository publishes. When its notes are committed, the main run also proves the preflight, the native NanoHost builds, the packaging and the qualification before the tag exists. The publishing jobs stay tag-only. The steps are in [Candidates Of v0.2.0](../../docs/cookbooks/release.md#candidates-of-v020).
+
 > Applies only to prerelease and 1.0-class cycles. Direct stable uses the path above.
 
 - Prerelease tags may reuse each successful exact-SHA candidate shard, retaining its original execution links, reports and coverage blobs from the cited run and attempt. A tag job runs its tests when it lacks admissible evidence for that job.

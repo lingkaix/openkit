@@ -76,6 +76,7 @@ const buildScript = 'NanoHost build script is outside the supported subset';
 const pathSymlink = 'compiled path symlink is outside the supported subset';
 const pathComponent = 'compiled path component is outside the supported subset';
 const compilerObservation = 'compiler-observed publication input unavailable';
+const lockedCrates = 'locked NanoHost crates unavailable';
 /** NUL-separated Git tree rows preserve every exact path byte sequence. */
 function treeRows(output) {
   return output.split('\0').filter(Boolean);
@@ -247,6 +248,13 @@ function nanoHostDepInfo(repoRoot, sourceCommit) {
     for (const key of ['PATH', 'HOME', 'RUSTUP_HOME', 'CARGO_HOME', 'TMPDIR', 'TEMP', 'TMP'])
       if (typeof process.env[key] === 'string') env[key] = process.env[key];
     env.CARGO_TARGET_DIR = posix.join(scratch, 'target');
+    // A bare runner starts with an empty Cargo home. Cargo checks each crate against the lock file.
+    const fetched = spawnSync(
+      'cargo',
+      ['fetch', '--locked', '--manifest-path', 'apps/nanohost/Cargo.toml'],
+      { cwd: tree, env, stdio: ['ignore', 'ignore', 'inherit'], timeout: 300000 }
+    );
+    requireFact(!fetched.error && !fetched.signal && fetched.status === 0, lockedCrates);
     const result = spawnSync(
       'cargo',
       [

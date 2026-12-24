@@ -54,6 +54,7 @@ test('selected retained content is compared in memory and only its digest enters
 /** Synthetic admitted inputs with exact reviewed assessment and public retained-record selector. */
 function params(releaseTag = tag) {
   const prerelease = releaseTag.includes('-');
+  const fresh = releaseTag.startsWith('v0.2.0');
   const manifest = createReleaseManifest({
     repository: 'lingkaix/openkit',
     tag: releaseTag,
@@ -81,11 +82,11 @@ function params(releaseTag = tag) {
     assertions: {
       sourceCommit: sha,
       appDigest: digest,
-      ...(releaseTag === 'v0.2.0' ? {} : { previousAppImageId: previous }),
-      migrationFree: releaseTag !== 'v0.2.0',
+      ...(fresh ? {} : { previousAppImageId: previous }),
+      migrationFree: !fresh,
       configurationCompatible: true,
-      retainedDataCompatible: releaseTag !== 'v0.2.0',
-      ...(releaseTag === 'v0.2.0' ? {} : { recovery: 'previous-image-compatible' }),
+      retainedDataCompatible: !fresh,
+      ...(fresh ? {} : { recovery: 'previous-image-compatible' }),
       provenance: 'synthetic-assessment',
     },
   });
@@ -493,7 +494,7 @@ test('missing target, production and unassessed compatibility refuse before effe
   assert.throws(() => validateUpdate(target, p));
 });
 
-test('the bounded App path admits a compatible stable patch and refuses the fresh-root release', () => {
+test('the bounded App path admits a compatible stable patch and refuses the fresh-root releases', () => {
   assert.doesNotThrow(() => validateUpdate(target, params('v0.2.1'), deployment));
   const mismatched = params('v0.2.1');
   mismatched.expectedCurrentImageId = `sha256:${'f'.repeat(64)}`;
@@ -501,17 +502,19 @@ test('the bounded App path admits a compatible stable patch and refuses the fres
     () => validateUpdate(target, mismatched, deployment),
     /assessment\/current-image mismatch/
   );
-  const fresh = params('v0.2.0');
-  assert.equal(Object.hasOwn(fresh.manifest.assertions, 'recovery'), false);
-  assert.equal(Object.hasOwn(fresh.manifest.assertions, 'previousAppImageId'), false);
-  assert.throws(
-    () => validateUpdate(target, fresh, deployment),
-    (error) => {
-      assert.match(error.message, /fresh Data Root installation required/);
-      assert.equal(error.message.includes('paired predecessor recovery'), false);
-      return true;
-    }
-  );
+  for (const releaseTag of ['v0.2.0', 'v0.2.0-rc.6']) {
+    const fresh = params(releaseTag);
+    assert.equal(Object.hasOwn(fresh.manifest.assertions, 'recovery'), false);
+    assert.equal(Object.hasOwn(fresh.manifest.assertions, 'previousAppImageId'), false);
+    assert.throws(
+      () => validateUpdate(target, fresh, deployment),
+      (error) => {
+        assert.match(error.message, /fresh Data Root installation required/);
+        assert.equal(error.message.includes('paired predecessor recovery'), false);
+        return true;
+      }
+    );
+  }
 });
 
 test('the bounded deployment grant refuses a published forward migration before App effects', async (t) => {

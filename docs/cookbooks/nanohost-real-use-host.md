@@ -1,5 +1,7 @@
 # NanoHost Real-Use Host
 
+`a1` is a production host now. Do not run this fixture on it. The commands below still name that host and stay here until the fixture has another one.
+
 Use this workflow before a real NanoHost acceptance attempt on the configured lowercase `a1` SSH target. It prepares only the admitted Node projection, observes the checksum-verified bundled capability profile, observes existing NanoHost readiness, and cleans the attempt. It does not create a sandbox, run a worker Turn, or cause the faults under [Check Recovery From Host Faults](#check-recovery-from-host-faults).
 
 The schema-version-2 profile requires executable regular non-symlink `/usr/bin/slirp4netns` and a usable resolver, without pinning a package version or digest. Provisioning does not install or upgrade that OS package; a missing executable or unmet capability blocks assertion and installation. Unavailable inspection fails closed as `cannot-check`. Ordinary bring-up remains prohibited until the manifest passes and a dedicated controlled NanoHost noninterference gate proves that start and stop leave the system Docker bridge, canonical nftables structure, business-container attachments, and build egress unchanged.

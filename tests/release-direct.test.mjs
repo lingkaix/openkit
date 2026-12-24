@@ -21,8 +21,15 @@ const sha = 'a'.repeat(40);
 const now = Date.parse('2026-11-20T10:00:00Z');
 const digest = (value) => `sha256:${value.repeat(64)}`;
 
-test('stock selection admits stable 0.x and reserves prereleases for major cycles', () => {
-  const notes = ['v0.1.1-rc.1', 'v0.2.0-rc.1', tag];
+test('stock selection admits stable 0.x, candidates of v0.2.0 and prereleases of major cycles', () => {
+  const candidate = 'v0.2.0-rc.6';
+  assert.equal(selectTag({ repository, notes: ['v0.1.1-rc.1', candidate], tags: [] }), candidate);
+  assert.equal(selectTag({ repository, notes: [candidate], tags: [candidate] }), '');
+  assert.throws(
+    () => selectTag({ repository, notes: [candidate, 'v0.2.0-rc.7'], tags: [] }),
+    /ambiguous/
+  );
+  const notes = ['v0.1.1-rc.1', 'v0.2.0-beta.1', 'v0.2.0-rc.0', 'v0.2.1-rc.1', 'v0.3.0-rc.1', tag];
   assert.equal(selectTag({ repository, notes, tags: [] }), tag);
   for (const explicit of notes.slice(0, -1))
     assert.throws(() => selectTag({ repository, notes, tags: [], explicit }), /unused notes/);
