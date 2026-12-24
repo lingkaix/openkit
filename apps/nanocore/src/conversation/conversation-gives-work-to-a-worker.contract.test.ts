@@ -5,8 +5,10 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, startCore, stopCores } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  accepted,
   completeTurn,
   endOfTask,
   eventually,
@@ -201,6 +203,52 @@ describe('a new Task', () => {
     const reply = await submit({ input: 'Tell everybody.', fileHandoffConfirmed: true });
     expect(reply.status).toBe(202);
     expect((await workOf(core, host, reply.body)).end.status).toBe('completed');
+  });
+
+  it('A-POL-53: takes an Artifact of a restricted Thread only to where the same people read', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { call, submit, targets } = await writer(core, 'workspace');
+    const { workspaceId, owner } = seed.team;
+    host.worker = async (turn) => {
+      await turn.start();
+      accepted(
+        await turn.tool('openkit-work', 'work_artifact_submit', {
+          requestId: randomUUID(),
+          path: `/openkit/sessions/${turn.lineage.launchId}/outputs/report.md`,
+          kind: 'report',
+          title: 'Report',
+          mediaType: 'text/markdown',
+        })
+      );
+      accepted(await turn.finish());
+    };
+    const { body } = await submit({ input: 'Write a report.' });
+    expect((await workOf(core, host, body)).end.status).toBe('completed');
+    host.worker = completeTurn;
+    const source = body.receivingThreadId;
+    const shown = ok(await call('thread.items', { threadId: source })).items;
+    const { artifactId } = shown.find(
+      ({ type }: { type: string }) => type === 'artifact-reference'
+    );
+    const message = { input: 'Go on.', artifactRefs: [{ artifactId, artifactVersion: 1 }] };
+    const open = await submit(message);
+    expect(open.status).toBe(202);
+    await workOf(core, host, open.body);
+
+    const actions = ['thread.read', 'turn.run'];
+    await restrictThread(core, workspaceId, owner, { target: source, readers: [owner], actions });
+    const turns = host.turns.length;
+    expect(await submit(message)).toMatchObject({
+      status: 409,
+      body: { code: 'private_artifact' },
+    });
+    expect(host.turns).toHaveLength(turns);
+    const { targetRef } = (await targets(source)).find(
+      ({ kind }: { kind: string }) => kind === 'running-worker'
+    );
+    expect(await submit({ ...message, threadId: source, targetRef })).toMatchObject({
+      status: 202,
+    });
   });
 
   it('shows the Artifacts that the person points to', async () => {
