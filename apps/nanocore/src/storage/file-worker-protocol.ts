@@ -784,7 +784,6 @@ export interface FileWorkerNotebookListPage {
   readonly content: string;
   readonly contentDigest: string;
   readonly updatedAt: string | null;
-  readonly parentId: string | null;
   /** The work that the page came from. It decides who may see the page and is never shown. */
   readonly origins: WorkSources;
 }

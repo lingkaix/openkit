@@ -521,26 +521,18 @@ export function createWorkspaceOperations(
     };
   };
 
-  const eligibleOfferAsync = async (
+  /** The pending offer of a code in the loaded snapshots, for a person who may take it. */
+  const findEligibleOffer = (
     codeDigest: string,
     userId: string,
     workspaceId?: string
-  ): Promise<WorkspaceInvitation> => {
+  ): WorkspaceInvitation => {
     const offer = findLoadedInvitationByCodeDigest(dataRoot, codeDigest, workspaceId);
     if (
       offer?.effectiveStatus !== 'pending' ||
-      (offer.inviteeUserId !== null && offer.inviteeUserId !== userId) ||
-      !inviterCanManage(dataRoot, offer)
-    ) {
+      (offer.inviteeUserId !== null && offer.inviteeUserId !== userId)
+    )
       throw accessDenied();
-    }
-    const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-      kind: 'registry',
-      workspaceId: offer.workspaceId,
-    });
-    if (reg.kind !== 'registry' || !reg.record || reg.record.lifecycleState !== 'active') {
-      throw accessDenied();
-    }
     return offer;
   };
 
@@ -1155,10 +1147,17 @@ export function createWorkspaceOperations(
         const actor = publicOperationActor(context);
         const { userId } = actor;
         const codeDigest = hashWorkspaceInvitationCode(value.code);
-        const offer = await withWorkerWorkspaceMembership(owner, { mode: 'all', codeDigest }, () =>
-          eligibleOfferAsync(codeDigest, userId)
+        const { workspaceId, inviterUserId } = await withWorkerWorkspaceMembership(
+          owner,
+          { mode: 'all', codeDigest },
+          () => findEligibleOffer(codeDigest, userId)
         );
-        const { workspaceId } = offer;
+        const registry = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+          kind: 'registry',
+          workspaceId,
+        });
+        if (registry.kind !== 'registry' || registry.record?.lifecycleState !== 'active')
+          throw accessDenied();
         const target = await workspaceTarget(dataRoot, workspaceId, {
           access: 'read',
           signal: context.signal,
@@ -1183,10 +1182,19 @@ export function createWorkspaceOperations(
         await context.recheckAdmission?.();
         return await withWorkerWorkspaceMembership(
           owner,
-          { mode: 'workspace', workspaceId, actor, codeDigest, memberUserIds: [userId] },
+          {
+            mode: 'workspace',
+            workspaceId,
+            actor,
+            codeDigest,
+            memberUserIds: [userId, inviterUserId],
+            extraUserIds: [inviterUserId],
+            includeAdminTokensForUserIds: [inviterUserId],
+          },
           async () => {
             if (!context.isCurrentUserAuthorized?.()) throw accessDenied();
-            const currentOffer = await eligibleOfferAsync(codeDigest, userId, workspaceId);
+            const currentOffer = findEligibleOffer(codeDigest, userId, workspaceId);
+            if (!inviterCanManage(dataRoot, currentOffer)) throw accessDenied();
             const inviter = await lookupCanonicalUserOffMain(dataRoot, {
               targetUserId: currentOffer.inviterUserId,
             });

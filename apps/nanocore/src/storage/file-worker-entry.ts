@@ -1002,15 +1002,12 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           parsed.ok && typeof parsed.document.frontmatter.updated_at === 'string'
             ? parsed.document.frontmatter.updated_at
             : null;
-        const slash = id.lastIndexOf('/');
-        const parentId = slash >= 0 ? id.slice(0, slash) : null;
         pages.push({
           id,
           path,
           content,
           contentDigest: pageDigest(content),
           updatedAt,
-          parentId,
           origins: origins.get(path) as WorkSources,
         });
       }
