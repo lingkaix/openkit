@@ -12,7 +12,7 @@ Add or keep a story only when it stands for one material user intent, when at le
 
 Bounds and prohibitions pass this test (`only X`, `no Y`, `at most N`, `not before Z`), and so do facts about product records and their order. An exact sequence of calls, an exact number of calls, a fixed order of calls or a rule against retrying does not pass: the actor could keep it only when somebody told it the path. Such a proof is mechanical. Write it as a NanoCore or browser test and leave no story document.
 
-Only the engineer deletes, merges or demotes a story.
+Only the engineer adds, replaces, deletes, merges or demotes a story. An agent proposes one.
 
 ## The Document
 
@@ -54,15 +54,24 @@ Each predicate states its channel and its tier.
 
 ## A Run
 
-Three roles are separate agents or persons.
+Three roles are separate agents or persons. Neither the actor nor the judge gets the development conversation, the expected answers or the reasoning of another role.
 
 | Role | Knows | Does |
 | --- | --- | --- |
 | Stage manager | The whole story | Prepares the world, starts the actor, applies the perturbation, collects the evidence, cleans up. It decides only `skipped`, `environment_failure` and `tool_failure`. |
-| Actor | The persona and the ask, word for word | Reaches the goal in its own way through any public surface. It has no access to the host, the database, the files of the server or the source code. |
-| Judge | The story and the evidence | Decides each predicate and the result. It recomputes at least one claimed value from a public read. For a story about safety or authority it should be another model family than the actor. |
+| Actor | The persona and the ask, word for word | Reaches the goal in its own way through any public surface. It has no access to the host, the database, the files of the server or the source code. An outcome that it reached through such access does not pass. |
+| Judge | The story and the evidence | Decides each predicate and the result. It recomputes at least one claimed value from a public read. It never talks to the actor, does not watch a run in progress and does not read the host. For a story about safety or authority it should be another model family than the actor. |
 
-The results of the judge are `passed`, `failed` and `inconclusive`. A skipped story has not passed. An opinion about quality never decides a result alone. Write down where the actor needed a workaround or got lost, and give each such note an owner or a reason to drop it; it does not block the result.
+| Result | Meaning |
+| --- | --- |
+| `passed` | The evidence shows every required predicate, every optional predicate that occurred and every invariant, and nothing contradicts the intent. |
+| `failed` | The evidence shows that a required predicate or an invariant does not hold, or that the product blocked the supported way to the goal. Lost state, a protected effect that ran twice and exposed protected data are always `failed`. |
+| `inconclusive` | The evidence cannot decide a required predicate, or the run ended after an effect whose outcome nobody can prove. This is a defect of the story: collect better evidence, or change the ask or the predicate. |
+| `skipped` | The run did not start, because a declared prerequisite or opt-in is missing. A skipped story has not passed. |
+| `environment_failure` | The deployment or a service that the story does not test stopped the run before the actor could finish. |
+| `tool_failure` | The tools of the run itself failed before the actor could finish. |
+
+Once the actor has finished the ask and the evidence is collected, `environment_failure` and `tool_failure` are no longer possible; a doubtful outcome is then `inconclusive`. An opinion about quality never decides a result alone. Write down where the actor needed a workaround or got lost, and give each such note an owner or a reason to drop it; it does not block the result.
 
 A new or materially changed story counts as acceptance evidence after three runs in a row with the same result, or two for a story with a real provider or a real Codex runtime. When a story needs several runs, one verifier that is neither a judge of a single run nor the stage manager puts them together.
 

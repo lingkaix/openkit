@@ -147,11 +147,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": ["A-EVO-22", "A-EVO-23", "A-EVO-28", "A-FLT-57"],
+        "traces": ["A-EVO-22", "A-EVO-23", "A-FLT-57"],
         "premises": [],
         "status": "active"
       },
-      "anchors": ["A-EVO-22", "A-EVO-23", "A-EVO-28", "A-FLT-57"],
+      "anchors": ["A-EVO-22", "A-EVO-23", "A-FLT-57"],
       "source": "tests/stories/persistent-deployment-prerelease-update.story.md"
     },
     {
@@ -189,11 +189,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [],
+        "traces": ["A-DOC-15"],
         "premises": [],
         "status": "active"
       },
-      "anchors": ["unresolved:docs/core/evidence.md", "unresolved:docs/core/vault.md"],
+      "anchors": ["A-DOC-15", "unresolved:docs/core/evidence.md"],
       "source": "tests/stories/review-diagnostics-and-health.story.md"
     },
     {
@@ -213,6 +213,12 @@
   ],
   "targets": [
     {
+      "id": "A-DOC-15",
+      "kind": "promise",
+      "source": "docs/core/doctrine.md",
+      "projection": true
+    },
+    {
       "id": "A-EVO-22",
       "kind": "promise",
       "source": "docs/core/contract-evolution.md",
@@ -220,12 +226,6 @@
     },
     {
       "id": "A-EVO-23",
-      "kind": "promise",
-      "source": "docs/core/contract-evolution.md",
-      "projection": true
-    },
-    {
-      "id": "A-EVO-28",
       "kind": "promise",
       "source": "docs/core/contract-evolution.md",
       "projection": true
@@ -5170,12 +5170,6 @@
     },
     {
       "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/vault.md",
-      "story": "review-diagnostics-and-health",
-      "source": "tests/stories/review-diagnostics-and-health.story.md"
-    },
-    {
-      "kind": "unresolved-citation",
       "id": "unresolved:docs/core/work-model.md",
       "story": "goal-completion-with-plan-approval",
       "source": "tests/stories/goal-completion-with-plan-approval.story.md"
@@ -5191,11 +5185,6 @@
       "kind": "story-without-anchor",
       "id": "first-install-from-release-assets",
       "source": "tests/stories/first-install-from-release-assets.story.md"
-    },
-    {
-      "kind": "story-without-anchor",
-      "id": "review-diagnostics-and-health",
-      "source": "tests/stories/review-diagnostics-and-health.story.md"
     },
     {
       "kind": "story-without-anchor",

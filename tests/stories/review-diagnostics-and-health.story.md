@@ -14,8 +14,8 @@ timeout_seconds: 600
 requires_real_provider: false
 requires_real_codex: false
 anchors:
+  - A-DOC-15
   - unresolved:docs/core/evidence.md
-  - unresolved:docs/core/vault.md
 ---
 
 ## Intent

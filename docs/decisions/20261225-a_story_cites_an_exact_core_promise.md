@@ -36,7 +36,7 @@ A story cites a promise by its ID, for example `A-PRT-58`. The check reads the p
 ## Effects
 
 - `scripts/lib/truth-targets.mjs`, `scripts/lib/truth-model.mjs` and `scripts/lib/story-metadata.mjs` accept a stated promise. `tests/truth-framework.test.mjs` has an accepted, a missing and a merely mentioned one.
-- `tests/stories/README.md` is the home of the rules for admission, roles, predicates, results, repeated runs and evidence. The archived story acceptance specification has no remaining rule for them. Its list of ten stories is history; the directory holds the stories.
+- `tests/stories/README.md` is the home of the rules for admission, roles, predicates, results, repeated runs and evidence. Three accepted rules of the archived story acceptance specification were never built (issue #754, closed) and are not in the guide: four numbers about friction for each story revision, a kept sample of the evidence of passed runs, and a telemetry collector for each run. They stay open until the engineer retires them or they are built. No other rule of it remains. Its list of ten stories is history; the directory holds the stories.
 - The front matter of the 13 stories cites promises, contract members and open gaps, and no archived document.
 
 ## Reasoning

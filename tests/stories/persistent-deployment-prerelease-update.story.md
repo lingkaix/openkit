@@ -16,7 +16,6 @@ requires_real_codex: false
 anchors:
   - A-EVO-22
   - A-EVO-23
-  - A-EVO-28
   - A-FLT-57
 ---
 
