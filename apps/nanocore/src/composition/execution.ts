@@ -50,6 +50,7 @@ import { concludeInstruction } from '../runtime/turn-steer-obligations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
 import { readTakenContext } from '../runtime/worker-context-record.js';
+import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import { createWorkerLogin } from '../runtime/worker-login.js';
@@ -106,6 +107,8 @@ export interface ExecutionCoreModule extends CoreModule {
   readonly readTurnFacts: ReadTurnExecutionFacts;
   /** Runs admitted Worker Turns. */
   readonly turnExecution: TurnExecution;
+  /** The control channel of live Worker runs: their credential coordinates and session snapshots. */
+  readonly workerControlGateway: WorkerControlGateway;
   /** Stops the Workers that got a withdrawn credential. */
   readonly stopWorkersOf: StopWorkersOf;
   /** Gives a running Worker a newer version of a secret in the file that it has. */
@@ -926,6 +929,7 @@ export function createExecutionModule(
     readTurnFacts,
     capturedCall: workerTools.capturedCall,
     turnExecution: turnRunner.turnExecution,
+    workerControlGateway: workerHarnessBroker.gateway,
     selfAuthenticatedRoutes: (app) => {
       workerHarnessBroker.mountRoutes(app);
       workerTools.mountRoutes(app);

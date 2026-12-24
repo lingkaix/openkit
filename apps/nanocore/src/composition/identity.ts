@@ -10,8 +10,17 @@ import { OperationError } from '../operation-error.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
+/** Live owners of Worker runs and NanoHost transport Tokens, joined here from their modules. */
+type CredentialRunOwners = Omit<
+  Parameters<typeof createCredentialOperationImplementations>[0],
+  'coreDb' | 'mode' | 'communicationCredentials'
+>;
+
 /** Identity: people, sessions and access tokens. */
-export function createIdentityModule({ dataRoot, mode }: CoreServices): CoreModule {
+export function createIdentityModule(
+  { dataRoot, mode }: CoreServices,
+  credentialRunOwners: CredentialRunOwners = {}
+): CoreModule {
   return {
     owner: 'Identity',
     operations: {
@@ -19,6 +28,7 @@ export function createIdentityModule({ dataRoot, mode }: CoreServices): CoreModu
         coreDb: { dataRoot },
         mode,
         communicationCredentials: createCommunicationCredentials(dataRoot),
+        ...credentialRunOwners,
       }),
       'user.lookup': async (input) => {
         const user = await lookupCanonicalUserOffMain(dataRoot, input.selector);

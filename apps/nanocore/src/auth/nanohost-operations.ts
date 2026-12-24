@@ -101,6 +101,100 @@ async function recordNanoHostTransportLifecycleAuditEvent(
   });
 }
 
+/**
+ * Production credential.revoke handoff for one NanoHost transport Token.
+ *
+ * The Token is revoked in the deciding Native stage with the admission recheck ordered immediately
+ * before submission. Process authority is fenced when the outcome is unknown, and always before the
+ * answer: a revoked Token admits no new session, and its live ones close. The lifecycle Audit event
+ * is the last write, so a person who reads a success finds every effect of it.
+ */
+export async function revokeAdmittedNanoHostInboundCredential(
+  input: {
+    readonly coreDb: Pick<CoreDb, 'dataRoot'> | undefined;
+    readonly storage: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
+    readonly sessionAuthority?: NanoHostTransportSessionAuthority;
+  },
+  tokenId: string,
+  context: AdmittedOperationContext
+): Promise<void> {
+  const { coreDb, storage, sessionAuthority } = input;
+  if (!coreDb || storage.state !== 'ready' || !sessionAuthority)
+    return failure(
+      'NanoHost transport administration is unavailable.',
+      'nanohost_transport_storage_unavailable',
+      503
+    );
+
+  const selected = storage.value;
+  const dataRoot = selected.dataRoot ?? coreDb.dataRoot;
+  const actor = nanoHostTransportAdminFacts(publicOperationActor(context));
+  let prior: NanoHostTransportTokenRecord | null;
+  try {
+    prior = await getNanoHostTransportTokenOffMain(dataRoot, tokenId);
+  } catch {
+    return failure(
+      'NanoHost transport administration is unavailable.',
+      'nanohost_transport_storage_unavailable',
+      503
+    );
+  }
+  if (!prior)
+    return failure(
+      'NanoHost transport token not found.',
+      'nanohost_transport_token_not_found',
+      404
+    );
+
+  const fence = () =>
+    fenceNanoHostTransportAuthority(
+      selected,
+      sessionAuthority,
+      prior.ownerNanoHostIdentityId,
+      new Date().toISOString()
+    );
+  let record: NanoHostTransportTokenRecord | null;
+  try {
+    record = await revokeNanoHostTransportTokenRecord(
+      { dataRoot },
+      tokenId,
+      {},
+      actor,
+      context.recheckAdmission
+    );
+  } catch (error) {
+    if (nanoHostTransportCommitState(error) === 'unknown') {
+      try {
+        await fence();
+      } catch {
+        // Process fencing ran first. Preserve the original Native acknowledgement uncertainty.
+      }
+    }
+    throw error;
+  }
+  if (
+    !record ||
+    record.tokenId !== prior.tokenId ||
+    record.ownerNanoHostIdentityId !== prior.ownerNanoHostIdentityId ||
+    record.deploymentId !== prior.deploymentId ||
+    record.predecessorTokenId !== prior.predecessorTokenId ||
+    record.status !== 'revoked'
+  )
+    return failure(
+      'NanoHost transport administration requires recovery.',
+      'nanohost_transport_storage_unavailable',
+      503
+    );
+
+  await fence();
+  await recordNanoHostTransportLifecycleAuditEvent(
+    { dataRoot },
+    'nanohost.transport.revoke',
+    record,
+    actor.userId
+  );
+}
+
 /** Exact native NanoHost handler signatures; facts remain in the browser-safe family table. */
 type NanoHostImplementations = FamilyImplementations<typeof NANOHOST_OPERATION_DEFINITIONS>;
 

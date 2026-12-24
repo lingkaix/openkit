@@ -1,6 +1,11 @@
 import { createActionCalls, isActionApproval } from '../action-calls.js';
+import { revokeAdmittedNanoHostInboundCredential } from '../auth/nanohost-operations.js';
+import { listNanoHostTransportTokensOffMain } from '../auth/nanohost-transport-native.js';
+import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { createTurnAdmission } from '../runtime/turn-admission.js';
 import type { SteerDeliveries } from '../runtime/turn-steer.js';
+import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createAgentsModule } from './agents.js';
 import { createAppUpdateModule } from './app-update.js';
 import { createAssistantModule } from './assistant.js';
@@ -56,7 +61,52 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     () => [...steerDeliveries.keys()]
   );
   const owners: readonly CoreModule[] = [
-    createIdentityModule(services),
+    createIdentityModule(services, {
+      workerControlGateway: execution.workerControlGateway,
+      store: {
+        // A Turn whose Workspace or record is gone answers as unknown; the run then reads open and
+        // its revocation interrupts, which a Turn that ended first tolerates.
+        getTurnById: async ({ workspaceId, turnId }) => {
+          try {
+            const turn = await getTurnMetadata(
+              {
+                ...workspaceHistory(services.dataRoot, workspaceId, CORE_CALLER),
+                signal: services.shutdown,
+              },
+              turnId
+            );
+            return { status: turn.status };
+          } catch (error) {
+            if (error instanceof StoreRecordNotFoundError) return null;
+            throw error;
+          }
+        },
+      },
+      interruptWorkerTurn: (input, context) =>
+        admission.interrupt(
+          {
+            workspaceId: input.workspaceId,
+            threadId: input.threadId,
+            turnId: input.turnId,
+            requestId: input.requestId,
+          },
+          context
+        ),
+      // A failed read reaches the inventory as its typed failure: a partial list that reads
+      // complete would hide every Host Token behind the same answer as a deployment with none.
+      listNanoHostTransportTokens: (signal) =>
+        listNanoHostTransportTokensOffMain(services.dataRoot, { signal }),
+      revokeNanoHostTransportToken: (tokenId, context) =>
+        revokeAdmittedNanoHostInboundCredential(
+          {
+            coreDb: { dataRoot: services.dataRoot },
+            storage: hosts.nativeStorage,
+            sessionAuthority: hosts.sessionAuthority,
+          },
+          tokenId,
+          context
+        ),
+    }),
     createWorkspaceModule(services),
     createPolicyModule(services),
     gateway,
