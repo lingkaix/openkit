@@ -1,7 +1,8 @@
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import type { WorkSources } from '../runtime/source-lineage-read.js';
-import type { KnowledgeNotebook } from './notebook.js';
+import type { KnowledgeNotebook, PageChange, PageHistories } from './notebook.js';
 import { pageScopeOf } from './notebook-edit.js';
+import { NotebookError } from './notebook-error.js';
 import { pageDigest } from './notebook-validation.js';
 import {
   attributedNotebookPageBytes,
@@ -20,8 +21,9 @@ import { decodeSourcePointer } from './source-pointers.js';
  * by following every step. A page names the exact text that it cites, so the text of that time
  * counts, and not what the cited page says today.
  *
- * A Proposal can name more than the text of its page does. That belongs to exactly this text, also
- * after later changes of other pages, and when somebody brings the text back.
+ * A Proposal can name more than the text of its page does. That stays with the page through every
+ * later change, because no reader of the page sees it and could drop it on purpose. It ends with the
+ * removal of the page. A text that somebody brings back has what it had in its own time.
  */
 
 /** One page or Source, before and after a change. Null means that it does not exist there. */
@@ -31,6 +33,13 @@ export interface ChangedText {
   readonly after: WorkSources | null;
 }
 
+/** What a comparison found. */
+export interface NotebookChange {
+  readonly texts: readonly ChangedText[];
+  /** What is named beside the texts. */
+  readonly named: WorkSources;
+}
+
 /** Two states of the same notebook to compare. */
 export interface NotebookComparison {
   /** Null compares with nothing, so that every page of the later state counts as new. */
@@ -38,7 +47,7 @@ export interface NotebookComparison {
   readonly after: string;
   /** The texts that an edit puts in place of the ones in `after`. It removes those that are null. */
   readonly edit?: Readonly<Record<string, string | null>> | undefined;
-  /** What the edit names beside its texts, for all of them, while no Proposal is stored yet. */
+  /** What a Proposal names beside its texts. It counts also when no text is left or none changes. */
   readonly references?: readonly string[] | undefined;
   /** Without them, every page and Source counts that is not the same in both states. */
   readonly paths?: readonly string[] | undefined;
@@ -88,14 +97,14 @@ export async function readNotebookOrigins(
   notebook: KnowledgeNotebook,
   { knowledgeBaseId, ownerScope, scopeSchemaText }: NotebookIdentity,
   comparisons: readonly NotebookComparison[]
-): Promise<readonly (readonly ChangedText[])[]> {
+): Promise<readonly NotebookChange[]> {
   const pageScopeId = pageScopeOf(ownerScope, knowledgeBaseId);
   const parsedSchema = parseScopeKnowledgeSchema(scopeSchemaText);
   const states = new Map<string, Promise<State>>();
   const texts = new Map<string, string>();
   const steps = new Map<string, Promise<Step>>();
   const revisions = new Map<string, Promise<readonly string[]>>();
-  const proposed = new Map<string, Set<string>>();
+  const histories = new Map<string, Promise<PageHistories>>();
   /** A text of one page. Who admitted it is written in the text and makes no other text of it. */
   const textKey = (path: string, content: string) => {
     try {
@@ -105,11 +114,41 @@ export async function readNotebookOrigins(
     }
   };
   const compared = new Set(comparisons.flatMap(({ before, after }) => [before ?? after, after]));
-  for (const text of await notebook.proposedTextsAsync([...compared])) {
-    const key = textKey(text.path, text.content);
-    const names = proposed.get(key) ?? new Set();
-    for (const reference of text.sourceReferences) names.add(reference);
-    proposed.set(key, names);
+  const proposals = await notebook.proposalSourcesAsync([...compared]);
+
+  /** The changes of a page up to a revision. The history of a compared revision has every earlier one. */
+  async function changesOf({ state, path }: Place): Promise<readonly PageChange[]> {
+    for (const revision of new Set([state.revision, ...compared])) {
+      if (!compared.has(revision)) continue;
+      const read = histories.get(revision) ?? notebook.pageHistoriesAsync(revision, proposals);
+      histories.set(revision, read);
+      const { pages, revisions } = await read;
+      const changes = pages.get(path) ?? [];
+      if (revision === state.revision) return changes;
+      const start = revisions.indexOf(state.revision);
+      if (start < 0) continue;
+      const earlier = new Set(revisions.slice(start));
+      return changes.filter((change) => earlier.has(change.revision));
+    }
+    throw new NotebookError('recovery_required');
+  }
+
+  /** What Proposals named for this page since it was made, following each text to its own time. */
+  async function namedBeside(place: Place, content: string): Promise<readonly string[]> {
+    if (proposals.size === 0) return [];
+    const { path } = place;
+    const changes = await changesOf(place);
+    const keys = changes.map((change) => change.content !== null && textKey(path, change.content));
+    const names = new Set<string>();
+    let index = keys.indexOf(textKey(path, content));
+    // A text that an edit makes comes after everything that is stored.
+    if (index < 0) index = 0;
+    while (keys[index]) {
+      for (const name of proposals.get(changes[index]?.revision ?? '') ?? []) names.add(name);
+      const earlier = keys.indexOf(keys[index] as string, index + 1);
+      index = earlier < 0 ? index + 1 : earlier;
+    }
+    return [...names];
   }
 
   function stateOf(revision: string): Promise<State> {
@@ -190,8 +229,7 @@ export async function readNotebookOrigins(
     if (!path.startsWith('@sources/')) {
       const { document } = parseOkfDocument({ path, content });
       const named = (document && stringListFrontmatterField(document, 'source_refs')) ?? [];
-      const beside = proposed.size > 0 ? proposed.get(textKey(path, content)) : undefined;
-      return follow(state, beside ? [...new Set([...named, ...beside])] : named);
+      return follow(state, [...new Set([...named, ...(await namedBeside(place, content))])]);
     }
     const id = path.slice('@sources/'.length, -'.md'.length);
     const owner = { ownerScope, knowledgeBaseId, scopeSchemaText, parsedSchema };
@@ -217,16 +255,15 @@ export async function readNotebookOrigins(
     return step;
   }
 
-  /** Follows every citation from one text, and from what is named beside it. */
-  async function originsAt(place: Place, beside?: Step): Promise<WorkSources | null> {
-    if ((await textAt(place)) === null) return null;
+  /** Follows every citation from here. */
+  async function originsOf(first: Step): Promise<WorkSources> {
     const origins = {
       threadIds: new Set<string>(),
       turnIds: new Set<string>(),
       itemIds: new Set<string>(),
     };
     // A set visits what is added during the visit, and each step only once.
-    const visited = new Set([await stepOf(place), ...(beside ? [beside] : [])]);
+    const visited = new Set([first]);
     for (const step of visited) {
       for (const kind of ['threadIds', 'turnIds', 'itemIds'] as const)
         for (const id of step[kind]) origins[kind].add(id);
@@ -239,7 +276,10 @@ export async function readNotebookOrigins(
     };
   }
 
-  const answers: (readonly ChangedText[])[] = [];
+  const originsAt = async (place: Place) =>
+    (await textAt(place)) === null ? null : originsOf(await stepOf(place));
+
+  const answers: NotebookChange[] = [];
   for (const [index, comparison] of comparisons.entries()) {
     const before = comparison.before === null ? null : await stateOf(comparison.before);
     const stored = await stateOf(comparison.after);
@@ -252,15 +292,15 @@ export async function readNotebookOrigins(
       );
     if (before) await load(before, paths);
     await load(after, paths);
-    const beside = await follow(after, comparison.references ?? []);
     const changed: ChangedText[] = [];
     for (const path of [...paths].sort())
       changed.push({
         path,
         before: before && (await originsAt({ state: before, path })),
-        after: await originsAt({ state: after, path }, beside),
+        after: await originsAt({ state: after, path }),
       });
-    answers.push(changed);
+    const named = await originsOf(await follow(after, comparison.references ?? []));
+    answers.push({ texts: changed, named });
   }
   return answers;
 }

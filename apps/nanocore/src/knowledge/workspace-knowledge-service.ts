@@ -82,6 +82,7 @@ import {
   assertPublishable,
   assertVisible,
   compareForReader,
+  comparisonOfProposal,
   mayRead,
   type NotebookView,
   pageUnavailable,
@@ -1868,9 +1869,11 @@ export function createKnowledgeOperationImplementations(dependencies: {
         });
         const compared = await compareForReader(
           viewOf(dataRoot, loaded, context),
-          history.revisions.map(({ parentRevision, revision }) => ({
+          history.revisions.map(({ metadata, parentRevision, revision }) => ({
             before: parentRevision,
             after: revision,
+            // The summary of a Proposal tells what it names, also when it changed no text.
+            references: metadata.authority.kind === 'proposal' ? metadata.sourceReferences : [],
           }))
         );
         const revisions = history.revisions.map(({ metadata, parentRevision, revision }, index) => {
@@ -2379,20 +2382,23 @@ export function createKnowledgeOperationImplementations(dependencies: {
           { workspaceId: input.workspaceId, proposalId: input.proposalId, caller: context.caller },
           { signal: context.signal }
         );
-        if (!row.proposalState || !row.head) {
-          throw new OperationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            'Proposal preview access denied.',
-            WORKSPACE_ACCESS_DENIED.status
-          );
-        }
+        if (!row.proposalState || !row.head) throw pageUnavailable();
         const { proposal, reviews } = row.proposalState;
         const workspaceRoot = workspaceRootPath(dataRoot, input.workspaceId);
-        // Verify immutable Proposal document bytes match stored content digest.
-        await readVerifiedContentFileAsync(workspaceRoot, proposal.documentContent, context.signal);
-
-        const latest = reviews.at(-1);
-        const isAccepted = latest?.decision === 'accepted';
+        // The document holds what it names, and its bytes must be the stored ones.
+        const document = await readVerifiedContentFileAsync(
+          workspaceRoot,
+          proposal.documentContent,
+          context.signal
+        );
+        const loaded = await loadNotebookForHead(workspaceRoot, row.head, context.signal);
+        // Nothing else tells of the Proposal before this check, also not that its base is old.
+        const comparison = comparisonOfProposal(
+          proposal,
+          parseKnowledgeProposalDocumentMetadata(document)
+        );
+        await assertVisible(viewOf(dataRoot, loaded, context), comparison);
+        const isAccepted = reviews.at(-1)?.decision === 'accepted';
         if (!isAccepted && row.head.notebookCommit !== proposal.baseRevision) {
           throw new OperationError(
             'conflict',
@@ -2400,19 +2406,11 @@ export function createKnowledgeOperationImplementations(dependencies: {
             409
           );
         }
-        const loaded = await loadNotebookForHead(workspaceRoot, row.head, context.signal);
-        await assertVisible(viewOf(dataRoot, loaded, context), {
-          before: proposal.baseRevision,
-          after: proposal.candidateRevision,
-        });
         const [before, after] = await Promise.all([
           loaded.notebook.readContentAsync(proposal.baseRevision),
           loaded.notebook.readContentAsync(proposal.candidateRevision),
         ]);
-        const paths =
-          'knowledgePageId' in proposal.target
-            ? [`${proposal.target.knowledgePageId}.md`]
-            : proposal.target.changedPageIds.map((id) => `${id}.md`);
+        const { paths } = comparison;
         const tuple = {
           proposalId: proposal.proposalId,
           proposalDigest: proposal.documentContent.reference.contentDigest,
@@ -2525,10 +2523,23 @@ export function createKnowledgeOperationImplementations(dependencies: {
             { signal: context.signal }
           );
 
-          if (!readRow.proposalState || !readRow.head) {
-            throw new OperationError('not_found', 'Knowledge Proposal not found.', 404);
-          }
+          const unknown = () =>
+            new OperationError('not_found', 'Knowledge Proposal not found.', 404);
+          if (!readRow.proposalState || !readRow.head) throw unknown();
           const { proposal, reviews } = readRow.proposalState;
+          const document = await readVerifiedContentFileAsync(
+            workspaceRoot,
+            proposal.documentContent,
+            context.signal
+          );
+          const loaded = await loadNotebookForHead(workspaceRoot, readRow.head, context.signal);
+          const view = viewOf(dataRoot, loaded, context);
+          const comparison = comparisonOfProposal(
+            proposal,
+            parseKnowledgeProposalDocumentMetadata(document)
+          );
+          const [seen] = await compareForReader(view, [comparison]);
+          if (!seen?.isVisible) throw unknown();
           const latest = reviews.at(-1);
           if (latest && (latest.decision === 'accepted' || latest.decision === 'rejected')) {
             throw new OperationError(
@@ -2549,12 +2560,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
             );
           }
 
-          await readVerifiedContentFileAsync(
-            workspaceRoot,
-            proposal.documentContent,
-            context.signal
-          );
-          const loaded = await loadNotebookForHead(workspaceRoot, readRow.head, context.signal);
           const retained = await loaded.notebook.retainedCandidateAsync(proposalId);
           if (
             retained.revision !== proposal.candidateRevision ||
@@ -2573,10 +2578,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             if (loaded.head.notebookCommit !== proposal.baseRevision) {
               throw new NotebookError('conflict', loaded.head.notebookCommit);
             }
-            await assertPublishable(viewOf(dataRoot, loaded, context), {
-              before: proposal.baseRevision,
-              after: proposal.candidateRevision,
-            });
+            await assertPublishable(view, comparison);
             await loaded.notebook.verifyCandidateForPublishAsync({
               baseRevision: proposal.baseRevision,
               candidateRevision: proposal.candidateRevision,
@@ -3002,6 +3004,22 @@ export function createKnowledgeOperationImplementations(dependencies: {
   };
 }
 
+/** Reads what each stored Proposal says of itself, and what decides who may see it. */
+export function readProposalDocuments(
+  workspaceRoot: string,
+  proposals: readonly ControlKnowledgeProposal[],
+  signal?: AbortSignal
+) {
+  return Promise.all(
+    proposals.map(async (proposal) => {
+      const metadata = parseKnowledgeProposalDocumentMetadata(
+        await readVerifiedContentFileAsync(workspaceRoot, proposal.documentContent, signal)
+      );
+      return { metadata, comparison: comparisonOfProposal(proposal, metadata) };
+    })
+  );
+}
+
 /** Projects pending/deferred Knowledge Proposals into the unified Human Attention Action Center. */
 export function createKnowledgeReviewAttentionSource(dataRoot: string): AttentionSource {
   return async ({ workspaceId, context, threadId }) => {
@@ -3026,24 +3044,21 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
       if (open.length === 0) return [];
       const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
       const loaded = await loadNotebookForHead(workspaceRoot, listed.head, context.signal);
+      const documents = await readProposalDocuments(
+        workspaceRoot,
+        open.map(({ proposal }) => proposal),
+        context.signal
+      );
       const compared = await compareForReader(
         viewOf(dataRoot, loaded, context),
-        open.map(({ proposal: { baseRevision, candidateRevision } }) => ({
-          before: baseRevision,
-          after: candidateRevision,
-        }))
+        documents.map(({ comparison }) => comparison)
       );
       const rows: HumanAttentionRow[] = [];
       for (const [index, entry] of open.entries()) {
         if (!compared[index]?.isVisible) continue;
         const latest = entry.reviews.at(-1);
         const { proposal } = entry;
-        const doc = await readVerifiedContentFileAsync(
-          workspaceRoot,
-          proposal.documentContent,
-          context.signal
-        );
-        const meta = parseKnowledgeProposalDocumentMetadata(doc);
+        const { rationale, createdAt } = documents[index]!.metadata;
         const targetLabel =
           'knowledgePageId' in proposal.target
             ? proposal.target.knowledgePageId
@@ -3054,9 +3069,9 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
           kind: 'knowledge_review',
           workspaceId,
           title: `Knowledge review: ${targetLabel}`,
-          summary: meta.rationale,
+          summary: rationale,
           severity: 'needs_input',
-          createdAt: meta.createdAt,
+          createdAt,
           source: {
             type: 'knowledge',
             knowledgeProposalId: proposal.proposalId,

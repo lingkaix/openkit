@@ -21,7 +21,7 @@ import type {
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
 import type {
-  ChangedText,
+  NotebookChange,
   NotebookComparison,
   NotebookIdentity,
 } from '../knowledge/notebook-origins.js';
@@ -628,7 +628,7 @@ export function fileWorkerReadNotebookOrigins(
     readonly comparisons: readonly NotebookComparison[];
   },
   signal?: AbortSignal
-): Promise<readonly (readonly ChangedText[])[]> {
+): Promise<readonly NotebookChange[]> {
   return sharedFileWorker.call({ kind: 'read-notebook-origins', ...input }, signal);
 }
 

@@ -6,6 +6,7 @@ import {
 } from '../runtime/source-lineage-read.js';
 import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
 import { fileWorkerReadNotebookOrigins } from '../storage/file-worker-client.js';
+import type { ControlKnowledgeProposal } from './knowledge-records.js';
 import type { NotebookComparison, NotebookIdentity } from './notebook-origins.js';
 
 /*
@@ -67,31 +68,53 @@ export async function originsAtRevision(
   paths?: readonly string[]
 ): Promise<readonly (WorkSources | null)[]> {
   const comparisons = [{ before: null, after: revision, paths }];
-  const [texts = []] = await fileWorkerReadNotebookOrigins(
+  const [found] = await fileWorkerReadNotebookOrigins(
     { repoPath, identity, comparisons },
     scope.signal
   );
-  return texts.map(({ after }) => after);
+  return (found?.texts ?? []).map(({ after }) => after);
 }
 
 /**
  * Tells for each comparison which paths it changes, and whether this person may read every text on
- * both of its sides.
+ * both of its sides, and everything that is named beside them.
+ *
+ * @param outputThreadId The Thread that receives the answer. Its readers count too.
  */
 export async function compareForReader(
   { identity, repoPath, scope }: NotebookView,
-  comparisons: readonly NotebookComparison[]
+  comparisons: readonly NotebookComparison[],
+  outputThreadId: string | null = null
 ): Promise<readonly { readonly isVisible: boolean; readonly changedPaths: readonly string[] }[]> {
   const compared = await fileWorkerReadNotebookOrigins(
     { repoPath, identity, comparisons },
     scope.signal
   );
-  const sides = compared.map((changed) => changed.flatMap(({ before, after }) => [before, after]));
-  const open = [...(await mayRead(scope, sides.flat()))];
-  return compared.map((changed, index) => ({
-    isVisible: open.splice(0, sides[index]?.length).every(Boolean),
-    changedPaths: changed.map(({ path }) => path),
+  const parts = compared.map(({ named, texts }) => [
+    named,
+    ...texts.flatMap(({ before, after }) => [before, after]),
+  ]);
+  const open = [...(await mayRead(scope, parts.flat(), outputThreadId))];
+  return compared.map(({ texts }, index) => ({
+    isVisible: open.splice(0, parts[index]?.length).every(Boolean),
+    changedPaths: texts.map(({ path }) => path),
   }));
+}
+
+/**
+ * What decides who sees a Proposal and whether it may enter the notebook: every page that it is
+ * about, also one whose text it leaves as it is, and everything that it names.
+ */
+export function comparisonOfProposal(
+  { baseRevision, candidateRevision, target }: ControlKnowledgeProposal,
+  { sourceReferences }: { readonly sourceReferences: readonly string[] }
+) {
+  const pageIds = 'knowledgePageId' in target ? [target.knowledgePageId] : target.changedPageIds;
+  const paths = pageIds.map((id) => `${id}.md`);
+  return {
+    ...{ before: baseRevision, after: candidateRevision, paths },
+    references: sourceReferences,
+  } satisfies NotebookComparison;
 }
 
 const denied = (message: string) =>
@@ -114,12 +137,12 @@ export async function assertPublishable(
   { identity, repoPath, scope }: NotebookView,
   comparison: NotebookComparison
 ): Promise<void> {
-  const [compared = []] = await fileWorkerReadNotebookOrigins(
+  const [compared] = await fileWorkerReadNotebookOrigins(
     { repoPath, identity, comparisons: [comparison] },
     scope.signal
   );
   // A Source keeps the Thread that it came from, and only the readers of that Thread see it.
-  const pages = compared.filter(({ path }) => !path.startsWith('@sources/'));
+  const pages = (compared?.texts ?? []).filter(({ path }) => !path.startsWith('@sources/'));
   const replaced = await mayRead(
     scope,
     pages.map(({ before }) => before)
@@ -127,11 +150,11 @@ export async function assertPublishable(
   if (!replaced.every(Boolean))
     throw denied('You cannot change this page, because it came from work that you may not read.');
   const added = await areOpen(
-    pages.map(({ after }) => after),
+    [compared?.named ?? null, ...pages.map(({ after }) => after)],
     (work) => readSourcesOpenToEveryMember(scope, work)
   );
   if (!added.every(Boolean))
     throw denied(
-      'This cannot enter the notebook, because it came from work that not every member of the Workspace may read, or that does not exist. Leave out what came from that work.'
+      'This cannot enter the notebook, because it came from work that not every member of the Workspace may read, or that does not exist. Leave out what came from that work. When only an earlier Proposal of the page named it, remove the page and write it anew.'
     );
 }

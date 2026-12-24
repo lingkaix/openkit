@@ -1,4 +1,7 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
@@ -43,6 +46,14 @@ async function writeChain(name: string) {
   const cited = await notebook.citing(name);
   ok(await notebook.create(`${name}-about`, notebook.text(name, `About ${name}.`, [cited])));
   return { threadId, source, cited, about: await notebook.citing(`${name}-about`) };
+}
+
+/** What the schema in force would do to everything that this person may see. */
+async function previewSchema(person: typeof team.owner) {
+  const kept = ['workspaces', team.workspaceId, 'knowledge', 'schema', 'scope-schema.yaml'];
+  const schemaText = await readFile(join(team.dataRoot, ...kept), 'utf8');
+  const asked = { requestId: randomUUID(), baseRevision: await notebook.revision(), schemaText };
+  return ok(await notebook.call('knowledge.schema.preview', asked, person));
 }
 
 describe('Proposal Review, Application, And Reversal: what enters the notebook of a shared Workspace', () => {
@@ -251,6 +262,117 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     const { contentDigest } = (await notebook.list()).find(({ id }) => id === 'atoll-near')!;
     ok(await notebook.remove('atoll-near', contentDigest));
     expect(refusal(await notebook.restore('atoll-near', accepted))).toEqual(REFUSED);
+  });
+
+  it('is not told by a Proposal that names it beside a text that stays the same', async () => {
+    const threadId = await notebook.thread('workspace');
+    const source = await notebook.source(threadId);
+    const open = await notebook.source(await notebook.thread('workspace'));
+    const same = notebook.text('shoal', 'Sand and shells.');
+    ok(await notebook.create('shoal', same));
+    const read = await notebook.readProposal(await notebook.propose('shoal', same, [source]));
+    const other = await notebook.readProposal(await notebook.propose('shoal', same, [open]));
+    const seenBy = async (person: typeof team.owner) => {
+      const attention = ok(await notebook.call('attention.list', {}, person)).items;
+      const schema = await previewSchema(person);
+      const listed = schema.dependencyInventory.find(
+        ({ family }: { family: string }) => family === 'proposals'
+      );
+      return {
+        attention: [read, other].map(({ proposalId }) =>
+          JSON.stringify(attention).includes(proposalId)
+        ),
+        schema: listed.records.map(({ id }: { id: string }) => id),
+        isComplete: schema.inventoryComplete,
+      };
+    };
+    const both = expect.arrayContaining([read.proposalId, other.proposalId]);
+    expect(await seenBy(team.member)).toMatchObject({ attention: [true, true], schema: both });
+
+    await close(threadId);
+    const show = ({ proposalId }: { proposalId: string }, person = team.member) =>
+      notebook.call('knowledge.proposal.read', { proposalId }, person);
+    expect(refusal(await show(read))).toEqual(REFUSED);
+    ok(await show(other));
+    expect(await seenBy(team.member)).toEqual({
+      attention: [false, true],
+      schema: expect.not.arrayContaining([read.proposalId]),
+      isComplete: false,
+    });
+    expect(await seenBy(team.owner)).toMatchObject({ attention: [true, true], schema: both });
+
+    // Not every member may read what it names, so it cannot be accepted. The owner can reject it.
+    expect(refusal(await notebook.accept(read))).toEqual(REFUSED);
+    ok(await notebook.decide(read, 'rejected'));
+    ok(await notebook.accept(other));
+    expect(await notebook.ids(team.member)).toContain('shoal');
+  });
+
+  it('is not told by the history of a Proposal that changed no text', async () => {
+    const threadId = await notebook.thread('workspace');
+    const source = await notebook.source(threadId);
+    const same = notebook.text('spit', 'A long bank.');
+    ok(await notebook.create('spit', same));
+    const drafted = await notebook.propose('spit', same, [source]);
+    ok(await notebook.accept(await notebook.readProposal(drafted)));
+    const last = async (person: typeof team.owner) =>
+      ok(await notebook.call('knowledge.notebook.history', { limit: 1 }, person)).revisions[0];
+    expect(await last(team.member)).toMatchObject({ availability: 'available' });
+    await close(threadId);
+    expect(await last(team.member)).toMatchObject({ availability: 'unavailable' });
+    expect(await last(team.owner)).toMatchObject({ availability: 'available' });
+    // The text was there before anybody named the conversation.
+    expect(await notebook.ids(team.member)).toContain('spit');
+  });
+
+  it('answers each decision on such a Proposal as if there was none', async () => {
+    const threadId = await notebook.thread('workspace');
+    const source = await notebook.source(threadId);
+    const read = await notebook.readProposal(
+      await notebook.propose('lagoon', notebook.text('lagoon', 'Still.', [source]), [source])
+    );
+    const unknown = { ...read, proposalId: `kp_${'a'.repeat(64)}` };
+    await close(threadId);
+    const answers = async (proposal: typeof read) => {
+      const shown = await notebook.call(
+        'knowledge.proposal.read',
+        { proposalId: proposal.proposalId },
+        team.member
+      );
+      const decided = [];
+      for (const decision of ['accepted', 'rejected', 'deferred'] as const)
+        decided.push(await notebook.decide(proposal, decision, team.member));
+      return [shown, ...decided].map((reply) => ({
+        ...refusal(reply),
+        message: reply.body?.error?.message ?? reply.body?.message,
+      }));
+    };
+    const none = await answers(unknown);
+    expect(none.map(({ status }) => status)).toEqual([403, 404, 404, 404]);
+    expect(await answers(read), 'open').toEqual(none);
+    ok(await notebook.create('sandbar', notebook.text('sandbar', 'Moves the notebook on.')));
+    expect(await answers(read), 'with an old base').toEqual(none);
+    ok(await notebook.decide(read, 'rejected'));
+    expect(await answers(read), 'decided').toEqual(none);
+  });
+
+  it('stays closed when somebody edits a page that only its Proposal tied to that origin', async () => {
+    const threadId = await notebook.thread('workspace');
+    const source = await notebook.source(threadId);
+    const drafted = await notebook.propose('tarn', notebook.text('tarn', 'Cold water.'), [source]);
+    ok(await notebook.accept(await notebook.readProposal(drafted)));
+    ok(await notebook.update('tarn', notebook.text('tarn', 'Cold clear water.')));
+    expect(await notebook.ids(team.member)).toContain('tarn');
+    await close(threadId);
+    expect(await notebook.ids(team.member)).not.toContain('tarn');
+    const again = await notebook.update('tarn', notebook.text('tarn', 'Cold and clear water.'));
+    expect(refusal(again), again.raw).toEqual(REFUSED);
+
+    // A page that is removed and written anew has only what it names itself.
+    const { contentDigest } = (await notebook.list()).find(({ id }) => id === 'tarn')!;
+    ok(await notebook.remove('tarn', contentDigest));
+    ok(await notebook.create('tarn', notebook.text('tarn', 'A lake in the hills.')));
+    expect(await notebook.ids(team.member)).toContain('tarn');
   });
 
   it('is changed and removed only by somebody who may read what goes away', async () => {

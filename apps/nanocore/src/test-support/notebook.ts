@@ -19,6 +19,17 @@ export function openNotebook(core: () => Core, workspaceId: string, author: Pers
     ok(await call('knowledge.notebook.list')).notebookRevision;
   const text = (id: string, body: string, cites: readonly string[] = []) =>
     page(id, body, { kind: 'workspace', workspaceId }, cites);
+  /** Decides a Proposal that `knowledge.proposal.read` showed. */
+  const decide = (
+    { proposalId, proposalDigest, baseRevision, candidateRevision }: ReadProposal,
+    decision: 'accepted' | 'rejected' | 'deferred',
+    person?: Person
+  ) =>
+    call(
+      'knowledge.proposal.decide',
+      { proposalId, proposalDigest, baseRevision, candidateRevision, decision },
+      person
+    );
 
   return {
     call,
@@ -103,16 +114,11 @@ export function openNotebook(core: () => Core, workspaceId: string, author: Pers
         },
         person
       ),
-    /** Decides a Proposal that `knowledge.proposal.read` showed. */
-    accept: (
-      { proposalId, proposalDigest, baseRevision, candidateRevision }: ReadProposal,
-      person?: Person
-    ) =>
-      call(
-        'knowledge.proposal.decide',
-        { proposalId, proposalDigest, baseRevision, candidateRevision, decision: 'accepted' },
-        person
-      ),
+    /** What `knowledge.proposal.read` shows of a Proposal that was just made. */
+    readProposal: async (drafted: Reply, person?: Person): Promise<ReadProposal> =>
+      ok(await call('knowledge.proposal.read', { proposalId: ok(drafted).proposal.id }, person)),
+    decide,
+    accept: (read: ReadProposal, person?: Person) => decide(read, 'accepted', person),
   };
 }
 

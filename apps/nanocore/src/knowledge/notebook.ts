@@ -46,13 +46,19 @@ function serializeCommitMetadata(metadata: NotebookCommitMetadata, marked: boole
 }
 
 /** One changed page in the raw log of Git: its new object and its path. */
-const PROPOSED_FILE = /:\d+ \d+ [a-f0-9]+ ([a-f0-9]+) [A-Z]\d*\0pages\/([^\0]+)\0/g;
+const CHANGED_FILE = /:\d+ \d+ [a-f0-9]+ ([a-f0-9]+) [A-Z]\d*\0pages\/([^\0]+)\0/g;
 
-/** The text that a Proposal gave a page, and what the Proposal says that it was made from. */
-export interface ProposedText {
-  readonly path: string;
-  readonly content: string;
-  readonly sourceReferences: readonly string[];
+/** One change of a page: the commit that made it, and its text from then on. Null means removed. */
+export interface PageChange {
+  readonly revision: string;
+  readonly content: string | null;
+}
+
+/** The changes of some pages up to one revision, the newest first. */
+export interface PageHistories {
+  /** Each commit that changed a page, the newest first. */
+  readonly revisions: readonly string[];
+  readonly pages: ReadonlyMap<string, readonly PageChange[]>;
 }
 
 export interface InitialNotebookRevision {
@@ -1273,30 +1279,63 @@ export class KnowledgeNotebook {
     return (await this.gitAsync(args)).split('\n').filter(Boolean);
   }
 
-  /** The text of each page that a Proposal changed up to one of these revisions, with what the Proposal names. */
-  async proposedTextsAsync(revisions: readonly string[]): Promise<readonly ProposedText[]> {
-    if (revisions.length === 0) return [];
+  /** What each Proposal up to these revisions names, by its commit. Proposals that name nothing are left out. */
+  async proposalSourcesAsync(
+    revisions: readonly string[]
+  ): Promise<ReadonlyMap<string, readonly string[]>> {
+    if (revisions.length === 0) return new Map();
     const log = await this.gitAsync([
-      'log',
-      ...['--fixed-strings', '--grep="kind":"proposal"', '--no-renames', '--no-abbrev', '--raw'],
-      ...['-z', '--format=%x01%B%x02', ...revisions, '--', 'pages/'],
+      ...['log', '--fixed-strings', '--grep="kind":"proposal"', '--format=%x01%H%x02%B%x02'],
+      ...[...revisions, '--', 'pages/'],
     ]);
-    const found: Omit<ProposedText, 'content'>[] = [];
-    const objects: string[] = [];
+    const found = new Map<string, readonly string[]>();
     // The message of a commit is JSON, so it holds neither of the two marks.
     for (const commit of log.split('\x01').slice(1)) {
-      const [message = '', files = ''] = commit.split('\x02');
+      const [revision = '', message = ''] = commit.split('\x02');
       const { authority, sourceReferences } = this.decodeMessage(message);
-      if (authority.kind !== 'proposal' || sourceReferences.length === 0) continue;
-      for (const [, object, path] of files.matchAll(PROPOSED_FILE)) {
+      if (authority.kind === 'proposal' && sourceReferences.length > 0)
+        found.set(revision, sourceReferences);
+    }
+    return found;
+  }
+
+  /** Every change up to this revision of each page that one of these commits changed. */
+  async pageHistoriesAsync(
+    revision: string,
+    commits: ReadonlyMap<string, unknown>
+  ): Promise<PageHistories> {
+    const log = await this.gitAsync([
+      ...['log', '--no-renames', '--no-abbrev', '--raw', '-z', '--format=%x01%H%x02'],
+      ...[revision, '--', 'pages/'],
+    ]);
+    const changes = new Map<string, { readonly revision: string; readonly object: string }[]>();
+    const wanted = new Set<string>();
+    const revisions: string[] = [];
+    for (const commit of log.split('\x01').slice(1)) {
+      const [changedAt = '', files = ''] = commit.split('\x02');
+      revisions.push(changedAt);
+      for (const [, object, path] of files.matchAll(CHANGED_FILE)) {
         if (!object || !path) throw new NotebookError('recovery_required');
-        if (/^0+$/.test(object)) continue;
-        found.push({ path, sourceReferences });
-        objects.push(object);
+        const known = changes.get(path) ?? [];
+        known.push({ revision: changedAt, object });
+        changes.set(path, known);
+        if (commits.has(changedAt)) wanted.add(path);
       }
     }
+    const isRemoval = (object: string) => /^0+$/.test(object);
+    const objects = [
+      ...new Set([...wanted].flatMap((path) => changes.get(path)?.map(({ object }) => object))),
+    ].filter((object): object is string => object !== undefined && !isRemoval(object));
     const contents = await this.readBlobsAsync(objects);
-    return found.map((text, index) => ({ ...text, content: contents[index] as string }));
+    const texts = new Map(objects.map((object, index) => [object, contents[index] as string]));
+    const pages = [...wanted].map((path) => {
+      const ofPage = (changes.get(path) ?? []).map(({ revision, object }) => ({
+        revision,
+        content: texts.get(object) ?? null,
+      }));
+      return [path, ofPage] as const;
+    });
+    return { revisions, pages: new Map(pages) };
   }
 
   private async readBlobsAsync(objects: readonly string[]): Promise<readonly string[]> {

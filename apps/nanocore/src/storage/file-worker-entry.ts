@@ -993,7 +993,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       const [listed] = await readNotebookOrigins(notebook, request.identity, [
         { before: null, after: request.revision, paths: Object.keys(snapshot.files) },
       ]);
-      const origins = new Map(listed?.map(({ path, after }) => [path, after]));
+      const origins = new Map(listed?.texts.map(({ path, after }) => [path, after]));
       const pages: FileWorkerNotebookListPage[] = [];
       for (const [path, content] of Object.entries(snapshot.files)) {
         const id = path.slice(0, -3);

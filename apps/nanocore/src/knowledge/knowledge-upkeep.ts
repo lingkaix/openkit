@@ -34,6 +34,7 @@ import {
   receiveNotebookInfluence,
   type WorkspaceKnowledgeAsker,
 } from './knowledge-retrieval.js';
+import { compareForReader } from './notebook-audience.js';
 import { NotebookError } from './notebook-error.js';
 import {
   type NotebookIndexProjectionInput,
@@ -51,6 +52,7 @@ import {
   loadNotebookForHead,
   mapKnowledgeError,
   readHeadOffMain,
+  readProposalDocuments,
   withWorkspaceKnowledgeWrite,
   writeImmutableContentFileAsync,
 } from './workspace-knowledge-service.js';
@@ -59,9 +61,9 @@ import {
  * Care for the notebook of a Workspace: what its pages look like as a whole, what is wrong with them,
  * and how a change of its Scope Schema is checked and applied.
  *
- * A reader learns nothing about pages that came from something that they may not see. In the lists
- * such a page is absent. A schema report says that it is incomplete, and an incomplete report cannot
- * be applied.
+ * A reader learns nothing about pages and Proposals that came from something that they may not see.
+ * In the lists they are absent. A schema report says that it is incomplete, and an incomplete report
+ * cannot be applied.
  */
 
 type SchemaReport = PreviewKnowledgeSchemaResponse;
@@ -186,7 +188,7 @@ async function reportOnSchema(
     { workspaceId, caller },
     { signal }
   );
-  const pending = proposals
+  const current = proposals
     .filter(({ reviews }) => {
       const decision = reviews.at(-1)?.decision;
       return decision !== 'accepted' && decision !== 'rejected';
@@ -194,6 +196,23 @@ async function reportOnSchema(
     .map(({ proposal }) => proposal)
     // A Proposal for an earlier revision can never be accepted, so no schema matters to it.
     .filter(({ baseRevision }) => baseRevision === revision);
+  const documents = await readProposalDocuments(
+    resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
+    current,
+    signal
+  );
+  const { knowledgeBaseId, ownerScope } = notebook;
+  const seen = await compareForReader(
+    {
+      scope: asker.scope,
+      repoPath: notebook.notebook.path,
+      identity: { ownerScope, knowledgeBaseId, scopeSchemaText },
+    },
+    documents.map(({ comparison }) => comparison),
+    asker.work?.threadId ?? null
+  );
+  const pending = current.filter((_, index) => seen[index]?.isVisible);
+  const showsAll = isComplete && pending.length === current.length;
   const proposalRecords = [];
   for (const { proposalId, candidateRevision, target } of pending) {
     const { files } = await notebook.notebook.readRevisionWithSourcesAsync(candidateRevision, {
@@ -225,22 +244,31 @@ async function reportOnSchema(
     diagnostics: [],
     inventoryDigest: `sha256:${sha256CanonicalJson(facts)}`,
   });
+  // What is missing would tell the reader about something that they may not see.
+  const incomplete = (family: 'proposals' | 'indexes') => ({
+    family,
+    complete: false,
+    records: [],
+    diagnostics: [{ code: 'schema.inventory_unavailable' }],
+  });
   return {
     workspaceId,
     notebookRevision: revision,
     baseSchemaDigest: digestOf(scopeSchemaText),
     candidateSchemaDigest: digestOf(schemaText),
     coverage: 'workspace',
-    inventoryComplete: isComplete,
+    inventoryComplete: showsAll,
     dependencyInventory: [
       // A record of maintenance names what an Agent did, and never the schema that applied then. So
       // no schema can make one invalid, and there is nothing to list.
       complete('maintenance', [], []),
-      complete(
-        'proposals',
-        proposalRecords,
-        pending.map(({ proposalId, candidateRevision }) => ({ proposalId, candidateRevision }))
-      ),
+      pending.length === current.length
+        ? complete(
+            'proposals',
+            proposalRecords,
+            pending.map(({ proposalId, candidateRevision }) => ({ proposalId, candidateRevision }))
+          )
+        : incomplete('proposals'),
       isComplete
         ? complete(
             'indexes',
@@ -251,13 +279,7 @@ async function reportOnSchema(
             })),
             { before, after }
           )
-        : {
-            family: 'indexes',
-            complete: false,
-            records: [],
-            // What is missing would tell the reader about something that they may not see.
-            diagnostics: [{ code: 'schema.inventory_unavailable' }],
-          },
+        : incomplete('indexes'),
       // A trace is history: it names the exact bytes that were selected. A schema changes no history.
       complete('trace-references', [], []),
     ],
