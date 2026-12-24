@@ -110,9 +110,7 @@ export const THREAD_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Archive one visible Thread and close out its pending requests.',
-    inputSchema: ArchiveThreadRequestSchema.extend({
-      confirmRunningCascade: z.boolean().optional(),
-    }).strict(),
+    inputSchema: ArchiveThreadRequestSchema,
     outputSchema: ProductThreadSchema.safeExtend({
       affected: CascadeAffectedSummarySchema.optional(),
     }),

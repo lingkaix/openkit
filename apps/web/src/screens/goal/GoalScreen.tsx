@@ -206,7 +206,7 @@ function CardEditor({
                           expectedRevision: card.revision,
                           reason,
                           ...(cardPreview.data?.affected.hasRunningDescendants
-                            ? { confirmRunningCascade: true }
+                            ? { confirmCascadeDigest: cardPreview.data.confirmationDigest }
                             : {}),
                         },
                       });
@@ -629,7 +629,7 @@ export function GoalScreen() {
                           expectedRevision: goal.changeRevision,
                           reason,
                           ...(goalCancelPreview.data?.affected.hasRunningDescendants
-                            ? { confirmRunningCascade: true }
+                            ? { confirmCascadeDigest: goalCancelPreview.data.confirmationDigest }
                             : {}),
                         },
                       });

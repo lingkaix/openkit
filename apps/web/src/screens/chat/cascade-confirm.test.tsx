@@ -13,10 +13,13 @@ const WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
 const THREAD_ID = 'th_00000000-0000-70a0-9cde-4561f64881c6';
 const TURN_ID = 'tu_00000000-0000-7da3-a7fc-80982f9b215e';
 
+const RUNNING_DIGEST = `sha256:${'a'.repeat(64)}`;
+
 const RUNNING_PREVIEW: CascadePreviewResponse = {
   workspaceId: WORKSPACE_ID,
   action: 'goal.cancel',
   confirmationRequired: true,
+  confirmationDigest: RUNNING_DIGEST,
   agentBlockedByDefault: true,
   affected: {
     goals: [
@@ -156,7 +159,7 @@ describe('CascadeImpactList (#978)', () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  it('shows blast radius before confirming Goal cancel and sends confirmRunningCascade', async () => {
+  it('shows blast radius before confirming Goal cancel and sends confirmCascadeDigest', async () => {
     const { GoalScreen } = await import('../goal/GoalScreen');
     const goalCancel = vi.fn().mockResolvedValue({
       goal: {
@@ -305,7 +308,7 @@ describe('CascadeImpactList (#978)', () => {
           threadId: THREAD_ID,
           goalId: 'goal_1',
           reason: 'Superseding release',
-          confirmRunningCascade: true,
+          confirmCascadeDigest: RUNNING_DIGEST,
         })
       );
     });

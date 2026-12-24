@@ -1490,11 +1490,8 @@ export function useArchiveThread() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationKey: chatKeys.archiveMutation,
-    mutationFn: (input: {
-      workspaceId: string;
-      threadId: string;
-      confirmRunningCascade?: boolean;
-    }) => client.operations['thread.archive'](input),
+    mutationFn: (input: { workspaceId: string; threadId: string }) =>
+      client.operations['thread.archive'](input),
     onSuccess: (thread) => {
       const workspaceId = workspaceIdForOwner(thread.owner);
       queryClient.setQueryData(chatKeys.thread(workspaceId, thread.id), thread);

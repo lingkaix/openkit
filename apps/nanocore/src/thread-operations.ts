@@ -28,7 +28,7 @@ import {
   type WorkspaceHistoryScope,
   workspaceHistory,
 } from './runtime/work-history.js';
-import { classifyCascadeGuard, previewCascadeImpact } from './runtime/work-lineage.js';
+import { previewCascadeImpact } from './runtime/work-lineage.js';
 import { isThreadItemSourceType } from './thread-item-body.js';
 import type { ReferenceAudience } from './turn-event-routes.js';
 import { foundRecord } from './turn-operations.js';
@@ -107,32 +107,13 @@ export function createThreadOperations(dataRoot: string, ports: ThreadOperationP
         ...change,
       });
     },
-    'thread.archive': async (
-      { workspaceId, threadId, requestId, confirmRunningCascade },
-      context
-    ) => {
+    'thread.archive': async ({ workspaceId, threadId, requestId }, context) => {
       const preview = await previewCascadeImpact(
         dataRoot,
         { workspaceId, action: 'thread.archive', threadId },
         context.caller,
         context.signal
       );
-      const decision = classifyCascadeGuard(
-        'thread.archive',
-        preview.affected,
-        {
-          kind: context.kind,
-          delivery: context.delivery,
-          ingress: context.ingress,
-          actorKind: context.actorRef.kind,
-        },
-        confirmRunningCascade
-      );
-      if (!decision.allowed) {
-        throw new OperationError(decision.code, decision.message, 409, {
-          details: { action: 'thread.archive', affected: decision.affected },
-        });
-      }
       const archived = await changeThread(historyOf(workspaceId, context), 'archive', {
         ...sender(context),
         threadId,

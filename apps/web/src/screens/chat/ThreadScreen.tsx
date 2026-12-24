@@ -986,9 +986,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     archive.mutate({
                       workspaceId: workspaceId ?? '',
                       threadId,
-                      ...(archivePreview.data?.affected.hasRunningDescendants
-                        ? { confirmRunningCascade: true }
-                        : {}),
                     });
                     setArchiveConfirmOpen(false);
                   }}

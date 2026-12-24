@@ -14,7 +14,7 @@ import {
   GoalViewSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { CascadeAffectedSummarySchema } from './cascade.js';
+import { CascadeAffectedSummarySchema, CascadeConfirmationDigestSchema } from './cascade.js';
 import type { OperationDefinition } from './operation-contract.js';
 
 /** Shared Goal identities and compare-and-set revisions. */
@@ -182,7 +182,7 @@ export const GOAL_OPERATION_DEFINITIONS = {
         cardId: id,
         expectedRevision: revision,
         reason: text,
-        confirmRunningCascade: z.boolean().optional(),
+        confirmCascadeDigest: CascadeConfirmationDigestSchema.optional(),
       })
       .strict(),
   },
@@ -230,7 +230,7 @@ export const GOAL_OPERATION_DEFINITIONS = {
         ...command,
         expectedRevision: revision,
         reason: text,
-        confirmRunningCascade: z.boolean().optional(),
+        confirmCascadeDigest: CascadeConfirmationDigestSchema.optional(),
       })
       .strict(),
   },

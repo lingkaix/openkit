@@ -1,7 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import type { CascadeAffectedSummary } from '@openkit/app-api-schemas';
+import { OPERATION_METADATA } from '@openkit/protocol/operations';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { permitsEntry } from '../auth/operation-authorizer.js';
 import { disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -12,104 +13,97 @@ import {
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
-import { classifyCascadeGuard } from './work-lineage.js';
 
-function runningAffected(): CascadeAffectedSummary {
-  return {
-    goals: [],
-    cards: [],
-    tasks: [],
-    threads: [
-      {
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        name: 'Active work',
-        status: 'active',
-        running: true,
-      },
-    ],
-    turns: [
-      {
-        turnId: 'tu_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        status: 'running',
-        agentId: 'codex-default',
-        running: true,
-      },
-    ],
-    workers: [
-      {
-        workerId: 'codex-default',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: 'tu_00000000-0000-7000-8000-000000000001',
-        role: 'worker',
-        running: true,
-      },
-    ],
-    pendingRequests: [],
-    totalAffectedCount: 3,
-    runningCount: 1,
-    hasRunningDescendants: true,
-  };
-}
+describe('entryClasses cascade caller & confirmation rules (B4 + A3)', () => {
+  it('admits cascade confirmation only for signed-in humans and blocks model callers from workspace archive/delete', () => {
+    const digest = `sha256:${'a'.repeat(64)}`;
+    for (const operationId of ['goal.cancel', 'goal.card.cancel', 'workspace.archive'] as const) {
+      const policyOperation = OPERATION_METADATA[operationId].policyOperation;
+      // Signed-in human session and local user may supply a confirmation digest.
+      expect(
+        permitsEntry({
+          operationId,
+          policyOperation,
+          input: { confirmCascadeDigest: digest },
+          modelRole: null,
+          actor: { kind: 'session' },
+          principal: 'user:usr_1',
+          delegated: false,
+        })
+      ).toBe(true);
+      expect(
+        permitsEntry({
+          operationId,
+          policyOperation,
+          input: { confirmCascadeDigest: digest },
+          modelRole: null,
+          actor: { kind: 'local' },
+          principal: 'user:usr_1',
+          delegated: false,
+        })
+      ).toBe(true);
 
-describe('classifyCascadeGuard (#978)', () => {
-  it('allows idle cascades, requires human confirmation when running, and refuses agents by default', () => {
-    const idle: CascadeAffectedSummary = {
-      ...runningAffected(),
-      turns: [],
-      workers: [],
-      runningCount: 0,
-      hasRunningDescendants: false,
-    };
-    const running = runningAffected();
+      // User Token and server-admin Token over plain HTTP MUST NOT confirm (A3).
+      for (const tokenScope of ['user', 'server-admin'] as const) {
+        expect(
+          permitsEntry({
+            operationId,
+            policyOperation,
+            input: { confirmCascadeDigest: digest },
+            modelRole: null,
+            actor: { kind: 'token', tokenScope },
+            principal: 'user:usr_1',
+            delegated: tokenScope === 'server-admin',
+          })
+        ).toBe(false);
+      }
 
-    expect(
-      classifyCascadeGuard(
-        'thread.archive',
-        idle,
-        { kind: 'public', delivery: 'human', actorKind: 'user' },
-        false
-      )
-    ).toEqual({ allowed: true });
-
-    expect(
-      classifyCascadeGuard(
-        'thread.archive',
-        running,
-        { kind: 'public', delivery: 'human', actorKind: 'user' },
-        false
-      )
-    ).toMatchObject({
-      allowed: false,
-      code: 'cascade_confirmation_required',
-      affected: running,
-    });
-
-    expect(
-      classifyCascadeGuard(
-        'thread.archive',
-        running,
-        { kind: 'public', delivery: 'human', actorKind: 'user' },
-        true
-      )
-    ).toEqual({ allowed: true });
-
-    for (const agentCaller of [
-      { kind: 'coordinator' as const, delivery: 'model' as const, actorKind: 'agent' },
-      { kind: 'worker' as const, delivery: 'model' as const, actorKind: 'agent' },
-      {
-        kind: 'public' as const,
-        delivery: 'human' as const,
-        ingress: 'remote-mcp' as const,
-        actorKind: 'user',
-      },
-    ]) {
-      expect(classifyCascadeGuard('goal.card.cancel', running, agentCaller, true)).toMatchObject({
-        allowed: false,
-        code: 'cascade_blocked_for_agent',
-        affected: running,
-      });
+      // Every model role (Assistant / remote MCP 'other', 'worker', 'coordinator') MUST NOT confirm (B4).
+      for (const modelRole of ['other', 'worker', 'coordinator'] as const) {
+        expect(
+          permitsEntry({
+            operationId,
+            policyOperation,
+            input: { confirmCascadeDigest: digest },
+            modelRole,
+            actor: modelRole === 'other' ? { kind: 'session' } : null,
+            principal: 'agent:test',
+            delegated: false,
+          })
+        ).toBe(false);
+      }
     }
+
+    // Model callers are ALWAYS refused on workspace.archive and workspace.delete, even without confirmation.
+    for (const operationId of ['workspace.archive', 'workspace.delete'] as const) {
+      const policyOperation = OPERATION_METADATA[operationId].policyOperation;
+      for (const modelRole of ['other', 'worker', 'coordinator'] as const) {
+        expect(
+          permitsEntry({
+            operationId,
+            policyOperation,
+            input: {},
+            modelRole,
+            actor: modelRole === 'other' ? { kind: 'session' } : null,
+            principal: 'agent:test',
+            delegated: false,
+          })
+        ).toBe(false);
+      }
+    }
+
+    // A User Token without confirmation is admitted on workspace.archive (idle allowed; running work checked at command).
+    expect(
+      permitsEntry({
+        operationId: 'workspace.archive',
+        policyOperation: OPERATION_METADATA['workspace.archive'].policyOperation,
+        input: {},
+        modelRole: null,
+        actor: { kind: 'token', tokenScope: 'user' },
+        principal: 'user:usr_1',
+        delegated: false,
+      })
+    ).toBe(true);
   });
 });
 
@@ -215,20 +209,7 @@ describe('#978 Cascade blast-radius contract', () => {
       )
     ).toBe(false);
 
-    // Unconfirmed thread.archive with running Turn is refused 409 with exact affected set.
-    const archiveReq1 = randomUUID();
-    const refusedArchive = await core.call(
-      'thread.archive',
-      { workspaceId, threadId: task.threadId, requestId: archiveReq1 },
-      owner.session,
-      archiveReq1
-    );
-    expect(refusedArchive.status).toBe(409);
-    expect(refusedArchive.body.code).toBe('cascade_confirmation_required');
-    expect(refusedArchive.body.details.affected.hasRunningDescendants).toBe(true);
-    expect(refusedArchive.body.details.affected.turns).toHaveLength(1);
-
-    // Unconfirmed workspace.archive with running Turn is also refused 409.
+    // Unconfirmed workspace.archive with running Turn is refused 409 with exact affected set and digest.
     const wsReq1 = randomUUID();
     const refusedWsArchive = await core.call(
       'workspace.archive',
@@ -239,6 +220,7 @@ describe('#978 Cascade blast-radius contract', () => {
     expect(refusedWsArchive.status).toBe(409);
     expect(refusedWsArchive.body.code).toBe('cascade_confirmation_required');
     expect(refusedWsArchive.body.details.affected.hasRunningDescendants).toBe(true);
+    expect(refusedWsArchive.body.details.confirmationDigest).toBe(wsPreview.confirmationDigest);
 
     // Interrupt the running Turn, then archive the Thread and verify `affected` is returned.
     const interruptReq = randomUUID();
@@ -273,7 +255,6 @@ describe('#978 Cascade blast-radius contract', () => {
           workspaceId,
           threadId: task.threadId,
           requestId: archiveReq2,
-          confirmRunningCascade: true,
         },
         owner.session,
         archiveReq2
@@ -351,7 +332,7 @@ describe('#978 Cascade blast-radius contract', () => {
           expectedRevision: withCard.goal.changeRevision,
           reason: 'No longer needed',
           requestId: cancelGoalReq,
-          confirmRunningCascade: true,
+          confirmCascadeDigest: goalPreview.confirmationDigest,
         },
         owner.session,
         cancelGoalReq
@@ -391,7 +372,7 @@ describe('#978 Cascade blast-radius contract', () => {
     const archivedWs = ok(
       await core.call(
         'workspace.archive',
-        { workspaceId: secondWs.id, confirmRunningCascade: true },
+        { workspaceId: secondWs.id },
         owner.session,
         archiveWsReqId
       )
@@ -401,5 +382,171 @@ describe('#978 Cascade blast-radius contract', () => {
       hasRunningDescendants: false,
       threads: [expect.objectContaining({ threadId: secondThread.id, name: 'Closing thread' })],
     });
+  }, 120_000);
+
+  it('refuses a User Token confirming with a matching digest over plain HTTP while accepting the same digest from a signed-in session (B4 + A3)', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner, administrator } = seed.team;
+
+    const { token } = ok(
+      await core.call(
+        'token.create',
+        {
+          scope: 'user',
+          ownerUserId: owner.userId,
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+        administrator.session
+      )
+    );
+    const ownerToken = { authorization: `Bearer ${token as string}` };
+
+    // Idle Workspace archive by a User Token without confirmation is allowed (A3).
+    const idleWs = ok(
+      await core.call('workspace.create', { name: 'Idle token ws' }, owner.session)
+    );
+    const idleArchive = ok(
+      await core.call('workspace.archive', { workspaceId: idleWs.id }, ownerToken, randomUUID())
+    );
+    expect(idleArchive.state).toBe('archived');
+
+    // Start running work in `workspaceId` and read the live confirmation digest.
+    let releaseWorker: (() => void) | null = null;
+    const workerHeld = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    host.worker = async (turn) => {
+      await turn.start();
+      await askQuestion(turn, randomUUID());
+      await workerHeld;
+      await turn.finish();
+    };
+    const task = await startTask(core, workspaceId, owner);
+    await workerTurn(host, task);
+
+    let wsPreview: Awaited<ReturnType<typeof ok>> | null = null;
+    await expect
+      .poll(
+        async () => {
+          wsPreview = ok(
+            await core.call(
+              'work.cascade-preview',
+              { workspaceId, action: 'workspace.archive' },
+              owner.session
+            )
+          );
+          return (
+            wsPreview.affected.hasRunningDescendants &&
+            wsPreview.affected.pendingRequests.length === 1
+          );
+        },
+        { timeout: 15_000, interval: 100 }
+      )
+      .toBe(true);
+    const digest = wsPreview!.confirmationDigest as string;
+    expect(digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+    // 1. User Token without confirmation is refused 409 when running work exists.
+    const tokenNoConfirm = await core.call(
+      'workspace.archive',
+      { workspaceId },
+      ownerToken,
+      randomUUID()
+    );
+    expect(tokenNoConfirm.status).toBe(409);
+    expect(tokenNoConfirm.body.code).toBe('cascade_confirmation_required');
+
+    // 2. User Token WITH the exact matching digest is STILL refused 403 by entryClasses (human only, A3).
+    const tokenWithDigest = await core.call(
+      'workspace.archive',
+      { workspaceId, confirmCascadeDigest: digest },
+      ownerToken,
+      randomUUID()
+    );
+    expect(tokenWithDigest.status).toBe(403);
+
+    releaseWorker?.();
+
+    // 3. Same A3 proof on goal.cancel: User Token with the exact matching digest is refused 403,
+    // while a signed-in human session with that exact SAME digest succeeds!
+    const createGoalReq = randomUUID();
+    const createdGoal = ok(
+      await core.call(
+        'goal.create',
+        {
+          workspaceId,
+          intent: 'Verify human-only cascade confirmation',
+          requestId: createGoalReq,
+        },
+        owner.session,
+        createGoalReq
+      )
+    );
+    const goalId = createdGoal.goal.goalId as string;
+    const goalThreadId = createdGoal.goal.threadId as string;
+    const goalPreview = ok(
+      await core.call(
+        'work.cascade-preview',
+        { workspaceId, action: 'goal.cancel', threadId: goalThreadId, goalId },
+        owner.session
+      )
+    );
+    expect(goalPreview.affected.hasRunningDescendants).toBe(true);
+    const goalDigest = goalPreview.confirmationDigest as string;
+
+    const tokenNoConfirmReq = randomUUID();
+    const tokenGoalNoConfirm = await core.call(
+      'goal.cancel',
+      {
+        workspaceId,
+        threadId: goalThreadId,
+        goalId,
+        expectedRevision: createdGoal.goal.changeRevision,
+        reason: 'Token cancel without confirm',
+        requestId: tokenNoConfirmReq,
+      },
+      ownerToken,
+      tokenNoConfirmReq
+    );
+    expect(tokenGoalNoConfirm.status).toBe(409);
+    expect(tokenGoalNoConfirm.body.code).toBe('cascade_confirmation_required');
+
+    const tokenWithDigestReq = randomUUID();
+    const tokenGoalWithDigest = await core.call(
+      'goal.cancel',
+      {
+        workspaceId,
+        threadId: goalThreadId,
+        goalId,
+        expectedRevision: createdGoal.goal.changeRevision,
+        reason: 'Token forged confirm',
+        requestId: tokenWithDigestReq,
+        confirmCascadeDigest: goalDigest,
+      },
+      ownerToken,
+      tokenWithDigestReq
+    );
+    expect(tokenGoalWithDigest.status).toBe(403);
+
+    const sessionCancelReq = randomUUID();
+    const sessionGoalWithDigest = ok(
+      await core.call(
+        'goal.cancel',
+        {
+          workspaceId,
+          threadId: goalThreadId,
+          goalId,
+          expectedRevision: createdGoal.goal.changeRevision,
+          reason: 'Human confirmed cancel',
+          requestId: sessionCancelReq,
+          confirmCascadeDigest: goalDigest,
+        },
+        owner.session,
+        sessionCancelReq
+      )
+    );
+    expect(sessionGoalWithDigest.affected.goals).toEqual([
+      expect.objectContaining({ goalId, threadId: goalThreadId }),
+    ]);
   }, 120_000);
 });

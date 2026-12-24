@@ -209,6 +209,17 @@ export function entryClasses({
       classes.push(['decision', human || modelRole === 'coordinator']);
     }
     if (decisions.has(operationId)) classes.push(['decision', human]);
+    if (operationId === 'workspace.archive' || operationId === 'workspace.delete') {
+      classes.push(['workspace-lifecycle-model', !model]);
+    }
+    if (
+      (operationId === 'goal.cancel' ||
+        operationId === 'goal.card.cancel' ||
+        operationId === 'workspace.archive') &&
+      input.confirmCascadeDigest !== undefined
+    ) {
+      classes.push(['cascade-confirmation', human]);
+    }
     if (
       operationId === 'workspace.my-invitation-accept' ||
       operationId === 'workspace.invitation-preview' ||

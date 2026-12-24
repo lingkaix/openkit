@@ -112,6 +112,9 @@ export const CascadePreviewRequestSchema = z
   })
   .strict();
 
+/** SHA-256 digest binding a human cascade confirmation to the exact previewed targets. */
+export const CascadeConfirmationDigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+
 /** Response payload for previewing the blast radius of one cascading action. */
 export const CascadePreviewResponseSchema = z
   .object({
@@ -119,6 +122,7 @@ export const CascadePreviewResponseSchema = z
     action: CascadeActionSchema,
     affected: CascadeAffectedSummarySchema,
     confirmationRequired: z.boolean(),
+    confirmationDigest: CascadeConfirmationDigestSchema,
     agentBlockedByDefault: z.boolean(),
   })
   .strict();

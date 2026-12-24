@@ -11,7 +11,10 @@ import {
   type TurnOutcomeNotificationEvent,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { OperationError } from '../operation-error-core.js';
 import { ContentBodySchema, readInlineContentBody } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -149,6 +152,7 @@ const LocalCascadePreviewResponseSchema = z
     action: LocalCascadeActionSchema,
     affected: LocalCascadeAffectedSummarySchema,
     confirmationRequired: z.boolean(),
+    confirmationDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     agentBlockedByDefault: z.boolean(),
   })
   .strict();
@@ -767,6 +771,7 @@ export const workLineageOperations = defineOwnerStorageOperations('History', {
     handler: (ctx: StorageReadContext, input: CascadePreviewOpInput) => {
       const { caller, ...request } = input;
       const affected = readCascadeAffectedInTx(ctx.tx, request, caller);
+      const confirmationDigest = computeCascadeConfirmationDigest(input.action, affected);
       return {
         workspaceId: input.workspaceId,
         action: input.action,
@@ -775,7 +780,11 @@ export const workLineageOperations = defineOwnerStorageOperations('History', {
           affected.hasRunningDescendants ||
           input.action === 'workspace.delete' ||
           input.action === 'turn.interrupt',
-        agentBlockedByDefault: affected.hasRunningDescendants,
+        confirmationDigest,
+        agentBlockedByDefault:
+          affected.hasRunningDescendants ||
+          input.action === 'workspace.archive' ||
+          input.action === 'workspace.delete',
       };
     },
   },
@@ -877,61 +886,83 @@ export async function previewCascadeImpact(
   );
 }
 
-/** Caller metadata used to distinguish human callers from agent/model/remote-MCP callers. */
-export interface CascadeCallerMeta {
-  readonly kind: 'public' | 'coordinator' | 'worker';
-  readonly delivery?: 'human' | 'model' | undefined;
-  readonly ingress?: 'remote-mcp' | undefined;
-  readonly actorKind: string;
+/**
+ * Computes a stable SHA-256 digest over ONLY the identities of objects that would stop, excluding
+ * progress states, labels, and timestamps so confirmations never fail spuriously.
+ */
+export function computeCascadeConfirmationDigest(
+  action: CascadeAction,
+  affected: CascadeAffectedSummary
+): string {
+  const sorted = (values: readonly string[]) => [...new Set(values)].sort();
+  return `sha256:${sha256CanonicalJson({
+    action,
+    goalIds: sorted(affected.goals.map((g) => g.goalId)),
+    cardIds: sorted(affected.cards.map((c) => c.cardId)),
+    taskIds: sorted(affected.tasks.map((t) => t.taskId)),
+    threadIds: sorted(affected.threads.map((t) => t.threadId)),
+    turnIds: sorted(affected.turns.map((t) => t.turnId)),
+    workerKeys: sorted(
+      affected.workers.map((w) => `${w.role}:${w.threadId}:${w.turnId ?? ''}:${w.workerId}`)
+    ),
+    requestIds: sorted(affected.pendingRequests.map((r) => r.requestId)),
+  })}`;
 }
-
-/** True when a cascading command is invoked by an agent, Coordinator, Worker, or remote MCP client. */
-export function isAgentCascadeCaller(caller: CascadeCallerMeta): boolean {
-  return (
-    caller.kind === 'coordinator' ||
-    caller.kind === 'worker' ||
-    caller.delivery === 'model' ||
-    caller.ingress === 'remote-mcp' ||
-    caller.actorKind === 'agent'
-  );
-}
-
-export type CascadeGuardDecision =
-  | { readonly allowed: true }
-  | {
-      readonly allowed: false;
-      readonly code: 'cascade_blocked_for_agent' | 'cascade_confirmation_required';
-      readonly message: string;
-      readonly affected: CascadeAffectedSummary;
-    };
 
 /**
- * Enforces the #978 cascade running-descendant guard:
- * - Agent callers are refused by default whenever running descendants would be stopped.
- * - Human callers must pass explicit `confirmRunningCascade: true` when running descendants exist.
+ * Enforces the #978 running-work confirmation rule using the single admission owner (`modelRole`
+ * from `modelRoleOf` and `human` in `entryClasses`):
+ * - Goal Coordinator cancelling cards/Tasks of its own Goal proceeds without confirmation.
+ * - Every other model caller is refused when running work would be stopped, directing the person to OpenKit Web.
+ * - Non-model callers (session/local confirmed by `entryClasses` `human`; Tokens cannot supply a digest)
+ *   must match the live `confirmationDigest` when running work would be stopped.
  */
-export function classifyCascadeGuard(
-  action: CascadeAction,
-  affected: CascadeAffectedSummary,
-  caller: CascadeCallerMeta,
-  confirmRunningCascade?: boolean
-): CascadeGuardDecision {
-  if (!affected.hasRunningDescendants) return { allowed: true };
-  if (isAgentCascadeCaller(caller)) {
-    return {
-      allowed: false,
-      code: 'cascade_blocked_for_agent',
-      message: `Refused ${action}: ${affected.runningCount} running descendant(s) would be stopped. Agent callers cannot cascade over running work by default.`,
-      affected,
-    };
+export function assertCascadeConfirmation(input: {
+  readonly action: 'goal.cancel' | 'goal.card.cancel' | 'workspace.archive';
+  readonly affected: CascadeAffectedSummary;
+  readonly confirmationDigest: string;
+  readonly confirmCascadeDigest?: string | undefined;
+  readonly context: AdmittedOperationContext;
+  readonly targetGoalId?: string | undefined;
+}): void {
+  const { action, affected, confirmationDigest, confirmCascadeDigest, context, targetGoalId } =
+    input;
+  if (!affected.hasRunningDescendants) return;
+
+  const modelRole =
+    context.modelRole !== undefined
+      ? context.modelRole
+      : context.kind !== 'public'
+        ? context.kind
+        : context.delivery === 'model'
+          ? 'other'
+          : null;
+
+  if (
+    action === 'goal.card.cancel' &&
+    modelRole === 'coordinator' &&
+    context.kind === 'coordinator' &&
+    targetGoalId !== undefined &&
+    context.goalId === targetGoalId
+  ) {
+    return;
   }
-  if (confirmRunningCascade !== true) {
-    return {
-      allowed: false,
-      code: 'cascade_confirmation_required',
-      message: `Confirmation required before ${action}: ${affected.runningCount} running descendant(s) would be stopped.`,
-      affected,
-    };
+
+  if (modelRole !== null) {
+    throw new OperationError(
+      'cascade_confirmation_required',
+      `Refused ${action}: ${affected.runningCount} running descendant(s) would be stopped. Ask the person to confirm in OpenKit.`,
+      409,
+      { details: { action, affected, confirmationDigest } }
+    );
   }
-  return { allowed: true };
+
+  if (confirmCascadeDigest !== confirmationDigest) {
+    throw new OperationError(
+      'cascade_confirmation_required',
+      `Confirmation required before ${action}: ${affected.runningCount} running descendant(s) would be stopped. Confirm in OpenKit to proceed.`,
+      409,
+      { details: { action, affected, confirmationDigest } }
+    );
+  }
 }

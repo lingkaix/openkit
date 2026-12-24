@@ -71,7 +71,7 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
-import { classifyCascadeGuard, previewCascadeImpact } from './runtime/work-lineage.js';
+import { assertCascadeConfirmation, previewCascadeImpact } from './runtime/work-lineage.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
   fileWorkerListNotebookPageOrigins,
@@ -1702,35 +1702,25 @@ export function createWorkspaceOperations(
       try {
         const actor = publicOperationActor(context);
         await context.recheckAdmission?.();
-        let affected: Awaited<ReturnType<typeof previewCascadeImpact>>['affected'] | undefined;
+        let preview: Awaited<ReturnType<typeof previewCascadeImpact>> | undefined;
         try {
-          const preview = await previewCascadeImpact(
+          preview = await previewCascadeImpact(
             dataRoot,
             { workspaceId: value.workspaceId, action: 'workspace.archive' },
             context.caller,
             context.signal
           );
-          affected = preview.affected;
         } catch {
           // If the Workspace is already archived or missing its active DB, let lifecycle handling decide.
         }
-        if (affected) {
-          const decision = classifyCascadeGuard(
-            'workspace.archive',
-            affected,
-            {
-              kind: context.kind,
-              delivery: context.delivery,
-              ingress: context.ingress,
-              actorKind: context.actorRef.kind,
-            },
-            value.confirmRunningCascade
-          );
-          if (!decision.allowed) {
-            throw new OperationError(decision.code, decision.message, 409, {
-              details: { action: 'workspace.archive', affected: decision.affected },
-            });
-          }
+        if (preview) {
+          assertCascadeConfirmation({
+            action: 'workspace.archive',
+            affected: preview.affected,
+            confirmationDigest: preview.confirmationDigest,
+            confirmCascadeDigest: value.confirmCascadeDigest,
+            context,
+          });
         }
         const archived = await archiveWorkspaceOffMain(dataRoot, {
           caller: userCaller(actor, context),
@@ -1740,7 +1730,7 @@ export function createWorkspaceOperations(
           fileAdmission,
           signal: context.signal,
         });
-        return affected ? { ...archived, affected } : archived;
+        return preview ? { ...archived, affected: preview.affected } : archived;
       } catch (error) {
         throwWorkspaceError(error);
       }

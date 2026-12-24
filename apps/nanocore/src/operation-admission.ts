@@ -577,6 +577,7 @@ async function permitsCaller(
       forMcpClient: input.forMcpClient,
       injectionPath: input.injectionPath,
       kind: input.kind,
+      confirmCascadeDigest: input.confirmCascadeDigest,
     },
     actor: entry.kind === 'public' ? entry.actor : null,
     modelRole: modelRoleOf(entry),
@@ -619,6 +620,7 @@ async function admit(
     ...entry,
     actorRef,
     caller: admission.caller,
+    modelRole: modelRoleOf(entry),
     ...(entry.kind === 'public'
       ? { authentication: auditAuthenticationFromActor(entry.actor) }
       : {}),
