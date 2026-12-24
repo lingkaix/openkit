@@ -25,7 +25,7 @@ Engineering Doctrine D-P5, D-P6 and D-P12; `AGENTS.md` DM-1 and DM-2.
 
 ## Choice
 
-The two documents end. The recommended size of a host that runs NanoCore and NanoHost together (2 CPU, 8 GiB memory, 30 GiB disk) moves to the guide for a first installation, and `apps/nanohost/deploy/host-manifest.json` decides it. The snapshot of version 0.1 of the Open Knowledge Format also ends: the product reads and writes version 0.2.
+The two documents end. The recommended size of a host that runs NanoCore and NanoHost together (2 CPU, 8 GiB memory, 30 GiB disk) moves to the guide for a first installation, and `apps/nanohost/deploy/host-manifest.json` decides it. The deployment reference said that an engineer decides whether it stays a reference document; the deletion ends that open question. The snapshot of version 0.1 of the Open Knowledge Format also ends: the product reads and writes version 0.2.
 
 ## Premises
 
@@ -38,7 +38,7 @@ The two documents end. The recommended size of a host that runs NanoCore and Nan
 - `scripts/validate-doc-model.mjs`: the two paths and the old snapshot leave the closed lists, so the check now refuses these files.
 - `scripts/validate-agent-interface-reachability.mjs`: the two paths leave the list of documents that it scans.
 - `docs/core/README.md` and `docs/core/communication.md`: the lines that pointed to the two documents end. No promise changes.
-- `tests/support/host/AGENTS.md`, HM-4 and HM-6: each names the living owner in place of an archived specification: `docs/cookbooks/persistent-live-acceptance.md`, `apps/nanohost/deploy/host-manifest.json` and `apps/nanohost/deploy/install.sh`. The sentence in HM-6 that asked to check the profile against other copies ends, because the manifest is the only copy.
+- `tests/support/host/AGENTS.md`, HM-4 and HM-6: each names the living owner in place of an archived specification: `docs/cookbooks/persistent-live-acceptance.md`, `apps/nanohost/deploy/host-manifest.json` and `apps/nanohost/deploy/install.sh`. The supported role and host combinations move from the archived specification to the section Supported Hosts of `skills/openkit-ops/references/getting-started.en.md`, unchanged, and HM-6 points there. The sentence in HM-6 that asked to check the profile against other copies ends, because the manifest is the only copy.
 
 ## Reasoning
 

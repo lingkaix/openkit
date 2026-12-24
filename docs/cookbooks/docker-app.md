@@ -143,4 +143,4 @@ The app entrypoint accepts either `OPENKIT_HTTP_PORT` or `PORT`, requires them t
 
 ## Image Boundary
 
-Caddy, App persistence, and runtime persistence belong to the root `Caddyfile` and [the container guide](../../containers/README.md). This recipe keeps the build, shell, and smoke commands.
+Caddy, App persistence, and runtime persistence belong to the root `Caddyfile` and [the App image guide](../../containers/app/README.md). This recipe keeps the build, shell, and smoke commands.

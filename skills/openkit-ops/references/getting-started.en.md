@@ -3,7 +3,17 @@ status: Accepted
 ---
 # Getting Started With OpenKit
 
-This procedure requires an authorized host, a supported container runtime for App-image deployment, persistent storage and a selected release or source revision. NanoHost additionally needs the supported OpenShell runtime. Confirm OS, architecture, available disk and current service bindings before installation. For a small team, start with at least 2 available logical CPU cores, 8 GiB of available memory and 30 GiB of available persistent storage. This is experience, not an admission limit. Image builds and caches can need more.
+This procedure requires an authorized host, a [supported host](#supported-hosts), persistent storage and a selected release or source revision. NanoHost additionally needs the supported OpenShell runtime. Confirm OS, architecture, available disk and current service bindings before installation. For a small team, start with at least 2 available logical CPU cores, 8 GiB of available memory and 30 GiB of available persistent storage. This is experience, not an admission limit. Image builds and caches can need more.
+
+## Supported Hosts
+
+| What you run | Supported host |
+| --- | --- |
+| The published App image | Linux on `amd64` or `arm64` with Docker Engine. Podman, Docker Desktop on macOS and other engines are not qualified. |
+| The packaged NanoHost | Linux on `amd64` or `arm64` with systemd and Docker. `./install.sh --check-host` of the archive checks the exact requirements. There is no Podman support and no native macOS NanoHost. |
+| NanoCore from a source checkout | Linux or macOS on x86_64 or arm64. On macOS, Workers need a separate Linux host with a NanoHost. |
+
+A host outside this table has no fallback: an engine or an architecture is supported only after the project has qualified it.
 
 ## Choose The Installation
 
