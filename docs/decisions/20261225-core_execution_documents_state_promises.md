@@ -26,11 +26,13 @@ Engineering Doctrine D-P6, D-P9, D-P11 and D-P12; the Keep Test, the placement t
 
 ## Choice
 
-A create or a delete of one Sandbox whose result is not proved holds that Sandbox only. The transition S10 of the lifecycle contract and the promises A-SBX-43, A-SBX-78, A-FLT-37 and A-FLT-53 already said so, while the runtime model ended the whole Host Epoch. The runtime model now says the same as they do. A proved fault of the shared parts of the Host still ends the Epoch.
+A create or a delete of one Sandbox whose result is not proved holds that Sandbox only. The transition S10 of the lifecycle contract and the promises A-SBX-43, A-SBX-78, A-FLT-37 and A-FLT-53 already said so, while the runtime model ended the whole Host Epoch. The runtime model now says the same as they do. A proved fault of the shared parts of the Host still ends the Epoch. The sentence that ended the Epoch when the stop of a Sandbox could not start in time contradicted the same rule and is replaced: a stop of the Sandbox ends a read of its files. This changes one statement that `docs/decisions/20261223-turn_and_sandbox_end_separately.md` introduced.
+
+The code of the Host does not follow this rule yet, because it followed the earlier text. This is an open gap of the product, not of the rule. `apps/nanohost/src/workers/sandbox_worker.rs` ends the Epoch when the create of one Sandbox has no usable result, and `apps/nanohost/src/exec_core/host_control.rs` ends it when a stop waits too long for its start. `apps/nanohost/README.md` describes that behaviour and changes together with the code.
 
 Each of the 138 promises names the cases that observe it. "review" stays where these cases do not cover the whole promise. No text and no tier of a numbered promise changes.
 
-Sections for implementation notes, lists of related documents, example lists, field lists that a schema owns, and transition text about a cutover are removed. The rules in them that a replacement implementation must keep stay, in plain words.
+Sections for implementation notes, lists of related documents, example lists, field lists that a schema owns, and transition text about a cutover are removed. The rules in them that a replacement implementation must keep stay, in plain words. The rule that a proved close can release a native login leaves the runtime model, because A-SBX-45 owns it.
 
 ## Premises
 

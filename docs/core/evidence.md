@@ -85,7 +85,7 @@ An execution substrate's private epoch identity, process identifiers, roots, soc
 
 Audit should store references, summaries, hashes, stable IDs, or redacted excerpts where needed.
 
-An audit actor uses the `ActorRef` semantics from `docs/core/identity.md`. Display names and email addresses may appear only as redacted point-in-time summaries; they are not durable actor identifiers. The record also names the kind of the presented credential and, when the credential has a record, its identity. Actor identity does not replace credential identity: incident review must still find the actions that were made through a revoked credential. The record contains no secret material, header, cookie, Token hash or invitation secret. A credential identity in the history grants no authority, also after a Workspace export and import.
+An audit actor uses the `ActorRef` semantics from `docs/core/identity.md`. Display names and email addresses may appear only as redacted point-in-time summaries; they are not durable actor identifiers. The record also names the kind of the presented credential and, when the credential has a record, its identity. Actor identity does not replace credential identity: incident review must still find the actions that were made through a revoked credential. This record of the credential contains no entry channel, secret material, header, cookie, Token hash or invitation secret. A credential identity in the history grants no authority, also after a Workspace export and import.
 
 ### Audit Source Of Truth
 
@@ -157,6 +157,8 @@ Agent-capability-mediated calls are the current owner boundary for OpenKit usage
 The gateway projection should be able to explain what resources were consumed by a capability call and which workspace, thread, turn, item, agent, and Worker launch caused that consumption.
 
 Provider-native units may be preserved under extension namespaces, but normalized units should be available for product surfaces.
+
+Budget enforcement reads accepted measurements. It MUST NOT change a recorded quantity and MUST NOT turn an estimated cost into observed usage.
 
 ### Usage Attribution
 

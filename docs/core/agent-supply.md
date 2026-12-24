@@ -171,9 +171,12 @@ Core should be able to explain which setup source and resolution inputs produced
 
 A person who may configure an active Workspace can attach one public repository to it and refresh the attached commit. That person names the repository and either a branch or its default branch.
 
+- Core MUST read only from the public host that it supports, which is GitHub over HTTPS, and MUST NOT follow a redirect, because a redirect can lead from a public address into a private network.
 - Core MUST read the repository without credentials and MUST store the exact commit, not a name that can move.
 - The attachment MUST NOT give a credential, a network grant or the right to publish. The network rules of the Agent and of the Workspace still decide whether a Worker can fetch the repository.
 - Core MUST refuse an attachment that it cannot prove usable under the current source rules and for the Agent that would use it.
+- A refresh moves only the commit. The attachment MUST NOT change to another repository.
+- Only a person who may configure the Workspace MAY see the state of the attachment.
 - The attachment MUST NOT replace a catalog of data sources that an operator wrote.
 - Each change of the attachment or of its commit MUST have an Audit record.
 - When Core cannot confirm that a change was recorded or took effect, it MUST report what it observed and MUST NOT repeat the change by itself.
