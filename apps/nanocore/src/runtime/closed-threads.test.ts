@@ -102,7 +102,11 @@ it('keeps what a Thread for some members only asks and tells away from the other
   const client = getCoreStorageClient(dataRoot);
   const ask = async (threadId: string) => {
     const ids = { threadId: allocateEntityId('th'), turnId: allocateEntityId('tu') };
-    await client.write(target, knowledgeWorkOperations.ops.start, { ...work(threadId), ...ids });
+    await client.write(target, knowledgeWorkOperations.ops.start, {
+      ...work(threadId),
+      ...ids,
+      givesFiles: false,
+    });
     return (await getThread(core(), ids.threadId)).visibility;
   };
   const tell = (threadId: string) =>
