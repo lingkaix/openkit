@@ -526,8 +526,8 @@ async function runPublicWorkerMcpLifecycleBody(resources: LifecycleCaseResources
       priorArtifact: { artifactId: firstTurn.artifactId, turnId: firstTurn.turnId },
       expectedResume,
       startupPredecessor: {
-        incarnationId: siblingTurn.incarnationId,
-        storage: siblingTurn.storage,
+        incarnationId: firstTurn.incarnationId,
+        storage: firstTurn.storage,
       },
     });
     assert.notEqual(firstTurn.turnId, secondTurn.turnId);
@@ -798,11 +798,6 @@ async function runPublicWorkerMcpTurn(input: {
     }
   );
 
-  if (input.startupPredecessor) {
-    // R0-P7/P11: the ready successor proves physical absence without a historical Delete.
-    const { command } = await waitForEffect(h2, 'storage.inspect', () => taskFailure);
-    await settleDetachedStorage(h2, command, input.startupPredecessor.storage);
-  }
   const inspection = await answerImageAcquiresUntilInspect(h2, () => taskFailure, true);
   await settleJsonEffect(h2, 'image.inspect', {
     requestId: inspection.command.requestId,
@@ -819,6 +814,11 @@ async function runPublicWorkerMcpTurn(input: {
       workingDirectory: '/workspace',
     },
   });
+  if (input.startupPredecessor) {
+    // R0-P7/P11: the ready successor proves physical absence without a historical Delete.
+    const { command } = await waitForEffect(h2, 'storage.inspect', () => taskFailure);
+    await settleDetachedStorage(h2, command, input.startupPredecessor.storage);
+  }
   const sandbox = await waitForEffect(h2, 'sandbox.create', () => taskFailure);
   const sandboxId = requireString(sandbox.command.sandboxId, 'Sandbox id');
   const incarnationId = requireString(sandbox.command.incarnationId, 'Sandbox incarnation');
@@ -1140,7 +1140,11 @@ async function runPublicWorkerMcpTurn(input: {
   assert.equal(finalStatus.status, 200, responseFailure('Worker final status', finalStatus));
 
   const exports: Array<{ presence: string; relativePath: string }> = [];
+  // A resumed session already proved its conversation digest at open and turn.start, so Core keeps
+  // the conversation there and never asks for a closeout session.inspect.
+  const expectsCloseoutInspect = !input.expectedResume;
   const inspected = await (async () => {
+    if (!expectsCloseoutInspect) return null;
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
       throwIfFailed(taskFailure);
@@ -1182,16 +1186,18 @@ async function runPublicWorkerMcpTurn(input: {
     }
     throw new Error('Timed out waiting for Harness session.inspect.');
   })();
-  harnessOperations.push(inspected.operation);
   const reusableHandle = input.reusableHandle === true;
   const inspectedHandleDigest = reusableHandle ? 'a'.repeat(64) : resumeDigest;
-  await settleHarness(h2, integrationBindingRef, sandboxBindingRef, inspected, {
-    childState: 'absent',
-    cleanupState: 'clean',
-    nativeHandleDigest: inspectedHandleDigest,
-    nativeHandleState: inspectedHandleDigest ? 'ready' : 'pending',
-    state: !reusableHandle && resumeDigest ? 'failed' : 'open',
-  });
+  if (inspected !== null) {
+    harnessOperations.push(inspected.operation);
+    await settleHarness(h2, integrationBindingRef, sandboxBindingRef, inspected, {
+      childState: 'absent',
+      cleanupState: 'clean',
+      nativeHandleDigest: inspectedHandleDigest,
+      nativeHandleState: inspectedHandleDigest ? 'ready' : 'pending',
+      state: !reusableHandle && resumeDigest ? 'failed' : 'open',
+    });
+  }
 
   const taskResponse = await taskPromise;
   assert.equal(taskResponse.status, 202, `Task start returned ${taskResponse.status}.`);
@@ -1351,9 +1357,13 @@ async function runPublicWorkerMcpTurn(input: {
   }
   assert.deepEqual(
     harnessOperations,
-    reusableHandle
-      ? ['session.open', 'turn.start', 'session.inspect', 'session.close']
-      : ['session.open', 'turn.start', 'session.inspect']
+    // A resumed session opens with its conversation digest already proved, so Core keeps it at
+    // turn.start and no closeout session.inspect is needed.
+    input.expectedResume
+      ? ['session.open', 'turn.start', 'session.close']
+      : reusableHandle
+        ? ['session.open', 'turn.start', 'session.inspect', 'session.close']
+        : ['session.open', 'turn.start', 'session.inspect']
   );
   const captureRelativeRoot = `${environmentPackage.scope.threadId}/codex/capture/${environmentPackage.scope.turnId}/`;
   assert.deepEqual(exports, [
@@ -1398,7 +1408,13 @@ async function runPublicWorkerMcpTurn(input: {
   const initialCollection = resumeDigest ? 'capture' : 'baseline';
   assert.deepEqual(
     collections,
-    reusableHandle ? [initialCollection, 'capture'] : [initialCollection, 'capture', 'capture']
+    // A resumed Worker keeps its place cursor, so Core collects no baseline and no opening capture
+    // again; only the closeout capture of what this Turn changed remains.
+    input.expectedResume
+      ? ['capture']
+      : reusableHandle
+        ? [initialCollection, 'capture']
+        : [initialCollection, 'capture', 'capture']
   );
   assert.ok(importCount >= 1);
   return {
