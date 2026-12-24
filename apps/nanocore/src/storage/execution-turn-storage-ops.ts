@@ -16,7 +16,7 @@ import {
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { NativeEnvironmentRecordSchema } from '@openkit/worker-protocol';
 import { z } from 'zod';
-import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { appendAuditEvent, prepareAuditEvent, readTurnInterruptAudit } from '../audit-events.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import { readAgentEnvironmentPackageSnapshotByIdOffMain } from '../runtime/aep-snapshot-store.js';
 import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
@@ -3391,7 +3391,10 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           threadId: row.thread_id,
           turnId: row.id,
           status: row.status === 'Waiting' ? 'Running' : row.status,
-          isToStop: row.status === 'Cancelling' || isAskedToStop(tx, row.id, stored.agentScope),
+          isToStop:
+            row.status === 'Cancelling' ||
+            readTurnInterruptAudit(tx, workspaceId, row.thread_id, row.id) !== null ||
+            isAgentStopping(tx, row.id, stored.agentScope),
           triggerActor,
         };
       });
@@ -3403,17 +3406,14 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
 const ops = executionTurnStorageOperations.ops;
 
 /**
- * Whether somebody decided to stop a Turn whose Worker works between two effects. The Turn itself then
- * still runs, so the decision is in the record of the request, or in the Agent whose work was stopped.
+ * Whether the Agent of a Turn has to stop it. The decision is only there, or in the record of the request,
+ * while the Worker works between two effects: the Turn itself then still runs.
  */
-function isAskedToStop(tx: StorageReadTx, turnId: string, scope: TurnRow['stored']['agentScope']) {
-  if (
-    tx.get(
-      `SELECT 1 FROM audit_events WHERE turn_id = ? AND action = 'turn.interrupt' LIMIT 1`,
-      turnId
-    )
-  )
-    return true;
+function isAgentStopping(
+  tx: StorageReadTx,
+  turnId: string,
+  scope: TurnRow['stored']['agentScope']
+) {
   if (!scope) return false;
   const { scopeKey, scopeThreadId: threadId } = scope;
   const agent = readAgent(tx, { threadId, scopeKey });

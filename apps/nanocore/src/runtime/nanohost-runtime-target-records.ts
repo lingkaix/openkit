@@ -695,11 +695,10 @@ function mutateHostRuntimeTargetInTx(
       input.authoritativeGeneration === existing.connection_generation ||
       (closesCurrent && input.authoritativeGeneration === null);
     if (!closesCurrent && !provesPredecessorFenced) return;
+    // A connection that ends proves nothing about the Epoch, also when it was refused beside the one that
+    // works. The Host can come back with it until its time ends (A-FLT-39).
     const keepEpochForReattach =
-      closesCurrent &&
-      input.authoritativeGeneration === null &&
-      existing.lifecycle_state === 'Online' &&
-      existing.physical_epoch !== null;
+      closesCurrent && existing.lifecycle_state === 'Online' && existing.physical_epoch !== null;
     runObjectFactWrite(tx, {
       kind: 'fact',
       object: 'Host',

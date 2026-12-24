@@ -448,7 +448,6 @@ function nativeOutcome({ status }: BrokerWorkerFinalStatus): LifecycleOutcome {
   }
 }
 
-/** Creates the off-Main Worker Turn execution runner and `TurnExecution` seam. */
 /** Refuses a Turn whose Thread still holds what an earlier Worker left. */
 const threadHeld = () =>
   new OperationError(
@@ -457,6 +456,7 @@ const threadHeld = () =>
     409
   );
 
+/** Creates the off-Main Worker Turn execution runner and `TurnExecution` seam. */
 export function createWorkerTurnRunner(deps: {
   readonly dataRoot: string;
   readonly hosts: HostsCoreModule;

@@ -778,7 +778,6 @@ export const workerControlStorageOperations = defineOwnerStorageOperations('Exec
       ) !== undefined,
   },
 
-  /** One line for each event of a Worker that Core took: its sequence, a space and the digest of its record. */
   /** The digests of the credentials with which a Worker reached Core. Its row outlives the Worker. */
   readRouteCredentialDigests: {
     kind: 'read',
@@ -812,6 +811,7 @@ export const workerControlStorageOperations = defineOwnerStorageOperations('Exec
     },
   },
 
+  /** One line for each event of a Worker that Core took: its sequence, a space and the digest of its record. */
   readAcceptedEventDigests: {
     kind: 'read',
     op: 'execution.worker-control.read-accepted-event-digests',
