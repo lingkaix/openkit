@@ -12,7 +12,7 @@ listed here.
 - `docs/roles/builder.md` — Question: what is the smallest coherent change inside the owned paths?
 - `docs/roles/consultant.md` — Question: is the work worth doing, and is the route reasonable and feasible?
 - `docs/roles/coordinator.md` — The coordinator is the primary of the whole project work state.
-- `docs/roles/exemplars.md` — One reviewed, current-model repository example per common work type so workers copy good patterns rather than weak local ones.
+- `docs/roles/exemplars.md` — One reviewed example per common kind of work, so that a worker copies a good pattern instead of the nearest one.
 - `docs/roles/researcher.md` — Question: what does independent external evidence say?
 - `docs/roles/reviewer.md` — Question: is the actual result correct, complete, simple, and aligned with its owners?
 - `docs/roles/test-author.md` — Question: what failing check derives from the accepted behavior?
@@ -37,7 +37,7 @@ listed here.
 - `docs/core/identity.md` — Owns Users, Workspace memberships, authentication sessions, Tokens, invitations, automation identities, integration identities, and the actor reference that…
 - `docs/core/knowledge.md` — This document defines OpenKit knowledge semantics.
 - `docs/core/mediation.md` — This document defines OpenKit mediation semantics for operation definition and invocation, worker capability supply, and internal-role Tool projection.
-- `docs/core/module-map.md` — This document describes the 20 owner modules of the NanoCore, NanoHost and shared-package production code.
+- `docs/core/module-map.md` — This document tells a reader which module owns a concern and where its code starts.
 - `docs/core/policy.md` — Owns authorization in OpenKit: the Policy concepts (Subject, Action, Resource, Context and PermissionDecision), how a decision is evaluated and combined,…
 - `docs/core/protocol.md` — Owns the protocol model that app clients, Core, bridge services, agent adapters and local or remote agents share: the shared entity identifier rule,…
 - `docs/core/runtime-model.md` — This document defines OpenKit runtime semantics.

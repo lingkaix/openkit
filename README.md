@@ -41,9 +41,9 @@ Read the [Product Vision](./docs/product-vision.md) for the long-term direction,
 
 ## Current Status
 
-OpenKit is in internal developer preview. The implemented product centers on NanoCore local and server foundations, durable Workspace history, Goal Mode, the Action Center, artifacts, evidence, Knowledge foundations, remote MCP with guide and the operations package's administrator CLI, bounded worker execution through NanoCore-managed coordination, and a controlled verifiable `linux/arm64` NanoHost distribution. NanoHost runtime release readiness remains gated by the separate exact-product A1 noninterference proof.
+OpenKit is in internal developer preview. It runs as one server, NanoCore, that a team uses through the Web workbench or connects its own agents to over MCP. A Workspace holds private conversations with the Assistant, Tasks and Goals that Workers carry out in Sandboxes on a NanoHost, Artifacts, Knowledge and Automations. The [release notes](./release-notes/README.md) say what each version contains and what it does not do yet.
 
-The NanoCore App API is the current stabilization boundary. The Web UI remains part of the product direction and follows stable NanoCore capabilities instead of defining Core behavior.
+The contract that stabilizes first is the App API of NanoCore. The Web workbench is one client of it and does not define what the server does.
 
 For end-user guidance, start with the [Getting Started manual](./skills/openkit-ops/references/getting-started.en.md) and [Using OpenKit manual](./skills/openkit-ops/references/using-openkit.en.md). These references are packaged in the independent `openkit-ops` Skill for Agent-assisted operation.
 
@@ -71,11 +71,11 @@ Read the [Contributing Guide](./CONTRIBUTING.md) for the development and review 
 
 ### Understand The System
 
-Start with the [documentation index](./docs/INDEX.md), then read [Doctrine](./docs/core/doctrine.md), [Architecture](./docs/core/architecture.md), and the [Work Model](./docs/core/work-model.md). Component-specific entry points live in the [apps guide](./apps/README.md), [packages guide](./packages/README.md), and [Skill guide](./skills/README.md).
+Start with the [documentation index](./docs/INDEX.md), then read [Doctrine](./docs/core/doctrine.md), [Architecture](./docs/core/architecture.md), and the [Work Model](./docs/core/work-model.md). The [Module Map](./docs/core/module-map.md) says where the code of each concern starts. Component-specific entry points live in the [apps guide](./apps/README.md), [packages guide](./packages/README.md), and [Skill guide](./skills/README.md).
 
 ### Plan, Implement, And Verify Changes
 
-Use the [repository agent rules](./AGENTS.md) for work process (section P), evidence quality (section V), and document authority and lifecycle (section DM). Maintainers preparing a release should follow the [Release Cookbook](./docs/cookbooks/release.md) and its owning [Release Management specification](legacy:docs/specs/20260829-release_management.md).
+Use the [repository agent rules](./AGENTS.md) for work process (section P), evidence quality (section V), and document authority and lifecycle (section DM). Maintainers preparing a release should follow the [Release Cookbook](./docs/cookbooks/release.md).
 
 Agent contributors must also follow the repository [Agent Execution Contract](./AGENTS.md).
 

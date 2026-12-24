@@ -7,7 +7,7 @@ This folder holds the stable OpenKit core model and the governance rules for pro
 
 Core documents define the product-independent semantics that should remain stable when implementation modules, package layout, storage details, UI projections, deployment shapes, or runtime adapters change.
 
-The goal is to keep promoted concepts, aspect principles, contracts, lifecycle vocabulary, ownership boundaries, and conformance expectations coherent without mixing core doctrine with implementation plans, lower-level specs, or unresolved questions.
+The goal is to keep promoted concepts, aspect principles, contracts, lifecycle vocabulary, ownership boundaries, and conformance expectations coherent without mixing core doctrine with implementation plans or unresolved questions.
 
 [The lifecycle contract](lifecycle-contract.json) is the single structured authority for target Core lifecycle states, transitions, owners and exits.
 
@@ -61,8 +61,8 @@ Use these layers when deciding where content belongs:
 - `docs/deployment.md` is a platform reference containing calibrated deployment judgments and a direct link index to owning documents and executable or operator projections; it owns no deployment doctrine.
 - `docs/product-vision.md` contains product-level mission, positioning, audience, and high-level product direction. Module-level principles belong in the relevant core aspect document.
 - Structured contracts under `docs/core/*.json` contain exact machine-readable data that a Core aspect owns.
-- `docs/app-api.md` is a platform reference containing calibrated App API judgments and direct owner and generated-projection link indexes; concrete endpoints, read models, and gateway APIs remain with their accepted specifications and executable owners.
-- `temp/research/` contains temporary external research evidence packages that are not committed. Durable findings must be promoted into specs, core docs, change records, or other canonical project documents with stable source citations.
+- `docs/app-api.md` is a platform reference containing calibrated App API judgments and direct owner and generated-projection link indexes; concrete endpoints, read models, and gateway APIs remain with their executable owners.
+- `temp/research/` contains temporary external research evidence packages that are not committed. Move a durable finding to its owner, with a stable source citation.
 - `docs/decisions/` contains post-reset decision records. A Core document links the record beside the rule it supports. An author writing one reads the checked heading list `DECISION_HEADINGS` in `scripts/validate-doc-model.mjs` — the validator enforces those exact level-two headings in order, and guidance does not copy the list — and follows one accepted record, `docs/decisions/20261220-vault_review_projection.md`.
 
 ## Canonical Definition Rules
@@ -75,11 +75,7 @@ Other documents may project a canonical term into their own aspect. For example,
 
 When content repeats a definition already owned elsewhere, replace the repeated definition with a cross-reference and explain only the aspect-specific projection.
 
-Specs that introduce durable concepts must include a core-alignment explanation: which core documents they follow, which canonical terms they use, whether they add a candidate concept, and whether a core document must be updated when the spec is accepted.
-
-Core documents must not depend downward on specs. Specs may cite core documents as stable doctrine, but core documents must not cite specs as authority, implementation detail, related reading, or deferred ownership.
-
-Core documents must not contain unresolved questions. If a candidate decision is not stable enough for core, keep it in the owning spec, change record, GitHub issues, or uncommitted working space until it is ready to promote.
+Core documents must not contain unresolved questions. If a candidate decision is not stable enough for Core, keep it in a GitHub issue or uncommitted working space until it is ready to promote.
 
 ## Aspect File Standard
 
@@ -212,4 +208,4 @@ Document families, authority layers, single-home rules, and keeping history in G
 
 All core aspect files are accepted as current doctrine for their aspect. Promote a concept into `docs/core/` only when it passes the keep test above and has an identified aspect owner; keep implementation-specific details in structured contracts, package guides, or code.
 
-An engineer-approved decision or accepted surviving authority must authorize a Core aspect retirement before execution. Retirement deletes the ended Core document in the change that lands its replacement or removal, after every canonical term, principle, invariant, related specification, and inbound link has an explicit disposition, and updates inbound references in the same change. Rely on Git for history rather than adding a `docs/core/retired/` directory, terminal status, archive metadata, or byte freeze.
+An engineer-approved decision or accepted surviving authority must authorize a Core aspect retirement before execution. Retirement deletes the ended Core document in the change that lands its replacement or removal, after every canonical term, principle, invariant and inbound link has an explicit disposition, and updates inbound references in the same change. Rely on Git for history rather than adding a `docs/core/retired/` directory, terminal status, archive metadata, or byte freeze.
