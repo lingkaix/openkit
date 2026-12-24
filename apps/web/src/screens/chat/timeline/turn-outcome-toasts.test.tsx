@@ -85,6 +85,17 @@ function mountToasts(
   const attentionList = vi
     .fn()
     .mockImplementation(async () => ({ items: options.attentionRows?.() ?? [] }));
+  const conversationNavigation = vi.fn().mockResolvedValue({
+    items: [
+      {
+        thread: {
+          id: THREAD_B,
+          name: 'Release checklist',
+        },
+        activity: 'idle',
+      },
+    ],
+  });
   const client = {
     core: {
       meta: vi.fn().mockResolvedValue({ version: '0.7.0' }),
@@ -107,17 +118,7 @@ function mountToasts(
         ],
       }),
       'attention.list': attentionList,
-      'conversation.navigation': vi.fn().mockResolvedValue({
-        items: [
-          {
-            thread: {
-              id: THREAD_B,
-              name: 'Release checklist',
-            },
-            activity: 'idle',
-          },
-        ],
-      }),
+      'conversation.navigation': conversationNavigation,
       'thread.list': vi.fn().mockResolvedValue({ items: [] }),
     },
   } as unknown as CoreClient;
@@ -127,6 +128,7 @@ function mountToasts(
   return {
     queryClient,
     attentionList,
+    conversationNavigation,
     subscribeWorkspaceTurnOutcomes,
     ...render(
       <MemoryRouter initialEntries={[initialPath]}>
@@ -411,5 +413,484 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     expect(toastQueue.visibleToasts).toHaveLength(0);
     nowSpyB.mockRestore();
     mountedB.unmount();
+  });
+
+  it('N8-A2: shows exactly one toast on return when a failure arrives while unfocused or behind a dialog, in both arrival orders', async () => {
+    const blockedRowFor = (turnId: string): AttentionListRow => ({
+      id: `blocked:${turnId}`,
+      workspaceId: WORKSPACE_ID,
+      kind: 'blocked_turn',
+      threadId: THREAD_B,
+      turnId,
+      title: 'Run failed',
+      summary: 'Worker could not continue.',
+      severity: 'blocked',
+      blocking: false,
+      createdAt: '2026-12-24T00:00:01.000Z',
+      ageSeconds: 1,
+      origin: {
+        startedBy: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+        startedAt: '2026-12-24T00:00:00.000Z',
+        viewerStartedRun: true,
+        viewerCausedHandoff: false,
+        viewerWaitsOn: true,
+      },
+      source: {
+        type: 'execution_attempt',
+        attemptId: `att_${turnId}`,
+        backendId: 'openshell',
+        phase: 'closed',
+        disposition: 'unknown',
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        turnId,
+      },
+      actions: [],
+    });
+
+    // Case 1: Unfocused -> stream arrives first -> attention row arrives -> window regains focus.
+    const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    let currentAttention: AttentionListRow[] = [];
+    const streamA = createStreamChannel();
+    const mountedA = mountToasts(streamA, `/w/${WORKSPACE_ID}/t/${THREAD_A}`, {
+      attentionRows: () => currentAttention,
+    });
+    await waitFor(() => expect(mountedA.attentionList).toHaveBeenCalled());
+
+    // Lose focus.
+    hasFocusSpy.mockReturnValue(false);
+    await act(async () => {
+      window.dispatchEvent(new Event('blur'));
+    });
+
+    // Stream delivers failed TURN_1 while unfocused.
+    await act(async () => {
+      streamA.push({ type: 'primed', cursor: 50 });
+      streamA.push({
+        type: 'turn-outcome',
+        cursor: 51,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        threadName: 'Release checklist',
+        turnId: TURN_1,
+        outcome: 'failed',
+        status: 'failed',
+        title: 'Run failed',
+        summary: null,
+        completedAt: '2026-12-24T00:00:01.000Z',
+        viewerWaitsOn: true,
+      });
+    });
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+
+    // 5-second attention refresh delivers blocked:TURN_1 while STILL unfocused.
+    currentAttention = [blockedRowFor(TURN_1)];
+    await act(async () => {
+      await mountedA.queryClient.invalidateQueries();
+    });
+    await waitFor(() => expect(mountedA.attentionList.mock.calls.length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(mountedA.conversationNavigation).toHaveBeenCalled());
+    // Let the unfocused effect run with the loaded attention row + audience before returning.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+
+    // Person returns (window regains focus) -> MUST show exactly 1 toast.
+    hasFocusSpy.mockReturnValue(true);
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitFor(() => expect(toastQueue.visibleToasts).toHaveLength(1));
+    expect(toastMessage(toastQueue.visibleToasts[0])).toContain('Run failed');
+    mountedA.unmount();
+
+    // Case 2: Dialog open -> stream arrives first -> attention row arrives -> dialog closes.
+    resetToastPolicy();
+    clearCrossTabToastClaims();
+    toastQueue.clear();
+    currentAttention = [];
+    const streamB = createStreamChannel();
+    const mountedB = mountToasts(streamB, `/w/${WORKSPACE_ID}/t/${THREAD_A}`, {
+      attentionRows: () => currentAttention,
+    });
+    await waitFor(() => expect(mountedB.attentionList).toHaveBeenCalled());
+
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    document.body.appendChild(dialog);
+    await act(async () => {
+      document.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    });
+
+    await act(async () => {
+      streamB.push({ type: 'primed', cursor: 60 });
+      streamB.push({
+        type: 'turn-outcome',
+        cursor: 61,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        threadName: 'Release checklist',
+        turnId: TURN_2,
+        outcome: 'failed',
+        status: 'failed',
+        title: 'Run failed',
+        summary: null,
+        completedAt: '2026-12-24T00:00:02.000Z',
+        viewerWaitsOn: true,
+      });
+    });
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+
+    currentAttention = [blockedRowFor(TURN_2)];
+    await act(async () => {
+      await mountedB.queryClient.invalidateQueries();
+    });
+    await waitFor(() => expect(mountedB.attentionList.mock.calls.length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(mountedB.conversationNavigation).toHaveBeenCalled());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+
+    dialog.remove();
+    await act(async () => {
+      document.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    });
+    await waitFor(() => expect(toastQueue.visibleToasts).toHaveLength(1));
+    expect(toastMessage(toastQueue.visibleToasts[0])).toContain('Run failed');
+    mountedB.unmount();
+
+    // Case 3: Reverse order while unfocused -> attention row arrives first -> stream arrives -> focus returns -> 1 toast.
+    resetToastPolicy();
+    clearCrossTabToastClaims();
+    toastQueue.clear();
+    currentAttention = [];
+    const streamC = createStreamChannel();
+    const mountedC = mountToasts(streamC, `/w/${WORKSPACE_ID}/t/${THREAD_A}`, {
+      attentionRows: () => currentAttention,
+    });
+    await waitFor(() => expect(mountedC.attentionList).toHaveBeenCalled());
+
+    hasFocusSpy.mockReturnValue(false);
+    await act(async () => {
+      window.dispatchEvent(new Event('blur'));
+    });
+
+    currentAttention = [blockedRowFor(TURN_1)];
+    await act(async () => {
+      await mountedC.queryClient.invalidateQueries();
+    });
+    await waitFor(() => expect(mountedC.attentionList.mock.calls.length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(mountedC.conversationNavigation).toHaveBeenCalled());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+
+    await act(async () => {
+      streamC.push({ type: 'primed', cursor: 65 });
+      streamC.push({
+        type: 'turn-outcome',
+        cursor: 66,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        threadName: 'Release checklist',
+        turnId: TURN_1,
+        outcome: 'failed',
+        status: 'failed',
+        title: 'Run failed',
+        summary: null,
+        completedAt: '2026-12-24T00:00:03.000Z',
+        viewerWaitsOn: true,
+      });
+    });
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+
+    hasFocusSpy.mockReturnValue(true);
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitFor(() => expect(toastQueue.visibleToasts).toHaveLength(1));
+    expect(toastMessage(toastQueue.visibleToasts[0])).toContain('Run failed');
+    mountedC.unmount();
+  });
+
+  it('N8-A3: enforces one cross-tab claim per failed Turn across both attention and stream, claiming only when a tab can show it', async () => {
+    const blockedRowFor = (turnId: string): AttentionListRow => ({
+      id: `blocked:${turnId}`,
+      workspaceId: WORKSPACE_ID,
+      kind: 'blocked_turn',
+      threadId: THREAD_B,
+      turnId,
+      title: 'Run failed',
+      summary: 'Worker could not continue.',
+      severity: 'blocked',
+      blocking: false,
+      createdAt: '2026-12-24T00:00:01.000Z',
+      ageSeconds: 1,
+      origin: {
+        startedBy: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+        startedAt: '2026-12-24T00:00:00.000Z',
+        viewerStartedRun: true,
+        viewerCausedHandoff: false,
+        viewerWaitsOn: true,
+      },
+      source: {
+        type: 'execution_attempt',
+        attemptId: `att_${turnId}`,
+        backendId: 'openshell',
+        phase: 'closed',
+        disposition: 'unknown',
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        turnId,
+      },
+      actions: [],
+    });
+
+    // Probe 1: Another tab already claimed TURN_1 -> neither stream nor attention toasts here.
+    expect(claimCrossTabToast(`turn-failure:${TURN_1}`)).toBe(true);
+    let currentAttention: AttentionListRow[] = [];
+    const stream1 = createStreamChannel();
+    const mounted1 = mountToasts(stream1, `/w/${WORKSPACE_ID}/t/${THREAD_A}`, {
+      attentionRows: () => currentAttention,
+    });
+    await waitFor(() => expect(mounted1.attentionList).toHaveBeenCalled());
+
+    await act(async () => {
+      stream1.push({ type: 'primed', cursor: 70 });
+      stream1.push({
+        type: 'turn-outcome',
+        cursor: 71,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        threadName: 'Release checklist',
+        turnId: TURN_1,
+        outcome: 'failed',
+        status: 'failed',
+        title: 'Run failed',
+        summary: null,
+        completedAt: '2026-12-24T00:00:01.000Z',
+        viewerWaitsOn: true,
+      });
+    });
+    currentAttention = [blockedRowFor(TURN_1)];
+    await act(async () => {
+      await mounted1.queryClient.invalidateQueries();
+    });
+    await waitFor(() => expect(mounted1.attentionList.mock.calls.length).toBeGreaterThanOrEqual(2));
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+
+    // Probe 2: Attention row toasts TURN_2 here -> records cross-tab claim so another tab cannot claim TURN_2.
+    currentAttention = [blockedRowFor(TURN_1), blockedRowFor(TURN_2)];
+    await act(async () => {
+      await mounted1.queryClient.invalidateQueries();
+    });
+    await waitFor(() => expect(toastQueue.visibleToasts).toHaveLength(1));
+    expect(claimCrossTabToast(`turn-failure:${TURN_2}`)).toBe(false);
+    mounted1.unmount();
+
+    // Probe 3: Unfocused tab receives stream failure -> must NOT claim cross-tab while unfocused,
+    // so the focused tab can still claim it; when the unfocused tab regains focus, it stays silent.
+    resetToastPolicy();
+    clearCrossTabToastClaims();
+    toastQueue.clear();
+    const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    const stream3 = createStreamChannel();
+    const mounted3 = mountToasts(stream3, `/w/${WORKSPACE_ID}/t/${THREAD_A}`, {
+      attentionRows: () => [],
+    });
+    await waitFor(() => expect(mounted3.attentionList).toHaveBeenCalled());
+
+    await act(async () => {
+      stream3.push({ type: 'primed', cursor: 80 });
+      stream3.push({
+        type: 'turn-outcome',
+        cursor: 81,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        threadName: 'Release checklist',
+        turnId: TURN_1,
+        outcome: 'failed',
+        status: 'failed',
+        title: 'Run failed',
+        summary: null,
+        completedAt: '2026-12-24T00:00:01.000Z',
+        viewerWaitsOn: true,
+      });
+    });
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+
+    // Focused second tab can still claim TURN_1 because unfocused Tab 1 did not steal it.
+    expect(claimCrossTabToast(`turn-failure:${TURN_1}`)).toBe(true);
+
+    // When Tab 1 regains focus, TURN_1 is already claimed by Tab 2 -> stays silent.
+    hasFocusSpy.mockReturnValue(true);
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+    mounted3.unmount();
+  });
+
+  it('N8-B1: does not swallow a live failure present in the first attention read and does not toast pre-existing failures when a stream event arrives first', async () => {
+    const blockedRowFor = (turnId: string, title: string): AttentionListRow => ({
+      id: `blocked:${turnId}`,
+      workspaceId: WORKSPACE_ID,
+      kind: 'blocked_turn',
+      threadId: THREAD_B,
+      turnId,
+      title,
+      summary: 'Worker could not continue.',
+      severity: 'blocked',
+      blocking: false,
+      createdAt: '2026-12-24T00:00:01.000Z',
+      ageSeconds: 1,
+      origin: {
+        startedBy: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+        startedAt: '2026-12-24T00:00:00.000Z',
+        viewerStartedRun: true,
+        viewerCausedHandoff: false,
+        viewerWaitsOn: true,
+      },
+      source: {
+        type: 'execution_attempt',
+        attemptId: `att_${turnId}`,
+        backendId: 'openshell',
+        phase: 'closed',
+        disposition: 'unknown',
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        turnId,
+      },
+      actions: [],
+    });
+
+    // (a) Live stream failure TURN_1 arrives alongside a first attention read that already holds
+    // both live TURN_1 and pre-existing TURN_2 -> TURN_1 MUST toast once, pre-existing TURN_2 stays silent.
+    let resolveFirstAttention!: (rows: AttentionListRow[]) => void;
+    const firstAttentionPromise = new Promise<AttentionListRow[]>((resolve) => {
+      resolveFirstAttention = resolve;
+    });
+    const streamA = createStreamChannel();
+    const mountedA = mountToasts(streamA, `/w/${WORKSPACE_ID}/t/${THREAD_A}`, {
+      attentionRows: () => {
+        throw new Error('replaced below');
+      },
+    });
+    mountedA.attentionList.mockReset();
+    mountedA.attentionList.mockImplementation(async () => ({ items: await firstAttentionPromise }));
+    await act(async () => {
+      await mountedA.queryClient.resetQueries();
+    });
+
+    // Stream delivers live TURN_1 BEFORE first attention read resolves (also tests N8-B1(b)!).
+    await act(async () => {
+      streamA.push({ type: 'primed', cursor: 90 });
+      streamA.push({
+        type: 'turn-outcome',
+        cursor: 91,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        threadName: 'Release checklist',
+        turnId: TURN_1,
+        outcome: 'failed',
+        status: 'failed',
+        title: 'Live failure',
+        summary: null,
+        completedAt: '2026-12-24T00:00:01.000Z',
+        viewerWaitsOn: true,
+      });
+    });
+    await waitFor(() => expect(toastQueue.visibleToasts).toHaveLength(1));
+    expect(toastMessage(toastQueue.visibleToasts[0])).toContain('Live failure');
+
+    // Now the first attention.list read resolves with BOTH live TURN_1 and old pre-existing TURN_2.
+    // Pre-existing TURN_2 MUST be primed (silent), leaving exactly 1 toast!
+    await act(async () => {
+      resolveFirstAttention([
+        blockedRowFor(TURN_1, 'Live failure'),
+        blockedRowFor(TURN_2, 'Old pre-existing failure'),
+      ]);
+      await firstAttentionPromise;
+    });
+    await waitFor(() => expect(mountedA.attentionList).toHaveBeenCalled());
+    expect(toastQueue.visibleToasts).toHaveLength(1);
+    expect(toastMessage(toastQueue.visibleToasts[0])).toContain('Live failure');
+    mountedA.unmount();
+
+    // (a2) First attention read arrives WITH live TURN_1 and old TURN_2 in the same render as stream TURN_1.
+    resetToastPolicy();
+    clearCrossTabToastClaims();
+    toastQueue.clear();
+    const streamB = createStreamChannel();
+    const mountedB = mountToasts(streamB, `/w/${WORKSPACE_ID}/t/${THREAD_A}`, {
+      attentionRows: () => [
+        blockedRowFor(TURN_1, 'Live failure'),
+        blockedRowFor(TURN_2, 'Old pre-existing failure'),
+      ],
+    });
+    await act(async () => {
+      streamB.push({ type: 'primed', cursor: 95 });
+      streamB.push({
+        type: 'turn-outcome',
+        cursor: 96,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        threadName: 'Release checklist',
+        turnId: TURN_1,
+        outcome: 'failed',
+        status: 'failed',
+        title: 'Live failure',
+        summary: null,
+        completedAt: '2026-12-24T00:00:01.000Z',
+        viewerWaitsOn: true,
+      });
+    });
+    await waitFor(() => expect(mountedB.attentionList).toHaveBeenCalled());
+    await waitFor(() => expect(toastQueue.visibleToasts).toHaveLength(1));
+    expect(toastMessage(toastQueue.visibleToasts[0])).toContain('Live failure');
+    mountedB.unmount();
+
+    // (a3) First attention read resolves BEFORE stream delivers live TURN_1 (alongside old TURN_2).
+    // Old TURN_2 stays silent; live TURN_1 still toasts once when the stream frame arrives.
+    resetToastPolicy();
+    clearCrossTabToastClaims();
+    toastQueue.clear();
+    const streamC = createStreamChannel();
+    const mountedC = mountToasts(streamC, `/w/${WORKSPACE_ID}/t/${THREAD_A}`, {
+      attentionRows: () => [
+        blockedRowFor(TURN_1, 'Live failure'),
+        blockedRowFor(TURN_2, 'Old pre-existing failure'),
+      ],
+    });
+    await waitFor(() => expect(mountedC.attentionList).toHaveBeenCalled());
+    await waitFor(() => expect(mountedC.conversationNavigation).toHaveBeenCalled());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(toastQueue.visibleToasts).toHaveLength(0);
+
+    await act(async () => {
+      streamC.push({ type: 'primed', cursor: 97 });
+      streamC.push({
+        type: 'turn-outcome',
+        cursor: 98,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_B,
+        threadName: 'Release checklist',
+        turnId: TURN_1,
+        outcome: 'failed',
+        status: 'failed',
+        title: 'Live failure',
+        summary: null,
+        completedAt: '2026-12-24T00:00:02.000Z',
+        viewerWaitsOn: true,
+      });
+    });
+    await waitFor(() => expect(toastQueue.visibleToasts).toHaveLength(1));
+    expect(toastMessage(toastQueue.visibleToasts[0])).toContain('Live failure');
+    mountedC.unmount();
   });
 });

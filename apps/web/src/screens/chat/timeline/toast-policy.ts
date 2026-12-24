@@ -45,6 +45,8 @@ export interface PolicyRow {
   viewerWaitsOn?: boolean;
   /** True only when an authorized record says the viewer caused the handoff. */
   viewerCaused?: boolean;
+  /** True when observed live on the already-primed outcome stream rather than only baseline polling. */
+  live?: boolean;
 }
 
 export interface PolicyToast {
@@ -76,6 +78,13 @@ export interface ToastPolicyInput {
   sheetOrDialogOpen: boolean;
   viewingThreadId: string | null;
   rows: readonly PolicyRow[];
+  /** False while the initial attention.list read has not resolved yet, keeping baseline priming open. */
+  attentionLoaded?: boolean;
+  /**
+   * Optional cross-tab claim invoked ONLY when this tab is about to display a ready toast.
+   * Returning false suppresses the toast here because another tab already claimed it.
+   */
+  claimObject?: (objectId: string) => boolean;
 }
 
 export interface ToastPolicyStep {
@@ -158,6 +167,7 @@ function canShow(row: PolicyRow, viewingThreadId: string | null): boolean {
 }
 
 function isFresh(row: PolicyRow, seen: ReadonlyMap<string, boolean>): boolean {
+  if (row.live === true) return !seen.has(row.objectId);
   const previous = seen.get(row.id);
   if (row.event === 'decision') {
     if (previous === undefined) return row.blocking;
@@ -171,9 +181,10 @@ function stillCurrent(
   rows: readonly PolicyRow[],
   viewingThreadId: string | null
 ): PolicyRow | null {
-  const current = rows.find((row) => row.id === queued.id);
+  const current =
+    rows.find((row) => row.id === queued.id && row.objectId === queued.objectId) ??
+    rows.find((row) => row.objectId === queued.objectId);
   if (!current) return null;
-  if (current.objectId !== queued.objectId) return null;
   if (!canShow(current, viewingThreadId)) return null;
   return current;
 }
@@ -342,7 +353,10 @@ function rememberSeen(
   rows: readonly PolicyRow[]
 ): Map<string, boolean> {
   const next = new Map(seen);
-  for (const row of rows) next.set(row.id, row.blocking);
+  for (const row of rows) {
+    next.set(row.id, row.blocking);
+    if (row.live === true) next.set(row.objectId, row.blocking);
+  }
   return next;
 }
 
@@ -350,23 +364,34 @@ function rememberSeen(
 export function stepToastPolicy(session: ToastSession, input: ToastPolicyInput): ToastPolicyStep {
   const retainedRowIds = input.rows.map((row) => row.id);
   const seen = rememberSeen(session.seen, input.rows);
-  if (session.priming) {
-    const primedToasted = new Set(session.toastedObjectIds);
-    for (const row of input.rows) {
-      if (row.event === 'failure') primedToasted.add(row.objectId);
-    }
-    return {
-      retainedRowIds,
-      visible: [],
-      session: { ...session, priming: false, seen, toastedObjectIds: primedToasted, visible: [] },
-    };
-  }
-  const fresh = input.rows.filter(
-    (row) =>
-      canShow(row, input.viewingThreadId) &&
-      !session.toastedObjectIds.has(row.objectId) &&
-      isFresh(row, session.seen)
+  const attentionLoaded = input.attentionLoaded !== false;
+  const liveObjectIds = new Set(
+    input.rows.filter((row) => row.live === true).map((row) => row.objectId)
   );
+  for (const queuedRow of session.queued) {
+    if (queuedRow.live === true) liveObjectIds.add(queuedRow.objectId);
+  }
+
+  const baseToasted = new Set(session.toastedObjectIds);
+  for (const row of input.rows) {
+    if (
+      (row.event === 'failure' || row.event === 'completion') &&
+      row.threadId &&
+      row.threadId === input.viewingThreadId
+    ) {
+      baseToasted.add(row.objectId);
+    }
+  }
+
+  const priming = session.priming && !attentionLoaded;
+  const fresh = input.rows.filter((row) => {
+    if (session.priming && !liveObjectIds.has(row.objectId)) return false;
+    return (
+      canShow(row, input.viewingThreadId) &&
+      !baseToasted.has(row.objectId) &&
+      isFresh(row, session.seen)
+    );
+  });
   const blocked = !input.focused || input.sheetOrDialogOpen;
   if (blocked) {
     const queued = [...session.queued];
@@ -380,16 +405,25 @@ export function stepToastPolicy(session: ToastSession, input: ToastPolicyInput):
     return {
       retainedRowIds,
       visible,
-      session: { ...session, seen, queued, visible },
+      session: { ...session, priming, seen, toastedObjectIds: baseToasted, queued, visible },
     };
   }
-  const ready: PolicyRow[] = [];
+  const candidates: PolicyRow[] = [];
   for (const queued of session.queued) {
     const current = stillCurrent(queued, input.rows, input.viewingThreadId);
-    if (current && !session.toastedObjectIds.has(current.objectId)) ready.push(current);
+    if (current && !baseToasted.has(current.objectId)) candidates.push(current);
   }
   for (const row of fresh) {
-    if (!ready.some((item) => item.objectId === row.objectId)) ready.push(row);
+    if (!candidates.some((item) => item.objectId === row.objectId)) candidates.push(row);
+  }
+  const toastedObjectIds = new Set(baseToasted);
+  const ready: PolicyRow[] = [];
+  for (const row of candidates) {
+    if (input.claimObject && !input.claimObject(row.objectId)) {
+      toastedObjectIds.add(row.objectId);
+      continue;
+    }
+    ready.push(row);
   }
   const lastToastAtByThread = new Map(session.lastToastAtByThread);
   const visibleNow = admitVisible(
@@ -402,7 +436,6 @@ export function stepToastPolicy(session: ToastSession, input: ToastPolicyInput):
     lastToastAtByThread,
     visibleNow
   );
-  const toastedObjectIds = new Set(session.toastedObjectIds);
   for (const id of suppressedObjectIds) toastedObjectIds.add(id);
   for (const id of carriedObjectIds) toastedObjectIds.add(id);
   for (const toast of revisions) {
@@ -434,6 +467,7 @@ export function stepToastPolicy(session: ToastSession, input: ToastPolicyInput):
     visible,
     session: {
       ...session,
+      priming,
       seen,
       queued: [],
       toastedObjectIds,

@@ -35,8 +35,8 @@ import {
 } from './toast-policy';
 
 /**
- * Toasts from successive attention reads.
- * A failure toast requires origin.viewerStartedRun === true.
+ * Toasts from successive attention reads and the Workspace Turn-outcome stream.
+ * A failure toast requires origin.viewerWaitsOn === true (falling back to viewerStartedRun).
  * Null, false, and a missing origin stay in Needs you.
  * An attention row never becomes a handoff toast. That toast comes only from
  * the admitted confirm or selection response in this tab.
@@ -63,8 +63,6 @@ export function TimelineToasts() {
   const [streamDenied, setStreamDenied] = useState(false);
   const notifyOnCompletionRef = useRef(notifyOnCompletion);
   notifyOnCompletionRef.current = notifyOnCompletion;
-  const viewingThreadRef = useRef<string | null>(viewingThreadId(location.pathname));
-  viewingThreadRef.current = viewingThreadId(location.pathname);
 
   useEffect(() => {
     return subscribeToastSession(() => {
@@ -124,12 +122,6 @@ export function TimelineToasts() {
           if (cancelled) return;
           if (frame.type !== 'turn-outcome') continue;
           if (frame.outcome === 'completed' && !notifyOnCompletionRef.current) continue;
-          if (frame.threadId === viewingThreadRef.current) continue;
-          const claimKey =
-            frame.outcome === 'failed'
-              ? `turn-failure:${frame.turnId}`
-              : `turn-completion:${frame.turnId}`;
-          if (!claimCrossTabToast(claimKey)) continue;
           setOutcomeRows((current) => {
             if (current.some((item) => item.turnId === frame.turnId)) return current;
             const next = [...current, frame];
@@ -181,56 +173,56 @@ export function TimelineToasts() {
   // A denied navigation refetch keeps the attention payload and is not pending.
   // biome-ignore lint/correctness/useExhaustiveDependencies: admission is that audience change, so a visible toast can close
   useEffect(() => {
-    if (denied || (!attention.data && outcomeRows.length === 0) || audience.pending) return;
+    if (denied || (attention.data === undefined && outcomeRows.length === 0) || audience.pending)
+      return;
     const viewing = viewingThreadId(location.pathname);
     const attentionRows = (attention.data ?? []).map((row) => policyRow(row, audienceRef.current));
-    const attentionObjectIds = new Set(attentionRows.map((row) => row.objectId));
-    const streamRows: PolicyRow[] = outcomeRows
-      .filter((event) => {
-        if (event.outcome === 'completed' && !notifyOnCompletion) return false;
-        const objectId =
-          event.outcome === 'failed'
-            ? `turn-failure:${event.turnId}`
-            : `turn-completion:${event.turnId}`;
-        if (attentionObjectIds.has(objectId)) return false;
-        return true;
-      })
-      .map((event) => {
-        const objectId =
-          event.outcome === 'failed'
-            ? `turn-failure:${event.turnId}`
-            : `turn-completion:${event.turnId}`;
-        return {
-          id: objectId,
-          objectId,
-          blocking: false,
-          threadId: event.threadId,
-          threadName: event.threadName?.trim() || timelineNotices.untitledConversation,
-          audience: 'open',
-          event: event.outcome === 'failed' ? 'failure' : 'completion',
-          title: event.summary ? `${event.title} — ${event.summary}` : event.title,
-          ageLabel: 'now',
-          href: `/w/${encodeURIComponent(event.workspaceId)}/t/${encodeURIComponent(event.threadId)}`,
-          viewerWaitsOn: true,
-        };
+    const streamByObjectId = new Map<string, PolicyRow>();
+    for (const event of outcomeRows) {
+      if (event.outcome === 'completed' && !notifyOnCompletion) continue;
+      const objectId =
+        event.outcome === 'failed'
+          ? `turn-failure:${event.turnId}`
+          : `turn-completion:${event.turnId}`;
+      streamByObjectId.set(objectId, {
+        id: objectId,
+        objectId,
+        blocking: false,
+        threadId: event.threadId,
+        threadName: event.threadName?.trim() || timelineNotices.untitledConversation,
+        audience: 'open',
+        event: event.outcome === 'failed' ? 'failure' : 'completion',
+        title: event.summary ? `${event.title} — ${event.summary}` : event.title,
+        ageLabel: 'now',
+        href: `/w/${encodeURIComponent(event.workspaceId)}/t/${encodeURIComponent(event.threadId)}`,
+        viewerWaitsOn: true,
+        live: true,
       });
-    const currentSession = getToastSession();
-    const stepInput = {
+    }
+    const rows: PolicyRow[] = [];
+    for (const row of attentionRows) {
+      if (streamByObjectId.has(row.objectId)) {
+        streamByObjectId.delete(row.objectId);
+        rows.push({ ...row, live: true });
+      } else {
+        rows.push(row);
+      }
+    }
+    for (const streamRow of streamByObjectId.values()) {
+      rows.push(streamRow);
+    }
+    const step = stepToastPolicy(getToastSession(), {
       now: Date.now(),
       phone,
       focused,
       sheetOrDialogOpen: sheetOpen || dialogOpen,
       viewingThreadId: viewing,
-    };
-    // Attention priming only suppresses pre-existing attention rows; Turn outcomes from the
-    // already-primed SSE stream are always live events and must never be swallowed by priming.
-    const baseSession =
-      currentSession.priming && streamRows.length > 0
-        ? stepToastPolicy(currentSession, { ...stepInput, rows: attentionRows }).session
-        : currentSession;
-    const step = stepToastPolicy(baseSession, {
-      ...stepInput,
-      rows: [...attentionRows, ...streamRows],
+      attentionLoaded: attention.data !== undefined,
+      rows,
+      claimObject: (objectId) =>
+        objectId.startsWith('turn-failure:') || objectId.startsWith('turn-completion:')
+          ? claimCrossTabToast(objectId)
+          : true,
     });
     publishToastSession(step.session);
     syncVisibleToasts(step.session.visible, (href) => navigate(href), shown.current);
