@@ -2,7 +2,7 @@
 
 This directory owns NanoCore's encrypted-file Vault backend contract, unlock state, non-secret reference and grant records, audited material resolution, Vault use evidence, and Vault operation implementations.
 
-Login quarantine is visible through the existing redacted Login inventory and User Audit. It has no Attention notification source. [Issue #708](https://github.com/lingkaix/openkit/issues/708) tracks owner notification after v0.1.0; the credential integration adds no notification scope or synthetic Pending Request.
+A quarantined Login is visible in the list of Logins and in the Audit of its person. Core sends no notification about it.
 
 ## Boundaries
 
@@ -97,9 +97,3 @@ pnpm run lint
 pnpm run typecheck
 pnpm run build
 ```
-
-## Related Design
-
-- [Vault Secret Injection](legacy:docs/specs/20260703-vault_secret_injection.md)
-- [Vault Backend Implementation](legacy:docs/specs/20260704-vault_backend_implementation.md)
-- [Worker Credential Access Declarations](legacy:docs/specs/20260703-vault_secret_injection.md#credential-access-declarations)

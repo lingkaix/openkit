@@ -2,7 +2,7 @@
 
 This directory owns LLM Gateway behavior, provider dispatch, upstream clients and adapters, provider-subscription accounts, public OpenAI-compatible projection, and usage observation.
 
-NanoCore pins pi-ai `0.99.2` and consumes the vendored models.dev `2026-10-01` snapshot. The adapter supplies `Context` to the stock `Models` entry points; provider callbacks receive normalized `TranscriptContext`, with prompts and tools carried by system messages. Conformance fixtures inspect those declarations through the stock transcript accessors. The pin-specific Responses patch emits raw argument deltas without parsing each prefix. `pi-ai-tool-arguments.test.ts` checks parse count, event order, final arguments and the partial result on provider failure. Run `node apps/nanocore/scripts/measure-streamed-tool-arguments.ts` from the repository root to measure the installed parser offline.
+All provider calls go through the library pi-ai (`PiAiGatewayClient`), whose version `package.json` pins. A patch in `patches/` lets it pass on the arguments of a Tool call without parsing the text again for each piece; `pi-ai-tool-arguments.test.ts` checks that, and `node apps/nanocore/scripts/measure-streamed-tool-arguments.ts` measures it offline. What Core knows about public models comes from [the models.dev snapshot](../../../../packages/models-dev-catalog/README.md).
 
 ## Boundaries
 

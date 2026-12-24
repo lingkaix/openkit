@@ -2,7 +2,7 @@
 
 This directory owns the portable OKF v0.2 Markdown parser, OpenKit knowledge-profile validation and the immutable notebook content boundary.
 
-Knowledge Manager runs have a 300-second default budget. Workspace, Server and User Memory editors read the actual pinned Turn deadline when a Tool runs, including explicit longer or shorter limits; they do not start another fixed default budget. Caller cancellation still fences every editor. The role reports its owned deadline as `knowledge_manager_timeout` in the retained Turn and ordinary failure summary, and keeps caller cancellation distinct. A User Memory failure returns an already sealed role result without appending a late Status Item. A Workspace intake timeout names its admitted retained Source in the terminal result when the Notebook submission has no known or unresolved effect. A fresh `knowledge.maintain` can select that Source by ID under ordinary admission. No timeout retries a Provider call or notebook effect.
+A run of the Knowledge Manager may take 300 seconds unless its Turn has another limit, and the editors of the notebook, the Server memory and the User memory keep to the same deadline. When the time is over, the Turn says `knowledge_manager_timeout`; a cancellation by the caller is reported separately. When the intake of a Source times out and nothing was submitted to the notebook, the result names the kept Source, and a new `knowledge.maintain` can take it by its ID. A timeout repeats no provider call and no change of the notebook.
 
 ## Boundaries
 

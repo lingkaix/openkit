@@ -3,7 +3,7 @@
 This directory decides whether a subject may do something now, and records that decision. The rules of the evaluation are in `@openkit/policy-kernel`; this directory gives it the current facts.
 
 - `workspace-access.ts` turns memberships, Tokens, delegations and Policy into the graph that the kernel evaluates, and lists what a member may do.
-- `interception.ts` runs a decision that a person or an Agent can narrow. Rules, approvals and a reviewing Agent can refuse or ask for a person; the kernel decides last, and only it can allow. A reviewing Agent never gives a right that the kernel does not give. A failed review asks for a person.
+- `interception.ts` runs a decision that people can narrow with rules and approvals. A narrowing step can refuse or ask for a person; the kernel decides last, and only it can allow. The code can also ask a reviewing Agent, but no production code supplies one.
 - `statements.ts` defines the operations and limits that a Policy statement can name. `configuration.ts` prepares a change of the Policy and records who made it. `admitted-document.ts` proves that the Policy in the file is one that a person was admitted to write.
 - `action-conditions.ts` holds the human conditions on Actions. `resource-policy-*.ts` handle a request for access to a Workspace resource, its Review and its application.
 - `worker-lineage-authorizer.ts` ties a call of a Worker to the admission of its Turn.
@@ -13,7 +13,6 @@ This directory decides whether a subject may do something now, and records that 
 
 - A decision is stored in the database of its owner: server, person or Workspace. Its summaries hold no secret and no content.
 - A check runs again directly before the effect. An earlier allow does not cover a later change.
-- While `security.pauseAgentWork` is set, no reviewing Agent runs.
 
 ## Verification
 

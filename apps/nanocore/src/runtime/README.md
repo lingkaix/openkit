@@ -18,7 +18,7 @@ The action Tools of a Worker come from `openkit-generative-tools.ts`, served und
 
 `workspace-collection.ts` is the one place where Core asks the Host for the files of a Worker. It continues from what an earlier attempt left: the receipt in the Workspace, then the finished transfer with its staged bytes, then the Host. It asks the Host only while the Worker is proved to be done and the files are still mounted, so a stored transfer is itself proof that the Worker was done. Each request carries the credentials to look for, also the first one before the Worker starts. Core does not take files that contain one of them, and does not ask for files that it cannot check. The log names each reason once. Each Worker ends with one record of its files: collected, or not collected with a cause. A refusal for good gets the second record at once: a credential in the files (the person also gets the name of the file, when the Host gives one), a credential that Core cannot read any more, or a Host that cannot read the files. A Turn that would have completed then fails with the reason; any other Turn keeps its own outcome, and its message also names the reason. When a request ends without an answer about the files, Core makes a new one for the same collection; the time between two requests doubles, up to about a minute. The bound for all of them is five minutes from the end of the Worker, also across a restart of Core, which still makes one last try; it also ends when another Turn waits for the capacity that this Sandbox holds, or when a credential of the Worker was withdrawn. The files then get the second record too. While one request has no answer, the Host may still read the directory, so the Sandbox and its storage stay held until the Host answers, proves the end of that Sandbox, or is replaced by another process. `worker-turn-runner.ts` gives the Sandbox back after the record, whatever it says. It reads the record again before each release, because the record in Core alone does not prove the files. One stored deadline bounds each stop: when it passes, the Sandbox becomes `lost`, also while its Host is connected, and a later exact proof still releases it. A new process of the same Host is such a proof, because the Sandboxes of the earlier process ended with it. A Worker that never got its Turn has no files, and its Sandbox is given back without a record. The directory stays in the storage of the Thread, so the next collection there brings what is in it. That collection also looks for the secrets of each earlier Worker whose files are still only there. When Core can no longer read one of them, it starts no Worker in that directory, and the Turn ends with the name of the grant or the reference and with what the person can do.
 
-Optional trace export uses the standard `OTEL_EXPORTER_OTLP_ENDPOINT` to a same-deployment Collector. With no endpoint, export is disabled. `OTEL_SDK_DISABLED=true` disables export. Native command responses and result requests carry only optional W3C `traceparent` and `tracestate` headers. An available completed startup context supplies one span link to a Turn effect; startup is not that Turn's child. Trace context adds no body field, durable trace state, or Sandbox telemetry. Export failure cannot decide work or readiness. Export excludes raw paths, output, exceptions, and credentials. [NanoHost Correlation](legacy:docs/specs/20260731-operational_telemetry_standardization.md#nanohost-correlation) and [Transport Envelope And Worker-Control Liveness](legacy:docs/specs/20260802-nanohost_runtime_and_transport.md#transport-envelope-and-worker-control-liveness) own the lifecycle rules.
+Core exports traces only when `OTEL_EXPORTER_OTLP_ENDPOINT` names a collector, and `OTEL_SDK_DISABLED=true` switches the export off. An export that fails changes no work and no readiness.
 
 ## An Instruction To A Running Worker
 
@@ -84,15 +84,13 @@ Run `src/runtime/worker-context.contract.test.ts` after a change here.
 
 - `worker-check-values.ts` has what the Host looks for in the files of a Worker before Core takes them: every credential that this Worker got into its Sandbox. While the Worker runs, Core has these values in memory, also the earlier and the new value of a replaced file and each value that a credential program got. It stores no value. The attempt keeps the SHA-256 digests of the two credentials with which the Worker reaches Core, written before the Worker gets them, and the Vault keeps which version of which secret the Worker got. After a restart the reader takes the same versions out of the Vault again, each with a record of the use. When one of them is gone for good, because its secret was revoked or its grant ended, the files cannot be checked.
 
-- Worker backends must make their declared `TurnExecutor.capabilities` truthful and reject unsupported operations before store mutation.
-
 - Runtime-private sessions, host paths, credentials, raw worker payloads, and backend handles must not enter protocol events or public responses.
 
 - Worker-control, inference, and selected-MCP capability traffic authenticate through three distinct live-memory route tokens. The execution attempt stores only their separate lowercase SHA-256 projections, while the non-secret sandbox binding remains lineage rather than a credential; restart rebuilds hash-bound serving state without restoring a raw token.
 
 - Accepted Worker `aborted` outcomes use the shared canonical mapping to Turn `interrupted` in live closeout and restart recovery; Task Mode separately projects that intentional stop as Task `cancelled`.
 
-- Recovery code must preserve workspace, thread, turn, request, package, and scheduler lineage before changing terminal state. The post-migration phase-8 checkpoint scan reopens only the existing Workspace database because the same boot already verified its complete layout.
+- Recovery code must preserve workspace, thread, turn, request, package, and scheduler lineage before changing terminal state.
 
 - `worker-mcp-gateway.ts` rejects entire upstream results containing resolved credential values or the URL-encoded query values it sends, before returning them to a Worker.
 
@@ -113,9 +111,4 @@ A Task of a Goal is a Worker Thread with one more fact: the card that it works f
 
 Run the nearest focused tests first, followed by NanoCore typecheck, lint, build, and the complete NanoCore test suite for runtime behavior changes. Governed-worker changes should also run worker-control, recovery, scheduler, and Server route coverage relevant to the changed lifecycle.
 
-## Related Design
-
-- [Worker continuity](../../../../docs/core/runtime-model.md)
-- [Storage Layout And Record Ownership](legacy:docs/specs/20260703-storage_layout_record_ownership.md)
-- [Worker Context Package](legacy:docs/specs/20260703-worker_context_package.md)
-- [Worker Runtime Sub-agent Provenance](legacy:docs/specs/20260711-worker_runtime_subagent_provenance.md)
+[Runtime model](../../../../docs/core/runtime-model.md) has the promises about a Worker that continues its work.

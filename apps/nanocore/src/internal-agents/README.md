@@ -4,7 +4,7 @@ This directory owns the deterministic Workflow Coordinator, Internal Role Execut
 
 ## Boundaries
 
-- Keep Coordinator decisions request-scoped and deterministic; mode services own persistence and effects. Mode entries supply required trusted `entryIntent: explicit_task`, which selects eligible worker supply and composes the exact instruction without semantic reclassification. Direct `task.start` derives it from the operation; confirmed Assistant handoff derives it from the existing Pending Request's exact human selection. Ordinary conversation reaches the Assistant model and fixed Tools. The retired English keyword classifier has no remaining production consumer and is removed.
+- Keep Coordinator decisions request-scoped and deterministic; mode services own persistence and effects. Mode entries supply required trusted `entryIntent: explicit_task`, which selects eligible worker supply and composes the exact instruction without semantic reclassification. Direct `task.start` derives it from the operation; confirmed Assistant handoff derives it from the existing Pending Request's exact human selection. Ordinary conversation reaches the Assistant model and fixed Tools.
 
 
 - `goal-task-tools.ts` has the Tools with which the Coordinator of a Goal gives work and reads what came back. It works for the responsible person: each call checks the rights of that person and the approved Plan together, and its reads reach the Task Threads of this Goal only.
