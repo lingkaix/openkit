@@ -82,7 +82,7 @@ export type AdmittedOperationContext = Exclude<
   /** On whose authority storage reads and writes of this call run. Pass it on; never build another. */
   readonly caller: StorageCaller;
   /** Single owner classifying whether this call is model-driven (`modelRoleOf`), or null for non-model callers. */
-  readonly modelRole?: 'coordinator' | 'worker' | 'other' | null;
+  readonly modelRole: 'coordinator' | 'worker' | 'other' | null;
   /** Verified request authentication for owner Audit, without credential material. */
   readonly authentication?: AuditEvent['authentication'];
   /**

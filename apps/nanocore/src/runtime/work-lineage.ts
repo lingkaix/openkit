@@ -927,16 +927,15 @@ export function assertCascadeConfirmation(input: {
 }): void {
   const { action, affected, confirmationDigest, confirmCascadeDigest, context, targetGoalId } =
     input;
+  const modelRole = context.modelRole;
+  if (modelRole === undefined) {
+    throw new OperationError(
+      'forbidden',
+      'Missing admission modelRole; cannot verify cascade caller authority.',
+      403
+    );
+  }
   if (!affected.hasRunningDescendants) return;
-
-  const modelRole =
-    context.modelRole !== undefined
-      ? context.modelRole
-      : context.kind !== 'public'
-        ? context.kind
-        : context.delivery === 'model'
-          ? 'other'
-          : null;
 
   if (
     action === 'goal.card.cancel' &&

@@ -980,6 +980,7 @@ function makePublicArchiveContext(requestId: string): AdmittedOperationContext {
   return {
     kind: 'public',
     delivery: 'human',
+    modelRole: null,
     actor: {
       userId: caller.userId,
       kind: 'local',

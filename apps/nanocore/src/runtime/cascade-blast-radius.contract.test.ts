@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { OPERATION_METADATA } from '@openkit/protocol/operations';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { permitsEntry } from '../auth/operation-authorizer.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { OperationError } from '../operation-error-core.js';
 import { disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -13,6 +15,7 @@ import {
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { assertCascadeConfirmation, computeCascadeConfirmationDigest } from './work-lineage.js';
 
 describe('entryClasses cascade caller & confirmation rules (B4 + A3)', () => {
   it('admits cascade confirmation only for signed-in humans and blocks model callers from workspace archive/delete', () => {
@@ -104,6 +107,149 @@ describe('entryClasses cascade caller & confirmation rules (B4 + A3)', () => {
         delegated: false,
       })
     ).toBe(true);
+  });
+
+  it('fails closed when modelRole is missing, allows Coordinator goal.card.cancel on its own Goal, and refuses foreign Goals and other agents (A3 + SUP-CASCADE-AGENT-RULE-1224)', () => {
+    const runningAffected = {
+      goals: [],
+      cards: [{ cardId: 'card_1', goalId: 'goal_own', description: 'Run work', running: true }],
+      tasks: [
+        {
+          taskId: 'thr_task_1',
+          threadId: 'thr_task_1',
+          cardId: 'card_1',
+          name: 'Task 1',
+          running: true,
+        },
+      ],
+      threads: [{ threadId: 'thr_task_1', name: 'Task 1', status: 'active', running: true }],
+      turns: [
+        {
+          turnId: 'trn_1',
+          threadId: 'thr_task_1',
+          status: 'running',
+          agentId: 'worker_1',
+          running: true,
+        },
+      ],
+      workers: [
+        {
+          workerId: 'worker_1',
+          threadId: 'thr_task_1',
+          turnId: 'trn_1',
+          role: 'worker' as const,
+          running: true,
+        },
+      ],
+      pendingRequests: [],
+      totalAffectedCount: 5,
+      runningCount: 1,
+      hasRunningDescendants: true,
+    };
+    const digest = computeCascadeConfirmationDigest('goal.card.cancel', runningAffected);
+    const idleAffected = {
+      goals: [],
+      cards: [],
+      tasks: [],
+      threads: [],
+      turns: [],
+      workers: [],
+      pendingRequests: [],
+      totalAffectedCount: 0,
+      runningCount: 0,
+      hasRunningDescendants: false,
+    };
+    const idleDigest = computeCascadeConfirmationDigest('goal.card.cancel', idleAffected);
+
+    // Missing modelRole MUST fail closed (403), never falling back to context.kind/delivery to count as a person.
+    const missingRoleContext = {
+      kind: 'public',
+      delivery: 'human',
+      actor: { kind: 'session', userId: 'usr_1', roles: [] },
+      actorRef: { kind: 'user', id: 'usr_1' },
+      caller: { kind: 'user', userId: 'usr_1', isDeploymentAdministrator: false },
+      scope: { kind: 'workspace', workspaceId: 'ws_1' },
+    } as unknown as AdmittedOperationContext;
+
+    expect(() =>
+      assertCascadeConfirmation({
+        action: 'goal.card.cancel',
+        affected: runningAffected,
+        confirmationDigest: digest,
+        confirmCascadeDigest: digest,
+        context: missingRoleContext,
+        targetGoalId: 'goal_own',
+      })
+    ).toThrowError(expect.objectContaining({ status: 403 }));
+
+    expect(() =>
+      assertCascadeConfirmation({
+        action: 'goal.card.cancel',
+        affected: idleAffected,
+        confirmationDigest: idleDigest,
+        context: missingRoleContext,
+        targetGoalId: 'goal_own',
+      })
+    ).toThrowError(expect.objectContaining({ status: 403 }));
+
+    // Goal Coordinator stopping cards & running Tasks of its OWN Goal succeeds without confirmation.
+    const ownCoordinatorContext = {
+      kind: 'coordinator',
+      delivery: 'model',
+      modelRole: 'coordinator',
+      workspaceId: 'ws_1',
+      threadId: 'thr_goal_own',
+      goalId: 'goal_own',
+      turnId: 'trn_coord_1',
+      requestId: 'req_coord_1',
+      actor: { kind: 'local', userId: 'usr_1', roles: [] },
+      actorRef: { kind: 'user', id: 'usr_1' },
+      caller: { kind: 'user', userId: 'usr_1', isDeploymentAdministrator: false },
+      scope: { kind: 'workspace', workspaceId: 'ws_1' },
+    } as unknown as AdmittedOperationContext;
+
+    expect(() =>
+      assertCascadeConfirmation({
+        action: 'goal.card.cancel',
+        affected: runningAffected,
+        confirmationDigest: digest,
+        context: ownCoordinatorContext,
+        targetGoalId: 'goal_own',
+      })
+    ).not.toThrow();
+
+    // Coordinator targeting a FOREIGN Goal is refused with 409 cascade_confirmation_required.
+    let foreignError: unknown;
+    try {
+      assertCascadeConfirmation({
+        action: 'goal.card.cancel',
+        affected: runningAffected,
+        confirmationDigest: digest,
+        context: ownCoordinatorContext,
+        targetGoalId: 'goal_foreign',
+      });
+    } catch (error) {
+      foreignError = error;
+    }
+    expect(foreignError).toBeInstanceOf(OperationError);
+    expect(foreignError).toMatchObject({ status: 409, code: 'cascade_confirmation_required' });
+
+    // Personal Assistant / remote MCP (modelRole: 'other') is refused even with matching digest.
+    const assistantContext = {
+      ...missingRoleContext,
+      delivery: 'model',
+      modelRole: 'other',
+    } as unknown as AdmittedOperationContext;
+    expect(() =>
+      assertCascadeConfirmation({
+        action: 'goal.card.cancel',
+        affected: runningAffected,
+        confirmationDigest: digest,
+        confirmCascadeDigest: digest,
+        context: assistantContext,
+        targetGoalId: 'goal_own',
+      })
+    ).toThrowError(expect.objectContaining({ status: 409, code: 'cascade_confirmation_required' }));
   });
 });
 
