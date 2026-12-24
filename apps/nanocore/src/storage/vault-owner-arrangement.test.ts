@@ -475,7 +475,7 @@ describe('Vault rows only the storage owner can arrange', () => {
     expect(coreSpy).not.toHaveBeenCalled();
     expect(wsSpy).not.toHaveBeenCalled();
   });
-  it('lists pending grant requests, executes approved vault.grant-issue once via runApprovedCommand, and refuses repeats (B1)', async () => {
+  it('lists pending grant requests, executes approved vault.grant-issue once via runApprovedCommand, and gives a repeat the first answer (B1)', async () => {
     const {
       dataRoot,
       coreDb,
@@ -636,13 +636,13 @@ describe('Vault rows only the storage owner can arrange', () => {
         expect(grants[0]?.approvalId).toBe(requestId);
         expect(grants[0]?.policyDecisionId).toBeTruthy();
 
-        // Second issue on the same approval refuses pending_request_used and creates no 2nd grant.
+        // A second issue on the same approval gives the first answer and creates no second grant.
         await expect(
           vaultOps['vault.grant-issue'](
             { workspaceId, threadId, approvalRequestId: requestId },
             context
           )
-        ).rejects.toMatchObject({ code: 'pending_request_used', status: 409 });
+        ).resolves.toEqual(issued);
         expect(
           await listVaultGrantsOffMain(dataRoot, { ownerScope: 'workspace', workspaceId })
         ).toHaveLength(1);
