@@ -41,7 +41,7 @@ D-P5, D-P11 and D-P13. A check blocks only for what it can decide, and a reader 
 
 ## Effects
 
-- `.github/workflows/ci.yml` (jobs `l0-l2-shards` and `l0-l2-coverage`), `scripts/ci-l0-l2.mjs`, `scripts/release-tests.mjs` (`coveredSuite`, `mergeCoveredSuite`) and `tests/release-tests.test.mjs`.
+- `.github/workflows/README.md` and `.github/workflows/ci.yml` (jobs `l0-l2-shards` and `l0-l2-coverage`), `scripts/ci-l0-l2.mjs`, `scripts/release-tests.mjs` (`coveredSuite`, `mergeCoveredSuite`) and `tests/release-tests.test.mjs`.
 
 ## Reasoning
 
