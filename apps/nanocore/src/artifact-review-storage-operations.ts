@@ -10,6 +10,8 @@ import {
 } from '@openkit/protocol';
 import {
   type ArtifactMaterialProposal,
+  type ArtifactReviewDecision,
+  ArtifactReviewDecisionSchema,
   type ArtifactReviewRangeFeedback,
   ArtifactReviewRangeFeedbackSchema,
   type ArtifactReviewView,
@@ -21,6 +23,7 @@ import { z } from 'zod';
 import { StoredArtifactReviewV1Schema } from './artifact-review-v1.js';
 import {
   type ArtifactRequest,
+  artifactReference,
   artifactRequestShape,
   isReviewBackingArtifact,
   mayReadArtifact,
@@ -29,6 +32,15 @@ import {
   refuseArtifact,
   requireArtifactVersion,
 } from './artifact-storage-operations.js';
+import { artifactReferenceItemId } from './lib/artifact-reference-id.js';
+import { putItems } from './runtime/history-items.js';
+import { readThreadRow } from './runtime/history-records.js';
+import {
+  admitWorkerTurn,
+  admitWorkerTurnEffects,
+  parseWorkerTurnFacts,
+  type WorkerTurnFacts,
+} from './runtime/turn-command-operations.js';
 import { currentArtifactVersion } from './storage/artifacts/artifact-version-records.js';
 import {
   MAX_ARTIFACT_MATERIAL_TEXT_BYTES,
@@ -44,12 +56,14 @@ import {
   compareWithEarlier,
   defineOwnerStorageOperations,
 } from './storage/core-write-operation-table.js';
+import type { LifecycleEffect } from './storage/lifecycle-commit-p03.js';
 import { authorizeWorkspaceCaller } from './storage/storage-caller.js';
 import {
   assertWorkspaceMaterialRange,
   getWorkspaceMaterial,
   getWorkspaceMaterialRevision,
   mapMaterialErrorToStorageRefusal,
+  queueProposalBase,
   saveWorkspaceMaterialRevision,
 } from './workspace-materials.js';
 
@@ -291,18 +305,32 @@ const SelectInput = z.strictObject({
   contentDigest: z.string(),
   reason: z.string().min(1).nullable(),
 });
-const DecideInput = z.strictObject({
-  ...command,
-  ...target,
-  /** A request for more work starts a Turn, so it is not a decision that only changes records. */
-  decision: z.enum(['accepted', 'rejected', 'deferred']),
-  feedback: z.string().min(1).nullable(),
-  rangeFeedback: ArtifactReviewRangeFeedbackSchema.nullable(),
-});
+const DecideInput = z
+  .strictObject({
+    ...command,
+    ...target,
+    decision: ArtifactReviewDecisionSchema,
+    feedback: z.string().min(1).nullable(),
+    rangeFeedback: ArtifactReviewRangeFeedbackSchema.nullable(),
+    contentRoot: z.string().min(1),
+    /** How the Agent of the version starts again. Only a request for more work has it. */
+    followUp: z
+      .custom<WorkerTurnFacts | null>()
+      .transform((facts) => facts && parseWorkerTurnFacts(facts)),
+  })
+  .refine(({ decision, feedback }) => !asksForMoreWork(decision) || feedback !== null);
 export type SelectReviewCandidateInput = z.input<typeof SelectInput>;
 export type DecideArtifactReviewInput = z.input<typeof DecideInput>;
 type Select = z.output<typeof SelectInput>;
 type Decide = z.output<typeof DecideInput>;
+
+/** Whether a decision starts another Turn of the Agent that made the version. */
+export const asksForMoreWork = (decision: ArtifactReviewDecision) =>
+  decision === 'needs_refinement' || decision === 'redo';
+
+/** The Turn that a request for more work starts. */
+const followUpTurnId = ({ workspaceId, artifactId, artifactVersion, requestId }: Decide) =>
+  deriveEntityId('tu', [workspaceId, artifactId, artifactVersion, requestId]);
 
 /** The Review of the current version, for a caller who may see that Artifact. */
 function requireOpenTarget(tx: StorageReadTx, input: Select | Decide) {
@@ -380,6 +408,54 @@ function applyProposal(
       }
     )
   ).revisionId;
+}
+
+/**
+ * Starts the Agent again in the Thread of its version, with the feedback of the person. The Turn
+ * points to the exact version, so the Worker gets it complete.
+ */
+function startFollowUp(
+  ctx: StorageWriteContext,
+  input: Decide,
+  artifact: Artifact,
+  review: ArtifactReviewRecord
+): string {
+  const { tx, now, generation } = ctx;
+  const { workspaceId, followUp, contentRoot, requestId, actor } = input;
+  const { sourceThreadId: threadId, sourceTurnId, sourceAgentId, materialProposal } = review;
+  if (!threadId || !sourceTurnId || !sourceAgentId)
+    return refuseArtifact('recovery_required', 'review-source');
+  if (followUp?.agentId !== sourceAgentId) return refuseArtifact('stale', 'review-agent');
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const thread = readThreadRow(tx, owner, threadId);
+  if (!thread) return refuseArtifact('recovery_required', 'review-thread');
+  if (materialProposal)
+    withMaterial(() =>
+      queueProposalBase(
+        { tx, workspaceId },
+        {
+          threadId,
+          materialId: materialProposal.materialId,
+          baseRevisionId: materialProposal.baseRevisionId,
+          requestId,
+          acceptedAt: now,
+        }
+      )
+    );
+  const id = followUpTurnId(input);
+  const writer = { tx, now, owner, contentRoot, requestId, generation };
+  admitWorkerTurn(
+    writer,
+    thread,
+    {
+      id,
+      triggerActor: actor,
+      triggerSource: { kind: 'approval-resolution', summary: 'Artifact Review follow-up.' },
+    },
+    followUp
+  );
+  putItems(writer, id, [artifactReference(artifact, { owner, threadId, turnId: id, at: now })]);
+  return id;
 }
 
 const shared = {
@@ -514,6 +590,25 @@ export const artifactReviewStorageOperations = defineOwnerStorageOperations('His
     ...shared,
     kind: 'write',
     op: 'history.artifact-review.decide',
+    lifecycleObjects: ['Turn', 'Item', 'Gate'],
+    effects: ({ tx }: StorageReadContext, input: Decide): LifecycleEffect[] => {
+      const { workspaceId, artifactId, contentRoot, followUp, actor } = input;
+      const review = readArtifactReview(tx, artifactId, input.artifactVersion);
+      if (!followUp || !review?.sourceThreadId) return [];
+      const id = followUpTurnId(input);
+      return [
+        ...admitWorkerTurnEffects(
+          { tx, owner: { kind: 'workspace', workspaceId }, contentRoot },
+          { id, threadId: review.sourceThreadId, triggerActor: actor },
+          followUp
+        ),
+        {
+          object: 'Item',
+          subjectKey: { id: artifactReferenceItemId(artifactId, id) },
+          endsIn: ['Complete'],
+        },
+      ];
+    },
     validateInput: (payload: unknown) => parseArtifactCommand(DecideInput, payload),
     validateOutput: (value: unknown) => value as SubmitArtifactReviewDecisionResponse,
     answer: {
@@ -577,10 +672,13 @@ export const artifactReviewStorageOperations = defineOwnerStorageOperations('His
         input.decision === 'accepted' && proposal
           ? applyProposal(ctx, input, artifact, proposal)
           : null;
+      if (asksForMoreWork(input.decision) !== (input.followUp !== null))
+        refuseArtifact('invalid_request', 'review-follow-up');
+      const turnId = input.followUp ? startFollowUp(ctx, input, artifact, review) : null;
       ctx.tx.run(
         `UPDATE artifact_reviews SET
            decision = ?, decision_actor_id = ?, decision_request_id = ?, feedback = ?,
-           range_feedback = ?, decided_at = ?, applied_material_revision_id = ?
+           range_feedback = ?, decided_at = ?, applied_material_revision_id = ?, follow_up_turn_id = ?
          WHERE artifact_id = ? AND artifact_version = ? AND decision IS NULL`,
         input.decision,
         deciderOf(input.actor).id,
@@ -589,6 +687,7 @@ export const artifactReviewStorageOperations = defineOwnerStorageOperations('His
         input.rangeFeedback && JSON.stringify(input.rangeFeedback),
         ctx.now,
         revisionId,
+        turnId,
         input.artifactId,
         input.artifactVersion
       );

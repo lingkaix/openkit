@@ -12,7 +12,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, ItemSchema } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
 import { postWhenCaptureAllows } from './_lib/capture-fence.js';
-import { startIsolatedWebStack } from './_lib/servers.js';
+import { holdTurn, ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
 
 // Screenshots are evidence, not assertions. Set OPENKIT_E2E_SHOTS_DIR to keep them.
 const SHOTS =
@@ -47,20 +47,23 @@ function acceptedInRead(body: unknown, requestId: string): boolean {
   );
 }
 
-test('shows Accepted from the real simulator steer after reload and in a second context', async ({
+test('shows Accepted from the real Worker steer after reload and in a second context', async ({
   page,
   browser,
 }) => {
   test.setTimeout(180_000);
   await mkdir(SHOTS, { recursive: true });
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
+  const held = holdTurn();
   try {
-    const { items: workspaces } = await client.operations['workspace.list']({});
-    const workspace = workspaces[0]?.workspace;
-    if (!workspace) throw new Error('The isolated simulator has no accessible Workspace.');
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
+    const host = stack.host;
+    if (!host) throw new Error('The server stack prepared no stand-in Host.');
+    host.worker = held.worker;
     const thread = await client.operations['thread.create']({
-      workspaceId: workspace.id,
+      workspaceId,
       name: 'Steer receipt',
       visibility: 'workspace',
       requestId: randomUUID(),
@@ -70,9 +73,9 @@ test('shows Accepted from the real simulator steer after reload and in a second 
       page.request,
       `${stack.coreUrl}/api/app/operations/task.start`,
       {
-        headers: { 'x-openkit-request-id': startId },
+        headers: { 'x-openkit-request-id': startId, ...ownerCookie(stack) },
         data: {
-          workspaceId: workspace.id,
+          workspaceId,
           threadId: thread.id,
           input: 'Keep this run on screen.',
           requestId: startId,
@@ -86,7 +89,7 @@ test('shows Accepted from the real simulator steer after reload and in a second 
     let last = 'waiting';
     while (Date.now() < deadline) {
       const catalog = await client.operations['conversation.targets']({
-        workspaceId: workspace.id,
+        workspaceId,
         threadId: thread.id,
       });
       const worker = catalog.targets.find((target) => target.kind === 'running-worker');
@@ -99,7 +102,7 @@ test('shows Accepted from the real simulator steer after reload and in a second 
     }
     expect(turnId, `live steer stayed ${last}`).not.toBe('');
     const steered = await client.operations['task.steer']({
-      workspaceId: workspace.id,
+      workspaceId,
       threadId: thread.id,
       turnId,
       requestId,
@@ -110,7 +113,7 @@ test('shows Accepted from the real simulator steer after reload and in a second 
     let retained = false;
     while (Date.now() < readDeadline) {
       const timeline = await client.operations['thread.timeline']({
-        workspaceId: workspace.id,
+        workspaceId,
         threadId: thread.id,
         anchor: { kind: 'latest' },
       });
@@ -119,8 +122,9 @@ test('shows Accepted from the real simulator steer after reload and in a second 
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     expect(retained).toBe(true);
-    const taskUrl = `${stack.webUrl}/tasks/${workspace.id}/${thread.id}`;
+    const taskUrl = `${stack.webUrl}/tasks/${workspaceId}/${thread.id}`;
     await page.setViewportSize({ width: 1280, height: 800 });
+    await signInStandInOwner(stack, page);
     await page.goto(taskUrl);
     await expect(page.getByText(NOTE).first()).toBeVisible({ timeout: 40_000 });
     await expect(page.getByText('Accepted by the running worker')).toBeVisible();
@@ -142,8 +146,11 @@ test('shows Accepted from the real simulator steer after reload and in a second 
     const second = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     try {
       const other = await second.newPage();
+      await signInStandInOwner(stack, other);
       await other.goto(taskUrl);
-      await expect(other.getByText('Accepted by the running worker')).toBeVisible();
+      await expect(other.getByText('Accepted by the running worker')).toBeVisible({
+        timeout: 40_000,
+      });
       await expect(other.locator('[data-steer-state="accepted"]')).toHaveAttribute(
         'data-request-id',
         requestId
@@ -158,6 +165,7 @@ test('shows Accepted from the real simulator steer after reload and in a second 
     await expect(page.getByText('Accepted by the running worker')).toBeVisible();
     await noHorizontalScroll(page);
   } finally {
+    held.release();
     await stack.stop();
   }
 });
@@ -167,18 +175,21 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
 }) => {
   test.setTimeout(180_000);
   await mkdir(SHOTS, { recursive: true });
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
+  const held = holdTurn();
   const steered: string[] = [];
   page.on('request', (request) => {
     if (request.url().includes('task.steer')) steered.push(request.url());
   });
   try {
-    const { items: workspaces } = await client.operations['workspace.list']({});
-    const workspace = workspaces[0]?.workspace;
-    if (!workspace) throw new Error('The isolated simulator has no accessible Workspace.');
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
+    const host = stack.host;
+    if (!host) throw new Error('The server stack prepared no stand-in Host.');
+    host.worker = held.worker;
     const thread = await client.operations['thread.create']({
-      workspaceId: workspace.id,
+      workspaceId,
       name: 'Receipt run',
       visibility: 'workspace',
       requestId: randomUUID(),
@@ -188,9 +199,9 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
       page.request,
       `${stack.coreUrl}/api/app/operations/task.start`,
       {
-        headers: { 'x-openkit-request-id': requestId },
+        headers: { 'x-openkit-request-id': requestId, ...ownerCookie(stack) },
         data: {
-          workspaceId: workspace.id,
+          workspaceId,
           threadId: thread.id,
           input: 'Keep this run on screen.',
           requestId,
@@ -198,13 +209,13 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
       }
     );
     expect(started.status(), await started.text()).toBe(202);
-    const taskUrl = `${stack.webUrl}/tasks/${workspace.id}/${thread.id}`;
+    const taskUrl = `${stack.webUrl}/tasks/${workspaceId}/${thread.id}`;
     const userId = allocateEntityId('usr');
     const turnId = allocateEntityId('tu');
     const itemId = allocateEntityId('it');
     const value = ItemSchema.parse({
       id: itemId,
-      owner: { kind: 'workspace', workspaceId: workspace.id },
+      owner: { kind: 'workspace', workspaceId },
       threadId: thread.id,
       turnId,
       type: 'user-message',
@@ -229,7 +240,7 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
       steer: { requestId: requestFor[state], state, reason: null },
     });
     const shell = {
-      workspaceId: workspace.id,
+      workspaceId,
       threadId: thread.id,
       view: 'runs' as const,
       items: [] as TimelineItem[],
@@ -282,6 +293,7 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
         body: JSON.stringify(payload),
       });
     });
+    await signInStandInOwner(stack, page);
     for (const viewport of [
       { width: 1280, height: 800, suffix: 'desktop' },
       { width: 360, height: 740, suffix: '360' },
@@ -314,13 +326,13 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
     // Fulfill from this read. route.fetch to the core port was refused while the page was still served.
     const dashboard = ThreadDashboardResponseSchema.parse(
       await client.operations['thread.dashboard']({
-        workspaceId: workspace.id,
+        workspaceId,
         threadId: thread.id,
       })
     );
     const catalog = ConversationTargetCatalogSchema.parse(
       await client.operations['conversation.targets']({
-        workspaceId: workspace.id,
+        workspaceId,
         threadId: thread.id,
       })
     );
@@ -393,6 +405,7 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
     await expect(input).toHaveValue(NOTE);
     expect(steered).toEqual([]);
   } finally {
+    held.release();
     await stack.stop();
   }
 });

@@ -85,7 +85,8 @@ export function createVaultProviderCredentialResolver(
 
 /**
  * Creates the live credential-presence predicate without resolving Vault material or recording use.
- * It answers from what Core last read of the Vault, and permits nothing: a use asks the Vault itself.
+ * It answers with what a use got when Core last checked the secret, and permits nothing: a use asks the
+ * Vault itself. A removal asks something else: whether there may be a secret that has to be withdrawn.
  *
  * @param input Dispatch's same non-Vault fallback and optional Core reference authority.
  * @returns Whether an explicit reference has a usable fallback value or active server Vault metadata.
@@ -101,27 +102,14 @@ export function createProviderCredentialConfigured(input: {
     if (fallbackValue != null) return Boolean(fallbackValue);
     const referenceId = readVaultReferenceId(secretRef);
     if (!referenceId) return false;
-    const backend = input.vaultBackend?.();
-    if (!backend || backend.health().state !== 'available') {
-      return false;
-    }
+    if (!input.vaultBackend) return false;
     try {
-      const entry = backend
-        .knownReferences()
-        .find((candidate) => candidate.referenceId === referenceId);
-      if (
-        !entry ||
-        entry.revoked ||
-        entry.ownerScope !== 'server' ||
-        entry.workspaceId !== undefined ||
-        entry.userId !== undefined ||
-        entry.providerSubscriptionAccount !== undefined
-      ) {
-        return false;
-      }
-      return purpose === 'handover' ? entry.currentVersion >= 1 : true;
+      const known = input.vaultBackend().knownSecrets().get(referenceId);
+      if (!known || known.account) return false;
+      return purpose === 'removal' || known.refusal === null;
     } catch {
-      return false;
+      // The Vault is locked or could not be checked. Then nobody can use the secret, and there may be one.
+      return purpose === 'removal';
     }
   };
 }

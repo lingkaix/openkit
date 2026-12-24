@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Caller,
   type Core,
@@ -12,6 +12,7 @@ import {
   removeMember,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import {
   type Answer,
@@ -26,6 +27,8 @@ import {
   writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
+
+afterEach(stopCaseCores);
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let content: readonly ContentRead[];

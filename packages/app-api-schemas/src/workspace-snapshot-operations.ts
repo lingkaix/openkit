@@ -35,7 +35,7 @@ const administration = {
 } as const;
 
 /**
- * Closed online snapshot contracts. Capture, verify, download, restore and the recovery of a stopped
+ * Closed online snapshot contracts. Capture, verify, download, restore, remove and the recovery of a stopped
  * restore are composed. The MOVE verbs stay uncomposed until their complete implementation.
  * Server admission supplies current administrator authority; the lifecycle owner performs try-freeze.
  */
@@ -88,6 +88,29 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
         ),
     }),
     outputSchema: WorkspaceSnapshotReportSchema,
+  },
+  'workspace.backup-remove': {
+    stability: 'release-coupled',
+    ...administration,
+    binding: 'json',
+    mutating: true,
+    description:
+      'Remove one backup of a Workspace for good, also the last one of a deleted Workspace. Nothing brings it back.',
+    inputSchema: z.strictObject({
+      ...localBackup,
+      confirmation: z
+        .string()
+        .min(1)
+        .describe('Exactly permanently-remove-workspace-backup:<backupId>.'),
+    }),
+    outputSchema: z.strictObject({
+      ...localBackup,
+      disposition: z
+        .enum(['removed', 'unknown'])
+        .describe(
+          'removed: Core proved that no file of the backup is left. unknown: Core could not prove it. The backup cannot be used any more; send the same request again, or start Core again first.'
+        ),
+    }),
   },
   'workspace.move-out': {
     stability: 'release-coupled',

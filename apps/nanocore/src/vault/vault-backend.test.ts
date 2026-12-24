@@ -36,7 +36,7 @@ describe('vault backend boundary', () => {
       () =>
         backend.rotate({ reference: { referenceId } as VaultReferenceRecord, material }, commit),
       () => backend.listReferences(),
-      async () => backend.knownReferences(),
+      async () => backend.knownSecrets(),
     ]) {
       const error = await use().then(
         () => null,

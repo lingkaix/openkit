@@ -27,8 +27,10 @@ export interface CoreListeners {
   /** Expiry of the certificate that a secure NanoHost listener presents. */
   readonly nanoHostCertificateNotAfter: () => string | null;
   readonly open: (app: CoreApp) => Promise<void>;
-  /** Stops new connections and resolves when the open ones have ended. */
-  readonly close: () => Promise<void>;
+  /** Stops new connections of people and tools, and resolves when the open ones have ended. */
+  readonly closeApp: () => Promise<void>;
+  /** The same for NanoHosts. An open connection also takes no new request then. */
+  readonly closeNanoHost: () => Promise<void>;
   /** Ends the connections that are still open. */
   readonly disconnect: () => void;
 }
@@ -130,12 +132,8 @@ export async function prepareListeners(
         } as Parameters<typeof serve>[0]
       );
     },
-    close: async () => {
-      const failures = (await Promise.allSettled(Object.values(open).map(closeServer))).flatMap(
-        (result) => (result.status === 'rejected' ? [result.reason] : [])
-      );
-      if (failures.length > 0) throw new AggregateError(failures, 'A listener did not close.');
-    },
+    closeApp: () => closeServer(open.app),
+    closeNanoHost: () => closeServer(open.nanoHost),
     disconnect: () => {
       for (const server of Object.values(open))
         if ('closeAllConnections' in server) server.closeAllConnections();
@@ -155,8 +153,9 @@ function listen(label: string, options: Parameters<typeof serve>[0]): Promise<Se
   });
 }
 
-function closeServer(server: ServerType): Promise<void> {
+function closeServer(server: ServerType | undefined): Promise<void> {
   return new Promise((resolve, reject) => {
+    if (!server) return resolve();
     server.close((error?: Error) => (error ? reject(error) : resolve()));
   });
 }

@@ -1,4 +1,10 @@
-import { deriveEntityId, type Item, ThreadIdSchema, TurnIdSchema } from '@openkit/protocol';
+import {
+  compareCodeUnits,
+  deriveEntityId,
+  type Item,
+  ThreadIdSchema,
+  TurnIdSchema,
+} from '@openkit/protocol';
 import { GoalActorContextSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
@@ -31,7 +37,12 @@ import { SELECT_GATE_COLUMNS } from './gate-records.js';
 import { openGoalIds } from './goal-cards.js';
 import { putItems } from './history-items.js';
 import { type HistoryRequest, historyDbKey, parseHistoryRequest } from './history-operations.js';
-import { readActiveTurnRow, readThreadRow, readTurnRow, type TurnRow } from './history-records.js';
+import {
+  listThreadTurnRows,
+  readActiveTurnRow,
+  readThreadRow,
+  type TurnRow,
+} from './history-records.js';
 import { createTurn, startTurn } from './history-turns.js';
 
 /*
@@ -67,29 +78,38 @@ function lastCoordinatorTurn(
   { goal: { workspaceId, threadId } }: GoalRow,
   completed: boolean
 ): TurnRow | null {
-  const found = tx
-    .all<{ readonly id: string }>(
-      `SELECT id FROM control_turns WHERE thread_id = ? AND json_extract(record_json, '$.agentId') = ?
-         ${completed ? `AND status = 'Completed'` : ''} ORDER BY admission_order DESC`,
-      threadId,
-      GOAL_COORDINATOR_AGENT_ID
-    )
-    .find(({ id }) => isCoordinatorTurn(tx, id));
-  return found ? readTurnRow(tx, { kind: 'workspace', workspaceId }, found.id) : null;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const found = [...listThreadTurnRows(tx, owner, threadId)]
+    .reverse()
+    .find(
+      (row) =>
+        row.turn.agentId === GOAL_COORDINATOR_AGENT_ID &&
+        (!completed || row.state === 'Completed') &&
+        isCoordinatorTurn(tx, row.turn.id)
+    );
+  return found ?? null;
 }
 
 /** The newest Turn of a Worker of this Goal that ended since the Coordinator last read the Goal. */
 function endedWorkerTurn(tx: StorageReadTx, { goal }: GoalRow, since: string | null | undefined) {
-  return tx.get<{ readonly id: string }>(
-    `SELECT turn.id AS id FROM goal_card_tasks AS task
-     JOIN control_turns AS turn ON turn.thread_id = task.thread_id
-     WHERE task.goal_id = ? AND turn.status IN ('Completed', 'Failed', 'Cancelled')
-       AND json_extract(turn.record_json, '$.agentId') IS NOT NULL
-       AND json_extract(turn.record_json, '$.completedAt') >= ?
-     ORDER BY json_extract(turn.record_json, '$.completedAt') DESC, turn.admission_order DESC LIMIT 1`,
-    goal.goalId,
-    since ?? ''
-  )?.id;
+  const owner = { kind: 'workspace' as const, workspaceId: goal.workspaceId };
+  const ended = new Set(['Completed', 'Failed', 'Cancelled']);
+  return tx
+    .all<{ readonly threadId: string }>(
+      `SELECT thread_id AS threadId FROM goal_card_tasks WHERE goal_id = ?`,
+      goal.goalId
+    )
+    .flatMap(({ threadId }) => listThreadTurnRows(tx, owner, threadId))
+    .filter(
+      (row) =>
+        ended.has(row.state) &&
+        row.turn.agentId != null &&
+        (row.turn.completedAt ?? '') >= (since ?? '')
+    )
+    .sort((left, right) => {
+      const completed = compareCodeUnits(right.turn.completedAt ?? '', left.turn.completedAt ?? '');
+      return completed !== 0 ? completed : right.admissionOrder - left.admissionOrder;
+    })[0]?.turn.id;
 }
 
 /** The Turn that considers the Goal next, or null while nothing is due. */

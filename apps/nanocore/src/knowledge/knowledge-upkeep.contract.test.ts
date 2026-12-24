@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { retrievalTraceRelativePath, writeRetrievalTrace } from '../storage/retrieval-traces.js';
@@ -13,14 +13,23 @@ import {
   ok,
   openSession,
   type Person,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import { contentDigest, page } from '../test-support/workspace-content.js';
+
+afterEach(stopCaseCores);
 
 /* How a person looks after the notebook of a Workspace: its indexes, its health and its Scope Schema. */
 
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let team: Awaited<ReturnType<typeof seedTeam>>;
 
 beforeAll(async () => {
@@ -153,14 +162,16 @@ it('knowledge.health.check: names duplicate titles and suggests their repair, wi
   expect(limited.checks[1].detail).toContain('2 repair suggestions');
 });
 
-it('Scope And Relationships: a page made from a private conversation is absent for the others', async () => {
+it('Scope And Relationships: a page is absent for the people to whom its conversation was closed', async () => {
   const call = (operation: string, input: object, person: Person = team.owner) => {
     const requestId = randomUUID();
     const { workspaceId } = team;
     const complete = { workspaceId, ...named(operation, requestId), ...input };
     return core.call(operation, complete, person.session, requestId);
   };
-  const { id: threadId } = ok(await call('thread.create', { name: 'Private' }));
+  const { id: threadId } = ok(
+    await call('thread.create', { name: 'Talk', visibility: 'workspace' })
+  );
   const { source } = ok(
     await call('knowledge.source.register', {
       kind: 'transcript',
@@ -193,6 +204,8 @@ it('Scope And Relationships: a page made from a private conversation is absent f
     cites(formatReferenceUri({ scopeId, objectId: 'comet' }, comet.contentDigest))
   );
   await write('open', 'Open', (bytes) => bytes);
+  const { workspaceId } = team;
+  await restrictThread(core, workspaceId, team.owner, { target: threadId, readers: [team.owner] });
 
   const seen = async (person: Person) =>
     ok(await call('knowledge.indexes', {}, person)).validation.records.map(

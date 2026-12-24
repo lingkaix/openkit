@@ -12,6 +12,13 @@ import { goalTaskOperations } from './goal-task-operations.js';
 import { whyPlanRefuses } from './goal-task-plan.js';
 import type { AdmittedTurn, TurnStart } from './turn-execution.js';
 
+/** Why work that waits does not start after a change of its Goal, in words for the Coordinator. */
+const CHANGED_SINCE = {
+  plan: 'The Plan under which this work was given is not the approved Plan any more. Read the Goal, and give the work again under the approved Plan.',
+  intent:
+    'The intent of the Goal has changed since this work was given. Read the Goal, and give the work again if it still serves the intent.',
+};
+
 /** A Worker Turn that has not started yet, and what admitted it. */
 export interface WaitingLaunch {
   readonly turn: AdmittedTurn;
@@ -25,8 +32,9 @@ export interface WaitingLaunch {
  * Why what admitted a Worker Turn does not allow its start any more, or null while it does.
  *
  * A Turn can wait long for a Host. Everything that admitted it is asked again here and nowhere else:
- * the person that it works for, the occurrence of an Automation, and the approved Plan of a Goal when
- * the Coordinator gave the work. After the start, the Tools of the Worker have their own check.
+ * the person that it works for, the occurrence of an Automation, and, when the Coordinator of a Goal
+ * gave the work, the Plan and the intent that it was given under. After the start, the Tools of the
+ * Worker have their own check.
  */
 export async function whyLaunchIsRefused(
   {
@@ -70,6 +78,7 @@ export async function whyLaunchIsRefused(
     { workspaceId, threadId, turnId, caller: CORE_CALLER }
   );
   if (!task?.isGiven) return null;
-  const { domain, resources } = task;
+  const { domain, resources, changed } = task;
+  if (changed) return { code: 'goal_task_not_allowed', message: CHANGED_SINCE[changed] };
   return whyPlanRefuses({ domain, resources, workspaceId, agentId: agentId ?? '', humanKernel });
 }

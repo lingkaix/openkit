@@ -45,7 +45,7 @@ Engineering Doctrine D-P13 and D-P15. Core anchors A-VLT-13, A-VLT-22 and A-SBX-
 - `vault.secret-revoke`, `vault.grant-revoke`, `vault.grant-narrow`, `vault.grant-withdraw` and `vault.login-quarantine`: error code `recovery_required` when the withdrawal is stored and a later step or its Audit event is missing, or when it is unknown whether it is stored.
 - `vault.grant-withdraw`, `vault.grant-issue` and the login operations: when only the Audit event is missing, the message of `vault_withdrawal_incomplete` and `vault_login_incomplete` says so.
 - The message of a Turn that ends with `credential_withdrawn`, or with an unknown outcome after a withdrawal.
-- `apps/nanocore/src/runtime/withdrawn-credentials.contract.test.ts`, `worker-login.test.ts` and `worker-turn-runner-faults.test.ts` own the behavior.
+- `apps/nanocore/src/runtime/withdrawn-credentials.contract.test.ts`, `apps/nanocore/src/runtime/a-withdrawn-credential-does-not-say-the-worker-is-stopped.contract.test.ts` and `worker-login.test.ts` own the behavior.
 
 ## Reasoning
 

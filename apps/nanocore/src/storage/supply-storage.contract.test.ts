@@ -28,10 +28,10 @@ import { createSupplyModule } from '../composition/supply.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { workspaceHistory } from '../runtime/work-history.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';

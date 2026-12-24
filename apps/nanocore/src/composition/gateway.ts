@@ -48,13 +48,11 @@ import {
 import {
   createProviderCredentialConfigured,
   createVaultProviderCredentialResolver,
-  readVaultReferenceId,
 } from '../providers/vault-credential-resolver.js';
 import {
   createDefaultWorkerMcpGateway,
   type WorkerMcpGateway,
 } from '../runtime/worker-mcp-gateway.js';
-import { fileWorkerObserveGatewaySupply } from '../storage/file-worker-client.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
@@ -74,7 +72,7 @@ const UsageReadContinuation = z
   ])
   .refine((value) => value[3] !== null || value[4] !== null);
 
-/** Pure in-memory supply snapshot produced asynchronously off Main for Gateway and Diagnostics. */
+/** The live supply answers, after Core has read the accounts and checked the secrets again. */
 export interface ObservedGatewaySupply {
   readonly providerCredentialConfigured: ProviderCredentialConfigured;
   readonly subscriptionAccounts: Pick<
@@ -227,20 +225,13 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       })
       .map((profile) => profile.id);
 
-  const fallbackSecretRef = (secretRef: string): string | null =>
-    secretRef.startsWith('vault://') ? null : resolveEnvSecretRef(secretRef);
-
-  const computeModelsAvailableFromSupply = (
-    snapshot: RuntimeConfigSnapshot,
-    subscriptionAccounts: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
-    credentialConfigured: ProviderCredentialConfigured
-  ): boolean => {
+  const hasAvailableModels = (snapshot: RuntimeConfigSnapshot): boolean => {
     try {
       const models = resolveLogicalModelCatalog(
         snapshot.gatewayConfig,
         snapshot.providerRegistry,
-        subscriptionAccounts,
-        credentialConfigured
+        providerSubscriptionAccountManager,
+        providerCredentialConfigured
       );
       return (
         snapshot.gatewayConfig.enabled &&
@@ -266,105 +257,13 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
   const observeSupply = async (
     snapshot: RuntimeConfigSnapshot = runtimeConfig.current()
   ): Promise<ObservedGatewaySupply> => {
-    const profiles = snapshot.providerRegistry.list();
-    const vaultReferenceIds = new Set<string>();
-    const subscriptionPairs: Array<{
-      readonly subscriptionProviderId: SubscriptionProviderId;
-      readonly accountSlotId: ProviderSubscriptionAccountSlotId;
-    }> = [];
-    for (const profile of profiles) {
-      if (profile.secretRef && fallbackSecretRef(profile.secretRef) == null) {
-        const referenceId = readVaultReferenceId(profile.secretRef);
-        if (referenceId) vaultReferenceIds.add(referenceId);
-      }
-      if (profile.kind !== 'oauth') continue;
-      const accountSlotId = profile.extensions?.openkit?.subscriptionAccount?.accountSlotId;
-      if (!accountSlotId) continue;
-      let family: ReturnType<typeof resolveProviderSubscriptionFamily> = null;
-      try {
-        family = resolveProviderSubscriptionFamily(profile);
-      } catch {
-        family = null;
-      }
-      if (family) {
-        subscriptionPairs.push({ subscriptionProviderId: family, accountSlotId });
-      }
-    }
-
-    let providerCredentials: Readonly<Record<string, { readonly hasCurrentVersion: boolean }>> = {};
-    let subscriptionUnavailableReasons: Readonly<Record<string, string | null>> = {};
-
-    const lockedReasons = () => {
-      const reasons: Record<string, string | null> = {};
-      for (const pair of subscriptionPairs) {
-        reasons[`${pair.subscriptionProviderId}:${pair.accountSlotId}`] =
-          'subscription_vault_unavailable';
-      }
-      return reasons;
-    };
-
-    const descriptor = vault.observeOffMainDescriptor();
-    if (!descriptor) {
-      subscriptionUnavailableReasons = lockedReasons();
-    } else if (vaultReferenceIds.size === 0 && subscriptionPairs.length === 0) {
-      descriptor.masterKey.fill(0);
-    } else {
-      try {
-        const observed = await fileWorkerObserveGatewaySupply({
-          dataRoot,
-          vaultStoreDir: descriptor.storeDir,
-          vaultMasterKey: descriptor.masterKey,
-          vaultReferenceIds: [...vaultReferenceIds],
-          subscriptionPairs,
-          ...(descriptor.nowIso ? { nowIso: descriptor.nowIso } : {}),
-        });
-        if (vault.backend().health().state === 'available') {
-          providerCredentials = observed.providerCredentials;
-          subscriptionUnavailableReasons = observed.subscriptionUnavailableReasons;
-        } else {
-          subscriptionUnavailableReasons = lockedReasons();
-        }
-      } catch {
-        subscriptionUnavailableReasons = lockedReasons();
-      } finally {
-        if (descriptor.masterKey.byteLength > 0) {
-          descriptor.masterKey.fill(0);
-        }
-      }
-    }
-
-    const credentialConfigured: ProviderCredentialConfigured = (secretRef, purpose) => {
-      if (!secretRef) return false;
-      const fallbackValue = fallbackSecretRef(secretRef);
-      if (fallbackValue != null) return Boolean(fallbackValue);
-      const referenceId = readVaultReferenceId(secretRef);
-      if (!referenceId) return false;
-      const observed = providerCredentials[referenceId];
-      if (!observed) return false;
-      return purpose === 'handover' ? observed.hasCurrentVersion : true;
-    };
-    const subscriptionAccounts: Pick<
-      ProviderSubscriptionAccountManager,
-      'gatewayUnavailableReason'
-    > = {
-      gatewayUnavailableReason: (pair) => {
-        const key = `${pair.subscriptionProviderId}:${pair.accountSlotId}`;
-        return key in subscriptionUnavailableReasons
-          ? (subscriptionUnavailableReasons[key] ?? null)
-          : 'subscription_account_integrity_unavailable';
-      },
-    };
-
-    const available = computeModelsAvailableFromSupply(
-      snapshot,
-      subscriptionAccounts,
-      credentialConfigured
-    );
-    lastObservedModelsAvailable = available;
+    await providerSubscriptionAccountManager.load();
+    await vault.backend().refreshKnownSecrets();
+    lastObservedModelsAvailable = hasAvailableModels(snapshot);
     return {
-      providerCredentialConfigured: credentialConfigured,
-      subscriptionAccounts,
-      modelsAvailable: available,
+      providerCredentialConfigured,
+      subscriptionAccounts: providerSubscriptionAccountManager,
+      modelsAvailable: lastObservedModelsAvailable,
     };
   };
 
@@ -501,7 +400,6 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       });
     },
     recover: async () => {
-      await providerSubscriptionAccountManager.load();
       await observeSupply().catch(() => {
         lastObservedModelsAvailable = false;
       });

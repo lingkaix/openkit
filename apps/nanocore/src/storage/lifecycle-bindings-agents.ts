@@ -17,6 +17,7 @@ import {
   requireNonEmptyId,
   startStateOnly,
 } from './lifecycle-binding.js';
+import { decodeTurnRow, type StoredTurnColumns } from './turn-record.js';
 
 const kind = z.enum(['chat', 'task', 'goal']);
 const keyShape = z.tuple([WorkspaceIdSchema, z.int().positive(), kind, z.string().min(1)]);
@@ -442,24 +443,44 @@ export function agentMayRun(
 }
 /** A missing Turn or a Turn in a different scope proves neither ownership nor completion. */
 function claimedTurnEnded(tx: StorageReadTx, agent: AgentRow) {
-  const turn = tx.get<{ status: string }>(
-    `SELECT status FROM control_turns WHERE id=? AND json_extract(record_json,'$.agentScope.scopeKey')=? AND json_extract(record_json,'$.agentScope.scopeThreadId')=?`,
-    agent.fact.active_turn_id,
-    agent.scopeKey,
-    agent.threadId
-  );
-  if (!turn) invalid('Agent does not hold its recorded Turn.');
-  return turn.status === 'Completed' || turn.status === 'Failed' || turn.status === 'Cancelled';
+  const stored = agent.fact.active_turn_id
+    ? tx.get<StoredTurnColumns>(
+        `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order
+         FROM control_turns WHERE id = ?`,
+        agent.fact.active_turn_id
+      )
+    : undefined;
+  const turn = stored
+    ? decodeTurnRow({ kind: 'workspace', workspaceId: agent.fact.workspaceId }, stored)
+    : null;
+  const scope = turn?.record.agentScope as
+    | { readonly scopeKey?: unknown; readonly scopeThreadId?: unknown }
+    | undefined;
+  if (!turn || scope?.scopeKey !== agent.scopeKey || scope.scopeThreadId !== agent.threadId)
+    invalid('Agent does not hold its recorded Turn.');
+  return turn.state === 'Completed' || turn.state === 'Failed' || turn.state === 'Cancelled';
 }
 
 function hasWork(tx: StorageReadTx, row: AgentRow) {
-  return !!tx.get(
-    `SELECT 1 FROM control_turns WHERE thread_id=? AND status NOT IN ('Completed','Failed','Cancelled') AND (id=? OR json_extract(record_json,'$.agentScope.scopeKey')=? OR (?='chat' AND json_extract(record_json,'$.agentScope') IS NULL)) LIMIT 1`,
-    row.threadId,
-    row.fact.active_turn_id,
-    row.scopeKey,
-    row.fact.scope_kind
-  );
+  const ended = new Set(['Completed', 'Failed', 'Cancelled']);
+  return tx
+    .all<StoredTurnColumns>(
+      `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order
+       FROM control_turns WHERE thread_id = ? ORDER BY admission_order`,
+      row.threadId
+    )
+    .map((stored) =>
+      decodeTurnRow({ kind: 'workspace', workspaceId: row.fact.workspaceId }, stored)
+    )
+    .some((turn) => {
+      if (ended.has(turn.state)) return false;
+      const scope = turn.record.agentScope as { readonly scopeKey?: unknown } | undefined;
+      return (
+        turn.turn.id === row.fact.active_turn_id ||
+        scope?.scopeKey === row.scopeKey ||
+        (row.fact.scope_kind === 'chat' && turn.record.agentScope == null)
+      );
+    });
 }
 function update(key: AgentKey, previous: string, next: AgentFact): BuiltRunnerStatement {
   const values: unknown = JSON.parse(previous);

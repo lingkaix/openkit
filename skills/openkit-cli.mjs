@@ -73,6 +73,7 @@ export async function run(argv, env = process.env) {
         command: state.command,
         ...(state.operation ? { operation: state.operation } : {}),
         ...(state.requestId ? { requestId: state.requestId } : {}),
+        ...(knowledgeCountUnavailable(data) ? { notice: 'The number is not available.' } : {}),
         data,
       },
       state.secrets
@@ -574,6 +575,23 @@ function classifyFailure(error) {
     message: error instanceof Error ? error.message : 'Unexpected CLI failure.',
     exitCode: 1,
   };
+}
+
+/**
+ * True when a live answer left knowledgeEntryCount unknown.
+ * Null is not zero, and the Workspace stays in the answer.
+ *
+ * @param {unknown} value Operation result.
+ * @returns {boolean} Whether the number is not available.
+ */
+function knowledgeCountUnavailable(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.some(knowledgeCountUnavailable);
+  const record = /** @type {Record<string, unknown>} */ (value);
+  if (Object.hasOwn(record, 'knowledgeEntryCount') && record.knowledgeEntryCount === null) {
+    return true;
+  }
+  return Object.values(record).some(knowledgeCountUnavailable);
 }
 
 /**

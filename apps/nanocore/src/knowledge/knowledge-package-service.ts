@@ -30,6 +30,8 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
+import type { WorkSources } from '../runtime/source-lineage-read.js';
+import { workspaceHistory } from '../runtime/work-history.js';
 import {
   FileAdmissionError,
   type FileStorageAdmission,
@@ -74,7 +76,7 @@ import {
   type NotebookCommitMetadata,
   NotebookError,
 } from './notebook.js';
-import { extractPageSourceRefs } from './notebook-edit.js';
+import { mayRead, originsAtRevision } from './notebook-audience.js';
 import {
   importedWorkspaceNotebookReferences,
   pageDigest,
@@ -89,16 +91,17 @@ import {
   stringListFrontmatterField,
   updateOkfFrontmatter,
 } from './okf.js';
-import { decodeSourcePointer, type SourcePointer } from './source-pointers.js';
+import { decodeSourcePointer } from './source-pointers.js';
 import {
-  checkSourcesLineageVisibility,
+  assertNoReviewRequired,
   decodeWorkspaceSourcePointers,
   ensureWorkspaceKnowledgeInitialized,
-  isSourceLineageReadable,
   loadNotebookForHead,
   mapKnowledgeError,
   readHeadOffMain,
+  reviewRequiredPagesIn,
   verifyPublishedGitRevisionAsync,
+  viewOf,
   withWorkspaceKnowledgeWrite,
   writeImmutableContentFileAsync,
 } from './workspace-knowledge-service.js';
@@ -526,26 +529,14 @@ async function verifyExportDisclosureOffMain(input: {
   readonly caller: StorageCaller;
   readonly expectedHead: ControlKnowledgeHead;
   readonly expectedMounts: readonly KnowledgeMount[];
-  readonly pages: Readonly<Record<string, string>>;
-  readonly pointers: ReadonlyMap<string, SourcePointer>;
+  /** The work that the pages and Sources of the package came from. */
+  readonly origins: readonly (WorkSources | null)[];
   readonly recheckAdmission?: (() => Promise<void> | void) | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<void> {
   await input.recheckAdmission?.();
-  const turnIds = new Set<string>();
-  const itemIds = new Set<string>();
-  for (const [path, content] of Object.entries(input.pages)) {
-    for (const ref of extractPageSourceRefs(path, content)) {
-      if (ref.startsWith('turn:')) turnIds.add(ref.slice('turn:'.length));
-      else if (ref.startsWith('item:')) itemIds.add(ref.slice('item:'.length));
-    }
-  }
   const [current, currentMounts] = await Promise.all([
-    readHeadOffMain(input.dataRoot, input.workspaceId, input.caller, {
-      checkTurnIds: [...turnIds],
-      checkItemIds: [...itemIds],
-      signal: input.signal,
-    }),
+    readHeadOffMain(input.dataRoot, input.workspaceId, input.caller, { signal: input.signal }),
     fileWorkerReadWorkspaceKnowledgeMounts(
       { dataRoot: input.dataRoot, workspaceId: input.workspaceId },
       input.signal
@@ -558,44 +549,16 @@ async function verifyExportDisclosureOffMain(input: {
   ) {
     throw new NotebookError('conflict');
   }
-  for (const turnId of turnIds) {
-    const turn = current.turns[turnId];
-    if (!turn?.exists || !turn.readable) {
-      throw new OperationError(
-        WORKSPACE_ACCESS_DENIED.code,
-        'Knowledge package access denied.',
-        WORKSPACE_ACCESS_DENIED.status
-      );
-    }
-  }
-  for (const itemId of itemIds) {
-    const item = current.items[itemId];
-    if (!item?.exists || !item.readable) {
-      throw new OperationError(
-        WORKSPACE_ACCESS_DENIED.code,
-        'Knowledge package access denied.',
-        WORKSPACE_ACCESS_DENIED.status
-      );
-    }
-  }
-  if (input.pointers.size > 0) {
-    const vis = await checkSourcesLineageVisibility(
-      input.dataRoot,
-      input.workspaceId,
-      input.caller,
-      input.pointers.values(),
-      input.signal
+  const scope = {
+    ...workspaceHistory(input.dataRoot, input.workspaceId, input.caller),
+    signal: input.signal,
+  };
+  if (!(await mayRead(scope, input.origins)).every(Boolean))
+    throw new OperationError(
+      WORKSPACE_ACCESS_DENIED.code,
+      'Knowledge package access denied.',
+      WORKSPACE_ACCESS_DENIED.status
     );
-    for (const pointer of input.pointers.values()) {
-      if (!isSourceLineageReadable(pointer, vis.threads, vis.turns)) {
-        throw new OperationError(
-          WORKSPACE_ACCESS_DENIED.code,
-          'Knowledge package access denied.',
-          WORKSPACE_ACCESS_DENIED.status
-        );
-      }
-    }
-  }
 }
 
 /**
@@ -661,6 +624,7 @@ export async function exportKnowledgePackageOffMain(input: {
     rawPointers
   );
 
+  const origins = await originsAtRevision(viewOf(dataRoot, loaded, { caller, signal }), revision);
   const revalidateDisclosure = () =>
     verifyExportDisclosureOffMain({
       dataRoot,
@@ -668,8 +632,7 @@ export async function exportKnowledgePackageOffMain(input: {
       caller,
       expectedHead: loaded.head,
       expectedMounts: mounts,
-      pages,
-      pointers,
+      origins,
       recheckAdmission,
       signal,
     });
@@ -840,6 +803,8 @@ export async function importKnowledgePackageOffMain(input: {
   readonly requestId: string;
   readonly caller: StorageCaller;
   readonly actor: AdmittedOperationContext['actorRef'];
+  /** The pages of this Workspace that a package may not change, as its settings are now. */
+  readonly reviewRequiredPageIds: () => readonly string[];
   readonly directory: string;
   readonly fileAdmission: FileStorageAdmission;
   readonly recheckAdmission?: (() => Promise<void> | void) | undefined;
@@ -851,6 +816,7 @@ export async function importKnowledgePackageOffMain(input: {
     requestId,
     caller,
     actor,
+    reviewRequiredPageIds,
     directory,
     fileAdmission,
     recheckAdmission,
@@ -1069,6 +1035,7 @@ export async function importKnowledgePackageOffMain(input: {
         validation.errors.map(({ code }) => code)
       );
     }
+    assertNoReviewRequired(reviewRequiredPageIds(), validation.changedPaths);
     for (const [path, text] of Object.entries(finalFiles)) {
       if (pageBytesContainCredentialPattern(text))
         throw new NotebookError('review_required', undefined, [path]);
@@ -1225,6 +1192,7 @@ export async function importKnowledgePackageOffMain(input: {
       await recheckAdmission?.();
       await reservation.assertAvailableAsync();
       signal?.throwIfAborted();
+      assertNoReviewRequired(reviewRequiredPageIds(), validation.changedPaths);
       commitSubmitted = true;
       const committed = await getCoreStorageClient(dataRoot).write(
         writeTarget,
@@ -1352,6 +1320,8 @@ export function registerKnowledgePackageRoutesOffMain(
               requestId: parsed.requestId,
               caller: context.caller,
               actor: context.actorRef,
+              reviewRequiredPageIds: () =>
+                reviewRequiredPagesIn(admission.runtimeConfig)(parsed.workspaceId),
               directory,
               fileAdmission,
               recheckAdmission: context.recheckAdmission,

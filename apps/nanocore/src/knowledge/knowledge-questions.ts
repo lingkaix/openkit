@@ -158,6 +158,16 @@ interface Answered {
   readonly pages: readonly NotebookPage[];
 }
 
+/** The whole answer as text, for a person who reads the Thread of the question. */
+const spoken = ({ answer, citations, uncertainty }: Answer): string =>
+  [
+    answer,
+    uncertainty && `Not certain: ${uncertainty}`,
+    citations.length > 0 && `Sources: ${citations.map(({ reference }) => reference).join(', ')}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
 /** The operations that ask the Knowledge Manager. */
 export function createKnowledgeQuestionOperations(
   services: CoreServices,
@@ -203,6 +213,7 @@ export function createKnowledgeQuestionOperations(
         name: asked.name,
         request: question,
         asking: direct.work,
+        givesFiles: context.queryContext?.givesFiles === true,
         ingress: context.ingress,
         captureCoverage: captureCoverageOf(runtimeConfig.current(), workspaceId),
       },
@@ -286,7 +297,7 @@ export function createKnowledgeQuestionOperations(
         return refused('knowledge_query_failed', (error as Error).message);
       }
       answered = { response, notebook, pages };
-      return { ...outcome, text: response.answer };
+      return { ...outcome, text: spoken(response) };
     }
 
     const ended = turns.start(turn, direct.scope, { name: KNOWLEDGE_MANAGER, answer });

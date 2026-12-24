@@ -8,8 +8,8 @@ import {
   type SentInstruction,
 } from '../runtime/turn-steer-obligation-operations.js';
 import { concludeInstruction, holdInstruction } from '../runtime/turn-steer-obligations.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import type { StorageReadTx } from './core-write-operation-table.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 /*
  * What an attempt still owes an instruction, through its owner interface. The anchors are A-FLT-75 and

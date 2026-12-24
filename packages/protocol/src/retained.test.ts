@@ -750,15 +750,15 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
         createdAt: ts,
       }).planVersionId
     ).toBe('pv-1');
-    expect(
-      GoalTaskLinkSchema.parse({
-        goalId: 'g-1',
-        cardId: 'c-1',
-        threadId: thId,
-        planVersionId: 'pv-1',
-        cardRevision: 1,
-      })
-    ).not.toHaveProperty('intentRevision');
+    const link = GoalTaskLinkSchema.parse({
+      goalId: 'g-1',
+      cardId: 'c-1',
+      threadId: thId,
+      planVersionId: 'pv-1',
+      cardRevision: 1,
+    });
+    expect(link.cardId).toBe('c-1');
+    expect(link).not.toHaveProperty('intentRevision');
 
     expect(LIGHT_APP_KERNEL_FORMAT_VERSION).toBe(1);
     expect(LIGHT_APP_CAPABILITIES.maxBatchEntries).toBe(50);

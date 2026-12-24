@@ -30,7 +30,10 @@ import {
   startCapabilityCallOffMain,
 } from '../capability/gateway-storage.js';
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
-import { redactInternalAgentText, redactInternalAgentValue } from '../internal-agents/redaction.js';
+import {
+  redactInternalAgentBeginning,
+  redactInternalAgentText,
+} from '../internal-agents/redaction.js';
 import { serveStatelessMcp } from '../mcp-stateless-http.js';
 import {
   OperationError,
@@ -38,11 +41,12 @@ import {
   WorkerControlGatewayError,
 } from '../operation-error.js';
 import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
+import { PolicyInterception } from '../policy/interception.js';
 import {
   type PreparedControlPermissionDecision,
   recordPermissionDecisionOffMain,
 } from '../policy/policy-storage.js';
-import { selectHumanToolConditions } from '../policy/statements.js';
+import { selectHumanToolConditions, selectPolicyBindings } from '../policy/statements.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
@@ -100,6 +104,8 @@ const REQUEST_BYTES = 512 * 1024;
  * the Thread gets them, also a model, so a long result is there for the Worker alone.
  */
 const SHOWN_BYTES = 16 * 1024;
+/** How much of a call is made ready for that, so that no secret ends behind what is shown. */
+const READ_FOR_SHOWN = 2 * SHOWN_BYTES;
 
 /** Live objects of Execution that a Tool call needs. */
 export interface WorkerToolPorts {
@@ -136,6 +142,8 @@ interface CallEnd {
   readonly result: ToolResult;
   /** Whether the call has a result that nobody gets. */
   readonly isWithheld?: boolean;
+  /** Whether `result` is already a complete result of MCP. */
+  readonly isMcpResult?: boolean;
 }
 
 /** One call as the Worker sent it. */
@@ -147,8 +155,12 @@ interface ToolCall {
 
 /** What a check before a call decided: what the call can use, or how it ends without an effect. */
 type Checked<T> = { readonly policyRevision: string } & (
-  | { readonly refusal: CallEnd }
-  | ({ readonly refusal?: undefined } & T)
+  | {
+      readonly refusal: CallEnd;
+      /** True when Policy or the person's authority refused. Other ends are of the call. */
+      readonly decided: boolean;
+    }
+  | ({ readonly refusal?: undefined; readonly decided?: undefined } & T)
 );
 /** A call that this Worker may ask for, as far as Core knows without the server. */
 type AdmittedCall = Checked<{ readonly worker: CallingWorker; readonly needsApproval: boolean }>;
@@ -180,6 +192,7 @@ export function createWorkerTools(
   ports: WorkerToolPorts
 ): { readonly mountRoutes: (app: CoreApp) => void; readonly capturedCall: CapturedCall } {
   const { admission, dataRoot, runtimeConfig, shutdown } = services;
+  const interception = new PolicyInterception();
   const builtIn = new Map([
     [OPENKIT_WORK_MCP_ID, createOpenkitWorkTools(services, ports.captureFile)],
     [OPENKIT_GENERATIVE_MCP_ID, createOpenkitGenerativeTools(services)],
@@ -322,6 +335,140 @@ export function createWorkerTools(
     };
   }
 
+  /**
+   * Asks each saved gate of `mcp.call-tool` before a team Tool runs. No binding leaves the existing
+   * permission check. An unresolved required gate stops the call.
+   */
+  async function askRequiredGate(
+    environment: AgentEnvironmentPackage,
+    server: ToolServer,
+    toolName: string,
+    callId: string,
+    input: unknown,
+    authorize: AuthorizeWorker,
+    signal: AbortSignal
+  ): Promise<{
+    readonly recorded: boolean;
+    readonly refusal: CallEnd | null;
+    readonly policyRevision: string;
+  }> {
+    if (server.needsRunningTurn)
+      return { recorded: false, refusal: null, policyRevision: 'unknown' };
+    const worker = await authorize();
+    const { workspaceId, threadId, turnId, triggerActor } = environment.scope;
+    const { agentId } = environment.agent;
+    const process = { workspaceId, threadId, turnId };
+    const [document, goal] = await Promise.all([
+      readAdmittedPolicyDocumentOffMain(
+        dataRoot,
+        runtimeConfig.current().openKitConfig.policy?.mediation
+      ),
+      getCoreStorageClient(dataRoot).read(
+        await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+        goalTaskOperations.ops.scope,
+        { ...process, caller: CORE_CALLER }
+      ),
+    ]);
+    const proposal = {
+      operation: 'mcp.call-tool' as const,
+      workspaceId,
+      resource: {
+        kind: 'mcp-tool' as const,
+        workspaceId,
+        serverId: server.id,
+        toolName,
+      },
+      inputReferences: {
+        argumentsDigest: policyDigest(input),
+        catalogRevision: server.catalogRevision,
+        packageSnapshotId: environment.snapshotId,
+        schemaDigest: null,
+      },
+      inputAttributes: { contract: 'mcp-tool-summary-v1' },
+      capabilityCallId: callId,
+      subject: {
+        principal: { kind: 'human' as const, id: worker.userId },
+        onBehalfOf: null,
+        actor: triggerActor,
+        process,
+        credentialKind: 'worker-package' as const,
+        responsibleHumanId: worker.userId,
+      },
+      restrictingPrincipals: [{ kind: 'agent' as const, id: agentId }],
+    };
+    const authorCurrent = () => true;
+    const anchorCurrent = (anchor: {
+      readonly owner: { readonly kind: string; readonly workspaceId?: string };
+      readonly kind: string;
+      readonly id: string;
+    }) =>
+      anchor.owner.kind === 'workspace' &&
+      anchor.owner.workspaceId === workspaceId &&
+      (anchor.kind === 'workspace'
+        ? anchor.id === workspaceId
+        : anchor.kind === 'turn' && anchor.id === turnId);
+    const bindings = selectPolicyBindings({
+      document,
+      proposal,
+      stage: 'decide',
+      now: Date.now(),
+      authorCurrent,
+      anchorCurrent,
+    });
+    const policyRevision = policyDigest(document);
+    if (bindings.length === 0) return { recorded: false, refusal: null, policyRevision };
+    const refused = ended(
+      'denied',
+      'mcp_call_denied',
+      'A required gate did not allow this Tool call.'
+    );
+    try {
+      const decision = await interception.decide({
+        workspaceDb: { scope: 'workspace', dataRoot, workspaceId },
+        document,
+        proposal,
+        authorizationRevision: policyDigest({ kernel: worker.kernel, policyRevision }),
+        resourceSummary: { serverId: server.id, toolName },
+        contextSummary: { threadId, turnId, packageSnapshotId: environment.snapshotId },
+        authorCurrent,
+        anchorCurrent,
+        participantAuthorized: (binding) =>
+          binding.author.kind === 'human' && binding.participant.kind !== 'agent',
+        stillCurrent: () => !signal.aborted,
+        finalKernel: () =>
+          goal
+            ? evaluateGoalTaskAccess({
+                domain: goal.domain,
+                resources: goal.resources,
+                responsibleHumanId: goal.responsibleUserId,
+                subject: {
+                  principal: { kind: 'agent', id: agentId },
+                  onBehalfOf: null,
+                  actor: { kind: 'agent', id: agentId, responsibleUserId: worker.userId },
+                  process,
+                  credentialKind: 'worker-package',
+                  responsibleHumanId: worker.userId,
+                },
+                operation: 'tool.use',
+                resource: proposal.resource,
+                humanKernel: worker.kernel,
+              })
+            : worker.kernel,
+      });
+      const current = policyDigest(
+        await readAdmittedPolicyDocumentOffMain(
+          dataRoot,
+          runtimeConfig.current().openKitConfig.policy?.mediation
+        )
+      );
+      if (current !== policyRevision || signal.aborted || decision.result !== 'allow')
+        return { recorded: true, refusal: refused, policyRevision: current };
+      return { recorded: true, refusal: null, policyRevision };
+    } catch {
+      return { recorded: false, refusal: refused, policyRevision };
+    }
+  }
+
   /** Asks the person to approve this exact call, unless an equal call already waits for them. */
   async function requestApproval(
     worker: CallingWorker,
@@ -400,7 +547,8 @@ export function createWorkerTools(
    * also to find the Tool, and only the call that stored it goes on.
    *
    * @param approval The request in which a person approved this exact call, or null. Everything else
-   * is still checked, and what these checks decide is stored with the start of the call.
+   * is still checked. An approved call stores that approval decision with its start. A call to a
+   * server of the team stores what this check decided, unless it waits for a person.
    */
   async function callTool(
     environment: AgentEnvironmentPackage,
@@ -416,35 +564,100 @@ export function createWorkerTools(
     let isSending = false;
     /** What the Thread may show of this call. Nothing in it is a credential that Core knows. */
     const shownOf = ({ status, result, isWithheld }: CallEnd): ShownCall => {
-      const checked = <T>(value: T): T | null => {
+      const checked = (value: Record<string, unknown>) => {
         try {
           createSecretCheck(ports.secretsOf(turnId))(Buffer.from(textsIn(value).join('\n')));
-          return redactInternalAgentValue(value) as T;
+          return redactInternalAgentBeginning(value, READ_FOR_SHOWN);
         } catch {
           return null;
         }
       };
-      const asked = isRecord(input) ? checked(input) : null;
+      const asked = isRecord(input) && jsonBytes(input) <= SHOWN_BYTES ? checked(input) : null;
       const answer = status === 'succeeded' && !isWithheld ? checked(result) : null;
       return {
-        arguments: asked && jsonBytes(asked) <= SHOWN_BYTES ? asked : null,
-        result: answer && beginningOf(resultText(answer)),
+        arguments:
+          asked?.isWhole && isRecord(asked.shown) && jsonBytes(asked.shown) <= SHOWN_BYTES
+            ? asked.shown
+            : null,
+        result:
+          answer && beginningOf(JSON.stringify(answer.shown), answer.isWhole, jsonBytes(result)),
         error: status === 'succeeded' ? null : redactInternalAgentText(String(result.message)),
       };
     };
+    const decidedRefusal = Symbol('decided');
+    const decidedRevision = Symbol('decidedRevision');
+    const refuseByDecision = (error: unknown): never => {
+      if (error && typeof error === 'object')
+        Object.defineProperty(error, decidedRefusal, { value: true });
+      throw error;
+    };
+    const isDecisionRefusal = (error: unknown) =>
+      Boolean(error && typeof error === 'object' && decidedRefusal in error);
+    const revisionOfDecision = (error: unknown, fallback: string) =>
+      error && typeof error === 'object' && decidedRevision in error
+        ? String((error as Record<symbol, unknown>)[decidedRevision])
+        : fallback;
     const use: ToolUse = {
       signal,
       authorize: async (operation) => {
-        const worker = await authorize(operation);
-        if (!isSending) return worker;
-        const conditions = (await readToolLimits(worker)).conditionsOf(server.id)(toolName);
-        if (conditions.includes('prohibit') || (conditions.length > 0 && !approval))
-          throw new OperationError(
-            'tool_unavailable',
-            'The Policy of this Tool changed before the call was sent, so nothing was sent.',
-            409
-          );
-        return worker;
+        try {
+          const worker = await authorize(operation);
+          if (!isSending) return worker;
+          const refuseIfHeld = (limits: Awaited<ReturnType<typeof readToolLimits>>) => {
+            const conditions = limits.conditionsOf(server.id)(toolName);
+            if (conditions.includes('prohibit') || (conditions.length > 0 && !approval)) {
+              const error = new OperationError(
+                'tool_unavailable',
+                'The Policy of this Tool changed before the call was sent, so nothing was sent.',
+                409
+              );
+              Object.defineProperty(error, decidedRevision, { value: limits.policyRevision });
+              throw error;
+            }
+          };
+          let limits = await readToolLimits(worker);
+          refuseIfHeld(limits);
+          if (!server.needsRunningTurn && gateRevision !== limits.policyRevision) {
+            const gate = await askRequiredGate(
+              environment,
+              server,
+              toolName,
+              id,
+              input,
+              authorize,
+              signal
+            );
+            if (gate.recorded) gateRecorded = true;
+            gateRevision = gate.policyRevision;
+            if (gate.refusal) {
+              const error = new OperationError(
+                'mcp_call_denied',
+                'A required gate did not allow this Tool call.',
+                409
+              );
+              Object.defineProperty(error, decidedRevision, {
+                value: gate.policyRevision,
+              });
+              throw error;
+            }
+            if (gate.policyRevision !== limits.policyRevision) {
+              limits = await readToolLimits(worker);
+              refuseIfHeld(limits);
+              if (gate.policyRevision !== limits.policyRevision) {
+                const error = new OperationError(
+                  'tool_unavailable',
+                  'The Policy of this Tool changed before the call was sent, so nothing was sent.',
+                  409
+                );
+                Object.defineProperty(error, decidedRevision, { value: limits.policyRevision });
+                throw error;
+              }
+            }
+          }
+          return worker;
+        } catch (error) {
+          return refuseByDecision(error);
+        }
       },
       approvedBy: approval && {
         kind: 'user',
@@ -461,42 +674,50 @@ export function createWorkerTools(
         const conditions = limits.conditionsOf(server.id)(toolName);
         if (server.refusal) {
           const { code, message } = server.refusal;
-          return { policyRevision, refusal: ended('denied', code, message) };
+          return { policyRevision, refusal: ended('denied', code, message), decided: false };
         }
         // Policy hides a Tool that it prohibits, so a call of it is answered like that of an unknown one.
         if (!server.supplies(toolName) || conditions.includes('prohibit')) {
           const refusal = ended('denied', 'tool_unavailable', 'This Tool is not available.');
-          return { policyRevision, refusal };
+          return { policyRevision, refusal, decided: true };
         }
         createSecretCheck(ports.secretsOf(turnId))(Buffer.from(textsIn(input).join('\n')));
         return { policyRevision, worker, needsApproval: conditions.length > 0 };
       } catch (error) {
-        return { policyRevision, refusal: endFor(error) };
+        return { policyRevision, refusal: endFor(error), decided: true };
       }
     };
     /** Checks everything. A running Turn that uses a server first makes Core read its definitions. */
     const check = async (): Promise<RunnableCall> => {
       const admitted = await admit();
       if (admitted.refusal) return admitted;
-      const { policyRevision, worker, needsApproval } = admitted;
       try {
         const tool = await server.find(toolName, use);
-        if (!tool)
+        const again = await admit();
+        if (again.refusal) return again;
+        if (!tool) {
           return {
-            policyRevision,
+            policyRevision: again.policyRevision,
             refusal: approval
               ? leftSupply()
               : ended('denied', 'tool_unavailable', 'This Tool is not available now.'),
+            decided: false,
           };
+        }
         return {
-          policyRevision,
-          worker,
-          needsApproval,
-          call: tool.check(worker, input),
+          policyRevision: again.policyRevision,
+          worker: again.worker,
+          needsApproval: again.needsApproval,
+          call: tool.check(again.worker, input),
           schemaSnapshotId: tool.schemaSnapshotId,
         };
       } catch (error) {
-        return { policyRevision, refusal: endFor(error) };
+        const again = await admit();
+        return {
+          policyRevision: again.policyRevision,
+          refusal: again.refusal ?? endFor(error),
+          decided: again.refusal ? again.decided : isDecisionRefusal(error),
+        };
       }
     };
     /** The decision about an approved call, under the identity that its approval gives it. */
@@ -529,9 +750,69 @@ export function createWorkerTools(
       policySnapshotId: policyRevision,
       now: new Date().toISOString(),
     });
+    const responsibleUserId = responsibleUserIdForActor(triggerActor);
+    /** What Policy decided about a call to a server of the team, without arguments or a secret. */
+    const decidedOf = (
+      { policyRevision, refusal }: Checked<unknown>,
+      isFirst: boolean
+    ): PreparedControlPermissionDecision => ({
+      decisionId: isFirst ? deriveEntityId('pd', ['tool_call', id]) : allocateEntityId('pd'),
+      action: 'tool.use',
+      result: refusal ? 'deny' : 'allow',
+      reasonCode: refusal ? (refusal.code ?? 'mcp_call_denied') : 'workspace_role_allows_tool_use',
+      auditActor: triggerActor,
+      subjectSummary: { responsibleUserId, agentId },
+      resourceSummary: { serverId: server.id, toolName },
+      contextSummary: {
+        capabilityCallId: id,
+        threadId,
+        turnId,
+        packageSnapshotId: environment.snapshotId,
+        ...(refusal
+          ? { upstreamContacted: false, refusalReason: refusal.code ?? 'mcp_call_denied' }
+          : {}),
+      },
+      enforcementPoint: 'worker.tool-call',
+      policyEngineVersion: APPROVED_CALL_ENGINE,
+      policySnapshotId: policyRevision,
+      now: new Date().toISOString(),
+    });
+    const storeLater = async (decision: PreparedControlPermissionDecision) =>
+      recordPermissionDecisionOffMain(
+        dataRoot,
+        await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
+        { ownerScope: 'workspace', workspaceId, decision }
+      );
+    const recordsTeamDecision = !server.needsRunningTurn && !approval;
     // The decision about an approved call is stored with its start, and finding its Tool contacts nobody.
     const approved = approval && (await check());
-    const first = approved ?? (await admit());
+    let first = approved ?? (await admit());
+    let gateRecorded = false;
+    let gateRevision: string | undefined;
+    if (!first.refusal && !server.needsRunningTurn) {
+      const gate = await askRequiredGate(
+        environment,
+        server,
+        toolName,
+        id,
+        input,
+        authorize,
+        signal
+      );
+      gateRecorded = gate.recorded;
+      gateRevision = gate.policyRevision;
+      if (gate.refusal)
+        first = { policyRevision: gate.policyRevision, refusal: gate.refusal, decided: true };
+    }
+    const waitsForPerson = !first.refusal && first.needsApproval;
+    const startDecision = approval
+      ? decisionOf(first, approval, true)
+      : recordsTeamDecision && !waitsForPerson && !gateRecorded
+        ? decidedOf(
+            first.refusal && !first.decided ? { policyRevision: first.policyRevision } : first,
+            true
+          )
+        : undefined;
     const started = await startCapabilityCallOffMain(owner, {
       callId: id,
       context: {
@@ -550,7 +831,7 @@ export function createWorkerTools(
         schemaSnapshotId: approved && !approved.refusal ? approved.schemaSnapshotId : null,
         redactionClass: 'metadata-only',
       },
-      ...(approval ? { decision: decisionOf(first, approval, true) } : {}),
+      ...(startDecision ? { decision: startDecision } : {}),
     });
     if (!started.inserted)
       return (
@@ -575,17 +856,60 @@ export function createWorkerTools(
         // What allowed the call can have changed while its start was written.
         const now = await check();
         if (now.refusal) {
-          if (approval)
-            await recordPermissionDecisionOffMain(
-              dataRoot,
-              await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
-              { ownerScope: 'workspace', workspaceId, decision: decisionOf(now, approval, false) }
-            );
+          if (approval) await storeLater(decisionOf(now, approval, false));
+          else if (recordsTeamDecision && now.decided && startDecision?.result === 'allow')
+            await storeLater(decidedOf(now, false));
           return now.refusal;
         }
         const { worker, call, needsApproval } = now;
         schemaSnapshotId = now.schemaSnapshotId;
+        if (!server.needsRunningTurn && !(gateRecorded && gateRevision === now.policyRevision)) {
+          const gate = await askRequiredGate(
+            environment,
+            server,
+            toolName,
+            id,
+            input,
+            authorize,
+            signal
+          );
+          if (gate.recorded) gateRecorded = true;
+          gateRevision = gate.policyRevision;
+          if (gate.refusal) {
+            if (approval)
+              await storeLater(
+                decisionOf(
+                  { policyRevision: gate.policyRevision, refusal: gate.refusal, decided: true },
+                  approval,
+                  false
+                )
+              );
+            else if (recordsTeamDecision && startDecision?.result === 'allow')
+              await storeLater(
+                decidedOf(
+                  { policyRevision: gate.policyRevision, refusal: gate.refusal, decided: true },
+                  false
+                )
+              );
+            return gate.refusal;
+          }
+        }
         if (needsApproval && !approval) {
+          if (recordsTeamDecision && startDecision?.result === 'allow')
+            await storeLater(
+              decidedOf(
+                {
+                  policyRevision: now.policyRevision,
+                  refusal: ended(
+                    'denied',
+                    'approval_required',
+                    'This call waits for a person, so it did not run.'
+                  ),
+                  decided: true,
+                },
+                false
+              )
+            );
           const result = await requestApproval(
             worker,
             server,
@@ -595,14 +919,32 @@ export function createWorkerTools(
           );
           return { status: 'denied', code: 'approval_required', result };
         }
+        if (recordsTeamDecision && !startDecision && !gateRecorded)
+          await storeLater(decidedOf(now, true));
         try {
           isSending = true;
           const result = await call.run(id);
           used = true;
           if (call.answersFromKnowledge) deliveredKnowledgeAnswer = resultText(result);
-          return { status: 'succeeded', code: null, result };
+          return {
+            status: 'succeeded',
+            code: null,
+            result,
+            ...(call.givesMcpResult ? { isMcpResult: true } : {}),
+          };
         } catch (error) {
           used = !isWithoutContact(error, server);
+          if (recordsTeamDecision && isDecisionRefusal(error) && startDecision?.result === 'allow')
+            await storeLater(
+              decidedOf(
+                {
+                  policyRevision: revisionOfDecision(error, now.policyRevision),
+                  refusal: endFor(error),
+                  decided: true,
+                },
+                false
+              )
+            );
           throw error;
         }
       }));
@@ -713,7 +1055,9 @@ export function createWorkerTools(
     const end = await endOf(() =>
       callTool(environment, server, { id, ...call }, authorize, null, signal)
     );
-    return server.givesMcpResults && end.status === 'succeeded' && end.code === null
+    return (server.givesMcpResults || end.isMcpResult) &&
+      end.status === 'succeeded' &&
+      end.code === null
       ? (end.result as CallToolResult)
       : asResult(end);
   }
@@ -958,11 +1302,11 @@ async function callingWorker(
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 /** A text as far as a Thread keeps it. It says when something is missing. */
-function beginningOf(text: string): string {
+function beginningOf(text: string, isWhole: boolean, byteLength: number): string {
   const beginning = boundedJsonText(text, SHOWN_BYTES);
-  return beginning === text
+  return isWhole && beginning === text
     ? text
-    : `${beginning}\n[The rest of this result is not kept. It has ${Buffer.byteLength(text)} bytes.]`;
+    : `${beginning}\n[The rest of this result is not kept. It has ${byteLength} bytes.]`;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

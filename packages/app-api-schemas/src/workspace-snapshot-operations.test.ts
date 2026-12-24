@@ -11,6 +11,7 @@ const operationIds = [
   'workspace.backup-verify',
   'workspace.backup-download',
   'workspace.backup-restore',
+  'workspace.backup-remove',
   'workspace.move-out',
   'workspace.move-in',
   'workspace.recovery-inspect',
@@ -21,12 +22,13 @@ const operationIds = [
 
 /** Capture, restore and selected recovery are active; MOVE retains its per-verb W preparation. */
 describe('Workspace snapshot operation contract', () => {
-  it('composes exactly seven snapshot handlers and leaves three MOVE definitions uncomposed', () => {
+  it('composes exactly eight snapshot handlers and leaves three MOVE definitions uncomposed', () => {
     const composed = new Set<string>([
       'workspace.backup-capture',
       'workspace.backup-verify',
       'workspace.backup-download',
       'workspace.backup-restore',
+      'workspace.backup-remove',
       'workspace.recovery-inspect',
       'workspace.recovery-finish',
       'workspace.recovery-abandon',

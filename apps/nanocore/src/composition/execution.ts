@@ -45,11 +45,13 @@ import { submissionIdOf } from '../runtime/submission-mark.js';
 import { createTeamToolServers, requireCurrentDefinitionReview } from '../runtime/team-tools.js';
 import { DEFINITION_REVIEW } from '../runtime/tool-definition-review.js';
 import { admitStartedTurn, recordInputConsumed } from '../runtime/turn-commands.js';
-import type { TurnExecution, TurnStart } from '../runtime/turn-execution.js';
+import { TOO_MANY_WAIT, type TurnExecution, type TurnStart } from '../runtime/turn-execution.js';
 import { concludeInstruction } from '../runtime/turn-steer-obligations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { findWorkerCheckpointByTurnOffMain } from '../runtime/worker-checkpoints.js';
 import { readTakenContext } from '../runtime/worker-context-record.js';
+import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
+import { createWorkerCredentialHelper } from '../runtime/worker-credential-helper.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import { createWorkerLogin } from '../runtime/worker-login.js';
@@ -76,6 +78,7 @@ import {
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import type { ReadTurnExecutionFacts } from '../turn-operations.js';
 import type { StopWorkersOf } from '../vault/vault-operation-implementations.js';
+import type { ReplaceSecretFile } from '../vault/worker-secret-bindings.js';
 import {
   createWorkerEnvironmentActivation,
   createWorkerEnvironmentAffectedStorageDeriver,
@@ -105,8 +108,12 @@ export interface ExecutionCoreModule extends CoreModule {
   readonly readTurnFacts: ReadTurnExecutionFacts;
   /** Runs admitted Worker Turns. */
   readonly turnExecution: TurnExecution;
+  /** The control channel of live Worker runs: their credential coordinates and session snapshots. */
+  readonly workerControlGateway: WorkerControlGateway;
   /** Stops the Workers that got a withdrawn credential. */
   readonly stopWorkersOf: StopWorkersOf;
+  /** Gives a running Worker a newer version of a secret in the file that it has. */
+  readonly replaceSecretFile: ReplaceSecretFile;
   /** The existing scan wakes one other pass. Null removes it. */
   bindKnowledgeScan(scan: (() => void) | null): void;
 }
@@ -469,6 +476,8 @@ export function createExecutionModule(
     if (before.revision !== expected.expectedRevision) {
       throw new Error('Worker storage changed.');
     }
+    // The work that runs is only stopped when the new work can at least wait.
+    if (!runner.turnExecution.canWait()) throw new Error(TOO_MANY_WAIT.message);
     const history = workspaceHistory(dataRoot, replaceNow.workspaceId, caller);
     for (const member of residentMembers) {
       if (!member.turnId) continue;
@@ -735,6 +744,11 @@ export function createExecutionModule(
     runOf: turnRunner.loginRunOf,
   });
 
+  const workerCredentialHelper = createWorkerCredentialHelper({
+    gateway: workerHarnessBroker.gateway,
+    runOf: turnRunner.helperRunOf,
+  });
+
   const resolveAutomationSelection = async (
     occurrence: Parameters<Parameters<typeof runAutomationScanOnce>[0]['resolveSelection']>[0]
   ): Promise<AutomationSelectionOutcome> => {
@@ -837,6 +851,7 @@ export function createExecutionModule(
         const results = await runAutomationScanOnce({
           schedules: automationStore,
           resolveSelection: resolveAutomationSelection,
+          whileAdmitting: turnRunner.turnExecution.whileAdmitting,
           onError: (error) => {
             if (!shutdown.aborted) {
               logRedactedErrorCause('automation_scan_error', error, {});
@@ -892,9 +907,11 @@ export function createExecutionModule(
         )
         .catch(() => undefined),
     ]);
+    const endedAt = turnRunner.turnExecution.endedAt(input.turnId);
     return {
       contextPackageDigest,
       ...(preparation ? { preparation } : {}),
+      ...(endedAt ? { resultStorage: { state: 'waiting' as const, endedAt } } : {}),
     };
   };
 
@@ -903,7 +920,9 @@ export function createExecutionModule(
       knowledgeScan = scan;
     },
     stopWorkersOf: turnRunner.stopWorkersOf,
+    replaceSecretFile: turnRunner.replaceSecretFile,
     owner: 'Execution',
+    facts: { waitingTurnResults: turnRunner.waitingResults },
     commandIntentChecks: {
       [DEFINITION_REVIEW]: async ({ workspaceId, governedIntent }, actor) => {
         if (!isCurrentDeploymentAdministrator(admission, actor))
@@ -919,10 +938,12 @@ export function createExecutionModule(
     readTurnFacts,
     capturedCall: workerTools.capturedCall,
     turnExecution: turnRunner.turnExecution,
+    workerControlGateway: workerHarnessBroker.gateway,
     selfAuthenticatedRoutes: (app) => {
       workerHarnessBroker.mountRoutes(app);
       workerTools.mountRoutes(app);
       workerLogin.mountRoutes(app);
+      workerCredentialHelper.mountRoutes(app);
     },
     operations: {
       ...createAutomationOperationImplementations({
@@ -933,12 +954,14 @@ export function createExecutionModule(
         dataRoot,
         automationStore,
         resolveSelection: resolveAutomationSelection,
+        whileAdmitting: turnRunner.turnExecution.whileAdmitting,
         beginAutomationTurn: (input) => turnRunner.beginAutomationTurn(input),
         shutdown,
       }),
       ...createSchedulerAdmissionOperationImplementations({
         dataRoot,
         runtimeConfig,
+        whileAdmitting: turnRunner.turnExecution.whileAdmitting,
       }),
       ...createRecoveryOperationImplementations({
         dataRoot,

@@ -44,6 +44,10 @@ const STATUS_INPUT = z.strictObject({
   workspaceId: z.string().min(1),
   storageRef: z.string().regex(entityIdPattern('wst')),
 });
+const { $schema: _listSchema, ...LIST_INPUT_SCHEMA } = z.toJSONSchema(LIST_INPUT, { io: 'input' });
+const { $schema: _statusSchema, ...STATUS_INPUT_SCHEMA } = z.toJSONSchema(STATUS_INPUT, {
+  io: 'input',
+});
 
 /** Creates the exact list, status, and owner-supplied preparation and recovery Tool sequence. */
 export function createAdministrationEnvironmentTools(
@@ -60,16 +64,7 @@ export function createAdministrationEnvironmentTools(
       name: 'worker-environment.list',
       description:
         'List a bounded page of retained Worker environments currently visible to the administrator in one exact Workspace.',
-      inputSchema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          workspaceId: { type: 'string', minLength: 1 },
-          after: { type: 'string', pattern: entityIdPattern('wst').source },
-          limit: { type: 'integer', minimum: 1, maximum: 100 },
-        },
-        required: ['workspaceId'],
-      },
+      inputSchema: LIST_INPUT_SCHEMA,
       input: LIST_INPUT,
       execute: async (value) =>
         operationResult(() => {
@@ -84,15 +79,7 @@ export function createAdministrationEnvironmentTools(
       name: 'worker-environment.status',
       description:
         'Inspect current Core and host status for one exact retained Worker environment in one exact Workspace.',
-      inputSchema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          workspaceId: { type: 'string', minLength: 1 },
-          storageRef: { type: 'string', pattern: entityIdPattern('wst').source },
-        },
-        required: ['workspaceId', 'storageRef'],
-      },
+      inputSchema: STATUS_INPUT_SCHEMA,
       input: STATUS_INPUT,
       execute: async (value) =>
         operationResult(() => {

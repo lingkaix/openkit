@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -10,6 +10,7 @@ import {
   type Person,
   partOfSetup,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -30,6 +31,8 @@ import {
   type WorkerTurn,
 } from '../test-support/outside-host.js';
 import { writeKnowledge, writeWorkspaceContent } from '../test-support/workspace-content.js';
+
+afterEach(stopCaseCores);
 
 const SECRET = `fixture-secret-${randomUUID()}`;
 /** What people and a Worker wrote into the Workspace. */

@@ -1,5 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { handoffIds } from '../runtime/assistant-handoff.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
@@ -12,6 +14,7 @@ import {
   type Person,
   removeMember,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import {
   lastToolResult,
@@ -22,12 +25,15 @@ import {
 } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
+  eventually,
   type OutsideHost,
   openWorkers,
   seedWorkers,
   WORKER_AGENT,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
+
+afterEach(stopCaseCores);
 
 /*
  * A person talks to the Assistant, the Assistant proposes work, and the person decides. Each case goes
@@ -77,6 +83,8 @@ function propose(...rounds: readonly (readonly Call[])[]): unknown[] {
   const results: unknown[] = [];
   let next = 0;
   provider.answer = (request: ModelRequest): ModelReply => {
+    // A title request names a Thread and is no call of this case.
+    if (titleWords(request) !== null) return { text: 'Named work' };
     const result = lastToolResult(request);
     if (result !== undefined) results.push(result);
     // A question about something else has its own Turn and no calls of this case.
@@ -85,6 +93,18 @@ function propose(...rounds: readonly (readonly Call[])[]): unknown[] {
   };
   return results;
 }
+/** The words that a request wants a title for, or null for every other request of a model. */
+function titleWords({ body }: ModelRequest): string | null {
+  if (!JSON.stringify(body?.messages?.[0] ?? '').includes('into a short, natural title'))
+    return null;
+  const { content } = body.messages.at(-1);
+  const text =
+    typeof content === 'string'
+      ? content
+      : content.map(({ text: part }: { text: string }) => part).join('');
+  return text.replace(/^User: /, '').replace(/\nTitle:$/, '');
+}
+
 const task = (value: object = TASK): Call => ({ name: 'task_start', arguments: value });
 const goal = (value: object = { intent: INTENT }): Call => ({
   name: 'goal_create',
@@ -233,29 +253,85 @@ describe('a proposal', () => {
 
 describe('a confirmed proposal', () => {
   it('starts exactly the shown Task, and nothing else of the conversation goes along', async () => {
-    const { core, host } = await open(seed);
-    const talking = await talk(core);
-    propose([task()]);
-    const { body } = await talking.submit('My secret is the blue door. Have somebody do this.');
-    expect(body.outcome, 'the answer of the model becomes a question').toBe('clarification-needed');
-    ok(await talking.answer(body.item, CONFIRM));
-    const { thread, end, worker } = await taskOf(core, host, talking);
-    expect(thread).toMatchObject({ visibility: 'workspace', threadSource: 'worker' });
-    expect(end.status).toBe('completed');
-    expect(worker?.input).toContain(TASK.input);
-    expect(JSON.stringify(worker?.input)).not.toMatch(/blue door|Shall I start/);
-    const given = ok(await talking.call('thread.items', { threadId: thread.id })).items;
-    expect(given[0]).toMatchObject({ type: 'user-message', text: TASK.input });
-    expect(JSON.stringify(given)).not.toMatch(/blue door|Shall I start/);
-    expect(await talking.items()).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          type: 'user-input-response',
-          causationId: body.item.id,
-          answers: { handoff: [CONFIRM] },
-        }),
-      ])
+    const gatewayPath = join(seed.team.dataRoot, 'config', 'gateway.jsonc');
+    const before = await readFile(gatewayPath, 'utf8');
+    await writeFile(
+      gatewayPath,
+      JSON.stringify({ ...JSON.parse(before), titleLogicalModelId: 'smart' })
     );
+    try {
+      const { core, host } = await open(seed);
+      const talking = await talk(core);
+      propose([task()]);
+      const { body } = await talking.submit('My secret is the blue door. Have somebody do this.');
+      expect(body.outcome, 'the answer of the model becomes a question').toBe(
+        'clarification-needed'
+      );
+      expect(body.item?.type).toBe('user-input-request');
+      const answerId = randomUUID();
+      const titlesBefore = provider.requests.filter(
+        (request) => titleWords(request) !== null
+      ).length;
+      ok(await talking.answer(body.item, CONFIRM, answerId));
+      const { thread, end, worker } = await taskOf(core, host, talking);
+      expect(thread).toMatchObject({ visibility: 'workspace', threadSource: 'worker' });
+      expect(end.status).toBe('completed');
+      expect(worker?.input).toContain(TASK.input);
+      expect(JSON.stringify(worker?.input)).not.toMatch(/blue door|Shall I start/);
+      const given = ok(await talking.call('thread.items', { threadId: thread.id })).items;
+      expect(given[0]).toMatchObject({ type: 'user-message', text: TASK.input });
+      expect(JSON.stringify(given)).not.toMatch(/blue door|Shall I start/);
+      expect(await talking.items()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'user-input-response',
+            causationId: body.item.id,
+            answers: { handoff: [CONFIRM] },
+          }),
+        ])
+      );
+
+      // The create that won asks the title model once, with the words of the Task.
+      let named: string;
+      try {
+        named = await eventually('the Task Thread has the name of the title model', async () => {
+          const found = (await talking.threads()).find(
+            (one: { id: string }) => one.id === thread.id
+          );
+          return found?.name === 'Named work' ? found.name : undefined;
+        });
+      } catch (error) {
+        // Why the name never came: did the request reach the model, and what did the ledger record?
+        try {
+          const count =
+            provider.requests.filter((request) => titleWords(request) !== null).length -
+            titlesBefore;
+          const usage = ok(await talking.call('usage.read'));
+          const calls = (usage.capabilityCalls ?? []).filter(
+            (call: { operation: string; threadId?: string }) =>
+              call.operation === 'llm.title_generation' && call.threadId === thread.id
+          );
+          console.error(
+            `title requests of this case: ${count}; title calls of the Thread in usage.read: ${JSON.stringify(calls)}`
+          );
+        } catch (diagnostics) {
+          console.error('the timeout diagnostics themselves failed', diagnostics);
+        }
+        throw error;
+      }
+      expect(named).toBe('Named work');
+      const titles = provider.requests.filter((request) => titleWords(request) !== null);
+      expect(titles).toHaveLength(titlesBefore + 1);
+      expect(titleWords(titles[titles.length - 1]!)).toContain('Fix the build');
+
+      // The repeated answer starts nothing again and asks for no second name.
+      ok(await talking.answer(body.item, CONFIRM, answerId));
+      expect(provider.requests.filter((request) => titleWords(request) !== null)).toHaveLength(
+        titlesBefore + 1
+      );
+    } finally {
+      await writeFile(gatewayPath, before);
+    }
   });
 
   it('starts once, also when the answer comes again', async () => {

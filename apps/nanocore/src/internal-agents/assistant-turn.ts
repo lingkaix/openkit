@@ -1,5 +1,6 @@
 import { deriveEntityId, type Item, type Turn } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { recoverWorkspaces } from '../bootstrap/workspace-recovery-walk.js';
 import { OperationError } from '../operation-error.js';
 import { handoffIds, handoffRequestId } from '../runtime/assistant-handoff.js';
 import type { ProposedHandoff } from '../runtime/assistant-handoff-operations.js';
@@ -28,7 +29,6 @@ import {
 import { endTurn } from '../runtime/work-history-writes.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { redactInternalAgentText } from './redaction.js';
 
 /** One accepted message while its answer is made. */
@@ -54,6 +54,14 @@ export type AssistantOutcome =
       readonly maintenance?: MaintenanceOutcome;
       /** Work that the person has to confirm. The answer and this question are one write. */
       readonly proposal?: ProposedHandoff | null;
+    }
+  | {
+      /** The message went to the owner of what it asks for, and had its effect there. */
+      readonly kind: 'passed-on';
+      readonly title: string;
+      readonly text: string;
+      /** What it led to there. */
+      readonly causationId: string;
     }
   | {
       readonly kind: 'refused';
@@ -127,6 +135,25 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       createdAt: at,
       completedAt: at,
     } as const;
+    /** Ends the Turn with a line that tells where the message went. */
+    const passedOn = async ({
+      title,
+      text,
+      causationId,
+    }: Extract<AssistantOutcome, { kind: 'passed-on' }>): Promise<null> => {
+      const line: Item = {
+        ...base,
+        id: conversationAnswerId(turn.id),
+        type: 'status',
+        ingress: 'core',
+        level: 'info',
+        title,
+        summary: text,
+        causationId,
+      };
+      await endTurn(history, turn.id, { outcome: 'completed', completedAt: at, items: [line] });
+      return null;
+    };
     /** Ends the Turn with an answer. A question that cannot be asked leaves no answer either. */
     const answered = async ({
       maintenance,
@@ -172,7 +199,12 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       }
     };
     try {
-      const refused = outcome.kind === 'answered' ? await answered(outcome) : outcome;
+      const refused =
+        outcome.kind === 'answered'
+          ? await answered(outcome)
+          : outcome.kind === 'passed-on'
+            ? await passedOn(outcome)
+            : outcome;
       if (!refused) return;
       const { code, explanation } = refused;
       const refusal: Item = {
@@ -225,8 +257,9 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
             explanation: `${role.name} was interrupted because the server stopped.`,
           }
         : null;
-    // A stop that arrives after the answer was complete still counts: nothing was published yet.
-    await (stopped
+    // A stop that arrives after the answer was complete still counts: nothing was published yet. What
+    // was passed on had its effect, so its Turn says that.
+    await (stopped && outcome.kind !== 'passed-on'
       ? end(input.turn, role.name, { kind: 'refused', ...stopped }, stop.as)
       : end(input.turn, role.name, outcome, 'failed'));
   }
@@ -299,23 +332,43 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     cancel: (turnId: string): Promise<boolean> => stopRun(turnId, 'cancelled'),
     /** Ends the Turns that an earlier process left. Their answers are lost; no model is asked again. */
     recover: async (): Promise<void> => {
-      const workspaces = (await activeWorkspaceTargets(dataRoot)).map(({ dbKey }) =>
-        workspaceHistory(dataRoot, dbKey.slice('workspace:'.length), CORE_CALLER)
-      );
-      for (const history of [serverHistory(dataRoot, CORE_CALLER), ...workspaces]) {
-        for (const turn of await listUnfinishedCoreTurns(history)) {
+      const endLeft = async (history: HistoryScope) => {
+        const { turns, damaged } = await listUnfinishedCoreTurns(history);
+        // A Turn that cannot be ended holds only its own Thread.
+        for (const turn of turns)
           await end(
             turn,
-            CORE_AGENT_NAMES.get(turn.agentId ?? '') ?? 'Assistant',
+            turn.agentId === null
+              ? 'The Goal'
+              : (CORE_AGENT_NAMES.get(turn.agentId ?? '') ?? 'Assistant'),
             {
               kind: 'refused',
               code: SERVER_STOPPED,
-              explanation: 'The server stopped before this request had its answer.',
+              explanation:
+                turn.agentId === null
+                  ? 'The server stopped while the Goal took this message. Read the Goal before you send it again: it can have the new intent already.'
+                  : 'The server stopped before this request had its answer.',
             },
             'interrupted'
+          ).catch((cause) =>
+            logRedactedErrorCause('assistant_turn_not_ended', cause, {
+              threadId: turn.threadId,
+              turnId: turn.id,
+            })
           );
+        return damaged;
+      };
+      // The recovery of the Workers names each damaged Turn of a Workspace, whoever ran it.
+      for (const place of await endLeft(serverHistory(dataRoot, CORE_CALLER)))
+        console.error('turn_record_damaged', place);
+      await recoverWorkspaces(
+        dataRoot,
+        'assistant-turn-recovery',
+        undefined,
+        async (workspaceId) => {
+          await endLeft(workspaceHistory(dataRoot, workspaceId, CORE_CALLER));
         }
-      }
+      );
     },
     /** Waits until every run has ended. `shutdown` has asked them to. */
     stop: async (): Promise<void> => {

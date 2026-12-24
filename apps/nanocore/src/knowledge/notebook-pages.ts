@@ -9,7 +9,9 @@ import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { unresolvedNotebookSubjects } from './conflicts.js';
 import type { ControlKnowledgeHead } from './knowledge-records.js';
 import type { KnowledgeNotebook, NotebookCommitMetadata } from './notebook.js';
+import { mayRead, originsAtRevision } from './notebook-audience.js';
 import { pageScopeOf } from './notebook-edit.js';
+import { workReference } from './notebook-origins.js';
 import { readNotebookPage } from './notebook-page-read.js';
 import {
   type KnowledgeConformance,
@@ -107,8 +109,22 @@ export interface NotebookPages {
     page: NotebookPage,
     states: readonly PageState[]
   ) => Promise<PageExclusion | null>;
+  /**
+   * The text of one page at one commit. The bytes come from that commit. The page must still exist
+   * on the current head, be open, not be marked sensitive, and what this text cites must still be
+   * readable. A page that was deleted or closed since is refused.
+   */
+  readonly readPageAtCommit: (pageId: string, revision: string) => Promise<NotebookPage>;
   /** Reads the same for this moment. Only what changed since is read again. */
   readonly refresh: () => Promise<NotebookPages>;
+}
+
+/** A selected page cannot be given. The message is the plain reason. */
+export class NotebookPageRefused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NotebookPageRefused';
+  }
 }
 
 export { readNotebookPage } from './notebook-page-read.js';
@@ -126,17 +142,6 @@ export function isOpenByItself(
   return (
     page.document !== null && !page.isSensitive && page.sourceReferences.every(isPublicAddress)
   );
-}
-
-/** The record of work that a reference names, or null for a reference of another kind. */
-export function workReference(
-  reference: string
-): { readonly kind: keyof WorkSources; readonly id: string } | null {
-  const [, turnOrItem, id] = /^(turn|item):([^@]+)$/.exec(reference) ?? [];
-  if (id) return { kind: turnOrItem === 'turn' ? 'turnIds' : 'itemIds', id };
-  // What a Worker was given belongs to the Turn that it was given for.
-  const [, turnId] = /^context-package:([^@]+)@ctxpkg_sha256_[a-f0-9]{64}$/.exec(reference) ?? [];
-  return turnId ? { kind: 'turnIds', id: turnId } : null;
 }
 
 /** Collects the records of work that decide who may use these pages and Sources. */
@@ -163,6 +168,36 @@ function workBehind(
     turnIds: [...found.turnIds],
     itemIds: [...found.itemIds],
   };
+}
+
+/**
+ * Finds the pages that cite an earlier text of a page, and that this answer may not show because of
+ * what that text came from. The page of today can come from something else.
+ */
+async function closedByEarlierText(
+  scope: WorkspaceHistoryScope,
+  outputThreadId: string | null,
+  { knowledgeBaseId, notebook, ownerScope, pageScopeId, read, revision, ...stored }: StoredNotebook
+): Promise<ReadonlySet<string>> {
+  const digests = new Map(read.map(({ contentDigest, id }) => [id, contentDigest]));
+  const paths = read
+    .filter(({ sourceReferences }) =>
+      sourceReferences.some((reference) => {
+        const cited = parseKnowledgePageSourceReference(reference, pageScopeId);
+        return (
+          cited?.contentDigest && digests.get(cited.reference.objectId) !== cited.contentDigest
+        );
+      })
+    )
+    .map(({ id }) => `${id}.md`)
+    .sort();
+  if (paths.length === 0) return new Set();
+  const { scopeSchemaText } = stored;
+  const identity = { ownerScope, knowledgeBaseId, scopeSchemaText };
+  const view = { scope, repoPath: notebook.path, identity };
+  const origins = await originsAtRevision(view, revision, paths);
+  const open = await mayRead(scope, origins, outputThreadId);
+  return new Set(paths.filter((_, index) => !open[index]).map((path) => path.slice(0, -3)));
 }
 
 /** Everything that one revision holds, before anybody's authority counts. */
@@ -285,17 +320,22 @@ async function readCurrent(
   const isOpenSource = ({ source: { originatingThreadId, originatingTurnId } }: SourcePointer) =>
     (!originatingThreadId || threadIds.has(originatingThreadId)) &&
     (!originatingTurnId || turnIds.has(originatingTurnId));
-  return openNotebook(stored, open, isOpenSource, () =>
-    readCurrent(scope, outputThreadId, { head, stored })
-  );
+  const closed = await closedByEarlierText(scope, outputThreadId, stored);
+  const refresh = () => readCurrent(scope, outputThreadId, { head, stored });
+  return openNotebook(stored, open, isOpenSource, refresh, closed);
 }
 
-/** Decides which pages of a notebook are open, when this work and these Sources are. */
+/**
+ * Decides which pages of a notebook are open, when this work and these Sources are.
+ *
+ * @param closed Pages that came from something closed through an earlier text of another page.
+ */
 export function openNotebook(
   stored: StoredNotebook,
   open: WorkSources,
   isOpenSource: (pointer: SourcePointer) => boolean,
-  refresh: NotebookPages['refresh']
+  refresh: NotebookPages['refresh'],
+  closed: ReadonlySet<string> = new Set()
 ): NotebookPages {
   const { notebook, pageScopeId, scopeSchemaText, metadata, read, pointers, pointerTexts } = stored;
   const { revision } = stored;
@@ -342,13 +382,36 @@ export function openNotebook(
     decided.set(page.id, answer);
     return answer;
   }
+  /** Whether what this text cites can still be read from the current head. */
+  function citationsStayReadable(page: Omit<NotebookPage, 'isOpen'>): boolean {
+    const { document } = page;
+    if (document === null || stringListFrontmatterField(document, 'source_refs') === null)
+      return false;
+    return page.sourceReferences.every((reference) => {
+      const work = workReference(reference);
+      if (work) return openWork[work.kind].has(work.id);
+      if (reference.startsWith('source:'))
+        return resolveRegisteredKnowledgeSourceReference(reference, openDigests).resolved;
+      const cited = parseKnowledgePageSourceReference(reference, pageScopeId);
+      if (cited) {
+        const target = byId.get(cited.reference.objectId);
+        return (
+          target !== undefined &&
+          target.sensitivity !== null &&
+          !target.isSensitive &&
+          isOpen(target)
+        );
+      }
+      return isPublicAddress(reference);
+    });
+  }
   const all = new Map(read.map((page) => [page.id, { ...page, isOpen: isOpen(page) }]));
   const overview = all.get(OVERVIEW_PAGE_ID) ?? null;
   all.delete(OVERVIEW_PAGE_ID);
 
   function withheldPages(toModel: boolean): ReadonlySet<string> {
     const citedBy = new Map<string, string[]>();
-    const withheld = new Set<string>();
+    const withheld = new Set(closed);
     for (const page of read) {
       if (toModel && page.isSensitive) withheld.add(page.id);
       for (const reference of page.sourceReferences) {
@@ -438,6 +501,29 @@ export function openNotebook(
       : null;
   }
 
+  /** The bytes of one commit, admitted only while the current head still allows that page. */
+  async function readPageAtCommit(pageId: string, revision: string): Promise<NotebookPage> {
+    const current = pageId === OVERVIEW_PAGE_ID ? overview : (all.get(pageId) ?? null);
+    if (!current) throw new NotebookPageRefused('this page was deleted');
+    if (current.isSensitive) throw new NotebookPageRefused('this page is marked sensitive');
+    if (!current.isOpen) throw new NotebookPageRefused('this page is closed');
+    let content = current.content;
+    if (revision !== stored.revision) {
+      const past = await notebook.readRevisionWithSourcesAsync(revision, {
+        pageIds: [pageId],
+        sources: false,
+      });
+      const file = past.files[`${pageId}.md`];
+      if (file === undefined) throw new NotebookPageRefused('not the selected page');
+      content = file;
+    }
+    const selected = readNotebookPage(pageId, content, stored.ownerScope.kind);
+    if (selected.isSensitive) throw new NotebookPageRefused('this page is marked sensitive');
+    if (!citationsStayReadable(selected))
+      throw new NotebookPageRefused('what this page cites is not readable now');
+    return { ...selected, isOpen: true };
+  }
+
   return {
     ownerRoot: stored.ownerRoot,
     rawRoot: stored.rawRoot,
@@ -456,6 +542,7 @@ export function openNotebook(
     withholdsSources: sources.size < pointers.size,
     withheldPages,
     exclusionOf,
+    readPageAtCommit,
     refresh,
   };
 }

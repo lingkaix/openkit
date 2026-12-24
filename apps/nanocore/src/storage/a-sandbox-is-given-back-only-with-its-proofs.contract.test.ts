@@ -1,0 +1,421 @@
+// openkit-test-platform: posix
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import {
+  mutateNanoHostRuntimeTargetOffMain,
+  readNanoHostRuntimeTargetOffMain,
+} from '../runtime/nanohost-runtime-target-records.js';
+import { type Core, disposeCores, ok } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  endOfTask,
+  seedWorkers,
+  startTask,
+  type WorkerSeed,
+  workerTurn,
+} from '../test-support/outside-host.js';
+import * as files from '../test-support/worker-files.js';
+import { crash, PATIENCE, restart, type WorkWithFiles } from '../test-support/worker-files.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import {
+  listOpenExecutionSandboxesOffMain,
+  mutateExecutionSandboxLifecycleOffMain,
+  type OpenExecutionSandboxSummary,
+  recordSandboxReleaseHandoffOffMain,
+} from './execution-turn-storage-ops.js';
+import { serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
+import { mutateNanoHostDesiredObjectsOffMain } from './nanohost-desired-objects-storage-ops.js';
+import { readWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
+
+/*
+ * Core gives the place of a Sandbox back only with two proofs: a record of the files of each Worker in
+ * it, and the end of the Sandbox itself. The anchors are in docs/core/runtime-model.md (Turn Closeout
+ * And Sandbox Release) and A-FLT-50 in docs/core/fault-tolerance.md.
+ *
+ * Each case damages the records of a real deployment, or uses the operations of their owner while Core
+ * is away. A trigger is dropped before the next start, which would refuse the changed schema.
+ */
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+});
+afterEach(() => shutdownAllCoreStorageClients());
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+const heldSandboxes = (core: Core) => files.heldSandboxes(core, seed);
+const released = (core: Core) => files.released(core, seed);
+const timesTaken = (core: Core) => files.timesTaken(core, seed);
+
+/** Works on one database of this deployment. */
+function inDatabase<T>(path: string, use: (db: Database.Database) => T): T {
+  const db = new Database(path);
+  try {
+    db.pragma('busy_timeout = 5000');
+    return use(db);
+  } finally {
+    db.close();
+  }
+}
+const inWorkspace = <T>({ dataRoot }: Core, use: (db: Database.Database) => T): T => {
+  const { workspaceId } = seed.team;
+  const root = join(dataRoot, 'workspaces', workspaceId);
+  return inDatabase(workspaceGenerationPath(root, workspaceId, 1), use);
+};
+const inPlaces = <T>({ dataRoot }: Core, use: (db: Database.Database) => T): T =>
+  inDatabase(serverStoragePath(dataRoot, 'nanohost'), use);
+
+describe('the record of the files', () => {
+  /** Makes the Workspace refuse the files of a Worker, as a full disk does. */
+  const refuseFiles = (core: Core) =>
+    inWorkspace(core, (db) =>
+      db.exec(
+        `CREATE TRIGGER refuse_files BEFORE INSERT ON workspace_snapshot_collections
+         BEGIN SELECT RAISE(ABORT, 'no space'); END`
+      )
+    );
+  const takeFiles = (core: Core) => inWorkspace(core, (db) => db.exec('DROP TRIGGER refuse_files'));
+
+  it('is made from what the Host already sent after the first write failed and Core restarted, without the Host', async () => {
+    const work = await files.taskWithFiles(seed);
+    const { core, host, task, begin } = work;
+    refuseFiles(core);
+    begin();
+    expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({
+      status: 'failed',
+      error: { code: 'workspace_publication_failed' },
+    });
+    // The Sandbox still has the files, so it stays.
+    expect(await heldSandboxes(core)).toHaveLength(1);
+    await crash(work);
+    takeFiles(core);
+
+    // No Host is there, and Core still has what the Host sent.
+    const again = await restart(core);
+    await expect.poll(() => timesTaken(again), PATIENCE).toBe(1);
+    expect(await heldSandboxes(again)).toHaveLength(1);
+    host.collected = () => {
+      throw new Error('Core asked for the same files again.');
+    };
+    await host.connect();
+    await released(again);
+    expect(await timesTaken(again)).toBe(1);
+    expect(host.failure).toBeUndefined();
+  });
+
+  it('keeps the Sandbox of a stopped Worker until it is stored, although the Worker reported no end', async () => {
+    const work = await files.taskWithFiles(seed, (turn) => turn.start());
+    const { core, host, task, begin } = work;
+    refuseFiles(core);
+    begin();
+    const { owner } = seed.team;
+    ok(await core.call('turn.interrupt', { ...task }, owner.session));
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'interrupted' });
+    expect(await heldSandboxes(core)).toHaveLength(1);
+    await crash(work);
+    takeFiles(core);
+
+    const again = await restart(core);
+    await expect.poll(() => timesTaken(again), PATIENCE).toBe(1);
+    await host.connect();
+    await released(again);
+  }, 120_000);
+
+  /** Takes it out of the Workspace, and gives the way to put it back. */
+  function loseRecord(core: Core): () => void {
+    const record = inWorkspace(core, (db) => {
+      const stored = 'FROM workspace_snapshot_collections WHERE candidate IS NOT NULL';
+      const row = db.prepare(`SELECT * ${stored}`).get();
+      db.prepare(`DELETE ${stored}`).run();
+      return row as Record<string, unknown>;
+    });
+    const columns = Object.keys(record);
+    const values = columns.map(() => '?');
+    return () =>
+      inWorkspace(core, (db) =>
+        db
+          .prepare(`INSERT INTO workspace_snapshot_collections (${columns}) VALUES (${values})`)
+          .run(...Object.values(record))
+      );
+  }
+
+  it.each([
+    ['while Core was away', true],
+    ['while Core waited for the end of the Sandbox', false],
+  ])(
+    'keeps the claim on the Sandbox when it got lost %s',
+    async (_when, restarts) => {
+      const work = await files.filesWithoutStop(seed);
+      const { core, host } = work;
+      let running = core;
+      if (restarts) await crash(work);
+      const putBack = loseRecord(core);
+      if (restarts) running = await restart(core);
+      host.stops = true;
+      if (restarts) await host.connect();
+      await expect
+        .poll(async () => (await heldSandboxes(running))[0]?.state.physicalEpochRelation, PATIENCE)
+        .toBe('same');
+      // The proof of the stop arrives now; a release would follow it within one retry of Core.
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      expect(await heldSandboxes(running)).toHaveLength(1);
+
+      putBack();
+      await released(running);
+    },
+    120_000
+  );
+});
+
+/** The one Sandbox that still holds a place in a deployment whose Core is away. */
+async function heldBy({ core }: WorkWithFiles): Promise<OpenExecutionSandboxSummary> {
+  const held = await listOpenExecutionSandboxesOffMain(core.dataRoot);
+  expect(held).toHaveLength(1);
+  return held[0]!;
+}
+
+type Stop = Extract<
+  Parameters<typeof mutateExecutionSandboxLifecycleOffMain>[1],
+  { readonly kind: 'complete-stop' }
+>;
+
+const complete = (core: Core, stop: Omit<Stop, 'kind'>) =>
+  mutateExecutionSandboxLifecycleOffMain(core.dataRoot, { kind: 'complete-stop', ...stop });
+
+/** Another process of the Host takes the place of the one that ran the Sandbox, while Core is away. */
+async function replaceHost({ dataRoot }: Core, { runtimeTargetId }: OpenExecutionSandboxSummary) {
+  const { deploymentId, identityId, receiptStoreId, ...before } =
+    (await readNanoHostRuntimeTargetOffMain(dataRoot, runtimeTargetId))!;
+  const at = (seconds: number) => new Date(Date.now() + seconds * 1_000).toISOString();
+  const target = { targetId: runtimeTargetId };
+  const configured = { ...target, identityId, deploymentId };
+  const change = (input: Parameters<typeof mutateNanoHostRuntimeTargetOffMain>[1]) =>
+    mutateNanoHostRuntimeTargetOffMain(dataRoot, input);
+  const closed = { closedGeneration: before.connectionGeneration, authoritativeGeneration: null };
+  await change({ kind: 'close', ...target, ...closed, observedAt: at(1) });
+  await change({
+    ...{ kind: 'lease-expired', ...target, observedAt: at(2) },
+    expectedPhysicalEpoch: before.physicalEpoch!,
+  });
+  const next = await change({ kind: 'allocate', ...configured, observedAt: at(3) });
+  const physicalEpoch = 'hepoch_00000000-0000-7000-8000-000000000001';
+  await change({
+    ...{ kind: 'ready', ...configured, connectionGeneration: next!.connectionGeneration },
+    ...{ predecessorFenced: true, ready: true, freshEmpty: true, physicalEpoch },
+    ...{ receiptStoreId: receiptStoreId!, hostSequence: 1, slotCount: 1, observedAt: at(4) },
+  });
+  return {
+    physicalEpoch,
+    receiptStoreId: receiptStoreId!,
+    lastGeneration: before.connectionGeneration,
+  };
+}
+
+/** The proof that a new process of the Host gives, for the connections that Core knows as closed. */
+const replacedBy = (
+  { sandboxRuntimeId }: OpenExecutionSandboxSummary,
+  { physicalEpoch, receiptStoreId, lastGeneration }: Awaited<ReturnType<typeof replaceHost>>,
+  highestCarriedGeneration = lastGeneration
+): Omit<Stop, 'kind'> => ({
+  ...{ sandboxRuntimeId, physicalEpoch, receiptStoreId },
+  stopProof: {
+    kind: 'epoch-replacement',
+    successorPhysicalEpoch: physicalEpoch,
+    highestCarriedGeneration,
+  },
+});
+
+describe('the end of a Sandbox', () => {
+  it('releases nothing while the files of its Worker have no record, and nobody can claim one', async () => {
+    const work = await files.taskWithFiles(seed);
+    const { core, host, begin } = work;
+    host.reads = false;
+    begin();
+    await expect
+      .poll(async () => (await heldSandboxes(core))[0]?.state.lifecycleState, PATIENCE)
+      .toBe('open');
+    await crash(work);
+    const sandbox = await heldBy(work);
+    const replaced = await replaceHost(core, sandbox);
+    const refused = { code: 'recovery_required' };
+    await expect(complete(core, replacedBy(sandbox, replaced))).rejects.toMatchObject(refused);
+
+    const { sandboxRuntimeId, sandboxBindingRef, turnId, threadId, attemptId, launchId } = sandbox;
+    const claim = {
+      ...{ sandboxRuntimeId, sandboxBindingRef, workspaceId: sandbox.workspaceId! },
+      ...{ threadId: threadId!, turnId: turnId!, attemptId: attemptId!, launchId: launchId! },
+      ...{ packageSnapshotId: sandbox.packageSnapshotId!, storageRef: sandbox.storageRef! },
+      ...{ scopeDigest: sandbox.scopeDigest!, workSlot: sandbox.workSlotRef! },
+      attachmentGeneration: sandbox.attachmentGeneration!,
+      collectionId: 'col_00000000-0000-7000-8000-000000000001',
+    };
+    await expect(recordSandboxReleaseHandoffOffMain(core.dataRoot, claim)).rejects.toMatchObject(
+      refused
+    );
+    const elsewhere = { ...claim, workspaceId: 'ws_00000000-0000-7000-8000-000000000001' };
+    await expect(
+      recordSandboxReleaseHandoffOffMain(core.dataRoot, elsewhere)
+    ).rejects.toMatchObject(refused);
+    await expect(complete(core, replacedBy(sandbox, replaced))).rejects.toMatchObject(refused);
+    expect(await heldBy(work)).toMatchObject({ sandboxRuntimeId });
+  });
+
+  it('is proved by another process of the Host only for the connections that Core knows as closed, and only for this place', async () => {
+    const work = await files.filesWithoutStop(seed);
+    const { core } = work;
+    await crash(work);
+    const sandbox = await heldBy(work);
+    // The Host still has time for its proof, so the Sandbox does not count as lost.
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(core.dataRoot, {
+        ...{ kind: 'mark-lost', reason: 'stop-expired' },
+        sandboxRuntimeId: sandbox.sandboxRuntimeId,
+      })
+    ).rejects.toThrow();
+    expect(await heldBy(work)).toMatchObject({ lifecycleState: 'closing' });
+
+    const replaced = await replaceHost(core, sandbox);
+    const proof = replacedBy(sandbox, replaced);
+    await expect(
+      complete(core, replacedBy(sandbox, replaced, replaced.lastGeneration + 1))
+    ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
+
+    // The storage belongs to a later attachment than the one of this Sandbox.
+    const attach = (by: number) =>
+      inPlaces(core, (db) =>
+        db
+          .prepare(
+            `UPDATE worker_storage_bindings SET attachment_generation = attachment_generation + ?
+             WHERE storage_ref = ?`
+          )
+          .run(by, sandbox.storageRef)
+      );
+    attach(1);
+    await expect(complete(core, proof)).rejects.toMatchObject({ code: 'recovery_required' });
+    attach(-1);
+
+    // A second Worker of the same Sandbox has no record of its files.
+    inPlaces(core, (db) => {
+      const stored = db
+        .prepare('SELECT * FROM worker_backend_sessions WHERE attempt_id = ?')
+        .get(sandbox.attemptId) as Record<string, unknown>;
+      const second = {
+        ...stored,
+        attempt_id: 'attempt_00000000-0000-7000-8000-000000000001',
+        launch_id: 'launch_00000000-0000-7000-8000-000000000001',
+        package_snapshot_id: 'aep_00000000-0000-7000-8000-000000000001',
+        staging_directory_ref: '/tmp/openkit-staging/second',
+        state: 'launching',
+        physical_cleaned_at: null,
+      };
+      const columns = Object.keys(second);
+      db.prepare(
+        `INSERT INTO worker_backend_sessions (${columns}) VALUES (${columns.map(() => '?')})`
+      ).run(...Object.values(second));
+    });
+    await expect(complete(core, proof)).rejects.toMatchObject({ code: 'recovery_required' });
+    inPlaces(core, (db) =>
+      db
+        .prepare('DELETE FROM worker_backend_sessions WHERE launch_id = ?')
+        .run('launch_00000000-0000-7000-8000-000000000001')
+    );
+
+    await complete(core, proof);
+    expect(await listOpenExecutionSandboxesOffMain(core.dataRoot)).toEqual([]);
+    expect(await readWorkerStorageBindingOffMain(core.dataRoot, sandbox.storageRef!)).toMatchObject(
+      { state: 'idle' }
+    );
+  });
+
+  it('changes nothing for the next Sandbox of the same storage when Core reports it a second time', async () => {
+    const work = await files.filesWithoutStop(seed);
+    const { core, host, task } = work;
+    const { workspaceId, owner } = seed.team;
+    await crash(work);
+    const first = await heldBy(work);
+    await shutdownAllCoreStorageClients();
+
+    const again = await restart(core);
+    host.stops = true;
+    await host.connect();
+    await released(again);
+    host.worker = (turn) => turn.start();
+    await workerTurn(host, await startTask(again, workspaceId, owner, task.threadId));
+    await crash({ core: again, host });
+    const [next] = await listOpenExecutionSandboxesOffMain(core.dataRoot);
+    expect(next?.storageRef).toBe(first.storageRef);
+    const place = await readWorkerStorageBindingOffMain(core.dataRoot, first.storageRef!);
+    expect(place).toMatchObject({ state: 'attached' });
+
+    const { receiptStoreId } = (await readNanoHostRuntimeTargetOffMain(core.dataRoot))!;
+    await complete(core, {
+      ...{ sandboxRuntimeId: first.sandboxRuntimeId, receiptStoreId: receiptStoreId! },
+      physicalEpoch: first.originPhysicalEpoch,
+      stopProof: { kind: 'exact-stop', stopRequestId: first.stopRequestId! },
+    });
+    expect(await readWorkerStorageBindingOffMain(core.dataRoot, first.storageRef!)).toEqual(place);
+    expect(await listOpenExecutionSandboxesOffMain(core.dataRoot)).toMatchObject([
+      { sandboxRuntimeId: next!.sandboxRuntimeId, lifecycleState: next!.lifecycleState },
+    ]);
+  });
+
+  it('is what the Host reads first after Core was lost between the decision to stop and the order for it', async () => {
+    const work = await files.taskWithFiles(seed, (turn) => turn.start());
+    const { core, task, begin } = work;
+    begin();
+    await expect
+      .poll(async () => (await heldSandboxes(core))[0]?.state.lifecycleState, PATIENCE)
+      .toBe('open');
+    await crash(work);
+    const sandbox = await heldBy(work);
+    expect(sandbox).toMatchObject({ desiredWant: 'run', turnId: task.turnId });
+    const { sandboxRuntimeId, runtimeTargetId: targetId } = sandbox;
+    await mutateExecutionSandboxLifecycleOffMain(core.dataRoot, {
+      ...{ kind: 'begin-stop', sandboxRuntimeId, stopRequestId: 'a'.repeat(64) },
+      stopDeadlineAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(await heldBy(work)).toMatchObject({ lifecycleState: 'closing', desiredWant: 'run' });
+
+    const known = (await readNanoHostRuntimeTargetOffMain(core.dataRoot, targetId))!;
+    const { identityId, deploymentId, connectionGeneration } = known;
+    const physicalEpoch = known.physicalEpoch!;
+    const receiptStoreId = known.receiptStoreId!;
+    // A late report that this Sandbox is ready does not open it again.
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(core.dataRoot, {
+        ...{ kind: 'sandbox-ready', sandboxRuntimeId, physicalEpoch, receiptStoreId },
+        createRequestId: work.host.turns[0]!.place.spec.createRequestId,
+      })
+    ).rejects.toThrow('Lifecycle state precondition failed.');
+    const answer = await mutateNanoHostDesiredObjectsOffMain(core.dataRoot, {
+      mutation: {
+        ...{ kind: 'apply-sync', targetId },
+        inventory: {
+          schemaVersion: 1,
+          session: { physicalEpoch, connectionGeneration, receiptStoreId },
+          ...{ appliedRevision: 0, seq: 1_000_000 },
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: [
+            { id: sandboxRuntimeId, kind: 'sandbox', phase: 'running', attempt: 1, facts: {} },
+          ],
+        },
+        observer: { identityId, deploymentId, receiptStoreId },
+      },
+      pinnedReady: {
+        ...{ deploymentId, identityId, targetId, physicalEpoch, connectionGeneration },
+        ...{ receiptStoreId, connectionId: `gen:${connectionGeneration}` },
+      },
+    });
+    if (answer.kind !== 'apply-sync') throw new Error(`Core answered with ${answer.kind}.`);
+    expect(answer.objects.filter(({ id }) => id === sandboxRuntimeId)).toMatchObject([
+      { want: 'absent' },
+    ]);
+  });
+});

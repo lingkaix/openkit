@@ -1,6 +1,5 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   ANSWERS_NO_RECORD,
   createStorageOperationRegistry,
@@ -9,6 +8,7 @@ import {
   type StorageReadContext,
   type StorageWriteContext,
 } from './core-write-operation-table.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 interface NoteInput {
   readonly id: string;

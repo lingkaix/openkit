@@ -45,6 +45,22 @@ function serializeCommitMetadata(metadata: NotebookCommitMetadata, marked: boole
   })}\n`;
 }
 
+/** One changed page in the raw log of Git: its new object and its path. */
+const CHANGED_FILE = /:\d+ \d+ [a-f0-9]+ ([a-f0-9]+) [A-Z]\d*\0pages\/([^\0]+)\0/g;
+
+/** One change of a page: the commit that made it, and its text from then on. Null means removed. */
+export interface PageChange {
+  readonly revision: string;
+  readonly content: string | null;
+}
+
+/** The changes of some pages up to one revision, the newest first. */
+export interface PageHistories {
+  /** Each commit that changed a page, the newest first. */
+  readonly revisions: readonly string[];
+  readonly pages: ReadonlyMap<string, readonly PageChange[]>;
+}
+
 export interface InitialNotebookRevision {
   readonly files?: Readonly<Record<string, string>>;
   readonly sourcePointers?: Readonly<Record<string, string>>;
@@ -564,20 +580,7 @@ export class KnowledgeNotebook {
     const boundary = commit.indexOf('\n\n');
     const headers = commit.slice(0, boundary).split('\n');
     const parents = headers.filter((header) => header.startsWith('parent '));
-    const message = commit.slice(boundary + 2);
-    let metadata: NotebookCommitMetadata;
-    try {
-      const parsed: unknown = JSON.parse(message);
-      metadata = NotebookCommitMetadataSchema.parse(parsed);
-      // Historical absence keeps its original canonical bytes; explicit markers remain closed.
-      const marked =
-        typeof parsed === 'object' && parsed !== null && Object.hasOwn(parsed, 'schemaVersion');
-      // Service serialization also rejects duplicate keys and trailing JSON fragments.
-      if (message !== serializeCommitMetadata(metadata, marked))
-        throw new Error('Invalid metadata.');
-    } catch {
-      throw new NotebookError('recovery_required');
-    }
+    const metadata = this.decodeMessage(commit.slice(boundary + 2));
     if (
       boundary < 0 ||
       parents.length > 1 ||
@@ -585,6 +588,23 @@ export class KnowledgeNotebook {
     )
       throw new NotebookError('recovery_required');
     return { revision, parentRevision: parents[0]?.slice('parent '.length) ?? null, metadata };
+  }
+
+  /** Decodes what the service wrote as the message of a commit. */
+  private decodeMessage(message: string): NotebookCommitMetadata {
+    try {
+      const parsed: unknown = JSON.parse(message);
+      const metadata = NotebookCommitMetadataSchema.parse(parsed);
+      // Historical absence keeps its original canonical bytes; explicit markers remain closed.
+      const marked =
+        typeof parsed === 'object' && parsed !== null && Object.hasOwn(parsed, 'schemaVersion');
+      // Service serialization also rejects duplicate keys and trailing JSON fragments.
+      if (message !== serializeCommitMetadata(metadata, marked))
+        throw new Error('Invalid metadata.');
+      return metadata;
+    } catch {
+      throw new NotebookError('recovery_required');
+    }
   }
 
   /** Validates Page and Source tree entries and requires the reserved index. */
@@ -947,6 +967,20 @@ export class KnowledgeNotebook {
     return Object.fromEntries(selected.map((path, index) => [path, blobs[index]!]));
   }
 
+  /** Names the stored bytes of every page and Source of one revision, without reading them. */
+  async objectsAsync(revision: string): Promise<Readonly<Record<string, string>>> {
+    let objects: Readonly<Record<string, string>> = {};
+    await this.inspectRevisionTreeAsync(revision, (pages, tree) => {
+      const sources = Object.entries(this.sourceObjects(revision, tree));
+      objects = {
+        ...pages,
+        ...Object.fromEntries(sources.map(([id, object]) => [`@sources/${id}.md`, object])),
+      };
+      return { objects: [] };
+    });
+    return objects;
+  }
+
   /** Creates a Source-only candidate; native Source admission owns captured facts and publication. */
   prepareSourcePointers(input: {
     readonly baseRevision: string;
@@ -1237,6 +1271,86 @@ export class KnowledgeNotebook {
     ]);
     const { entries: _entries, ...record } = await this.inspectRevisionAsync(introduced.trim());
     return record;
+  }
+
+  /** The commits up to this revision that changed a page, the newest one first. */
+  async revisionsOfPageAsync(revision: string, path: string): Promise<readonly string[]> {
+    const args = ['--literal-pathspecs', 'log', '--format=%H', revision, '--', `pages/${path}`];
+    return (await this.gitAsync(args)).split('\n').filter(Boolean);
+  }
+
+  /** What each Proposal up to these revisions names, by its commit. Proposals that name nothing are left out. */
+  async proposalSourcesAsync(
+    revisions: readonly string[]
+  ): Promise<ReadonlyMap<string, readonly string[]>> {
+    if (revisions.length === 0) return new Map();
+    const log = await this.gitAsync([
+      ...['log', '--fixed-strings', '--grep="kind":"proposal"', '--format=%x01%H%x02%B%x02'],
+      ...[...revisions, '--', 'pages/'],
+    ]);
+    const found = new Map<string, readonly string[]>();
+    // The message of a commit is JSON, so it holds neither of the two marks.
+    for (const commit of log.split('\x01').slice(1)) {
+      const [revision = '', message = ''] = commit.split('\x02');
+      const { authority, sourceReferences } = this.decodeMessage(message);
+      if (authority.kind === 'proposal' && sourceReferences.length > 0)
+        found.set(revision, sourceReferences);
+    }
+    return found;
+  }
+
+  /** Every change up to this revision of each page that one of these commits changed. */
+  async pageHistoriesAsync(
+    revision: string,
+    commits: ReadonlyMap<string, unknown>
+  ): Promise<PageHistories> {
+    const log = await this.gitAsync([
+      ...['log', '--no-renames', '--no-abbrev', '--raw', '-z', '--format=%x01%H%x02'],
+      ...[revision, '--', 'pages/'],
+    ]);
+    const changes = new Map<string, { readonly revision: string; readonly object: string }[]>();
+    const wanted = new Set<string>();
+    const revisions: string[] = [];
+    for (const commit of log.split('\x01').slice(1)) {
+      const [changedAt = '', files = ''] = commit.split('\x02');
+      revisions.push(changedAt);
+      for (const [, object, path] of files.matchAll(CHANGED_FILE)) {
+        if (!object || !path) throw new NotebookError('recovery_required');
+        const known = changes.get(path) ?? [];
+        known.push({ revision: changedAt, object });
+        changes.set(path, known);
+        if (commits.has(changedAt)) wanted.add(path);
+      }
+    }
+    const isRemoval = (object: string) => /^0+$/.test(object);
+    const objects = [
+      ...new Set([...wanted].flatMap((path) => changes.get(path)?.map(({ object }) => object))),
+    ].filter((object): object is string => object !== undefined && !isRemoval(object));
+    const contents = await this.readBlobsAsync(objects);
+    const texts = new Map(objects.map((object, index) => [object, contents[index] as string]));
+    const pages = [...wanted].map((path) => {
+      const ofPage = (changes.get(path) ?? []).map(({ revision, object }) => ({
+        revision,
+        content: texts.get(object) ?? null,
+      }));
+      return [path, ofPage] as const;
+    });
+    return { revisions, pages: new Map(pages) };
+  }
+
+  private async readBlobsAsync(objects: readonly string[]): Promise<readonly string[]> {
+    if (objects.length === 0) return [];
+    const bytes = await this.gitBytesAsync(
+      ['cat-file', '--batch'],
+      objects.map((id) => `${id}\n`).join(''),
+      'OpenKit',
+      objects.length * (GIT_OUTPUT_BYTES + 128)
+    );
+    const blobs = this.decodeObjectsBatch(
+      objects.map((id) => ({ id, type: 'blob' })),
+      bytes
+    );
+    return blobs.map((blob, index) => this.decodeBlob(objects[index] as string, blob));
   }
 
   /** Returns the same bounded published ancestry page off the event loop without synchronous Git children. */

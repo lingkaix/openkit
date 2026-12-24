@@ -147,6 +147,14 @@ export async function getTurnCaptureCoverage(
   return (await readTurn(scope, turnId, false)).captureCoverage;
 }
 
+/** Reads which Turn keeps the files that one Turn names, or null when they lie beside that Turn. */
+export async function getTurnFilesKeeper(
+  scope: HistoryScope,
+  turnId: string
+): Promise<TurnRead['filesKeptBy']> {
+  return (await readTurn(scope, turnId, false)).filesKeptBy;
+}
+
 async function readTurn(
   scope: HistoryScope,
   turnId: string,

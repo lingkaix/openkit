@@ -1,5 +1,11 @@
 import { OperationError } from '../operation-error-core.js';
-import { isUnknownVaultEnd, VaultChangeUnknownError } from './vault-backend.js';
+import {
+  isUnknownVaultEnd,
+  VaultBackendError,
+  VaultChangeUnknownError,
+  VaultChangeUnpublishedError,
+  VaultUnlockRequiredError,
+} from './vault-backend.js';
 
 /** How a change of the Vault ended. `unknown`: its answer is lost, so it may be made or not. */
 export type VaultChangeOutcome = 'succeeded' | 'failed' | 'unknown';
@@ -43,7 +49,8 @@ export const isVaultRefusal = (error: unknown): boolean =>
  * undoes itself what it can undo. It never undoes a step whose end is unknown.
  *
  * @throws What ended a failed change; `VaultChangeUnknownError` when nobody knows whether it was
- * made, with both causes when that cannot be recorded; `VaultChangeUnrecordedError` when it was made.
+ * made, with both causes when that cannot be recorded; `VaultChangeUnrecordedError` when it was made;
+ * `VaultChangeUnpublishedError` when it was made and recorded, and the secret waits for an unlock.
  */
 export async function recordVaultChange<T>(
   change: () => Promise<T>,
@@ -58,15 +65,26 @@ export async function recordVaultChange<T>(
   } = {}
 ): Promise<T> {
   const [end] = await Promise.allSettled([change()]);
-  if (end.status === 'fulfilled') {
-    try {
-      await record('succeeded');
-    } catch (cause) {
-      throw new VaultChangeUnrecordedError({ cause });
-    }
-    return end.value;
+  const unpublished =
+    end.status === 'rejected' && end.reason instanceof VaultChangeUnpublishedError
+      ? end.reason
+      : null;
+  if (end.status === 'fulfilled' || unpublished) {
+    const [recorded] = await Promise.allSettled([record('succeeded')]);
+    if (recorded.status === 'rejected')
+      throw new VaultChangeUnrecordedError({
+        cause: unpublished
+          ? new AggregateError([unpublished, recorded.reason])
+          : (recorded.reason as unknown),
+      });
+    if (end.status === 'fulfilled') return end.value;
+    throw end.reason;
   }
-  const error: unknown = end.reason;
+  // An earlier change of this secret waits for the unlock, so this one was refused before it began.
+  const error: unknown =
+    end.reason instanceof VaultBackendError && end.reason.code === 'unlock-required'
+      ? new VaultUnlockRequiredError({ cause: end.reason })
+      : end.reason;
   if (!isUnknown(error)) {
     if (!isUnrecorded(error)) await recordFailure(record, error);
     throw error;

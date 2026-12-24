@@ -13,7 +13,7 @@ import {
   writeThreadRecord,
 } from '../storage/lifecycle-commit-p03.js';
 import { retainedItemState } from '../storage/retained-work-items-v1.js';
-import type { TurnState } from '../storage/retained-work-metadata-v1.js';
+import { GIVEN_TURN_FILES_FEATURE, type TurnState } from '../storage/retained-work-metadata-v1.js';
 import {
   type ObservationCutoff,
   WORK_OBSERVATION_TRUNCATION_FEATURE,
@@ -43,7 +43,11 @@ import {
   type TurnRow,
 } from './history-records.js';
 import { closeTurnObservations } from './turn-observation-writes.js';
-import { recordTranscriptCheck, type WorkerTranscriptCheck } from './worker-transcript-evidence.js';
+import {
+  recordTranscriptCheck,
+  recordWorkerRunEvidence,
+  type WorkerTranscriptCheck,
+} from './worker-transcript-evidence.js';
 
 /** Facts of a live Turn that its owner may still change. Lifecycle state is not one of them. */
 export type TurnFacts = Partial<
@@ -78,6 +82,12 @@ export interface TurnEnding {
   readonly items?: readonly Item[] | undefined;
   /** What Core got of the transcript of the Worker, and what it found. */
   readonly transcript?: WorkerTranscriptCheck | undefined;
+  /** Present only when the Host proved that the Sandbox of this Turn is gone. */
+  readonly sandboxReleased?: boolean | undefined;
+  /** The package placed for this Worker, when one was placed. */
+  readonly packageSnapshotId?: string | undefined;
+  /** The launch of that package. */
+  readonly launchId?: string | undefined;
 }
 
 export function isEndedTurn(state: TurnState): boolean {
@@ -118,6 +128,8 @@ export function createTurn(
     readonly preview: string;
     readonly start: boolean;
     readonly captureCoverage: TurnRow['stored']['captureCoverage'] | null;
+    /** The Turn that keeps the files of this one. By default they lie beside this Turn. */
+    readonly fileInputsTurn?: TurnRow['stored']['fileInputsTurn'];
   }
 ): TurnRow {
   const { tx, owner, now } = writer;
@@ -141,6 +153,13 @@ export function createTurn(
           ...input.turn,
           schemaVersion: 1,
           ...(input.captureCoverage ? { captureCoverage: input.captureCoverage } : {}),
+          // Another place of the bytes changes how `fileInputs` is read, so no older reader may guess it.
+          ...(input.fileInputsTurn
+            ? {
+                fileInputsTurn: input.fileInputsTurn,
+                requiredFeatures: [GIVEN_TURN_FILES_FEATURE],
+              }
+            : {}),
         },
       },
     }),
@@ -434,6 +453,12 @@ export function endTurn(
     { key: turnEndKey(turnId), digest: digestEnding(ending) }
   );
   if (ending.transcript) recordTranscriptCheck(writer, turnId, ending.transcript);
+  recordWorkerRunEvidence(writer, turnId, {
+    packageSnapshotId: ending.packageSnapshotId ?? ending.transcript?.packageSnapshotId ?? null,
+    launchId: ending.launchId ?? ending.transcript?.launchId ?? null,
+    sandboxReleased: ending.sandboxReleased === true,
+    outcome,
+  });
   releaseAgent(writer, before);
   publishTurnEnd(writer, turnId);
 }

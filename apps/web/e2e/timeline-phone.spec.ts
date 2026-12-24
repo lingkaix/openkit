@@ -4,9 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCoreClient } from '@openkit/core-client';
 import { expect, type Page, test } from '@playwright/test';
+import { accepted, toolResult } from '../../nanocore/src/test-support/outside-host.js';
 import { postWhenCaptureAllows } from './_lib/capture-fence.js';
 import { hitArea } from './_lib/hit-area.js';
-import { startIsolatedWebStack } from './_lib/servers.js';
+import {
+  bindTeamEcho,
+  holdTurn,
+  ownerCookie,
+  signInStandInOwner,
+  startWorkerWebStack,
+} from './_lib/servers.js';
 
 // Screenshots are evidence, not assertions. Set OPENKIT_E2E_SHOTS_DIR to keep them.
 const SHOTS =
@@ -17,13 +24,40 @@ test.use({ viewport: { width: 360, height: 740 } });
 test('fits S1–S3 on a phone: bar, decision sheet, steps, inspector, composer', async ({ page }) => {
   test.setTimeout(240_000);
   await mkdir(SHOTS, { recursive: true });
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
+  let echo: { close(): Promise<void> } | null = null;
+  const held = holdTurn();
   try {
-    const { items: workspaces } = await client.operations['workspace.list']({});
-    const workspace = workspaces[0]?.workspace;
-    if (!workspace) throw new Error('The isolated simulator has no accessible Workspace.');
-    const workspaceId = workspace.id;
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
+    if (!stack.owner) throw new Error('The server stack created no owner session.');
+    const host = stack.host;
+    if (!host) throw new Error('The server stack prepared no stand-in Host.');
+    echo = await bindTeamEcho(stack.coreUrl, workspaceId, stack.owner.token);
+    host.worker = async (turn) => {
+      await turn.start();
+      toolResult(await turn.tool('echo', 'echo', { message: 'phone-steps' }));
+      const questionId = randomUUID();
+      toolResult(
+        await turn.tool('openkit-work', 'work_input_request', {
+          requestId: questionId,
+          prompt: 'Which summary tone should the Worker use?',
+          questions: [
+            {
+              id: 'tone',
+              header: 'Tone',
+              question: 'Which summary tone should the Worker use?',
+              options: null,
+              isOther: false,
+              isSecret: false,
+            },
+          ],
+        })
+      );
+      turn.say('The work is done.');
+      accepted(await turn.finish());
+    };
 
     const thread = await client.operations['thread.create']({
       workspaceId,
@@ -59,7 +93,7 @@ test('fits S1–S3 on a phone: bar, decision sheet, steps, inspector, composer',
       page.request,
       `${stack.coreUrl}/api/app/operations/task.start`,
       {
-        headers: { 'x-openkit-request-id': requestId },
+        headers: { 'x-openkit-request-id': requestId, ...ownerCookie(stack) },
         data: {
           workspaceId,
           threadId: thread.id,
@@ -70,8 +104,9 @@ test('fits S1–S3 on a phone: bar, decision sheet, steps, inspector, composer',
     );
     expect(started.status(), await started.text()).toBe(202);
     const taskUrl = `${stack.webUrl}/tasks/${workspaceId}/${thread.id}`;
+    await signInStandInOwner(stack, page);
     await page.goto(taskUrl);
-    await expect(page.getByText('Which summary tone should the simulator use?')).toBeVisible({
+    await expect(page.getByText('Which summary tone should the Worker use?')).toBeVisible({
       timeout: 30_000,
     });
     const bar = page.locator('[data-phone-bar]');
@@ -143,10 +178,25 @@ test('fits S1–S3 on a phone: bar, decision sheet, steps, inspector, composer',
       requestId: randomUUID(),
     });
     const runUrl = `${stack.webUrl}/tasks/${workspaceId}/${runThread.id}`;
+    host.worker = held.worker;
+    const runRequestId = randomUUID();
+    const runStarted = await postWhenCaptureAllows(
+      page.request,
+      `${stack.coreUrl}/api/app/operations/task.start`,
+      {
+        headers: { 'x-openkit-request-id': runRequestId, ...ownerCookie(stack) },
+        data: {
+          workspaceId,
+          threadId: runThread.id,
+          input: 'Keep this run on screen.',
+          requestId: runRequestId,
+        },
+      }
+    );
+    expect(runStarted.status(), await runStarted.text()).toBe(202);
     await page.goto(runUrl);
     await page.getByRole('textbox', { name: 'Message' }).fill('Keep this run on screen.');
     const stop = page.getByRole('button', { name: 'Stop run' });
-    await page.getByRole('button', { name: 'Send message' }).click();
     const sawStop = await stop
       .waitFor({ state: 'visible', timeout: 3_000 })
       .then(() => true)
@@ -182,7 +232,7 @@ test('fits S1–S3 on a phone: bar, decision sheet, steps, inspector, composer',
         `${stack.coreUrl}/api/app/operations/goal.create`,
         {
           timeout: 8_000,
-          headers: { 'x-openkit-request-id': goalRequestId },
+          headers: { 'x-openkit-request-id': goalRequestId, ...ownerCookie(stack) },
           data: { workspaceId, intent: 'Phone goal', requestId: goalRequestId },
         }
       );
@@ -215,6 +265,8 @@ test('fits S1–S3 on a phone: bar, decision sheet, steps, inspector, composer',
     await page.screenshot({ path: `${SHOTS}/goal.png`, fullPage: true });
     await assertNoHorizontalScroll(page);
   } finally {
+    held.release();
+    await echo?.close();
     await stack.stop();
   }
 });

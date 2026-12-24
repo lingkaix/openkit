@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   copyRoot,
@@ -14,8 +14,11 @@ import {
   runRestoreCommand,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { contentDigest, importFile } from '../test-support/workspace-content.js';
+
+afterEach(stopCaseCores);
 
 afterAll(disposeCores);
 

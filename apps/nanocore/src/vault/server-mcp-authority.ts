@@ -15,8 +15,11 @@ export function isServerMcpReference(
   );
 }
 
-/** Whether a shared tool credential can be used with this open Vault now. Core alone knows that. */
-export const isUsableServerMcpReference = (
+/**
+ * Whether Core has an active shared tool credential for this open Vault. It says nothing of its secret:
+ * `isUsableSecret` and each use ask the files for that.
+ */
+export const isActiveServerMcpReference = (
   backend: VaultBackend,
   reference: VaultReferenceRecord
 ): boolean =>

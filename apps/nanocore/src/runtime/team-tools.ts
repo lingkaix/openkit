@@ -42,8 +42,9 @@ import type { ToolDescription, ToolServer, ToolUse } from './worker-tool-server.
  * which of their definitions were accepted. Everything after that only narrows it, in one place
  * (`usable`), whichever way the Worker comes: a definition that changed, that is not accepted any more
  * or that the server no longer has is not offered. The definitions are read when the Turn uses the
- * server first, and they stay the same until it ends. Core makes every connection itself, so no
- * address and no credential reaches a Worker.
+ * server first, and they stay the same until it ends. Each call reads the catalog again, so a server
+ * that was removed, turned off or changed is refused and its earlier credential is not used. Core
+ * makes every connection itself, so no address and no credential reaches a Worker.
  */
 
 /** Reads what a running Turn may use of a server at most, or null when this Core did not start it. */

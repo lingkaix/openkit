@@ -2,14 +2,16 @@
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   type Person,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import {
   lastToolResult,
@@ -20,9 +22,15 @@ import {
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 
+afterEach(stopCaseCores);
+
 /* What a person gets who asks the Knowledge Manager, by the promises of docs/core/knowledge.md. */
 
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });

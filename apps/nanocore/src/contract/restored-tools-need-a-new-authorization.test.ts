@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Caller,
   type Core,
@@ -10,6 +10,7 @@ import {
   ok,
   type Reply,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -25,6 +26,8 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { openOperator, registerTool } from '../test-support/stored-credentials.js';
+
+afterEach(stopCaseCores);
 
 /** Codes with which Core says that another storage operation holds the Workspace for a moment. */
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];

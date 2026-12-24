@@ -10,8 +10,8 @@ import type { TurnAdmission } from '../runtime/turn-admission.js';
 import { workerInputId } from '../runtime/turn-command-operations.js';
 import { getTurn } from '../runtime/work-history.js';
 import { projectProductTurn } from '../turn-error-presentation.js';
-import { type AssistantMessage, conditionsOf, contentOf } from './assistant-reply.js';
 import type { CheckedMessage } from './message-files.js';
+import { conditionsOf, contentOf, type PersonMessage } from './person-message.js';
 import { agentOfWorkspaceWorker, isThreadWorker } from './targets.js';
 
 type Target = ConversationTargetCatalog['targets'][number];
@@ -30,7 +30,7 @@ export function createWorkerMessages(admission: TurnAdmission, nameNewThread: Na
      * @param requireTarget Checks a new message and says what its target offers now.
      */
     check: async (
-      message: AssistantMessage,
+      message: PersonMessage,
       threadAgentId: string | null,
       requireTarget: () => Target
     ): Promise<CheckedMessage> => {

@@ -1,19 +1,27 @@
 // openkit-test-platform: posix
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   joinWorkspace,
   ok,
   type Person,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
+
+afterEach(stopCaseCores);
 
 const NAME = 'Shared siskin';
 
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let team: Awaited<ReturnType<typeof seedTeam>>;
 /** A second member, whom no change names. */
 let other: Person;

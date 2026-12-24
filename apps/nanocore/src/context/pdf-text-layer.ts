@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { removePrivateTree, withStagedMediaSource } from '@openkit/storage';
 import { z } from 'zod';
+import { UPLOAD_PREFIX } from '../storage/artifacts/file-payload.js';
 import {
   type MediaByteSource,
   MediaProcessFailure,
@@ -95,53 +96,6 @@ export interface PdfTextLayerDerivative {
     reason: 'all-text-layer-pages' | 'pages-without-text' | 'page-limit';
   };
 }
-
-/** Retained processor, page locators and text-layer coverage within the existing package projection. */
-export const PdfTextLayerEvidenceSchema = z.object({
-  processor: z.object({
-    id: z.literal('weavon-pdf-text-layer-v1'),
-    resourceProfileDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    weavonVersion: z.string().min(1).max(128),
-    splitterVersion: z.string().min(1).max(128),
-    nodeVersion: z.string().min(1).max(128),
-    configuration: z.object({
-      maxInputBytes: z.number().int().positive().max(PDF_TEXT_LAYER_LIMITS.maxInputBytes),
-      maxOutputBytes: z.number().int().positive().max(PDF_TEXT_LAYER_LIMITS.maxOutputBytes),
-      maxPages: z.number().int().positive().max(PDF_TEXT_LAYER_LIMITS.maxPages),
-      heapBytes: z.number().int().min(1_048_576).max(PDF_TEXT_LAYER_LIMITS.heapBytes),
-      wallTimeMs: z.number().int().positive().max(PDF_TEXT_LAYER_LIMITS.wallTimeMs),
-      encoding: z.literal('UTF-8'),
-      textLayout: z.literal('weavon-plain-per-page-v1'),
-      outputFormat: z.literal('plain'),
-      sandbox: z.literal(true),
-      noConfig: z.literal(true),
-      eol: z.literal('unix'),
-      heapScope: z.literal('v8-old-generation'),
-      memoryBytes: z.number().int().min(1_048_576).max(WEAVON_DOCUMENT_TEXT_LIMITS.memoryBytes),
-      memoryScope: z.literal('address-space'),
-    }),
-  }),
-  pages: z
-    .array(
-      z.object({
-        page: z.number().int().positive(),
-        coordinateSpace: z.literal('representation-utf8'),
-        startByte: z.number().int().nonnegative(),
-        endByte: z.number().int().nonnegative(),
-        hasText: z.boolean(),
-      })
-    )
-    .max(PDF_TEXT_LAYER_LIMITS.maxPages),
-  coverage: z.object({
-    kind: z.literal('pdf-text-layer'),
-    complete: z.boolean(),
-    provesCompleteBodyAbsence: z.literal(false),
-    totalPages: z.number().int().positive(),
-    processedPages: z.number().int().positive().max(PDF_TEXT_LAYER_LIMITS.maxPages),
-    pagesWithoutText: z.array(z.number().int().positive()).max(PDF_TEXT_LAYER_LIMITS.maxPages),
-    reason: z.enum(['all-text-layer-pages', 'pages-without-text', 'page-limit']),
-  }),
-});
 
 /** Failures contain no host path, subprocess text, source body or fabricated representation. */
 export type PdfTextLayerResult =
@@ -264,7 +218,7 @@ export async function processPdfTextLayer(
       input.temporaryRoot,
       reserveEnclosingStaging,
       signal,
-      'pdf-text-layer-',
+      UPLOAD_PREFIX,
       async (sourcePath) => {
         const configuration: PdfTextLayerProcessor['configuration'] = {
           ...limits,

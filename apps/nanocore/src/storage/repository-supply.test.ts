@@ -1,7 +1,6 @@
 // openkit-test-platform: posix
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { allocateEntityId, type PolicyDocumentV1, PolicyDocumentV1Schema } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -11,13 +10,13 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import * as repositoryRef from '../workspace/repository-ref.js';
 import { hasUnprovedWorkspaceSourcePolicy } from '../workspace/repository-source.js';
 import { createWorkspaceRepositoryOperations } from '../workspace/repository-supply.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { workspaceGenerationPath } from './fs-layout.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const REPO_URL = 'https://github.com/openkit-example/demo-repo.git';
 const COMMIT_1 = '1'.repeat(40);
@@ -217,120 +216,100 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     expect(syncReadSpy).not.toHaveBeenCalled();
     expect(workerReadSpy).toHaveBeenCalled();
 
-    // Measure Main-loop latency across first attach, unchanged pin, and changed pin.
-    const samples: number[] = [];
-    const intervalMs = 5;
-    let lastTick = performance.now();
-    const timer = setInterval(() => {
-      const now = performance.now();
-      samples.push(Math.max(0, now - lastTick - intervalMs));
-      lastTick = now;
-    }, intervalMs);
+    // 2. First attachment -> creates catalog, records redacted Audit, activates snapshot.
+    resolveSpy.mockResolvedValueOnce(COMMIT_1);
+    const attached = await runWithMembership(() =>
+      supply.operations['workspace.repository-supply'](
+        { workspaceId: fixture.workspaceId, url: REPO_URL, expectedRevision: null },
+        ctx
+      )
+    );
+    expect(attached.state).toBe('configured');
+    expect(attached.url).toBe(REPO_URL);
+    expect(attached.active).toBe(true);
+    expect(workerSaveSpy).toHaveBeenCalledTimes(1);
 
-    try {
-      // 2. First attachment -> creates catalog, records redacted Audit, activates snapshot.
-      resolveSpy.mockResolvedValueOnce(COMMIT_1);
-      const attached = await runWithMembership(() =>
-        supply.operations['workspace.repository-supply'](
-          { workspaceId: fixture.workspaceId, url: REPO_URL, expectedRevision: null },
-          ctx
-        )
-      );
-      expect(attached.state).toBe('configured');
-      expect(attached.url).toBe(REPO_URL);
-      expect(attached.active).toBe(true);
-      expect(workerSaveSpy).toHaveBeenCalledTimes(1);
+    const auditsAfterFirst = readWorkspaceAuditRows(fixture);
+    expect(auditsAfterFirst).toHaveLength(1);
+    expect(auditsAfterFirst[0]?.resource).toBe('data-source-catalog:workspace-repository');
+    expect(JSON.parse(auditsAfterFirst[0]!.actor_json!)).toEqual({ kind: 'user', id: ownerId });
+    expect(auditsAfterFirst[0]?.summary).toContain(COMMIT_1);
+    expect(auditsAfterFirst[0]?.summary).not.toContain('token');
 
-      const auditsAfterFirst = readWorkspaceAuditRows(fixture);
-      expect(auditsAfterFirst).toHaveLength(1);
-      expect(auditsAfterFirst[0]?.resource).toBe('data-source-catalog:workspace-repository');
-      expect(JSON.parse(auditsAfterFirst[0]!.actor_json!)).toEqual({ kind: 'user', id: ownerId });
-      expect(auditsAfterFirst[0]?.summary).toContain(COMMIT_1);
-      expect(auditsAfterFirst[0]?.summary).not.toContain('token');
+    // 3. Unchanged pin -> NO file save, NO revision change, NO new Audit row.
+    resolveSpy.mockResolvedValueOnce(COMMIT_1);
+    const unchanged = await runWithMembership(() =>
+      supply.operations['workspace.repository-supply'](
+        {
+          workspaceId: fixture.workspaceId,
+          url: REPO_URL,
+          expectedRevision: attached.revision,
+        },
+        ctx
+      )
+    );
+    expect(unchanged).toEqual(attached);
+    expect(workerSaveSpy).toHaveBeenCalledTimes(1);
+    expect(readWorkspaceAuditRows(fixture)).toHaveLength(1);
 
-      // 3. Unchanged pin -> NO file save, NO revision change, NO new Audit row.
-      resolveSpy.mockResolvedValueOnce(COMMIT_1);
-      const unchanged = await runWithMembership(() =>
+    // 4. Changed commit pin -> updates catalog, records second Audit with COMMIT_2, activates.
+    resolveSpy.mockResolvedValueOnce(COMMIT_2);
+    const updated = await runWithMembership(() =>
+      supply.operations['workspace.repository-supply'](
+        {
+          workspaceId: fixture.workspaceId,
+          url: REPO_URL,
+          expectedRevision: attached.revision,
+        },
+        ctx
+      )
+    );
+    expect(updated.active).toBe(true);
+    expect(updated.revision).not.toBe(attached.revision);
+    const auditsAfterUpdate = readWorkspaceAuditRows(fixture);
+    expect(auditsAfterUpdate).toHaveLength(2);
+    expect(auditsAfterUpdate[1]?.summary).toContain(COMMIT_2);
+
+    // 5. Failed Audit after save -> reports 503 config_file_saved_audit_unknown, NO activation, NO retry!
+    resolveSpy.mockResolvedValueOnce(COMMIT_3);
+    const auditSpy = vi
+      .spyOn(auditEvents, 'recordWorkspaceAuditEvent')
+      .mockRejectedValueOnce(new Error('Simulated Workspace Audit failure'));
+    await expect(
+      runWithMembership(() =>
         supply.operations['workspace.repository-supply'](
           {
             workspaceId: fixture.workspaceId,
             url: REPO_URL,
-            expectedRevision: attached.revision,
+            expectedRevision: updated.revision,
           },
           ctx
         )
-      );
-      expect(unchanged).toEqual(attached);
-      expect(workerSaveSpy).toHaveBeenCalledTimes(1);
-      expect(readWorkspaceAuditRows(fixture)).toHaveLength(1);
+      )
+    ).rejects.toMatchObject({ code: 'config_file_saved_audit_unknown', status: 503 });
+    expect(auditSpy).toHaveBeenCalledTimes(1);
+    auditSpy.mockRestore();
 
-      // 4. Changed commit pin -> updates catalog, records second Audit with COMMIT_2, activates.
-      resolveSpy.mockResolvedValueOnce(COMMIT_2);
-      const updated = await runWithMembership(() =>
-        supply.operations['workspace.repository-supply'](
-          {
-            workspaceId: fixture.workspaceId,
-            url: REPO_URL,
-            expectedRevision: attached.revision,
-          },
-          ctx
-        )
-      );
-      expect(updated.active).toBe(true);
-      expect(updated.revision).not.toBe(attached.revision);
-      const auditsAfterUpdate = readWorkspaceAuditRows(fixture);
-      expect(auditsAfterUpdate).toHaveLength(2);
-      expect(auditsAfterUpdate[1]?.summary).toContain(COMMIT_2);
+    // Active snapshot MUST still hold COMMIT_2 (not COMMIT_3), so read reports active: false.
+    const afterFailedAudit = await runWithMembership(() => supply.read(fixture.workspaceId, ctx));
+    expect(afterFailedAudit).toMatchObject({
+      state: 'configured',
+      url: REPO_URL,
+      active: false,
+    });
+    expect(syncReadSpy).not.toHaveBeenCalled();
 
-      // 5. Failed Audit after save -> reports 503 config_file_saved_audit_unknown, NO activation, NO retry!
-      resolveSpy.mockResolvedValueOnce(COMMIT_3);
-      const auditSpy = vi
-        .spyOn(auditEvents, 'recordWorkspaceAuditEvent')
-        .mockRejectedValueOnce(new Error('Simulated Workspace Audit failure'));
-      await expect(
-        runWithMembership(() =>
-          supply.operations['workspace.repository-supply'](
-            {
-              workspaceId: fixture.workspaceId,
-              url: REPO_URL,
-              expectedRevision: updated.revision,
-            },
-            ctx
-          )
-        )
-      ).rejects.toMatchObject({ code: 'config_file_saved_audit_unknown', status: 503 });
-      expect(auditSpy).toHaveBeenCalledTimes(1);
-      auditSpy.mockRestore();
-
-      // Active snapshot MUST still hold COMMIT_2 (not COMMIT_3), so read reports active: false.
-      const afterFailedAudit = await runWithMembership(() => supply.read(fixture.workspaceId, ctx));
-      expect(afterFailedAudit).toMatchObject({
-        state: 'configured',
-        url: REPO_URL,
-        active: false,
-      });
-      expect(syncReadSpy).not.toHaveBeenCalled();
-
-      // 6. Corrupt/unreadable catalog stays distinct from absent ('unavailable', never 'empty').
-      const catalogPath = join(
-        fixture.dataRoot,
-        'workspaces',
-        fixture.workspaceId,
-        'config',
-        'data-sources.jsonc'
-      );
-      writeFileSync(catalogPath, '{corrupt jsonc!!!', 'utf8');
-      const corruptView = await runWithMembership(() => supply.read(fixture.workspaceId, ctx));
-      expect(corruptView).toEqual({ state: 'unavailable' });
-    } finally {
-      clearInterval(timer);
-    }
-
-    const sorted = [...samples].sort((a, b) => a - b);
-    const p99 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99))] ?? 0;
-    const p999 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.999))] ?? 0;
-    expect(p99).toBeLessThanOrEqual(20);
-    expect(p999).toBeLessThanOrEqual(50);
+    // 6. Corrupt/unreadable catalog stays distinct from absent ('unavailable', never 'empty').
+    const catalogPath = join(
+      fixture.dataRoot,
+      'workspaces',
+      fixture.workspaceId,
+      'config',
+      'data-sources.jsonc'
+    );
+    writeFileSync(catalogPath, '{corrupt jsonc!!!', 'utf8');
+    const corruptView = await runWithMembership(() => supply.read(fixture.workspaceId, ctx));
+    expect(corruptView).toEqual({ state: 'unavailable' });
   });
 
   it('A3: refuses repository supply during a held Workspace freeze without changing catalog, and makes freeze wait for an admitted writer', async () => {

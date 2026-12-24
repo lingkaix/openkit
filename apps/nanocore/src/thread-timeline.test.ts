@@ -11,12 +11,12 @@ import { openThread } from './runtime/thread-commands.js';
 import { mayReadItem, workspaceHistory } from './runtime/work-history.js';
 import { createTurn, endTurn, recordTurn } from './runtime/work-history-writes.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
-import { workspaceTarget } from './storage/workspace-target.js';
 import {
   addUserDatabase,
   createStorageFixture,
   type StorageFixture,
-} from './test-support/storage-fixture.js';
+} from './storage/test-support/storage-fixture.js';
+import { workspaceTarget } from './storage/workspace-target.js';
 import { createThreadOperations } from './thread-operations.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';

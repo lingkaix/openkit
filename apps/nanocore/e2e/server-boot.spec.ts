@@ -190,7 +190,6 @@ describe('nanocore e2e server boot', () => {
       harness = await startNanoCoreHarness({
         coreMode: 'server',
         dataRoot,
-        seedDemoWorkspace: false,
       });
       const healthyRead = await api('thread.dashboard', {
         workspaceId: sibling.id,
@@ -265,7 +264,6 @@ describe('nanocore e2e server boot', () => {
         coreMode: 'server',
         dataRoot,
         port: Number(new URL(baseUrl).port),
-        seedDemoWorkspace: false,
       }).then((unexpectedlyStarted) => {
         // A broken refusal must still leave the unexpected child owned by afterEach.
         harness = unexpectedlyStarted;

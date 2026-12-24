@@ -64,8 +64,15 @@ import {
   readNanoHostDesiredObject,
   readNanoHostLastSync,
 } from './nanohost-desired-objects-native.js';
+import { isWaitingFull } from './scheduler-storage-ops.js';
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from './storage-caller.js';
 import type { ApprovedStorageRefusalCode } from './storage-refusals.js';
+import {
+  type DamagedTurn,
+  decodeStoredTurnRow,
+  readEachTurn,
+  type StoredTurnColumns,
+} from './turn-record.js';
 import {
   isBusyRefusalAttemptRow,
   readWorkerBackendSessionOffMain,
@@ -333,6 +340,8 @@ const ClaimTurnInputSchema = z.strictObject({
   attemptId: z.string().min(1),
   launchId: z.string().min(1),
   packageSnapshotId: z.string().min(1),
+  /** How many others wait in Execution, or null when this Turn may wait beyond the bound. */
+  othersWaiting: z.number().int().nonnegative().nullable(),
 });
 type ClaimTurnInput = z.output<typeof ClaimTurnInputSchema>;
 
@@ -349,8 +358,11 @@ export interface WorkerTurnClaim {
   readonly workspaceRootsJson: string;
 }
 
-/** The claim, or that an earlier attempt in the Thread did not give everything back yet. */
-export type WorkerTurnClaimResult = WorkerTurnClaim | { readonly status: 'thread-held' };
+/** The claim, or why there is none: an earlier attempt still holds the Thread, or too many Turns wait. */
+export type WorkerTurnClaimResult =
+  | WorkerTurnClaim
+  | { readonly status: 'thread-held' }
+  | { readonly status: 'too-many-wait' };
 
 const UpdateAttemptInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
@@ -439,6 +451,8 @@ const FindAdmissionForWorkerInputSchema = z.strictObject({
   turnId: TurnIdSchema,
   launchId: z.string().min(1),
   packageSnapshotId: z.string().min(1),
+  /** Also answers for a Worker that ended, whose request can still wait for a person. */
+  mayHaveEnded: z.boolean().optional(),
 });
 type FindAdmissionForWorkerInput = z.output<typeof FindAdmissionForWorkerInputSchema>;
 
@@ -570,9 +584,13 @@ export interface UnfinishedWorkerTurnRow {
   readonly threadId: string;
   readonly turnId: string;
   readonly status: 'Queued' | 'Running' | 'Cancelling';
-  readonly agentId: string | null;
   readonly triggerActor: ActorRef;
-  readonly createdAt: string;
+}
+
+/** The unfinished Worker Turns of one Workspace, and those of which nobody can read the record. */
+export interface UnfinishedWorkerTurns {
+  readonly turns: readonly UnfinishedWorkerTurnRow[];
+  readonly damaged: readonly DamagedTurn[];
 }
 
 interface SandboxRow {
@@ -1335,6 +1353,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       if (conflictingLiveAttempt !== undefined) {
         return { status: 'thread-held' };
       }
+      if (input.othersWaiting !== null && isWaitingFull(ctx.readTx, input.othersWaiting)) {
+        return { status: 'too-many-wait' };
+      }
 
       const workspaceRootsJson = JSON.stringify(input.workspaceRoots);
       ctx.tx.run(
@@ -1664,7 +1685,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
          FROM scheduler_execution_attempts a
          JOIN scheduler_admission_entries e ON e.queue_entry_id = a.queue_entry_id
          WHERE a.phase <> 'closed'
-         ORDER BY a.created_at ASC, a.attempt_id ASC`
+         ORDER BY e.rowid ASC`
       ),
   },
 
@@ -1724,14 +1745,15 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
            AND a.turn_id = ?
            AND a.launch_id = ?
            AND a.input_ref = ?
-           AND a.phase = 'open'
+           AND (a.phase = 'open' OR ?)
            AND a.disposition = 'accepted'
          LIMIT 1`,
         input.workspaceId,
         input.threadId,
         input.turnId,
         input.launchId,
-        input.packageSnapshotId
+        input.packageSnapshotId,
+        input.mayHaveEnded ? 1 : 0
       );
       if (!row) return null;
       const triggerActor = ActorRefSchema.safeParse(JSON.parse(row.triggerActorJson));
@@ -3329,55 +3351,36 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       ),
     bindSubject: (input: ListUnfinishedWorkerTurnsInput) => `workspace:${input.workspaceId}`,
     authorize: authorizeCoreOnly,
-    validateOutput: (value: unknown) => value as readonly UnfinishedWorkerTurnRow[],
-    handler: (ctx, input: ListUnfinishedWorkerTurnsInput): readonly UnfinishedWorkerTurnRow[] => {
-      const rows = ctx.tx.all<{
-        readonly id: string;
-        readonly threadId: string;
-        readonly status: 'Queued' | 'Running' | 'Waiting' | 'Cancelling';
-        readonly recordJson: string;
-      }>(
-        `SELECT id,
-                thread_id AS threadId,
-                status,
-                record_json AS recordJson
+    validateOutput: (value: unknown) => value as UnfinishedWorkerTurns,
+    handler: ({ tx }, { workspaceId }: ListUnfinishedWorkerTurnsInput): UnfinishedWorkerTurns => {
+      const rows = tx.all<
+        StoredTurnColumns & { readonly status: 'Queued' | 'Running' | 'Waiting' | 'Cancelling' }
+      >(
+        `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order
          FROM control_turns
          WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling')
          ORDER BY admission_order ASC, id ASC`
       );
-      const result: UnfinishedWorkerTurnRow[] = [];
-      for (const row of rows) {
-        try {
-          const parsed = JSON.parse(row.recordJson) as {
-            readonly agentId?: string | null;
-            readonly triggerActor?: unknown;
-            readonly createdAt?: string;
-          };
-          const actor = ActorRefSchema.safeParse(parsed.triggerActor);
-          if (!actor.success) continue;
-          const hasWorkerInput =
-            actor.data.kind === 'automation' ||
-            ctx.tx.get(
-              `SELECT 1 FROM control_product_entries WHERE turn_id = ? AND id = ? LIMIT 1`,
-              row.id,
-              workerInputId(row.id)
-            ) !== undefined ||
-            carriesOutcomes(ctx.tx, row.id);
-          if (!hasWorkerInput) continue;
-          result.push({
-            workspaceId: input.workspaceId,
-            threadId: row.threadId,
-            turnId: row.id,
-            status: row.status === 'Waiting' ? 'Running' : row.status,
-            agentId: typeof parsed.agentId === 'string' ? parsed.agentId : null,
-            triggerActor: actor.data,
-            createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : '',
-          });
-        } catch {
-          // Malformed rows are skipped during boot scan.
-        }
-      }
-      return result;
+      const read = readEachTurn(rows, (row): UnfinishedWorkerTurnRow | null => {
+        const { triggerActor } = decodeStoredTurnRow(row).turn;
+        const hasWorkerInput =
+          triggerActor.kind === 'automation' ||
+          tx.get(
+            `SELECT 1 FROM control_product_entries WHERE turn_id = ? AND id = ? LIMIT 1`,
+            row.id,
+            workerInputId(row.id)
+          ) !== undefined ||
+          carriesOutcomes(tx, row.id);
+        if (!hasWorkerInput) return null;
+        return {
+          workspaceId,
+          threadId: row.thread_id,
+          turnId: row.id,
+          status: row.status === 'Waiting' ? 'Running' : row.status,
+          triggerActor,
+        };
+      });
+      return { turns: read.turns.filter((turn) => turn !== null), damaged: read.damaged };
     },
   },
 });
@@ -3500,7 +3503,7 @@ export async function readEffectiveLaunchOffMain(
 /** Resolves current Scheduler admission authority for one live Worker inference request. */
 export async function findWorkerAdmissionForInferenceOffMain(
   dataRoot: string,
-  input: Omit<FindAdmissionForWorkerInput, 'caller'>,
+  input: Omit<FindAdmissionForWorkerInput, 'caller' | 'mayHaveEnded'>,
   signal?: AbortSignal
 ): Promise<SchedulerAdmissionAuthorityRecord | null> {
   return getCoreStorageClient(dataRoot).read(
@@ -3508,6 +3511,19 @@ export async function findWorkerAdmissionForInferenceOffMain(
     ops.findAdmissionForWorker,
     { ...input, caller: CORE_CALLER },
     { signal }
+  );
+}
+
+/** Reads with whose credential a Worker started, also after its end. It gives no right to the Worker. */
+export async function findAdmissionOfWorkerRequestOffMain(
+  dataRoot: string,
+  input: Omit<FindAdmissionForWorkerInput, 'caller' | 'mayHaveEnded'>
+): Promise<SchedulerAdmissionAuthorityRecord | null> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    ops.findAdmissionForWorker,
+    { ...input, mayHaveEnded: true, caller: CORE_CALLER },
+    {}
   );
 }
 
@@ -3677,7 +3693,7 @@ export async function listUnfinishedWorkerTurnsOffMain(
   dataRoot: string,
   workspaceId: string,
   signal?: AbortSignal
-): Promise<readonly UnfinishedWorkerTurnRow[]> {
+): Promise<UnfinishedWorkerTurns> {
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
   return getCoreStorageClient(dataRoot).read(
     target,

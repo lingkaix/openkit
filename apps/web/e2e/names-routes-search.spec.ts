@@ -178,13 +178,18 @@ test.describe('Search palette', () => {
     await expect(page.getByRole('status', { name: 'Loading', exact: true })).toBeHidden({
       timeout: 30_000,
     });
-    const result = page.getByRole('link', { name: THREAD_NAME });
+    // The sidebar also links this Thread. The Search page result is the link that highlights the query.
+    const result = page
+      .getByRole('main')
+      .getByRole('link')
+      .filter({ hasText: THREAD_NAME })
+      .filter({ has: page.locator('mark') });
     await expect(result).toBeVisible();
     await expect(result.locator('mark')).toHaveText('Quarterly');
     await page.getByRole('button', { name: /Type/ }).click();
     await page.getByRole('option', { name: 'Artifacts', exact: true }).click();
     await expect(page).toHaveURL(/type=artifact/);
-    await expect(page.getByRole('link', { name: THREAD_NAME })).toBeHidden();
+    await expect(result).toBeHidden();
   });
 
   test('a phone opens the Search page instead of the palette', async ({ page }) => {

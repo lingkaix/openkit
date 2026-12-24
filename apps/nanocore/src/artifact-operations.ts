@@ -5,6 +5,8 @@ import {
 } from '@openkit/app-api-schemas';
 import { projectArtifactVersion } from './artifact-authority.js';
 import { readArtifactFolder } from './artifact-folders.js';
+import type { createReviewFollowUp } from './artifact-review-follow-up.js';
+import { asksForMoreWork } from './artifact-review-storage-operations.js';
 import {
   decideArtifactReview,
   listArtifactReviews,
@@ -47,7 +49,8 @@ type ArtifactFamily = Pick<
 /** Reads and commands of Artifacts that are plain JSON. A large file goes through the routes. */
 export function createArtifactOperations(
   dataRoot: string,
-  fileAdmission: FileStorageAdmission
+  fileAdmission: FileStorageAdmission,
+  askForMoreWork: ReturnType<typeof createReviewFollowUp>
 ): ArtifactFamily {
   const scopeOf = (
     { workspaceId }: { readonly workspaceId: string },
@@ -139,21 +142,16 @@ export function createArtifactOperations(
       }),
     }),
     'artifact.review.decide': async (input, context) => {
-      const { workspaceId, decision, feedback, rangeFeedback, ...version } = input;
-      // More work needs a Worker Turn, and no owner that can start one is composed yet.
-      if (decision === 'needs_refinement' || decision === 'redo')
-        throw new OperationError(
-          'worker_unavailable',
-          'A follow-up Turn cannot be started now. The Review is still open.',
-          503
-        );
-      return decideArtifactReview(scopeOf({ workspaceId }, context), {
+      const { workspaceId, feedback, rangeFeedback, ...version } = input;
+      const scope = scopeOf({ workspaceId }, context);
+      const request = {
         ...version,
-        decision,
         feedback: feedback ?? null,
         rangeFeedback: rangeFeedback ?? null,
         actor: context.actorRef,
-      });
+      };
+      if (asksForMoreWork(request.decision)) return await askForMoreWork(scope, request, context);
+      return (await decideArtifactReview(scope, request)).response;
     },
   };
 }

@@ -20,7 +20,7 @@ afterEach(async () => {
 
 describe('nanocore e2e local boot', () => {
   it('boots local mode from an empty data root and initializes fs and sqlite layout', async () => {
-    harness = await startNanoCoreHarness({ seedDemoWorkspace: false });
+    harness = await startNanoCoreHarness();
 
     const [response, openApiResponse] = await Promise.all([
       fetch(`${harness.baseUrl}/api/health`),
@@ -63,7 +63,7 @@ describe('nanocore e2e local boot', () => {
     const thread = (await created.json()) as { id: string };
     const { dataRoot } = harness;
     await harness.stop();
-    harness = await startNanoCoreHarness({ dataRoot, seedDemoWorkspace: false });
+    harness = await startNanoCoreHarness({ dataRoot });
 
     const relisted = await postJson(`${harness.baseUrl}/api/app/operations/workspace.list`, {});
     expect(relisted.status).toBe(200);

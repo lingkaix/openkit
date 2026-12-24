@@ -1,5 +1,6 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
+  type KnownServerSecret,
   VaultBackendError,
   type VaultBackendErrorCode,
   type VaultEraseInput,
@@ -36,6 +37,10 @@ export type VaultUse =
   /** Makes the store when there is none, and removes what interrupted writes left. */
   | { readonly kind: 'open' }
   | { readonly kind: 'resolve'; readonly input: VaultResolveInput }
+  /** Refuses as `resolve` does, and gives no secret. */
+  | { readonly kind: 'check'; readonly input: VaultResolveInput }
+  /** Checks each of these secrets, and says for each what `check` says. */
+  | { readonly kind: 'check-all'; readonly inputs: readonly VaultResolveInput[] }
   | { readonly kind: 'list'; readonly input: VaultListReferencesInput }
   /** Tells what the files of every reference say, for a comparison with what Core knows. */
   | { readonly kind: 'inspect' }
@@ -68,8 +73,8 @@ export interface VaultStepAnswer {
   readonly refused?: { readonly code: VaultBackendErrorCode; readonly reason: string };
   /** A key or the material of a secret, in a buffer of its own that moves to the asking thread. */
   readonly secret?: Uint8Array<ArrayBuffer>;
-  /** What the step read or wrote. Not there when the files of the store cannot be read. */
   readonly references?: readonly VaultReferenceInventoryEntry[];
+  readonly checked?: readonly KnownServerSecret[];
   /** The number of a prepared version. */
   readonly version?: number;
   readonly inspection?: VaultFilesInspection;
@@ -82,6 +87,8 @@ export const changesVault = ({ kind }: Pick<VaultStep, 'kind'>): boolean =>
   kind !== 'load-key' &&
   kind !== 'check-key' &&
   kind !== 'resolve' &&
+  kind !== 'check' &&
+  kind !== 'check-all' &&
   kind !== 'list' &&
   kind !== 'inspect';
 
@@ -124,22 +131,18 @@ function run(step: VaultStep): VaultStepAnswer {
     ...(nowIso === undefined ? {} : { now: () => nowIso }),
     use: step.kind === 'open' ? 'open' : changesVault(step) ? 'change' : 'read',
   });
-  const refusalOr = <T>(read: () => T): T | undefined => {
-    try {
-      return read();
-    } catch (error) {
-      logRedactedErrorCause('vault_reference_unreadable', error);
-      return undefined;
-    }
-  };
   switch (step.kind) {
-    case 'open': {
-      // A damaged secret does not lock the others.
-      const references = refusalOr(() => files.listReferences());
-      return references ? { references } : {};
-    }
+    case 'open':
+      return {};
     case 'resolve':
       return withExpired(files, () => ({ secret: ownBuffer(files.resolve(step.input)) }));
+    case 'check':
+      return withExpired(files, () => {
+        files.check(step.input);
+        return {};
+      });
+    case 'check-all':
+      return withExpired(files, () => ({ checked: step.inputs.map((it) => checked(files, it)) }));
     case 'list':
       return withExpired(files, () => ({ references: files.listReferences(step.input) }));
     case 'inspect':
@@ -147,16 +150,40 @@ function run(step: VaultStep): VaultStepAnswer {
     case 'prepare':
       return { version: files.prepare(step.input) };
     case 'publish':
-      return { references: [files.publish(step.input)] };
+      files.publish(step.input);
+      return {};
     case 'discard':
       files.discard(step.input);
       return {};
     case 'erase':
-      return { references: [files.erase(step.input)] };
+      files.erase(step.input);
+      return {};
     case 'end-expired':
       for (const referenceId of step.referenceIds)
-        refusalOr(() => files.listReferences({ referenceId }));
+        try {
+          files.listReferences({ referenceId });
+        } catch (error) {
+          logRedactedErrorCause('vault_reference_unreadable', error);
+        }
       return {};
+  }
+}
+
+/** What a use of one secret gets. A secret that is refused hides no other. */
+function checked(
+  files: ReturnType<typeof createEncryptedFileVaultBackend>,
+  input: VaultResolveInput
+): KnownServerSecret {
+  const { referenceId } = input;
+  try {
+    files.check(input);
+    const [entry] = files.listReferences({ referenceId });
+    const account = entry?.providerSubscriptionAccount;
+    return { referenceId, refusal: null, ...(account ? { account } : {}) };
+  } catch (error) {
+    logRedactedErrorCause('vault_reference_unreadable', error);
+    const refusal = error instanceof VaultBackendError ? error.code : 'backend-unavailable';
+    return { referenceId, refusal };
   }
 }
 

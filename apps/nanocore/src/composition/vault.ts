@@ -13,7 +13,7 @@ export function createVaultModule(
     GatewayModule,
     'closeMcpCredentialGrants' | 'closeServerMcpSessions' | 'hasServerConnectorVersion'
   >,
-  execution?: Pick<ExecutionCoreModule, 'stopWorkersOf'>
+  execution?: Pick<ExecutionCoreModule, 'replaceSecretFile' | 'stopWorkersOf'>
 ): CoreModule {
   const policyInterception = new PolicyInterception();
   return {
@@ -35,7 +35,12 @@ export function createVaultModule(
         policyInterception,
         readRuntimePolicy: () => runtimeConfig.current().openKitConfig.policy?.mediation,
         ...(gateway ? { closeMcpCredentialGrants: gateway.closeMcpCredentialGrants } : {}),
-        ...(execution ? { stopWorkersOf: execution.stopWorkersOf } : {}),
+        ...(execution
+          ? {
+              replaceSecretFile: execution.replaceSecretFile,
+              stopWorkersOf: execution.stopWorkersOf,
+            }
+          : {}),
       }),
       ...createServerMcpVaultOperationImplementations({
         dataRoot,

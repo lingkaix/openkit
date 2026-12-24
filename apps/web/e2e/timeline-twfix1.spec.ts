@@ -10,7 +10,7 @@ import {
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, ItemSchema } from '@openkit/protocol';
 import { expect, test } from '@playwright/test';
-import { startIsolatedWebStack } from './_lib/servers.js';
+import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
 
 const shotsDir =
   process.env.OPENKIT_E2E_SHOTS_DIR ?? join(tmpdir(), 'openkit-e2e-shots', 'timeline-twfix1');
@@ -57,13 +57,11 @@ function runEntry(input: {
 
 test('decision sheet, new updates and live Now stay honest', async ({ page }) => {
   test.setTimeout(240_000);
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
   try {
-    const { items: workspaces } = await client.operations['workspace.list']({});
-    const workspace = workspaces[0]?.workspace;
-    if (!workspace) throw new Error('The isolated simulator has no accessible Workspace.');
-    const workspaceId = workspace.id;
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
     const thread = await client.operations['thread.create']({
       workspaceId,
       name: 'Timeline fix check',
@@ -74,7 +72,7 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
       workspaceId,
       threadId,
       agentId: 'agent_codex_host',
-      modelId: 'reasoning',
+      modelId: 'smart',
       input: 'Reply with one short sentence so the timeline check has a run.',
     });
     await expect
@@ -390,6 +388,7 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
     await mkdir(shotsDir, { recursive: true });
     const prefix = `${stack.webUrl}/chat/${workspaceId}/${threadId}`;
 
+    await signInStandInOwner(stack, page);
     for (const viewport of [
       { name: 'desktop', width: 1280, height: 800 },
       { name: 'phone', width: 360, height: 740 },

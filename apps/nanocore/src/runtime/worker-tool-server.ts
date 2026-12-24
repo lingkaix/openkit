@@ -39,6 +39,11 @@ export interface CheckedCall {
   readonly answersFromKnowledge?: boolean;
   /** Has the effect. It runs at most once for a call, and only when the call may run. */
   readonly run: (callId: string) => Promise<ToolResult>;
+  /**
+   * Set when `run` answers a complete result of MCP, such as one with a picture, from a server whose
+   * other results are facts.
+   */
+  readonly givesMcpResult?: boolean;
 }
 
 /** A call failed after its effect can have happened. */

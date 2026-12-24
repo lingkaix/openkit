@@ -11,8 +11,8 @@ import {
   workspaceHistory,
 } from '../runtime/work-history.js';
 import { cancelTurn, createTurn, endTurn, updateThread } from '../runtime/work-history-writes.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';

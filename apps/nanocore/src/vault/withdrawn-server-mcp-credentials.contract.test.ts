@@ -8,9 +8,12 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import type { CoreDb } from '../storage/db.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../test-support/local-user.js';
+import { ensureLocalUser, FIXTURE_LOCAL_USER_ID } from '../storage/test-support/local-user.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
 import * as vaultStorage from './vault-storage.js';
 import { createVaultUnlockState, type VaultUnlockState } from './vault-unlock-state.js';
@@ -176,7 +179,11 @@ it.each<Change>(['secret-rotate', 'secret-revoke', 'grant-revoke', 'grant-narrow
       expect(await next).toBe('refused');
       expect(received).toEqual(['before']);
 
-      // The advice holds: the same request makes sure of the change.
+      // The advice holds: the same request makes sure of the change. A replaced secret needs an unlock first.
+      if (operation === 'secret-rotate') {
+        await expect(ask()).rejects.toMatchObject({ code: 'vault_unlock_required' });
+        await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
+      }
       await expect(ask()).resolves.toBeDefined();
     })
 );

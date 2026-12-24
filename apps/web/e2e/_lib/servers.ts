@@ -21,15 +21,31 @@ import { promisify, stripVTControlCharacters } from 'node:util';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import type { Page } from '@playwright/test';
+import type { Core } from '../../../nanocore/src/test-support/core-process.js';
 import {
-  confirmFixtureAssistantContext,
-  seedDemoWorkspaceDataRoot,
-  seedSyntheticLocalSchedulerTarget,
-} from './demo-data.js';
+  admitConversations,
+  useModelProvider as applyModelProvider,
+  type ModelProvider,
+  startModelProvider,
+} from '../../../nanocore/src/test-support/model-provider-stub.js';
+import type { OutsideHost } from '../../../nanocore/src/test-support/outside-host.js';
+import { type LocalDemoSetup, setupLocalDemo } from './demo-data.js';
 import {
+  FIXTURE_ASSISTANT_ANSWER,
   seedSimulatorInferenceConfig,
   startFixtureAssistantProvider,
 } from './simulator-inference.js';
+import {
+  configureStandInHost,
+  reconnectStandInHost,
+  type StandInOwner,
+  type StandInWorkers,
+  seedStandInModel,
+  startStandInModel,
+  startStandInWorkers,
+} from './stand-in-workers.js';
+
+export { bindTeamEcho, holdTurn } from './stand-in-workers.js';
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const repoRoot = resolve(webRoot, '../..');
@@ -78,6 +94,12 @@ export interface IsolatedWebStack {
   coreUrl: string;
   /** Temporary NanoCore data root. */
   dataRoot: string;
+  /** Demo Workspace created through the running Core. */
+  demo: LocalDemoSetup | null;
+  /** Stand-in Host that runs Worker Turns, when the stack prepared one. */
+  host: OutsideHost | null;
+  /** Owner session of a server-mode stack that prepared Workers. */
+  owner: StandInOwner | null;
   /** Web HTTP base URL. */
   webUrl: string;
   /** Positive process id recorded when this fixture spawned the Web server launcher. */
@@ -104,6 +126,12 @@ export interface IsolatedWebStackOptions {
   withAssistant?: boolean;
   /** Seed the same Gateway routes as the demo without creating a local identity. */
   withGateway?: boolean;
+  /**
+   * Server mode only. Bootstraps the owner, enrolls a stand-in Host, and prepares the Worker
+   * environment so a Task Turn can run. Existing server cases that still own first bootstrap
+   * leave this unset.
+   */
+  withWorkers?: boolean;
 }
 
 /** Owner identity created by the disposable server bootstrap ceremony. */
@@ -153,7 +181,14 @@ export async function startIsolatedWebStack(
   let corePort = corePorts[0]!;
   let coreUrl = `http://127.0.0.1:${corePort}`;
   let webUrl = webUrls[0]!;
+  let demo: LocalDemoSetup | null = null;
+  let workers: StandInWorkers | null = null;
   let assistantProvider: Awaited<ReturnType<typeof startFixtureAssistantProvider>> | undefined;
+  let administrationProvider: ModelProvider | undefined;
+  const prepareWorkers = options.withWorkers === true;
+  if (prepareWorkers && mode !== 'server') {
+    throw new Error('A Worker Host needs a server-mode Core.');
+  }
   const writeServerConfig = async (): Promise<void> => {
     await writeFile(
       join(dataRoot, 'config', 'server.jsonc'),
@@ -189,12 +224,19 @@ export async function startIsolatedWebStack(
 
     if (mode === 'local') {
       if (options.withAssistant) assistantProvider = await startFixtureAssistantProvider();
-      await seedDemoWorkspaceDataRoot(dataRoot, assistantProvider?.baseUrl);
-      if (assistantProvider) await confirmFixtureAssistantContext(dataRoot);
+      if (options.useSimulator ?? true) {
+        await seedSimulatorInferenceConfig(dataRoot, assistantProvider?.baseUrl);
+      }
+      if (options.withAssistant) {
+        administrationProvider = await startModelProvider();
+        await applyModelProvider(dataRoot, administrationProvider);
+        await routeReasoningToProvider(dataRoot);
+      }
     }
   } catch (error) {
     await Promise.allSettled([
       ...(assistantProvider ? [assistantProvider.stop()] : []),
+      ...(administrationProvider ? [administrationProvider.close()] : []),
       ...[...cleanupRoots].map(([root, identity]) => removeCleanupRoot(root, identity)),
     ]);
     throw error;
@@ -289,11 +331,13 @@ export async function startIsolatedWebStack(
 
   /** Stops and replaces only NanoCore while preserving the stack's port and data-root owners. */
   const restartCore = async (): Promise<void> => {
+    if (workers) await workers.host.disconnect();
     await stopProcess(core);
     core = spawnCore();
     await waitForHttp(`${coreUrl}/api/health`, core, coreInstanceOwnsPort, () => coreFailureCode);
-    if (mode === 'local' && (options.useSimulator ?? true)) {
-      await seedSyntheticLocalSchedulerTarget(dataRoot);
+    if (workers) await reconnectStandInHost(workers);
+    if (mode === 'local') {
+      demo = await setupLocalDemo(coreUrl);
     }
   };
 
@@ -304,7 +348,9 @@ export async function startIsolatedWebStack(
       ...(web ? [stopProcess(web, useWebProcessGroup ? web.pid : undefined)] : []),
     ]);
     await Promise.all([
+      ...(workers ? [workers.stop()] : []),
       ...(assistantProvider ? [assistantProvider.stop()] : []),
+      ...(administrationProvider ? [administrationProvider.close()] : []),
       ...[...cleanupRoots].map(([root, identity]) => removeCleanupRoot(root, identity)),
     ]);
   };
@@ -328,8 +374,33 @@ export async function startIsolatedWebStack(
         core = spawnCore();
       }
     }
-    if (mode === 'local' && (options.useSimulator ?? true)) {
-      await seedSyntheticLocalSchedulerTarget(dataRoot);
+    if (prepareWorkers) {
+      await stopProcess(core);
+      const provider = await startStandInModel();
+      await seedStandInModel(dataRoot, provider);
+      const place = await configureStandInHost(dataRoot);
+      core = spawnCore();
+      await waitForHttp(`${coreUrl}/api/health`, core, coreInstanceOwnsPort, () => coreFailureCode);
+      workers = await startStandInWorkers(coreUrl, dataRoot, place, provider, webUrls[0]!);
+      demo = await setupLocalDemo(coreUrl, workers.owner.session);
+    }
+    if (mode === 'local') {
+      demo = await setupLocalDemo(coreUrl);
+    }
+    if (administrationProvider) {
+      try {
+        await admitConversations(runningCore(coreUrl, dataRoot), administrationProvider, {
+          userId: '',
+          email: '',
+          session: {},
+        });
+      } catch (error) {
+        const seen = administrationProvider.requests.map((request) => request.body?.model);
+        throw new Error(
+          `Conversation Policy admission failed after ${seen.length} model requests (${seen.join(', ') || 'none'}): ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+      administrationProvider.answer = () => ({ text: FIXTURE_ASSISTANT_ANSWER });
     }
     for (let attempt = 0; attempt < webPorts.length; attempt += 1) {
       const webPort = webPorts[attempt]!;
@@ -402,6 +473,9 @@ export async function startIsolatedWebStack(
     corePid: core.pid,
     coreUrl,
     dataRoot,
+    demo,
+    host: workers?.host ?? null,
+    owner: workers?.owner ?? null,
     webPid: web.pid,
     webUrl,
     restartCore,
@@ -425,6 +499,43 @@ export async function completeServerBootstrap(
   owner: ServerBootstrapOwner
 ): Promise<string> {
   return (await bootstrapOwner(stack, owner)).ownerUserId;
+}
+
+/** Starts a server-mode stack whose stand-in Host can run Worker Turns. */
+export function startWorkerWebStack(): Promise<IsolatedWebStack> {
+  return startIsolatedWebStack({ mode: 'server', withWorkers: true });
+}
+
+/** Cookie of the owner that a Worker stack bootstrapped. */
+export function ownerCookie(stack: IsolatedWebStack): { cookie: string } {
+  const cookie = stack.owner?.session.cookie;
+  if (!cookie) throw new Error('The server stack created no owner session.');
+  return { cookie };
+}
+
+/** Signs the bootstrapped owner into the browser of a Worker stack. */
+export async function signInStandInOwner(stack: IsolatedWebStack, page: Page): Promise<void> {
+  const owner = stack.owner;
+  if (!owner) throw new Error('The server stack created no owner session.');
+  const cookie = owner.session.cookie;
+  if (cookie) {
+    await page.context().addCookies(
+      cookie.split('; ').flatMap((part) => {
+        const eq = part.indexOf('=');
+        if (eq <= 0) return [];
+        return [{ name: part.slice(0, eq), value: part.slice(eq + 1), url: stack.webUrl }];
+      })
+    );
+  }
+  await page.goto(stack.webUrl);
+  const workspace = page.getByRole('main', { name: 'Workspace' });
+  const email = page.getByRole('textbox', { name: 'Email' });
+  await Promise.race([workspace.waitFor(), email.waitFor()]);
+  if (await workspace.isVisible()) return;
+  await email.fill(owner.email);
+  await page.getByLabel('Password').fill(owner.password);
+  await page.getByRole('button', { name: 'Sign in' }).last().click();
+  await workspace.waitFor();
 }
 
 /** Browser actions use an owner session. Only the Node client has the delegated supply credential. */
@@ -872,6 +983,56 @@ async function findOpenPorts(count: number): Promise<number[]> {
       )
     );
   }
+}
+
+/** Points the seeded Reasoning route at the stand-in that can script administration Tools. */
+async function routeReasoningToProvider(dataRoot: string): Promise<void> {
+  const path = join(dataRoot, 'config', 'gateway.jsonc');
+  const gateway = JSON.parse(await readFile(path, 'utf8')) as {
+    logicalModels: Array<{ id: string; routes?: unknown }>;
+  };
+  gateway.logicalModels = gateway.logicalModels.map((model) =>
+    model.id === 'reasoning'
+      ? {
+          ...model,
+          routes: [
+            {
+              id: 'reasoning-stand-in',
+              providerProfileId: 'provider_stand_in',
+              providerModel: 'stand-in-model',
+            },
+          ],
+        }
+      : model
+  );
+  await writeFile(path, JSON.stringify(gateway));
+}
+
+/** Public JSON calls of a Core that this stack already started. */
+function runningCore(coreUrl: string, dataRoot: string): Core {
+  return {
+    dataRoot,
+    call: async (operation, input = {}, caller = {}, requestId = randomUUID()) => {
+      const response = await fetch(`${coreUrl}/api/app/operations/${operation}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-openkit-request-id': requestId,
+          ...caller,
+        },
+        body: JSON.stringify(input),
+        signal: AbortSignal.timeout(60_000),
+      });
+      const raw = await response.text();
+      let body: unknown = raw;
+      try {
+        body = raw ? JSON.parse(raw) : null;
+      } catch {
+        body = raw;
+      }
+      return { status: response.status, body, raw };
+    },
+  } as Core;
 }
 
 /**

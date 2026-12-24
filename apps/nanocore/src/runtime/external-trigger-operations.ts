@@ -13,6 +13,7 @@ import {
   type ExternalPollSourceContext,
   submitExternalPollEvent,
 } from './automation-admission.js';
+import type { TurnExecution } from './turn-execution.js';
 
 /** Off-Main implementation of `automation.event-admit` for live scheduled poll Workers. */
 export function createExternalTriggerOperationImplementations(deps: {
@@ -21,6 +22,7 @@ export function createExternalTriggerOperationImplementations(deps: {
   readonly resolveSelection: (
     occurrence: RecurringOccurrence
   ) => AutomationSelectionOutcome | Promise<AutomationSelectionOutcome>;
+  readonly whileAdmitting: TurnExecution['whileAdmitting'];
   readonly beginAutomationTurn: (input: {
     readonly workspaceId: string;
     readonly threadId: string;
@@ -69,6 +71,7 @@ export function createExternalTriggerOperationImplementations(deps: {
         {
           schedules: automationStore,
           resolveSelection,
+          whileAdmitting: deps.whileAdmitting,
           verifyPollWorker,
         },
         {

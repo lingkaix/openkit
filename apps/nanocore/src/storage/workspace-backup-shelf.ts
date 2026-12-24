@@ -32,17 +32,23 @@ export function bundlesOn({ base, below }: BundleShelf): string[] {
 }
 
 /**
- * Removes a published bundle. The first step takes it away from everybody who looks for one. After
- * a crash, only a private directory is left, which Core removes when it starts.
+ * Removes a published bundle, and returns only when none of its bytes is left. The first step takes
+ * it away from everybody who looks for one. After a crash or a failure, only a private directory is
+ * left. Core removes that when it starts, or here, when somebody asks for the same bundle again.
  */
 export function removeBundle({ base, below }: BundleShelf, name: string): void {
   ensureDirectoriesTrackingCreated(base, ['.staging', ...below]);
+  const shelf = join(base, ...below);
   const staging = join(base, '.staging', ...below);
-  const removed = join(staging, `removed-${randomUUID()}`);
-  renameSync(join(base, ...below, name), removed);
+  const prefix = `removed-${name}-`;
+  if (lstatSync(join(shelf, name), { throwIfNoEntry: false })) {
+    renameSync(join(shelf, name), join(staging, `${prefix}${randomUUID()}`));
+    syncCanonicalDirectory(staging);
+    syncCanonicalDirectory(shelf);
+  }
+  for (const entry of readdirSync(staging))
+    if (entry.startsWith(prefix)) removeTree(join(staging, entry));
   syncCanonicalDirectory(staging);
-  syncCanonicalDirectory(join(base, ...below));
-  removeTree(removed);
 }
 
 /** What the sealed manifest of a backup tells. Its files were not read. */

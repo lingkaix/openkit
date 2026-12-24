@@ -112,6 +112,12 @@ export const REQUIRED_FEATURE_REGISTRY = {
     description:
       'A Turn states that its record of observations is incomplete, with one bounded omission summary.',
   },
+  'openkit.turn-files.given.v1': {
+    id: 'openkit.turn-files.given.v1',
+    status: 'active',
+    description:
+      'The bytes of the files that a Turn names lie beside another Turn, which its fileInputsTurn names.',
+  },
   'openkit.work-observations.v1': {
     id: 'openkit.work-observations.v1',
     status: 'active',

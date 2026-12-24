@@ -2,8 +2,14 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  startCore,
+  stopCaseCores,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   CHANGED_FILE,
@@ -22,6 +28,8 @@ import {
   storeSecret,
   takeSecretFromAgent,
 } from '../test-support/worker-secret.js';
+
+afterEach(stopCaseCores);
 
 /*
  * Core takes the files of a Worker only after the Host looked in them for every credential that this

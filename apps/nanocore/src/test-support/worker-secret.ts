@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { type Core, ok, type Reply, startCore } from './core-process.js';
+import { type Core, copyRoot, ok, type Reply, startCore } from './core-process.js';
 import {
   accepted,
   CANCELLED,
@@ -15,8 +16,33 @@ import {
 
 const REQUIREMENT = 'github-token';
 
-/** A secret in the Vault of the seeded Workspace, and a grant that gives it to Workers. */
+/** Where a Worker finds the secret that it gets as a file. */
+export const SECRET_FILE = '/sandbox/secrets/github-token';
+
+/** How an Agent asks for the secret, by the way in which its grant gives it. */
+const WAYS = {
+  'runtime-env': { visibility: 'runtime-env', targetEnvVarName: 'GH_TOKEN' },
+  'runtime-file': { visibility: 'runtime-file', targetPath: SECRET_FILE },
+} as const;
+
+/** One stored secret and how an Agent declares it, by the name of the declaration. */
+export interface DeclaredSecret {
+  readonly id: string;
+  readonly material: string;
+  /** How the Agent declares it, without its name and its grant. */
+  readonly way:
+    | {
+        readonly visibility: 'runtime-token' | 'external-handle';
+        readonly consumer: string;
+        readonly helper?: object;
+      }
+    | { readonly visibility: 'runtime-file'; readonly targetPath: string }
+    | { readonly visibility: 'sandbox-provider'; readonly provider: object };
+}
+
+/** A secret in the Vault of the seeded Workspace, and a grant that gives it to Workers in one way. */
 export interface StoredSecret {
+  readonly injectionPath: keyof typeof WAYS;
   readonly referenceId: string;
   readonly grantId: string;
 }
@@ -51,25 +77,103 @@ async function author(
 }
 
 /** An administrator stores a secret in a seeded and stopped deployment, and grants it to Workers. */
-export async function storeSecret({ team }: WorkerSeed, material: string): Promise<StoredSecret> {
+export async function storeSecret(
+  { team }: WorkerSeed,
+  material: string,
+  injectionPath: StoredSecret['injectionPath'] = 'runtime-env'
+): Promise<StoredSecret> {
   const { dataRoot, workspaceId, administrator } = team;
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const secret = { workspaceId, secretKind: REQUIREMENT, material };
   const { referenceId } = ok(await core.call('vault.secret-create', secret, administrator.session));
-  const grant = { workspaceId, referenceId, injectionPath: 'runtime-env' };
+  const grant = { workspaceId, referenceId, injectionPath };
   const { grantId } = ok(await core.call('vault.grant-create', grant, administrator.session));
   await core.stop();
-  return { referenceId, grantId };
+  return { injectionPath, referenceId, grantId };
 }
 
-/** Starts Core with an Agent whose Workers get the stored secret as the environment value `GH_TOKEN`. */
+/** The owner of the Workspace asks for a grant, and an administrator approves and issues it. */
+async function requestGrant(
+  core: Core,
+  { team: { workspaceId, owner, administrator } }: WorkerSeed,
+  use: { readonly referenceId: string; readonly injectionPath: string }
+): Promise<{ readonly grantId: string }> {
+  const thread = { workspaceId, name: 'Secrets', visibility: 'workspace' };
+  const { id: threadId } = ok(await core.call('thread.create', thread, owner.session));
+  const requestId = randomUUID();
+  const terms = { ...use, ownerScope: 'workspace', lifetime: 'workspace' };
+  const request = { workspaceId, threadId, requestId, terms };
+  const { approvalRequestId, raisingTurnId: turnId } = ok(
+    await core.call('vault.grant-request', request, owner.session, requestId)
+  );
+  const asked = { workspaceId, threadId, approvalRequestId };
+  const decisionId = randomUUID();
+  const decision = { ...asked, turnId, requestId: decisionId, decision: 'granted' };
+  ok(await core.call('approval.respond', decision, administrator.session, decisionId));
+  return ok(await core.call('vault.grant-issue', asked, administrator.session));
+}
+
+/** Starts Core with an Agent that declares these secrets, each under its own grant. */
+export async function openWorkersWithSecrets(
+  seed: WorkerSeed,
+  declared: readonly DeclaredSecret[]
+): Promise<{ core: Core; host: OutsideHost; stored: ReadonlyMap<string, StoredGrant> }> {
+  const { dataRoot, workspaceId, administrator } = seed.team;
+  const root = await copyRoot(dataRoot);
+  const before = await startCore({ dataRoot: root, mode: 'server', identified: true });
+  const stored = new Map<string, StoredGrant>();
+  const call = async (operation: string, input: object) => {
+    const requestId = randomUUID();
+    const reply = await before.call(
+      operation,
+      { workspaceId, ...input },
+      administrator.session,
+      requestId
+    );
+    return ok(reply);
+  };
+  for (const { id, material, way } of declared) {
+    const secret = { secretKind: id, material };
+    const { referenceId } = await call('vault.secret-create', secret);
+    let grantId: string;
+    if (way.visibility === 'runtime-file' || way.visibility === 'sandbox-provider')
+      // Nobody can give a grant for a provider of the Sandbox, so the Agent names one for a file.
+      ({ grantId } = await call('vault.grant-create', {
+        referenceId,
+        injectionPath: 'runtime-file',
+      }));
+    else
+      ({ grantId } = await requestGrant(before, seed, {
+        referenceId,
+        injectionPath: way.visibility,
+      }));
+    stored.set(id, { referenceId, grantId });
+  }
+  await before.stop();
+  const opened = await openWorkers({ ...seed, team: { ...seed.team, dataRoot: root } }, (place) =>
+    author(
+      { dataRoot: place, workspaceId },
+      declared.map(({ id, way }) => ({
+        ...{ id, requirementId: id, required: true, ...way },
+        purpose: 'Work with the systems of the team.',
+      })),
+      declared.map(({ id }) => ({ requirementId: id, vaultGrantId: stored.get(id)?.grantId }))
+    )
+  );
+  return { ...opened, stored };
+}
+
+/** What the Vault calls one stored secret and its grant. */
+export type StoredGrant = Pick<StoredSecret, 'referenceId' | 'grantId'>;
+
+/** Starts Core with an Agent whose Workers get the stored secret: as the environment value `GH_TOKEN`, or as `SECRET_FILE`. */
 export function openWorkersWithSecret(
   seed: WorkerSeed,
-  { grantId }: StoredSecret
+  { grantId, injectionPath }: StoredSecret
 ): Promise<{ core: Core; host: OutsideHost }> {
   const declaration = {
     ...{ id: 'github-environment', requirementId: REQUIREMENT, required: true },
-    ...{ visibility: 'runtime-env', targetEnvVarName: 'GH_TOKEN' },
+    ...WAYS[injectionPath],
     purpose: 'Read the repositories of the team.',
   };
   const { workspaceId } = seed.team;

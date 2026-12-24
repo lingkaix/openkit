@@ -110,7 +110,8 @@ export const APPROVED_STORAGE_REFUSALS = {
   },
   private_artifact: {
     status: 409,
-    message: 'This Artifact is from a private conversation, so a Task cannot get it.',
+    message:
+      'More people could read this Artifact here than where it comes from. To share it, add it to the files of the Workspace.',
   },
   steer_target_stale: {
     status: 409,
@@ -295,7 +296,8 @@ export const APPROVED_STORAGE_REFUSALS = {
   },
   scheduler_queue_full: {
     status: 409,
-    message: 'Scheduler admission queue is full.',
+    message:
+      'Too many Turns already wait for a Worker on this server. Nothing was stored. Ask again when one of them has started.',
   },
   backend_session_not_found: {
     status: 404,

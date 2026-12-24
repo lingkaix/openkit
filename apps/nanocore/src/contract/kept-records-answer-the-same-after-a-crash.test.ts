@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { formatReferenceUri } from '@openkit/protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { arrangeToolRestriction } from '../test-support/conversation-policy.js';
 import {
   type Caller,
@@ -13,7 +13,9 @@ import {
   openSession,
   type Person,
   partOfSetup,
+  runningCore,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { DiscordSender } from '../test-support/discord-sender.js';
 import { restrictThread } from '../test-support/governed-change.js';
@@ -48,6 +50,8 @@ import {
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
 
+afterEach(stopCaseCores);
+
 /** One public read, and a text by which its reply shows the record that a case wrote. */
 interface Kept {
   readonly operation: string;
@@ -66,6 +70,10 @@ type Write = () => Promise<readonly Kept[]>;
 const REPOSITORY = 'https://github.com/example/launch.git';
 
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let host: OutsideHost;
 /** Throws where a case needs the Host and Core did not let it in. */
 let needHost: () => void;

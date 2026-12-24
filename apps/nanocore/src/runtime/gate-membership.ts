@@ -9,6 +9,7 @@ import {
   pendingGateEffects,
   SELECT_GATE_COLUMNS,
 } from './gate-records.js';
+import { readTurnRow } from './history-records.js';
 import { endTurn, endTurnEffects } from './history-turns.js';
 
 /*
@@ -34,13 +35,14 @@ function requestsOfMember(tx: StorageReadTx, userId: string): MemberRequest[] {
     )
     .map((gate) => ({
       gate,
-      waited:
-        tx.get(
-          `SELECT 1 FROM control_turns
-           WHERE id = ? AND status = 'Waiting' AND json_extract(record_json, '$.waitingGateId') = ?`,
-          gate.raising_turn_id,
-          gate.request_id
-        ) !== undefined,
+      waited: (() => {
+        const turn = readTurnRow(
+          tx,
+          { kind: 'workspace', workspaceId: gate.workspace_id },
+          gate.raising_turn_id
+        );
+        return turn?.state === 'Waiting' && turn.record.waitingGateId === gate.request_id;
+      })(),
     }));
 }
 

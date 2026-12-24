@@ -1,4 +1,5 @@
 import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
+import { WAITING_TURN_LIMIT } from '../storage/scheduler-storage-ops.js';
 import type { SteerCommand, SteerReport, SteerResult, SteerText } from './turn-steer-operations.js';
 
 /** A Turn that History has stored as queued, and that names everything needed to find the rest. */
@@ -26,6 +27,23 @@ export interface TurnStart {
   readonly credential: { readonly kind: 'token' | 'session'; readonly id: string } | null;
   /** The server administrator token that the request used. */
   readonly serverAdminTokenId: string | null;
+  /** Set for work that nobody asked for just now, and that therefore nobody could ask for again later. */
+  readonly mayWaitAlways?: boolean | undefined;
+}
+
+/** Tells a person that no more work can wait now. */
+export const TOO_MANY_WAIT = {
+  code: 'scheduler_queue_full',
+  message: `${WAITING_TURN_LIMIT} other Turns already wait for a Worker on this server. Send this again when one of them has started.`,
+  status: 409,
+};
+
+/** The results of ended Turns that only this process has, because the storage did not take them yet. */
+export interface WaitingResults {
+  /** How many the storage can take later. */
+  readonly waiting: number;
+  /** The Workspaces whose database file is not the one that the storage opened. Waiting does not help. */
+  readonly refusedIn: readonly string[];
 }
 
 /**
@@ -42,6 +60,13 @@ export interface TurnStart {
 export interface TurnExecution {
   /** What an Agent setup may require of the Worker backend. */
   readonly supportedFeatures: readonly string[];
+  /** Whether one more Turn can wait for a Worker. `begin` decides again. */
+  readonly canWait: () => boolean;
+  /**
+   * Runs `store`, which stores one more Turn that waits, with how many others wait here. Until it is
+   * done, everybody who asks counts this Turn too.
+   */
+  readonly whileAdmitting: <T>(store: (othersWaiting: number) => Promise<T>) => Promise<T>;
   /**
    * Starts the Turn, or keeps it in the queue. A repeat for the same Turn changes nothing.
    *
@@ -61,6 +86,8 @@ export interface TurnExecution {
   readonly stop: (turn: AdmittedTurn) => Promise<void>;
   /** Whether the Worker of a Turn could take an instruction now. A later `steer` checks again. */
   readonly steerability: (turn: AdmittedTurn) => Steerability;
+  /** When a Turn ended whose result the storage did not take yet, or null for any other Turn. */
+  readonly endedAt: (turnId: string) => string | null;
   /**
    * Sends one instruction into a running Worker, at most once.
    *

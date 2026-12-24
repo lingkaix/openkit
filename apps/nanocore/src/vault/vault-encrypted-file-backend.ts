@@ -157,27 +157,6 @@ export function createEncryptedFileVaultBackend(
 }
 
 /**
- * Authenticates non-secret Vault inventory without mutating storage, for off-Main worker observers.
- *
- * @param input Store directory, master key, optional clock, and optional exact/scope filters.
- * @returns Sorted authenticated inventory rows matching the filter.
- */
-export function observeEncryptedFileVaultReferencesReadOnly(input: {
-  readonly storeDir: string;
-  readonly masterKey: Uint8Array;
-  readonly now?: () => string;
-  readonly filter?: VaultListReferencesInput;
-}): VaultReferenceInventoryEntry[] {
-  const backend = new EncryptedFileVaultBackend({
-    storeDir: input.storeDir,
-    masterKey: input.masterKey,
-    ...(input.now ? { now: input.now } : {}),
-    use: 'read',
-  });
-  return backend.listReferences(input.filter);
-}
-
-/**
  * Removes every stored secret of deleted Workspaces, with all versions and what tells about them.
  * It needs no key: a Vault that nobody can open must not keep the secret of a deleted Workspace.
  * Core repeats this when it starts, so each step can follow a crash.
@@ -338,6 +317,11 @@ class EncryptedFileVaultBackend {
     });
   }
 
+  /** Refuses as `resolve` does, without the material. */
+  public check(input: VaultResolveInput): void {
+    this.requireResolutionVersion(input);
+  }
+
   /**
    * Owns the shared current key, authenticated snapshot, revocation and exact-version predicate.
    *
@@ -349,8 +333,9 @@ class EncryptedFileVaultBackend {
     this.assertReferenceId(input.referenceId);
     if (input.version !== undefined) {
       assertSafeMaterialVersion(input.version);
+      this.assertPublished(input.referenceId, input.version);
     }
-    const snapshot = this.requireSnapshot(input.referenceId, input.version);
+    const snapshot = this.requireSnapshot(input.referenceId);
 
     if (snapshot.state.revoked) {
       throw new VaultBackendError('reference-revoked', 'Vault reference material is revoked.');
@@ -388,14 +373,12 @@ class EncryptedFileVaultBackend {
       if (pathExistsWithoutFollowing(statePath(this.storeDir, referenceId)))
         throw unavailable('Vault reference material already exists.');
     } else {
-      const { state, entries } = this.requireSnapshot(referenceId, committedVersion);
+      this.assertPublished(referenceId, committedVersion);
+      const { state, entries } = this.requireSnapshot(referenceId);
       if (state.revoked)
         throw new VaultBackendError('reference-revoked', 'Vault reference material is revoked.');
       if (!matchesFilter(state.metadata, input.metadata))
         throw unavailable('Encrypted-file vault material belongs to another owner.');
-      // What a lost step left is finished first, so that the next version follows a published one.
-      const published = readReferenceState(this.storeDir, referenceId)?.currentVersion ?? 0;
-      if (published < state.currentVersion) this.writeReferenceState(referenceId, state);
       if (state.currentVersion === Number.MAX_SAFE_INTEGER)
         throw unavailable('Encrypted-file vault material version cannot be rotated further.');
       for (const known of entries.keys())
@@ -621,6 +604,20 @@ class EncryptedFileVaultBackend {
       updatedAt: snapshot.state.updatedAt,
       versionCount: snapshot.state.versionCount,
     };
+  }
+
+  /** Refuses a version that Core stored while its files do not say so yet. */
+  private assertPublished(referenceId: string, version: number): void {
+    const published = readReferenceState(this.storeDir, referenceId);
+    if (
+      !published?.revoked &&
+      version > (published?.currentVersion ?? 0) &&
+      this.referenceVersions(referenceId).includes(version)
+    )
+      throw new VaultBackendError(
+        'unlock-required',
+        'The version is stored and not published. The next unlock publishes it.'
+      );
   }
 
   /**

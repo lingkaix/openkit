@@ -1,15 +1,12 @@
 // openkit-test-platform: posix
-import { join } from 'node:path';
-import Database from 'better-sqlite3';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
 } from '../storage/core-write-entry.js';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { nanohostTarget } from '../storage/workspace-target.js';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { type Core, disposeCores, ok, stopCaseCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   CANCELLED,
@@ -26,7 +23,11 @@ import {
   type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
+import * as files from '../test-support/worker-files.js';
+import { crash, PATIENCE, restart } from '../test-support/worker-files.js';
 import { workerPlaceStorageOperations } from './worker-work-place.js';
+
+afterEach(stopCaseCores);
 
 /*
  * A Turn and its Sandbox end separately, and each Worker that may have changed files ends with one
@@ -34,10 +35,8 @@ import { workerPlaceStorageOperations } from './worker-work-place.js';
  * A-FLT-50 in docs/core/fault-tolerance.md.
  */
 
-const ARCHIVE = Buffer.from(
-  'OPENKIT_ARCHIVE_V1\nfile:report.md\ncontent:what the person asked for\n'
-);
-const PATIENCE = { timeout: 45_000, interval: 100 };
+/** One minute as a part of a day, for the clock of a later Core. */
+const MINUTES = 1 / 1_440;
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -52,157 +51,29 @@ afterAll(async () => {
   await provider?.close();
 });
 
-const restart = (core: Core) =>
-  startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+const heldSandboxes = (core: Core) => files.heldSandboxes(core, seed);
+const released = (core: Core) => files.released(core, seed);
+const timesTaken = (core: Core) => files.timesTaken(core, seed);
+const taskWithFiles = (work?: WorkerScript) => files.taskWithFiles(seed, work);
 
-/** Works on the stored records of the Workspace of the team, as its Core does. */
-function inWorkspace<T>(core: Core, use: (db: Database.Database) => T): T {
-  const { workspaceId } = seed.team;
-  const db = new Database(
-    workspaceGenerationPath(join(core.dataRoot, 'workspaces', workspaceId), workspaceId, 1)
-  );
-  try {
-    db.pragma('busy_timeout = 5000');
-    return use(db);
-  } finally {
-    db.close();
-  }
-}
-
-/** The files of Workers that the Workspace has, and nothing else that Core knows about them. */
-const storedFiles = (core: Core) =>
-  inWorkspace(core, (db) =>
-    db
-      .prepare('SELECT candidate FROM workspace_snapshot_collections WHERE candidate IS NOT NULL')
-      .all()
-  ) as { readonly candidate: Buffer }[];
-
-/** What the Audit records of the Workspace say about the files of its Workers. */
-const fileRecords = (core: Core) =>
-  inWorkspace(core, (db) =>
-    db
-      .prepare(
-        `SELECT action, outcome, turn_id AS turnId FROM audit_events
-         WHERE action LIKE 'files.capture.%' ORDER BY rowid`
-      )
-      .all()
-  );
-
-/** Makes the Workspace refuse the files of a Worker, as a full disk does. */
-const refuseFiles = (core: Core) =>
-  inWorkspace(core, (db) =>
-    db.exec(
-      `CREATE TRIGGER refuse_files BEFORE INSERT ON workspace_snapshot_collections
-       BEGIN SELECT RAISE(ABORT, 'no space'); END`
-    )
-  );
-const takeFiles = (core: Core) => inWorkspace(core, (db) => db.exec('DROP TRIGGER refuse_files'));
-
-async function heldSandboxes(core: Core) {
-  const { items } = ok(
-    await core.call('administration.cleanup-read', {}, seed.team.administrator.session)
-  );
-  // biome-ignore lint/suspicious/noExplicitAny: The operation checked its own answer.
-  return items.filter((item: any) => item.source === 'sandbox-runtime') as any[];
-}
-
-const released = (core: Core) =>
-  expect.poll(async () => (await heldSandboxes(core)).length, PATIENCE).toBe(0);
-
-/** Starts one Task whose Worker changed one file. */
-async function taskWithFiles(
-  work: WorkerScript = completeTurn
-): Promise<{ core: Core; host: OutsideHost; task: WorkerTask; begin: () => void }> {
-  const { core, host } = await openWorkers(seed);
-  const { workspaceId, owner } = seed.team;
-  let begin = () => {};
-  const mayWork = new Promise<void>((resolve) => {
-    begin = resolve;
-  });
-  host.worker = async (turn) => {
-    await mayWork;
-    host.leave(turn, ARCHIVE);
-    await work(turn);
-  };
-  const task = await startTask(core, workspaceId, owner);
-  await workerTurn(host, task);
-  return { core, host, task, begin };
-}
-
-/** The Worker is done and its files are stored, and the Host does not prove that the Sandbox is gone. */
-async function filesWithoutStop() {
-  const work = await taskWithFiles();
-  const { core, host, begin } = work;
-  await stopWithoutProof(core, host, begin);
-  await core.kill();
-  await host.disconnect();
-  return work;
-}
-
-async function stopWithoutProof(core: Core, host: OutsideHost, begin: () => void) {
-  host.stops = false;
-  begin();
-  await expect
-    .poll(async () => (await heldSandboxes(core))[0]?.state, PATIENCE)
-    .toMatchObject({ lifecycleState: 'closing' });
-  expect(storedFiles(core)).toEqual([{ candidate: ARCHIVE }]);
-}
-
-it('stores the files that the Host already sent after the first write failed and Core restarted, without the Host', async () => {
-  const { core, host, task, begin } = await taskWithFiles();
-  refuseFiles(core);
-  begin();
-  const ended = await endOfTask(core, host, task, seed.team.owner);
-  expect(ended).toMatchObject({
-    status: 'failed',
-    error: { code: 'workspace_publication_failed' },
-  });
-  // The Sandbox still has the files, so it stays.
-  expect(await heldSandboxes(core)).toHaveLength(1);
-  await core.kill();
-  await host.disconnect();
-  takeFiles(core);
-
-  // No Host is there, and Core still has what the Host sent.
-  const again = await restart(core);
-  await expect.poll(() => storedFiles(again), PATIENCE).toEqual([{ candidate: ARCHIVE }]);
-  expect(await heldSandboxes(again)).toHaveLength(1);
-  host.collected = () => {
-    throw new Error('Core asked for the same files again.');
-  };
-  await host.connect();
-  await released(again);
-  expect(storedFiles(again)).toHaveLength(1);
-  expect(host.failure).toBeUndefined();
+/** The record that Core did not take the files of this Worker. */
+const notTaken = ({ turnId }: WorkerTask) => ({
+  ...{ action: 'files.capture.unavailable', outcome: 'failed', turnId },
+  hasChanges: false,
 });
-
-it('keeps the Sandbox of a stopped Worker until its files are stored, although the Worker reported no end', async () => {
-  const { core, host, task, begin } = await taskWithFiles((turn) => turn.start());
-  refuseFiles(core);
-  begin();
-  const { owner } = seed.team;
-  const { workspaceId, threadId, turnId } = task;
-  ok(await core.call('turn.interrupt', { workspaceId, threadId, turnId }, owner.session));
-  expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'interrupted' });
-  await core.kill();
-  await host.disconnect();
-  takeFiles(core);
-
-  const again = await restart(core);
-  await expect.poll(() => storedFiles(again), PATIENCE).toEqual([{ candidate: ARCHIVE }]);
-  await host.connect();
-  await released(again);
-}, 120_000);
+/** The record that Core took the changed files of the directory with this Worker. */
+const taken = ({ turnId }: WorkerTask) => ({
+  ...{ action: 'files.capture.published', outcome: 'succeeded', turnId },
+  hasChanges: true,
+});
+const fileRecords = (core: Core) => files.fileRecords(core, seed);
 
 it('records at the stored deadline that a ready Host did not prove the end of a Sandbox, and takes the proof later', async () => {
-  const { core, host } = await filesWithoutStop();
+  const work = await files.filesWithoutStop(seed);
+  const { core, host } = work;
+  await crash(work);
   // The time that the Host has for its proof passes while Core is away.
-  const places = new Database(nanohostTarget(core.dataRoot).dbPath);
-  places
-    .prepare('UPDATE sandbox_runtime_records SET stop_deadline_at = ?')
-    .run(new Date(Date.now() - 1_000).toISOString());
-  places.close();
-  let again = await restart(core);
+  let again = await restart(core, MINUTES * 5);
   await host.connect();
   const isLost = async () =>
     expect
@@ -214,63 +85,13 @@ it('records at the stored deadline that a ready Host did not prove the end of a 
   await isLost();
   await again.kill();
   await host.disconnect();
-  again = await restart(core);
+  again = await restart(core, MINUTES * 5);
   await host.connect();
   await isLost();
 
   host.stops = true;
   await released(again);
 }, 120_000);
-
-/** Takes the record of the stored files out of the Workspace, and gives the way to put it back. */
-function loseReceipt(core: Core): () => void {
-  const receipt = inWorkspace(core, (db) => {
-    const row = db
-      .prepare('SELECT * FROM workspace_snapshot_collections WHERE candidate IS NOT NULL')
-      .get();
-    db.prepare('DELETE FROM workspace_snapshot_collections WHERE candidate IS NOT NULL').run();
-    return row as Record<string, unknown>;
-  });
-  const columns = Object.keys(receipt);
-  return () =>
-    inWorkspace(core, (db) =>
-      db
-        .prepare(
-          `INSERT INTO workspace_snapshot_collections (${columns}) VALUES (${columns.map(() => '?')})`
-        )
-        .run(...Object.values(receipt))
-    );
-}
-
-it.each([
-  ['while Core was away', true],
-  ['while Core waited for the end of the Sandbox', false],
-])(
-  'keeps the claim on a Sandbox when the proof of its files got lost %s',
-  async (_when, restarts) => {
-    const { core, host, begin } = await taskWithFiles();
-    await stopWithoutProof(core, host, begin);
-    let running = core;
-    if (restarts) {
-      await core.kill();
-      await host.disconnect();
-    }
-    const putBack = loseReceipt(core);
-    if (restarts) running = await restart(core);
-    host.stops = true;
-    if (restarts) await host.connect();
-    await expect
-      .poll(async () => (await heldSandboxes(running))[0]?.state.physicalEpochRelation, PATIENCE)
-      .toBe('same');
-    // The proof of the stop arrives now; a release would follow it within one retry of Core.
-    await new Promise((resolve) => setTimeout(resolve, 3_000));
-    expect(await heldSandboxes(running)).toHaveLength(1);
-
-    putBack();
-    await released(running);
-  },
-  120_000
-);
 
 it('records that the files of a lost Worker were not collected, gives the Sandbox back, and collects them with the next Worker of the Thread', async () => {
   const { core, host, task, begin } = await taskWithFiles((turn) => turn.start());
@@ -294,17 +115,15 @@ it('records that the files of a lost Worker were not collected, gives the Sandbo
     .toBe('interrupted');
   // Nobody proved that the Sandbox ended, so nothing is given up.
   expect(await heldSandboxes(again)).toHaveLength(1);
-  expect(fileRecords(again)).toEqual([]);
+  expect(await fileRecords(again)).toEqual([]);
 
   host.worker = completeTurn;
   await host.connect();
   await released(again);
-  expect(fileRecords(again)).toEqual([
-    { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
-  ]);
+  expect(await fileRecords(again)).toEqual([notTaken(task)]);
   // The record changes nothing about the Turn, and stores no files.
   expect(await readTask(again, task, owner)).toMatchObject({ status: 'interrupted' });
-  expect(storedFiles(again)).toEqual([]);
+  expect(await timesTaken(again)).toBe(0);
 
   const next = await startTask(again, workspaceId, owner, task.threadId);
   expect((await endOfTask(again, host, next, owner)).status).toBe('completed');
@@ -316,12 +135,8 @@ it('records that the files of a lost Worker were not collected, gives the Sandbo
     ).path,
   ]);
   expect(later).toEqual(lost);
-  expect(storedFiles(again)).toEqual([{ candidate: ARCHIVE }]);
-  expect(fileRecords(again)).toContainEqual({
-    action: 'files.capture.published',
-    outcome: 'succeeded',
-    turnId: next.turnId,
-  });
+  expect(await timesTaken(again)).toBe(1);
+  expect(await fileRecords(again)).toContainEqual(taken(next));
 }, 120_000);
 
 it('ends a Turn whose Worker never got its start without a collection, although the Host was away', async () => {
@@ -350,7 +165,7 @@ it('ends a Turn whose Worker never got its start without a collection, although 
     error: { code: 'turn_interrupted' },
   });
   await released(core);
-  expect([host.turns, modes, fileRecords(core)]).toEqual([[], [], []]);
+  expect([host.turns, modes, await fileRecords(core)]).toEqual([[], [], []]);
 
   host.harnessAsks = true;
   const next = await startTask(core, workspaceId, owner, threadId);
@@ -370,18 +185,16 @@ it('holds only the directory while the Host gives no answer, until another proce
   // The request to read the directory is still open, and nobody proved that its reader ended.
   await new Promise((resolve) => setTimeout(resolve, 3_000));
   expect(await heldSandboxes(again)).toHaveLength(1);
-  expect(fileRecords(again)).toEqual([]);
+  expect(await fileRecords(again)).toEqual([]);
 
   await host.restart();
   await released(again);
-  expect(fileRecords(again)).toEqual([
-    { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
-  ]);
+  expect(await fileRecords(again)).toEqual([notTaken(task)]);
   host.reads = true;
   host.worker = completeTurn;
   const next = await startTask(again, workspaceId, owner, task.threadId);
   expect((await endOfTask(again, host, next, owner)).status).toBe('completed');
-  expect(storedFiles(again)).toEqual([{ candidate: ARCHIVE }]);
+  expect(await timesTaken(again)).toBe(1);
 }, 120_000);
 
 it('ends the Turn of a Worker whose Host started again, and brings its files with the next Worker of the Thread', async () => {
@@ -395,13 +208,11 @@ it('ends the Turn of a Worker whose Host started again, and brings its files wit
     error: { message: expect.stringContaining('The Host restarted while the Worker was running') },
   });
   await released(core);
-  expect(fileRecords(core)).toEqual([
-    { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
-  ]);
+  expect(await fileRecords(core)).toEqual([notTaken(task)]);
   host.worker = completeTurn;
   const next = await startTask(core, workspaceId, owner, task.threadId);
   expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
-  expect(storedFiles(core)).toEqual([{ candidate: ARCHIVE }]);
+  expect(await timesTaken(core)).toBe(1);
 }, 120_000);
 
 /** The Host reads the files and can never send what it found. */
@@ -440,9 +251,7 @@ it.each([
       },
     });
     await released(core);
-    expect(fileRecords(core)).toEqual([
-      { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
-    ]);
+    expect(await fileRecords(core)).toEqual([notTaken(task)]);
   }
 );
 
@@ -470,13 +279,11 @@ it('gives the capacity of a Sandbox to a waiting Turn of another Thread when its
   const other = await startTask(core, workspaceId, owner);
   await workerTurn(host, other);
   await expect.poll(() => sandboxesAtWork, PATIENCE).toBe(1);
-  expect(fileRecords(core)).toEqual([
-    { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
-  ]);
+  expect(await fileRecords(core)).toEqual([notTaken(task)]);
   host.collected = () => undefined;
   await endOfTask(core, host, other, owner);
   await released(core);
-  expect(storedFiles(core)).toEqual([]);
+  expect(await timesTaken(core)).toBe(0);
 
   await core.kill();
   await host.disconnect();
@@ -485,7 +292,7 @@ it('gives the capacity of a Sandbox to a waiting Turn of another Thread when its
   host.worker = completeTurn;
   const next = await startTask(again, workspaceId, owner, task.threadId);
   expect((await endOfTask(again, host, next, owner)).status).toBe('completed');
-  expect(storedFiles(again)).toEqual([{ candidate: ARCHIVE }]);
+  expect(await timesTaken(again)).toBe(1);
 }, 120_000);
 
 it('starts the next Task of the same Thread when the files of the one before cannot be collected, and brings them with its Worker', async () => {
@@ -503,7 +310,7 @@ it('starts the next Task of the same Thread when the files of the one before can
   const next = await startTask(core, workspaceId, owner, task.threadId);
   expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
   await released(core);
-  expect(storedFiles(core)).toEqual([{ candidate: ARCHIVE }]);
+  expect(await timesTaken(core)).toBe(1);
 }, 120_000);
 
 it('asks the Host for the files only once more when Core starts again after the time for them', async () => {
@@ -513,15 +320,9 @@ it('asks the Host for the files only once more when Core starts again after the 
   await endOfTask(core, host, task, seed.team.owner);
   await core.kill();
   await host.disconnect();
-  // The Worker ended six minutes earlier than it did, and Core repeats a collection for five.
-  const places = new Database(nanohostTarget(core.dataRoot).dbPath);
-  const { changes } = places
-    .prepare(`UPDATE worker_control_records SET accepted_at = ? WHERE operation = 'final_status'`)
-    .run(new Date(Date.now() - 360_000).toISOString());
-  places.close();
-  expect(changes).toBe(1);
-  const again = await restart(core);
-  expect(fileRecords(again)).toEqual([]);
+  // Core repeats a collection for five minutes after the end of the Worker.
+  const again = await restart(core, MINUTES * 6);
+  expect(await fileRecords(again)).toEqual([]);
   let requests = 0;
   host.collected = (mode) => {
     if (mode !== 'capture') return undefined;
@@ -531,7 +332,5 @@ it('asks the Host for the files only once more when Core starts again after the 
   await host.connect();
   await released(again);
   expect(requests).toBe(1);
-  expect(fileRecords(again)).toEqual([
-    { action: 'files.capture.unavailable', outcome: 'failed', turnId: task.turnId },
-  ]);
+  expect(await fileRecords(again)).toEqual([notTaken(task)]);
 }, 120_000);

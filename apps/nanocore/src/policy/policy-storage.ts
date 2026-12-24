@@ -23,13 +23,8 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { createArtifact, requireArtifactVersion } from '../artifact-storage-operations.js';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { readThreadRow } from '../runtime/history-records.js';
-import {
-  contentDigestOf,
-  currentArtifactVersion,
-} from '../storage/artifacts/artifact-version-records.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -316,46 +311,6 @@ type ConfigApplyFinishInput = Omit<z.output<typeof ConfigApplyFinishInputSchema>
 const ConfigApplyFinishResultSchema = z.strictObject({
   outcomeArtifactId: ArtifactIdSchema,
 });
-
-const ConfigApplyOutcomeStoreInputSchema = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-  caller: z.unknown(),
-  workspaceRoot: z.string().refine(isAbsolute),
-  actor: ActorRefSchema,
-  requestId: RequestIdSchema,
-  title: z.string().min(1),
-  body: z.string().min(1),
-});
-
-type ConfigApplyOutcomeStoreInput = Omit<
-  z.output<typeof ConfigApplyOutcomeStoreInputSchema>,
-  'caller'
-> & {
-  readonly caller: StorageCaller;
-};
-
-const ConfigApplyOutcomeStoreResultSchema = z.strictObject({
-  artifactId: ArtifactIdSchema,
-  artifactVersion: z.literal(1),
-});
-
-/**
- * Deterministic Artifact locator for one confirmed administration configuration-apply outcome.
- * Uses its own command namespace so it can never collide with public `artifact.import` on the
- * administrator's personal Workspace in either request order.
- */
-export function configApplyOutcomeArtifactId(input: {
-  readonly actor: ActorRef;
-  readonly workspaceId: string;
-  readonly requestId: string;
-}): string {
-  return deriveEntityId('ar', [
-    input.actor,
-    input.workspaceId,
-    'administration.configuration.apply.outcome',
-    input.requestId,
-  ]);
-}
 
 function readPermissionDecisionThreadId(decision: StoredPermissionDecisionRecord): string | null {
   const fromContext = optionalStringField(decision.contextSummary, 'threadId');
@@ -1138,102 +1093,6 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
     ): PermissionDecisionPage => readPermissionDecisionPageInTx(ctx.tx, payload),
   },
 
-  configApplyOutcomeStore: {
-    kind: 'write',
-    op: 'policy.config-apply.outcome-store',
-    families: ['workspace'],
-    validateInput: (payload: unknown): ConfigApplyOutcomeStoreInput => {
-      const parsed = ConfigApplyOutcomeStoreInputSchema.safeParse(payload);
-      if (!parsed.success) {
-        throw new StorageOperationRefusalError(
-          'invalid_request',
-          { owner: 'Policy', check: 'config-apply-outcome-input', stage: 'validate' },
-          { cause: parsed.error }
-        );
-      }
-      const caller = parseStorageCaller(parsed.data.caller);
-      assertActorIsCaller(parsed.data.actor, caller);
-      return { ...parsed.data, caller };
-    },
-    bindSubject: (payload: ConfigApplyOutcomeStoreInput) => `workspace:${payload.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: ConfigApplyOutcomeStoreInput) =>
-      authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
-    validateOutput: (value: unknown) => ConfigApplyOutcomeStoreResultSchema.parse(value),
-    answer: {
-      requested: (_ctx: StorageReadContext, payload: ConfigApplyOutcomeStoreInput) =>
-        configApplyOutcomeArtifactId(payload),
-      key: (result: z.output<typeof ConfigApplyOutcomeStoreResultSchema>) => result.artifactId,
-      project: (tx: StorageReadTx, payload: ConfigApplyOutcomeStoreInput) => {
-        const id = configApplyOutcomeArtifactId(payload);
-        const { artifact } = requireArtifactVersion(tx, payload, id, 1);
-        return { artifactId: artifact.id, artifactVersion: 1 as const };
-      },
-    },
-    receipt: {
-      mode: 'required',
-      commandName: 'administration.configuration.apply.outcome',
-      keyFromInput: (payload: ConfigApplyOutcomeStoreInput) => ({
-        requestId: payload.requestId,
-        scope: { actor: payload.actor, workspaceId: payload.workspaceId },
-        semanticInput: {
-          title: payload.title,
-          contentDigest: contentDigestOf(payload.body),
-        },
-        responseKind: 'artifact',
-        responseId: configApplyOutcomeArtifactId(payload),
-      }),
-      authorizeReplay: (ctx: StorageReadContext, payload: ConfigApplyOutcomeStoreInput) =>
-        authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller),
-      checkPriorEffectOnMiss: (
-        tx: StorageReadTx,
-        payload: ConfigApplyOutcomeStoreInput
-      ): EarlierRequest => {
-        const id = configApplyOutcomeArtifactId(payload);
-        if (currentArtifactVersion(tx, id) === null) return 'never-happened';
-        const { title, content, contentDigest } = requireArtifactVersion(
-          tx,
-          payload,
-          id,
-          1
-        ).artifact;
-        return compareWithEarlier(
-          id,
-          { title, content, contentDigest },
-          {
-            title: payload.title,
-            content: { format: 'json', body: payload.body },
-            contentDigest: contentDigestOf(payload.body),
-          }
-        );
-      },
-    },
-    handler: (ctx: StorageWriteContext, payload: ConfigApplyOutcomeStoreInput): void => {
-      const contentDigest = contentDigestOf(payload.body);
-      createArtifact(
-        ctx.tx,
-        payload,
-        {
-          artifactId: configApplyOutcomeArtifactId(payload),
-          kind: 'report',
-          title: payload.title,
-          content: { format: 'json', body: payload.body },
-          contentDigest,
-          origin: {
-            kind: 'imported',
-            sourceKind: 'direct-import',
-            sourceId: payload.requestId,
-            sourceDigest: contentDigest,
-            actor: payload.actor,
-            requestId: payload.requestId,
-            recordedAt: ctx.now,
-          },
-          producer: payload.actor,
-        },
-        ctx.now
-      );
-    },
-  },
-
   configApplyStart: {
     kind: 'write',
     op: 'policy.config-apply.start',
@@ -1593,41 +1452,6 @@ export async function findConfigApplyReplayOffMain(
     { signal: input.signal }
   );
   return replay?.value ?? null;
-}
-
-/** Stores the immutable configuration-apply outcome Artifact under its own command identity. */
-export async function storeConfigApplyOutcomeOffMain(
-  dataRoot: string,
-  input: {
-    readonly workspaceId: string;
-    readonly caller: StorageCaller;
-    readonly actor: ActorRef;
-    readonly requestId: string;
-    readonly title: string;
-    readonly body: string;
-    readonly signal?: AbortSignal | undefined;
-  }
-): Promise<{ readonly artifactId: string; readonly artifactVersion: 1 }> {
-  const target = await workspaceTarget(dataRoot, input.workspaceId, {
-    access: 'write',
-    signal: input.signal,
-  });
-  const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', input.workspaceId);
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    target,
-    ops.configApplyOutcomeStore,
-    {
-      workspaceId: input.workspaceId,
-      caller: input.caller,
-      workspaceRoot,
-      actor: input.actor,
-      requestId: input.requestId,
-      title: input.title,
-      body: input.body,
-    },
-    { signal: input.signal }
-  );
-  return value;
 }
 
 /** Records the start fence audit for a configuration apply before mutating authored files. */

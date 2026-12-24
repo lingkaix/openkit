@@ -3,11 +3,23 @@ import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { deriveEntityId } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import { afterAll, beforeAll, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  type Person,
+  startCore,
+  stopCaseCores,
+  stopCores,
+} from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
-import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  type ModelProvider,
+  proposePolicy,
+  startModelProvider,
+} from '../test-support/model-provider-stub.js';
 import {
   accepted,
   endOfTask,
@@ -24,6 +36,8 @@ import {
 import { openOperator, registerTool } from '../test-support/stored-credentials.js';
 import { restrictTool } from '../test-support/worker-tools.js';
 
+afterEach(stopCaseCores);
+
 /*
  * What a Worker can do with a tool server that an administrator registered for the team.
  * `contract/approved-tool-calls-run-once.test.ts` holds what an approval adds.
@@ -38,6 +52,7 @@ let whenReceived: ((message: string) => void) | undefined;
 
 let upstream: McpHttpStub;
 let listFails = false;
+let whenListing: (() => Promise<void>) | undefined;
 let provider: ModelProvider;
 let seed: WorkerSeed;
 
@@ -52,6 +67,7 @@ beforeAll(async () => {
     callFaults: true,
     beforeList: async () => {
       if (listFails) throw new Error('Injected list failure.');
+      await whenListing?.();
     },
   });
   provider = await startModelProvider();
@@ -125,6 +141,7 @@ async function running(from = seed) {
     host,
     task,
     worker,
+    owner,
     start,
     /** What Core recorded about the calls of a server, without the lists that it read for itself. */
     calls: async () => {
@@ -343,6 +360,197 @@ it('shows each call of the server once in the Thread, with how it ended', async 
   accepted(await worker.finish());
   await endOfTask(core, host, task, owner);
   expect(await shownIn(core, task)).toEqual(shown);
+});
+
+it('permission.workspace-list: each decided call to a team server leaves one record, and a repeat adds none', async () => {
+  type Session = Person['session'];
+  const listed = async (core: Core, session: Session, callId: string) => {
+    const { permissionDecisions } = ok(
+      await core.call('permission.workspace-list', { workspaceId: seed.team.workspaceId }, session)
+    );
+    return permissionDecisions.filter(
+      (decision: { action: string; contextSummary: { capabilityCallId?: string } | null }) =>
+        decision.action === 'tool.use' && decision.contextSummary?.capabilityCallId === callId
+    );
+  };
+  const callsOf = async (core: Core, session: Session) => {
+    const { capabilityCalls } = ok(
+      await core.call('usage.read', { workspaceId: seed.team.workspaceId }, session)
+    );
+    return capabilityCalls.filter(
+      ({ operation }: { operation: string }) => operation === 'tools/call'
+    ) as Array<{ id: string; errorCode: string | null; status: string }>;
+  };
+  const onlyAllow = (
+    rows: Array<{
+      result: string;
+      policySnapshotId?: string;
+      subjectSummary: { responsibleUserId?: string } | null;
+    }>,
+    userId: string
+  ) => {
+    expect(rows).toMatchObject([
+      {
+        action: 'tool.use',
+        result: 'allow',
+        reasonCode: 'workspace_role_allows_tool_use',
+        enforcementPoint: 'worker.tool-call',
+        subjectSummary: { responsibleUserId: userId },
+        resourceSummary: { serverId: SERVER, toolName: 'echo' },
+      },
+    ]);
+    expect(rows[0]?.policySnapshotId).toEqual(expect.any(String));
+    expect(rows[0]?.policySnapshotId).not.toBe('unknown');
+    expect(rows[0]?.policySnapshotId).not.toBe('');
+  };
+
+  const allowed = await running();
+  expect(await call(allowed.worker, 'listed', 'allow-once')).toEqual({
+    content: [{ type: 'text', text: 'listed' }],
+  });
+  const allowedCalls = await callsOf(allowed.core, allowed.owner.session);
+  expect(allowedCalls).toHaveLength(1);
+  const allowedId = allowedCalls[0]!.id;
+  const allowedRows = await listed(allowed.core, allowed.owner.session, allowedId);
+  onlyAllow(allowedRows, allowed.owner.userId);
+  expect(JSON.stringify(allowedRows)).not.toContain(SECRET);
+  expect(JSON.stringify(allowedRows)).not.toContain('listed');
+  expect(await call(allowed.worker, 'listed', 'allow-once')).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'already_ran' },
+  });
+  expect(await listed(allowed.core, allowed.owner.session, allowedId)).toHaveLength(1);
+  await stopCores();
+
+  const badArgs = await running();
+  expect(await call(badArgs.worker, 7, 'bad-args')).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'mcp-invalid-arguments' },
+  });
+  const badArgsCalls = await callsOf(badArgs.core, badArgs.owner.session);
+  expect(badArgsCalls).toHaveLength(1);
+  onlyAllow(
+    await listed(badArgs.core, badArgs.owner.session, badArgsCalls[0]!.id),
+    badArgs.owner.userId
+  );
+  await stopCores();
+
+  const undiscovered = await running();
+  listFails = true;
+  expect(await call(undiscovered.worker, 'discover', 'discover-fail')).toMatchObject({
+    isError: true,
+  });
+  listFails = false;
+  const undiscoveredCalls = await callsOf(undiscovered.core, undiscovered.owner.session);
+  expect(undiscoveredCalls).toHaveLength(1);
+  onlyAllow(
+    await listed(undiscovered.core, undiscovered.owner.session, undiscoveredCalls[0]!.id),
+    undiscovered.owner.userId
+  );
+  await stopCores();
+
+  const unavailable = await running();
+  await bind(unavailable.core, { enabled: false });
+  expect(await call(unavailable.worker, 'off', 'server-off')).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'mcp-server-unavailable' },
+  });
+  await bind(unavailable.core, { enabled: true });
+  const unavailableCalls = await callsOf(unavailable.core, unavailable.owner.session);
+  expect(unavailableCalls).toHaveLength(1);
+  onlyAllow(
+    await listed(unavailable.core, unavailable.owner.session, unavailableCalls[0]!.id),
+    unavailable.owner.userId
+  );
+  await stopCores();
+
+  const refusingSeed = await restrictTool(seed, 'echo', 'prohibit', SERVER);
+  const refusing = await running(refusingSeed);
+  await call(refusing.worker, 'no', 'deny-once');
+  const refusedCalls = await callsOf(refusing.core, refusing.owner.session);
+  expect(refusedCalls).toHaveLength(1);
+  const refusedId = refusedCalls[0]!.id;
+  expect(await listed(refusing.core, refusing.owner.session, refusedId)).toMatchObject([
+    {
+      action: 'tool.use',
+      result: 'deny',
+      reasonCode: 'tool_unavailable',
+      enforcementPoint: 'worker.tool-call',
+      subjectSummary: { responsibleUserId: refusing.owner.userId },
+      resourceSummary: { serverId: SERVER, toolName: 'echo' },
+      contextSummary: { capabilityCallId: refusedId, refusalReason: 'tool_unavailable' },
+    },
+  ]);
+  await stopCores();
+
+  const changing = await running();
+  whenListing = async () => {
+    whenListing = undefined;
+    const { administrator, workspaceId } = seed.team;
+    const proposal = await proposePolicy(changing.core, provider, administrator, (document) => ({
+      ...document,
+      statements: [
+        ...document.statements,
+        {
+          id: 'restricted-tool',
+          kind: 'permission',
+          effect: 'prohibit',
+          state: 'active',
+          grant: { kind: 'ordinary' },
+          author: { kind: 'human', id: administrator.userId },
+          authority: { kind: 'human', userId: administrator.userId },
+          authoredAt: '2026-12-22T00:00:00.000Z',
+          scope: {
+            subjects: [{ kind: 'human', id: changing.owner.userId }],
+            actions: ['tool.use'],
+            resources: [{ kind: 'mcp-tool', workspaceId, serverId: SERVER, toolName: 'echo' }],
+          },
+          lifetime: {
+            anchor: {
+              owner: { kind: 'workspace', workspaceId },
+              kind: 'workspace',
+              id: workspaceId,
+            },
+          },
+        },
+      ],
+    }));
+    ok(
+      await changing.core.call(
+        'administration.configuration-apply',
+        proposal,
+        administrator.session
+      )
+    );
+  };
+  expect(await call(changing.worker, 'changed', 'policy-changed')).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'tool_unavailable' },
+  });
+  whenListing = undefined;
+  expect(received).not.toContain('changed');
+  const changedCalls = await callsOf(changing.core, changing.owner.session);
+  expect(changedCalls).toHaveLength(1);
+  const changedRows = await listed(changing.core, changing.owner.session, changedCalls[0]!.id);
+  expect(changedRows).toHaveLength(2);
+  const allowedAfterChange = changedRows.filter(
+    ({ result }: { result: string }) => result === 'allow'
+  );
+  const deniedAfterChange = changedRows.filter(
+    ({ result }: { result: string }) => result === 'deny'
+  );
+  onlyAllow(allowedAfterChange, changing.owner.userId);
+  expect(deniedAfterChange).toMatchObject([
+    {
+      result: 'deny',
+      reasonCode: 'tool_unavailable',
+      subjectSummary: { responsibleUserId: changing.owner.userId },
+    },
+  ]);
+  expect(deniedAfterChange[0]?.policySnapshotId).toEqual(expect.any(String));
+  expect(deniedAfterChange[0]?.policySnapshotId).not.toBe('unknown');
+  expect(deniedAfterChange[0]?.policySnapshotId).not.toBe(allowedAfterChange[0]?.policySnapshotId);
+  await stopCores();
 });
 
 it('shows a call that Policy refuses as declined, and one that waits for a person only as its request', async () => {
@@ -667,6 +875,167 @@ it('refuses a grant when the complete change is too long to be shown, and lets i
   await upstream.setCatalogDescription('Short again.', false);
 });
 
+it('mediation.md: a required gate that an administrator saved stops the Worker Tool call', async () => {
+  const { core, worker } = await running();
+  const { administrator, owner, workspaceId } = seed.team;
+  const scope = {
+    subjects: [{ kind: 'human' as const, id: owner.userId }],
+    actions: ['tool.use'],
+    resources: [{ kind: 'mcp-tool' as const, workspaceId, serverId: SERVER, toolName: 'echo' }],
+  };
+  const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+    ...document,
+    statements: [
+      ...document.statements,
+      {
+        id: 'required-echo-gate',
+        kind: 'binding',
+        state: 'active',
+        operation: 'mcp.call-tool',
+        stage: 'decide',
+        mode: 'gate',
+        participant: {
+          kind: 'deterministic',
+          id: 'required-echo-gate',
+          version: policyDigest({ gate: 'required-echo-gate' }),
+        },
+        author: { kind: 'human', id: administrator.userId },
+        authority: { kind: 'human', userId: administrator.userId },
+        authoredAt: '2026-12-22T00:00:00.000Z',
+        scope,
+        inputDisclosure: scope,
+        order: 0,
+        timeoutMs: 1_000,
+        failure: 'error',
+        circuit: { failures: 2, recoveryAfterMs: 1_000 },
+        lifetime: {
+          anchor: { owner: { kind: 'workspace', workspaceId }, kind: 'workspace', id: workspaceId },
+        },
+      },
+    ],
+  }));
+  ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+  received.length = 0;
+  expect(await call(worker, 'gated', 'gated-once')).toMatchObject({ isError: true });
+  expect(received).toEqual([]);
+  const { capabilityCalls } = ok(await core.call('usage.read', { workspaceId }, owner.session));
+  const gated = capabilityCalls.find(
+    ({ operation }: { operation: string }) => operation === 'tools/call'
+  );
+  const { permissionDecisions } = ok(
+    await core.call('permission.workspace-list', { workspaceId }, owner.session)
+  );
+  const rows = permissionDecisions.filter(
+    (decision: { action: string; contextSummary: { capabilityCallId?: string } | null }) =>
+      decision.action === 'tool.use' && decision.contextSummary?.capabilityCallId === gated.id
+  );
+  expect(rows.length).toBeGreaterThan(0);
+  expect(rows.every((decision: { result: string }) => decision.result !== 'allow')).toBe(true);
+  await stopCores();
+});
+
+it('records the Policy revision that refused a gate saved while the Tool list was read', async () => {
+  const changing = await running();
+  const { administrator, owner, workspaceId } = seed.team;
+  const scope = {
+    subjects: [{ kind: 'human' as const, id: owner.userId }],
+    actions: ['tool.use'],
+    resources: [{ kind: 'mcp-tool' as const, workspaceId, serverId: SERVER, toolName: 'echo' }],
+  };
+  whenListing = async () => {
+    whenListing = undefined;
+    const proposal = await proposePolicy(changing.core, provider, administrator, (document) => ({
+      ...document,
+      statements: [
+        ...document.statements,
+        {
+          id: 'required-echo-gate',
+          kind: 'binding',
+          state: 'active',
+          operation: 'mcp.call-tool',
+          stage: 'decide',
+          mode: 'gate',
+          participant: {
+            kind: 'deterministic',
+            id: 'required-echo-gate',
+            version: policyDigest({ gate: 'required-echo-gate' }),
+          },
+          author: { kind: 'human', id: administrator.userId },
+          authority: { kind: 'human', userId: administrator.userId },
+          authoredAt: '2026-12-22T00:00:00.000Z',
+          scope,
+          inputDisclosure: scope,
+          order: 0,
+          timeoutMs: 1_000,
+          failure: 'error',
+          circuit: { failures: 2, recoveryAfterMs: 1_000 },
+          lifetime: {
+            anchor: {
+              owner: { kind: 'workspace', workspaceId },
+              kind: 'workspace',
+              id: workspaceId,
+            },
+          },
+        },
+      ],
+    }));
+    ok(
+      await changing.core.call(
+        'administration.configuration-apply',
+        proposal,
+        administrator.session
+      )
+    );
+  };
+  received.length = 0;
+  expect(await call(changing.worker, 'gated-later', 'gate-during-list')).toMatchObject({
+    isError: true,
+  });
+  whenListing = undefined;
+  expect(received).toEqual([]);
+  const { capabilityCalls } = ok(
+    await changing.core.call('usage.read', { workspaceId }, owner.session)
+  );
+  const gated = capabilityCalls.find(
+    ({ operation }: { operation: string }) => operation === 'tools/call'
+  );
+  const { permissionDecisions } = ok(
+    await changing.core.call('permission.workspace-list', { workspaceId }, owner.session)
+  );
+  const rows = permissionDecisions.filter(
+    (decision: { action: string; contextSummary: { capabilityCallId?: string } | null }) =>
+      decision.action === 'tool.use' && decision.contextSummary?.capabilityCallId === gated.id
+  );
+  const allowed = rows.filter(({ result }: { result: string }) => result === 'allow');
+  const deciding = rows.find(
+    ({ enforcementPoint }: { enforcementPoint: string }) =>
+      enforcementPoint === 'mcp.call-tool@decide'
+  );
+  const later = rows.find(
+    ({ result, enforcementPoint }: { result: string; enforcementPoint: string }) =>
+      result === 'deny' && enforcementPoint === 'worker.tool-call'
+  );
+  expect(allowed).toHaveLength(1);
+  expect(deciding?.policySnapshotId).toEqual(expect.any(String));
+  expect(deciding?.policySnapshotId).not.toBe('unknown');
+  expect(later?.policySnapshotId).toBe(deciding?.policySnapshotId);
+  expect(later?.policySnapshotId).not.toBe(allowed[0]?.policySnapshotId);
+  await stopCores();
+});
+
+it('stops a running Worker from using a server that an administrator changed', async () => {
+  const { core, worker } = await running();
+  received.length = 0;
+  expect(await call(worker, 'before')).toMatchObject({ content: [{ text: 'before' }] });
+  await bind(core, { timeoutMs: 9_000 });
+  expect(await call(worker, 'after')).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'mcp-server-unavailable' },
+  });
+  expect(received).toEqual(['before']);
+  await stopCores();
+});
+
 it('stops a running Worker from using a server that an administrator turned off, and starts no other', async () => {
   const { core, host, task, worker, calls } = await running();
   await bind(core, { enabled: false });
@@ -739,4 +1108,71 @@ it('A-VLT-13: withdraws the credential of a Workspace server without a stop of t
   expect(received).toEqual(['before']);
   accepted(await worker.finish());
   expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+});
+
+it('stops a running Worker from using a Workspace server that an administrator changed', async () => {
+  const own = await seedWorkers(provider);
+  const { dataRoot, workspaceId, administrator } = own.team;
+  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
+  const text = await readFile(agent, 'utf8');
+  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
+  const setup = await startCore({ dataRoot, mode: 'server', identified: true });
+  const operator = await openOperator(setup, administrator);
+  const { revision } = await registerTool(
+    setup,
+    operator,
+    { kind: 'workspace', workspaceId },
+    upstream.url
+  );
+  const secret = { workspaceId, secretKind: 'tool-server', material: SECRET };
+  const { referenceId } = ok(await setup.call('vault.secret-create', secret, operator));
+  const { grantId } = ok(
+    await setup.call('vault.grant-create', { workspaceId, referenceId }, operator)
+  );
+  const { items } = ok(await setup.call('catalog.mcp-list', { workspaceId }, operator));
+  const binding = {
+    workspaceId,
+    mcpId: SERVER,
+    expectedRevision: revision,
+    bindingRevision: items.find(({ id }: { id: string }) => id === SERVER).bindingRevision,
+    allowedTools: ['echo'],
+    enabled: true,
+    schemaPolicy: 'tracking',
+    timeoutMs: 10_000,
+    credentialBindings: [
+      {
+        slot: 'token',
+        vaultGrantId: grantId,
+        presentation: 'bearer',
+        sink: { kind: 'header', name: 'Authorization' },
+      },
+    ],
+  };
+  ok(await setup.call('catalog.mcp-binding', binding, operator));
+  await setup.stop();
+
+  const { core, worker } = await running(own);
+  received.length = 0;
+  expect(await call(worker, 'before')).toMatchObject({ content: [{ text: 'before' }] });
+  const later = await openOperator(core, administrator);
+  const catalog = ok(await core.call('catalog.read', { workspaceId }, later));
+  const current = catalog.mcp.find(({ id }: { id: string }) => id === SERVER);
+  ok(
+    await core.call(
+      'catalog.mcp-binding',
+      {
+        ...binding,
+        expectedRevision: catalog.revision,
+        bindingRevision: current.bindingRevision,
+        timeoutMs: 9_000,
+      },
+      later
+    )
+  );
+  expect(await call(worker, 'after')).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'mcp-server-unavailable' },
+  });
+  expect(received).toEqual(['before']);
+  await stopCores();
 });

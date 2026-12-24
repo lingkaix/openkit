@@ -10,6 +10,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { ArtifactMaterialProposalSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { createArtifactReview } from '../artifact-review-storage-operations.js';
 import {
@@ -84,6 +85,8 @@ const SubmitInput = z.strictObject({
   byteLength: z.number().int().nonnegative(),
   contentDigest: z.string(),
   payloadPath: z.string().min(1),
+  /** The revision of a Material that this file shall follow. Its Turn received exactly that one. */
+  materialProposal: ArtifactMaterialProposalSchema.nullable(),
 });
 const SubmittedInput = z.strictObject({
   ...workerTurnShape,
@@ -380,7 +383,7 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
       createArtifactReview(ctx.tx, input, {
         record: { artifact, version: { actor: turn.triggerActor, threadId, turnId } },
         agentId: input.agentId,
-        proposal: null,
+        proposal: input.materialProposal,
       });
       return null;
     },

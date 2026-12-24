@@ -2,9 +2,9 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { type Core, disposeCores, ok } from '../test-support/core-process.js';
+import { type Core, disposeCores, ok, stopCaseCores } from '../test-support/core-process.js';
 import { dispatchFor, openGoal, patient, planFirst } from '../test-support/goal-work.js';
 import {
   type ModelProvider,
@@ -20,6 +20,8 @@ import {
   WORKER_AGENT,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
+
+afterEach(stopCaseCores);
 
 /*
  * An administrator can choose a model that names the Threads of Tasks and Goals

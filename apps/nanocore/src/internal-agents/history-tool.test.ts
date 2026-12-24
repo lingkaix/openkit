@@ -4,7 +4,10 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { appendThreadMessage, openThread } from '../runtime/thread-commands.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import { createHistoryReader } from './history-tool.js';
 
 /*

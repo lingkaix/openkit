@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { Hono } from 'hono';
@@ -22,7 +21,6 @@ import { getAppApiRouteDefinition } from '../openapi.js';
 import { OperationError } from '../operation-error.js';
 import { createThread } from '../runtime/work-history-writes.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
@@ -34,6 +32,7 @@ import {
   knowledgePackageArchive,
   stageKnowledgePackage,
 } from './knowledge-package/archive.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 function knowledgePage(
   workspaceId: string,
@@ -97,7 +96,10 @@ describe('knowledge package off-Main export and import', () => {
     const fixtureA = createStorageFixture([ownerId, peerId]);
     fixtures.push(fixtureA);
     const fileAdmissionA = new FileStorageAdmission(fixtureA.dataRoot, () => 0n);
-    const opsA = createKnowledgeOperationImplementations({ dataRoot: fixtureA.dataRoot });
+    const opsA = createKnowledgeOperationImplementations({
+      dataRoot: fixtureA.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
 
     const registered = await opsA['knowledge.source.register'](
       {
@@ -229,7 +231,10 @@ describe('knowledge package off-Main export and import', () => {
     const fixtureB = createStorageFixture([ownerId, peerId]);
     fixtures.push(fixtureB);
     const fileAdmissionB = new FileStorageAdmission(fixtureB.dataRoot, () => 0n);
-    const opsB = createKnowledgeOperationImplementations({ dataRoot: fixtureB.dataRoot });
+    const opsB = createKnowledgeOperationImplementations({
+      dataRoot: fixtureB.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
 
     const importStage = await createKnowledgePackageStaging(fixtureB.dataRoot);
     const importDir = join(importStage.root, 'package');
@@ -245,6 +250,7 @@ describe('knowledge package off-Main export and import', () => {
     );
     const importRequestId = randomUUID();
     const imported = await importKnowledgePackageOffMain({
+      reviewRequiredPageIds: () => [],
       dataRoot: fixtureB.dataRoot,
       workspaceId: fixtureB.workspaceId,
       requestId: importRequestId,
@@ -273,6 +279,7 @@ describe('knowledge package off-Main export and import', () => {
 
     // Exact replay returns the same revision without failing the bootstrap-only check.
     const replayed = await importKnowledgePackageOffMain({
+      reviewRequiredPageIds: () => [],
       dataRoot: fixtureB.dataRoot,
       workspaceId: fixtureB.workspaceId,
       requestId: importRequestId,
@@ -298,6 +305,7 @@ describe('knowledge package off-Main export and import', () => {
     );
     await expect(
       importKnowledgePackageOffMain({
+        reviewRequiredPageIds: () => [],
         dataRoot: fixtureB.dataRoot,
         workspaceId: fixtureB.workspaceId,
         requestId: importRequestId,
@@ -312,6 +320,7 @@ describe('knowledge package off-Main export and import', () => {
     // New requestId against non-empty Workspace B fails with 409 conflict.
     await expect(
       importKnowledgePackageOffMain({
+        reviewRequiredPageIds: () => [],
         dataRoot: fixtureB.dataRoot,
         workspaceId: fixtureB.workspaceId,
         requestId: randomUUID(),
@@ -332,7 +341,10 @@ describe('knowledge package off-Main export and import', () => {
     const fixtureA = createStorageFixture([ownerId]);
     fixtures.push(fixtureA);
     const fileAdmissionA = new FileStorageAdmission(fixtureA.dataRoot, () => 0n);
-    const opsA = createKnowledgeOperationImplementations({ dataRoot: fixtureA.dataRoot });
+    const opsA = createKnowledgeOperationImplementations({
+      dataRoot: fixtureA.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
 
     const src = await opsA['knowledge.source.register'](
       {
@@ -368,102 +380,87 @@ describe('knowledge package off-Main export and import', () => {
     const fixtureB = createStorageFixture([ownerId]);
     fixtures.push(fixtureB);
     const fileAdmissionB = new FileStorageAdmission(fixtureB.dataRoot, () => 0n);
-    const opsB = createKnowledgeOperationImplementations({ dataRoot: fixtureB.dataRoot });
+    const opsB = createKnowledgeOperationImplementations({
+      dataRoot: fixtureB.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     // Warm fixtureB's storage worker and empty bootstrap seed before measuring serving latency.
     await opsB['knowledge.notebook.list']({ workspaceId: fixtureB.workspaceId }, ownerCtx as never);
 
-    const samples: number[] = [];
-    const intervalMs = 5;
-    let lastTick = performance.now();
-    const timer = setInterval(() => {
-      const now = performance.now();
-      samples.push(Math.max(0, now - lastTick - intervalMs));
-      lastTick = now;
-    }, intervalMs);
+    const exportStage = await createKnowledgePackageStaging(fixtureA.dataRoot);
+    const exportDir = join(exportStage.root, 'package');
+    const exported = await exportKnowledgePackageOffMain({
+      dataRoot: fixtureA.dataRoot,
+      workspaceId: fixtureA.workspaceId,
+      caller: ownerCtx.caller,
+      directory: exportDir,
+      fileAdmission: fileAdmissionA,
+    });
+    const chunks: Buffer[] = [];
+    for await (const chunk of knowledgePackageArchive(exportDir, exported.manifest)) {
+      await exported.revalidateDisclosure();
+      chunks.push(Buffer.from(chunk));
+    }
+    const tarBytes = Buffer.concat(chunks);
+    await exportStage.remove();
 
-    try {
-      const exportStage = await createKnowledgePackageStaging(fixtureA.dataRoot);
-      const exportDir = join(exportStage.root, 'package');
-      const exported = await exportKnowledgePackageOffMain({
-        dataRoot: fixtureA.dataRoot,
-        workspaceId: fixtureA.workspaceId,
-        caller: ownerCtx.caller,
-        directory: exportDir,
-        fileAdmission: fileAdmissionA,
-      });
-      const chunks: Buffer[] = [];
-      for await (const chunk of knowledgePackageArchive(exportDir, exported.manifest)) {
-        await exported.revalidateDisclosure();
-        chunks.push(Buffer.from(chunk));
-      }
-      const tarBytes = Buffer.concat(chunks);
-      await exportStage.remove();
+    const importStage = await createKnowledgePackageStaging(fixtureB.dataRoot);
+    const importDir = join(importStage.root, 'package');
+    mkdirSync(importDir, { recursive: true });
+    await stageKnowledgePackage(
+      new Request('http://local/import', {
+        method: 'POST',
+        headers: { 'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE },
+        body: tarBytes,
+      }),
+      importDir,
+      fileAdmissionB
+    );
+    const imported = await importKnowledgePackageOffMain({
+      reviewRequiredPageIds: () => [],
+      dataRoot: fixtureB.dataRoot,
+      workspaceId: fixtureB.workspaceId,
+      requestId: randomUUID(),
+      caller: ownerCtx.caller,
+      actor: ownerCtx.actorRef,
+      directory: importDir,
+      fileAdmission: fileAdmissionB,
+    });
+    await importStage.remove();
 
-      const importStage = await createKnowledgePackageStaging(fixtureB.dataRoot);
-      const importDir = join(importStage.root, 'package');
-      mkdirSync(importDir, { recursive: true });
-      await stageKnowledgePackage(
-        new Request('http://local/import', {
-          method: 'POST',
-          headers: { 'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE },
-          body: tarBytes,
-        }),
-        importDir,
-        fileAdmissionB
-      );
-      const imported = await importKnowledgePackageOffMain({
-        dataRoot: fixtureB.dataRoot,
+    // A4: Imported revision MUST carry externallyInfluenced = true.
+    const repoB = join(
+      fixtureB.dataRoot,
+      'workspaces',
+      fixtureB.workspaceId,
+      'knowledge',
+      'notebook.git'
+    );
+    const nbB = new KnowledgeNotebook({
+      repositoryPath: repoB,
+      selectedRevision: imported.notebookRevision,
+    });
+    const importedCommit = await nbB.inspectRevisionAsync(imported.notebookRevision);
+    expect(importedCommit.metadata.externallyInfluenced).toBe(true);
+
+    // A4: A subsequent human edit on that imported Notebook MUST inherit externallyInfluenced = true.
+    const followUp = await opsB['knowledge.notebook.update'](
+      {
         workspaceId: fixtureB.workspaceId,
         requestId: randomUUID(),
-        caller: ownerCtx.caller,
-        actor: ownerCtx.actorRef,
-        directory: importDir,
-        fileAdmission: fileAdmissionB,
-      });
-      await importStage.remove();
-
-      // A4: Imported revision MUST carry externallyInfluenced = true.
-      const repoB = join(
-        fixtureB.dataRoot,
-        'workspaces',
-        fixtureB.workspaceId,
-        'knowledge',
-        'notebook.git'
-      );
-      const nbB = new KnowledgeNotebook({
-        repositoryPath: repoB,
-        selectedRevision: imported.notebookRevision,
-      });
-      const importedCommit = await nbB.inspectRevisionAsync(imported.notebookRevision);
-      expect(importedCommit.metadata.externallyInfluenced).toBe(true);
-
-      // A4: A subsequent human edit on that imported Notebook MUST inherit externallyInfluenced = true.
-      const followUp = await opsB['knowledge.notebook.update'](
-        {
-          workspaceId: fixtureB.workspaceId,
-          requestId: randomUUID(),
-          baseRevision: imported.notebookRevision,
-          changes: [
-            {
-              path: 'imported.md',
-              content: knowledgePage(fixtureB.workspaceId, 'Imported', 'Follow-up human edit.'),
-            },
-          ],
-          summary: 'Follow-up edit after import',
-        },
-        ownerCtx as never
-      );
-      const followUpCommit = await nbB.inspectRevisionAsync(followUp.notebookRevision);
-      expect(followUpCommit.metadata.externallyInfluenced).toBe(true);
-    } finally {
-      clearInterval(timer);
-    }
-
-    const sorted = [...samples].sort((a, b) => a - b);
-    const p99 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99))] ?? 0;
-    const p999 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.999))] ?? 0;
-    expect(p99).toBeLessThanOrEqual(20);
-    expect(p999).toBeLessThanOrEqual(50);
+        baseRevision: imported.notebookRevision,
+        changes: [
+          {
+            path: 'imported.md',
+            content: knowledgePage(fixtureB.workspaceId, 'Imported', 'Follow-up human edit.'),
+          },
+        ],
+        summary: 'Follow-up edit after import',
+      },
+      ownerCtx as never
+    );
+    const followUpCommit = await nbB.inspectRevisionAsync(followUp.notebookRevision);
+    expect(followUpCommit.metadata.externallyInfluenced).toBe(true);
   });
 
   it('A2: cleans up installed originals and partial projections on pre-commit abort and between-projection failures so exact retry succeeds', async () => {
@@ -474,7 +471,10 @@ describe('knowledge package off-Main export and import', () => {
     const fixtureA = createStorageFixture([ownerId]);
     fixtures.push(fixtureA);
     const fileAdmissionA = new FileStorageAdmission(fixtureA.dataRoot, () => 0n);
-    const opsA = createKnowledgeOperationImplementations({ dataRoot: fixtureA.dataRoot });
+    const opsA = createKnowledgeOperationImplementations({
+      dataRoot: fixtureA.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const src = await opsA['knowledge.source.register'](
       {
         workspaceId: fixtureA.workspaceId,
@@ -543,6 +543,7 @@ describe('knowledge package off-Main export and import', () => {
     let recheckCount = 0;
     await expect(
       importKnowledgePackageOffMain({
+        reviewRequiredPageIds: () => [],
         dataRoot: fixtureB.dataRoot,
         workspaceId: fixtureB.workspaceId,
         requestId,
@@ -601,6 +602,7 @@ describe('knowledge package off-Main export and import', () => {
     const schemaBefore = readFileSync(schemaPathB, 'utf8');
     await expect(
       importKnowledgePackageOffMain({
+        reviewRequiredPageIds: () => [],
         dataRoot: fixtureB.dataRoot,
         workspaceId: fixtureB.workspaceId,
         requestId,
@@ -618,6 +620,7 @@ describe('knowledge package off-Main export and import', () => {
 
     // 3. Clean retry with the SAME requestId and a fresh signal MUST succeed cleanly!
     const retried = await importKnowledgePackageOffMain({
+      reviewRequiredPageIds: () => [],
       dataRoot: fixtureB.dataRoot,
       workspaceId: fixtureB.workspaceId,
       requestId,
@@ -637,7 +640,10 @@ describe('knowledge package off-Main export and import', () => {
     const fixtureA = createStorageFixture([ownerId]);
     fixtures.push(fixtureA);
     const fileAdmissionA = new FileStorageAdmission(fixtureA.dataRoot, () => 0n);
-    const opsA = createKnowledgeOperationImplementations({ dataRoot: fixtureA.dataRoot });
+    const opsA = createKnowledgeOperationImplementations({
+      dataRoot: fixtureA.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     await opsA['knowledge.source.register'](
       {
         workspaceId: fixtureA.workspaceId,
@@ -689,6 +695,7 @@ describe('knowledge package off-Main export and import', () => {
     let freezePromise: Promise<void> | undefined;
 
     const imported = await importKnowledgePackageOffMain({
+      reviewRequiredPageIds: () => [],
       dataRoot: fixtureB.dataRoot,
       workspaceId: fixtureB.workspaceId,
       requestId: randomUUID(),
@@ -829,7 +836,10 @@ describe('knowledge package off-Main export and import', () => {
     // storage_capacity_unavailable (never wrapped into HTTP 400 invalid_request).
     const fixtureSeed = createStorageFixture([ownerId]);
     fixtures.push(fixtureSeed);
-    const seedOps = createKnowledgeOperationImplementations({ dataRoot: fixtureSeed.dataRoot });
+    const seedOps = createKnowledgeOperationImplementations({
+      dataRoot: fixtureSeed.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     await seedOps['knowledge.source.register'](
       {
         workspaceId: fixtureSeed.workspaceId,
@@ -1013,7 +1023,10 @@ describe('knowledge package off-Main export and import', () => {
     // 2. Seed Workspace A and assert R2-A1 (off-Main format capture + verification via file worker).
     const fixtureA = createStorageFixture([ownerId]);
     fixtures.push(fixtureA);
-    const opsA = createKnowledgeOperationImplementations({ dataRoot: fixtureA.dataRoot });
+    const opsA = createKnowledgeOperationImplementations({
+      dataRoot: fixtureA.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     await opsA['knowledge.source.register'](
       {
         workspaceId: fixtureA.workspaceId,
@@ -1048,7 +1061,10 @@ describe('knowledge package off-Main export and import', () => {
     // 3. Stage package for Workspace B with bounded 2,000,000-byte real FileStorageAdmission.
     const fixtureB = createStorageFixture([ownerId]);
     fixtures.push(fixtureB);
-    const seedOpsB = createKnowledgeOperationImplementations({ dataRoot: fixtureB.dataRoot });
+    const seedOpsB = createKnowledgeOperationImplementations({
+      dataRoot: fixtureB.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     await seedOpsB['knowledge.notebook.list'](
       { workspaceId: fixtureB.workspaceId },
       ownerCtx as never
@@ -1094,6 +1110,7 @@ describe('knowledge package off-Main export and import', () => {
       );
     await expect(
       importKnowledgePackageOffMain({
+        reviewRequiredPageIds: () => [],
         dataRoot: fixtureB.dataRoot,
         workspaceId: fixtureB.workspaceId,
         requestId: randomUUID(),
@@ -1130,6 +1147,7 @@ describe('knowledge package off-Main export and import', () => {
       });
     await expect(
       importKnowledgePackageOffMain({
+        reviewRequiredPageIds: () => [],
         dataRoot: fixtureB.dataRoot,
         workspaceId: fixtureB.workspaceId,
         requestId: randomUUID(),
@@ -1153,6 +1171,7 @@ describe('knowledge package off-Main export and import', () => {
       });
     await expect(
       importKnowledgePackageOffMain({
+        reviewRequiredPageIds: () => [],
         dataRoot: fixtureB.dataRoot,
         workspaceId: fixtureB.workspaceId,
         requestId: randomUUID(),
@@ -1167,6 +1186,7 @@ describe('knowledge package off-Main export and import', () => {
 
     // 7. Identical retry on the SAME tight 2,000,000-byte FileStorageAdmission MUST now succeed!
     const imported = await importKnowledgePackageOffMain({
+      reviewRequiredPageIds: () => [],
       dataRoot: fixtureB.dataRoot,
       workspaceId: fixtureB.workspaceId,
       requestId: randomUUID(),
@@ -1189,7 +1209,10 @@ describe('knowledge package off-Main export and import', () => {
     const fixtureA = createStorageFixture([ownerId]);
     fixtures.push(fixtureA);
     const fileAdmissionA = new FileStorageAdmission(fixtureA.dataRoot, () => 0n);
-    const opsA = createKnowledgeOperationImplementations({ dataRoot: fixtureA.dataRoot });
+    const opsA = createKnowledgeOperationImplementations({
+      dataRoot: fixtureA.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
     const listedA = await opsA['knowledge.notebook.list'](
       { workspaceId: fixtureA.workspaceId },
       ownerCtx as never

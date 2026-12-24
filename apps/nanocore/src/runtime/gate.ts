@@ -48,6 +48,7 @@ import {
 import { applyGoalDecision, goalDecisionEffects, goalIntentOf } from './goal-decisions.js';
 import type { HistoryWriter } from './history-events.js';
 import { putItem } from './history-items.js';
+import { decodeStoredTurnRow } from './history-records.js';
 import { endTurn, endTurnEffects, isEndedTurn } from './history-turns.js';
 import { PendingRequestCommandError } from './pending-request-error.js';
 import { acceptReviewedDefinition, definitionReviewOf } from './tool-definition-review.js';
@@ -736,26 +737,9 @@ function loadLiveParentTurn(
   return { thread, turn };
 }
 
-function parseTurnRecord(turn: StoredTurnRow): Record<string, unknown> {
-  try {
-    const parsed = JSON.parse(turn.record_json) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return { ...(parsed as Record<string, unknown>) };
-    }
-  } catch {
-    // Fall through to fail-closed refusal.
-  }
-  throw new StorageOperationRefusalError('recovery_required', {
-    owner: 'History',
-    check: 'turn-record-json',
-    stage: 'execute',
-  });
-}
-
 function isOwningWaitingGateOnTurn(turn: StoredTurnRow, gateRequestId: string): boolean {
   if (turn.status !== 'Waiting') return false;
-  const record = parseTurnRecord(turn);
-  return record.waitingGateId === gateRequestId;
+  return decodeStoredTurnRow(turn).record.waitingGateId === gateRequestId;
 }
 
 function hasOpenItemOnTurn(tx: StorageReadTx, turnId: string): boolean {
@@ -798,7 +782,7 @@ function parseIsoMs(iso: string | null | undefined): number | null {
 function resolveClampedExpiresAt(
   nowIso: string,
   requestedExpiresAt: string | undefined,
-  turnRecordJson: string
+  turn: StoredTurnRow
 ): string {
   const nowMs = parseIsoMs(nowIso);
   if (nowMs === null) {
@@ -817,22 +801,18 @@ function resolveClampedExpiresAt(
       stage: 'execute',
     });
   }
-  try {
-    const turnRecord = JSON.parse(turnRecordJson) as Record<string, unknown>;
-    const turnDeadlineMs =
-      typeof turnRecord.deadlineAt === 'string' ? parseIsoMs(turnRecord.deadlineAt) : null;
-    if (turnDeadlineMs !== null) {
-      if (turnDeadlineMs <= nowMs) {
-        throw new StorageOperationRefusalError('pending_request_expired', {
-          owner: 'History',
-          check: 'turn-deadline',
-          stage: 'execute',
-        });
-      }
-      targetMs = Math.min(targetMs, turnDeadlineMs);
+  const turnRecord = decodeStoredTurnRow(turn).record;
+  const turnDeadlineMs =
+    typeof turnRecord.deadlineAt === 'string' ? parseIsoMs(turnRecord.deadlineAt) : null;
+  if (turnDeadlineMs !== null) {
+    if (turnDeadlineMs <= nowMs) {
+      throw new StorageOperationRefusalError('pending_request_expired', {
+        owner: 'History',
+        check: 'turn-deadline',
+        stage: 'execute',
+      });
     }
-  } catch (error) {
-    if (error instanceof StorageOperationRefusalError) throw error;
+    targetMs = Math.min(targetMs, turnDeadlineMs);
   }
   return new Date(targetMs).toISOString();
 }
@@ -1355,7 +1335,7 @@ function transitionOwningTurnT5(
         input.threadId,
         currentTurn.id
       );
-      const record = parseTurnRecord(currentTurn);
+      const record = decodeStoredTurnRow(currentTurn).record;
       if (record.waitingGateId !== input.gateRequestId) {
         throw new StorageOperationRefusalError('pending_request_parent_invalid', {
           owner: 'History',
@@ -1571,7 +1551,7 @@ export function createGateInTx(ctx: StorageWriteContext, input: CreateGateInput)
       check: 'thread-open-requests',
       stage: 'execute',
     });
-  const expiresAt = resolveClampedExpiresAt(now, input.expiresAt, turn.record_json);
+  const expiresAt = resolveClampedExpiresAt(now, input.expiresAt, turn);
   const responsibleMembershipRevision = readActiveWorkspaceMemberRevision(
     ctx.readTx,
     input.workspaceId,
@@ -1699,7 +1679,7 @@ export function createGateInTx(ctx: StorageWriteContext, input: CreateGateInput)
               stage: 'apply',
             });
           }
-          const nextRecord = parseTurnRecord(currentTurn);
+          const nextRecord = { ...decodeStoredTurnRow(currentTurn).record };
           const nowMs = parseIsoMs(now);
           const deadlineMs =
             typeof nextRecord.deadlineAt === 'string' ? parseIsoMs(nextRecord.deadlineAt) : null;

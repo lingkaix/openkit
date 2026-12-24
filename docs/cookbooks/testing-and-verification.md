@@ -9,7 +9,6 @@ This guide does not own binding verification rules (`AGENTS.md` section V), orac
 Run the narrowest check that decides your change before running broader composites (V-7). Use bare `pnpm` commands with the pinned toolchain already on `PATH` (TC-2); never prefix commands with `mise exec --`.
 
 ```bash
-pnpm --filter @openkit/nanocore exec vitest run src/storage/core-write-unknown-readback.test.ts
 pnpm --filter @openkit/worker-shim exec vitest run src/adapters/codex-fault.test.ts --maxWorkers=1
 pnpm run check:repo
 ```

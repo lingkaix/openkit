@@ -10,6 +10,7 @@ import { WorkspaceDashboardResponseSchema } from './dashboard.js';
 import type { OperationDefinition } from './operation-contract.js';
 import {
   ListAuthorizedWorkspacesResponseSchema,
+  RemainingBackupIdsSchema,
   WorkspaceReadResponseSchema,
 } from './workspace-sharing.js';
 
@@ -86,7 +87,10 @@ export const WORKSPACE_OPERATION_DEFINITIONS = {
   },
   'workspace.archive': {
     ...lifecycleCommand,
-    outputSchema: lifecycleCommand.outputSchema.extend({ deletionPending: z.boolean().optional() }),
+    outputSchema: lifecycleCommand.outputSchema.extend({
+      deletionPending: z.boolean().optional(),
+      remainingBackupIds: RemainingBackupIdsSchema,
+    }),
     description: 'Close Workspace admission and drain it. Optionally delete it after archive.',
     inputSchema: z.strictObject({ ...workspaceSelector, deleteAfter: z.boolean().optional() }),
   },

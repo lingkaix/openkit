@@ -13,6 +13,7 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
+import { applyDelegatedConfiguration } from '../config/configuration-apply.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import {
@@ -140,6 +141,22 @@ export function createAdministrationConversation(
           runtimeConfigManager: runtimeConfig,
           readRuntimeConfigStatus: () => runtimeConfig.status(),
         }).asyncView(),
+        readTurn: (failed) =>
+          invoke('turn.read', failed, { kind: 'public', actor, signal: run.signal }),
+        dispatch: (candidate) =>
+          applyDelegatedConfiguration(
+            services,
+            candidate,
+            {
+              actor,
+              actorRef: message.actorRef,
+              authentication: message.authentication ?? undefined,
+              caller: history.caller,
+              workspaceId: history.owner.workspaceId,
+              signal: run.signal,
+            },
+            { threadId: turn.threadId, turnId: turn.id }
+          ),
         publish: async (body) => {
           const { id, contentDigest } = await outputArtifact(
             { ...history, caller: CORE_CALLER, signal: run.signal },

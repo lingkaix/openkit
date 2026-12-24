@@ -17,10 +17,10 @@ import {
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createThread } from '../runtime/work-history-writes.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const tempRoots: string[] = [];
 const fixtures: StorageFixture[] = [];
@@ -371,6 +371,9 @@ describe('Serving configuration file operations execute off Main via the shared 
         contentDigest: `sha256:${'a'.repeat(64)}`,
         ...(body ? {} : {}),
       }),
+      // This case asks for no repair of a Git read, so neither is reached.
+      readTurn: () => Promise.reject(new Error('No Turn is read here.')),
+      dispatch: () => Promise.reject(new Error('Nothing is applied here.')),
     });
 
     const readRes = await readTool.execute({

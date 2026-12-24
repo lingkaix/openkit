@@ -3,6 +3,7 @@ import { deriveEntityId } from '@openkit/protocol';
 import type { z } from 'zod';
 import { artifactReference, requireArtifactVersion } from '../artifact-storage-operations.js';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
+import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
 import {
   defineOwnerStorageOperations,
   type ReceiptDescriptor,
@@ -10,18 +11,22 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
+import { isOpenGoal } from '../storage/lifecycle-bindings-agents.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import {
   StoredCaptureCoverageV1Schema,
   StoredTurnPayloadV1Shape,
 } from '../storage/retained-work-metadata-v1.js';
+import { mayPassOn } from '../storage/storage-caller.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
+import type { DamagedTurn } from '../storage/turn-record.js';
 import {
   conversationMessageId,
   hasAssistantAnswer,
   isAnsweredByCore,
   isCoordinatorTurn,
 } from './core-run-turns.js';
+import { visibleGoal } from './goal-owner.js';
 import { putItems } from './history-items.js';
 import {
   authorizeHistoryCaller,
@@ -30,11 +35,12 @@ import {
   parseHistoryRequest,
 } from './history-operations.js';
 import {
+  listThreadTurnRows,
   listTurnRowsBefore,
-  listUnfinishedTurnRows,
   readActiveTurnRow,
   readThreadRow,
   readTurnRow,
+  readUnfinishedTurns,
   type ThreadRow,
   type TurnMetadata,
 } from './history-records.js';
@@ -79,13 +85,20 @@ export interface SubmitConversationInput extends ThreadCommandRequest, Conversat
   readonly threadId: string | null;
   /** Name of the Thread, if one opens. */
   readonly name: string;
-  readonly agentId: string;
+  /** Who answers, or null when no Agent does: the Turn only shows what became of the message. */
+  readonly agentId: string | null;
   readonly captureCoverage: CaptureCoverage;
 }
 
 export interface ArtifactSelection {
   readonly artifactId: string;
   readonly artifactVersion: number;
+}
+
+/** Turns that Core runs itself and that have not ended, and those of which nobody can read the record. */
+export interface UnfinishedCoreTurns {
+  readonly turns: readonly TurnMetadata[];
+  readonly damaged: readonly DamagedTurn[];
 }
 
 interface ReadPlaceInput extends HistoryRequest {
@@ -100,6 +113,8 @@ export interface ConversationPlace {
   readonly activeTurn: TurnMetadata | null;
   /** The last Turn of a Worker. Its Agent is the Worker of this Thread. */
   readonly workerTurn: TurnMetadata | null;
+  /** The open Goal that this Thread belongs to. */
+  readonly goal: { readonly goalId: string; readonly intentRevision: number } | null;
 }
 
 /** What identifies one message, wherever it is asked for. */
@@ -214,7 +229,11 @@ function conversationThread(tx: StorageReadTx, input: SubmitConversationInput): 
   }
   if (entryPath !== input.entryPath) return refuse('invalid_request', 'thread-entry-path');
   // Nobody opens a shared conversation with the Assistant. One that exists can continue.
-  if (visibility === 'workspace' && !hasAssistantAnswer(tx, row.thread.id))
+  if (
+    input.agentId === QUICK_CHAT_AGENT_ID &&
+    visibility === 'workspace' &&
+    !hasAssistantAnswer(tx, listThreadTurnRows(tx, input.owner, row.thread.id))
+  )
     return refuse('invalid_request', 'private-conversation');
   return row;
 }
@@ -250,6 +269,25 @@ export function selectedArtifacts(
     ({ artifactId, artifactVersion }) =>
       requireArtifactVersion(tx, request, artifactId, artifactVersion).artifact
   );
+}
+
+/**
+ * Refuses an Artifact that more people could read after it went to this Thread (`A-POL-53`). Only its
+ * own person reads a private conversation, so everything that they can select may go there.
+ */
+export function requireSharable(
+  tx: StorageReadTx,
+  { owner, caller }: ThreadCommandRequest,
+  artifacts: ReturnType<typeof selectedArtifacts>,
+  receiver: Thread
+): void {
+  if (receiver.visibility === 'private') return;
+  for (const { origin } of artifacts) {
+    if (origin.kind !== 'turn-output') continue;
+    const source = readThreadRow(tx, owner, origin.threadId)?.thread;
+    if (!source || !mayPassOn(source, receiver, caller))
+      refuse('private_artifact', 'artifact-thread');
+  }
 }
 
 /** What names a message that a person sent without words: the first thing that it carries. */
@@ -308,7 +346,10 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
         entryPath: text(payload, 'entryPath') as Thread['entryPath'],
         threadId: threadId == null ? null : text(payload, 'threadId'),
         name: text(payload, 'name'),
-        agentId: text(payload, 'agentId'),
+        agentId:
+          (payload as Partial<SubmitConversationInput>).agentId === null
+            ? null
+            : text(payload, 'agentId'),
         captureCoverage: coverage.data,
       };
     },
@@ -321,7 +362,8 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
       project: (tx: StorageReadTx, input: SubmitConversationInput) => {
         conversationThread(tx, input);
         const row = readTurnRow(tx, input.owner, conversationTurnId(input));
-        return row ? row.turn : refuse('not_found', 'turn');
+        // A receipt names this Turn. A missing row is lost evidence, not an unknown Turn.
+        return row ? row.turn : refuse('recovery_required', 'turn-receipt');
       },
     },
     receipt: {
@@ -370,7 +412,9 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
       }
       const turnId = conversationTurnId(input);
       const artifacts = selectedArtifacts(ctx.tx, input);
-      createTurn(writer, conversationThread(ctx.tx, input), {
+      const row = conversationThread(ctx.tx, input);
+      requireSharable(ctx.tx, input, artifacts, row.thread);
+      createTurn(writer, row, {
         turn: {
           id: turnId,
           owner,
@@ -416,12 +460,21 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
     }),
     validateOutput: (value: unknown) => value as ConversationPlace,
     handler: ({ tx }: StorageReadContext, input: ReadPlaceInput): ConversationPlace => {
+      const { owner, caller } = input;
       const { thread } = visibleThread(tx, input, input.threadId);
+      const goal =
+        owner.kind === 'workspace'
+          ? visibleGoal(tx, { workspaceId: owner.workspaceId, threadId: thread.id }, caller)
+          : null;
       return {
         thread,
-        assistantAnswered: hasAssistantAnswer(tx, thread.id),
-        activeTurn: readActiveTurnRow(tx, input.owner, thread.id)?.turn ?? null,
-        workerTurn: lastWorkerTurn(tx, input.owner, thread.id),
+        assistantAnswered: hasAssistantAnswer(tx, listThreadTurnRows(tx, owner, thread.id)),
+        activeTurn: readActiveTurnRow(tx, owner, thread.id)?.turn ?? null,
+        workerTurn: lastWorkerTurn(tx, owner, thread.id),
+        goal:
+          goal && isOpenGoal(goal)
+            ? { goalId: goal.goal.goalId, intentRevision: goal.goal.intentRevision }
+            : null,
       };
     },
   },
@@ -436,10 +489,14 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
         ? { allowed: true as const, grant: caller }
         : { allowed: false as const, refusal: 'forbidden' as const },
     validateInput: (payload: unknown) => parseHistoryRequest(payload),
-    validateOutput: (value: unknown) => value as readonly TurnMetadata[],
-    handler: (ctx: StorageReadContext, { owner }: HistoryRequest): readonly TurnMetadata[] =>
-      listUnfinishedTurnRows(ctx.tx, owner)
-        .filter(({ turn: { id } }) => isAnsweredByCore(ctx.tx, id) || isCoordinatorTurn(ctx.tx, id))
-        .map((row) => row.turn),
+    validateOutput: (value: unknown) => value as UnfinishedCoreTurns,
+    handler: (ctx: StorageReadContext, { owner }: HistoryRequest): UnfinishedCoreTurns => {
+      const { turns, damaged } = readUnfinishedTurns(
+        ctx.tx,
+        owner,
+        (id) => isAnsweredByCore(ctx.tx, id) || isCoordinatorTurn(ctx.tx, id)
+      );
+      return { turns: turns.map(({ turn }) => turn), damaged };
+    },
   },
 });

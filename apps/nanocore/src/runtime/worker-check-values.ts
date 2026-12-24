@@ -7,6 +7,7 @@ import {
   readSandboxCaptureStateOffMain,
   recordLoopbackDigestsOffMain,
 } from '../storage/execution-turn-storage-ops.js';
+import { secretsForCredentialHelpers } from '../vault/credential-helper-use.js';
 import { allowsGrantUse } from '../vault/grant-use.js';
 import { VaultBackendError, vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import type { VaultGrantRecord } from '../vault/vault-grants.js';
@@ -16,8 +17,10 @@ import {
   getVaultReferenceOffMain,
   listVaultGrantsOffMain,
   listVaultInjectionPlansOffMain,
+  listVaultUseRecordsOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
+import { ASKED_AT_CORE } from './worker-secrets.js';
 import type { UncollectedWorker } from './workspace-snapshot-chain.js';
 
 /*
@@ -72,7 +75,8 @@ export async function keepWorkerCheckValues(
   received: {
     readonly capabilityLoopbackCredential: string;
     readonly inferenceLoopbackCredential: string;
-    readonly environment: Readonly<Record<string, string>>;
+    /** The values of its stored secrets, in its environment or in files. */
+    readonly secrets: readonly string[];
   },
   earlierSecrets: readonly string[]
 ): Promise<WorkerCheckValues> {
@@ -80,11 +84,22 @@ export async function keepWorkerCheckValues(
     digestOf(received.capabilityLoopbackCredential),
     digestOf(received.inferenceLoopbackCredential),
   ];
-  const secrets = [...Object.values(received.environment), ...earlierSecrets];
+  const secrets = [...received.secrets, ...earlierSecrets];
   const values = checkValues(secrets, digests);
   await recordLoopbackDigestsOffMain(dataRoot, { attemptId, packageSnapshotId, digests });
   return values;
 }
+
+/**
+ * Adds a value that this Worker gets while it works. Call it before the Worker gets the value.
+ *
+ * After a restart Core cannot have the replaced version again, so nothing of this Worker can be
+ * published then.
+ */
+export const withNewSecret = (
+  { runtimeEnv, loopbackDigests }: WorkerCheckValues,
+  secret: string
+): WorkerCheckValues => checkValues([...runtimeEnv, secret], loopbackDigests);
 
 type Reader = (
   worker: CheckedWorker,
@@ -156,7 +171,10 @@ interface GoneSecret {
   readonly canReturn: boolean;
 }
 
-/** Reads the environment secrets that these Workers got, in the versions that they got. */
+/** The ways in which the bytes of a secret are inside a Sandbox. */
+const INSIDE_SANDBOX: readonly string[] = ['runtime-env', 'runtime-file'];
+
+/** Reads the secrets that these Workers got into their Sandbox, in the versions that they got. */
 async function readSecrets(
   { dataRoot, vault }: Pick<CoreServices, 'dataRoot' | 'vault'>,
   workspaceId: string,
@@ -168,21 +186,29 @@ async function readSecrets(
     const plans = await listVaultInjectionPlansOffMain(dataRoot, { packageSnapshotId });
     if (plans.length > 0 && vault.backend().health().state !== 'available')
       throw new OperationError(...VAULT_CLOSED);
-    for (const { planId, grantId, injectionVisibility } of plans) {
-      if (injectionVisibility !== 'runtime-env') continue;
+    for (const plan of plans) {
+      const { planId, grantId, injectionVisibility } = plan;
+      // The SSH agent signs in Core, so its key was never in the Sandbox.
+      const isAsked =
+        injectionVisibility === 'runtime-token' &&
+        plan.backendCapabilityRequirement === ASKED_AT_CORE;
+      if (!isAsked && !INSIDE_SANDBOX.includes(injectionVisibility)) continue;
       const [original, supply] = await Promise.all([
         getVaultGrantOffMain(dataRoot, owner, grantId),
         getVaultPlanSupplyOffMain(dataRoot, planId),
       ]);
+      // A program got the version that was current when it asked, and mostly it asked more than once.
+      const versions = isAsked ? await versionsGiven(dataRoot, owner, planId) : [];
+      if (isAsked && versions.length === 0) continue;
       if (!original || !supply) return { gone: { grantId, referenceId: null, canReturn: false } };
       const { vaultReferenceId: referenceId } = original;
       const reference = await getVaultReferenceOffMain(dataRoot, owner, referenceId);
       if (reference?.status !== 'active')
         return { gone: { grantId, referenceId, canReturn: false } };
-      const grant = await currentGrant(dataRoot, owner, original, launchId);
+      const grant = await currentGrant(dataRoot, owner, original, launchId, injectionVisibility);
       if (!grant) return { gone: { grantId, referenceId, canReturn: true } };
       try {
-        const material = await createVaultUseAuditedBackend({
+        const opened = createVaultUseAuditedBackend({
           backend: vault.backend(),
           db: { dataRoot, scope: 'workspace', workspaceId },
           ownerScope: 'workspace',
@@ -191,8 +217,13 @@ async function readSecrets(
           grantId: grant.grantId,
           planId,
           launchId,
-        }).resolve({ referenceId, version: supply.materialVersion, reference });
-        secrets.push(vaultSecretMaterialToString(material));
+        });
+        for (const version of isAsked ? versions : [supply.materialVersion]) {
+          const material = vaultSecretMaterialToString(
+            await opened.resolve({ referenceId, version, reference })
+          );
+          secrets.push(...(isAsked ? secretsForCredentialHelpers(material) : [material]));
+        }
       } catch (cause) {
         if (!(cause instanceof VaultBackendError)) throw cause;
         if (['reference-not-found', 'reference-revoked', 'version-expired'].includes(cause.code))
@@ -204,6 +235,16 @@ async function readSecrets(
   return { secrets };
 }
 
+/** The versions of a secret that the programs of one Worker can have got. */
+async function versionsGiven(
+  dataRoot: string,
+  owner: { readonly ownerScope: 'workspace'; readonly workspaceId: string },
+  planId: string
+): Promise<readonly number[]> {
+  const uses = await listVaultUseRecordsOffMain(dataRoot, owner, { planId, outcome: 'succeeded' });
+  return [...new Set(uses.flatMap(({ materialVersion }) => materialVersion ?? []))];
+}
+
 /**
  * The grant under which Core may read the secret of an earlier Worker now: its own, or another one for
  * the same secret. An ended grant does not come back, so a person gives the secret back with a new one.
@@ -212,14 +253,15 @@ async function currentGrant(
   dataRoot: string,
   owner: { readonly ownerScope: 'workspace'; readonly workspaceId: string },
   original: VaultGrantRecord,
-  launchId: string
+  launchId: string,
+  injectionPath: string
 ): Promise<VaultGrantRecord | undefined> {
   const allows = (grant: VaultGrantRecord) =>
     allowsGrantUse(grant, {
       // Core wrote the plan only after it checked the Agent, so that name needs no second look here.
       agentId: original.targetAgentId ?? grant.targetAgentId ?? '',
       launchId,
-      injectionPath: 'runtime-env',
+      injectionPath,
       capabilityId: null,
     });
   if (allows(original)) return original;

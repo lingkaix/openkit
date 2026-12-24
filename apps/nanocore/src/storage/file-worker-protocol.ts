@@ -9,17 +9,15 @@ import type {
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
 import type { NotebookCommitMetadata } from '../knowledge/notebook.js';
+import type { NotebookComparison, NotebookIdentity } from '../knowledge/notebook-origins.js';
 import type {
   KnowledgeConformance,
   KnowledgeValidationError,
   OkfDocument,
 } from '../knowledge/okf.js';
-import type {
-  FileWorkerGatewaySupplyObservation,
-  GatewaySupplySubscriptionPairInput,
-} from '../llm/gateway-supply-worker-ops.js';
 import type { SubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
+import type { WorkSources } from '../runtime/source-lineage-read.js';
 import type { ReadTranscriptInput } from '../runtime/worker-transcript-reading.js';
 import type { VaultStep } from '../vault/vault-steps.js';
 import type { WorkspaceClosureCoreRecords } from '../workspace-deletion-evidence.js';
@@ -123,6 +121,30 @@ export type FileWorkerRequest =
       readonly kind: 'list-notebook-pages';
       readonly repoPath: string;
       readonly revision: string;
+      readonly identity: NotebookIdentity;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'list-notebook-page-origins';
+      readonly repoPath: string;
+      readonly revision: string;
+      readonly identity: NotebookIdentity;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-pinned-notebook-page';
+      readonly repoPath: string;
+      readonly revision: string;
+      readonly identity: NotebookIdentity;
+      readonly objectId: string;
+      readonly contentDigest: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-notebook-origins';
+      readonly repoPath: string;
+      readonly identity: NotebookIdentity;
+      readonly comparisons: readonly NotebookComparison[];
     }
   | {
       readonly id: number;
@@ -540,16 +562,6 @@ export type FileWorkerRequest =
       readonly id: number;
       readonly kind: 'subscription-account';
       readonly step: SubscriptionAccountStep;
-    }
-  | {
-      readonly id: number;
-      readonly kind: 'observe-gateway-supply';
-      readonly dataRoot: string;
-      readonly vaultStoreDir: string;
-      readonly vaultMasterKey: Uint8Array;
-      readonly vaultReferenceIds: readonly string[];
-      readonly subscriptionPairs: readonly GatewaySupplySubscriptionPairInput[];
-      readonly nowIso?: string | undefined;
     };
 
 /** Where one export of a Workspace is, whether or not it has its place yet. */
@@ -563,6 +575,15 @@ export interface FileWorkerWriteExportInput extends FileWorkerExportPlace {
   readonly createdAt: string;
   /** What only Core knows of the Workspace. */
   readonly workspace: { readonly lifecycleState: string; readonly ownerUserId: string };
+  /**
+   * When the Workspace copy was taken. A plan or a receipt from after this time waits for the
+   * next export. The grants are the grants in that copy.
+   */
+  readonly copiedAt: string;
+  /** Non-secret injection plans. The export writes the file even when this is empty. These lines authorize nothing. */
+  readonly vaultInjectionPlans?: readonly unknown[];
+  /** Non-secret injection receipts of those plans. The export writes the file even when this is empty. */
+  readonly vaultInjectionReceipts?: readonly unknown[];
 }
 
 /** Pre-flight byte forecast computed off-Main across the whole Workspace root before backup admission. */
@@ -716,12 +737,7 @@ export type DeletedWorkspace =
 /** It is gone when Core has recorded that nothing of it is left at its place. */
 export type FileWorkerDeletedWorkspace = DeletedWorkspace & { readonly isGone: boolean };
 
-export type {
-  FileWorkerGatewaySupplyObservation,
-  GatewaySupplySubscriptionPairInput,
-  RawWorkspaceConfigFiles,
-  SerializedAepSnapshotRecord,
-};
+export type { RawWorkspaceConfigFiles, SerializedAepSnapshotRecord };
 
 /** Result of off-Main Workspace export verification before archive streaming. */
 export interface FileWorkerWorkspaceExportVerifyResult {
@@ -749,7 +765,6 @@ export interface FileWorkerInstallPackageFilesResult {
 export interface FileWorkerKnowledgeSearchMatch {
   readonly id: string;
   readonly title: string;
-  readonly sourceRefs: readonly string[];
 }
 
 /** The validation of one notebook candidate, done inside the file worker. */
@@ -787,6 +802,18 @@ export interface FileWorkerStoredNotebook {
   readonly navigationIds: readonly string[];
 }
 
+/** The paths of one published revision and the work each page came from. The bytes stay in the worker. */
+export interface FileWorkerNotebookPageOrigin {
+  readonly path: string;
+  readonly origins: WorkSources;
+}
+
+/** One page whose stored digest matches a pin, or nothing when no revision of that page does. */
+export interface FileWorkerPinnedNotebookPage {
+  readonly content: string | null;
+  readonly origins: WorkSources | null;
+}
+
 /** One listed notebook page, parsed and hashed inside the file worker. */
 export interface FileWorkerNotebookListPage {
   readonly id: string;
@@ -794,7 +821,8 @@ export interface FileWorkerNotebookListPage {
   readonly content: string;
   readonly contentDigest: string;
   readonly updatedAt: string | null;
-  readonly parentId: string | null;
+  /** The work that the page came from. It decides who may see the page and is never shown. */
+  readonly origins: WorkSources;
 }
 
 export type FileWorkerErrorCode =

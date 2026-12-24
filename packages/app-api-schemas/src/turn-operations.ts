@@ -17,6 +17,11 @@ import { WorkerEnvironmentPreparationViewSchema } from './worker-environment.js'
 export const AppTurnReadProjectionSchema = z.intersection(
   StrictTurnReadProjectionSchema.extend({
     preparation: WorkerEnvironmentPreparationViewSchema.optional(),
+    /** The Worker is done, and Core repeats the write of its result until the storage takes it. */
+    resultStorage: z
+      .object({ state: z.literal('waiting'), endedAt: z.string().datetime() })
+      .strict()
+      .optional(),
   }),
   ProductTurnSchema
 );

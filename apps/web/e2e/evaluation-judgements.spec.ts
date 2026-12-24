@@ -14,9 +14,9 @@ test('applies an exact Material range and retains the original judgement after r
   page.on('pageerror', (error) => runtimeErrors.push(error.message));
   try {
     const workspace = (await client.operations['workspace.list']({})).items.find(
-      ({ workspace }) => workspace.kind === 'code'
+      ({ workspace }) => workspace.id === stack.demo?.workspaceId
     )?.workspace;
-    if (!workspace) throw new Error('The isolated stack has no code Workspace.');
+    if (!workspace) throw new Error('The isolated stack has no Demo Workspace.');
     const thread = await client.operations['thread.create']({
       workspaceId: workspace.id,
       name: 'Exact correction',

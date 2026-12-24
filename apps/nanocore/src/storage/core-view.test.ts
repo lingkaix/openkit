@@ -3,7 +3,6 @@ import { dirname } from 'node:path';
 import { MessageChannel } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   ANSWERS_NO_RECORD,
   createStorageOperationRegistry,
@@ -13,6 +12,7 @@ import {
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const probe = {

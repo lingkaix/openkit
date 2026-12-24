@@ -69,7 +69,7 @@ export const historySearchOperations = defineOwnerStorageOperations('History', {
                 octet_length(e.content_json) AS bytes
          FROM control_product_entries e JOIN control_turns t ON t.id = e.turn_id
          WHERE e.kind = 'item' AND e.is_current = 1 AND e.rowid > ?
-           AND json_extract(e.identity_json, '$.type') IN ('user-message', 'assistant-message')
+           AND json_extract(e.identity_json, '$.type') IN ('user-message', 'assistant-message', 'context-summary')
          ORDER BY e.rowid LIMIT ?`,
         input.after,
         PAGE.rows

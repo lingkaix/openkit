@@ -1,14 +1,18 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   type ApplyAdministrationConfigurationRequest,
   ApplyAdministrationConfigurationRequestSchema,
   type ApplyAdministrationConfigurationResponse,
   ApplyAdministrationConfigurationResponseSchema,
+  ApplyDelegatedAdministrationConfigurationRequestSchema,
   ConfigurationCandidateArtifactSchema,
 } from '@openkit/app-api-schemas';
-import { PolicyWriteOutcomeV1Schema } from '@openkit/protocol';
+import { type ActorRef, PolicyWriteOutcomeV1Schema } from '@openkit/protocol';
 import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
-import { openArtifactContent, readArtifact } from '../artifacts.js';
+import { configurationOutcomeArtifactId } from '../artifact-storage-operations.js';
+import { keepConfigurationOutcome, openArtifactContent, readArtifact } from '../artifacts.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
+import type { Actor } from '../auth/identity.js';
 import {
   DeploymentAdminRequiredError,
   requireAdministratorOperation,
@@ -22,11 +26,9 @@ import { OperationError } from '../operation-error.js';
 import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { recordPolicyWriteDecision } from '../policy/configuration.js';
 import {
-  configApplyOutcomeArtifactId,
   findConfigApplyReplayOffMain,
   finishConfigApplyOffMain,
   recordConfigApplyStartOffMain,
-  storeConfigApplyOutcomeOffMain,
 } from '../policy/policy-storage.js';
 import {
   getThread,
@@ -34,13 +36,14 @@ import {
   getTurnMetadata,
   workspaceHistory,
 } from '../runtime/work-history.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { prepareConfigurationCandidate } from './configuration-candidate.js';
 import {
   RuntimeConfigFileService,
   RuntimeConfigFileServiceError,
   runtimeConfigCandidateRequiresRestart,
 } from './runtime-config-files.js';
+import { admitDelegatedRepair, delegationRequired } from './worker-git-read-delegation.js';
 
 const MAX_OUTCOME_BYTES = 1_048_576;
 
@@ -72,42 +75,87 @@ async function readStreamUtf8(
   return Buffer.concat(chunks).toString('utf8');
 }
 
-/**
- * Applies one immutable, human-confirmed private configuration candidate off Main.
- *
- * Reads the stored candidate via the Artifact owner's public read, re-validates it against the
- * current configuration via `prepareConfigurationCandidate`, fences interrupted writes on Core,
- * writes through `RuntimeConfigFileService.updateFile`, reloads `RuntimeConfigManager`, persists
- * the immutable outcome Artifact, and settles the Core receipt + Audit atomically.
- */
+type ApplyServices = Pick<CoreServices, 'admission' | 'dataRoot' | 'invoke' | 'runtimeConfig'>;
+
+/** On whose authority a candidate is applied, and what stops it before its effect. */
+export interface ConfigurationApplier {
+  readonly actor: Actor;
+  readonly actorRef: ActorRef;
+  readonly caller: StorageCaller;
+  readonly authentication: AdmittedOperationContext['authentication'];
+  /** The personal Workspace of the person, where the candidate is. */
+  readonly workspaceId: string;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Applies one immutable candidate that a person confirmed. */
 export async function applyAdministrationConfiguration(
-  services: Pick<CoreServices, 'admission' | 'dataRoot' | 'runtimeConfig'>,
-  unsafeRequest: ApplyAdministrationConfigurationRequest,
+  services: ApplyServices,
+  request: ApplyAdministrationConfigurationRequest,
   context: AdmittedOperationContext
 ): Promise<ApplyAdministrationConfigurationResponse> {
-  const { admission, dataRoot, runtimeConfig } = services;
-  const actor = publicOperationActor(context);
-  if (context.scope.kind !== 'workspace') {
-    fail('configuration_target_not_found');
-  }
-  const workspaceId = context.scope.workspaceId;
-  const request = ApplyAdministrationConfigurationRequestSchema.parse(unsafeRequest);
-  const history = {
-    ...workspaceHistory(dataRoot, workspaceId, context.caller),
-    ...(context.signal ? { signal: context.signal } : {}),
-  };
-  const coreHistory = {
-    ...workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
-    ...(context.signal ? { signal: context.signal } : {}),
-  };
-  const authentication = context.authentication ?? auditAuthenticationFromActor(actor);
-  const sender = {
-    actor: context.actorRef,
-    ...(authentication ? { authentication } : {}),
-  };
+  if (context.scope.kind !== 'workspace') fail('configuration_target_not_found');
+  const { actorRef, authentication, caller, scope, signal } = context;
+  return applyCandidate(
+    services,
+    ApplyAdministrationConfigurationRequestSchema.parse(request),
+    {
+      actor: publicOperationActor(context),
+      actorRef,
+      authentication,
+      caller,
+      workspaceId: scope.workspaceId,
+      signal,
+    },
+    null
+  );
+}
+
+/**
+ * Applies the repair of the Git read of a Worker for the administration Assistant, in its running Turn.
+ *
+ * A finite permission in the Server Policy takes the place of the confirmation. It covers no other
+ * candidate, and every other check is the one of a confirmed candidate.
+ */
+export function applyDelegatedConfiguration(
+  services: ApplyServices,
+  request: unknown,
+  applier: ConfigurationApplier,
+  running: { readonly threadId: string; readonly turnId: string }
+): Promise<ApplyAdministrationConfigurationResponse> {
+  return applyCandidate(
+    services,
+    ApplyDelegatedAdministrationConfigurationRequestSchema.parse(request),
+    applier,
+    running
+  );
+}
+
+/**
+ * Applies one stored candidate.
+ *
+ * It checks the candidate again against the configuration of this moment, records on Core that the
+ * application starts, writes the file, loads the configuration, and keeps the outcome. When Core stops
+ * in between, that record refuses a repeat: whether the file was written has to be looked up.
+ */
+async function applyCandidate(
+  services: ApplyServices,
+  request: Pick<ApplyAdministrationConfigurationRequest, 'candidate' | 'requestId'>,
+  applier: ConfigurationApplier,
+  running: { readonly threadId: string; readonly turnId: string } | null
+): Promise<ApplyAdministrationConfigurationResponse> {
+  const { admission, dataRoot, invoke, runtimeConfig } = services;
+  const { actor, actorRef, caller, signal, workspaceId } = applier;
+  const untilStopped = signal ? { signal } : {};
+  /** For what must be recorded once the write has begun, also when nobody waits for it any more. */
+  const settling = workspaceHistory(dataRoot, workspaceId, caller);
+  const history = { ...settling, ...untilStopped };
+  const coreHistory = { ...workspaceHistory(dataRoot, workspaceId, CORE_CALLER), ...untilStopped };
+  const authentication = applier.authentication ?? auditAuthenticationFromActor(actor);
+  const sender = { actor: actorRef, ...(authentication ? { authentication } : {}) };
 
   const files = new RuntimeConfigFileService({
-    actor: context.actorRef,
+    actor: actorRef,
     dataRoot,
     workspaceIds: [],
     userId: actor.userId,
@@ -215,6 +263,7 @@ export async function applyAdministrationConfiguration(
           fail('configuration_candidate_conflict');
         }
         const { threadId, turnId } = artifact.origin;
+        if (running && running.threadId !== threadId) fail('configuration_candidate_conflict');
         await requireHome(threadId, turnId);
         if (
           artifact.version !== 1 ||
@@ -231,28 +280,26 @@ export async function applyAdministrationConfiguration(
         } catch (error) {
           fail('configuration_candidate_conflict', error);
         }
-        if (body.targetFamily === 'agent') {
-          fail('configuration_failure_unproved');
-        }
+        if (running && body.targetFamily !== 'agent') throw delegationRequired();
 
         const scope = { actorId: actor.userId, workspaceId };
         const semanticInput: Record<string, unknown> = {
           request,
-          actor: context.actorRef,
+          actor: actorRef,
         };
         const action =
           body.targetFamily === 'policy'
             ? ('policy.write' as const)
             : ('administration.configuration.apply' as const);
         const resource = `${body.targetFamily}:${body.targetId}`;
-        const expectedOutcomeArtifactId = configApplyOutcomeArtifactId({
-          actor: context.actorRef,
+        const expectedOutcomeArtifactId = configurationOutcomeArtifactId({
+          actor: actorRef,
           workspaceId,
           requestId: request.requestId,
         });
 
         const replay = await findConfigApplyReplayOffMain(dataRoot, {
-          caller: context.caller,
+          caller: caller,
           sender,
           requestId: request.requestId,
           scope,
@@ -260,7 +307,7 @@ export async function applyAdministrationConfiguration(
           outcomeArtifactId: expectedOutcomeArtifactId,
           action,
           resource,
-          signal: context.signal,
+          signal,
         });
         if (replay) {
           const replayed = await readReplayOutcome(replay.outcomeArtifactId);
@@ -273,6 +320,8 @@ export async function applyAdministrationConfiguration(
           actor,
           files,
           runtimeConfig: () => runtimeConfig.current(),
+          readTurn: (turn: { workspaceId: string; threadId: string; turnId: string }) =>
+            invoke('turn.read', turn, { kind: 'public', actor, ...untilStopped }),
         };
         const prepared = await prepareConfigurationCandidate(candidateOwner, body);
         if (
@@ -285,6 +334,16 @@ export async function applyAdministrationConfiguration(
           body.targetFamily === 'policy' &&
           'before' in prepared &&
           JSON.stringify(prepared.before) !== JSON.stringify(body.before)
+        ) {
+          fail('configuration_candidate_conflict');
+        }
+        const repair =
+          body.targetFamily === 'agent' && 'failureEvidence' in prepared
+            ? { body, prepared }
+            : null;
+        if (
+          repair &&
+          !isDeepStrictEqual(repair.prepared.failureEvidence, repair.body.failureEvidence)
         ) {
           fail('configuration_candidate_conflict');
         }
@@ -311,16 +370,28 @@ export async function applyAdministrationConfiguration(
         if (JSON.stringify(currentPrepared.after) !== JSON.stringify(prepared.after)) {
           fail('configuration_candidate_conflict');
         }
+        if (running) {
+          if (!repair) throw delegationRequired();
+          const { status } = await getTurnMetadata(coreHistory, running.turnId);
+          if (status !== 'running' || signal?.aborted) fail('configuration_cancelled');
+          // The last question before the write starts, so the Policy of this moment decides.
+          permissionDecisionId = await admitDelegatedRepair(services, {
+            ...{ ...running, workspaceId, userId: actor.userId, requestId: request.requestId },
+            candidate: request.candidate,
+            body: repair.body,
+            facts: repair.prepared.facts,
+          });
+        }
 
         const { startAuditEventId } = await recordConfigApplyStartOffMain(dataRoot, {
-          caller: context.caller,
+          caller: caller,
           sender,
           requestId: request.requestId,
           scope,
           semanticInput,
           resource,
           summary: `Request ${request.requestId} admitted candidate ${request.candidate.contentDigest}.`,
-          signal: context.signal,
+          signal,
         });
 
         let persisted = false;
@@ -397,14 +468,12 @@ export async function applyAdministrationConfiguration(
             })
           : undefined;
 
-        const { artifactId: outcomeArtifactId } = await storeConfigApplyOutcomeOffMain(dataRoot, {
-          workspaceId,
-          caller: context.caller,
-          actor: context.actorRef,
+        const { artifactId: outcomeArtifactId } = await keepConfigurationOutcome(settling, {
+          actor: actorRef,
           requestId: request.requestId,
+          threadId,
           title: 'Configuration candidate and outcome',
           body: JSON.stringify(result),
-          signal: context.signal,
         });
 
         const auditOutcome = policyWriteOutcome
@@ -418,7 +487,7 @@ export async function applyAdministrationConfiguration(
             : ('failed' as const);
 
         await finishConfigApplyOffMain(dataRoot, {
-          caller: context.caller,
+          caller: caller,
           sender,
           startAuditEventId,
           requestId: request.requestId,
@@ -431,7 +500,6 @@ export async function applyAdministrationConfiguration(
           summary: `Candidate ${request.candidate.contentDigest}; base ${body.expectedRevision}; persisted ${persisted}; reload ${reload}; restart required ${restartRequired}.`,
           ...(permissionDecisionId ? { permissionDecisionId } : {}),
           ...(policyWriteOutcome ? { policyWriteOutcome } : {}),
-          signal: context.signal,
         });
 
         await requireHome(threadId, turnId);

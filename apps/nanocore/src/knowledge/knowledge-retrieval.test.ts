@@ -17,7 +17,10 @@ import {
 } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { retrievalTraceRelativePath, writeRetrievalTrace } from '../storage/retrieval-traces.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import { page } from '../test-support/workspace-content.js';
 import { type KnowledgeAsker, retrieveKnowledge } from './knowledge-retrieval.js';
 import { searchedRanges } from './notebook-page-read.js';

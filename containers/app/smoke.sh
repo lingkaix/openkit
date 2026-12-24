@@ -48,7 +48,9 @@ print_required_version "retrieval-kernel" retrieval-kernel --version
 print_required_version "weavon" weavon --version
 test -s /usr/local/share/licenses/retrieval-kernel/IPADIC-COPYING
 test -s /usr/local/share/licenses/retrieval-kernel/crates/CRATES.json
-node --input-type=module <<'NODE'
+# A Worker thread inherits --input-type, and Node refuses that flag for a file Worker.
+retrieval_smoke="$(mktemp /tmp/openkit-retrieval-smoke.XXXXXX.mjs)"
+cat > "${retrieval_smoke}" <<'NODE'
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -116,18 +118,24 @@ try {
     child.stdin.end();
     assert.equal(await exited, 0);
   } finally { child.kill(); }
-  const supervised = getRetrievalService(root, sources);
+  const supervised = await getRetrievalService(root, sources);
   await supervised.start();
   const generation = await supervised.publish(view, await supervised.inspect(view.scope));
   assert.equal((await supervised.search({ mode: 'lexical', query: '测试', scopes: [view], limit: 20 })).hits[0].key.id, 'text');
   await closeRetrievalServices();
-  const restarted = getRetrievalService(root, sources);
+  const restarted = await getRetrievalService(root, sources);
   assert.equal(await restarted.inspect(view.scope), generation);
   assert.deepEqual((await restarted.search({ mode: 'lexical', query: '测试', scopes: [], limit: 20 })).hits, []);
   await closeRetrievalServices();
   console.log(`Retrieval image smoke OK (${process.arch}): CLI, MCP, supervised service/restart, CJK, sidecar isolation, ranges, revocation, limits.`);
 } finally { await closeRetrievalServices(); rmSync(root, { recursive: true, force: true }); }
 NODE
+retrieval_status=0
+node "${retrieval_smoke}" || retrieval_status=$?
+rm -f "${retrieval_smoke}"
+if [[ "${retrieval_status}" -ne 0 ]]; then
+  exit "${retrieval_status}"
+fi
 
 # Exercise the production dependency tree through the ordinary entrypoint and public route.
 smoke_root="$(mktemp -d /tmp/openkit-app-smoke.XXXXXX)"

@@ -5,6 +5,7 @@ import {
   type WorkspaceDataSourceCatalog,
 } from '@openkit/config-schema';
 import type { PolicyDocumentV1 } from '@openkit/protocol';
+import { isActionConditionRight } from '../policy/statements.js';
 
 export const WORKSPACE_REPOSITORY_SOURCE = 'workspace-repository';
 export const WORKSPACE_REPOSITORY_EXTENSION = 'openkit.workspace-repository';
@@ -74,8 +75,22 @@ export function requireWorkspaceRepositoryLocator(source: WorkspaceDataSource) {
 }
 
 /**
+ * Tells whether a statement can take a source away from a Worker. A statement that gives a right, names
+ * an agent or watches Tool calls takes nothing. A restriction of a Tool or of an App Action holds at that
+ * call, also in a Worker that has a repository.
+ */
+function canTakeSourceAway(statement: PolicyDocumentV1['statements'][number]): boolean {
+  if (statement.kind === 'managed-boundary') return true;
+  if (statement.kind !== 'permission' || statement.effect === 'allow') return false;
+  return statement.scope.actions.some(
+    (action) => action !== 'tool.use' && !isActionConditionRight(action)
+  );
+}
+
+/**
  * Pure source Policy decision shared by Workspace attachment and runtime Worker dispatch.
- * Skips only inactive statements and scopes proved unrelated to this Workspace source dispatch.
+ * Skips only inactive statements, those that can take no source away, and scopes proved unrelated to this
+ * Workspace source dispatch.
  */
 export function hasUnprovedWorkspaceSourcePolicy(
   policy: PolicyDocumentV1 | undefined,
@@ -89,10 +104,13 @@ export function hasUnprovedWorkspaceSourcePolicy(
   return (
     policy?.statements.some((statement) => {
       if (statement.state !== 'active') return false;
+      if (!canTakeSourceAway(statement)) return false;
       if (statement.scope.resources.length === 0) return true;
       return statement.scope.resources.some((resource) => {
         if (resource.kind !== 'container') return true;
         const { owner, kind, id } = resource.container;
+        // These two name a setting of the deployment. No Workspace lies in them.
+        if (kind === 'context-preset' || kind === 'route-group-switch') return false;
         if (owner.kind === 'workspace' && owner.workspaceId !== workspaceId) return false;
         if (owner.kind === 'workspace' && kind === 'thread') {
           // A Workspace attachment has no target Thread. Its future Thread cannot be proved unrelated.

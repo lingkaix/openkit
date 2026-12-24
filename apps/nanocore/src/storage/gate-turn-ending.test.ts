@@ -13,7 +13,6 @@ import {
 import { getTurn, getTurnEvents, workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {
   createStorageOperationRegistry,
@@ -22,6 +21,7 @@ import {
   type SealedStorageOperationBundle,
 } from './core-write-operation-table.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const GUEST_ID = 'usr_00000000-0000-7000-8000-000000000002';

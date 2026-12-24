@@ -32,6 +32,7 @@ import {
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import type { TurnMetadata } from './history-records.js';
+import type { TurnExecution } from './turn-execution.js';
 import { getThread, getTurnMetadata, workspaceHistory } from './work-history.js';
 import {
   createAutomationTurn,
@@ -63,6 +64,8 @@ export interface AutomationAdmissionDependencies {
   readonly resolveSelection: (
     occurrence: RecurringOccurrence
   ) => AutomationSelectionOutcome | Promise<AutomationSelectionOutcome>;
+  /** Counts the occurrence among the Turns that wait while it gets its reservation. */
+  readonly whileAdmitting: TurnExecution['whileAdmitting'];
   readonly now?: (() => string) | undefined;
   /** Optional seam for tests to simulate a lost reply around `createAutomationTurn`. */
   readonly createTurn?: (
@@ -441,32 +444,36 @@ async function publishOccurrenceSerialized(
 
     // Reserve in Core scheduler. A failure here never guesses refused unless the worker proves it.
     try {
-      reservation = await enqueueSchedulerAdmissionOffMain(
-        dataRoot,
-        {
-          queueEntryId: occurrence.queueEntryId,
-          backendId: selection.backendId ?? 'nanohost',
-          requestId: occurrence.requestId,
-          workspaceId: occurrence.workspaceId,
-          threadId: occurrence.snapshot.threadId,
-          turnId: occurrence.turnId,
-          inputRef: {
-            owner: { kind: 'workspace', workspaceId: occurrence.workspaceId },
-            inputId: deriveEntityId('it', ['task-user', occurrence.turnId]),
-            digest: occurrence.inputDigest,
+      const workspaceRoots = selection.readSource ? await selection.readSource() : undefined;
+      reservation = await deps.whileAdmitting((othersWaiting) =>
+        enqueueSchedulerAdmissionOffMain(
+          dataRoot,
+          {
+            queueEntryId: occurrence.queueEntryId,
+            backendId: selection.backendId ?? 'nanohost',
+            requestId: occurrence.requestId,
+            workspaceId: occurrence.workspaceId,
+            threadId: occurrence.snapshot.threadId,
+            turnId: occurrence.turnId,
+            inputRef: {
+              owner: { kind: 'workspace', workspaceId: occurrence.workspaceId },
+              inputId: deriveEntityId('it', ['task-user', occurrence.turnId]),
+              digest: occurrence.inputDigest,
+            },
+            workerStorageChoice: { kind: 'fresh', goalId: null, taskId: null },
+            requestedAgentId: selection.agentId,
+            profileRef: selection.profileRef,
+            modelId: selection.modelId,
+            ...(selection.reasoningEffort !== undefined
+              ? { reasoningEffort: selection.reasoningEffort }
+              : {}),
+            triggerActor: occurrence.snapshot.actor,
+            ...(workspaceRoots ? { workspaceRoots } : {}),
+            now,
           },
-          workerStorageChoice: { kind: 'fresh', goalId: null, taskId: null },
-          requestedAgentId: selection.agentId,
-          profileRef: selection.profileRef,
-          modelId: selection.modelId,
-          ...(selection.reasoningEffort !== undefined
-            ? { reasoningEffort: selection.reasoningEffort }
-            : {}),
-          triggerActor: occurrence.snapshot.actor,
-          ...(selection.readSource ? { workspaceRoots: await selection.readSource() } : {}),
-          now,
-        },
-        CORE_CALLER
+          CORE_CALLER,
+          othersWaiting
+        )
       );
     } catch (error) {
       if (error instanceof OperationError && error.code === WORKSPACE_ACCESS_DENIED.code) {

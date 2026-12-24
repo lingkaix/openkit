@@ -144,6 +144,7 @@ export const ADMINISTRATION_OPERATION_DEFINITIONS = composeOperationTables(
     'workspace.backup-verify': WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS['workspace.backup-verify'],
     'workspace.backup-restore':
       WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS['workspace.backup-restore'],
+    'workspace.backup-remove': WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS['workspace.backup-remove'],
     'workspace.recovery-inspect':
       WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS['workspace.recovery-inspect'],
     'workspace.recovery-finish':

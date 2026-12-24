@@ -1,7 +1,10 @@
 import { join } from 'node:path';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { canonicalJsonText } from '@openkit/protocol';
-import type { WorkspaceMaterializationRecord } from '@openkit/protocol/retained';
+import type {
+  ArtifactMaterialProposal,
+  WorkspaceMaterializationRecord,
+} from '@openkit/protocol/retained';
 import { workspaceFilesRoot } from '../artifacts.js';
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -164,6 +167,28 @@ export async function readGivenMaterial(
     return { last: given, current: taken.isUnfinished && !isImported(context) ? given : null };
   }
   return { last: null, current: null };
+}
+
+/** The Material revision that a Worker proposes to follow. Its own Turn must have got exactly that one. */
+export async function requireGivenMaterial(
+  scope: WorkspaceHistoryScope,
+  turn: { readonly threadId: string; readonly turnId: string },
+  proposal: ArtifactMaterialProposal
+): Promise<{ readonly mediaType: string }> {
+  const context = await readPlaced(scope, turn);
+  if (!context) throw unreadable();
+  const given = context.materials.find(
+    ({ materialId, revisionId, contentDigest }) =>
+      materialId === proposal.materialId &&
+      revisionId === proposal.baseRevisionId &&
+      contentDigest === proposal.baseContentDigest
+  );
+  if (given) return given;
+  throw new OperationError(
+    'invalid_request',
+    'This Turn did not receive that revision of the Material. Copy materialId, revisionId and contentDigest from materialSelections in package.json. Without one there, submit the file without materialProposal.',
+    400
+  );
 }
 
 const unreadable = (cause?: unknown) =>

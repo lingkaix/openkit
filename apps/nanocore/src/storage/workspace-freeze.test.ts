@@ -5,7 +5,6 @@ import { MessageChannel, type MessagePort, type Worker } from 'node:worker_threa
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { auditStorageOperations } from '../audit-events.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { CoreStorageClient, type StorageDbTarget } from './core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -16,6 +15,7 @@ import { lightAppDbPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { wireStorageWorker } from './storage-worker.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { coreTarget, lightAppTarget, workspaceGenerationTarget } from './workspace-target.js';
 
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000001';

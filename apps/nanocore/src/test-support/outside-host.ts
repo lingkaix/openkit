@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { type ClientHttp2Session, connect } from 'node:http2';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
+import { WorkerCredentialBindingsSchema } from '@openkit/config-schema/worker-credentials';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
@@ -20,6 +21,7 @@ import {
 import { z } from 'zod';
 import {
   type Core,
+  type CoreStart,
   copyRoot,
   ok,
   type Person,
@@ -67,6 +69,8 @@ export interface WorkerPlace {
   readonly spec: any;
   /** The files that Core sent into the Sandbox, by their slot and path. */
   readonly files: ReadonlyMap<string, Buffer>;
+  /** What the Worker reads now in each secret file, by the path in its Sandbox. */
+  readonly secretFiles: ReadonlyMap<string, string>;
   /** The command that opened the session of the Harness. */
   // biome-ignore lint/suspicious/noExplicitAny: Each case reads the fields of its own command.
   readonly session: any;
@@ -81,10 +85,13 @@ function isAgreedCreate(spec: any): boolean {
   const input = spec.createInput;
   const { backendSessionId, leaseId, packageSnapshotId } = input;
   const { incarnationId, sandboxId, imageDigest, policyIntent, storage } = spec;
+  const { credentialBindings } = input;
+  if (credentialBindings) WorkerCredentialBindingsSchema.parse(credentialBindings);
   const stated = {
     ...{ backendSessionId: spec.backendSessionId, leaseId: spec.leaseId },
     ...{ packageSnapshotId: spec.packageSnapshotId, incarnationId, sandboxId, imageDigest },
     ...{ policyIntent, storage },
+    ...(credentialBindings ? { credentialBindings } : {}),
   };
   return (
     sha256CanonicalJson(input) === sha256CanonicalJson(stated) &&
@@ -118,6 +125,9 @@ export class WorkerTurn {
   readonly #credentials: Readonly<Record<'control' | 'capability' | 'inference', string>>;
   readonly #events: Json[] = [];
   readonly #items: Json[] = [];
+  /** The reports of this Worker in their order, so that a case can send one of them again. */
+  // biome-ignore lint/suspicious/noExplicitAny: The wire of Core is the owner of a report.
+  readonly sent: { readonly path: string; readonly body: any }[] = [];
   #sequence = 0;
 
   constructor(
@@ -181,13 +191,19 @@ export class WorkerTurn {
    *
    * @param read The bytes that the Worker read, when they are not the ones that Core sent.
    */
-  async consume(input: string, read = input): Promise<HostReply> {
+  consume(input: string, read = input): Promise<HostReply> {
     const inputDigest = createHash('sha256').update(read).digest('hex');
-    const event = { type: 'input.consumed', data: { submissionId: input.slice(-64), inputDigest } };
+    const data = { submissionId: input.slice(-64), inputDigest };
+    return this.report({ type: 'input.consumed', data });
+  }
+
+  /** Reports one event of the running work. Its number counts only when Core took it. */
+  async report(event: Json): Promise<HostReply> {
     const record = { ...this.#record(this.#sequence), kind: 'event', event };
-    const reply = await this.#control('events/append', { lineage: this.lineage, record });
+    const reply = await this.control('events/append', { lineage: this.lineage, record });
     if (reply.status === 200) {
-      this.#events.push(record);
+      // The Worker software leaves the content of an observation out of the transcript.
+      if (event.type !== 'observation.content.chunk') this.#events.push(record);
       this.#sequence += 1;
     }
     return reply;
@@ -255,13 +271,15 @@ export class WorkerTurn {
     lineage: Json = this.lineage
   ): Promise<HostReply> {
     const sequence = lineage === this.lineage ? this.#sequence++ : this.#sequence;
-    return this.#control(path, { body, lineage, operation, schemaVersion: 2, sequence });
+    return this.control(path, { body, lineage, operation, schemaVersion: 2, sequence });
   }
 
-  #control(path: string, body: Json): Promise<HostReply> {
+  /** Sends one report as it is, with the credential of this Worker. */
+  readonly control = (path: string, body: Json): Promise<HostReply> => {
+    this.sent.push({ path, body });
     const authorization = `Bearer ${this.#credentials.control}`;
     return this.#post(`/worker-control/${path}`, body, { authorization });
-  }
+  };
 }
 
 /** Requires that Core accepted one report of the Worker. */
@@ -396,9 +414,10 @@ export class OutsideHost {
   readonly commands: HarnessCommand[] = [];
   /** The commands whose result Core took, by their operation. */
   readonly settled: string[] = [];
-  /** An answer in place of the ordinary one; `undefined` keeps the ordinary one. */
+  /** An answer in place of the ordinary one, which `ordinary` gives; `undefined` keeps the ordinary one. */
   answer: (
-    command: HarnessCommand
+    command: HarnessCommand,
+    ordinary: () => HarnessAnswer
   ) => HarnessAnswer | undefined | Promise<HarnessAnswer | undefined> = () => undefined;
   /** What the Host finds when it looks at the Worker image. */
   image: Json = { digest: IMAGE_DIGEST, ...INSPECTED };
@@ -422,6 +441,10 @@ export class OutsideHost {
   stops = true;
   /** Whether the Host reads the files of a Worker when Core asks for them. Otherwise it gives no answer. */
   reads = true;
+  /** Whether the Host answers after it wrote a secret file. Otherwise it writes only a part, and says nothing. */
+  provesSecretFiles = true;
+  /** How many secret files the Host got without a proof that they stay protected. */
+  unprovedSecretFiles = 0;
   /** Whether the Harness of a Sandbox asks Core for its next command. */
   harnessAsks = true;
   /** The first thing that Core refused, or the loss of the connection; both end the work of the Host. */
@@ -463,7 +486,10 @@ export class OutsideHost {
     for (const [id, sandbox] of like.#sandboxes)
       this.#sandboxes.set(id, {
         ...sandbox,
+        harness: undefined,
         files: new Map(sandbox.files),
+        secretFiles: new Map(sandbox.secretFiles),
+        secretReceipts: new Map(sandbox.secretReceipts),
       });
     for (const [storageRef, { worktrees, conversations, targets, attached }] of like.#volumes)
       this.#volumes.set(storageRef, {
@@ -576,7 +602,7 @@ export class OutsideHost {
         await this.#answer(object);
       }
       if (this.harnessAsks)
-        for (const sandbox of this.#sandboxes.values()) await this.#harness(sandbox);
+        for (const sandbox of this.#sandboxes.values()) await this.#attend(sandbox);
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
   }
@@ -600,12 +626,21 @@ export class OutsideHost {
     return { status, bytes: Buffer.concat(chunks) };
   }
 
-  async #post(
+  #post(
     path: string,
     body: unknown,
     headers: Readonly<Record<string, string>> = {}
   ): Promise<HostReply> {
-    const { status, bytes } = await this.#request(path, JSON.stringify(body), headers);
+    return this.forward(path, JSON.stringify(body), headers);
+  }
+
+  /** Carries one request to Core and its answer back, as the bridge of a Sandbox does. */
+  async forward(
+    path: string,
+    body: string,
+    headers: Readonly<Record<string, string>>
+  ): Promise<HostReply> {
+    const { status, bytes } = await this.#request(path, body, headers);
     return { status, text: bytes.toString('utf8') };
   }
 
@@ -667,6 +702,7 @@ export class OutsideHost {
       else await this.#open(object.id, object.spec);
     } else if (object.kind === 'transfer') {
       const result = await this.#transfer(object.id, object.spec);
+      if (result === 'no answer') return;
       if (result) await done(result);
       else await this.#fail(object);
     } else await done(this.#storage(object.spec));
@@ -770,6 +806,8 @@ export class OutsideHost {
       spec,
       facts,
       files: new Map(),
+      secretFiles: new Map(),
+      secretReceipts: new Map(),
     });
     await this.#exchange({
       id,
@@ -847,7 +885,7 @@ export class OutsideHost {
   }
 
   // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
-  async #transfer(id: string, spec: any): Promise<Json | undefined> {
+  async #transfer(id: string, spec: any): Promise<Json | 'no answer' | undefined> {
     const sandbox = [...this.#sandboxes.values()].find(
       ({ sandboxId }) => sandboxId === spec.sandboxId
     );
@@ -857,6 +895,8 @@ export class OutsideHost {
         JSON.stringify({ objectId: id }),
         {}
       );
+      if (spec.credentialSlot)
+        return status === 200 && sandbox ? this.#writeSecretFile(sandbox, spec, bytes) : undefined;
       if (status !== 200) throw new Error(`Core refused the file ${spec.relativePath}: ${status}`);
       const end = spec.entryKind === 'directory' ? '/' : '';
       this.given.push({ path: spec.relativePath, bytes });
@@ -883,6 +923,41 @@ export class OutsideHost {
     });
     if (status !== 204) throw new Error(`Core refused ${spec.relativePath}: ${status}`);
     return { byteLength: bytes.byteLength, sha256: digest, state: 'exported' };
+  }
+
+  /**
+   * Writes a secret into the file that the Create of this Sandbox names (`CredentialCarrier`). The
+   * first import names the binding. A replacement also names the receipt that it follows and its own.
+   */
+  #writeSecretFile(
+    { spec: { createInput }, secretFiles, secretReceipts }: Sandbox,
+    // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+    { slot, relativePath, sandboxId }: any,
+    bytes: Buffer
+  ): Json | 'no answer' | undefined {
+    const [address, follows, receipt] = relativePath.split('/');
+    // biome-ignore lint/suspicious/noExplicitAny: The Create was checked when the Sandbox was made.
+    const binding = (createInput.credentialBindings ?? []).find((named: any) => {
+      const { declarationId, planId, receiptId } = named;
+      return hex(JSON.stringify([declarationId, planId, receiptId])) === address;
+    });
+    const isReplacement = slot === 'runtime-credential-replace';
+    if (!binding || bytes.length === 0) return undefined;
+    if (secretReceipts.get(address) !== (isReplacement ? follows : undefined)) return undefined;
+    const { path } = binding.target;
+    const value = bytes.toString('utf8');
+    if (!this.provesSecretFiles) {
+      this.unprovedSecretFiles += 1;
+      secretFiles.set(path, value.slice(0, 4));
+      return 'no answer';
+    }
+    secretFiles.set(path, value);
+    secretReceipts.set(address, isReplacement ? receipt : hex(binding.receiptId));
+    return {
+      byteLength: bytes.byteLength,
+      reference: `sandbox://${sandboxId}/${slot}/${relativePath}`,
+      credentialProtection: binding.requiredProtection,
+    };
   }
 
   /** The working directory at this path of the storage, when a session made it. */
@@ -1006,6 +1081,24 @@ export class OutsideHost {
     return this.conversesAtStart ? conversationOf(volume, launchId) : before;
   }
 
+  /** Lets the Harness of one Sandbox work. When it takes long, the Host goes on with its own work. */
+  async #attend(sandbox: Sandbox): Promise<void> {
+    if (!sandbox.harness) {
+      sandbox.harness = this.#harness(sandbox);
+      // Over the next connection the Harness asks again. The failure of one that is gone is none.
+      sandbox.harness.catch((error) => {
+        sandbox.harness = undefined;
+        if (!this.#stopped && [...this.#sandboxes.values()].includes(sandbox))
+          this.failure ??= error;
+      });
+    }
+    const isDone = await Promise.race([
+      sandbox.harness.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(resolve, 1_000, false)),
+    ]);
+    if (isDone) sandbox.harness = undefined;
+  }
+
   async #harness(sandbox: Sandbox): Promise<void> {
     const { bindings } = sandbox;
     if (!bindings) return;
@@ -1051,7 +1144,7 @@ export class OutsideHost {
     if (command.operation === 'session.open') sandbox.session = command.body;
     const answer: HarnessAnswer = error
       ? { body: { reasonCode: 'unsupported' }, disposition: 'refused' }
-      : ((await this.answer(command)) ?? ordinary());
+      : ((await this.answer(command, ordinary)) ?? ordinary());
     if (error)
       this.failure ??= new Error(`A Worker refuses this ${command.operation}: ${error.message}`);
     if (!isHarnessResultBodyValid(command.operation, answer))
@@ -1098,7 +1191,8 @@ export class OutsideHost {
     const bytes = packageOf(sandbox, String(start.launchId));
     if (!bytes) throw new Error('Core started a Turn before its package arrived.');
     const { spec, files, session } = sandbox;
-    sandbox.turn = new WorkerTurn(start, bytes, { spec, files, session }, (path, body, headers) =>
+    const place = { spec, files, secretFiles: sandbox.secretFiles, session };
+    sandbox.turn = new WorkerTurn(start, bytes, place, (path, body, headers) =>
       this.#post(path, body, headers as Record<string, string>)
     );
     return sandbox.turn;
@@ -1174,9 +1268,14 @@ interface Sandbox {
   readonly spec: any;
   readonly facts: Json;
   readonly files: Map<string, Buffer>;
+  readonly secretFiles: Map<string, string>;
+  /** The digest of the receipt under which each secret file was written last. */
+  readonly secretReceipts: Map<string, string>;
   bindings?: Readonly<Record<string, string>> | undefined;
   session?: unknown;
   turn?: WorkerTurn;
+  /** What the Harness does now. */
+  harness?: Promise<void> | undefined;
   /** The result that Core did not take yet. */
   unsettled?:
     | {
@@ -1321,22 +1420,24 @@ export type Author = (dataRoot: string) => Promise<void>;
 /** Starts one more copy of a seeded deployment. Its Host exists and is not connected yet. */
 export async function openBeforeTheHost(
   seed: WorkerSeed,
-  author?: Author
+  author?: Author,
+  start?: Pick<CoreStart, 'shorterWaits'>
 ): Promise<{ core: Core; host: OutsideHost }> {
   const dataRoot = await copyRoot(seed.team.dataRoot);
   await author?.(dataRoot);
   const place = await configureHost(dataRoot, seed.place.slots);
-  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const core = await startCore({ ...start, dataRoot, mode: 'server', identified: true });
   return { core, host: new OutsideHost(place, seed.host) };
 }
 
 /** Starts one more copy of a seeded deployment with its Host, so that a case can lose its Core or its Host. */
 export async function openWorkers(
   seed: WorkerSeed,
-  author?: Author
+  author?: Author,
+  start?: Pick<CoreStart, 'shorterWaits'>
 ): Promise<{ core: Core; host: OutsideHost }> {
   seed.needHost();
-  const opened = await openBeforeTheHost(seed, author);
+  const opened = await openBeforeTheHost(seed, author, start);
   await opened.host.connect();
   return opened;
 }

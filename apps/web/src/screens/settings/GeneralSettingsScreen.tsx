@@ -191,9 +191,15 @@ function KnowledgeSection({
   knowledgeCount,
   disconnected,
 }: {
-  knowledgeCount: number;
+  knowledgeCount: number | null;
   disconnected: boolean;
 }) {
+  const known =
+    knowledgeCount === null
+      ? 'The number is not available.'
+      : knowledgeCount === 0
+        ? 'No knowledge entries yet.'
+        : `${knowledgeCount} entr${knowledgeCount === 1 ? 'y' : 'ies'} saved for agents.`;
   return (
     <section className="flex flex-col gap-3" aria-labelledby="settings-knowledge">
       <h2 id="settings-knowledge" className="text-eyebrow font-bold tracking-eyebrow text-fg-muted">
@@ -203,10 +209,8 @@ function KnowledgeSection({
         <div className="min-w-0 flex-1">
           <p className="text-sm font-bold text-fg-strong">Workspace knowledge</p>
           <p className="text-xs text-fg-muted">
-            {knowledgeCount === 0
-              ? 'No knowledge entries yet.'
-              : `${knowledgeCount} entr${knowledgeCount === 1 ? 'y' : 'ies'} saved for agents.`}
-            {disconnected ? ' Counts may be stale.' : ''}
+            {known}
+            {knowledgeCount !== null && disconnected ? ' Counts may be stale.' : ''}
           </p>
         </div>
         <Link

@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   copyRoot,
@@ -7,9 +7,13 @@ import {
   ok,
   type Person,
   type Reply,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
+
+afterEach(stopCaseCores);
 
 const DEFINITION = {
   format: 'openkit.light-app',
@@ -30,6 +34,10 @@ const URL = '/api/collections/birds/records';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let owner: Person;
 let member: Person;
 

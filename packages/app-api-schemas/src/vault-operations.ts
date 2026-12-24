@@ -8,6 +8,8 @@ import {
   ListVaultLoginsResponseSchema,
   NarrowWorkspaceVaultGrantRequestSchema,
   NarrowWorkspaceVaultGrantResponseSchema,
+  RevokeWorkspaceVaultGrantResponseSchema,
+  RevokeWorkspaceVaultSecretResponseSchema,
   RotateWorkspaceVaultSecretRequestSchema,
   SetProviderApiKeyRequestSchema,
   SetProviderApiKeyResponseSchema,
@@ -421,7 +423,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
     inputSchema: z
       .object({ workspaceId: WorkspaceIdSchema, referenceId: VaultReferenceIdSchema })
       .strict(),
-    outputSchema: VaultAdminWorkspaceReferenceSchema,
+    outputSchema: RevokeWorkspaceVaultSecretResponseSchema,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
@@ -494,7 +496,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
     inputSchema: z.object({ workspaceId: WorkspaceIdSchema, grantId: VaultGrantIdSchema }).strict(),
-    outputSchema: WorkspaceVaultGrantSchema,
+    outputSchema: RevokeWorkspaceVaultGrantResponseSchema,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },

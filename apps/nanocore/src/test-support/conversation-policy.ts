@@ -1,6 +1,10 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { allocateEntityId, type PolicyPermissionV1Schema } from '@openkit/protocol';
+import {
+  allocateEntityId,
+  type PolicyBindingV1Schema,
+  type PolicyPermissionV1Schema,
+} from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
@@ -129,27 +133,70 @@ export function arrangeActionRules(
   );
 }
 
+/**
+ * Makes one operation in one Workspace wait for the check of a program that this Core does not have. A
+ * check that cannot run refuses the operation.
+ */
+export function arrangeMissingCheck(
+  dataRoot: string,
+  administratorId: string,
+  {
+    workspaceId,
+    operation,
+    right,
+    userId = administratorId,
+  }: {
+    readonly workspaceId: string;
+    readonly operation: string;
+    readonly right: string;
+    /** The person whose work asks for the operation. */
+    readonly userId?: string;
+  }
+): Promise<void> {
+  const place = {
+    owner: { kind: 'workspace' as const, workspaceId },
+    kind: 'workspace' as const,
+    id: workspaceId,
+  };
+  const scope = {
+    subjects: [personOf(userId)],
+    actions: [right],
+    resources: [{ kind: 'container' as const, container: place }],
+  };
+  return arrangePolicy(dataRoot, administratorId, [
+    {
+      ...{ id: 'missing-check', kind: 'binding', operation, scope, inputDisclosure: scope },
+      ...{ stage: 'decide', mode: 'gate', failure: 'error', order: 0, timeoutMs: 1000 },
+      participant: { kind: 'deterministic', id: 'missing', version: `sha256:${'1'.repeat(64)}` },
+      circuit: { failures: 2, recoveryAfterMs: 100 },
+      lifetime: { anchor: place },
+    },
+  ]);
+}
+
 type Permission = z.infer<typeof PolicyPermissionV1Schema>;
+type Binding = z.infer<typeof PolicyBindingV1Schema>;
+type Written<T> = Omit<T, 'state' | 'grant' | 'author' | 'authority' | 'authoredAt'>;
 
 /**
- * Stores permissions that an administrator has written, on a stopped Core.
+ * Stores statements that an administrator has written, on a stopped Core.
  *
  * A case about the administrator's own steps uses the public operations instead.
  */
 async function arrangePolicy(
   dataRoot: string,
   administratorId: string,
-  permissions: readonly Pick<Permission, 'id' | 'effect' | 'scope' | 'lifetime'>[],
+  written: readonly (Omit<Written<Permission>, 'kind'> | Written<Binding>)[],
   authoredAt = '2026-12-22T00:00:00.000Z'
 ): Promise<void> {
   const person = personOf(administratorId);
   const document = {
     schemaVersion: 1 as const,
-    statements: permissions.map((permission) => ({
-      ...permission,
-      kind: 'permission' as const,
+    statements: written.map((statement) => ({
+      ...('kind' in statement
+        ? statement
+        : { ...statement, kind: 'permission' as const, grant: { kind: 'ordinary' as const } }),
       state: 'active' as const,
-      grant: { kind: 'ordinary' as const },
       author: person,
       authority: { kind: 'human' as const, userId: administratorId },
       authoredAt,

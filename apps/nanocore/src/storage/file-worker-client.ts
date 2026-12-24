@@ -20,6 +20,11 @@ import type {
   ConfigSaveResult,
   RawWorkspaceConfigFiles,
 } from '../config/runtime-config-file-ops.js';
+import type {
+  NotebookChange,
+  NotebookComparison,
+  NotebookIdentity,
+} from '../knowledge/notebook-origins.js';
 import type { ParseScopeKnowledgeSchemaResult } from '../knowledge/okf.js';
 import {
   changesSubscriptionAccounts,
@@ -40,13 +45,14 @@ import type {
   FileWorkerDeletedWorkspace,
   FileWorkerErrorCode,
   FileWorkerExportPlace,
-  FileWorkerGatewaySupplyObservation,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKeepAsFoundInput,
   FileWorkerKeptWorkspace,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerNotebookListPage,
+  FileWorkerNotebookPageOrigin,
   FileWorkerNotebookValidation,
+  FileWorkerPinnedNotebookPage,
   FileWorkerReply,
   FileWorkerRequest,
   FileWorkerRetireRestoreSlotInput,
@@ -63,7 +69,6 @@ import type {
   FileWorkerWorkspaceExportVerifyResult,
   FileWorkerWorkspaceRestoreSlotEntry,
   FileWorkerWriteExportInput,
-  GatewaySupplySubscriptionPairInput,
   SerializedAepSnapshotRecord,
 } from './file-worker-protocol.js';
 import type { UnsupportedRecord } from './fs-layout.js';
@@ -101,6 +106,9 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'ensure-workspace-kb-config' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'search-knowledge-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'list-notebook-pages' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'list-notebook-page-origins' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-pinned-notebook-page' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-origins' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-notebook-pages' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'parse-scope-schema' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id'>
@@ -172,8 +180,7 @@ type FileWorkerCallRequest =
       readonly workspaceIds: readonly string[];
     }
   | { readonly kind: 'vault'; readonly step: VaultStep }
-  | { readonly kind: 'subscription-account'; readonly step: SubscriptionAccountStep }
-  | Omit<Extract<FileWorkerRequest, { kind: 'observe-gateway-supply' }>, 'id'>;
+  | { readonly kind: 'subscription-account'; readonly step: SubscriptionAccountStep };
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
@@ -600,6 +607,7 @@ export function fileWorkerListNotebookPages(
   input: {
     readonly repoPath: string;
     readonly revision: string;
+    readonly identity: NotebookIdentity;
   },
   signal?: AbortSignal
 ): Promise<readonly FileWorkerNotebookListPage[]> {
@@ -609,10 +617,57 @@ export function fileWorkerListNotebookPages(
         kind: 'list-notebook-pages',
         repoPath: input.repoPath,
         revision: input.revision,
+        identity: input.identity,
       },
       signal
     )
     .then((res) => res.pages);
+}
+
+/** Finds the work behind the texts that these comparisons name, without giving the texts to Main. */
+export function fileWorkerReadNotebookOrigins(
+  input: {
+    readonly repoPath: string;
+    readonly identity: NotebookIdentity;
+    readonly comparisons: readonly NotebookComparison[];
+  },
+  signal?: AbortSignal
+): Promise<readonly NotebookChange[]> {
+  return sharedFileWorker.call({ kind: 'read-notebook-origins', ...input }, signal);
+}
+
+/**
+ * Paths and origins of one published revision. A later call reuses them after the revision is still there.
+ * The page bytes stay in the file worker.
+ */
+export function fileWorkerListNotebookPageOrigins(
+  input: {
+    readonly repoPath: string;
+    readonly revision: string;
+    readonly identity: NotebookIdentity;
+  },
+  signal?: AbortSignal
+): Promise<readonly FileWorkerNotebookPageOrigin[]> {
+  return sharedFileWorker
+    .call<{ readonly pages: readonly FileWorkerNotebookPageOrigin[] }>(
+      { kind: 'list-notebook-page-origins', ...input },
+      signal
+    )
+    .then((res) => res.pages);
+}
+
+/** The newest text of one page whose digest matches, within 100 revisions of that page. */
+export function fileWorkerReadPinnedNotebookPage(
+  input: {
+    readonly repoPath: string;
+    readonly revision: string;
+    readonly identity: NotebookIdentity;
+    readonly objectId: string;
+    readonly contentDigest: string;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerPinnedNotebookPage> {
+  return sharedFileWorker.call({ kind: 'read-pinned-notebook-page', ...input }, signal);
 }
 
 export function fileWorkerReadNotebookPages(
@@ -989,7 +1044,10 @@ export function fileWorkerListWorkspaceBackups(
   return sharedFileWorker.call({ kind: 'list-workspace-backups', ...input }, signal);
 }
 
-/** Removes one backup of a Workspace. It answers only after no name leads to its bytes. */
+/**
+ * Removes one backup of a Workspace, or what an earlier removal left of it. It answers only after no
+ * name leads to its bytes. Only `workspace/backup-removal.ts` decides that a backup may go.
+ */
 export function fileWorkerRemoveWorkspaceBackup(input: {
   readonly dataRoot: string;
   readonly workspaceId: string;
@@ -1368,48 +1426,4 @@ export function fileWorkerSubscriptionAccount(
   step: SubscriptionAccountStep
 ): Promise<SubscriptionAccountAnswer> {
   return sharedFileWorker.call({ kind: 'subscription-account', step });
-}
-
-/**
- * Observes Gateway Vault and subscription supply inside the shared off-Main file worker,
- * transferring the caller's dedicated key buffer off Main and zeroizing it on any early failure.
- */
-export async function fileWorkerObserveGatewaySupply(
-  input: {
-    readonly dataRoot: string;
-    readonly vaultStoreDir: string;
-    readonly vaultMasterKey: Uint8Array;
-    readonly vaultReferenceIds: readonly string[];
-    readonly subscriptionPairs: readonly GatewaySupplySubscriptionPairInput[];
-    readonly nowIso?: string | undefined;
-  },
-  signal?: AbortSignal
-): Promise<FileWorkerGatewaySupplyObservation> {
-  const dedicatedKey =
-    input.vaultMasterKey.byteOffset === 0 &&
-    input.vaultMasterKey.byteLength === input.vaultMasterKey.buffer.byteLength
-      ? (input.vaultMasterKey as Uint8Array<ArrayBuffer>)
-      : new Uint8Array(input.vaultMasterKey);
-  if (dedicatedKey !== input.vaultMasterKey) {
-    input.vaultMasterKey.fill(0);
-  }
-  try {
-    return await sharedFileWorker.call<FileWorkerGatewaySupplyObservation>(
-      {
-        kind: 'observe-gateway-supply',
-        dataRoot: input.dataRoot,
-        vaultStoreDir: input.vaultStoreDir,
-        vaultMasterKey: dedicatedKey,
-        vaultReferenceIds: input.vaultReferenceIds,
-        subscriptionPairs: input.subscriptionPairs,
-        ...(input.nowIso ? { nowIso: input.nowIso } : {}),
-      },
-      signal,
-      [dedicatedKey.buffer]
-    );
-  } finally {
-    if (dedicatedKey.byteLength > 0) {
-      dedicatedKey.fill(0);
-    }
-  }
 }

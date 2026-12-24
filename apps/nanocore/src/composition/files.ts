@@ -3,9 +3,15 @@ import {
   type HumanAttentionRow,
   operationHttpPath,
 } from '@openkit/app-api-schemas';
-import type { WorkspaceSyncReviewItem } from '@openkit/protocol/retained';
+import type {
+  WorkspaceReconciliationRecord,
+  WorkspaceSyncReviewItem,
+} from '@openkit/protocol/retained';
+import { readArtifact } from '../artifacts.js';
 import type { AttentionSource } from '../attention.js';
 import { createMaterialOperationImplementations } from '../material-operation-implementations.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { readTurnStarts, workspaceHistory } from '../runtime/work-history.js';
 import { createWorkspaceSyncOperationImplementations } from '../runtime/workspace-sync-operations.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -51,33 +57,115 @@ function workspaceReviewActions(
   return actions;
 }
 
+/** Opens the recovery list, or abandons the record. Resume, staging and quarantine refuse a waiting capture. */
+function recoveryActions(): HumanAttentionAction[] {
+  return [
+    {
+      kind: 'open_artifact',
+      label: 'Open recovery',
+      method: 'POST',
+      href: operationHttpPath('sync.reconciliation-list'),
+    },
+    {
+      kind: 'abort',
+      label: 'Abandon',
+      method: 'POST',
+      href: operationHttpPath('sync.recovery-decide'),
+    },
+  ];
+}
+
+function recoveryRow(record: WorkspaceReconciliationRecord): HumanAttentionRow {
+  return {
+    id: `workspace-recovery:${record.id}`,
+    kind: 'blocked_turn',
+    workspaceId: record.workspaceId,
+    title: 'Workspace recovery needs review',
+    summary: 'A recovery is waiting. Abandon releases the retained backend and keeps the evidence.',
+    severity: 'blocked',
+    createdAt: record.startedAt,
+    recommendedAction: 'Open the recovery, or abandon it and keep the evidence.',
+    source: {
+      type: 'workspace_recovery',
+      reconciliationRecordId: record.id,
+      workspaceId: record.workspaceId,
+      triggerReason: record.triggerReason,
+      stateAfter: 'requires-human',
+      affectedRecordIds: [...record.affectedRecordIds],
+      evidenceBundleIds: [...record.evidenceBundleIds],
+      requiredHumanDecision: record.requiredHumanDecision,
+    },
+    actions: recoveryActions(),
+  };
+}
+
+/**
+ * Names the Thread of a review only when this caller can see the Turn that produced the Artifact.
+ * A missing or hidden Turn leaves the Workspace row in place with no Thread, so the list does not drop it.
+ */
+async function visibleReviewTurn(
+  dataRoot: string,
+  workspaceId: string,
+  context: AdmittedOperationContext,
+  artifactId: string
+): Promise<{ threadId: string; turnId: string } | undefined> {
+  const history = {
+    ...workspaceHistory(dataRoot, workspaceId, context.caller),
+    signal: context.signal,
+  };
+  try {
+    const { artifact } = await readArtifact(history, artifactId);
+    const { origin } = artifact;
+    if (
+      artifact.workspaceId !== workspaceId ||
+      origin.kind !== 'turn-output' ||
+      artifact.threadId !== origin.threadId ||
+      artifact.turnId !== origin.turnId
+    ) {
+      return undefined;
+    }
+    const start = (await readTurnStarts(history, [origin.turnId])).get(origin.turnId);
+    if (start?.threadId !== origin.threadId) return undefined;
+    return { threadId: origin.threadId, turnId: origin.turnId };
+  } catch {
+    return undefined;
+  }
+}
+
 function createWorkspaceReviewAttentionSource(dataRoot: string): AttentionSource {
   return async ({ workspaceId, context, threadId }) => {
-    // Staged Workspace Reviews are Workspace-scoped, not filtered to one Thread.
+    // Staged Workspace Reviews and recovery records are Workspace-scoped, not filtered to one Thread.
     if (threadId !== undefined) return [];
     const target = await workspaceTarget(dataRoot, workspaceId, {
       access: 'read',
       signal: context.signal,
     });
-    const result = (await getCoreStorageClient(dataRoot).read(
-      target,
-      filesSyncStorageOperations.ops.syncList,
-      { workspaceId, caller: context.caller, query: { kind: 'attention-reviews' } },
-      { signal: context.signal }
-    )) as {
-      readonly reviews: readonly WorkspaceSyncReviewItem[];
-      readonly conflictingArtifactIds: readonly string[];
-    };
+    const read = <T>(query: { readonly kind: 'attention-reviews' | 'reconciliations' }) =>
+      getCoreStorageClient(dataRoot).read(
+        target,
+        filesSyncStorageOperations.ops.syncList,
+        { workspaceId, caller: context.caller, query },
+        { signal: context.signal }
+      ) as Promise<T>;
+    const [result, records] = await Promise.all([
+      read<{
+        readonly reviews: readonly WorkspaceSyncReviewItem[];
+        readonly conflictingArtifactIds: readonly string[];
+      }>({ kind: 'attention-reviews' }),
+      read<readonly WorkspaceReconciliationRecord[]>({ kind: 'reconciliations' }),
+    ]);
     const conflicting = new Set(result.conflictingArtifactIds);
     const rows: HumanAttentionRow[] = [];
     for (const item of result.reviews) {
       const inspectOnlyRecovery = conflicting.has(item.artifactId);
       if (!inspectOnlyRecovery && item.review.status !== 'pending') continue;
+      const place = await visibleReviewTurn(dataRoot, workspaceId, context, item.artifactId);
       rows.push({
         id: item.review.actionCenterRowId,
         kind: 'workspace_review',
         workspaceId: item.review.workspaceId,
         artifactId: item.artifactId,
+        ...(place ?? {}),
         title: 'Review workspace changes',
         summary: item.review.riskSummary,
         severity: inspectOnlyRecovery ? 'risk' : 'needs_input',
@@ -100,11 +188,14 @@ function createWorkspaceReviewAttentionSource(dataRoot: string): AttentionSource
         ),
       });
     }
+    for (const record of records) {
+      if (record.stateAfter === 'requires-human') rows.push(recoveryRow(record));
+    }
     return rows;
   };
 }
 
-/** Files: Workspace Materials, Workspace filesystem sync/review operations, and review attention. */
+/** Files: Workspace Materials, sync and review operations, and attention for reviews and recovery. */
 export function createFilesModule(services: CoreServices): CoreModule {
   const { admission, dataRoot } = services;
   return {

@@ -3,6 +3,7 @@ import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { fileWorkerValidateNotebookCandidate } from '../storage/file-worker-client.js';
 import { pageBytesContainCredentialPattern } from './credential-review.js';
 import { NotebookError } from './notebook-error.js';
+import { readNotebookPage } from './notebook-page-read.js';
 import { pinnedNotebookPage } from './notebook-validation.js';
 import { attributedNotebookPageBytes, parseOkfDocument } from './okf.js';
 import { assertSourcePointerEdit, type SourcePointer } from './source-pointers.js';
@@ -41,8 +42,13 @@ export function extractPageSourceRefs(path: string, content: string): readonly s
 const digestsOf = (sources: ReadonlyMap<string, SourcePointer>): ReadonlyMap<string, string> =>
   new Map([...sources].map(([id, { source }]) => [id, source.contentDigest]));
 
-/** Resolves everything that these pages refer to. */
+/**
+ * Resolves everything that these pages refer to.
+ *
+ * @throws OperationError 403 when they cite a page that its marking keeps out of other work.
+ */
 export async function resolveReferenceChecks(input: {
+  readonly ownerScope: KnowledgeOwnerScope;
   readonly pageScopeId: string;
   /** The pages that a pinned reference can name. */
   readonly filesForPins: Readonly<Record<string, string>>;
@@ -56,7 +62,8 @@ export async function resolveReferenceChecks(input: {
   readonly hasWorkHistoryRefs: boolean;
   readonly invalidReferences: string[];
 }> {
-  const { filesForPins, pageScopeId, readableSources, readableWork, referencesByPage } = input;
+  const { filesForPins, ownerScope, pageScopeId, readableSources, readableWork } = input;
+  const { referencesByPage } = input;
   const named = (prefix: string) => [
     ...new Set(
       [...referencesByPage.values()]
@@ -75,11 +82,11 @@ export async function resolveReferenceChecks(input: {
     ...readable.itemIds.map((id) => `item:${id}`),
   ]);
 
-  const isPinned = (ref: string): boolean => {
+  const pinnedPage = (ref: string): string | null => {
     try {
-      return pinnedNotebookPage(ref, filesForPins, pageScopeId) !== null;
+      return pinnedNotebookPage(ref, filesForPins, pageScopeId);
     } catch {
-      return false;
+      return null;
     }
   };
   const resolvedReferences = new Map<string, ReadonlySet<string>>();
@@ -100,8 +107,17 @@ export async function resolveReferenceChecks(input: {
           hasWorkHistoryRefs = true;
         } else invalidReferences.push(ref);
       } else if (parseReferenceUri(ref)) {
-        if (isPinned(ref)) resolved.add(ref);
-        else invalidReferences.push(ref);
+        const id = pinnedPage(ref);
+        if (id === null) invalidReferences.push(ref);
+        else if (
+          readNotebookPage(id, filesForPins[`${id}.md`] as string, ownerScope.kind).isSensitive
+        )
+          throw new OperationError(
+            WORKSPACE_ACCESS_DENIED.code,
+            `The page ${id} is marked as restricted or confidential, so no other page can cite it.`,
+            WORKSPACE_ACCESS_DENIED.status
+          );
+        else resolved.add(ref);
       }
     }
     resolvedReferences.set(pageId, resolved);
@@ -165,6 +181,7 @@ export async function checkNotebookEdit(input: {
 
   const registeredSources = digestsOf(sources);
   const { invalidReferences, resolvedReferences } = await resolveReferenceChecks({
+    ownerScope,
     pageScopeId,
     filesForPins: candidateFiles,
     readableSources: registeredSources,

@@ -104,7 +104,10 @@ export interface CommunicationCredentials {
 
 /** Minimal turn lookup/interrupt seam for worker-run credential observation & revocation. */
 export interface WorkerRunTurnPort {
-  getTurnById?(turnId: string): { readonly status: string };
+  getTurnById?(run: {
+    readonly workspaceId: string;
+    readonly turnId: string;
+  }): Promise<{ readonly status: string } | null>;
 }
 
 /** Existing owners supplied by App assembly. */
@@ -115,18 +118,19 @@ export interface InboundCredentialOwners {
   readonly workerControlGateway?: WorkerControlGateway | undefined;
   readonly inflightCommands?: unknown;
   readonly interruptWorkerTurn?:
-    | ((input: {
-        readonly workspaceId: string;
-        readonly threadId: string;
-        readonly turnId: string;
-        readonly requestId: string;
-        readonly actor: ActorRef;
-      }) => Promise<void>)
+    | ((
+        input: {
+          readonly workspaceId: string;
+          readonly threadId: string;
+          readonly turnId: string;
+          readonly requestId: string;
+          readonly actor: ActorRef;
+        },
+        context: AdmittedOperationContext
+      ) => Promise<void>)
     | undefined;
   readonly nanoHostSessionAuthority?: NanoHostTransportSessionAuthority | undefined;
 }
-
-type TransportTokens = StorageResult<'nanohost', readonly NanoHostTransportTokenRecord[]>;
 
 const unavailableCommunication = {
   state: 'unavailable',
@@ -134,19 +138,14 @@ const unavailableCommunication = {
   reason: 'missing',
 } as const;
 
-const unavailableNanoHost = {
-  state: 'unavailable',
-  owner: 'nanohost',
-  reason: 'missing',
-} as const;
-
 /** Joins the human credential family to independently admitted storage owners. */
 export function createCommunicationCredentialOperationImplementations(
   owners: InboundCredentialOwners & {
     readonly communicationCredentials?: CommunicationCredentials;
+    // A rejected read reaches the caller as a typed storage failure, never as an empty list.
     readonly listNanoHostTransportTokens?: (
       signal?: AbortSignal
-    ) => TransportTokens | Promise<TransportTokens>;
+    ) => readonly NanoHostTransportTokenRecord[] | Promise<readonly NanoHostTransportTokenRecord[]>;
     readonly revokeNanoHostTransportToken?: (
       tokenId: string,
       context: AdmittedOperationContext
@@ -198,10 +197,20 @@ export function createCommunicationCredentialOperationImplementations(
         serverMode: owners.mode === 'server',
         delivery: context.delivery,
       });
-      let transportTokens: TransportTokens = unavailableNanoHost;
+      let transportTokens: readonly NanoHostTransportTokenRecord[] = [];
       let snapshot = initialSnapshot;
       if (owners.listNanoHostTransportTokens && initialSnapshot.administrator) {
-        transportTokens = await owners.listNanoHostTransportTokens(context.signal);
+        try {
+          transportTokens = await owners.listNanoHostTransportTokens(context.signal);
+        } catch (error) {
+          context.signal?.throwIfAborted();
+          throw new OperationError(
+            'nanohost_transport_storage_unavailable',
+            'NanoHost transport credential storage is unavailable.',
+            503,
+            { cause: error }
+          );
+        }
         context.signal?.throwIfAborted();
         await context.recheckAdmission?.();
         snapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
@@ -247,7 +256,10 @@ export function createCommunicationCredentialOperationImplementations(
         });
       }
       for (const run of await runs(actor.userId)) {
-        const turn = owners.store?.getTurnById?.(run.turnId);
+        const turn = await owners.store?.getTurnById?.({
+          workspaceId: run.workspaceId,
+          turnId: run.turnId,
+        });
         items.push({
           kind: 'worker-run',
           id: run.turnId,
@@ -263,8 +275,8 @@ export function createCommunicationCredentialOperationImplementations(
           expiresAt: null,
         });
       }
-      if (administrator && transportTokens.state === 'ready') {
-        for (const record of transportTokens.value) {
+      if (administrator) {
+        for (const record of transportTokens) {
           items.push({ kind: 'nanohost-transport', id: record.tokenId, record });
         }
       }
@@ -346,20 +358,26 @@ export function createCommunicationCredentialOperationImplementations(
             );
           }
           await context.recheckAdmission?.();
-          const existingTurn = owners.store?.getTurnById?.(run.turnId);
+          const existingTurn = await owners.store?.getTurnById?.({
+            workspaceId: run.workspaceId,
+            turnId: run.turnId,
+          });
           if (
             existingTurn &&
             ['completed', 'failed', 'interrupted'].includes(existingTurn.status)
           ) {
             return { status: 'ending' as const };
           }
-          await owners.interruptWorkerTurn({
-            workspaceId: run.workspaceId,
-            threadId: run.threadId,
-            turnId: run.turnId,
-            requestId: randomUUID(),
-            actor: context.actorRef,
-          });
+          await owners.interruptWorkerTurn(
+            {
+              workspaceId: run.workspaceId,
+              threadId: run.threadId,
+              turnId: run.turnId,
+              requestId: randomUUID(),
+              actor: context.actorRef,
+            },
+            context
+          );
           return {
             status: owners.workerControlGateway?.getSessionSnapshot(run.packageSnapshotId)
               ? ('ending' as const)

@@ -98,7 +98,12 @@ export interface KeptContext {
   } | null;
   readonly digest: string;
   /** The Material revisions that the package holds. */
-  readonly materials: readonly { readonly materialId: string; readonly revisionId: string }[];
+  readonly materials: readonly {
+    readonly materialId: string;
+    readonly revisionId: string;
+    readonly contentDigest: string;
+    readonly mediaType: string;
+  }[];
 }
 
 /** Reads a record with its index. Null when they do not name one and the same package. */

@@ -16,7 +16,7 @@ export function createConversationsModule(
   admission: TurnAdmission,
   attention: AttentionSource
 ): CoreModule {
-  const handoffs = createAssistantHandoffs(services, admission);
+  const handoffs = createAssistantHandoffs(services, admission, gateway.nameNewThread);
   return {
     owner: 'Conversations',
     ...createConversationOperations(

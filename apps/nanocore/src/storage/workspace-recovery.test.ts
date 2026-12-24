@@ -23,8 +23,11 @@ import {
   type Reply,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { coreDbPath } from './fs-layout.js';
+
+afterEach(stopCaseCores);
 
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];
 const BACKUP = 'wsbak_01a29bf6-0000-7000-8000-000000000001';

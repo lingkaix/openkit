@@ -1,14 +1,16 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   copyRoot,
   disposeCores,
   ok,
   type Person,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import {
   lastToolResult,
@@ -18,9 +20,15 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 
+afterEach(stopCaseCores);
+
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let provider: ModelProvider;
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 
 beforeAll(async () => {
   team = await seedTeam();

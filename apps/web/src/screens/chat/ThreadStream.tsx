@@ -1812,7 +1812,13 @@ export function ThreadStream({
     chromeOutside && chromeHost && chrome ? createPortal(chrome, chromeHost) : chrome;
   const inlineLens: LensName = phone ? 'work' : lens;
 
-  if (groups.length === 0 && !live.isError) {
+  // The timeline window can learn a finished run before the dashboard poll.
+  // Painting then shows placeholder names, and the later dashboard read moves the list.
+  // Keep the empty conversation until that dashboard read is here.
+  const awaitingDashboard =
+    Boolean(windowRuns?.length) && (dashboard?.turns.length ?? 0) === 0 && !live.isError;
+
+  if ((groups.length === 0 || awaitingDashboard) && !live.isError) {
     if (unavailableTurn)
       return <p className="text-sm text-fg-muted">{timelineCopy.runUnavailable}</p>;
     return (

@@ -10,6 +10,7 @@ import {
   type StorageReadTx,
 } from './core-write-operation-table.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import { decodeStoredTurnRow, type StoredTurnColumns } from './turn-record.js';
 import { workspaceTarget } from './workspace-target.js';
 
 /** Immutable reference to one staged work input or Turn user-message Item. */
@@ -263,19 +264,14 @@ function readTaskSettlementForTurnInTx(
   turnId: string,
   generation: number | undefined
 ): WorkspaceTaskSettlementSnapshot | null {
-  const turnRow = tx.get<{ readonly record_json: string }>(
-    'SELECT record_json FROM control_turns WHERE id = ?',
+  const stored = tx.get<StoredTurnColumns>(
+    `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order
+     FROM control_turns WHERE id = ?`,
     turnId
   );
+  const turnRow = stored ? decodeStoredTurnRow(stored) : null;
   if (!turnRow) return null;
-  let parsedTurn: unknown;
-  try {
-    parsedTurn = JSON.parse(turnRow.record_json);
-  } catch {
-    return null;
-  }
-  if (!parsedTurn || typeof parsedTurn !== 'object' || Array.isArray(parsedTurn)) return null;
-  const binding = (parsedTurn as { readonly agentScope?: unknown }).agentScope;
+  const binding = turnRow.record.agentScope;
   if (!binding || typeof binding !== 'object' || Array.isArray(binding)) return null;
   const { scopeKey, scopeThreadId } = binding as {
     readonly scopeKey?: unknown;

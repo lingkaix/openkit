@@ -5,30 +5,23 @@ import { recordServerAuditEvent } from '../audit-events.js';
 import { OperationError } from '../operation-error.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import {
-  FileWorkerError,
-  fileWorkerListWorkspaceBackups,
-  fileWorkerRemoveWorkspaceBackup,
-} from '../storage/file-worker-client.js';
+import { fileWorkerListWorkspaceBackups } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import type { ServerWorkspaceBackupRequestBinding } from '../storage/workspace-backup-bundle.js';
 import type { StoredWorkspaceBackup } from '../storage/workspace-backup-shelf.js';
-import {
-  activeWorkspaceTargets,
-  coreTarget,
-  workspaceTarget,
-} from '../storage/workspace-target.js';
+import { activeWorkspaceTargets, coreTarget } from '../storage/workspace-target.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import {
   captureWorkspaceBackupOffMain,
   withWorkspacePublisherGate,
 } from '../workspace-snapshot-service.js';
+import { removeOwnWorkspaceBackup } from './backup-removal.js';
 
 /** The command that the manifest of a daily backup names. No person can send it. */
 const COMMAND = 'workspace.backup-daily';
 const ACTOR = { kind: 'system', id: 'daily-backup', responsibleUserId: null } as const;
 
-/** How many daily backups of a Workspace stay. Core removes no other backup. */
+/** How many daily backups of a Workspace stay. Core removes no other backup by itself. */
 const KEPT_DAILY_BACKUPS = 7;
 
 const DAY_MS = 86_400_000;
@@ -107,32 +100,22 @@ export function createDailyWorkspaceBackups({
       capturedRevision,
       lostWorkerFiles,
     });
-    const tooMany = earlier.slice(KEPT_DAILY_BACKUPS - 1);
-    if (tooMany.length === 0) return;
-    const { holdRecordIds } = await client.read(
-      await workspaceTarget(dataRoot, workspaceId),
-      workspaceStorageOperations.ops.deletionHoldCheck,
-      { workspaceId, caller: CORE_CALLER },
-      { signal: shutdown }
-    );
-    // A legal hold on evidence of the Workspace keeps its backups too.
-    if (holdRecordIds.length > 0) return;
-    for (const { backupId } of tooMany.reverse()) {
+    for (const { backupId } of earlier.slice(KEPT_DAILY_BACKUPS - 1).reverse()) {
       try {
-        await fileWorkerRemoveWorkspaceBackup({ ...scope(workspaceId), backupId });
+        await removeOwnWorkspaceBackup(
+          {
+            ...scope(workspaceId),
+            backupId,
+            actor: ACTOR,
+            summary: `Daily Workspace backup ${backupId} removed, because ${KEPT_DAILY_BACKUPS} newer ones exist.`,
+          },
+          shutdown
+        );
       } catch (error) {
-        // Somebody is downloading it. The next day removes it.
-        if (error instanceof FileWorkerError && error.code === 'conflict') continue;
+        // Somebody is downloading it, or a legal hold keeps it. The next day looks again.
+        if (['conflict', 'workspace_deletion_blocked'].includes(codeOf(error) ?? '')) continue;
         throw error;
       }
-      await recordServerAuditEvent(dataRoot, {
-        workspaceId,
-        action: 'workspace.backup-remove',
-        actor: ACTOR,
-        outcome: 'succeeded',
-        resource: `workspace-backup:${backupId}`,
-        summary: `Daily Workspace backup ${backupId} removed, because ${KEPT_DAILY_BACKUPS} newer ones exist.`,
-      });
     }
   }
 

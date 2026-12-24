@@ -63,10 +63,10 @@ export type ProviderCredentialResolver = (
   context?: ProviderCredentialUseContext
 ) => string | null | Promise<string | null>;
 
-/** Tests configured credential presence without resolving Vault material. */
+/** Tests whether a credential can be used, or for a removal whether there is one, without its material. */
 export type ProviderCredentialConfigured = (
   secretRef: string | undefined,
-  purpose?: 'handover'
+  purpose?: 'removal'
 ) => boolean;
 
 const unresolvedProviderCredential: ProviderCredentialResolver = () => null;
@@ -109,8 +109,7 @@ export class ProviderRegistry {
   public canActivateKeyBinding(id: string, configured?: ProviderCredentialConfigured): boolean {
     const profile = this.get(id);
     return Boolean(
-      profile &&
-        (!providerRequiresCredentials(profile) || configured?.(profile.secretRef, 'handover'))
+      profile && (!providerRequiresCredentials(profile) || configured?.(profile.secretRef))
     );
   }
 

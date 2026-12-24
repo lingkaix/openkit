@@ -2,18 +2,25 @@
 import { randomUUID } from 'node:crypto';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   fixtureRoot,
   ok,
   type Reply,
+  runningCore,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { contentDigest, downloadFile, importFile } from '../test-support/workspace-content.js';
 
+afterEach(stopCaseCores);
+
 let core: Core;
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let workspaceId: string;
 let threadId: string;
 

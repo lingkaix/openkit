@@ -1,5 +1,7 @@
 // openkit-test-platform: posix
 // Public-seam contract suite for CR-MEMORY-DECISION-1222 (V-9):
+// one case for each fact; the cases share one deployment and one Core, and each fact owns one
+// person, because a start of a real Core costs seconds and the memory of a person is their own.
 // observes ONLY through compiled Core HTTP operations and persisted user.sqlite / disk records.
 // Anchors: A-PRT-103, A-PRT-104, A-PRT-105, A-PRT-106, A-PRT-109, A-STO-7, docs/core/knowledge.md:99,193.
 import { execFileSync } from 'node:child_process';
@@ -9,9 +11,21 @@ import { join } from 'node:path';
 import { KNOWLEDGE_NOTEBOOK_COMMIT_SCHEMA_VERSION } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  openSession,
+  type Person,
+  runningCore,
+  seedTeam,
+  startCore,
+  stopCaseCores,
+} from '../test-support/core-process.js';
 import { page } from '../test-support/workspace-content.js';
+
+afterEach(stopCaseCores);
 
 function sha256(content: string): string {
   return `sha256:${createHash('sha256').update(content, 'utf8').digest('hex')}`;
@@ -170,19 +184,88 @@ function seedPersistedUserProposal(input: {
 }
 
 describe('User Memory decisions over public HTTP operations and persisted records (CR-MEMORY-DECISION-1222)', () => {
-  afterEach(disposeCores);
+  let core: Core;
+  beforeEach(async () => {
+    core = await runningCore(core);
+  });
+  let team: Awaited<ReturnType<typeof seedTeam>>;
+  let extra1: Person;
+  let extra2: Person;
+
+  beforeAll(async () => {
+    team = await seedTeam();
+    core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    extra1 = await openSession(core, 'extra1', 'sign-up');
+    extra2 = await openSession(core, 'extra2', 'sign-up');
+  }, 180_000);
+  afterAll(disposeCores);
+
+  /** Seeds the memory of one person with a base page and one valid Proposal, with the Core running. */
+  async function arrangeProposal(
+    person: Person,
+    pageId: string,
+    bytes: string,
+    rationale: string
+  ): Promise<{
+    readonly proposalId: string;
+    readonly proposalDigest: string;
+    readonly baseRevision: string;
+    readonly candidateRevision: string;
+    readonly proposalFile: string;
+  }> {
+    const userId = person.userId;
+    const scope = { kind: 'user', userId } as const;
+    const base = ok(
+      await core.call(
+        'memory.create',
+        {
+          baseRevision: null,
+          pageId: 'seed',
+          content: page('Seed', 'Initial memory.', scope),
+          summary: 'Seed memory',
+        },
+        person.session
+      )
+    );
+    return seedPersistedUserProposal({
+      dataRoot: team.dataRoot,
+      userId,
+      baseRevision: base.notebookRevision,
+      pageId,
+      pageBytes: bytes,
+      rationale,
+    });
+  }
+
+  function decideBodyOf(
+    proposal: Readonly<{
+      proposalId: string;
+      proposalDigest: string;
+      baseRevision: string;
+      candidateRevision: string;
+    }>,
+    requestId: string
+  ) {
+    return {
+      proposalId: proposal.proposalId,
+      requestId,
+      decision: 'accepted' as const,
+      proposalDigest: proposal.proposalDigest,
+      baseRevision: proposal.baseRevision,
+      candidateRevision: proposal.candidateRevision,
+    };
+  }
 
   it('keeps direct no-op memory.update answers identical on repeat and conflicts on changed resend (A-PRT-105)', async () => {
-    const team = await seedTeam();
-    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-    const scope = { kind: 'user', userId: team.owner.userId } as const;
+    const person = extra2;
+    const scope = { kind: 'user', userId: person.userId } as const;
     const content = page('Preferences', 'Prefers concise diffs.', scope);
 
     const created = ok(
       await core.call(
         'memory.create',
         { baseRevision: null, pageId: 'pref', content, summary: 'Seed preference' },
-        team.owner.session
+        person.session
       )
     );
     expect(created.changedPageIds).toEqual(['pref']);
@@ -194,11 +277,9 @@ describe('User Memory decisions over public HTTP operations and persisted record
       content,
       summary: 'Re-save identical content with new summary',
     };
-    const first = ok(
-      await core.call('memory.update', updateBody, team.owner.session, updateRequestId)
-    );
+    const first = ok(await core.call('memory.update', updateBody, person.session, updateRequestId));
     const repeat = ok(
-      await core.call('memory.update', updateBody, team.owner.session, updateRequestId)
+      await core.call('memory.update', updateBody, person.session, updateRequestId)
     );
     expect(first.outcome).toBe('published');
     expect(first.changedPageIds).toEqual([]);
@@ -207,116 +288,95 @@ describe('User Memory decisions over public HTTP operations and persisted record
     const changed = await core.call(
       'memory.update',
       { ...updateBody, summary: 'Mutated summary under same key' },
-      team.owner.session,
+      person.session,
       updateRequestId
     );
     expect(changed.status).toBe(409);
     expect(changed.body.code).toBe('idempotency_key_conflict');
   });
 
-  it('commits persisted User Memory Proposals once, validates schema on accept, and fails closed on missing Audit or Proposal Markdown (A-PRT-103..106, A-STO-7, knowledge.md:99,193)', async () => {
-    const team = await seedTeam();
-    let core: Core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-    const userId = team.owner.userId;
+  it('refuses a candidate of an unknown type on accept, and nothing is published (A-PRT-103)', async () => {
+    const person = team.administrator;
+    const userId = person.userId;
     const scope = { kind: 'user', userId } as const;
-
-    const base = ok(
-      await core.call(
-        'memory.create',
-        {
-          baseRevision: null,
-          pageId: 'seed',
-          content: page('Seed', 'Initial memory.', scope),
-          summary: 'Seed memory',
-        },
-        team.owner.session
-      )
-    );
-    await core.kill();
-
-    // Seed one valid Proposal and one invalid-schema Proposal in persisted storage.
-    const validProposal = seedPersistedUserProposal({
-      dataRoot: team.dataRoot,
-      userId,
-      baseRevision: base.notebookRevision,
-      pageId: 'cand',
-      pageBytes: page('Candidate', 'Accepted memory.', scope),
-      rationale: 'Add accepted candidate',
-    });
-    const invalidProposal = seedPersistedUserProposal({
-      dataRoot: team.dataRoot,
-      userId,
-      baseRevision: base.notebookRevision,
-      pageId: 'badtype',
-      pageBytes: page('BadType', 'Invalid type.', scope).replace(
+    const proposal = await arrangeProposal(
+      person,
+      'badtype',
+      page('BadType', 'Invalid type.', scope).replace(
         'type: "KnowledgePage"',
         'type: "UndefinedType"'
       ),
-      rationale: 'Add invalid schema type',
-    });
-
-    core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-
-    // Invalid schema type MUST be refused on accept without advancing head or serving the page.
-    const invalidDecideReq = randomUUID();
-    const invalidReply = await core.call(
-      'memory.proposal.decide',
-      {
-        proposalId: invalidProposal.proposalId,
-        requestId: invalidDecideReq,
-        decision: 'accepted',
-        proposalDigest: invalidProposal.proposalDigest,
-        baseRevision: invalidProposal.baseRevision,
-        candidateRevision: invalidProposal.candidateRevision,
-      },
-      team.owner.session,
-      invalidDecideReq
+      'Add invalid schema type'
     );
-    expect(invalidReply).toMatchObject({
+
+    const requestId = randomUUID();
+    const reply = await core.call(
+      'memory.proposal.decide',
+      decideBodyOf(proposal, requestId),
+      person.session,
+      requestId
+    );
+    expect(reply).toMatchObject({
       status: 400,
       body: { code: 'invalid_request' },
     });
     expect(
-      ok(await core.call('memory.read', { pageId: 'badtype' }, team.owner.session)).page
+      ok(await core.call('memory.read', { pageId: 'badtype' }, person.session)).page
     ).toBeNull();
+    const stillAtBase = ok(
+      await core.call(
+        'memory.create',
+        {
+          baseRevision: proposal.baseRevision,
+          pageId: 'after',
+          content: page('After', 'Written on the unmoved head.', scope),
+          summary: 'Write after the refusal',
+        },
+        person.session
+      )
+    );
+    expect(stillAtBase.outcome).toBe('published');
+  });
 
-    // Valid Proposal reads, accepts once, replays identically, conflicts on changed resend and fresh contrary request.
+  it('publishes an accepted candidate once, and a repeat, a changed repeat and a contrary decision answer rightly (A-PRT-103..105)', async () => {
+    const person = team.owner;
+    const userId = person.userId;
+    const scope = { kind: 'user', userId } as const;
+    const proposal = await arrangeProposal(
+      person,
+      'cand',
+      page('Candidate', 'Accepted memory.', scope),
+      'Add accepted candidate'
+    );
+
     const preview = ok(
       await core.call(
         'memory.proposal.read',
-        { proposalId: validProposal.proposalId, offset: 0 },
-        team.owner.session
+        { proposalId: proposal.proposalId, offset: 0 },
+        person.session
       )
     );
     expect(preview.paths).toEqual(['cand.md']);
 
     const decideRequestId = randomUUID();
-    const decideBody = {
-      proposalId: validProposal.proposalId,
-      requestId: decideRequestId,
-      decision: 'accepted' as const,
-      proposalDigest: validProposal.proposalDigest,
-      baseRevision: validProposal.baseRevision,
-      candidateRevision: validProposal.candidateRevision,
-    };
+    const decideBody = decideBodyOf(proposal, decideRequestId);
     const accepted = ok(
-      await core.call('memory.proposal.decide', decideBody, team.owner.session, decideRequestId)
+      await core.call('memory.proposal.decide', decideBody, person.session, decideRequestId)
     );
     expect(accepted.status).toBe('accepted');
-    expect(accepted.application?.notebookRevision).toBe(validProposal.candidateRevision);
+    expect(accepted.application?.notebookRevision).toBe(proposal.candidateRevision);
     expect(
-      ok(await core.call('memory.read', { pageId: 'cand' }, team.owner.session)).page?.content
+      ok(await core.call('memory.read', { pageId: 'cand' }, person.session)).page?.content
     ).toContain('Accepted memory.');
 
-    // Exact replay and changed resend with intact evidence.
     const replayed = ok(
-      await core.call('memory.proposal.decide', decideBody, team.owner.session, decideRequestId)
+      await core.call('memory.proposal.decide', decideBody, person.session, decideRequestId)
     );
     expect(replayed).toEqual(accepted);
     const changed = await core.call(
       'memory.proposal.decide',
       { ...decideBody, decision: 'rejected' },
-      team.owner.session,
+      person.session,
       decideRequestId
     );
     expect(changed.status).toBe(409);
@@ -325,46 +385,49 @@ describe('User Memory decisions over public HTTP operations and persisted record
     const contrary = await core.call(
       'memory.proposal.decide',
       { ...decideBody, requestId: contraryReq, decision: 'rejected' },
-      team.owner.session,
+      person.session,
       contraryReq
     );
     expect(contrary.status).toBe(409);
     expect(contrary.body.code).toBe('conflict');
+  });
 
-    // Advance head with an unrelated direct memory.create and confirm intact control serves cand after restart.
+  it('asks for recovery without the Audit of the decision (A-STO-7, knowledge.md:193)', async () => {
+    const person = team.outsider;
+    const userId = person.userId;
+    const scope = { kind: 'user', userId } as const;
+    const proposal = await arrangeProposal(
+      person,
+      'cand',
+      page('Candidate', 'Accepted memory.', scope),
+      'Add accepted candidate'
+    );
+    const decideRequestId = randomUUID();
+    const decideBody = decideBodyOf(proposal, decideRequestId);
+    const accepted = ok(
+      await core.call('memory.proposal.decide', decideBody, person.session, decideRequestId)
+    );
+    expect(accepted.status).toBe('accepted');
+
+    // The head moves past the candidate before the damage: the evidence must agree even then (knowledge.md:193).
     const other = ok(
       await core.call(
         'memory.create',
         {
-          baseRevision: validProposal.candidateRevision,
+          baseRevision: proposal.candidateRevision,
           pageId: 'other',
           content: page('Other', 'Unrelated page.', scope),
           summary: 'Add unrelated page',
         },
-        team.owner.session
+        person.session
       )
     );
     expect(other.outcome).toBe('published');
-    await core.kill();
-    core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-    expect(
-      ok(await core.call('memory.read', { pageId: 'cand' }, team.owner.session)).page?.content
-    ).toContain('Accepted memory.');
 
-    // Remove ONLY the knowledge.proposal.decide Audit across restart -> even with head advanced to 'other',
-    // memory.read(cand) and decide MUST refuse recovery_required (knowledge.md:193).
-    await core.kill();
     const dbPath = join(team.dataRoot, 'users', userId, 'db', 'user.sqlite');
-    let savedAuditRow: Record<string, unknown>;
     {
       const db = new Database(dbPath);
       try {
-        savedAuditRow = db
-          .prepare(
-            `SELECT * FROM audit_events WHERE workspace_id IS NULL AND request_id = ? AND action = 'knowledge.proposal.decide'`
-          )
-          .get(decideRequestId) as Record<string, unknown>;
-        expect(savedAuditRow).toBeTruthy();
         const deleted = db
           .prepare(
             `DELETE FROM audit_events WHERE workspace_id IS NULL AND request_id = ? AND action = 'knowledge.proposal.decide'`
@@ -375,50 +438,107 @@ describe('User Memory decisions over public HTTP operations and persisted record
         db.close();
       }
     }
-    core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
     const readWithoutDecideAudit = await core.call(
       'memory.read',
       { pageId: 'cand' },
-      team.owner.session
+      person.session
     );
     expect(readWithoutDecideAudit.body.code).toBe('recovery_required');
     const decideWithoutAudit = await core.call(
       'memory.proposal.decide',
       decideBody,
-      team.owner.session,
+      person.session,
       decideRequestId
     );
     expect(decideWithoutAudit.body.code).toBe('recovery_required');
+  });
 
-    // Restore Audit and remove ONLY Proposal Markdown -> BOTH exact repeat AND changed resend MUST refuse recovery_required (not idempotency_key_conflict).
-    await core.kill();
-    {
-      const db = new Database(dbPath);
-      try {
-        const columns = Object.keys(savedAuditRow);
-        db.prepare(
-          `INSERT INTO audit_events (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`
-        ).run(...columns.map((column) => savedAuditRow[column]));
-      } finally {
-        db.close();
-      }
-    }
-    rmSync(validProposal.proposalFile);
-    core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  it('asks for recovery without the text of the Proposal, also for a changed resend (A-STO-7)', async () => {
+    const person = extra1;
+    const userId = person.userId;
+    const scope = { kind: 'user', userId } as const;
+    const proposal = await arrangeProposal(
+      person,
+      'cand',
+      page('Candidate', 'Accepted memory.', scope),
+      'Add accepted candidate'
+    );
+    const decideRequestId = randomUUID();
+    const decideBody = decideBodyOf(proposal, decideRequestId);
+    const accepted = ok(
+      await core.call('memory.proposal.decide', decideBody, person.session, decideRequestId)
+    );
+    expect(accepted.status).toBe('accepted');
 
+    const other = ok(
+      await core.call(
+        'memory.create',
+        {
+          baseRevision: proposal.candidateRevision,
+          pageId: 'other',
+          content: page('Other', 'Unrelated page.', scope),
+          summary: 'Add unrelated page',
+        },
+        person.session
+      )
+    );
+    expect(other.outcome).toBe('published');
+
+    rmSync(proposal.proposalFile);
     const exactMissingMd = await core.call(
       'memory.proposal.decide',
       decideBody,
-      team.owner.session,
+      person.session,
       decideRequestId
     );
     expect(exactMissingMd.body.code).toBe('recovery_required');
     const changedMissingMd = await core.call(
       'memory.proposal.decide',
       { ...decideBody, decision: 'rejected' },
-      team.owner.session,
+      person.session,
       decideRequestId
     );
     expect(changedMissingMd.body.code).toBe('recovery_required');
-  }, 60000);
+  });
+  it('keeps the page of an accepted candidate readable after a later change and a restart (A-PRT-106)', async () => {
+    const person = team.member;
+    const userId = person.userId;
+    const scope = { kind: 'user', userId } as const;
+    const proposal = await arrangeProposal(
+      person,
+      'cand',
+      page('Candidate', 'Accepted memory.', scope),
+      'Add accepted candidate'
+    );
+    const decideRequestId = randomUUID();
+    const accepted = ok(
+      await core.call(
+        'memory.proposal.decide',
+        decideBodyOf(proposal, decideRequestId),
+        person.session,
+        decideRequestId
+      )
+    );
+    expect(accepted.status).toBe('accepted');
+
+    const other = ok(
+      await core.call(
+        'memory.create',
+        {
+          baseRevision: proposal.candidateRevision,
+          pageId: 'other',
+          content: page('Other', 'Unrelated page.', scope),
+          summary: 'Add unrelated page',
+        },
+        person.session
+      )
+    );
+    expect(other.outcome).toBe('published');
+
+    await core.kill();
+    core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    expect(
+      ok(await core.call('memory.read', { pageId: 'cand' }, person.session)).page?.content
+    ).toContain('Accepted memory.');
+  });
 });

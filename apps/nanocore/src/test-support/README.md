@@ -10,9 +10,11 @@ This directory owns explicit reusable NanoCore test fixtures and no production b
 
 - `mcp-http-stub.ts` records HTTP session and Tool activity for Gateway admission, revocation and cleanup tests.
 
+- `worker-files.ts` runs one Task whose Worker leaves a changed file, and reads through public operations which Sandboxes still hold a place and what became of the files, on top of `outside-host.ts`.
+
 - `worker-secret.ts` stores one secret in the Vault of a seeded deployment and starts Core with an Agent whose Workers get it, on top of `outside-host.ts`.
 
-`local-user.ts` explicitly seeds a canonical fixture User, consumes fixture initialization permission, and completes its User layout before using the production recorded-User reader. Synchronous non-lifecycle callers use this fixture rather than the asynchronous boot initializer. Local identity lifecycle tests use the production initializer directly. The fixture supplies no production default or alternate identifier mechanism.
+What arranges or reads rows directly belongs to the storage owner, in [`../storage/test-support/`](../storage/test-support/README.md). Support here uses public operations or an operation of an owner; `scripts/validate-test-governance.mjs` checks that.
 
 `entity-ids.ts` allocates shared-codec IDs once for process-local fixture keys. Setup and assertions share those exact allocations. It declares no owner derivation and supplies no cross-process replay authority; process-boundary tests pass the recorded IDs explicitly.
 

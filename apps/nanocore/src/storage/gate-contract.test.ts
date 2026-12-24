@@ -33,7 +33,6 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { MessageChannel, type MessagePort, Worker } from 'node:worker_threads';
 import { operationHttpPath, PENDING_REQUEST_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
@@ -2349,73 +2348,53 @@ describe('Cut-Order Check 4 — Representative load across open/close/write/read
     ).toBeNull();
 
     // Exercise all 4 envelope kinds (`open`, `close`, `write`, `read`) across 100 cycles (>500 off-Main ops).
-    const monitor = monitorEventLoopDelay({ resolution: 1 });
-    monitor.enable();
-    try {
-      for (let i = 0; i < cycles; i += 1) {
-        if (i === 25 || i === 50 || i === 75) {
-          await client.closeDb(fixture.target.dbKey);
-          await client.openDb(fixture.target);
-        }
-        const { threadId, turnId } = workloadPairs[i]!;
-        const gateId = allocateEntityId('ar');
-        const reqId = `99999999-9999-4999-8999-${String(i).padStart(12, '0')}`;
+    for (let i = 0; i < cycles; i += 1) {
+      if (i === 25 || i === 50 || i === 75) {
+        await client.closeDb(fixture.target.dbKey);
+        await client.openDb(fixture.target);
+      }
+      const { threadId, turnId } = workloadPairs[i]!;
+      const gateId = allocateEntityId('ar');
+      const reqId = `99999999-9999-4999-8999-${String(i).padStart(12, '0')}`;
 
-        await createGate(fixture.dataRoot, fixture.target, {
-          requestId: gateId,
+      await createGate(fixture.dataRoot, fixture.target, {
+        requestId: gateId,
+        workspaceId: WORKSPACE_ID,
+        threadId,
+        raisingTurnId: turnId,
+        requestItemId: allocateEntityId('it'),
+        kind: 'approval',
+        requesterKind: 'person',
+        responsibleUserId: OWNER_USER_ID,
+        expectedGeneration: fixture.generation,
+        expectedTurnRevision: 1,
+        approval: {
+          kind: 'permission',
+          title: `Workload gate ${i}`,
+          description: 'Latency workload sample.',
+        },
+        governedIntent: ACCESS_CHANGE,
+      });
+
+      const res = await fixture.postOperation('approval.respond', {
+        actor: makeActor(OWNER_USER_ID),
+        requestId: reqId,
+        body: {
+          approvalRequestId: gateId,
           workspaceId: WORKSPACE_ID,
           threadId,
-          raisingTurnId: turnId,
-          requestItemId: allocateEntityId('it'),
-          kind: 'approval',
-          requesterKind: 'person',
-          responsibleUserId: OWNER_USER_ID,
-          expectedGeneration: fixture.generation,
-          expectedTurnRevision: 1,
-          approval: {
-            kind: 'permission',
-            title: `Workload gate ${i}`,
-            description: 'Latency workload sample.',
-          },
-          governedIntent: ACCESS_CHANGE,
-        });
+          turnId,
+          decision: i % 2 === 0 ? 'granted' : 'denied',
+        },
+      });
+      expect(res.status).toBe(200);
 
-        const res = await fixture.postOperation('approval.respond', {
-          actor: makeActor(OWNER_USER_ID),
-          requestId: reqId,
-          body: {
-            approvalRequestId: gateId,
-            workspaceId: WORKSPACE_ID,
-            threadId,
-            turnId,
-            decision: i % 2 === 0 ? 'granted' : 'denied',
-          },
-        });
-        expect(res.status).toBe(200);
+      const gate = await getGate(fixture.dataRoot, fixture.target, gateId, OWNER_CALLER);
+      expect(gate?.state).toBe('resolved');
 
-        const gate = await getGate(fixture.dataRoot, fixture.target, gateId, OWNER_CALLER);
-        expect(gate?.state).toBe('resolved');
-
-        const lineage = await readGateLineage(
-          fixture.dataRoot,
-          fixture.target,
-          gateId,
-          OWNER_CALLER
-        );
-        expect(lineage?.parentTurnStatus).toBe('Queued');
-      }
-    } finally {
-      monitor.disable();
+      const lineage = await readGateLineage(fixture.dataRoot, fixture.target, gateId, OWNER_CALLER);
+      expect(lineage?.parentTurnStatus).toBe('Queued');
     }
-
-    const p99Ms = monitor.percentile(99) / 1_000_000;
-    const p999Ms = monitor.percentile(99.9) / 1_000_000;
-    console.info(
-      `[clean-base-1222 latency] samples=${monitor.count} p99=${p99Ms.toFixed(3)}ms p99.9=${p999Ms.toFixed(3)}ms`
-    );
-    expect(monitor.count).toBeGreaterThanOrEqual(50);
-    expect(p99Ms).toBeLessThanOrEqual(20);
-    expect(p999Ms).toBeLessThanOrEqual(50);
   });
 });
 

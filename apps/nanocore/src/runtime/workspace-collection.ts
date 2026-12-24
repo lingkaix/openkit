@@ -23,7 +23,6 @@ import {
   recordUnavailableFilesOffMain,
   type SandboxCaptureStateResult,
   type SandboxEnd,
-  type SandboxReleaseHandoffRecord,
 } from '../storage/execution-turn-storage-ops.js';
 import { fileWorkerReadVerifiedBytes } from '../storage/file-worker-client.js';
 import type { StoredNanoHostDesiredObject } from '../storage/nanohost-desired-objects-codecs.js';
@@ -236,8 +235,6 @@ async function publish(
 
 /** What became of the files of one Worker in one pass. */
 export interface FilesSettlement {
-  /** The record in Core: the files were collected, or for good they were not. Null while it is open. */
-  readonly record: SandboxReleaseHandoffRecord | null;
   /** Why Core did not take the files in this pass. */
   readonly problem: { readonly code: string; readonly message: string } | null;
   /** Whether a later pass can still collect them. Otherwise the record waits for the end of the Sandbox. */
@@ -270,7 +267,7 @@ export interface WorkerFiles {
       readonly expectedDbGeneration?: number | undefined;
       readonly signal: AbortSignal;
     }
-  ): Promise<SandboxReleaseHandoffRecord>;
+  ): Promise<void>;
 }
 
 /**
@@ -314,9 +311,8 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
     worker: CollectedWorker,
     options: { readonly expectedDbGeneration?: number | undefined; readonly signal: AbortSignal }
   ) => {
-    const record = await confirmFilesRecord(dataRoot, worker, options);
+    await confirmFilesRecord(dataRoot, worker, options);
     open.delete(worker.attemptId);
-    return record;
   };
 
   return {
@@ -329,8 +325,10 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
       const place = { workspaceId, storageRef, workSlot, worker };
       const state = await readSandboxCaptureStateOffMain(dataRoot, place, signal);
       if (!state.capture) throw new Error('Core gave no state of the collection.');
-      if (state.capture.isCommitted)
-        return { record: await confirm(worker, options), problem: null, canCollectLater: false };
+      if (state.capture.isCommitted) {
+        await confirm(worker, options);
+        return { problem: null, canCollectLater: false };
+      }
       let cause: UnavailableFilesCause;
       let isFinal = false;
       let problem: FilesSettlement['problem'];
@@ -342,13 +340,13 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
           },
         });
         if (result) {
-          const record = await confirm(worker, options);
+          await confirm(worker, options);
           if (typeof result.stagingPath === 'string')
             await removePrivateTree(dirname(result.stagingPath)).catch(() => {});
-          return { record, problem: null, canCollectLater: false };
+          return { problem: null, canCollectLater: false };
         }
         // Only the Host could give the files, and they are not mounted any more.
-        return { record: null, problem: null, canCollectLater: false };
+        return { problem: null, canCollectLater: false };
       } catch (error) {
         if (signal.aborted) throw error;
         const reason = error instanceof FilesNotTakenError ? REASONS[error.reason] : null;
@@ -376,7 +374,7 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
         (remainingTimeMs(files.bound) <= 0 || files.requestsLeft <= 0 || mustEndNow());
       if (!isFinal && !isBoundOver) {
         const message = `${problem.message} The changes are not in the Workspace yet. Core tries it again, and otherwise the next Task of the Thread brings them.`;
-        return { record: null, problem: { ...problem, message }, canCollectLater: true };
+        return { problem: { ...problem, message }, canCollectLater: true };
       }
       if (!isFinal)
         problem = {
@@ -387,9 +385,10 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
       const { capture } = await readSandboxCaptureStateOffMain(dataRoot, place, signal);
       const isRead = capture?.request.transfer && !settledResult(capture.request.transfer);
       // The Host may still read the directory, so nobody else writes there before the Sandbox ended.
-      if (isRead) return { record: null, problem, canCollectLater: false };
+      if (isRead) return { problem, canCollectLater: false };
       await recordUnavailableFilesOffMain(dataRoot, { worker, cause, sandboxEnd: null }, signal);
-      return { record: await confirm(worker, options), problem, canCollectLater: false };
+      await confirm(worker, options);
+      return { problem, canCollectLater: false };
     },
 
     async recordAtEnd(worker, { sandboxEnd, ...options }) {
@@ -404,7 +403,7 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
         const { cause } = openFiles(worker.attemptId);
         await recordUnavailableFilesOffMain(dataRoot, { worker, cause, sandboxEnd }, signal);
       }
-      return confirm(worker, options);
+      await confirm(worker, options);
     },
   };
 }
@@ -509,11 +508,11 @@ async function confirmFilesRecord(
   dataRoot: string,
   worker: CollectedWorker,
   options: { readonly expectedDbGeneration?: number | undefined; readonly signal: AbortSignal }
-): Promise<SandboxReleaseHandoffRecord> {
+): Promise<void> {
   const { expectedDbGeneration, signal } = options;
   const { runtimeTargetId: _target, ...occupation } = worker;
   const { collectionId } = executionCaptureKey(worker);
-  return recordSandboxReleaseHandoffOffMain(
+  await recordSandboxReleaseHandoffOffMain(
     dataRoot,
     { ...occupation, collectionId, ...(expectedDbGeneration ? { expectedDbGeneration } : {}) },
     signal

@@ -12,21 +12,25 @@ import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import { deriveEntityId, MAX_ARTIFACT_FILE_BYTES } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
-import type { z } from 'zod';
 import type { CoreServices } from '../composition/core-module.js';
 import { assertAnswerLength } from '../knowledge/knowledge-answer.js';
 import { OperationError } from '../operation-error.js';
+import { MAX_ARTIFACT_MATERIAL_TEXT_BYTES } from '../storage/artifacts/file-records.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
+import { createWorkSourceTools } from './openkit-work-sources.js';
 import {
   OPENKIT_WORK_CATALOG_DIGEST,
   OPENKIT_WORK_TOOLS,
+  parseToolArguments as parse,
   WorkRequestInputArgsSchema,
   WorkSubmitArtifactArgsSchema,
 } from './openkit-work-supply.js';
+import { workspaceHistory } from './work-history.js';
+import { requireGivenMaterial } from './worker-context-record.js';
 import { createSecretCheck } from './worker-file-secrets.js';
 import { availableOperations, requestOfCall, workerEntry } from './worker-operation-entry.js';
 import { workerToolOperations } from './worker-tool-operations.js';
@@ -83,6 +87,24 @@ export type CaptureWorkerFile = (input: {
   readonly maxByteLength: number;
   readonly signal: AbortSignal;
 }) => Promise<CapturedWorkerFile | null>;
+
+/** Refuses bytes that are no UTF-8 text. A person reads and edits a Material as text. */
+function createTextCheck() {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const read = (bytes?: Buffer) => {
+    try {
+      decoder.decode(bytes, { stream: bytes !== undefined });
+    } catch (cause) {
+      throw new OperationError(
+        'invalid_request',
+        'A new revision of a Material has to be UTF-8 text.',
+        400,
+        { cause }
+      );
+    }
+  };
+  return { write: read, end: () => read() };
+}
 
 type Tool = (worker: CallingWorker, value: unknown, use: ToolUse) => CheckedCall;
 
@@ -149,13 +171,6 @@ export function createOpenkitWorkTools(
   const submit: Tool = (worker, value, { signal, authorize }) => {
     const submission = parse(WorkSubmitArtifactArgsSchema, value);
     const { requestId, path, kind, title, mediaType, materialProposal } = submission;
-    // A proposal has to start from a revision that the Worker received, and none receives any yet.
-    if (materialProposal)
-      throw new OperationError(
-        'invalid_request',
-        'This Turn received no Material, so it cannot propose a new revision of one.',
-        400
-      );
     const relativePath = sessionPath(worker.environment, path);
     const { snapshotId, scope } = worker.environment;
     const artifactId = deriveEntityId('ar', [snapshotId, scope.turnId, requestId]);
@@ -165,9 +180,22 @@ export function createOpenkitWorkTools(
       const { ops } = workerToolOperations;
       const known = { ...request, requestId, artifactId, meaning };
       if (await client.read(target, ops.submitted, known, { signal })) return { artifactId };
+      const base =
+        materialProposal &&
+        (await requireGivenMaterial(
+          { ...workspaceHistory(dataRoot, scope.workspaceId, worker.caller), signal },
+          scope,
+          materialProposal
+        ));
+      if (base && base.mediaType !== mediaType)
+        throw new OperationError(
+          'invalid_request',
+          `A new revision of this Material needs the media type ${base.mediaType}.`,
+          400
+        );
 
       const { turnId } = scope;
-      const maxByteLength = MAX_ARTIFACT_FILE_BYTES;
+      const maxByteLength = base ? MAX_ARTIFACT_MATERIAL_TEXT_BYTES : MAX_ARTIFACT_FILE_BYTES;
       const file = await captureFile({
         turnId,
         requestId,
@@ -179,7 +207,12 @@ export function createOpenkitWorkTools(
         throw new OperationError('not_found', 'There is no finished file at this path.', 404);
       try {
         const check = createSecretCheck(file.secrets);
-        for await (const chunk of createReadStream(file.path, { signal })) check(chunk as Buffer);
+        const text = base && createTextCheck();
+        for await (const chunk of createReadStream(file.path, { signal })) {
+          check(chunk as Buffer);
+          text?.write(chunk as Buffer);
+        }
+        text?.end();
         // Copying a large file takes time, and the person can lose access meanwhile.
         const { caller } = await authorize();
         const { byteLength, contentDigest, path: payloadPath } = file;
@@ -200,6 +233,7 @@ export function createOpenkitWorkTools(
             byteLength,
             contentDigest,
             payloadPath,
+            materialProposal: materialProposal ?? null,
           },
           { signal }
         );
@@ -243,24 +277,37 @@ export function createOpenkitWorkTools(
     return { run };
   };
 
+  const sources = createWorkSourceTools(services);
+  const SOURCE_TOOLS = new Set(['work_source_read', 'work_source_search', 'work_source_view']);
+
   /** The Tools that work today. The others are not offered, so no agent plans with them. */
   const tools: ReadonlyMap<string, Tool> = new Map([
     ['work_input_request', ask],
     ['work_artifact_submit', submit],
+    ['work_source_read', sources.read],
+    ['work_source_search', sources.search],
+    ['work_source_view', sources.view],
     [operationToolName('knowledge.ask'), askKnowledge],
     [operationToolName('knowledge.tell'), tellKnowledge],
     [operationToolName('automation.event-admit'), admitEvent],
   ]);
 
-  /** The Tools that no administrator turned off. */
-  async function offered(): Promise<ReadonlySet<string>> {
-    const available = await availableOperations(services, [
-      ...KNOWLEDGE_TOOLS.values(),
-      'automation.event-admit',
+  /**
+   * The Tools that no administrator turned off. The Tools for sources are offered when the package of
+   * the Worker has a source, because without one they cannot do anything.
+   */
+  async function offered(
+    environment: AgentEnvironmentPackage,
+    signal: AbortSignal
+  ): Promise<ReadonlySet<string>> {
+    const [available, hasSources] = await Promise.all([
+      availableOperations(services, [...KNOWLEDGE_TOOLS.values(), 'automation.event-admit']),
+      sources.hasSources(environment, signal),
     ]);
     const paused = Boolean(services.runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
     return new Set(
       [...tools.keys()].filter((name) => {
+        if (SOURCE_TOOLS.has(name)) return hasSources;
         if (name === operationToolName('automation.event-admit'))
           return !paused && available.has('automation.event-admit');
         const operation = KNOWLEDGE_TOOLS.get(name);
@@ -275,13 +322,13 @@ export function createOpenkitWorkTools(
     needsRunningTurn: true,
     givesMcpResults: false,
     supplies: (toolName) => tools.has(toolName),
-    describe: async () => ({
+    describe: async ({ signal }) => ({
       transport: 'builtin',
       health: 'ready',
-      toolNames: [...(await offered())],
+      toolNames: [...(await offered(environment, signal))],
     }),
-    list: async () => {
-      const names = await offered();
+    list: async ({ signal }) => {
+      const names = await offered(environment, signal);
       return OPENKIT_WORK_TOOLS.filter(({ name }) => names.has(name)).map(
         ({ name, description, inputSchema }) => ({
           name,
@@ -295,8 +342,8 @@ export function createOpenkitWorkTools(
     },
     find: async (toolName, use) => {
       if (
-        toolName === operationToolName('automation.event-admit') &&
-        !(await offered()).has(toolName)
+        (toolName === operationToolName('automation.event-admit') || SOURCE_TOOLS.has(toolName)) &&
+        !(await offered(environment, use.signal)).has(toolName)
       )
         return null;
       const tool = tools.get(toolName);
@@ -316,13 +363,6 @@ export const pendingResult = (kind: 'approval' | 'user-input', requestId: string
 
 const LATER_TURN =
   'The outcome arrives as input of a later Turn. Continue with other work or finish this Turn. Do not wait, and do not call again to get it.';
-
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
-  const { success, data, error } = schema.safeParse(value);
-  if (success) return data;
-  const fields = [...new Set(error.issues.map(({ path }) => path.join('.')))].join(', ');
-  throw new OperationError('invalid_request', `These arguments are not valid: ${fields}.`, 400);
-}
 
 const outputRoots = ({ workspace }: AgentEnvironmentPackage) =>
   workspace.outputs

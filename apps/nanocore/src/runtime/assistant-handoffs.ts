@@ -63,7 +63,7 @@ export async function recordHandoffOutcome(
 export async function startHandoffTask(
   scope: WorkspaceHistoryScope,
   task: Omit<StartTaskRequest, 'owner' | 'caller' | 'contentRoot'>
-): Promise<void> {
+) {
   const { client, target, request } = await connect(scope, 'write');
-  await client.write(target, startTask, { ...request, ...task });
+  return client.write(target, startTask, { ...request, ...task });
 }

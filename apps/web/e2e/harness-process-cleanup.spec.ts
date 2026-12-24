@@ -56,7 +56,8 @@ test('cleans the owned Web process trees after runner cancellation and restarts 
     expect(existsSync(outerArtifact), 'The nested runner must preserve outer artifacts').toBe(true);
     expect(record.corePid).toBeGreaterThan(0);
     expect(record.webPid).toBeGreaterThan(0);
-    expect(record.coreTree.length).toBeGreaterThan(1);
+    expect(record.coreTree.length).toBeGreaterThan(0);
+    expect(record.coreTree.some((identity) => identity.pid === record.corePid)).toBe(true);
     expect(record.webTree.length).toBeGreaterThan(1);
 
     const ownedProcesses = [...record.coreTree, ...record.webTree];

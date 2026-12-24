@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { withStagedMediaSource } from '@openkit/storage';
 import { z } from 'zod';
+import { UPLOAD_PREFIX } from '../storage/artifacts/file-payload.js';
 import {
   type MediaByteSource,
   MediaProcessFailure,
@@ -35,7 +36,7 @@ export interface VisionViewLimits {
 }
 
 /** Release defaults, independent of upload acceptance and model media-token admission. */
-export const VISION_VIEW_LIMITS: Readonly<VisionViewLimits> = Object.freeze({
+const VISION_VIEW_LIMITS: Readonly<VisionViewLimits> = Object.freeze({
   maxInputBytes: 67_108_864,
   maxDimension: 16_384,
   maxPixels: 16_777_216,
@@ -168,7 +169,7 @@ export async function processVisionView(input: ProcessVisionViewInput): Promise<
       input.temporaryRoot,
       input.reserveTemporaryBytes,
       signal,
-      'vision-view-',
+      UPLOAD_PREFIX,
       async (sourcePath): Promise<Extract<VisionViewResult, { status: 'available' }>> => {
         const configuration = {
           ...limits,

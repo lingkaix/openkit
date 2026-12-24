@@ -59,6 +59,9 @@ import { workspaceTarget } from './workspace-target.js';
 
 const roots: string[] = [];
 
+/** No Turn waits in Execution. */
+const alone = <T>(store: (othersWaiting: number) => Promise<T>) => store(0);
+
 afterEach(async () => {
   await shutdownAllCoreStorageClients();
   for (const root of roots.splice(0)) {
@@ -580,6 +583,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const retried = await retryDeniedSchedulerAdmissionOffMain(dataRoot, {
       queueEntryId: queued.queueEntryId,
       workspaceId,
+      othersWaiting: 0,
     });
     expect(retried.status).toBe('queued');
     expect(retried.denialReason).toBeNull();
@@ -1585,7 +1589,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       (err: unknown) => err instanceof OperationError && err.code === 'workspace_access_denied'
     );
 
-    // Composition A2: scheduler.retry and scheduler.cancel Audit records the acting member (NOT null, NOT original requestId)!
+    // Composition A2: the Audit of scheduler.cancel records the acting member (NOT null, NOT original requestId)!
     const userTurnId = allocateEntityId('tu');
     const stagedRef = {
       owner: { kind: 'workspace' as const, workspaceId },
@@ -1616,53 +1620,32 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       denialReason: 'authority-denied',
     });
 
-    const retryReqId = '00000000-0000-7000-8000-000000000101';
     const cancelReqId = '00000000-0000-7000-8000-000000000102';
-    const retryCtxB = {
+    const cancelCtxB = {
       kind: 'public' as const,
       actor: { kind: 'session' as const, userId: userB, sessionId: 'sess_b' },
       actorRef: { kind: 'user' as const, id: userB },
       caller: callerB,
       authentication: { credentialKind: 'session' as const, credentialId: null },
-      publicRequestId: retryReqId,
+      publicRequestId: cancelReqId,
       scope: { kind: 'workspace' as const, workspaceId },
     };
-    const retryRes = await withWorkerWorkspaceMembership(
-      coreDb,
-      { mode: 'workspace', workspaceId, actor: retryCtxB.actor },
-      () =>
-        ops['scheduler.retry']!(
-          { workspaceId, queueEntryId: userEntry.queueEntryId },
-          retryCtxB as never
-        )
-    );
-    expect(retryRes).toEqual({ retried: true });
     const cancelRes = await withWorkerWorkspaceMembership(
       coreDb,
-      { mode: 'workspace', workspaceId, actor: retryCtxB.actor },
+      { mode: 'workspace', workspaceId, actor: cancelCtxB.actor },
       () =>
-        ops['scheduler.cancel']!({ workspaceId, queueEntryId: userEntry.queueEntryId }, {
-          ...retryCtxB,
-          publicRequestId: cancelReqId,
-        } as never)
+        ops['scheduler.cancel']!(
+          { workspaceId, queueEntryId: userEntry.queueEntryId },
+          cancelCtxB as never
+        )
     );
     expect(cancelRes).toEqual({ cancelled: true });
 
     const schedulerAudits = (
       await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER)
-    ).filter(
-      (ev) =>
-        ev.action === 'scheduler.admission.retry' || ev.action === 'scheduler.admission.cancel'
-    );
-    expect(schedulerAudits).toHaveLength(2);
+    ).filter((ev) => ev.action === 'scheduler.admission.cancel');
+    expect(schedulerAudits).toHaveLength(1);
     expect(schedulerAudits[0]!).toMatchObject({
-      action: 'scheduler.admission.retry',
-      actor: { kind: 'user', id: userB },
-      authentication: { credentialKind: 'session', credentialId: null },
-      requestId: retryReqId,
-      outcome: 'succeeded',
-    });
-    expect(schedulerAudits[1]!).toMatchObject({
       action: 'scheduler.admission.cancel',
       actor: { kind: 'user', id: userB },
       authentication: { credentialKind: 'session', credentialId: null },
@@ -1735,6 +1718,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const scanDeps = {
       schedules: reopenedStore,
       now: () => '2026-12-22T03:01:00.000Z',
+      whileAdmitting: alone,
       resolveSelection: () => ({
         kind: 'ready' as const,
         agentId: 'agent-default',
@@ -1869,6 +1853,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       {
         schedules: store,
         resolveSelection: readySelection,
+        whileAdmitting: alone,
         now: () => '2026-12-22T04:01:05.000Z',
         createTurn: async (scope, input) => {
           createCalls += 1;
@@ -1989,7 +1974,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       StoreRecordNotFoundError
     );
     const cancelBeforePub = await publishAutomationOccurrence(
-      { schedules: store, resolveSelection: readySelection },
+      { schedules: store, resolveSelection: readySelection, whileAdmitting: alone },
       occCancelBefore
     );
     expect(cancelBeforePub.status).toBe('refused');
@@ -2016,7 +2001,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       cancelAfterThreadId
     );
     const cancelAfterPub = await publishAutomationOccurrence(
-      { schedules: store, resolveSelection: readySelection },
+      { schedules: store, resolveSelection: readySelection, whileAdmitting: alone },
       occCancelAfter
     );
     expect(cancelAfterPub.status).toBe('accepted');
@@ -2084,7 +2069,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       wsAdditive.close();
     }
     const additivePub = await publishAutomationOccurrence(
-      { schedules: store, resolveSelection: readySelection },
+      { schedules: store, resolveSelection: readySelection, whileAdmitting: alone },
       occAdditive
     );
     expect(additivePub.status).toBe('accepted');
@@ -2139,6 +2124,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const deps = {
       schedules: store,
       now: () => '2026-12-22T05:00:15.000Z',
+      whileAdmitting: alone,
       resolveSelection: () => ({
         kind: 'ready' as const,
         agentId: 'agent-default',
@@ -2277,6 +2263,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       dataRoot,
       automationStore: reopenedStore2,
       resolveSelection: deps.resolveSelection,
+      whileAdmitting: alone,
       beginAutomationTurn: async () => {},
       verifyPollWorker: deps.verifyPollWorker,
     });
@@ -2309,6 +2296,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const stoppingTriggerOps = createExternalTriggerOperationImplementations({
       dataRoot,
       automationStore: reopenedStore2,
+      whileAdmitting: alone,
       resolveSelection: async (occ) => {
         await endTurn(historyScope, poll2Source.turnId, {
           outcome: 'completed',
@@ -2379,6 +2367,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const pub = await publishAutomationOccurrence(
       {
         schedules: store,
+        whileAdmitting: alone,
         resolveSelection: () => ({ kind: 'refused', reason: 'selection_unavailable' }),
       },
       idleSlot!
@@ -2433,6 +2422,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       schedules: store,
       now: () => '2026-12-22T07:00:15.000Z',
       resolveSelection: readySelection,
+      whileAdmitting: alone,
       verifyPollWorker: (entry: { readonly turnId: string }, source: { readonly turnId: string }) =>
         entry.turnId === source.turnId,
     };
@@ -2603,6 +2593,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       schedules: reopenedStore,
       now: () => '2026-12-22T07:05:20.000Z',
       resolveSelection: readySelection,
+      whileAdmitting: alone,
     });
     const scanRefused = scanResults.find((r) => r.occurrence.id === unqueuedForScan.id);
     expect(scanRefused?.status).toBe('refused');
@@ -2644,6 +2635,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
           schedules: reopenedStore,
           now: () => '2026-12-22T07:05:35.000Z',
           resolveSelection: readySelection,
+          whileAdmitting: alone,
         } as never,
         {
           source: poll2Source,

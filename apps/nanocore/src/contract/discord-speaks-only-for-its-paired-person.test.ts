@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -8,14 +8,21 @@ import {
   openSession,
   type Person,
   type Reply,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { DiscordSender, type Forgery } from '../test-support/discord-sender.js';
 import { type Raised, raiseRestriction } from '../test-support/governed-change.js';
 
+afterEach(stopCaseCores);
+
 const discord = new DiscordSender();
 let core: Core;
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let workspaceId: string;
 let administrator: Person;
 let owner: Person;

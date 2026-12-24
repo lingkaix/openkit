@@ -1,3 +1,4 @@
+import type { WorkerCredentialFileBinding } from '@openkit/config-schema';
 import {
   type NanoHostCleanupCarriage,
   nanoHostIncarnationIdFromBackendSessionId,
@@ -26,6 +27,8 @@ export interface TurnSandboxCreateCarriage {
   readonly imageDigest: string;
   readonly policyIntent: object;
   readonly storage: WorkerStorageCarriage;
+  /** The secret files that the Host prepares: their names, targets and protection. */
+  readonly credentialBindings?: readonly WorkerCredentialFileBinding[] | undefined;
 }
 
 /**
@@ -35,11 +38,12 @@ export interface TurnSandboxCreateCarriage {
 export function deriveTurnSandboxCreate(
   identity: Pick<ControlBackendSessionResult, 'backendSessionId' | 'packageSnapshotId'>,
   attemptId: string,
-  { imageDigest, policyIntent, storage }: TurnSandboxCreateCarriage
+  { imageDigest, policyIntent, storage, credentialBindings = [] }: TurnSandboxCreateCarriage
 ) {
   const incarnationId = nanoHostIncarnationIdFromBackendSessionId(identity.backendSessionId);
   return createNanoHostEffectRequest(identity, attemptId, 'sandbox.create', {
     ...{ incarnationId, sandboxId: incarnationId, imageDigest, policyIntent, storage },
+    ...(credentialBindings.length > 0 ? { credentialBindings } : {}),
   });
 }
 

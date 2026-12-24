@@ -106,10 +106,9 @@ export function createGoalTaskTools(
         );
         const { code, message, status } = WORKSPACE_ACCESS_DENIED;
         if (!kernel) throw new OperationError(code, message, status);
-        const facts = admission.checkWorkerTurn('task.start', actor, workspaceId, {
-          input,
-          agentId,
-        });
+        const request = { input, agentId };
+        // A full queue is no reason yet: that depends on what else works for the Goal.
+        const facts = admission.checkWorkerTurn('task.start', actor, workspaceId, request, false);
         return { kernel, facts };
       }
     );
@@ -167,6 +166,7 @@ export function createGoalTaskTools(
           contentRoot: contentMount(dataRoot, { kind: 'workspace', workspaceId }).root,
           name: asked.objective.slice(0, 100),
           facts,
+          hasRoom: admission.hasRoom(),
         },
         { signal }
       );
@@ -177,12 +177,13 @@ export function createGoalTaskTools(
           actor: { kind: 'user', id: actor.userId },
         });
     }
-    const { modelId, status, ...started } = task;
+    const { modelId, status, isOnlyWork, ...started } = task;
     if (status === 'pending')
       await admission.begin({ workspaceId, ...started }, actor, {
         // It names the Turn and not this call, so that a repeat continues the same hand-over.
         requestId: uuidv5(JSON.stringify(['goal-task-start', started.turnId])),
         modelId: modelId ?? undefined,
+        mayWaitAlways: isOnlyWork,
       });
     return { ...started, status };
   }

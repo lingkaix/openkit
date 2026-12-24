@@ -366,13 +366,19 @@ export function inWorkspace<T>(
   return client.asFileWriter(() => client.inWorkspace(workspaceId, change, { signal }));
 }
 
+/** What the rights of a Worker depend on. */
+export type WorkerReaderRun = Pick<
+  ContextRun,
+  'workspaceId' | 'agentId' | 'launchId' | 'packageSnapshotId' | 'requestId' | 'authority'
+> & { readonly turn: Pick<Turn, 'id' | 'threadId' | 'triggerActor'> };
+
 /**
  * The rights that a Worker reads with: those of its person, less what a Policy closes to its Agent.
  * It refuses when the person may not read the Thread of the work now.
  */
-async function readerOf(
-  owner: ContextOwner,
-  { workspaceId, turn, agentId, launchId, packageSnapshotId, requestId, authority }: ContextRun
+export async function readerOf(
+  owner: Pick<ContextOwner, 'dataRoot' | 'runtimeConfig'>,
+  { workspaceId, turn, agentId, launchId, packageSnapshotId, requestId, authority }: WorkerReaderRun
 ): Promise<{ readonly caller: StorageCaller; readonly isOwnOpen: boolean }> {
   const { dataRoot } = owner;
   const { threadId, triggerActor } = turn;

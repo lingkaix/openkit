@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { listServerAuditEvents } from '../audit-events.js';
+import { listServerAuditEvents, listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -475,7 +475,7 @@ describe('Vault rows only the storage owner can arrange', () => {
     expect(coreSpy).not.toHaveBeenCalled();
     expect(wsSpy).not.toHaveBeenCalled();
   });
-  it('lists pending grant requests, executes approved vault.grant-issue once via runApprovedCommand, and refuses repeats (B1)', async () => {
+  it('lists pending grant requests, executes approved vault.grant-issue once via runApprovedCommand, and gives a repeat the first answer (B1)', async () => {
     const {
       dataRoot,
       coreDb,
@@ -636,13 +636,13 @@ describe('Vault rows only the storage owner can arrange', () => {
         expect(grants[0]?.approvalId).toBe(requestId);
         expect(grants[0]?.policyDecisionId).toBeTruthy();
 
-        // Second issue on the same approval refuses pending_request_used and creates no 2nd grant.
+        // A second issue on the same approval gives the first answer and creates no second grant.
         await expect(
           vaultOps['vault.grant-issue'](
             { workspaceId, threadId, approvalRequestId: requestId },
             context
           )
-        ).rejects.toMatchObject({ code: 'pending_request_used', status: 409 });
+        ).resolves.toEqual(issued);
         expect(
           await listVaultGrantsOffMain(dataRoot, { ownerScope: 'workspace', workspaceId })
         ).toHaveLength(1);
@@ -738,6 +738,143 @@ describe('Vault rows only the storage owner can arrange', () => {
     expect(coreSpy).not.toHaveBeenCalled();
     expect(wsSpy).not.toHaveBeenCalled();
     void unlockState;
+  });
+  it('issues no grant when the person who asked signed out while the Policy decided', async () => {
+    const { dataRoot, coreDb, workspaceId, ownerUserId, unlockState } = await setupVaultFixture();
+    const owner = { ownerScope: 'workspace', workspaceId } as const;
+    const administratorId = allocateEntityId('usr');
+    const sessionId = randomUUID();
+    const nowMs = Date.now();
+    coreDb.sqlite
+      .prepare(
+        `INSERT INTO users (
+           id, display_name, email, email_verified, image, created_at, updated_at, kind, status
+         ) VALUES (?, 'Administrator', ?, 1, NULL, ?, ?, 'local', 'active')`
+      )
+      .run(administratorId, `${administratorId}@local.openkit.invalid`, nowMs, nowMs);
+    coreDb.sqlite
+      .prepare(
+        `INSERT INTO session (id, user_id, token, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(sessionId, ownerUserId, randomUUID(), nowMs + 3_600_000, nowMs, nowMs);
+    // The seeded owner is a local person. Only a person of a server has a session.
+    coreDb.sqlite.prepare("UPDATE users SET kind = 'server' WHERE id = ?").run(ownerUserId);
+    const administrator: Actor = { kind: 'local', userId: administratorId };
+    const requester: Actor = { kind: 'session', userId: ownerUserId, sessionId };
+    const contextOf = (actor: Actor, isAdministrator: boolean): AdmittedOperationContext => ({
+      kind: 'public',
+      actor,
+      actorRef: { kind: 'user', id: actor.userId },
+      caller: {
+        kind: 'user',
+        userId: actor.userId,
+        isDeploymentAdministrator: isAdministrator,
+      },
+      scope: { kind: 'workspace', workspaceId },
+    });
+
+    const referenceId = allocateEntityId('vault');
+    const threadId = allocateEntityId('th');
+    const now = new Date(nowMs).toISOString();
+    await unlockState.backend().store(
+      { referenceId, material: `fixture-secret-${randomUUID()}`, metadata: owner },
+      async () =>
+        (
+          await createVaultReferenceOffMain(dataRoot, {
+            ...{ referenceId, ...owner },
+            displayName: 'Key',
+            secretKind: 'api-key',
+            backendKind: 'encrypted-file',
+            backendLocator: `encrypted-file://workspace/${workspaceId}/vault/${referenceId}`,
+          })
+        ).reference
+    );
+    await createThread(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId },
+      name: 'Grant',
+      preview: 'Grant',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    let signsOut = false;
+    const policyInterception = new PolicyInterception();
+    const decide = policyInterception.decide.bind(policyInterception);
+    vi.spyOn(policyInterception, 'decide').mockImplementation(async (input) => {
+      const decision = await decide(input);
+      if (signsOut) coreDb.sqlite.prepare('DELETE FROM session WHERE id = ?').run(sessionId);
+      return decision;
+    });
+    const vaultOps = createVaultOperationImplementations({
+      coreDb: { dataRoot },
+      dataRoot,
+      vaultUnlockState: unlockState,
+      policyInterception,
+      readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
+    });
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+    /** Asks as the owner of the Workspace, and lets the administrator approve and issue. */
+    const issueRequested = async () => {
+      const requestId = allocateEntityId('ar');
+      const terms = {
+        ownerScope: 'workspace' as const,
+        referenceId,
+        lifetime: 'workspace' as const,
+        injectionPath: 'gateway-only' as const,
+      };
+      const { raisingTurnId } = await withWorkerWorkspaceMembership(
+        { dataRoot },
+        { mode: 'workspace', workspaceId, actor: requester, memberUserIds: [ownerUserId] },
+        () =>
+          vaultOps['vault.grant-request'](
+            { workspaceId, threadId, requestId, terms },
+            contextOf(requester, false)
+          )
+      );
+      const actorAuthority = {
+        isDeploymentAdministrator: true,
+        policyPermits: true,
+        policyVersionId: 'vault-test',
+      };
+      const caller = { actorId: administratorId, actorAuthority };
+      const gate = await getGate(dataRoot, target, requestId, caller);
+      await respondGate(dataRoot, target, {
+        ...{ workspaceId, threadId, turnId: raisingTurnId, ...caller },
+        approvalRequestId: requestId,
+        decision: 'granted',
+        decidingCredential: administrator,
+        requestId: allocateEntityId('cap'),
+        expectedUpdatedAt: gate!.updatedAt,
+        expectedGeneration: target.generation,
+        expectedTurnRevision: 1,
+      });
+      return withWorkerWorkspaceMembership(
+        { dataRoot },
+        { mode: 'all', actor: administrator },
+        () =>
+          vaultOps['vault.grant-issue'](
+            { workspaceId, threadId, approvalRequestId: requestId },
+            contextOf(administrator, true)
+          )
+      );
+    };
+
+    const { grantId } = await issueRequested();
+    signsOut = true;
+    await expect(issueRequested()).rejects.toMatchObject({ status: 403 });
+    expect((await listVaultGrantsOffMain(dataRoot, owner)).map((grant) => grant.grantId)).toEqual([
+      grantId,
+    ]);
+    const events = await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER);
+    const issued = events.filter(
+      ({ action, outcome }) => action === 'vault.grant-issue' && outcome === 'succeeded'
+    );
+    expect(issued).toHaveLength(1);
   });
   it('allocates genuine UUIDv7 grant IDs via receipt.allocatedIdField and rejects expired-receipt replays on prior effect (round 2 A3)', async () => {
     const { dataRoot, coreDb, localActor, context, unlockState } = await setupVaultFixture();

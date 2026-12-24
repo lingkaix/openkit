@@ -58,9 +58,9 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
+  isActiveServerMcpReference,
   isServerMcpGrant,
   isServerMcpReference,
-  isUsableServerMcpReference,
 } from '../vault/server-mcp-authority.js';
 import { VaultGrantNarrowingError } from '../vault/vault-grants.js';
 import { getVaultGrantOffMain, getVaultReferenceOffMain } from '../vault/vault-storage.js';
@@ -166,7 +166,7 @@ export function createServerMcpOperationImplementations(
         { ownerScope: 'server' },
         grant.vaultReferenceId
       );
-      if (!reference || !isUsableServerMcpReference(vault, reference)) return false;
+      if (!reference || !isActiveServerMcpReference(vault, reference)) return false;
       references.add(reference.referenceId);
     }
     return references.size === 2;
@@ -210,7 +210,7 @@ export function createServerMcpOperationImplementations(
   const currentBackendReference = async (id: string) => {
     const value = await readServerReference(id);
     const vault = backend();
-    if (!isUsableServerMcpReference(vault, value)) {
+    if (!isActiveServerMcpReference(vault, value)) {
       throw new OperationError(
         'recovery_required',
         'Server MCP credential requires inspection.',

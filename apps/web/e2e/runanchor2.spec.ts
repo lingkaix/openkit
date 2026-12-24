@@ -8,7 +8,12 @@ import { type CoreClient, createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, isThreadId, isWorkspaceId } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
 import { tw8Fixture } from '../src/screens/chat/timeline/tw8-verify-fixture';
-import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
+import {
+  type IsolatedWebStack,
+  ownerCookie,
+  signInStandInOwner,
+  startWorkerWebStack,
+} from './_lib/servers.js';
 
 // RUNANCHOR-VERIFY S2 / Conversation Timeline U12: a pending run back-link
 // waits for addressability without repeatedly fighting a user's modal. The
@@ -32,12 +37,12 @@ let workspaceId: string;
 test.describe('RUNANCHOR2 placement respects modal-owned focus', () => {
   test.setTimeout(180_000);
   test.beforeAll(async () => {
-    stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-    client = createCoreClient({ baseUrl: stack.coreUrl });
-    const workspace = (await client.operations['workspace.list']({})).items[0]?.workspace;
-    if (!workspace || !isWorkspaceId(workspace.id))
-      throw new Error('The isolated stack has no admitted Workspace identity.');
-    workspaceId = workspace.id;
+    stack = await startWorkerWebStack();
+    client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
+    const demoWorkspaceId = stack.demo?.workspaceId;
+    if (!demoWorkspaceId || !isWorkspaceId(demoWorkspaceId))
+      throw new Error('The server stack created no Demo Workspace.');
+    workspaceId = demoWorkspaceId;
   });
   test.afterAll(async () => {
     await stack?.stop();
@@ -123,7 +128,7 @@ async function runJourney(page: Page, kind: Journey) {
     workspaceId,
     threadId: thread.id,
     agentId: 'agent_codex_host',
-    modelId: 'reasoning',
+    modelId: 'smart',
     input: 'Reply with one short sentence.',
   });
   await expect
@@ -224,6 +229,7 @@ async function runJourney(page: Page, kind: Journey) {
   });
 
   await page.setViewportSize({ width: 1280, height: 800 });
+  await signInStandInOwner(stack, page);
   await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
   await expect(page.getByRole('heading', { name: threadName, exact: true })).toBeVisible({
     timeout: 30_000,

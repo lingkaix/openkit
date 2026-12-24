@@ -14,9 +14,9 @@ import {
 import { openThread } from '../runtime/thread-commands.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { createTurn } from '../runtime/work-history-writes.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const userId = allocateEntityId('usr');

@@ -3,14 +3,16 @@ import { randomBytes } from 'node:crypto';
 import { readdir, readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { OPERATION_REGISTRY } from '@openkit/app-api-schemas';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Caller,
   type Core,
   disposeCores,
   ok,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { PUBLISHED_OPERATIONS, publishedInput } from '../test-support/operation-inputs.js';
@@ -22,11 +24,17 @@ import {
   registerTool,
 } from '../test-support/stored-credentials.js';
 
+afterEach(stopCaseCores);
+
 const CATALOG = OPERATION_REGISTRY as unknown as Readonly<
   Record<string, { readonly mutating: boolean }>
 >;
 
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let upstream: McpHttpStub;
 let operator: Caller;
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -136,14 +144,13 @@ describe('a stored secret', () => {
   it('is not usable after its grant expires', async () => {
     // A-VLT-14
     const { referenceId, secret } = await storeSecret();
-    const lifetime = 4000;
-    const grantId = await grant(referenceId, {
-      expiresAt: new Date(Date.now() + lifetime).toISOString(),
-    });
+    // Long enough for the first use on a machine under load.
+    const end = Date.now() + 15_000;
+    const grantId = await grant(referenceId, { expiresAt: new Date(end).toISOString() });
     await expectUsable(grantId, secret);
-    await new Promise((resolve) => setTimeout(resolve, lifetime));
+    await new Promise((resolve) => setTimeout(resolve, end - Date.now()));
     await expectUnusable(grantId);
-  });
+  }, 60_000);
 
   it('is usable only for the purpose that a narrowed grant keeps', async () => {
     // A-VLT-3, A-VLT-8

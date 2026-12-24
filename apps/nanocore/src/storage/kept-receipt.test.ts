@@ -1,7 +1,6 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import {
   createStorageOperationRegistry,
   defineOwnerStorageOperations,
@@ -14,6 +13,7 @@ import {
   type StorageWriteContext,
   type StoredIdempotencyReceipt,
 } from './core-write-operation-table.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 interface Delivery {
   readonly eventId: string;

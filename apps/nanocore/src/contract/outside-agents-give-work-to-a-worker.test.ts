@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores, ok, type Person } from '../test-support/core-process.js';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { disposeCores, ok, type Person, stopCaseCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
 import {
@@ -14,6 +14,8 @@ import {
   wordsOf,
   workerTurn,
 } from '../test-support/outside-host.js';
+
+afterEach(stopCaseCores);
 
 let provider: ModelProvider;
 let seed: WorkerSeed;

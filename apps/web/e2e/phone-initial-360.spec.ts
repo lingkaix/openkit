@@ -140,17 +140,20 @@ test('opens navigation, Knowledge, Gateway, and the private Assistant at 360', a
       (target) => target.kind === 'new-task-worker' && target.availability === 'available'
     );
     expect(worker, 'The isolated stack must offer an available Worker target.').toBeTruthy();
-    const refused = await client.operations['conversation.submit']({
-      workspaceId: personal!.id,
-      threadId: assistant.id,
-      input: 'Story thread',
-      targetRef: worker!.targetRef,
-      requestId: createRequestId(),
+    await expect(
+      client.operations['conversation.submit']({
+        workspaceId: personal!.id,
+        threadId: assistant.id,
+        input: 'Story thread',
+        targetRef: worker!.targetRef,
+        requestId: createRequestId(),
+      })
+    ).rejects.toMatchObject({
+      status: 403,
+      code: 'file_handoff_confirmation_required',
+      message:
+        'The whole Workspace can see a Task. Confirm that this message may leave your private conversation.',
     });
-    expect(refused.outcome).toBe('refused');
-    expect(refused.explanation).toBe(
-      'Explicit disclosure admission is required before private Assistant input becomes shared Task work.'
-    );
     expect(
       (await client.operations['thread.list']({ workspaceId: personal!.id })).items.map(
         (thread) => ({
@@ -214,9 +217,9 @@ test('admits an empty Workspace Task from the phone Work list', async ({ page })
   try {
     const client = createCoreClient({ baseUrl: stack.coreUrl });
     const workspace = (await client.operations['workspace.list']({})).items.find(
-      ({ workspace }) => workspace.kind === 'code'
+      ({ workspace }) => workspace.id === stack.demo?.workspaceId
     )?.workspace;
-    if (!workspace) throw new Error('The isolated stack has no code Workspace.');
+    if (!workspace) throw new Error('The isolated stack has no Demo Workspace.');
     await page.goto(stack.webUrl);
     await selectWorkspace(page, workspace.name);
     const newTask = await openNewTask(page);
@@ -295,7 +298,7 @@ test('keeps file consent in front of phone Task admission', async ({ page }) => 
     expect(workspaces.status).toBe(200);
     const workspace = ListAuthorizedWorkspacesResponseSchema.parse(
       await workspaces.json()
-    ).items.find(({ workspace }) => workspace.kind === 'code')?.workspace;
+    ).items.find(({ workspace }) => workspace.id === stack.demo?.workspaceId)?.workspace;
     expect(workspace).toBeTruthy();
     const workspaceId = workspace!.id;
     const artifactInventory = async () => {
@@ -407,9 +410,9 @@ test('routes the selected artifact version from the phone without submitting', a
   try {
     const client = createCoreClient({ baseUrl: stack.coreUrl });
     const workspace = (await client.operations['workspace.list']({})).items.find(
-      ({ workspace }) => workspace.kind === 'code'
+      ({ workspace }) => workspace.id === stack.demo?.workspaceId
     )?.workspace;
-    if (!workspace) throw new Error('The isolated stack has no code Workspace.');
+    if (!workspace) throw new Error('The isolated stack has no Demo Workspace.');
     const thread = await client.operations['thread.create']({
       workspaceId: workspace.id,
       name: 'Candidate continuation',

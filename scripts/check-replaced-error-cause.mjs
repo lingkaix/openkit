@@ -168,7 +168,7 @@ llm/gateway-routes.ts 64e1d49d56a213ce 64e1d49d56a213ce | The gateway preserves 
 llm/pi-ai-client.ts 3ffadc89cca8d4c2 | Provider classification attaches the inference outcome to the original rejection.
 llm/pi-ai-client.ts fbb50e034db84164 fbb50e034db84164 | The provider adapter attaches inference failure metadata before propagation.
 llm/provider-subscription-accounts.ts a86b354c72c3507c a86b354c72c3507c | The subscription owner normalizes account failures before disclosure.
-llm/provider-subscription-accounts.ts 4383d301b6ab4198 4ed319f41d4bda7a 53f56af58c0ada8d | The account owner normalizes subscription errors before propagation.
+llm/provider-subscription-accounts.ts 53f56af58c0ada8d | The account owner normalizes subscription errors before propagation.
 llm/provider-subscription-accounts.ts 062d6f9caef07780 | The account owner normalizes credential failures before disclosure.
 llm/provider-subscription-accounts.ts 2e48521119223ba5 | The account owner unwraps this wrapper to the exact updater rejection in provider-subscription-accounts.ts at line 3341.
 llm/provider-subscription-accounts.ts cf451a179d6b8d72 cf451a179d6b8d72 cf451a179d6b8d72 | Account persistence hides private provider state behind a uniform error.

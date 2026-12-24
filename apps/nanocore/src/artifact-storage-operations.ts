@@ -20,6 +20,7 @@ import { artifactReferenceItemId } from './lib/artifact-reference-id.js';
 import type { HistoryWriter } from './runtime/history-events.js';
 import { putItems } from './runtime/history-items.js';
 import {
+  readActiveTurnRow,
   readItemEntry,
   readThreadRow,
   readTurnRow,
@@ -117,6 +118,14 @@ const IntroduceInput = z.strictObject({
   artifactId: ArtifactIdSchema,
   expectedArtifactVersion: version,
 });
+const ConfigurationOutcomeInput = z.strictObject({
+  ...commandShape,
+  contentRoot: directory,
+  /** The administration Thread that prepared the change. It shows the outcome. */
+  threadId: ThreadIdSchema,
+  title: z.string().min(1),
+  body: z.string().min(1),
+});
 const OutputInput = z.strictObject({
   ...artifactRequestShape,
   contentRoot: directory,
@@ -135,6 +144,10 @@ export type IntroduceArtifactInput = z.input<typeof IntroduceInput>;
 type Import = z.output<typeof ImportInput>;
 type Commit = z.output<typeof CommitInput>;
 type Introduce = z.output<typeof IntroduceInput>;
+export type ConfigurationOutcomeInput = z.input<typeof ConfigurationOutcomeInput>;
+type ConfigurationOutcome = z.output<typeof ConfigurationOutcomeInput>;
+/** A command of a person, and the Thread that shows what it did. */
+type Presentation = Commit | Introduce | ConfigurationOutcome;
 
 /** Refuses with a code that a person can act on, and a check that tells an operator where. */
 export function refuseArtifact(
@@ -201,7 +214,7 @@ export function requireArtifactVersion(
   return record ?? refuseArtifact('not_found', 'artifact');
 }
 
-function requireThread(tx: StorageReadTx, input: Commit | Introduce): ThreadRow {
+function requireThread(tx: StorageReadTx, input: Presentation): ThreadRow {
   const row = readThreadRow(tx, ownerOf(input), input.threadId);
   return row && mayReadThreadRecord(row.thread, input.caller)
     ? row
@@ -239,9 +252,25 @@ function importedArtifactId(input: Import): string {
   return deriveEntityId('ar', [input.actor, input.workspaceId, 'artifact.import', input.requestId]);
 }
 
+/** The receipts, Artifacts and Turns of an applied configuration are found by this name. */
+const CONFIGURATION_OUTCOME = 'administration.configuration.apply.outcome';
+
+/**
+ * Identity of the outcome of one confirmed configuration change. Its command name keeps it apart
+ * from a file that the same person imports with the same request ID.
+ */
+export function configurationOutcomeArtifactId(input: {
+  readonly actor: ActorRef;
+  readonly workspaceId: string;
+  readonly requestId: string;
+}): string {
+  const { actor, workspaceId, requestId } = input;
+  return deriveEntityId('ar', [actor, workspaceId, CONFIGURATION_OUTCOME, requestId]);
+}
+
 function commandTurnId(
-  command: 'artifact.version-commit' | 'artifact.introduce',
-  input: Commit | Introduce
+  command: 'artifact.version-commit' | 'artifact.introduce' | typeof CONFIGURATION_OUTCOME,
+  input: Presentation
 ): string {
   return deriveEntityId('tu', [
     input.actor,
@@ -295,7 +324,7 @@ export function artifactReference(
 /** Ends one completed Turn that presents an Artifact version in a Thread that has no other work. */
 function presentInThread(
   ctx: StorageWriteContext,
-  input: Commit | Introduce,
+  input: Presentation,
   turnId: string,
   artifact: Artifact
 ): void {
@@ -338,12 +367,25 @@ function presentInThread(
 function presentingEffects(turnId: string, artifactId: string): LifecycleEffect[] {
   return [
     { object: 'Turn', subjectKey: { id: turnId }, endsIn: ['Completed'] },
-    {
-      object: 'Item',
-      subjectKey: { id: artifactReferenceItemId(artifactId, turnId) },
-      endsIn: ['Complete'],
-    },
+    referenceEffect(turnId, artifactId),
   ];
+}
+
+function referenceEffect(turnId: string, artifactId: string): LifecycleEffect {
+  const id = artifactReferenceItemId(artifactId, turnId);
+  return { object: 'Item', subjectKey: { id }, endsIn: ['Complete'] };
+}
+
+/**
+ * The Turn that shows the outcome of a configuration change in its Thread: the one that has not ended
+ * there, or else one of its own. None in a Thread that takes no more work.
+ */
+function outcomeTurn(tx: StorageReadTx, input: ConfigurationOutcome) {
+  const working = readActiveTurnRow(tx, ownerOf(input), input.threadId);
+  if (working) return { id: working.turn.id, own: false };
+  return requireThread(tx, input).thread.status === 'active'
+    ? { id: commandTurnId(CONFIGURATION_OUTCOME, input), own: true }
+    : null;
 }
 
 /** What a first version is, before the rules that every Artifact has. */
@@ -735,6 +777,103 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
       if (artifact.version !== input.expectedArtifactVersion)
         refuseArtifact('conflict', 'artifact-version');
       presentInThread(ctx, input, commandTurnId('artifact.introduce', input), artifact);
+    },
+  },
+  /**
+   * Keeps what became of a confirmed configuration change, and shows it in the Thread that prepared it.
+   *
+   * The change has happened, so nothing about the Thread refuses the outcome: an archived Thread does
+   * not show it, and the outcome is then an import of the person.
+   */
+  configurationOutcome: {
+    ...shared,
+    kind: 'write',
+    op: 'history.artifact.configuration-outcome',
+    lifecycleObjects: ['Turn', 'Item'],
+    effects: (ctx: StorageReadContext, input: ConfigurationOutcome) => {
+      const turn = outcomeTurn(ctx.tx, input);
+      if (!turn) return [];
+      const artifactId = configurationOutcomeArtifactId(input);
+      return turn.own
+        ? presentingEffects(turn.id, artifactId)
+        : [referenceEffect(turn.id, artifactId)];
+    },
+    validateInput: (payload: unknown) => parseArtifactCommand(ConfigurationOutcomeInput, payload),
+    validateOutput: (value: unknown) => value as { artifactId: string; artifactVersion: 1 },
+    answer: {
+      requested: (_ctx: StorageReadContext, input: ConfigurationOutcome) =>
+        configurationOutcomeArtifactId(input),
+      key: ({ artifactId }: { artifactId: string }) => artifactId,
+      project: (tx: StorageReadTx, input: ConfigurationOutcome) => ({
+        artifactId: requireArtifactVersion(tx, input, configurationOutcomeArtifactId(input), 1)
+          .artifact.id,
+        artifactVersion: 1 as const,
+      }),
+    },
+    receipt: {
+      mode: 'required',
+      commandName: CONFIGURATION_OUTCOME,
+      keyFromInput: (input: ConfigurationOutcome) => ({
+        requestId: input.requestId,
+        scope: { actor: input.actor, workspaceId: input.workspaceId },
+        semanticInput: { title: input.title, contentDigest: contentDigestOf(input.body) },
+        responseKind: 'artifact',
+        responseId: configurationOutcomeArtifactId(input),
+      }),
+      authorizeReplay: shared.authorize,
+      checkPriorEffectOnMiss: (tx: StorageReadTx, input: ConfigurationOutcome) => {
+        const id = configurationOutcomeArtifactId(input);
+        if (currentArtifactVersion(tx, id) === null) return 'never-happened';
+        const { title, content, contentDigest } = requireArtifactVersion(tx, input, id, 1).artifact;
+        return compareWithEarlier(
+          id,
+          { title, content, contentDigest },
+          {
+            title: input.title,
+            content: { format: 'json', body: input.body },
+            contentDigest: contentDigestOf(input.body),
+          }
+        );
+      },
+    },
+    handler: (ctx: StorageWriteContext, input: ConfigurationOutcome): void => {
+      const { actor, body, contentRoot, requestId, threadId, title } = input;
+      const owner = ownerOf(input);
+      const turn = outcomeTurn(ctx.tx, input);
+      const contentDigest = contentDigestOf(body);
+      const artifact = createArtifact(
+        ctx.tx,
+        input,
+        {
+          artifactId: configurationOutcomeArtifactId(input),
+          kind: 'report',
+          title,
+          content: { format: 'json', body },
+          contentDigest,
+          origin: turn
+            ? { kind: 'turn-output', threadId, turnId: turn.id, requestId }
+            : {
+                kind: 'imported',
+                sourceKind: 'direct-import',
+                sourceId: requestId,
+                sourceDigest: contentDigest,
+                actor,
+                requestId,
+                recordedAt: ctx.now,
+              },
+          producer: actor,
+        },
+        ctx.now
+      );
+      if (turn?.own) presentInThread(ctx, input, turn.id, artifact);
+      else if (turn)
+        putItems({ tx: ctx.tx, owner, contentRoot, requestId, now: ctx.now }, turn.id, [
+          {
+            ...artifactReference(artifact, { owner, threadId, turnId: turn.id, at: ctx.now }),
+            // Core wrote the outcome, so the work that shows it has no words from outside because of it.
+            ingress: 'core',
+          },
+        ]);
     },
   },
 });

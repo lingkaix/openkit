@@ -20,10 +20,11 @@ import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
 import { endUsesAfter } from './ended-credential-uses.js';
 import { isVaultRefusal, recordVaultChange } from './recorded-vault-change.js';
 import {
+  isActiveServerMcpReference,
   isServerMcpGrant,
   isServerMcpReference,
-  isUsableServerMcpReference,
 } from './server-mcp-authority.js';
+import { isUsableSecret } from './usable-secret.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
 import { closeRevokedCredentialBindings } from './vault-operation-implementations.js';
 import {
@@ -218,6 +219,9 @@ export function createServerMcpVaultOperationImplementations(
     return value;
   };
 
+  const requiresInspection = () =>
+    new OperationError('recovery_required', 'Server MCP credential requires inspection.', 409);
+
   const requireCurrentBackendReference = async (id: string) => {
     const vault = backend();
     const value = await requireReference(id);
@@ -228,13 +232,7 @@ export function createServerMcpVaultOperationImplementations(
         409
       );
     }
-    if (!isUsableServerMcpReference(vault, value)) {
-      throw new OperationError(
-        'recovery_required',
-        'Server MCP credential requires inspection.',
-        409
-      );
-    }
+    if (!isActiveServerMcpReference(vault, value)) throw requiresInspection();
     return { vault, value };
   };
 
@@ -353,8 +351,8 @@ export function createServerMcpVaultOperationImplementations(
             }),
           {
             erase: () => vaultUnlockState.backend().erase({ referenceId: input.referenceId }),
-            closeBindings: () =>
-              closeRevokedCredentialBindings(
+            closeBindings: async () => {
+              await closeRevokedCredentialBindings(
                 {
                   coreDb: coreOwner,
                   ...(dependencies.closeMcpCredentialGrants
@@ -362,7 +360,8 @@ export function createServerMcpVaultOperationImplementations(
                     : {}),
                 },
                 { referenceId: input.referenceId, owner: { ownerScope: 'server' } }
-              ),
+              );
+            },
           }
         );
         return projectReference(result);
@@ -410,7 +409,8 @@ export function createServerMcpVaultOperationImplementations(
         if (existingGrant) {
           return await requireGrant(existingGrant.grantId);
         }
-        await requireCurrentBackendReference(input.referenceId);
+        const { vault, value } = await requireCurrentBackendReference(input.referenceId);
+        if (!(await isUsableSecret(vault, value))) throw requiresInspection();
         if (expiresAtIso !== null && Date.parse(expiresAtIso) <= Date.now()) {
           throw new OperationError('invalid_request', 'Grant expiry must be in the future.', 400);
         }

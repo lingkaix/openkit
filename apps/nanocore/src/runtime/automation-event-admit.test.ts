@@ -1,9 +1,8 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { pauseAgentWork } from '../test-support/agent-work-pause.js';
 import { arrangeSwitchedOff } from '../test-support/conversation-policy.js';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { disposeCores, stopCaseCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -16,6 +15,8 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { useTool as use } from '../test-support/worker-tools.js';
+
+afterEach(stopCaseCores);
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -100,11 +101,7 @@ it('does not offer the event Tool while Agent work is paused', async () => {
   const run = await workerTurn(host, await firstRun(core, workspaceId, owner, scheduled));
   expect(await listedNames(run)).toContain(EVENT);
 
-  const path = join(core.dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.security = { ...config.security, pauseAgentWork: true };
-  await writeFile(path, JSON.stringify(config));
-  ok(await core.call('runtime.reload', { dryRun: false, mode: 'safe' }, administrator.session));
+  await pauseAgentWork(core, administrator, true);
 
   expect(await listedNames(run)).not.toContain(EVENT);
   expect(await use(run, EVENT, { eventKey: 'inbox/9', input: 'Handle it.' })).toMatchObject({

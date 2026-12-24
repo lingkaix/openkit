@@ -36,6 +36,7 @@ import { createTask, createTaskEffects } from './goal-tasks.js';
 import { putItems } from './history-items.js';
 import {
   historyIntegrityError,
+  listThreadTurnRows,
   readActiveTurnRow,
   readItemEntry,
   readThreadRow,
@@ -90,6 +91,8 @@ interface DispatchInput extends TaskInput {
   /** The name of a new Task Thread. */
   readonly name: string;
   readonly facts: WorkerTurnFacts;
+  /** Whether one more Turn can wait on this server. */
+  readonly hasRoom: boolean;
 }
 
 const started = z.strictObject({
@@ -99,6 +102,8 @@ const started = z.strictObject({
   status: TurnStatusSchema,
   /** The model that the Worker starts with. */
   modelId: z.string().nullable(),
+  /** Whether no other Task of the Goal has a Worker Turn that runs or waits. */
+  isOnlyWork: z.boolean(),
 });
 export type StartedGoalTask = z.output<typeof started>;
 const plan = z.strictObject({
@@ -123,6 +128,8 @@ const taskScope = z.strictObject({
   resources: z.array(PolicyResourceV1Schema),
   /** Whether the Coordinator started this very Turn, so that the Plan admitted it. */
   isGiven: z.boolean(),
+  /** What is not any more as it was when the Coordinator sent the newest message to this Worker. */
+  changed: z.enum(['plan', 'intent']).nullable(),
 });
 /** What limits the Worker of a Task beside its own setup and the rights of the person. */
 export type GoalTaskScope = z.output<typeof taskScope>;
@@ -161,11 +168,25 @@ function requestText(tx: StorageReadTx, scope: { workspaceId: string }, turnId: 
   return entry.value.text;
 }
 
-const startedTask = ({ id, threadId, status, logicalModelId }: TurnMetadata): StartedGoalTask => ({
+/**
+ * Whether a Task of this Goal has a Worker Turn that runs or waits. The end of that Turn wakes the
+ * Coordinator, and nothing else does while the Goal itself does not change.
+ */
+const hasWork = (tx: StorageReadTx, input: TaskInput, except: string | null = null): boolean =>
+  readTaskLinks(tx, input.goalId).some(
+    ({ threadId }) => threadId !== except && readActiveTurnRow(tx, ownerOf(input), threadId)
+  );
+
+const startedTask = (
+  tx: StorageReadTx,
+  input: TaskInput,
+  { id, threadId, status, logicalModelId }: TurnMetadata
+): StartedGoalTask => ({
   threadId,
   turnId: id,
   status,
   modelId: logicalModelId ?? null,
+  isOnlyWork: !hasWork(tx, input, threadId),
 });
 
 /**
@@ -195,26 +216,39 @@ function givenBefore(tx: StorageReadTx, input: TaskInput): StartedGoalTask | nul
       giver &&
       turn.agentId === input.agentId &&
       requestText(tx, input, turn.id) === input.text &&
-      !hasCompletedSince(tx, input.threadId, giver)
+      !hasCompletedSince(tx, owner, input.threadId, giver)
     )
-      return startedTask(turn);
+      return startedTask(tx, input, turn);
   }
   return null;
 }
 
 /** Whether this Turn of the Coordinator, or a later one, has completed. */
-const hasCompletedSince = (tx: StorageReadTx, threadId: string, turnId: string): boolean =>
-  tx.get(
-    `SELECT 1 FROM control_turns WHERE thread_id = ? AND status = 'Completed'
-       AND json_extract(record_json, '$.agentId') = ?
-       AND admission_order >= (SELECT admission_order FROM control_turns WHERE id = ?) LIMIT 1`,
-    threadId,
-    GOAL_COORDINATOR_AGENT_ID,
-    turnId
-  ) !== undefined;
+const hasCompletedSince = (
+  tx: StorageReadTx,
+  owner: ReturnType<typeof ownerOf>,
+  threadId: string,
+  turnId: string
+): boolean => {
+  const turns = listThreadTurnRows(tx, owner, threadId);
+  const since = turns.find((row) => row.turn.id === turnId)?.admissionOrder;
+  if (since === undefined) return false;
+  return turns.some(
+    (row) =>
+      row.state === 'Completed' &&
+      row.turn.agentId === GOAL_COORDINATOR_AGENT_ID &&
+      row.admissionOrder >= since
+  );
+};
 
 const refuse = (
-  code: 'not_found' | 'revision_conflict' | 'goal_not_active' | 'card_cancelled' | 'forbidden',
+  code:
+    | 'not_found'
+    | 'revision_conflict'
+    | 'goal_not_active'
+    | 'card_cancelled'
+    | 'forbidden'
+    | 'scheduler_queue_full',
   check: string
 ): never => {
   throw new StorageOperationRefusalError(code, { owner: 'History', check, stage: 'load' });
@@ -270,6 +304,7 @@ const admission = z.looseObject({
   contentRoot: z.string().min(1),
   name: z.string().min(1).max(100),
   facts: z.unknown(),
+  hasRoom: z.boolean(),
 });
 
 export const goalTaskOperations = defineOwnerStorageOperations('History', {
@@ -295,12 +330,12 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
     lifecycleObjects: ['Task', 'Agent', 'Turn', 'Item', 'Gate'],
     bindSubject: dbKeyOf,
     validateInput: (payload: unknown): DispatchInput => {
-      const { requestId, contentRoot, name, facts, ...given } = admission.parse(payload);
+      const { requestId, contentRoot, name, facts, hasRoom, ...given } = admission.parse(payload);
       const input = task.parse(given);
       const parsed = parseWorkerTurnFacts(facts);
       if (parsed.text !== input.text || parsed.agentId !== input.agentId)
         return refuse('revision_conflict', 'goal-task-facts');
-      return { ...input, requestId, contentRoot, name, facts: parsed };
+      return { ...input, requestId, contentRoot, name, facts: parsed, hasRoom };
     },
     validateOutput: (value: unknown) => started.parse(value),
     authorize,
@@ -325,14 +360,15 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
         const { turnId, threadId } = idsOf(input);
         const turn = readTurnRow(tx, ownerOf(input), turnId)?.turn;
         if (turn?.threadId !== threadId) throw historyIntegrityError('goal-task-turn');
-        return startedTask(turn);
+        return startedTask(tx, input, turn);
       },
     },
     receipt: {
       mode: 'required',
       commandName: 'goal.task.dispatch',
       keyFromInput: (input: DispatchInput) => {
-        const { caller, requestId, contentRoot: _root, facts: _facts, ...semanticInput } = input;
+        const { caller, requestId, contentRoot: _root, facts: _facts, ...given } = input;
+        const { hasRoom: _hasRoom, ...semanticInput } = given;
         const { workspaceId } = input;
         return {
           requestId,
@@ -356,6 +392,8 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       if (!generation) throw new StorageOperationRefusalError('recovery_required');
       // The domain of one Plan version never changes, so only its time can be over since `plan`.
       if (!approvedDomain(tx, row, Date.parse(now))) refuse('goal_not_active', 'goal-domain');
+      // Without other work nothing would wake the Coordinator to ask again, so such a Task always waits.
+      if (!input.hasRoom && hasWork(tx, input)) refuse('scheduler_queue_full', 'goal-task-room');
       const owner = ownerOf(input);
       const writer = { tx, now, owner, contentRoot, requestId, generation };
       const { threadId, turnId } = idsOf(input);
@@ -447,12 +485,17 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       const { resources } = StructuredWorkerDelegationRequestSchema.parse(
         JSON.parse(requestText(tx, input, handoff))
       );
+      const { activePlanVersionId, intentRevision } = row.goal;
+      // An older release did not record the intent. Such a Task is judged by its Plan alone.
+      const isOldIntent = ![undefined, intentRevision].includes(link.intentRevision);
       return {
         goalId: link.goalId,
         responsibleUserId: row.goal.responsibleUserId,
         domain: approvedDomain(tx, row, Date.now()),
         resources: resources.flatMap((given) => (given.kind === 'policy' ? [given.resource] : [])),
         isGiven: handoff === turnId,
+        changed:
+          link.planVersionId !== activePlanVersionId ? 'plan' : isOldIntent ? 'intent' : null,
       };
     },
   },

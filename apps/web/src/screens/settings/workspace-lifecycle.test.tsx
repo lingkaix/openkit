@@ -129,6 +129,30 @@ beforeEach(() => {
   useWorkspaceStore.setState({ currentWorkspaceId: null, selectionUserKey: null });
 });
 
+it('says the knowledge number is not available and keeps the Workspace', async () => {
+  const unknown = {
+    ...WORKSPACE,
+    counts: { threadCount: 2, artifactCount: 0, knowledgeEntryCount: null },
+  };
+  const client = makeClient({
+    'workspace.list': vi.fn().mockResolvedValue({
+      items: [{ ...workspaceSummary(), workspace: unknown }],
+    }),
+    'workspace.read': vi.fn().mockResolvedValue(unknown),
+  });
+  useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
+  renderSettings(client);
+  expect(await screen.findByLabelText('Display name')).toHaveValue('Market research');
+  expect(screen.getByRole('heading', { name: 'Knowledge & Memory' })).toBeInTheDocument();
+  expect(screen.getByText('The number is not available.')).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: 'Open Knowledge' })).toHaveAttribute(
+    'href',
+    '/knowledge'
+  );
+  expect(screen.queryByText('No knowledge entries yet.')).not.toBeInTheDocument();
+  expect(screen.queryByText(/0 entr/)).not.toBeInTheDocument();
+});
+
 describe('Workspace lifecycle settings', () => {
   it('requires the typed Workspace name, deletes with exact input, and drops the deleted Workspace projections', async () => {
     const user = userEvent.setup();

@@ -5,10 +5,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { nanoCoreLatencyFiles } from '../scripts/ci-vitest-sequencer.mjs';
 import {
   compareInventory,
   coveredSuite,
   mergeCoveredSuite,
+  runLatencyTests,
   testOwners,
   verifyCoveragePartitions,
 } from '../scripts/release-tests.mjs';
@@ -560,4 +562,12 @@ test('eight actual partition blobs merge to original coverage and unchanged thre
   const belowThreshold = runAdmissionFixture(call);
   assert.equal(belowThreshold.status, 1, belowThreshold.stdout + belowThreshold.stderr);
   assert.match(belowThreshold.stderr, /merged coverage failed/);
+});
+
+test('the latency job fails when it selects no case', () => {
+  assert.throws(() => runLatencyTests(process.cwd(), []), /selected no case/);
+});
+
+test('the latency job names the main-loop measurement', () => {
+  assert.deepEqual([...nanoCoreLatencyFiles], ['src/contract/main-loop-stays-free.test.ts']);
 });

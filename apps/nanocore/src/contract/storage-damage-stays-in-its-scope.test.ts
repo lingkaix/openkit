@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
   copyRoot,
@@ -13,6 +13,7 @@ import {
   type Reply,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import {
   type ContentRead,
@@ -20,6 +21,8 @@ import {
   writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
+
+afterEach(stopCaseCores);
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let otherId: string;

@@ -9,7 +9,10 @@ import { workspaceHistory } from '../runtime/work-history.js';
 import { createTurn, endTurn } from '../runtime/work-history-writes.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from '../storage/test-support/storage-fixture.js';
 import {
   ControlMaterialCommandInputSchema,
   executeControlMaterialCommand,

@@ -5,7 +5,11 @@ import {
   type InternalAgentProviderRequest,
   runInternalAgentLoop,
 } from './internal-agent-loop.js';
-import { redactInternalAgentText, redactInternalAgentValue } from './redaction.js';
+import {
+  redactInternalAgentBeginning,
+  redactInternalAgentText,
+  redactInternalAgentValue,
+} from './redaction.js';
 
 describe('a value that every reader of a Thread sees', () => {
   const secret = 'hunter2-real';
@@ -26,14 +30,60 @@ describe('a value that every reader of a Thread sees', () => {
       'as the output of a shell',
       `user=bob password=${secret}\nexport AWS_SECRET_ACCESS_KEY="${secret} x"`,
     ],
+    [
+      'as a setting in YAML',
+      `env:\n- name: DB_PASSWORD\n  value: ${secret}\n- name: MODE\n  value: x`,
+    ],
     ['as headers', `Host: a.b\nAuthorization: Basic ${secret}\nSet-Cookie: id=${secret}; Path=/`],
     ['as the name of a member', { [`token=${secret}`]: 1 }],
     ['as the password in an address', `https://bob:${secret}@a.b/c`],
+    ['as the last words of a text that its server cut', `{"password":"two ${secret}`],
     ['as escaped JSON inside a log', `sent {\\"password\\":\\"${secret}\\"} to a.b`],
   ])('shows no secret that its name tells of: %s', (_, value) => {
     const shown = JSON.stringify(redactInternalAgentValue(value));
     expect(shown).not.toContain(secret);
     expect(shown).toContain('[redacted]');
+  });
+
+  it.each([
+    ['one JSON text', (rows: object[]) => JSON.stringify(rows)],
+    [
+      'lines of JSON after words',
+      (rows: object[]) => `Found:\n${rows.map((row) => JSON.stringify(row)).join('\n')}`,
+    ],
+    [
+      'one long line of words',
+      (rows: object[]) => `Found: ${rows.map((row) => JSON.stringify(row)).join(' ')}`,
+    ],
+  ])('is read only as far as the caller shows it: %s', (_, textOf) => {
+    const row = {
+      id: 1,
+      note: 'words',
+      password: secret,
+      setting: { key: 'token', value: secret },
+    };
+    const read = (count: number, limit: number) => {
+      const text = textOf(Array.from({ length: count }, () => row));
+      const { shown, isWhole } = redactInternalAgentBeginning(
+        { content: [{ type: 'text', text }] },
+        limit
+      );
+      return { isWhole, text: JSON.stringify(shown) };
+    };
+    const whole = read(20, 10_000);
+    const beginning = read(5_000, 2_000);
+    expect([whole.isWhole, beginning.isWhole]).toEqual([true, false]);
+    expect(beginning.text.slice(0, 1_000)).toBe(whole.text.slice(0, 1_000));
+    expect(beginning.text.length).toBeLessThan(6_000);
+    expect(beginning.text).not.toContain(secret);
+  });
+
+  it('says that something is left out when most of what was read is hidden', () => {
+    const text = `${`password=${'x'.repeat(200)}\n`.repeat(9)}open https://bob:${secret}@a.b`;
+    const { shown, isWhole } = redactInternalAgentBeginning({ text }, text.length - 5);
+    expect(isWhole).toBe(false);
+    expect(JSON.stringify(shown)).not.toContain(secret);
+    expect(JSON.stringify(shown).length).toBeLessThan(1_000);
   });
 
   it('shows no private key', () => {

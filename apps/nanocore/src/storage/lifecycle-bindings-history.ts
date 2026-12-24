@@ -10,6 +10,7 @@ import {
   startStateOnly,
 } from './lifecycle-binding.js';
 import { agentMayRun } from './lifecycle-bindings-agents.js';
+import { decodeStoredTurnRow } from './turn-record.js';
 
 /** Canonical stored `pending_requests` row loaded privately by the runner. */
 export interface StoredGateRow {
@@ -284,7 +285,8 @@ function decodeGateStateStrict(row: StoredGateRow, edgeId?: LifecycleEdgeId): st
 }
 
 function decodeTurnStateStrict(row: StoredTurnRow, edgeId?: LifecycleEdgeId): string {
-  const record = parseJsonObject(row.record_json, 'History', 'Turn', 'record_json', edgeId);
+  // The History owner decides a damaged Turn record. parseJsonObject would name it state_mismatch.
+  const record = decodeStoredTurnRow(row).record;
   if (
     Object.hasOwn(record, 'status') ||
     Object.hasOwn(record, 'lifecycleState') ||
@@ -574,12 +576,12 @@ const turnWorkIsClosed: EdgeGuard<'Turn'> = ({ tx, current }) =>
 
 /** A server Turn has no Gates, and its database has no table for them. */
 function isWorkspaceTurn(turn: StoredTurnRow): boolean {
-  const { owner } = JSON.parse(turn.record_json) as { owner?: { kind?: unknown } };
+  const owner = decodeStoredTurnRow(turn).record.owner as { kind?: unknown } | undefined;
   return owner?.kind !== 'server';
 }
 
 const turnHasTime = ({ current, at }: EdgeGuardInput<'Turn'>): string | null => {
-  const { deadlineAt } = JSON.parse(current.record_json) as { deadlineAt?: unknown };
+  const { deadlineAt } = decodeStoredTurnRow(current).record;
   return isPast(deadlineAt, at) ? 'time left before the deadline of the Turn' : null;
 };
 
@@ -592,9 +594,7 @@ const turnMayStart: EdgeGuard<'Turn'> = (input) => {
     input.evidence?.generation
   );
   if (conflict) return conflict;
-  const { queueDeadlineAt } = JSON.parse(input.current.record_json) as {
-    queueDeadlineAt?: unknown;
-  };
+  const { queueDeadlineAt } = decodeStoredTurnRow(input.current).record;
   return isPast(queueDeadlineAt, input.at)
     ? 'time left before the queue deadline of the Turn'
     : turnHasTime(input);
@@ -620,7 +620,7 @@ const turnMayContinue: EdgeGuard<'Turn'> = (input) => {
     input.evidence?.generation
   );
   if (conflict) return conflict;
-  const { waitingGateId } = JSON.parse(input.current.record_json) as { waitingGateId?: unknown };
+  const { waitingGateId } = decodeStoredTurnRow(input.current).record;
   return typeof waitingGateId === 'string' &&
     hasPendingGate(input.tx, input.current.id, waitingGateId)
     ? 'an answer to the Gate that the Turn waits for'

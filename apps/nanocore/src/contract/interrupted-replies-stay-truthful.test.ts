@@ -1,7 +1,15 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  runningCore,
+  seedTeam,
+  startCore,
+  stopCaseCores,
+} from '../test-support/core-process.js';
 import {
   admitConversations,
   type ModelProvider,
@@ -9,10 +17,16 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 
+afterEach(stopCaseCores);
+
 const UPSTREAM = 'upstream-detail-7781';
 const PARTIAL = 'Partial words';
 
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let thread: { readonly workspaceId: string; readonly threadId: string };

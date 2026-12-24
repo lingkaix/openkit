@@ -18,12 +18,12 @@ import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { commandInputHash } from './control-store-input.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const COMMIT = 'a'.repeat(40);
 const TARGET_DIGEST = `sha256:${'b'.repeat(64)}`;

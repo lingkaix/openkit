@@ -1,6 +1,12 @@
 // openkit-test-platform: posix
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, startCore } from '../test-support/core-process.js';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  startCore,
+  stopCaseCores,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   CANCELLED,
@@ -16,6 +22,9 @@ import {
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { released } from '../test-support/worker-files.js';
+
+afterEach(stopCaseCores);
 
 const ANSWER = 'The answer of the Worker';
 
@@ -172,6 +181,199 @@ describe('the end that a person sees of a Worker Turn', () => {
     await worker.finish(CANCELLED);
     expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'interrupted' });
   });
+
+  it('is a cancellation without any work when a person stops it before the Worker got its start', async () => {
+    // A-FLT-59
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { asked, letGo } = holdAnswer(host, 'session.open');
+    const task = await startTask(core, workspaceId, owner);
+    await asked;
+    ok(await core.call('turn.interrupt', { ...task }, owner.session));
+    letGo();
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({
+      ...{ status: 'cancelled', error: null },
+    });
+    await released(core, seed);
+    expect(host.commands.map(({ operation }) => operation)).not.toContain('turn.start');
+    expect(host.turns).toEqual([]);
+  });
+
+  it.each([
+    ['that it started', 'turn.start'],
+    ['what became of an instruction', 'turn.steer'],
+  ])(
+    'comes in the time that a stop has, also when the Worker never says %s',
+    async (_, silentAbout) => {
+      // A-FLT-59
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed);
+      host.worker = running;
+      const { asked, letGo } = holdAnswer(host, silentAbout);
+      const task = await startTask(core, workspaceId, owner);
+      if (silentAbout === 'turn.steer') {
+        await workerTurn(host, task);
+        const instruction = { ...task, input: 'Look at the tests.' };
+        await eventually('the instruction at the Worker', async () => {
+          const isSent = host.commands.some(({ operation }) => operation === silentAbout);
+          // A Worker that is not ready yet refuses, and an instruction under way makes this call wait.
+          if (!isSent) void core.call('task.steer', instruction, owner.session).catch(() => {});
+          return isSent || undefined;
+        });
+      }
+      await asked;
+      ok(await core.call('turn.interrupt', { ...task }, owner.session));
+      // Nobody knows what this Worker did, so the end names the time that ran out and no confirmed stop.
+      expect(await endOfTask(core, host, task, owner)).toMatchObject({
+        ...{ status: 'interrupted', error: { code: 'worker_deadline_exceeded' } },
+      });
+      letGo();
+      await released(core, seed);
+    }
+  );
+
+  it.each([
+    // The start may take 25 minutes, and the work after it two hours. Here that is five and eight seconds.
+    ['never gets ready', 'session.open', { overMs: 20 * 60_000, by: 300 }, 'failed'],
+    ['says nothing after its start', null, { overMs: 60 * 60_000, by: 900 }, 'interrupted'],
+  ])(
+    'comes without a person who stops the Worker, also when it %s',
+    async (_, silentAbout, shorterWaits, status) => {
+      // A-FLT-41, A-FLT-50, A-FLT-59
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed, undefined, { shorterWaits });
+      host.worker = running;
+      const held = silentAbout && holdAnswer(host, silentAbout);
+      const task = await startTask(core, workspaceId, owner);
+      await (held ? held.asked : workerTurn(host, task));
+      expect(await endOfTask(core, host, task, owner)).toMatchObject({
+        ...{ status, error: { code: 'worker_deadline_exceeded' } },
+      });
+      if (held) held.letGo();
+      await released(core, seed);
+    }
+  );
+});
+
+/** Holds the answer of the Harness to this command until the case lets it go. */
+function holdAnswer(host: OutsideHost, operation: string) {
+  let letGo = () => {};
+  const mayAnswer = new Promise<void>((resolve) => {
+    letGo = resolve;
+  });
+  const asked = new Promise<void>((resolve) => {
+    host.answer = async (command) => {
+      if (command.operation !== operation) return undefined;
+      resolve();
+      await mayAnswer;
+      return undefined;
+    };
+  });
+  return { asked, letGo: () => letGo() };
+}
+
+/** What the Audit says about the files of one Turn. */
+async function filesOf(core: Core, turnId: string) {
+  const { workspaceId, owner } = seed.team;
+  const { auditEvents } = ok(
+    await core.call('audit.workspace-list', { workspaceId }, owner.session)
+  );
+  return auditEvents.filter(
+    (event: { readonly turnId: string | null; readonly action: string }) =>
+      event.turnId === turnId && event.action.startsWith('files.capture.')
+  ) as {
+    readonly action: string;
+    readonly outcome: string;
+    readonly resource: string | null;
+    readonly summary: string;
+  }[];
+}
+
+describe('the files a Host sends for a Worker', () => {
+  it.each([
+    ['omits whether those files are still changing', { outcome: 'no_new_head' }],
+    ['names that with text', { outcome: 'no_new_head', unstable: 'false' }],
+  ])('are not taken when the Host %s', async (_how, report) => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.collected = (mode) => (mode === 'capture' ? report : undefined);
+    const task = await startTask(core, workspaceId, owner);
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({
+      status: 'failed',
+      error: { code: 'workspace_collection_failed' },
+    });
+    expect(await filesOf(core, task.turnId)).toEqual([
+      expect.objectContaining({
+        action: 'files.capture.unavailable',
+        outcome: 'failed',
+        summary: expect.stringContaining('the Host could not read or send them'),
+      }),
+    ]);
+    await host.disconnect();
+    await core.stop();
+  });
+
+  it.each([true, false])(
+    'finish after a report of no new files, and a later Turn stores files, still changing: %s',
+    async (stillChanging) => {
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed);
+      const archive = (mark: number) =>
+        Buffer.from(`OPENKIT_ARCHIVE_V1\nfile:report.md\ncontent:${mark}\n`);
+      const leave = async (turn: WorkerTurn, mark: number) => {
+        host.leave(turn, archive(mark));
+        await completeTurn(turn);
+      };
+
+      host.worker = (turn) => leave(turn, 1);
+      const first = await startTask(core, workspaceId, owner);
+      expect((await endOfTask(core, host, first, owner)).status).toBe('completed');
+
+      host.worker = completeTurn;
+      host.collected = (mode) =>
+        mode === 'capture' ? { outcome: 'no_new_head', unstable: stillChanging } : undefined;
+      const second = await startTask(core, workspaceId, owner, first.threadId);
+      const ended = await endOfTask(core, host, second, owner);
+      expect(ended.status).toBe('completed');
+      expect(await filesOf(core, second.turnId)).toContainEqual(
+        expect.objectContaining({
+          action: 'files.capture.published',
+          outcome: 'succeeded',
+          summary: expect.stringContaining('no_new_head'),
+        })
+      );
+
+      host.collected = () => undefined;
+      host.worker = (turn) => leave(turn, 3);
+      const third = await startTask(core, workspaceId, owner, first.threadId);
+      expect((await endOfTask(core, host, third, owner)).status).toBe('completed');
+      expect(await filesOf(core, third.turnId)).toContainEqual(
+        expect.objectContaining({
+          action: 'files.capture.published',
+          outcome: 'succeeded',
+          summary: expect.not.stringContaining('no_new_head'),
+        })
+      );
+
+      await core.kill();
+      await host.disconnect();
+      const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+      await host.connect();
+      host.worker = (turn) => leave(turn, 4);
+      const fourth = await startTask(again, workspaceId, owner, first.threadId);
+      expect((await endOfTask(again, host, fourth, owner)).status).toBe('completed');
+      expect(await filesOf(again, fourth.turnId)).toContainEqual(
+        expect.objectContaining({
+          action: 'files.capture.published',
+          outcome: 'succeeded',
+          summary: expect.not.stringContaining('no_new_head'),
+        })
+      );
+      await host.disconnect();
+      await again.stop();
+    },
+    240_000
+  );
 });
 
 describe('a Worker Task after a crash of Core', () => {

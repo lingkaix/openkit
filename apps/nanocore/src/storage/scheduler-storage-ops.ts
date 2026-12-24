@@ -4,6 +4,7 @@ import {
   responsibleUserIdForActor,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { z } from 'zod';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
@@ -50,10 +51,27 @@ interface ListForWorkspacePayload {
 interface EnqueueAdmissionPayload {
   readonly caller: StorageCaller;
   readonly input: Omit<CreateSchedulerAdmissionEntryInput, 'now'>;
+  readonly othersWaiting: number;
   readonly timestamp: string;
 }
 
-const ENQUEUE_ENVELOPE_KEYS = new Set(['caller', 'input', 'timestamp']);
+const ENQUEUE_ENVELOPE_KEYS = new Set(['caller', 'input', 'othersWaiting', 'timestamp']);
+
+/** How many Turns can wait for a Worker in the whole server. */
+export const WAITING_TURN_LIMIT = 20;
+
+/**
+ * Whether no more Turn can wait. An occurrence of an Automation waits as a queued entry until Execution
+ * takes it, and every other Turn waits in Execution, so both are counted together.
+ *
+ * @param othersWaiting How many Turns wait in Execution without the one that asks.
+ */
+export function isWaitingFull(tx: StorageReadTx, othersWaiting: number): boolean {
+  const queued = tx.get<{ readonly count: number }>(
+    `SELECT count(*) AS count FROM scheduler_admission_entries WHERE status = 'queued'`
+  );
+  return (queued?.count ?? 0) + othersWaiting >= WAITING_TURN_LIMIT;
+}
 
 function assertObject(value: unknown, check: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -366,6 +384,7 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
       return {
         caller,
         input: { ...inputObj, triggerActor: parsedActor.data },
+        othersWaiting: z.number().int().nonnegative().parse(obj.othersWaiting),
         timestamp: assertNonEmptyString(obj.timestamp, 'timestamp'),
       };
     },
@@ -423,10 +442,7 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
         }
         return existing;
       }
-      const queued = ctx.readTx.get<{ readonly count: number }>(
-        `SELECT count(*) AS count FROM scheduler_admission_entries WHERE status = 'queued'`
-      );
-      if ((queued?.count ?? 0) >= 20) {
+      if (isWaitingFull(ctx.readTx, p.othersWaiting)) {
         throw new StorageOperationRefusalError('scheduler_queue_full', {
           owner: 'Execution',
           check: 'queue-bound',
@@ -488,6 +504,7 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
       return {
         queueEntryId: assertNonEmptyString(obj.queueEntryId, 'queueEntryId'),
         workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
+        othersWaiting: z.number().int().nonnegative().parse(obj.othersWaiting),
       };
     },
     bindSubject: () => 'core',
@@ -517,10 +534,7 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
           stage: 'execute',
         });
       }
-      const queued = ctx.readTx.get<{ readonly count: number }>(
-        `SELECT count(*) AS count FROM scheduler_admission_entries WHERE status = 'queued'`
-      );
-      if ((queued?.count ?? 0) >= 20) {
+      if (isWaitingFull(ctx.readTx, p.othersWaiting)) {
         throw new StorageOperationRefusalError('scheduler_queue_full', {
           owner: 'Execution',
           check: 'retry-queue-bound',
@@ -723,13 +737,14 @@ export async function listWorkspaceSchedulerAdmissionsOffMain(
 export async function enqueueSchedulerAdmissionOffMain(
   dataRoot: string,
   input: CreateSchedulerAdmissionEntryInput,
-  caller: StorageCaller
+  caller: StorageCaller,
+  othersWaiting = 0
 ): Promise<CoreSchedulerQueueEntry> {
   const { now, ...rest } = input;
   const { value } = await getCoreStorageClient(dataRoot).write(
     coreTarget(dataRoot),
     schedulerStorageOps.enqueue,
-    { caller, input: rest, timestamp: now?.() ?? new Date().toISOString() }
+    { caller, input: rest, othersWaiting, timestamp: now?.() ?? new Date().toISOString() }
   );
   return value;
 }

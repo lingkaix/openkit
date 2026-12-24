@@ -2,7 +2,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, test } from '@playwright/test';
 import { tw8Fixture } from '../src/screens/chat/timeline/tw8-verify-fixture';
-import { startIsolatedWebStack } from './_lib/servers.js';
+import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
 
 // Owner: conversation_timeline Back-links, Opening, and U12. This journey starts
 // from the real Audit row and resolver, not a manually assembled destination URL.
@@ -10,11 +10,11 @@ test('R2 an audit back-link brings its historical run into view and moves keyboa
   page,
 }) => {
   test.setTimeout(180_000);
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
   try {
-    const workspaceId = (await client.operations['workspace.list']({})).items[0]?.workspace.id;
-    if (!workspaceId) throw new Error('The isolated stack has no admitted Workspace.');
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
     const thread = await client.operations['thread.create']({
       workspaceId,
       name: 'Historical source',
@@ -24,7 +24,7 @@ test('R2 an audit back-link brings its historical run into view and moves keyboa
       workspaceId,
       threadId: thread.id,
       agentId: 'agent_codex_host',
-      modelId: 'reasoning',
+      modelId: 'smart',
       input: 'Reply with one short sentence.',
     });
     await expect
@@ -85,6 +85,7 @@ test('R2 an audit back-link brings its historical run into view and moves keyboa
     });
     await page.setViewportSize({ width: 1280, height: 800 });
     // Route selection establishes the Workspace through the normal UI owner.
+    await signInStandInOwner(stack, page);
     await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
     await expect(
       page.getByRole('heading', { name: 'Historical source', exact: true })

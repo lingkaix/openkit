@@ -16,10 +16,14 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { onTestFailed, vi } from 'vitest';
 
-/** A case that starts, ends and restarts real processes needs more time than an ordinary one. */
-vi.setConfig({ testTimeout: 120_000, hookTimeout: 180_000 });
+/** Vitest is present for NanoCore cases. Browser e2e loads this helper without the Vitest runner. */
+const vitest = await import('vitest')
+  .then((module) => {
+    module.vi.setConfig({ testTimeout: 120_000, hookTimeout: 180_000 });
+    return module;
+  })
+  .catch(() => null);
 
 /** The parsed reply of one public operation. */
 export interface Reply {
@@ -51,6 +55,142 @@ const running = new Set<Core>();
 const roots = new Set<string>();
 /** What each reply answered, for the message about an unexpected refusal. */
 const requested = new WeakMap<Reply, string>();
+/** A Core started while no case is running belongs to the file, until that file ends. */
+const fileScope: object = {};
+const caseOf = new WeakMap<Core, object>();
+const startedWith = new WeakMap<Core, CoreStart>();
+
+interface CaseHelper {
+  readonly label: string;
+  readonly scope: object;
+  alive(): boolean;
+  stop(): Promise<void>;
+}
+
+const helpers: CaseHelper[] = [];
+
+function scopeNow(): object {
+  // `getCurrentTest` is the runner's current case. The package type exposes it on `TestRunner`.
+  return vitest?.TestRunner.getCurrentTest() ?? fileScope;
+}
+
+function parentSuite(value: object): object | undefined {
+  if (!('suite' in value)) return undefined;
+  const suite = value.suite;
+  return typeof suite === 'object' && suite !== null ? suite : undefined;
+}
+
+function caseLabel(task: object): string {
+  if (
+    'fullTestName' in task &&
+    typeof task.fullTestName === 'string' &&
+    task.fullTestName.length > 0
+  )
+    return task.fullTestName;
+  const names: string[] = [];
+  let current: object | undefined = task;
+  for (let depth = 0; current && depth < 20; depth += 1) {
+    if ('name' in current && typeof current.name === 'string' && current.name.length > 0)
+      names.push(current.name);
+    current = parentSuite(current);
+  }
+  return names.reverse().join(' > ');
+}
+
+function coresOf(scope: object): Core[] {
+  return [...running].filter((core) => caseOf.get(core) === scope);
+}
+
+async function releaseHelpers(scope: object): Promise<string[]> {
+  const owned = helpers.filter((helper) => helper.scope === scope);
+  for (let index = helpers.length - 1; index >= 0; index -= 1)
+    if (helpers[index]?.scope === scope) helpers.splice(index, 1);
+  const stuck: string[] = [];
+  for (const helper of owned) {
+    if (!helper.alive()) continue;
+    try {
+      await helper.stop();
+    } catch {
+      // A second close can reject. The next check reports a helper that stayed up.
+    }
+    if (helper.alive()) stuck.push(helper.label);
+  }
+  return stuck;
+}
+
+/** Stops what this case or this file left running, and names a Core that outlived its case. */
+async function endStartedBy(scope: object): Promise<void> {
+  const cores = coresOf(scope);
+  const stuck = await releaseHelpers(scope);
+  if (cores.length === 0 && stuck.length === 0) return;
+  await Promise.all(cores.map((core) => core.stop()));
+  const lines: string[] = [];
+  if (cores.length > 0) {
+    if (scope === fileScope)
+      lines.push(
+        `A Core started outside a case was still running when its file ended (${cores.length}).`
+      );
+    else {
+      const count = cores.length > 1 ? ` (${cores.length})` : '';
+      lines.push(
+        `A Core started by "${caseLabel(scope)}" was still running when that case ended.${count}`
+      );
+    }
+  }
+  for (const label of stuck)
+    lines.push(
+      scope === fileScope
+        ? `A ${label} started outside a case was still running when its file ended.`
+        : `A ${label} started by "${caseLabel(scope)}" was still running when that case ended.`
+    );
+  throw new Error(lines.join('\n'));
+}
+
+// Registered while the file is collected, so the file's own hooks run first and this one sees what they left.
+if (vitest) {
+  vitest.afterEach(async (context) => {
+    await endStartedBy(context.task);
+  });
+  vitest.afterAll(async () => {
+    await endStartedBy(fileScope);
+  });
+}
+
+/**
+ * Remembers one stand-in until the case that started it ends.
+ * One that a hook such as `beforeAll` starts stays until the file ends.
+ * A stand-in that is still up after its own close fails that case.
+ */
+export function endsWhenItsCaseEnds(
+  label: string,
+  alive: () => boolean,
+  stop: () => Promise<void>
+): void {
+  helpers.push({ label, scope: scopeNow(), alive, stop });
+}
+
+/** Ends every Core that the current case started. A Core that a hook started stays until its file ends. */
+export async function stopCaseCores(): Promise<void> {
+  const scope = scopeNow();
+  if (scope === fileScope) return;
+  await Promise.all(coresOf(scope).map((core) => core.kill()));
+}
+
+/**
+ * The Core a case still has, or a new one with the same Data Root when the case before this one ended it.
+ * A later case does not keep the process of the case before it.
+ */
+export async function runningCore(current: Core): Promise<Core> {
+  let ended = false;
+  void current.exited.then(() => {
+    ended = true;
+  });
+  await Promise.resolve();
+  if (!ended) return current;
+  const options = startedWith.get(current);
+  if (!options) throw new Error('This Core has no recorded start.');
+  return startCore(options);
+}
 
 /** Creates one private directory that `disposeCores` removes. */
 export async function fixtureRoot(): Promise<string> {
@@ -59,9 +199,14 @@ export async function fixtureRoot(): Promise<string> {
   return root;
 }
 
+/** Ends every process that this file started, and keeps the directories. A case calls it so that no Core of an earlier case takes memory. */
+export async function stopCores(): Promise<void> {
+  await Promise.all([...running].map((core) => core.kill()));
+}
+
 /** Ends every process and removes every directory that this file started or created. */
 export async function disposeCores(): Promise<void> {
-  await Promise.all([...running].map((core) => core.kill()));
+  await stopCores();
   await Promise.all([...roots].map((root) => rm(root, { recursive: true, force: true })));
   roots.clear();
 }
@@ -152,12 +297,16 @@ globalThis.Date = new Proxy(Date, {
   return `data:text/javascript,${encodeURIComponent(module)}`;
 }
 
-/**
- * Starts the real compiled Core entry on one Data Root and drives it only through its public HTTP surface.
- *
- * The build is the one that the Vitest setup compiles once for each run. A start that does not become healthy rejects with the process output.
- */
-export async function startCore(options: {
+/** A module that runs before the program in each of its threads and shortens only its long timers. */
+function shorterWaits({ overMs, by }: NonNullable<CoreStart['shorterWaits']>): string {
+  const module = `const wait = globalThis.setTimeout;
+const shorter = (run, ms, ...rest) => wait(run, ms > ${overMs} ? ms / ${by} : ms, ...rest);
+globalThis.setTimeout = Object.defineProperties(shorter, Object.getOwnPropertyDescriptors(wait));`;
+  return `data:text/javascript,${encodeURIComponent(module)}`;
+}
+
+/** How one Core process starts. */
+export interface CoreStart {
   readonly dataRoot: string;
   readonly mode?: 'local' | 'server';
   /** Runs a build that names its source commit, which backup, restore and deletion need. */
@@ -165,10 +314,23 @@ export async function startCore(options: {
   readonly env?: Readonly<Record<string, string>>;
   /** Moves the clock of the process this many days ahead, as when the deployment starts again after that time. */
   readonly daysLater?: number;
-}) {
+  /** Divides every timer over this length, so that a case sees the end of a wait that takes hours. Clocks stay. */
+  readonly shorterWaits?: { readonly overMs: number; readonly by: number };
+}
+
+/**
+ * Starts the real compiled Core entry on one Data Root and drives it only through its public HTTP surface.
+ *
+ * The build is the one that the Vitest setup compiles once for each run. A start that does not become healthy rejects with the process output.
+ */
+export async function startCore(options: CoreStart) {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const app = await compiledCore(options.identified ?? false);
+  const before = [
+    ...(options.daysLater ? [laterClock(options.daysLater)] : []),
+    ...(options.shorterWaits ? [shorterWaits(options.shorterWaits)] : []),
+  ];
   const child = spawn(process.execPath, [join(app, 'dist', 'index.js')], {
     cwd: app,
     env: {
@@ -182,7 +344,9 @@ export async function startCore(options: {
       ...(options.mode === 'server'
         ? { BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters' }
         : {}),
-      ...(options.daysLater ? { NODE_OPTIONS: `--import=${laterClock(options.daysLater)}` } : {}),
+      ...(before.length > 0
+        ? { NODE_OPTIONS: before.map((module) => `--import=${module}`).join(' ') }
+        : {}),
       ...options.env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -193,7 +357,7 @@ export async function startCore(options: {
       output += String(chunk);
     });
   try {
-    onTestFailed(() => {
+    vitest?.onTestFailed(() => {
       // Only the causes whose text `logRedactedErrorCause` chose, and how each Turn of a Worker ended.
       // A case can look for secrets in the rest.
       const records = output.match(/^[a-z][a-z0-9_]* \{(?: .*\}|\n[\s\S]*?\n\})$/gm) ?? [];
@@ -273,6 +437,8 @@ export async function startCore(options: {
       ),
   };
   running.add(core);
+  caseOf.set(core, scopeNow());
+  startedWith.set(core, options);
   const deadline = Date.now() + 60_000;
   for (;;) {
     // Another case can have taken the port meanwhile. Its Core answers too, and knows nobody of this one.

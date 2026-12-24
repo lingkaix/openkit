@@ -58,6 +58,11 @@ const RULES = {
     say: 'a registered write owns this table; delete this statement or move it into that write',
     owners: ['storage/app-database.ts', 'storage/migrate.ts', 'storage/user-database.ts'],
   },
+  'test-support': {
+    find: /\b(?:from|import)\s*\(?\s*'[^']*\/test-support\//g,
+    say: 'production code uses no test support; this check does not read those directories',
+    owners: [],
+  },
   'retired-path': {
     find: /\/(?:control-store-worker(?:-client)?|core-write-ports|control-store-admission\w*)\.js'/g,
     say: 'this module is deleted; use the registered operation of the owner',
@@ -92,7 +97,7 @@ for (const entry of readdirSync(source, { recursive: true, withFileTypes: true }
   }
   const path = join(entry.parentPath, entry.name);
   const file = relative(source, path);
-  if (file.startsWith('test-support/')) continue;
+  if (file.startsWith('test-support/') || file.startsWith('storage/test-support/')) continue;
   sources.set(file, withoutComments(readFileSync(path, 'utf8')));
 }
 const statements = new Map([...sources].map(([file, text]) => [file, writeStatements(text)]));

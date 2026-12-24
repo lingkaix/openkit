@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 
 /** Source-body ceilings are independent of the serialized result budget. LF terminates a line. */
-export const SOURCE_PREVIEW_LIMITS = Object.freeze({ bytes: 2_048, lines: 50 });
+const SOURCE_PREVIEW_LIMITS = Object.freeze({ bytes: 2_048, lines: 50 });
 /** Requested reads stop at either the byte ceiling or the line ceiling. */
-export const SOURCE_READ_LIMITS = Object.freeze({ bytes: 51_200, lines: 2_000 });
+const SOURCE_READ_LIMITS = Object.freeze({ bytes: 51_200, lines: 2_000 });
 const MAX_READ_BYTES = 65_536;
 const MAX_IDENTITY_BYTES = 2_048;
 const MAX_ENVELOPE_BYTES = 65_536;

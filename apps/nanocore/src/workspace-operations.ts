@@ -52,7 +52,12 @@ import {
 import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
 import type { CoreModule, CoreServices } from './composition/core-module.js';
 import { findWorkspaceConfig } from './config/workspace-config-lookup.js';
-import { loadNotebookForHead, readHeadOffMain } from './knowledge/workspace-knowledge-service.js';
+import { mayRead } from './knowledge/notebook-audience.js';
+import {
+  loadNotebookForHead,
+  readHeadOffMain,
+  viewOf,
+} from './knowledge/workspace-knowledge-service.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import { registerAppApiRoute } from './openapi.js';
 import { prepareOperation } from './operation-admission.js';
@@ -68,6 +73,7 @@ import {
 } from './operation-error.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
+  fileWorkerListNotebookPageOrigins,
   fileWorkerSyncWorkspaceConfigName,
   withTrackedFileWork,
 } from './storage/file-worker-client.js';
@@ -78,6 +84,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
+import { removeWorkspaceBackup } from './workspace/backup-removal.js';
 import {
   exportWorkspaceOffMain,
   streamWorkspaceExportArchiveOffMain,
@@ -116,6 +123,51 @@ const WORKSPACE_INVITATION_LINK_PATH = '/invite/workspace';
 const WORKSPACE_INVITATION_CODE_DOMAIN = 'openkit/workspace-invite-code/v1\0';
 const WORKSPACE_INVITATION_CODE_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
 const WORKSPACE_INVITATION_MAX_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Pages `knowledge.notebook.list` returns. A missing head is zero; a failed notebook read throws. */
+async function countListedNotebookPages(
+  dataRoot: string,
+  workspaceId: string,
+  caller: UserStorageCaller,
+  signal?: AbortSignal
+): Promise<number> {
+  const head = await readHeadOffMain(dataRoot, workspaceId, caller, { signal });
+  if (!head.head) return 0;
+  const loaded = await loadNotebookForHead(
+    resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
+    head.head,
+    signal
+  );
+  const view = viewOf(dataRoot, loaded, { caller, signal });
+  const pages = await fileWorkerListNotebookPageOrigins(
+    {
+      repoPath: view.repoPath,
+      revision: loaded.head.notebookCommit,
+      identity: view.identity,
+    },
+    signal
+  );
+  const readable = await mayRead(
+    view.scope,
+    pages.map(({ origins }) => origins)
+  );
+  return readable.filter(Boolean).length;
+}
+
+/** The live count. A failed notebook read is unknown; an aborted read still fails the request. */
+async function listedKnowledgeEntryCount(
+  dataRoot: string,
+  workspaceId: string,
+  caller: UserStorageCaller,
+  signal?: AbortSignal
+): Promise<number | null> {
+  try {
+    return await countListedNotebookPages(dataRoot, workspaceId, caller, signal);
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+    return null;
+  }
+}
 
 function accessDenied(): OperationError {
   return new OperationError(
@@ -484,26 +536,18 @@ export function createWorkspaceOperations(
     };
   };
 
-  const eligibleOfferAsync = async (
+  /** The pending offer of a code in the loaded snapshots, for a person who may take it. */
+  const findEligibleOffer = (
     codeDigest: string,
     userId: string,
     workspaceId?: string
-  ): Promise<WorkspaceInvitation> => {
+  ): WorkspaceInvitation => {
     const offer = findLoadedInvitationByCodeDigest(dataRoot, codeDigest, workspaceId);
     if (
       offer?.effectiveStatus !== 'pending' ||
-      (offer.inviteeUserId !== null && offer.inviteeUserId !== userId) ||
-      !inviterCanManage(dataRoot, offer)
-    ) {
+      (offer.inviteeUserId !== null && offer.inviteeUserId !== userId)
+    )
       throw accessDenied();
-    }
-    const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-      kind: 'registry',
-      workspaceId: offer.workspaceId,
-    });
-    if (reg.kind !== 'registry' || !reg.record || reg.record.lifecycleState !== 'active') {
-      throw accessDenied();
-    }
     return offer;
   };
 
@@ -515,11 +559,24 @@ export function createWorkspaceOperations(
       try {
         const actor = publicOperationActor(context);
         await context.recheckAdmission?.();
-        return await createWorkspaceOffMain(dataRoot, {
-          caller: userCaller(actor, context),
+        const caller = userCaller(actor, context);
+        const created = await createWorkspaceOffMain(dataRoot, {
+          caller,
           name: input.name,
           requestId: input.requestId,
           publishWorkspaceConfiguration: publishConfig,
+        });
+        return WorkspaceRecordSchema.parse({
+          ...created,
+          counts: {
+            ...created.counts,
+            knowledgeEntryCount: await listedKnowledgeEntryCount(
+              dataRoot,
+              created.id,
+              caller,
+              context.signal
+            ),
+          },
         });
       } catch (error) {
         throwWorkspaceError(error);
@@ -564,7 +621,12 @@ export function createWorkspaceOperations(
                   workspace: WorkspaceRecordSchema.parse({
                     ...projection.metadata,
                     counts: {
-                      knowledgeEntryCount: 0,
+                      knowledgeEntryCount: await listedKnowledgeEntryCount(
+                        dataRoot,
+                        workspaceId,
+                        caller,
+                        context.signal
+                      ),
                       threadCount: projection.totalThreadCount ?? 0,
                       artifactCount: projection.totalArtifactCount ?? 0,
                     },
@@ -652,7 +714,12 @@ export function createWorkspaceOperations(
         const workspaceRecord = WorkspaceRecordSchema.parse({
           ...projection.metadata,
           counts: {
-            knowledgeEntryCount: 0,
+            knowledgeEntryCount: await listedKnowledgeEntryCount(
+              dataRoot,
+              workspaceId,
+              caller,
+              context.signal
+            ),
             threadCount: projection.visibleThreadCount ?? 0,
             artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
           },
@@ -845,7 +912,12 @@ export function createWorkspaceOperations(
             return WorkspaceRecordSchema.parse({
               ...projection.metadata,
               counts: {
-                knowledgeEntryCount: 0,
+                knowledgeEntryCount: await listedKnowledgeEntryCount(
+                  dataRoot,
+                  workspaceId,
+                  caller,
+                  context.signal
+                ),
                 threadCount: projection.visibleThreadCount ?? 0,
                 artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
               },
@@ -892,7 +964,12 @@ export function createWorkspaceOperations(
         const counts = {
           threadCount: projection.visibleThreadCount ?? 0,
           artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
-          knowledgeEntryCount: 0,
+          knowledgeEntryCount: await listedKnowledgeEntryCount(
+            dataRoot,
+            workspaceId,
+            caller,
+            context.signal
+          ),
         };
         return WorkspaceDashboardResponseSchema.parse({
           workspace: WorkspaceRecordSchema.parse({ ...projection.metadata, counts }),
@@ -903,7 +980,12 @@ export function createWorkspaceOperations(
           defaultContext: {
             agentId: wsConfig?.workspace.defaultAgentId ?? null,
           },
-          agentHealth: [],
+          agentHealth: projectAgentCatalogEntries(snapshot.agentManifests).map(
+            ({ id, health }) => ({
+              ...health,
+              agentId: id,
+            })
+          ),
           recentThreads: projection.dashboard?.recentThreads ?? [],
           activeWork: [...(projection.dashboard?.activeWork ?? [])],
           recentCompletions: [...(projection.dashboard?.recentCompletions ?? [])],
@@ -1080,10 +1162,17 @@ export function createWorkspaceOperations(
         const actor = publicOperationActor(context);
         const { userId } = actor;
         const codeDigest = hashWorkspaceInvitationCode(value.code);
-        const offer = await withWorkerWorkspaceMembership(owner, { mode: 'all', codeDigest }, () =>
-          eligibleOfferAsync(codeDigest, userId)
+        const { workspaceId, inviterUserId } = await withWorkerWorkspaceMembership(
+          owner,
+          { mode: 'all', codeDigest },
+          () => findEligibleOffer(codeDigest, userId)
         );
-        const { workspaceId } = offer;
+        const registry = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+          kind: 'registry',
+          workspaceId,
+        });
+        if (registry.kind !== 'registry' || registry.record?.lifecycleState !== 'active')
+          throw accessDenied();
         const target = await workspaceTarget(dataRoot, workspaceId, {
           access: 'read',
           signal: context.signal,
@@ -1108,10 +1197,19 @@ export function createWorkspaceOperations(
         await context.recheckAdmission?.();
         return await withWorkerWorkspaceMembership(
           owner,
-          { mode: 'workspace', workspaceId, actor, codeDigest, memberUserIds: [userId] },
+          {
+            mode: 'workspace',
+            workspaceId,
+            actor,
+            codeDigest,
+            memberUserIds: [userId, inviterUserId],
+            extraUserIds: [inviterUserId],
+            includeAdminTokensForUserIds: [inviterUserId],
+          },
           async () => {
             if (!context.isCurrentUserAuthorized?.()) throw accessDenied();
-            const currentOffer = await eligibleOfferAsync(codeDigest, userId, workspaceId);
+            const currentOffer = findEligibleOffer(codeDigest, userId, workspaceId);
+            if (!inviterCanManage(dataRoot, currentOffer)) throw accessDenied();
             const inviter = await lookupCanonicalUserOffMain(dataRoot, {
               targetUserId: currentOffer.inviterUserId,
             });
@@ -1512,7 +1610,12 @@ export function createWorkspaceOperations(
         const workspace = WorkspaceRecordSchema.parse({
           ...projection.metadata,
           counts: {
-            knowledgeEntryCount: 0,
+            knowledgeEntryCount: await listedKnowledgeEntryCount(
+              dataRoot,
+              workspaceId,
+              caller,
+              context.signal
+            ),
             threadCount: projection.totalThreadCount ?? 0,
             artifactCount: projection.totalArtifactCount ?? 0,
           },
@@ -1670,6 +1773,24 @@ export function createWorkspaceOperations(
           caller: userCaller(actor, context),
           workspaceId: value.workspaceId,
           backupId: value.backupId,
+          signal: context.signal,
+        });
+      } catch (error) {
+        throwWorkspaceError(error);
+      }
+    },
+
+    'workspace.backup-remove': async (value, context) => {
+      try {
+        const actor = publicOperationActor(context);
+        await context.recheckAdmission?.();
+        return await removeWorkspaceBackup(dataRoot, {
+          caller: userCaller(actor, context),
+          workspaceId: value.workspaceId,
+          backupId: value.backupId,
+          confirmation: value.confirmation,
+          requestId: lifecycleRequestId(context),
+          recheck: context.recheckAdmission,
           signal: context.signal,
         });
       } catch (error) {

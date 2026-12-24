@@ -16,7 +16,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { parentPort } from 'node:worker_threads';
 import {
@@ -62,10 +62,10 @@ import {
   saveConfigFileSync,
 } from '../config/runtime-config-file-ops.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
+import { type NotebookIdentity, readNotebookOrigins } from '../knowledge/notebook-origins.js';
 import { readNotebookPage } from '../knowledge/notebook-page-read.js';
 import { pageDigest, validateNotebookCandidate } from '../knowledge/notebook-validation.js';
 import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
-import { observeGatewaySupplyInWorker } from '../llm/gateway-supply-worker-ops.js';
 import { runSubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import {
   findAgentEnvironmentPackageSnapshotInWorker,
@@ -74,6 +74,7 @@ import {
   recordAgentEnvironmentPackageSnapshotInWorker,
   serializeAepSnapshotRecord,
 } from '../runtime/aep-snapshot-worker-ops.js';
+import type { WorkSources } from '../runtime/source-lineage-read.js';
 import { readWorkerTranscript } from '../runtime/worker-transcript-reading.js';
 import { removeSecretsOfWorkspaces } from '../vault/vault-encrypted-file-backend.js';
 import { runVaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
@@ -731,6 +732,127 @@ async function readRegularFileNoFollow(filePath: string, maxBytes?: number): Pro
   }
 }
 
+const PAGE_ORIGIN_CACHE_LIMIT = 128;
+const PINNED_PAGE_REVISION_LIMIT = 100;
+const NO_WORK: WorkSources = { threadIds: [], turnIds: [], itemIds: [] };
+
+type ListedPageOrigins = readonly { readonly path: string; readonly origins: WorkSources }[];
+
+const pageOriginCache = new Map<string, ListedPageOrigins>();
+const pageOriginReads = new Map<string, Promise<ListedPageOrigins>>();
+
+/** A page id, as the notebook stores it: the path without `.md`. */
+function isNotebookPageId(id: string): boolean {
+  return (
+    Buffer.byteLength(id) <= 240 &&
+    id.split('/').every((part) => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(part))
+  );
+}
+
+function pageOriginKey(repoPath: string, revision: string, identity: NotebookIdentity): string {
+  const scope = createHash('sha256').update(identity.scopeSchemaText).digest('hex');
+  const owner = JSON.stringify(identity.ownerScope);
+  return `${resolve(repoPath)}\0${revision}\0${identity.knowledgeBaseId}\0${owner}\0${scope}`;
+}
+
+/** The same pages `list-notebook-pages` returns, without their bytes or digests. */
+async function readListedPageOrigins(input: {
+  readonly repoPath: string;
+  readonly revision: string;
+  readonly identity: NotebookIdentity;
+}): Promise<ListedPageOrigins> {
+  const notebook = new KnowledgeNotebook({
+    repositoryPath: input.repoPath,
+    selectedRevision: input.revision,
+  });
+  const objects = await notebook.objectsAsync(input.revision);
+  const paths = Object.keys(objects).filter(
+    (path) => !path.startsWith('@sources/') && !['index.md', 'log.md'].includes(basename(path))
+  );
+  const [listed] = await readNotebookOrigins(notebook, input.identity, [
+    { before: null, after: input.revision, paths },
+  ]);
+  const origins = new Map((listed?.texts ?? []).map(({ path, after }) => [path, after]));
+  return paths
+    .map((path) => ({ path, origins: origins.get(path) ?? NO_WORK }))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+/**
+ * Paths and origins of one published revision. They never change, so a later call reuses them
+ * after a check that the revision is still in the repository. A failed read is not kept.
+ */
+function listedPageOrigins(input: {
+  readonly repoPath: string;
+  readonly revision: string;
+  readonly identity: NotebookIdentity;
+}): Promise<ListedPageOrigins> {
+  const key = pageOriginKey(input.repoPath, input.revision, input.identity);
+  const cached = pageOriginCache.get(key);
+  if (cached) {
+    const notebook = new KnowledgeNotebook({
+      repositoryPath: input.repoPath,
+      selectedRevision: input.revision,
+    });
+    return notebook.inspectRevisionAsync(input.revision).then(
+      () => {
+        pageOriginCache.delete(key);
+        pageOriginCache.set(key, cached);
+        return cached;
+      },
+      (error: unknown) => {
+        pageOriginCache.delete(key);
+        throw error;
+      }
+    );
+  }
+  const pending = pageOriginReads.get(key);
+  if (pending) return pending;
+  const read = readListedPageOrigins(input).then((pages) => {
+    pageOriginCache.set(key, pages);
+    while (pageOriginCache.size > PAGE_ORIGIN_CACHE_LIMIT) {
+      const oldest = pageOriginCache.keys().next().value;
+      if (oldest === undefined) break;
+      pageOriginCache.delete(oldest);
+    }
+    return pages;
+  });
+  pageOriginReads.set(key, read);
+  return read.finally(() => {
+    pageOriginReads.delete(key);
+  });
+}
+
+/** The newest matching text of one page, without the other pages of those revisions. */
+async function readPinnedNotebookPage(input: {
+  readonly repoPath: string;
+  readonly revision: string;
+  readonly identity: NotebookIdentity;
+  readonly objectId: string;
+  readonly contentDigest: string;
+}): Promise<{ readonly content: string | null; readonly origins: WorkSources | null }> {
+  if (!isNotebookPageId(input.objectId)) return { content: null, origins: null };
+  const path = `${input.objectId}.md`;
+  const notebook = new KnowledgeNotebook({
+    repositoryPath: input.repoPath,
+    selectedRevision: input.revision,
+  });
+  const revisions = (await notebook.revisionsOfPageAsync(input.revision, path)).slice(
+    0,
+    PINNED_PAGE_REVISION_LIMIT
+  );
+  for (const revision of revisions) {
+    const content = (await notebook.readContentAsync(revision, [path]))[path];
+    if (content === undefined || pageDigest(content) !== input.contentDigest) continue;
+    const [listed] = await readNotebookOrigins(notebook, input.identity, [
+      { before: null, after: revision, paths: [path] },
+    ]);
+    const text = listed?.texts.find((item) => item.path === path);
+    return { content, origins: text?.after ?? NO_WORK };
+  }
+  return { content: null, origins: null };
+}
+
 async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
   switch (request.kind) {
     case 'exists':
@@ -974,8 +1096,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         ) {
           continue;
         }
-        const sourceRefs = Array.isArray(rawRefs) ? rawRefs : [];
-        matches.push({ id, title, sourceRefs });
+        matches.push({ id, title });
       }
       matches.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       return { matches };
@@ -990,6 +1111,10 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       const snapshot = await notebook.readRevisionWithSourcesAsync(request.revision, {
         sources: false,
       });
+      const [listed] = await readNotebookOrigins(notebook, request.identity, [
+        { before: null, after: request.revision, paths: Object.keys(snapshot.files) },
+      ]);
+      const origins = new Map(listed?.texts.map(({ path, after }) => [path, after]));
       const pages: FileWorkerNotebookListPage[] = [];
       for (const [path, content] of Object.entries(snapshot.files)) {
         const id = path.slice(0, -3);
@@ -998,21 +1123,35 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           parsed.ok && typeof parsed.document.frontmatter.updated_at === 'string'
             ? parsed.document.frontmatter.updated_at
             : null;
-        const slash = id.lastIndexOf('/');
-        const parentId = slash >= 0 ? id.slice(0, slash) : null;
         pages.push({
           id,
           path,
           content,
           contentDigest: pageDigest(content),
           updatedAt,
-          parentId,
+          origins: origins.get(path) as WorkSources,
         });
       }
       pages.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      const answer: { readonly pages: readonly FileWorkerNotebookListPage[] } = { pages };
+      const answer: {
+        readonly pages: readonly FileWorkerNotebookListPage[];
+        readonly parentRevision: string | null;
+      } = { pages, parentRevision: snapshot.parentRevision };
       return answer;
     }
+
+    case 'list-notebook-page-origins':
+      return { pages: await listedPageOrigins(request) };
+
+    case 'read-pinned-notebook-page':
+      return readPinnedNotebookPage(request);
+
+    case 'read-notebook-origins':
+      return readNotebookOrigins(
+        new KnowledgeNotebook({ repositoryPath: request.repoPath }),
+        request.identity,
+        request.comparisons
+      );
 
     case 'read-notebook-pages': {
       // knowledge.retrieval used to parse every page on Main; 300 pages still held Main after list moved.
@@ -1631,10 +1770,6 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'subscription-account':
       return runSubscriptionAccountStep(request.step);
-
-    case 'observe-gateway-supply': {
-      return observeGatewaySupplyInWorker(request);
-    }
   }
 }
 

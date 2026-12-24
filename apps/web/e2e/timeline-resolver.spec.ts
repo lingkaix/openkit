@@ -168,9 +168,9 @@ test('resolves an exact output, hides a private source, and toasts within the ca
   const attention = await armAttention(page, () => attentionRows);
   try {
     const workspace = (await client.operations['workspace.list']({})).items.find(
-      ({ workspace }) => workspace.kind === 'code'
+      ({ workspace }) => workspace.id === stack.demo?.workspaceId
     )?.workspace;
-    if (!workspace) throw new Error('The isolated stack has no code Workspace.');
+    if (!workspace) throw new Error('The isolated stack has no Demo Workspace.');
     const workspaceId = workspace.id;
     const thread = await client.operations['thread.create']({
       workspaceId,

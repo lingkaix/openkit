@@ -127,11 +127,27 @@ async function verifyWhatRemains(
 }
 
 /**
+ * Whether the database at the place of a deleted Workspace says that it belongs to that Workspace.
+ * When the creation failed, Core can have stopped before it wrote that, so an empty one is enough.
+ */
+function isDatabaseOf(path: string, workspaceId: string, wasCreated: boolean): boolean {
+  if (!wasCreated && lstatSync(path).size === 0) return true;
+  return withReadOnlySqliteInWorker(path, (sqlite) => {
+    const table = `SELECT 1 FROM sqlite_master WHERE type = 'table'`;
+    if (!sqlite.prepare(`${table} AND name = 'control_workspaces'`).get())
+      return !wasCreated && !sqlite.prepare(table).get();
+    const ids = sqlite.prepare('SELECT id FROM control_workspaces').pluck().all();
+    return ids.length > 0 ? ids.every((id) => id === workspaceId) : !wasCreated;
+  });
+}
+
+/**
  * Names the files at the place of a deleted Workspace that nothing proves to be a part of it.
  * Somebody can put other files there after the deletion, and Core must not remove those.
  */
 function foreignFiles(
   root: string,
+  workspaceId: string,
   database: string,
   lastCopy: ServerWorkspaceBackupManifest | null
 ): string[] {
@@ -144,6 +160,8 @@ function foreignFiles(
   const paths = [...links, ...files.map(({ path }) => path)];
   // The database goes last, so files without it are not the rest of an interrupted removal.
   if (!files.some(({ path }) => path === database)) return paths;
+
+  if (!isDatabaseOf(join(root, database), workspaceId, lastCopy !== null)) return [database];
 
   const copied = new Map(lastCopy?.inventory.map(({ path, sha256 }) => [path, sha256]));
   const databases = new Set([database, ...[...copied.keys()].filter(isLiveLightAppBackupDbPath)]);
@@ -189,7 +207,7 @@ export async function removeDeletedWorkspace(
   const generation = victim.edge === 'W8' ? victim.retiredGeneration : 1;
   const databasePath = workspaceGenerationPath(root, workspaceId, generation);
   const database = relative(root, databasePath).replaceAll(sep, '/');
-  const foreign = place.isDirectory() ? foreignFiles(root, database, lastCopy) : ['.'];
+  const foreign = place.isDirectory() ? foreignFiles(root, workspaceId, database, lastCopy) : ['.'];
   if (foreign.length > 0)
     throw new WorkerTaskError(
       'recovery_required',

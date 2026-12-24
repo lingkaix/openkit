@@ -1,5 +1,5 @@
 import { ASSISTANT_RUN_DEADLINE_MS } from '@openkit/config-schema';
-import type { ActorRef, ReasoningEffort } from '@openkit/protocol';
+import type { ActorRef, Item, ReasoningEffort } from '@openkit/protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
@@ -60,6 +60,10 @@ export interface AssistantQuestion {
   readonly limits?: InternalAgentLoopInput['limits'] | undefined;
   /** Throws when the person may no longer have this answer. It reads current facts each time. */
   readonly assertCurrent: () => Promise<void>;
+  /** Checks what earlier Items were based on, and answers with a digest of that evidence. */
+  readonly readEvidence?:
+    | ((items: readonly Item[], signal: AbortSignal) => Promise<string>)
+    | undefined;
   /** The refusal for an error that this Assistant knows, such as a loss of authority. */
   readonly refusalOf?: (error: unknown) => AssistantRefusal | null;
   /** Reads the answer from the messages of the run. By default it is the last text. */
@@ -254,6 +258,7 @@ export async function answerWithModel(
       limits: profile?.limits ?? question.limits ?? DEFAULT_LIMITS,
       signal,
       assertCurrent,
+      readEvidence: question.readEvidence,
       callProvider: provider,
       knowledge: question.knowledge,
     });

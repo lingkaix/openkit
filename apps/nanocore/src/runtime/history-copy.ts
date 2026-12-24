@@ -1,4 +1,5 @@
 import { relative, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { listArtifactReviewRecords } from '../artifact-review-storage-operations.js';
 import { parseCandidateSetRow } from '../evaluation/evaluation-storage.js';
 import {
@@ -20,6 +21,7 @@ import {
 import { readGoal } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { THREAD_REQUIRED_FEATURES } from '../storage/retained-work-events-v1.js';
+import { GIVEN_TURN_FILES_FEATURE } from '../storage/retained-work-metadata-v1.js';
 import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../storage/work-observation-collection.js';
 import {
   projected,
@@ -45,6 +47,8 @@ import {
   decodeThreadRow,
   decodeTurnRow,
   historyIntegrityError,
+  readTurnRow,
+  type TurnRow,
 } from './history-records.js';
 import { expectWorkerFile } from './kept-worker-files.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
@@ -88,11 +92,17 @@ async function exportConversations(copy: WorkspaceCopy, out: WorkspaceExportWrit
       const turn = decodeTurnRow(owner, row);
       threadOf.set(row.id, row.thread_id);
       const cutoff = readObservationCutoff(turn);
-      if (!cutoff) return turn.turn;
+      const { fileInputsTurn, requiredFeatures } = turn.stored;
+      const facts = {
+        ...turn.turn,
+        ...(fileInputsTurn ? { fileInputsTurn, requiredFeatures } : {}),
+      };
+      if (fileInputsTurn) out.requires(GIVEN_TURN_FILES_FEATURE);
+      if (!cutoff) return facts;
       isCut = true;
       // The Turn says how much its record of observations omits. What it omits stays private.
       return {
-        ...turn.turn,
+        ...facts,
         observationTruncation: cutoff.summary,
         requiredFeatures: turn.stored.requiredFeatures ?? [],
       };
@@ -158,6 +168,23 @@ async function exportConversations(copy: WorkspaceCopy, out: WorkspaceExportWrit
   if (isCut) out.requires(WORK_OBSERVATION_TRUNCATION_FEATURE);
 }
 
+/** The Turn that keeps the files which a Turn names: itself, or the one that its message came from. */
+function keeperOfFiles(
+  copy: WorkspaceCopy,
+  { stored, turn }: Pick<TurnRow, 'stored' | 'turn'>
+): Pick<TurnRow['turn'], 'id' | 'threadId'> {
+  const { fileInputsTurn: named } = stored;
+  if (!named) return turn;
+  const keeper = readTurnRow(copy.tx, copy.owner, named.id);
+  if (
+    keeper?.turn.threadId !== named.threadId ||
+    keeper.stored.fileInputsTurn ||
+    !isDeepStrictEqual(keeper.turn.fileInputs, turn.fileInputs)
+  )
+    throw historyIntegrityError('turn-files');
+  return named;
+}
+
 /** Threads, Turns, what happened in them, and the requests that wait for a person. */
 const conversations: WorkspaceRecords = {
   name: 'conversations',
@@ -182,10 +209,11 @@ const conversations: WorkspaceRecords = {
       decodeThreadRow(copy.owner, row);
     const threadOf = new Map<string, string>();
     for (const row of copy.rows<Parameters<typeof decodeTurnRow>[1]>('control_turns')) {
-      const { turn } = decodeTurnRow(copy.owner, row);
+      const { stored, turn } = decodeTurnRow(copy.owner, row);
       threadOf.set(row.id, row.thread_id);
+      const keeper = keeperOfFiles(copy, { stored, turn });
       for (const [ordinal, file] of (turn.fileInputs ?? []).entries())
-        copy.requireBytes(turnFilePath(turn, ordinal), {
+        copy.requireBytes(turnFilePath(keeper, ordinal), {
           byteLength: file.sizeBytes,
           contentDigest: file.contentDigest,
         });

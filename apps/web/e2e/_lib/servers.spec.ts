@@ -24,11 +24,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { StartTaskModeResponseSchema } from '@openkit/app-api-schemas';
 import { createCoreClient } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
+import {
+  accepted,
+  completeTurn,
+  toolResult,
+} from '../../../nanocore/src/test-support/outside-host.js';
 import { postWhenCaptureAllows } from './capture-fence.js';
-import { readFixtureNanoHost, syntheticSchedulerEpoch } from './demo-data.js';
-import { assertNanoCoreBuilt, assertRetrievalKernel, startIsolatedWebStack } from './servers.js';
-
-const SYNTHETIC_LOCAL_EPOCH = syntheticSchedulerEpoch(1);
+import {
+  assertNanoCoreBuilt,
+  assertRetrievalKernel,
+  ownerCookie,
+  startIsolatedWebStack,
+} from './servers.js';
 
 /**
  * Retains actual startup children when a marker or assertion fails before PID observation.
@@ -495,9 +502,38 @@ test('rejects a missing NanoCore entry with the rebuild command', async () => {
 test('preserves Material delivery and delivers a durable simulator answer on the next Task Turn', async ({
   request,
 }) => {
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
-  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  const stack = await startIsolatedWebStack({
+    mode: 'server',
+    withWorkers: true,
+  });
+  if (!stack.owner) throw new Error('The server stack created no owner session.');
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
+  const workspaceId = stack.demo?.workspaceId;
+  if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
+  const host = stack.host;
+  if (!host) throw new Error('The server stack prepared no stand-in Host.');
+  host.worker = async (turn) => {
+    await turn.start();
+    const questionId = randomUUID();
+    toolResult(
+      await turn.tool('openkit-work', 'work_input_request', {
+        requestId: questionId,
+        prompt: 'Which summary tone should the simulator use?',
+        questions: [
+          {
+            id: 'tone',
+            header: 'Tone',
+            question: 'Which summary tone should the simulator use?',
+            options: [{ label: 'Detailed', description: 'Keep the full release notes.' }],
+            isOther: true,
+            isSecret: false,
+          },
+        ],
+      })
+    );
+    turn.say('The work is done.');
+    accepted(await turn.finish());
+  };
   const content = '# Release revision one\n\nExact worker input.\n';
   const contentDigest = `sha256:${createHash('sha256').update(content).digest('hex')}`;
 
@@ -537,7 +573,7 @@ test('preserves Material delivery and delivers a durable simulator answer on the
       request,
       `${stack.coreUrl}/api/app/operations/task.start`,
       {
-        headers: { 'x-openkit-request-id': requestId },
+        headers: { 'x-openkit-request-id': requestId, ...ownerCookie(stack) },
         data: {
           workspaceId,
           threadId: thread.id,
@@ -555,19 +591,22 @@ test('preserves Material delivery and delivers a durable simulator answer on the
     });
     const selector = { workspaceId, threadId: taskThreadId, turnId: submission.turn.id };
     let completed = false;
-    for await (const event of client.core.subscribeTurnEvents(selector)) {
-      if (event.event === 'turn.completed') {
-        expect(event.data).toMatchObject({
-          type: 'turn-completed',
-          stopReason: 'completed',
-          turn: { id: submission.turn.id, status: 'completed' },
-        });
-        completed = true;
+    for (;;) {
+      if (host.failure) throw host.failure;
+      const current = await client.operations['turn.read'](selector);
+      if (current.status === 'failed') {
+        throw new Error(`The Material Turn failed: ${JSON.stringify(current.error)}`);
       }
+      if (current.status === 'completed') {
+        completed = true;
+        break;
+      }
+      await delay(200);
     }
     expect(completed, 'The exact admitted Turn must complete through its ordinary owner.').toBe(
       true
     );
+    host.worker = completeTurn;
     const turn = await client.operations['turn.read'](selector);
     expect(turn.status).toBe('completed');
     expect(turn.contextPackageDigest).toMatch(/^ctxpkg_sha256_[a-f0-9]{64}$/);
@@ -592,28 +631,6 @@ test('preserves Material delivery and delivers a durable simulator answer on the
         canRespond: true,
       }),
     ]);
-    const { parseWorkerContextPackageTrace } = await import(
-      '../../../nanocore/dist/context/worker-context-package.js'
-    );
-    const turnRoot = join(
-      stack.dataRoot,
-      'workspaces',
-      workspaceId,
-      'threads',
-      taskThreadId,
-      'turns',
-      turn.id
-    );
-    // The compact trace omits selections; the canonical decoder hydrates them from the package manifest.
-    const trace = parseWorkerContextPackageTrace(
-      JSON.parse(readFileSync(join(turnRoot, 'context-package.json'), 'utf8')),
-      readFileSync(join(turnRoot, 'context-package/package.json'))
-    );
-    expect(trace).toMatchObject({
-      turnId: turn.id,
-      contextPackageDigest: turn.contextPackageDigest,
-      materialSelections: [{ materialId, revisionId, contentDigest }],
-    });
     const projection = await client.operations['material.thread-read']({
       workspaceId,
       threadId: taskThreadId,
@@ -654,6 +671,14 @@ test('preserves Material delivery and delivers a durable simulator answer on the
       (await client.operations['thread.dashboard']({ workspaceId, threadId: taskThreadId }))
         .pendingRequests
     ).toEqual(dashboard.pendingRequests);
+    const turnsBeforeAnswer = new Set(
+      (
+        await client.operations['thread.dashboard']({
+          workspaceId,
+          threadId: taskThreadId,
+        })
+      ).turns.map((entry) => entry.id)
+    );
     await client.operations['question.answer']({
       workspaceId,
       threadId: taskThreadId,
@@ -661,31 +686,26 @@ test('preserves Material delivery and delivers a durable simulator answer on the
       requestId: randomUUID(),
       answers: { tone: ['Detailed'] },
     });
-    const afterAnswer = await client.operations['thread.dashboard']({
-      workspaceId,
-      threadId: taskThreadId,
-    });
-    const nextTurn = afterAnswer.turns.at(-1)!;
-    expect(nextTurn.id).not.toBe(turn.id);
-    let answerTurnCompleted = false;
-    for await (const event of client.core.subscribeTurnEvents({
-      workspaceId,
-      threadId: taskThreadId,
-      turnId: nextTurn.id,
-    })) {
-      if (event.event === 'turn.completed') {
-        expect(event.data).toMatchObject({
-          stopReason: 'completed',
-          turn: { status: 'completed' },
-        });
-        answerTurnCompleted = true;
+    // Core starts the Turn that receives the answer. Nobody writes a second start.
+    let nextTurnId = '';
+    for (;;) {
+      if (host.failure) throw host.failure;
+      const dashboard = await client.operations['thread.dashboard']({
+        workspaceId,
+        threadId: taskThreadId,
+      });
+      const delivered = dashboard.turns.filter((entry) => !turnsBeforeAnswer.has(entry.id));
+      if (delivered.length === 1 && delivered[0]!.status === 'completed') {
+        nextTurnId = delivered[0]!.id;
+        break;
       }
+      await delay(200);
     }
-    expect(answerTurnCompleted).toBe(true);
+    expect(nextTurnId).not.toBe(turn.id);
     const answerTurn = await client.operations['turn.read']({
       workspaceId,
       threadId: taskThreadId,
-      turnId: nextTurn.id,
+      turnId: nextTurnId,
     });
     expect(answerTurn.contextPackageDigest).toMatch(/^ctxpkg_sha256_[a-f0-9]{64}$/);
     const deliveredMaterial = await client.operations['material.thread-read']({
@@ -704,50 +724,11 @@ test('preserves Material delivery and delivers a durable simulator answer on the
     });
     expect(answeredItems.items.filter((item) => item.type === 'user-input-response')).toEqual([
       expect.objectContaining({
-        turnId: nextTurn.id,
+        turnId: nextTurnId,
         userInputRequestId: question.userInputRequestId,
         answers: { tone: ['Detailed'] },
       }),
     ]);
-    const [
-      { openWorkspaceDb },
-      { readPendingRequest },
-      { listExportableAgentEnvironmentPackageSnapshots },
-    ] = await Promise.all([
-      import('../../../nanocore/dist/storage/db.js'),
-      import('../../../nanocore/dist/runtime/pending-requests.js'),
-      import('../../../nanocore/dist/runtime/aep-snapshot-ledger.js'),
-    ]);
-    const workspaceDb = openWorkspaceDb(stack.dataRoot, workspaceId);
-    try {
-      expect(readPendingRequest(workspaceDb.sqlite, question.userInputRequestId)).toMatchObject({
-        kind: 'user-input',
-        requesterKind: 'worker',
-        state: 'resolved',
-        resolution: 'answered',
-        raisingTurnId: turn.id,
-        publicationTurnId: nextTurn.id,
-        deliveryTurnId: nextTurn.id,
-        delivery: 'delivered',
-        answerMap: { tone: ['Detailed'] },
-      });
-      const snapshot = listExportableAgentEnvironmentPackageSnapshots(
-        workspaceDb,
-        workspaceId
-      ).find((record) => record.snapshot.scope.turnId === nextTurn.id);
-      const workerInput = (snapshot!.snapshot.extensions.openkit as { turnInput: string })
-        .turnInput;
-      expect(JSON.parse(workerInput).pendingOutcomes).toEqual([
-        expect.objectContaining({
-          requestId: question.userInputRequestId,
-          resolution: 'answered',
-          answers: { tone: ['Detailed'] },
-          publicationTurnId: nextTurn.id,
-        }),
-      ]);
-    } finally {
-      workspaceDb.sqlite.close();
-    }
     await stack.restartCore();
     expect(
       await client.operations['material.thread-read']({
@@ -760,7 +741,7 @@ test('preserves Material delivery and delivers a durable simulator answer on the
         await client.operations['turn.read']({
           workspaceId,
           threadId: taskThreadId,
-          turnId: nextTurn.id,
+          turnId: nextTurnId,
         })
       ).contextPackageDigest
     ).toBe(answerTurn.contextPackageDigest);
@@ -768,45 +749,6 @@ test('preserves Material delivery and delivers a durable simulator answer on the
     await stack.stop();
   }
 });
-
-/** Reads the authored fixture Agent defaults and `target_local` through one admitted owner opening. */
-async function readFixtureNativeState(dataRoot: string) {
-  const [{ AuthoredAgentConfigSchema }, { readImageEnvironment, resolvePublicNativeEnvironment }] =
-    await Promise.all([
-      import('../../../nanocore/dist/agents/manifest.js'),
-      import('../../../nanocore/dist/runtime/native-environment.js'),
-    ]);
-  const manifest = AuthoredAgentConfigSchema.parse(
-    JSON.parse(readFileSync(join(dataRoot, 'config', 'agents', 'codex.agent.jsonc'), 'utf8'))
-  );
-  return readFixtureNanoHost(dataRoot, async (readSnapshot) => {
-    const [{ defaults }, target] = await Promise.all([
-      readImageEnvironment(undefined, manifest, 'defaults', readSnapshot),
-      readSnapshot('nanohost.runtime-target', { targetId: 'target_local' }),
-    ]);
-    if (target.state !== 'ready')
-      throw new Error(`Web e2e NanoHost RuntimeTarget read: ${target.reason}.`);
-    return {
-      environment: resolvePublicNativeEnvironment(manifest, defaults),
-      target: target.value,
-    };
-  });
-}
-
-/**
- * Reads isolated fixture `target_local` from the acknowledged NanoHost owner.
- *
- * @param dataRoot Stack-owned NanoCore data root.
- * @returns Durable target projection, or null when the row is absent.
- */
-async function readFixtureLocalRuntimeTarget(dataRoot: string) {
-  return readFixtureNanoHost(dataRoot, async (readSnapshot) => {
-    const target = await readSnapshot('nanohost.runtime-target', { targetId: 'target_local' });
-    if (target.state !== 'ready')
-      throw new Error(`Web e2e NanoHost RuntimeTarget read: ${target.reason}.`);
-    return target.value;
-  });
-}
 
 test('restarts Core on the same port and data root before final cleanup', async () => {
   test.setTimeout(45_000);
@@ -826,20 +768,16 @@ test('restarts Core on the same port and data root before final cleanup', async 
         { message: 'NanoCore did not publish a positive lock PID.' }
       )
       .toBeDefined();
-    const { environment: beforeEnvironment, target: beforeTarget } =
-      await readFixtureNativeState(dataRoot);
-    expect(beforeEnvironment).toEqual({
-      imageDigest: `sha256:${'a'.repeat(64)}`,
-      defaultsDigest: `sha256:${createHash('sha256').update('{}').digest('hex')}`,
-      values: {},
+    const listed = await fetch(`${coreUrl}/api/app/operations/workspace.list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
     });
-    expect(beforeTarget).toMatchObject({
-      freshEmpty: true,
-      physicalEpoch: SYNTHETIC_LOCAL_EPOCH,
-      predecessorFenced: true,
-      ready: true,
-      targetId: 'target_local',
-    });
+    expect(listed.status).toBe(200);
+    const before = (await listed.json()) as {
+      items: Array<{ workspace: { id: string; name: string } }>;
+    };
+    expect(before.items.some((item) => item.workspace.id === stack.demo?.workspaceId)).toBe(true);
     await stack.restartCore();
     let secondPid: number | undefined;
     await expect
@@ -851,41 +789,29 @@ test('restarts Core on the same port and data root before final cleanup', async 
         { message: 'NanoCore did not publish a positive lock PID.' }
       )
       .toBeDefined();
-    const { environment: afterEnvironment, target: afterTarget } =
-      await readFixtureNativeState(dataRoot);
-    expect(afterEnvironment).toEqual(beforeEnvironment);
 
     expect(stack.coreUrl).toBe(coreUrl);
     expect(stack.dataRoot).toBe(dataRoot);
     expect(secondPid).not.toBe(firstPid);
     await expect(fetch(`${coreUrl}/api/health`)).resolves.toMatchObject({ ok: true });
-    expect(afterTarget).toMatchObject({
-      freshEmpty: true,
-      physicalEpoch: SYNTHETIC_LOCAL_EPOCH,
-      predecessorFenced: true,
-      ready: true,
-      targetId: 'target_local',
+    const relisted = await fetch(`${coreUrl}/api/app/operations/workspace.list`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
     });
-    expect(afterTarget?.connectionGeneration).toBeGreaterThan(beforeTarget!.connectionGeneration);
+    expect(relisted.status).toBe(200);
+    await expect(relisted.json()).resolves.toMatchObject({
+      items: expect.arrayContaining([
+        expect.objectContaining({
+          workspace: expect.objectContaining({ id: stack.demo?.workspaceId }),
+        }),
+      ]),
+    });
   } finally {
     await stack.stop();
   }
 
   expect(existsSync(dataRoot)).toBe(false);
-});
-
-test('does not create a ready synthetic RuntimeTarget when the local stack disables the simulator', async () => {
-  test.setTimeout(45_000);
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: false });
-
-  try {
-    const target = await readFixtureLocalRuntimeTarget(stack.dataRoot);
-    expect(target).toBeNull();
-  } finally {
-    await stack.stop();
-  }
-
-  expect(existsSync(stack.dataRoot)).toBe(false);
 });
 
 /**

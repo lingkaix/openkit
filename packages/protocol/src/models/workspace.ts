@@ -18,12 +18,23 @@ export const WorkspaceKindSchema = z.enum([
 ]);
 
 /**
+ * Pages the caller can list. Null means the number is not known now.
+ * A stored snapshot keeps its own number and does not use this member.
+ */
+export const KnowledgeEntryCountSchema = z
+  .number()
+  .int()
+  .nonnegative()
+  .nullable()
+  .describe('Null means the number is not known now.');
+
+/**
  * Aggregate counts exposed on workspace list/detail payloads.
  */
 export const WorkspaceCountsSchema = z.object({
   threadCount: z.number().int().nonnegative(),
   artifactCount: z.number().int().nonnegative(),
-  knowledgeEntryCount: z.number().int().nonnegative(),
+  knowledgeEntryCount: KnowledgeEntryCountSchema,
 });
 
 /**

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createServer, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
-import { type Core, ok, type Person } from './core-process.js';
+import { type Core, endsWhenItsCaseEnds, ok, type Person } from './core-process.js';
 
 /** What the stand-in model answers to one inference request. */
 export type ModelReply =
@@ -38,6 +38,7 @@ export async function startModelProvider(
 ) {
   const requests: ModelRequest[] = [];
   const held = new Map<ServerResponse, () => void>();
+  let closing: Promise<void> | undefined;
   const provider = {
     baseUrl: '',
     requests,
@@ -50,11 +51,7 @@ export async function startModelProvider(
         if (how === 'complete') complete();
         else response.destroy();
     },
-    close: async () => {
-      provider.settle('lose');
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    },
+    close: (): Promise<void> => Promise.resolve(),
   };
   const server = createServer((request, response) => {
     let raw = '';
@@ -121,6 +118,16 @@ export async function startModelProvider(
       response.end('data: [DONE]\n\n');
     });
   });
+  provider.close = () => {
+    if (closing) return closing;
+    if (!server.listening) return Promise.resolve();
+    provider.settle('lose');
+    server.closeAllConnections();
+    closing = new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    return closing;
+  };
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
@@ -128,6 +135,11 @@ export async function startModelProvider(
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('The model provider has no port.');
   provider.baseUrl = `http://127.0.0.1:${address.port}/v1`;
+  endsWhenItsCaseEnds(
+    'model provider',
+    () => server.listening,
+    () => provider.close()
+  );
   return provider;
 }
 

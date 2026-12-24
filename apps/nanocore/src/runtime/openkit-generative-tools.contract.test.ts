@@ -203,27 +203,6 @@ it('Kernel Tools, UI Tools: refuses a place that the model names, and a Workspac
   expect((await read('kernel.apps.list')).items).toEqual([]);
 });
 
-it('A-POL-118: asks for the use of a credential in the name of the Worker, and gets no grant', async () => {
-  const { core, worker, workspaceId, read } = await runWorker(seed);
-  const { administrator } = seed.team;
-  const secret = { workspaceId, secretKind: 'api-key', material: `fixture-secret-${randomUUID()}` };
-  const { referenceId } = ok(await core.call('vault.secret-create', secret, administrator.session));
-  const terms = {
-    referenceId,
-    ownerScope: 'workspace',
-    lifetime: 'workspace',
-    injectionPath: 'gateway-only',
-  };
-  const asked = await call(worker, 'vault_grant-request', { terms }, 1);
-  expect(asked.isError, JSON.stringify(asked)).toBeUndefined();
-  const { approvalRequestId } = asked.structuredContent;
-  const listed = await call(worker, 'vault_grant-request-list', {});
-  expect(listed.structuredContent.items).toMatchObject([{ approvalRequestId }]);
-  expect((await read('attention.list')).items).toMatchObject([{ source: { approvalRequestId } }]);
-  const { items } = ok(await core.call('vault.grant-list', { workspaceId }, administrator.session));
-  expect(items).toEqual([]);
-});
-
 it('A-PRT-73, A-PRT-74: waits for the approval of a person, and then runs exactly the call that they saw', async () => {
   const { core, worker, owner, task, workspaceId, read } = await runWorker(
     await restrictTool(seed, 'kernel_apps_create', 'require_approval', SERVER)

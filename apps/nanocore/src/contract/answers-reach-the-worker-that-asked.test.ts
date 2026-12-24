@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -6,6 +6,7 @@ import {
   type Person,
   removeMember,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -23,6 +24,8 @@ import {
   type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
+
+afterEach(stopCaseCores);
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -49,6 +52,26 @@ async function newestTurn(core: Core, { workspaceId, threadId }: WorkerTask, rea
   const { items } = ok(await core.call('thread.items', input, reader.session));
   return readTask(core, { workspaceId, threadId, turnId: items.at(-1).turnId }, reader);
 }
+
+describe('a question of a Worker', () => {
+  it('is in the notifications of the person who has to answer it, without a Discord pairing, until then', async () => {
+    const { workspaceId, owner, member } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { task, requestId } = await askingTask(core, host, workspaceId, owner);
+    const list = async ({ session }: Person) =>
+      ok(await core.call('notification.list', {}, session)).items;
+    const { threadId } = task;
+    expect(await list(owner)).toMatchObject([
+      {
+        source: { kind: 'user-input-request', workspaceId, threadId, requestId },
+        appPath: expect.stringContaining(requestId),
+      },
+    ]);
+    expect(await list(member)).toEqual([]);
+    ok(await answerQuestion(core, owner, task, requestId, 'Left'));
+    expect(await list(owner)).toEqual([]);
+  });
+});
 
 describe('the answer to a question of a Worker', () => {
   it('comes from the responsible person and reaches the next Turn of the same Thread, once', async () => {

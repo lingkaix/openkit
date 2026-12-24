@@ -14,45 +14,55 @@ import ts from 'typescript6';
 // Pre-3b files, including the accepted87f6f8892 frozen Workspace journal test, retain setup.
 // This fixed path set is not regenerated when new tests add storage coupling.
 const STORAGE_TEST_GRANDFATHERED_PATHS = new Set([
-  'apps/nanocore/e2e/migration-idempotency.spec.ts',
   'apps/nanocore/e2e/openkit-cli.spec.ts',
   'apps/nanocore/e2e/server-boot.spec.ts',
   // Export-half administrator seed moved unchanged from grandfathered workspace-portability.spec.ts.
   'apps/nanocore/e2e/workspace-archive-download.spec.ts',
   'apps/nanocore/e2e/workspace-scope-admission.spec.ts',
   'apps/nanocore/src/artifact-reviews.test.ts',
-  'apps/nanocore/src/auth/access-token-attribution.test.ts',
   'apps/nanocore/src/auth/admin-recovery.test.ts',
   'apps/nanocore/src/auth/better-auth.test.ts',
   'apps/nanocore/src/auth/bootstrap-token.test.ts',
   'apps/nanocore/src/auth/identity.test.ts',
   'apps/nanocore/src/auth/user-lifecycle.test.ts',
-  'apps/nanocore/src/bootstrap/audit.test.ts',
   'apps/nanocore/src/docker/app-persistence-smoke.test.ts',
-  'apps/nanocore/src/evidence-bundles.test.ts',
-  'apps/nanocore/src/knowledge/notebook-audit.test.ts',
-  'apps/nanocore/src/knowledge/source-bytes.test.ts',
-  'apps/nanocore/src/material-range-corrections.test.ts',
   // Existing Mode assertions moved unchanged to isolated files; no new storage-coupled cases.
   'apps/nanocore/src/policy/goal-task-classification.test.ts',
-  'apps/nanocore/src/runtime/runtime-evidence.test.ts',
   'apps/nanocore/src/runtime/workspace-apply-results.test.ts',
   'apps/nanocore/src/runtime/workspace-filesystem-staging.test.ts',
-  'apps/nanocore/src/scheduler-admission-contract.test.ts',
-  'apps/nanocore/src/workspace-materials.test.ts',
   'apps/web/e2e/_lib/servers.spec.ts',
   'apps/web/e2e/generative-native.spec.ts',
   'packages/worker-shim/src/adapters/opencode.test.ts',
 ]);
 const STORAGE_OWNER_TEST_ROOTS = ['apps/nanocore/src/storage/', 'packages/storage/'];
+const STORAGE_TEST_SUPPORT = 'apps/nanocore/src/storage/test-support/';
+// Test files outside the storage owner that still arrange rows through its test support. Names only
+// leave this set; docs/decisions/20261224-one_storage_rule_for_tests_and_their_support.md owns the gap.
+const STORAGE_TEST_SUPPORT_IMPORTERS = new Set([
+  'apps/nanocore/src/artifact-reviews.test.ts',
+  'apps/nanocore/src/attention.test.ts',
+  'apps/nanocore/src/conversation/navigation.test.ts',
+  'apps/nanocore/src/docker/app-persistence-smoke.test.ts',
+  'apps/nanocore/src/evaluation/evaluation-storage.test.ts',
+  'apps/nanocore/src/internal-agents/history-tool.test.ts',
+  'apps/nanocore/src/knowledge/knowledge-retrieval.test.ts',
+  'apps/nanocore/src/llm/provider-subscription-accounts.contract.test.ts',
+  'apps/nanocore/src/runtime/closed-threads.test.ts',
+  'apps/nanocore/src/runtime/work-history-writes.test.ts',
+  'apps/nanocore/src/runtime/worker-outcomes.test.ts',
+  'apps/nanocore/src/thread-timeline.test.ts',
+  'apps/nanocore/src/vault/vault-commit-decides.contract.test.ts',
+  'apps/nanocore/src/vault/vault-storage.contract.test.ts',
+  'apps/nanocore/src/vault/vault-unlock-state.test.ts',
+  'apps/nanocore/src/vault/withdrawn-server-mcp-credentials.contract.test.ts',
+  'apps/nanocore/src/work-evidence-reads.test.ts',
+]);
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const NANOCORE_ROOT = 'apps/nanocore';
 // Shared NanoCore test setup: test-support directories, fixtures and storage test-support modules.
 const NANOCORE_SUPPORT_FILE =
   /(?:^|\/)test-support\/.*\.[cm]?[jt]sx?$|\.(?:fixture|test-support)\.[cm]?[jt]sx?$/u;
 const NANOCORE_TEST_MAX_LINES = 3000;
-// Shrink-only per-path allowances for existing support storage access and oversized tests.
-const GOVERNANCE_BASELINE = 'scripts/test-governance-baseline.json';
 const TEST_COMMAND_MAX_BUFFER = 64 * 1024 * 1024;
 const IGNORED_DIRECTORIES = new Set(['.git', '.turbo', 'coverage', 'dist', 'node_modules', 'temp']);
 const CHILD_PROCESS_CALLEES = new Set([
@@ -121,7 +131,6 @@ const PRE_RUN_BINARY_OPERATORS = new Set([
 export function validateTestGovernance(root) {
   const errors = [];
   const resolvedRoot = resolve(root);
-  const baseline = readGovernanceBaseline(resolvedRoot);
   const hostMappedPaths = hostMappedTestPaths(resolvedRoot);
   for (const path of testFiles(resolvedRoot)) {
     const text = readFileSync(path, 'utf8');
@@ -134,6 +143,8 @@ export function validateTestGovernance(root) {
     const relativePath = relative(resolvedRoot, path).split('\\').join('/');
     const storageOwner = STORAGE_OWNER_TEST_ROOTS.some((prefix) => relativePath.startsWith(prefix));
     const grandfathered = STORAGE_TEST_GRANDFATHERED_PATHS.has(relativePath);
+    if (!storageOwner && !STORAGE_TEST_SUPPORT_IMPORTERS.has(relativePath))
+      errors.push(...storageTestSupportImports(path, relativePath, source));
     visit(source, (node) => {
       const access = testStorageAccess(node);
       if (!access) return;
@@ -141,15 +152,6 @@ export function validateTestGovernance(root) {
         errors.push(finding(path, source, node, access.message));
       }
     });
-    const caseBaseline = baseline.mixedContractTestCases[relativePath];
-    if (caseBaseline !== undefined) {
-      const cases = countTestCases(source);
-      if (cases > caseBaseline) {
-        errors.push(
-          `${path}:1: mixed-contract test file has ${cases} cases; its shrink-only baseline is ${caseBaseline}. Put new cases in a file named after their contract fact`
-        );
-      }
-    }
     visit(source, (node) => {
       collectSkipFinding(errors, path, source, node);
       if (!containerSubject) {
@@ -164,13 +166,10 @@ export function validateTestGovernance(root) {
       }
     });
   }
-  for (const { relativePath, accesses } of supportStorageAccesses(resolvedRoot)) {
-    const allowed = baseline.supportStorageAccess[relativePath] ?? 0;
-    if (accesses.length > allowed) {
-      errors.push(
-        `${accesses[allowed]}: test support reads storage around its owner (${accesses.length} accesses, shrink-only baseline ${allowed}); use an owner operation or a named owner read`
-      );
-    }
+  for (const access of supportStorageAccesses(resolvedRoot)) {
+    errors.push(
+      `${access}: test support reads storage around its owner; use an owner operation or a named owner read, or keep it under the storage owner`
+    );
   }
   return errors;
 }
@@ -181,69 +180,11 @@ function physicalLines(text) {
   return text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
 }
 
-/** Reads the shrink-only governance allowances of one root; an absent file allows nothing. */
-function readGovernanceBaseline(root) {
-  const path = join(root, GOVERNANCE_BASELINE);
-  if (!existsSync(path)) return { supportStorageAccess: {}, mixedContractTestCases: {} };
-  const value = JSON.parse(readFileSync(path, 'utf8'));
-  return {
-    supportStorageAccess: value.supportStorageAccess ?? {},
-    mixedContractTestCases: value.mixedContractTestCases ?? {},
-  };
-}
-
-/** Test-case declaration callees that group or hook rather than declare a case. */
-const NON_CASE_MEMBERS = new Set([
-  'describe',
-  'beforeAll',
-  'beforeEach',
-  'afterAll',
-  'afterEach',
-  'step',
-]);
-
-/**
- * Counts test-case declarations in one parsed test source: call expressions whose callee chain
- * roots at the identifier `it` or `test` and whose shape carries a case: a leading case-name
- * literal, or two or more arguments (name plus body, either inline or named, plus any timeout).
- * Member variants (`it.skip`, `test.only`, `test.concurrent`) count once each; grouping and hook
- * members (`describe`, `beforeEach`, `step`, …) do not. The two-argument shape counts inline and
- * named callbacks alike (`it(name, () => body)` and `it(name, body)`), while the bare
- * parameterized matrix application (`it.each(matrix)` in `it.each(matrix)(name, body)`) carries
- * one argument and is not a second declaration. The count is a deterministic ratchet measure,
- * not a runtime case total: one parameterized declaration counts once.
- */
-export function countTestCases(source) {
-  let count = 0;
-  visit(source, (node) => {
-    if (!ts.isCallExpression(node)) return;
-    let callee = node.expression;
-    while (ts.isCallExpression(callee)) callee = callee.expression;
-    const members = [];
-    while (ts.isPropertyAccessExpression(callee)) {
-      members.unshift(callee.name.text);
-      callee = callee.expression;
-    }
-    if (!ts.isIdentifier(callee)) return;
-    if (callee.text !== 'it' && callee.text !== 'test') return;
-    if (members.some((member) => NON_CASE_MEMBERS.has(member))) return;
-    const [first] = node.arguments;
-    const namedFirst =
-      first &&
-      (ts.isStringLiteral(first) ||
-        ts.isNoSubstitutionTemplateLiteral(first) ||
-        ts.isTemplateExpression(first));
-    if (!namedFirst && node.arguments.length < 2) return;
-    count += 1;
-  });
-  return count;
-}
-
 /**
  * Measures the non-blocking test-file size trend: NanoCore test files over NANOCORE_TEST_MAX_LINES
  * and their total excess lines. File size alone is not a violation — the owner rule prefers a
- * larger cohesive file over arbitrary splitting; the cohesion ratchet on mixed-contract files is
- * the blocking instrument. This count exists so the debt shape stays visible as it shrinks.
+ * larger cohesive file over arbitrary splitting. This count exists so the debt shape stays visible
+ * as it shrinks.
  *
  * @param {string} root Repository or fixture root.
  * @returns {{ files: number, excessLines: number }} Trend counts.
@@ -264,9 +205,41 @@ export function testFileLineTrend(root) {
   return { files, excessLines };
 }
 
+/** Whether one node loads a module of the test support of the storage owner. */
+function importsStorageTestSupport(relativePath, node) {
+  const specifier =
+    ts.isImportDeclaration(node) || ts.isExportDeclaration(node)
+      ? node.moduleSpecifier
+      : ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword
+        ? node.arguments[0]
+        : undefined;
+  return (
+    specifier !== undefined &&
+    ts.isStringLiteralLike(specifier) &&
+    posix.join(posix.dirname(relativePath), specifier.text).startsWith(STORAGE_TEST_SUPPORT)
+  );
+}
+
+function storageTestSupportImports(path, relativePath, source) {
+  const errors = [];
+  visit(source, (node) => {
+    if (importsStorageTestSupport(relativePath, node))
+      errors.push(
+        finding(
+          path,
+          source,
+          node,
+          'test outside the storage owner uses its test support; use a public operation or an owner operation'
+        )
+      );
+  });
+  return errors;
+}
+
 /**
- * Lists every storage access in NanoCore test support, by file, with stable `path:line` locations.
- * The same syntactic detector as test files applies, with no filename filter, so nested worker modules count.
+ * Lists every storage access in NanoCore test support outside the storage owner, as `path:line`.
+ * The same syntactic detector and the same owner as for test files apply, with no filename filter, so
+ * nested worker modules count.
  */
 export function supportStorageAccesses(root) {
   const resolvedRoot = resolve(root);
@@ -276,19 +249,18 @@ export function supportStorageAccesses(root) {
   for (const path of sourceFiles(base)) {
     const relativePath = relative(resolvedRoot, path).split('\\').join('/');
     if (TEST_FILE.test(path) || !NANOCORE_SUPPORT_FILE.test(relativePath)) continue;
+    if (STORAGE_OWNER_TEST_ROOTS.some((prefix) => relativePath.startsWith(prefix))) continue;
     const source = ts.createSourceFile(
       path,
       readFileSync(path, 'utf8'),
       ts.ScriptTarget.Latest,
       true
     );
-    const accesses = [];
     visit(source, (node) => {
-      if (!testStorageAccess(node)) return;
+      if (!testStorageAccess(node) && !importsStorageTestSupport(relativePath, node)) return;
       const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
-      accesses.push(`${path}:${line}`);
+      result.push(`${path}:${line}`);
     });
-    if (accesses.length > 0) result.push({ path, relativePath, accesses });
   }
   return result;
 }

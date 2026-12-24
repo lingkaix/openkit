@@ -32,11 +32,13 @@ import {
   WORKSPACE_EXPORT_MANIFEST_FILE,
   workspaceArchiveHeader,
 } from '../storage/workspace-archive.js';
+import { sameInjectionExport } from '../storage/workspace-export-files.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import { listVaultInjectionExportOffMain } from '../vault/vault-storage.js';
 import { withWorkspacePublisherGate } from '../workspace-snapshot-service.js';
 
 const STREAM_CHUNK_BYTES = 65_536;
@@ -295,10 +297,38 @@ async function buildExport(
           maxAllowedBytes: totalPublicationBytes,
         });
         room.recordWritten(bytes);
-        return { lifecycleState: record.lifecycleState, ownerUserId: record.ownerUserId };
+        return {
+          lifecycleState: record.lifecycleState,
+          ownerUserId: record.ownerUserId,
+          copiedAt: new Date().toISOString(),
+        };
       })
     );
-    const writing = { ...place, workspace, createdAt: new Date().toISOString() };
+    // Plans and receipts live in the server database. Reading them inside the freeze waits on
+    // the same storage client that the freeze holds. Each read takes both, because a withdrawal
+    // changes the plan and the receipt in one write. A change between the two reads refuses.
+    const { copiedAt, lifecycleState, ownerUserId } = workspace;
+    const atCopy = (history: Awaited<ReturnType<typeof listVaultInjectionExportOffMain>>) => ({
+      plans: history.plans.filter((plan) => plan.createdAt <= copiedAt),
+      receipts: history.receipts.filter((receipt) => receipt.injectedAt <= copiedAt),
+    });
+    const first = atCopy(await listVaultInjectionExportOffMain(dataRoot));
+    const second = atCopy(await listVaultInjectionExportOffMain(dataRoot));
+    if (!sameInjectionExport(first, second)) {
+      throw new OperationError(
+        'conflict',
+        'A secret changed while this export was being taken. Export again.',
+        409
+      );
+    }
+    const writing = {
+      ...place,
+      workspace: { lifecycleState, ownerUserId },
+      createdAt: new Date().toISOString(),
+      copiedAt,
+      vaultInjectionPlans: first.plans,
+      vaultInjectionReceipts: first.receipts,
+    };
     const { bytes } = await fileWorkerMeasureWorkspaceExport(writing);
     const room = await reserve(bytes);
     rooms.push(room);

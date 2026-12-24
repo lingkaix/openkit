@@ -46,11 +46,13 @@ function setup() {
     }),
     'vault.secret-create': vi.fn().mockResolvedValue({ ...reference, material: SECRET }),
     'vault.secret-rotate': vi.fn().mockResolvedValue(reference),
-    'vault.secret-revoke': vi.fn().mockResolvedValue({ ...reference, status: 'revoked' }),
+    'vault.secret-revoke': vi
+      .fn()
+      .mockResolvedValue({ ...reference, status: 'revoked', keptByTurns: [] }),
     'vault.grant-create': vi
       .fn()
       .mockResolvedValue({ grantId: 'grant_00000000-0000-7384-bb27-4e38ade00776' }),
-    'vault.grant-revoke': vi.fn().mockResolvedValue({ status: 'revoked' }),
+    'vault.grant-revoke': vi.fn().mockResolvedValue({ status: 'revoked', keptByTurns: [] }),
     'vault.grant-narrow': vi.fn().mockResolvedValue({}),
   };
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -245,6 +247,20 @@ describe('Vault secret administration', () => {
       })
     );
     expect(cacheBytes(cache)).not.toContain(SECRET);
+  });
+  it('names the Turns whose Worker keeps a withdrawn credential', async () => {
+    const { operations } = setup();
+    const turnId = 'tu_00000000-0000-7000-8000-000000000003';
+    const threadId = 'th_00000000-0000-7000-8000-000000000002';
+    operations['vault.grant-revoke'].mockResolvedValue({
+      status: 'revoked',
+      keptByTurns: [{ threadId, turnId }],
+    });
+    await userEvent.click(await screen.findByRole('button', { name: 'Revoke grant' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      `keeps it until its Sandbox stops: Turn ${turnId} of Thread ${threadId}. If a Turn is still running, you can stop it. After the end of a Turn, OpenKit stops its Sandbox by itself when the Host is connected.`
+    );
   });
   it('sanitizes failures and refreshes without replaying a secret', async () => {
     const { operations, cache } = setup();

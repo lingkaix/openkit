@@ -1,4 +1,9 @@
-import { LaunchIdSchema, type StopReason, WorkerStorageTargetIdSchema } from '@openkit/protocol';
+import {
+  compareCodeUnits,
+  LaunchIdSchema,
+  type StopReason,
+  WorkerStorageTargetIdSchema,
+} from '@openkit/protocol';
 import type { RetryInterruptedWorkerCheckpointResponse } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
@@ -6,6 +11,7 @@ import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { SandboxTurnAdmissionSchema } from '../runtime/execution-step-journal.js';
 import { readThreadRow, readTurnRow, type TurnRow } from '../runtime/history-records.js';
+import { deriveWorkerCheckpointStage } from '../runtime/worker-checkpoint-stage.js';
 import type { WorkerTurnStage } from '../runtime/worker-stage.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import {
@@ -27,6 +33,7 @@ import {
   parseStorageCaller,
   type StorageCaller,
 } from './storage-caller.js';
+import { decodeStoredTurnRow, type StoredTurnColumns } from './turn-record.js';
 import {
   readWorkerRecoveryCloseoutOffMain,
   type WorkerRecoveryCloseoutProof,
@@ -299,43 +306,6 @@ export function createWorkerCheckpointId(
 
 function isEndedTurnState(state: TurnState): boolean {
   return state === 'Completed' || state === 'Failed' || state === 'Cancelled';
-}
-
-/**
- * Derives checkpoint stage and stopReason from the authoritative stored Turn and bound session.
- *
- * A Worker checkpoint has no independent lifecycle state: ended Turns derive their terminal stage
- * and stopReason directly from `control_turns`, live Turns with a bound session derive
- * `running_worker`, and unbound live Turns derive `preparing`.
- */
-export function deriveWorkerCheckpointStage(
-  row: { readonly worker_session_id: string | null },
-  turnRow: Pick<TurnRow, 'state' | 'stored'>
-): { readonly stage: WorkerTurnStage; readonly stopReason: StopReason | null } {
-  if (isEndedTurnState(turnRow.state)) {
-    if (turnRow.state === 'Completed') {
-      const reason = turnRow.stored.terminalReason;
-      if (reason === undefined || reason === 'completed') {
-        return { stage: 'completed', stopReason: 'completed' };
-      }
-      if (reason === 'length' || reason === 'budget_exhausted') {
-        return { stage: 'completed', stopReason: reason };
-      }
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Execution',
-        check: 'checkpoint-turn-terminal-reason',
-        stage: 'read',
-      });
-    }
-    if (turnRow.state === 'Failed') {
-      return { stage: 'failed', stopReason: 'error' };
-    }
-    return { stage: 'aborted', stopReason: 'aborted' };
-  }
-  if (row.worker_session_id !== null && row.worker_session_id.length > 0) {
-    return { stage: 'running_worker', stopReason: null };
-  }
-  return { stage: 'preparing', stopReason: null };
 }
 
 function projectCheckpointWithTurn(
@@ -1012,8 +982,7 @@ export function listTakenContextsInTx(
        OR EXISTS (SELECT 1 FROM runtime_evidence e WHERE e.turn_id = t.id
          AND e.phase = 'transcript-collection' AND e.outcome = 'succeeded')
        OR EXISTS (SELECT 1 FROM capability_calls a WHERE a.turn_id = t.id
-         AND a.package_snapshot_id IS NOT NULL))
-     ORDER BY coalesce(json_extract(t.record_json, '$.startedAt'), '') DESC, t.id DESC`,
+         AND a.package_snapshot_id IS NOT NULL))`,
     ...[turnId, threadId].filter((value) => value !== undefined)
   );
   // Only the identity of the record names the Turn, so all of them are read once, and only when a start is not on record.
@@ -1027,11 +996,26 @@ export function listTakenContextsInTx(
           .map(({ id }) => id.slice(id.lastIndexOf('_context_') + '_context_'.length))
       : []
   );
-  return rows.map((row) => ({
-    ...row,
-    wasPlaced: row.digest !== null || placed.has(row.turnId),
-    isUnfinished: row.isUnfinished === 1,
-  }));
+  return rows
+    .map((row) => {
+      const stored = tx.get<StoredTurnColumns>(
+        `SELECT id, thread_id, status, schema_version, revision, record_json, admission_order
+         FROM control_turns WHERE id = ?`,
+        row.turnId
+      );
+      const turn = stored ? decodeStoredTurnRow(stored) : null;
+      return {
+        ...row,
+        wasPlaced: row.digest !== null || placed.has(row.turnId),
+        isUnfinished: row.isUnfinished === 1,
+        startedAt: turn?.turn.startedAt ?? '',
+      };
+    })
+    .sort((left, right) => {
+      const started = compareCodeUnits(right.startedAt, left.startedAt);
+      return started !== 0 ? started : compareCodeUnits(right.turnId, left.turnId);
+    })
+    .map(({ startedAt: _startedAt, ...row }) => row);
 }
 
 /** Registered Execution storage operations for `worker_turn_checkpoints`. */

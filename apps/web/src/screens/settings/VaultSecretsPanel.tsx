@@ -1,6 +1,7 @@
 import {
   NarrowWorkspaceVaultGrantRequestSchema,
   type OperationInput,
+  type OperationOutput,
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -22,6 +23,15 @@ function safeError(error: unknown) {
     error instanceof ApiCallError ? error.status : 0,
     'Vault request failed. Refresh inventory before a new request.'
   );
+}
+
+/** Says which Workers keep a withdrawn credential. A withdrawal that left none needs no sentence. */
+function keptCredential({
+  keptByTurns,
+}: OperationOutput<'vault.grant-revoke' | 'vault.secret-revoke'>) {
+  if (keptByTurns.length === 0) return null;
+  const turns = keptByTurns.map(({ threadId, turnId }) => `Turn ${turnId} of Thread ${threadId}`);
+  return `Withdrawn. A Worker that already got the credential from a credential program keeps it until its Sandbox stops: ${turns.join(', ')}. If a Turn is still running, you can stop it. After the end of a Turn, OpenKit stops its Sandbox by itself when the Host is connected.`;
 }
 
 /** Administer selected-workspace secrets; material never enters query or mutation variables. */
@@ -140,16 +150,21 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
             constraints: input.constraints ?? {},
           });
         else if (input.action === 'revoke-grant')
-          await client.operations['vault.grant-revoke']({
-            workspaceId,
-            grantId: input.id!,
-          });
+          return keptCredential(
+            await client.operations['vault.grant-revoke']({
+              workspaceId,
+              grantId: input.id!,
+            })
+          );
         else
-          await client.operations['vault.secret-revoke']({
-            workspaceId,
-            referenceId: input.id!,
-          });
-        // Discard mutation responses: only a fresh, whitelisted inventory enters the cache.
+          return keptCredential(
+            await client.operations['vault.secret-revoke']({
+              workspaceId,
+              referenceId: input.id!,
+            })
+          );
+        // Discard the other mutation responses: only a fresh, whitelisted inventory enters the cache.
+        return null;
       } catch (error) {
         throw safeError(error);
       }
@@ -158,8 +173,9 @@ export function VaultSecretsPanel({ workspaceId }: { readonly workspaceId: strin
     onMutate: () => {
       setGrantStatus(null);
     },
-    onSuccess: async (_, input) => {
+    onSuccess: async (kept, input) => {
       setRotating(null);
+      setGrantStatus(kept);
       if (input.action === 'grant' || input.action === 'narrow-grant') {
         setTargetAgentId('');
         setTargetCapabilityId('');

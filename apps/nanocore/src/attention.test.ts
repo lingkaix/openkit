@@ -14,8 +14,11 @@ import { type CreateGateInput, createGate, readGateLineage, withdrawGate } from 
 import { workspaceHistory } from './runtime/work-history.js';
 import { createThread, createTurn } from './runtime/work-history-writes.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+} from './storage/test-support/storage-fixture.js';
 import { workspaceTarget } from './storage/workspace-target.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';

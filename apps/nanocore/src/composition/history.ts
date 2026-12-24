@@ -1,6 +1,7 @@
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { registerArtifactFileRoutes } from '../artifact-file-routes.js';
 import { createArtifactOperations } from '../artifact-operations.js';
+import { createReviewFollowUp } from '../artifact-review-follow-up.js';
 import type { AttentionSource } from '../attention.js';
 import {
   authorizeWorkspace,
@@ -19,6 +20,7 @@ import {
 import { type CapturedCall, settleInterruptedCommands } from '../runtime/approved-commands.js';
 import { startGateExpirySweep } from '../runtime/gate.js';
 import { deliverOutcomes, recoverOutcomes } from '../runtime/gate-delivery.js';
+import type { TurnAdmission } from '../runtime/turn-admission.js';
 import { mayReadItem, workspaceHistory } from '../runtime/work-history.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { createThreadDashboard } from '../thread-dashboard.js';
@@ -46,6 +48,7 @@ export function createHistoryModule(
   services: CoreServices,
   readTurnExecutionFacts: ReadTurnExecutionFacts,
   capturedCall: CapturedCall,
+  turnAdmission: TurnAdmission,
   itemsOnTheirWay: () => readonly string[]
 ): CoreModule & { readonly attention: AttentionSource } {
   const { admission, dataRoot, fileAdmission } = services;
@@ -92,7 +95,11 @@ export function createHistoryModule(
   return {
     owner: 'History',
     operations: {
-      ...createArtifactOperations(dataRoot, fileAdmission),
+      ...createArtifactOperations(
+        dataRoot,
+        fileAdmission,
+        createReviewFollowUp(services, turnAdmission)
+      ),
       ...createThreadOperations(dataRoot, {
         mayReadReference,
         attention,

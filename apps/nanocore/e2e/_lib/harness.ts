@@ -42,7 +42,6 @@ export interface NanoCoreHarnessOptions {
   port?: number;
   /** Enable public signup only on a fresh fixture that needs additional accounts. */
   openRegistration?: boolean;
-  seedDemoWorkspace?: boolean;
   useSimulator?: boolean;
 }
 

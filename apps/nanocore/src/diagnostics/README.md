@@ -4,7 +4,7 @@ This directory owns redacted NanoCore diagnostics projections; canonical public 
 
 ## Boundaries
 
-- `diagnostics-operations.ts` owns the JSON `diagnostics.app` and `diagnostics.setup` handlers over live off-Main Gateway supply (`observeSupply`, running Vault and subscription inventory verification inside the shared file worker) and operational readiness without performing storage work on the serving thread.
+- `diagnostics-operations.ts` owns the JSON `diagnostics.app` and `diagnostics.setup` handlers over live off-Main Gateway supply (`observeSupply`, for which the file worker reads the subscription accounts and checks each secret as a use would) and operational readiness without performing storage work on the serving thread.
 - `readiness.ts` owns operational readiness projection across service availability, product admission, update configuration, content-free maintenance safety from App Update preflight, and stored execution-host snapshots.
 - `setup.ts` projects configuration and agent-setup readiness from current runtime inputs and the off-Main supply snapshot.
 - `process-sample.ts` samples authorized process observations and local telemetry configuration without persistence or host-health claims.
@@ -18,7 +18,7 @@ Run `pnpm --filter @openkit/nanocore exec vitest run src/diagnostics src/bootstr
 
 See [NanoCore Bootstrap And Readiness](legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md).
 
-`diagnostics-operations.ts` joins the JSON `diagnostics.app` and `diagnostics.setup` definitions to the existing samples and setup owner. Common admission requires deployment-administrator authority in server mode before sampling. Raw `GET /api/diagnostics` keeps its support-binding authentication and response outside operation discovery.
+`diagnostics-operations.ts` joins the JSON `diagnostics.app` and `diagnostics.setup` definitions to the existing samples and setup owner. Common admission requires deployment-administrator authority in server mode before sampling. Those two operations are the diagnostics surface. Core does not serve a separate raw diagnostics route.
 
 `diagnostics.app` projects the secure NanoHost listener leaf expiry only through the existing boot readiness Config reasons owned by `../bootstrap/readiness.ts`; it adds no readiness wire field and no independent certificate probe.
 

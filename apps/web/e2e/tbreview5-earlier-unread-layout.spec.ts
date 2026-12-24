@@ -7,19 +7,18 @@ import {
 import { createCoreClient } from '@openkit/core-client';
 import { ItemSchema } from '@openkit/protocol';
 import { expect, test } from '@playwright/test';
-import { startIsolatedWebStack } from './_lib/servers.js';
+import { ownerCookie, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
 
 /** EU-WEB: the reserved divider line must not move the next run when a count arrives. */
 test('W6 a delayed null-to-count earlierUnread does not move the next run at 360px', async ({
   page,
 }) => {
   test.setTimeout(180_000);
-  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
-  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
   try {
-    const { items: workspaces } = await client.operations['workspace.list']({});
-    const workspaceId = workspaces[0]?.workspace.id;
-    if (!workspaceId) throw new Error('The isolated stack has no admitted Workspace.');
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
     const thread = await client.operations['thread.create']({
       workspaceId,
       name: 'Delayed earlier unread',
@@ -33,7 +32,7 @@ test('W6 a delayed null-to-count earlierUnread does not move the next run at 360
       const turn = await client.operations['turn.start']({
         ...selector,
         agentId: 'agent_codex_host',
-        modelId: 'reasoning',
+        modelId: 'smart',
         input: `Reply briefly for delayed-count layout run ${index + 1}.`,
       });
       await expect
@@ -49,7 +48,7 @@ test('W6 a delayed null-to-count earlierUnread does not move the next run at 360
       const found = items.find(
         (item) => item.turnId === turn.id && item.type === 'assistant-message'
       );
-      if (!found) throw new Error('The completed simulator run has no assistant message.');
+      if (!found) throw new Error('The completed Worker run has no assistant message.');
       const value = ItemSchema.parse({
         ...found,
         text: ['Earlier eligible message', 'Boundary message', 'Next run after the divider'][index],
@@ -153,6 +152,7 @@ test('W6 a delayed null-to-count earlierUnread does not move the next run at 360
       });
     });
     await page.setViewportSize({ width: 360, height: 740 });
+    await signInStandInOwner(stack, page);
     await page.goto(`${stack.webUrl}/tasks/${workspaceId}/${thread.id}?catchUp=1`);
     const divider = page.getByRole('group', { name: 'New since you were here' });
     const followingRun = page.getByText('Next run after the divider', { exact: true });

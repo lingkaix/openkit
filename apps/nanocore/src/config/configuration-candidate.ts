@@ -25,6 +25,10 @@ import {
   RuntimeConfigFileServiceError,
   runtimeConfigCandidateRequiresRestart,
 } from './runtime-config-files.js';
+import {
+  prepareWorkerGitReadRepair,
+  type WorkerGitReadRepairOwner,
+} from './worker-git-read-repair.js';
 
 /** Off-Main file reader and draft validator required by serving candidate operations. */
 export type CandidateFileService = Pick<
@@ -41,8 +45,7 @@ export type CatalogFamily = 'provider' | 'gateway' | 'policy';
  * The caller has admitted `actor` as a deployment administrator, and the authority facts of every
  * Workspace are in place: a Policy candidate is checked against all Workspaces that it names.
  */
-export interface ConfigurationCandidateOwner {
-  readonly dataRoot: string;
+export interface ConfigurationCandidateOwner extends WorkerGitReadRepairOwner {
   readonly actor: Actor;
   readonly files: CandidateFileService;
   readonly runtimeConfig: () => RuntimeConfigSnapshot;
@@ -231,8 +234,16 @@ export async function prepareConfigurationCandidate(
       loadedPolicy: owner.runtimeConfig().openKitConfig.policy?.mediation,
       ...('policyProposal' in request ? { candidate: request.policyProposal } : {}),
     });
-  // The repair of a Worker's Git read needs the package of its failed Turn, which has no reader yet.
-  if (request.targetFamily === 'agent') return fail('configuration_failure_unproved');
+  if (request.targetFamily === 'agent') {
+    const { targetId, expectedRevision } = request;
+    if (!owner.runtimeConfig().agentManifests.some(({ id }) => id === targetId))
+      fail('configuration_target_not_found');
+    const current = await findAgentConfiguration(files, targetId);
+    if (current.read.file.revision !== expectedRevision) fail('config_revision_conflict');
+    const repair = await prepareWorkerGitReadRepair(owner, request, current);
+    const restartRequired = await validated(files, current.read.file.id, repair.content);
+    return { current, ...repair, restartRequired };
+  }
 
   const { targetFamily, targetId } = request;
   const current = await sourceAsync(owner, targetFamily, targetId);
@@ -257,19 +268,26 @@ export async function prepareConfigurationCandidate(
     if (!models.includes(providerModel)) fail('configuration_dependency_unavailable');
   }
   const content = `${JSON.stringify(provider ? writeRetainedV1(provider) : gateway, null, 2)}\n`;
-  const validation = await files.validate({
-    files: [{ id: current.read.file.id, content }],
-    mode: 'safe',
-  });
-  if (!validation.valid) fail('configuration_validation_failed');
+  const restartRequired = await validated(files, current.read.file.id, content);
   return {
     current,
     changes,
     content,
     before: project(targetFamily, current.value),
     after: project(targetFamily, provider ?? gateway),
-    restartRequired: runtimeConfigCandidateRequiresRestart(validation.plan),
+    restartRequired,
   };
+}
+
+/** Validates one changed file with the whole configuration, and tells whether it needs a restart. */
+async function validated(
+  files: CandidateFileService,
+  id: string,
+  content: string
+): Promise<boolean> {
+  const validation = await files.validate({ files: [{ id, content }], mode: 'safe' });
+  if (!validation.valid) fail('configuration_validation_failed');
+  return runtimeConfigCandidateRequiresRestart(validation.plan);
 }
 
 /**
@@ -294,6 +312,7 @@ export async function proposeConfiguration(
     command: APPLY_COMMAND,
     operation: 'update',
     ...('policyProposal' in prepared ? { policyProposal: prepared.policyProposal } : {}),
+    ...('failureEvidence' in prepared ? { failureEvidence: prepared.failureEvidence } : {}),
     ...('warnings' in prepared && prepared.warnings.length > 0
       ? { warnings: prepared.warnings }
       : {}),

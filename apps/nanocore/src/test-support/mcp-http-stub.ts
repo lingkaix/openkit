@@ -10,6 +10,7 @@ import {
   WebStandardStreamableHTTPServerTransport,
 } from '@modelcontextprotocol/server';
 import { Hono } from 'hono';
+import { endsWhenItsCaseEnds } from './core-process.js';
 
 /** Isolated official-SDK Streamable HTTP MCP fixture. */
 export interface McpHttpStub {
@@ -347,13 +348,19 @@ export async function createMcpHttpStub(
   const activeHttp = http;
   const address = activeHttp.address();
   if (!address || typeof address === 'string') throw new Error('HTTP test server did not bind.');
-  return {
-    close: async () => {
-      await Promise.all([...servers].map((mcp) => mcp.close()));
-      await modernHandler?.close();
-      await new Promise<void>((resolve, reject) =>
-        activeHttp.close((error) => (error ? reject(error) : resolve()))
-      );
+  let closing: Promise<void> | undefined;
+  const stub: McpHttpStub = {
+    close: () => {
+      if (closing) return closing;
+      closing = (async () => {
+        await Promise.all([...servers].map((mcp) => mcp.close().catch(() => undefined)));
+        await modernHandler?.close().catch(() => undefined);
+        if (!activeHttp.listening) return;
+        await new Promise<void>((resolve) => {
+          activeHttp.close(() => resolve());
+        });
+      })();
+      return closing;
     },
     observed,
     observedHeaders,
@@ -369,4 +376,10 @@ export async function createMcpHttpStub(
     },
     url: `http://127.0.0.1:${address.port}/mcp`,
   };
+  endsWhenItsCaseEnds(
+    'MCP stand-in',
+    () => activeHttp.listening,
+    () => stub.close()
+  );
+  return stub;
 }

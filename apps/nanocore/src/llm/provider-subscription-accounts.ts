@@ -30,7 +30,9 @@ import {
   isUnknownVaultEnd,
   type VaultBackend,
   VaultBackendError,
+  VaultChangeUnpublishedError,
   type VaultReferenceInventoryEntry,
+  VaultUnlockRequiredError,
 } from '../vault/vault-backend.js';
 import {
   advanceActiveVaultReferenceVersion,
@@ -146,7 +148,8 @@ type ProviderSubscriptionAccountErrorCode =
   | 'provider_subscription_projection_failed'
   | 'provider_subscription_codex_request_invalid'
   | 'provider_subscription_reset_conflict'
-  | 'recovery_required';
+  | 'recovery_required'
+  | 'vault_unlock_required';
 
 /** Stable provider and account-slot identity. */
 export interface ProviderSubscriptionAccountPair {
@@ -1032,8 +1035,13 @@ export class ProviderSubscriptionAccountManager {
         // A change of this account can run beside this list. Behind it, the account must agree.
         if (!inspection || !isListed(inspection))
           inspection = await this.withPairFence(pair, () => this.inspectPair(pair, true));
-        if (!isListed(inspection)) throw persistenceError();
-        if (inspection.kind !== 'absent') accounts.push(this.accountSnapshot(inspection));
+        if (!isListed(inspection)) {
+          const failure = normalizeAccountError(await this.closedAccountError(inspection));
+          const record = await this.readAccount(pair);
+          // An account that only waits for an unlock hides no other one.
+          if (failure.code !== 'vault_unlock_required' || !record) throw failure;
+          accounts.push(unavailableAccount(record, failure.message));
+        } else if (inspection.kind !== 'absent') accounts.push(this.accountSnapshot(inspection));
       }
 
       return accounts;
@@ -1057,7 +1065,7 @@ export class ProviderSubscriptionAccountManager {
         return 'subscription_vault_unavailable';
       return classifyProviderSubscriptionAccountPair(
         this.accounts.known(exactPair),
-        this.currentBackend().knownReferences(),
+        this.currentBackend().knownSecrets(),
         exactPair
       );
     } catch (error) {
@@ -1201,7 +1209,7 @@ export class ProviderSubscriptionAccountManager {
             }
           });
         })
-        .catch(async () => {
+        .catch(async (error: unknown) => {
           if (!login.interaction) {
             await this.clearPreAcceptLogin(exactPair, state, login);
             return;
@@ -1209,7 +1217,11 @@ export class ProviderSubscriptionAccountManager {
           await this.withPairFence(exactPair, async () => {
             if (state.login === login && !login.settling) {
               state.login = null;
-              state.loginError = 'Provider subscription login failed.';
+              // A sign-in that is stored did not fail. The account itself says what it waits for.
+              state.loginError =
+                normalizeAccountError(error).code === 'vault_unlock_required'
+                  ? null
+                  : 'Provider subscription login failed.';
             }
           });
         });
@@ -1287,18 +1299,15 @@ export class ProviderSubscriptionAccountManager {
           const failure = normalizeAccountError(error);
           if (
             failure.code !== 'provider_subscription_vault_locked' &&
-            failure.code !== 'provider_subscription_vault_unavailable'
+            failure.code !== 'provider_subscription_vault_unavailable' &&
+            failure.code !== 'vault_unlock_required'
           ) {
-            throw failure;
+            throw error;
           }
           // Unavailable dependencies cannot attest a credential or change durable account state.
           const record = await this.readAccount(exactPair);
-          if (!record) throw failure;
-          return {
-            ...snapshot(record, 'logged_out'),
-            status: 'unavailable' as const,
-            message: failure.message,
-          };
+          if (!record) throw error;
+          return unavailableAccount(record, failure.message);
         }
         const state = await this.pairHandleInsideFence(exactPair);
         if (state.login?.interaction) {
@@ -1459,13 +1468,10 @@ export class ProviderSubscriptionAccountManager {
         return this.withPairFence(pair, async () => {
           this.requireActiveHandle(state);
           const inspection = await this.inspectPair(pair, true);
-          if (
-            inspection.kind === 'absent' ||
-            inspection.kind === 'unpublished' ||
-            inspection.kind === 'missing-material'
-          ) {
+          if (inspection.kind === 'missing-material')
+            throw await this.closedAccountError(inspection);
+          if (inspection.kind === 'absent' || inspection.kind === 'unpublished')
             throw persistenceError();
-          }
           if (inspection.kind === 'unbound') {
             return;
           }
@@ -1488,12 +1494,9 @@ export class ProviderSubscriptionAccountManager {
       list: async () => {
         try {
           this.requireActiveHandle(state);
-          const record = await this.readAccount(pair);
+          const inspection = await this.inspectPair(pair);
+          if (inspection.kind === 'absent') throw persistenceError();
           const inventory = await this.listInventory();
-          const inspection = await this.classifyPair(pair, record, inventory);
-          if (inspection.kind !== 'live' && inspection.kind !== 'unbound') {
-            throw persistenceError();
-          }
           const inspected = new Set([pairKey(pair)]);
           for (const entry of inventory) {
             const candidate = entry.providerSubscriptionAccount;
@@ -1580,7 +1583,9 @@ export class ProviderSubscriptionAccountManager {
                 throw persistenceError();
               }
 
-              const reference = await this.currentBackend().store(
+              // The account names a credential that is stored, also when its files could not follow.
+              let unpublished: VaultChangeUnpublishedError | undefined;
+              const stored = this.currentBackend().store(
                 {
                   material: serializeOAuthCredential(credential),
                   metadata: { ownerScope: 'server', providerSubscriptionAccount: pair },
@@ -1601,10 +1606,16 @@ export class ProviderSubscriptionAccountManager {
                   return created.reference;
                 }
               );
+              const reference = await stored.catch((error: unknown) => {
+                if (!(error instanceof VaultChangeUnpublishedError)) throw error;
+                unpublished = error;
+                return error.reference;
+              });
               await this.writeLoggedInProjection({
                 ...inspection.record,
                 vaultReferenceId: referenceId,
               });
+              if (unpublished) throw unpublished;
               return versionedCredential(credential, reference);
             }
           );
@@ -1976,11 +1987,21 @@ export class ProviderSubscriptionAccountManager {
       !allowRemovalState &&
       inspection.kind !== 'absent' &&
       inspection.kind !== 'unbound' &&
-      inspection.kind !== 'live'
+      (inspection.kind !== 'live' || isBehind(inspection))
     ) {
-      throw persistenceError();
+      throw await this.closedAccountError(inspection);
     }
     return inspection;
+  }
+
+  /** Why nobody can use this account: its files did not follow a change yet, or they are wrong. */
+  private async closedAccountError(inspection: PairInspection): Promise<Error> {
+    const reference = 'coreReference' in inspection ? inspection.coreReference : null;
+    if (reference?.status !== 'active' || inspection.kind === 'ended') return persistenceError();
+    const { referenceId, currentVersion: version } = reference;
+    return this.currentBackend()
+      .check({ referenceId, version })
+      .then(persistenceError, normalizeAccountError);
   }
 
   /**
@@ -2811,11 +2832,27 @@ function pairKey(pair: ProviderSubscriptionAccountPair): string {
   return `${pair.subscriptionProviderId}\0${pair.accountSlotId}`;
 }
 
-/** Tells whether a list can show an account in this state. An absent one is left out. */
+/** Tells whether Core stored a later version than the files publish. */
+const isBehind = ({ entry, coreReference }: AccountEntry): boolean =>
+  entry.currentVersion < coreReference.currentVersion;
+
+/** Tells whether the state of an account is what a person sees of it. An absent one is left out. */
 const isListed = (
   inspection: PairInspection
 ): inspection is Exclude<PairInspection, { kind: 'ended' | 'missing-material' }> =>
-  inspection.kind !== 'ended' && inspection.kind !== 'missing-material';
+  inspection.kind !== 'ended' &&
+  inspection.kind !== 'missing-material' &&
+  !(inspection.kind === 'live' && isBehind(inspection));
+
+/** An account whose credential nobody can use now, with the reason. */
+const unavailableAccount = (
+  record: ProviderSubscriptionAccountRecord,
+  message: string
+): ProviderSubscriptionAccountSnapshot => ({
+  ...snapshot(record, 'logged_out'),
+  status: 'unavailable',
+  message,
+});
 
 /**
  * Checks exact object keys against one allowlist.
@@ -2949,6 +2986,15 @@ function normalizeAccountError(error: unknown): ProviderSubscriptionAccountError
       { cause: error }
     );
   }
+  if (
+    error instanceof VaultUnlockRequiredError ||
+    (error instanceof VaultBackendError && error.code === 'unlock-required')
+  )
+    return new ProviderSubscriptionAccountError(
+      'vault_unlock_required',
+      'The credential of this account can be used after the Vault is unlocked again.',
+      { cause: error }
+    );
   if (error instanceof VaultBackendError) {
     if (error.code === 'vault-locked') {
       return vaultLockedError();

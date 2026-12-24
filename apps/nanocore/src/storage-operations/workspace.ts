@@ -59,6 +59,7 @@ import {
   listThreadRows,
   listTurnItems,
   listTurnRows,
+  listUnfinishedTurnRows,
   readThreadRow,
 } from '../runtime/history-records.js';
 import { isEndedTurn } from '../runtime/history-turns.js';
@@ -1541,6 +1542,12 @@ const WorkspaceRecoveryRequestSchema = z.strictObject({
   restoreOriginalKey: z.string().min(1),
 });
 
+const WorkspaceBackupRemovalSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  backupId: WorkspaceBackupIdSchema,
+  requestId: RequestIdSchema,
+});
+
 const WorkspaceRetirePayloadSchema = z.strictObject({
   request: RetireQuarantinedWorkspaceRequestSchema,
   /** The failed check for which this process holds the Workspace. */
@@ -1782,6 +1789,40 @@ function createRecoveryRequestSpec<TOp extends string>(
     handler: (): void => undefined,
   };
 }
+
+type WorkspaceBackupRemovalInput = z.infer<typeof WorkspaceBackupRemovalSchema> & {
+  readonly caller: UserStorageCaller;
+};
+
+const parseBackupRemoval = (payload: unknown): WorkspaceBackupRemovalInput => {
+  const { caller: raw, ...request } = (payload ?? {}) as { caller?: unknown };
+  const caller = requireUserCaller(parseStorageCaller(raw), 'workspace-backup-removal-caller');
+  const parsed = WorkspaceBackupRemovalSchema.safeParse(request);
+  if (!parsed.success) throw refusal('invalid_request', 'workspace-backup-removal', 'validate');
+  return { caller, ...parsed.data };
+};
+
+/** What the audit tells about the removals that one person asked for with one request, in order. */
+const readBackupRemovalsOfRequest = (
+  tx: StorageReadTx,
+  { caller, workspaceId, requestId }: WorkspaceBackupRemovalInput
+) =>
+  tx.all<{ readonly resource: string | null; readonly outcome: string }>(
+    `SELECT resource, outcome FROM audit_events
+     WHERE workspace_id = ? AND action = 'workspace.backup-remove' AND request_id = ?
+       AND json_extract(actor_json, '$.kind') = 'user' AND json_extract(actor_json, '$.id') = ?
+     ORDER BY rowid`,
+    workspaceId,
+    requestId,
+    caller.userId
+  );
+
+const WorkspaceBackupRemovalStateSchema = z.strictObject({
+  /** Whether this request started, and whether the backup that it meant is proved gone since then. */
+  ofRequest: z.enum(['started', 'removed']).nullable(),
+  /** The outcome of the last removal of a backup with this ID, by anybody. */
+  latest: z.enum(['succeeded', 'failed', 'unknown']).nullable(),
+});
 
 function createOwnershipTransferSpec<TOp extends string>(
   op: TOp,
@@ -5867,9 +5908,15 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       project: (tx, input: DrainInput) => {
         return {
           workspaceId: input.workspaceId,
-          waiting: tx.all<{ turnId: string; deadline: string }>(
-            `SELECT id AS turnId,json_extract(record_json,'$.abort_deadline_at') AS deadline FROM control_turns WHERE status='Cancelling'`
-          ),
+          waiting: listUnfinishedTurnRows(tx, {
+            kind: 'workspace',
+            workspaceId: input.workspaceId,
+          })
+            .filter((row) => row.state === 'Cancelling')
+            .map((row) => ({
+              turnId: row.turn.id,
+              deadline: row.record.abort_deadline_at as string,
+            })),
         };
       },
       key: (result: { workspaceId: string }) => result.workspaceId,
@@ -7940,6 +7987,117 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         knowledgeBaseIds,
         omittedVolumes,
       };
+    },
+  },
+
+  /** Tells what the audit knows about the removal of one backup: by this request, and at the end. */
+  backupRemovalRead: {
+    kind: 'read',
+    op: 'workspace.backup-remove.read',
+    families: ['core'],
+    validateInput: parseBackupRemoval,
+    bindSubject: () => 'core',
+    authorize: (ctx, { caller }: WorkspaceBackupRemovalInput) =>
+      authorizeAdministrator(ctx, caller),
+    validateOutput: (value: unknown) => WorkspaceBackupRemovalStateSchema.parse(value),
+    handler: (ctx, input: WorkspaceBackupRemovalInput) => {
+      const resource = `workspace-backup:${input.backupId}`;
+      const removals = ctx.tx.all<{
+        readonly outcome: string;
+        readonly requestId: string | null;
+        readonly actorKind: string | null;
+        readonly actorId: string | null;
+      }>(
+        `SELECT outcome, request_id AS requestId, json_extract(actor_json, '$.kind') AS actorKind,
+                json_extract(actor_json, '$.id') AS actorId
+         FROM audit_events
+         WHERE workspace_id = ? AND action = 'workspace.backup-remove' AND resource = ?
+         ORDER BY rowid`,
+        input.workspaceId,
+        resource
+      );
+      const start = removals.findIndex(
+        ({ requestId, actorKind, actorId }) =>
+          requestId === input.requestId && actorKind === 'user' && actorId === input.caller.userId
+      );
+      // A success of anybody after the start proves it: at that moment no backup with this ID was left.
+      const isGone =
+        start >= 0 && removals.slice(start).some(({ outcome }) => outcome === 'succeeded');
+      return WorkspaceBackupRemovalStateSchema.parse({
+        ofRequest: start < 0 ? null : isGone ? 'removed' : 'started',
+        latest: removals.at(-1)?.outcome ?? null,
+      });
+    },
+  },
+
+  /**
+   * Records who asked to remove a backup before a byte of it goes. So a crash leaves neither a removal
+   * without a name nor a repeat of the request without an answer.
+   */
+  backupRemovalRequest: {
+    kind: 'write',
+    op: 'workspace.backup-remove.request',
+    families: ['core'],
+    validateInput: parseBackupRemoval,
+    bindSubject: () => 'core',
+    authorize: (ctx, { caller }: WorkspaceBackupRemovalInput) =>
+      authorizeAdministrator(ctx, caller),
+    validateOutput: (value: unknown) =>
+      z.strictObject({ backupId: WorkspaceBackupIdSchema }).parse(value),
+    answer: {
+      requested: (_ctx, { backupId }: WorkspaceBackupRemovalInput) => backupId,
+      key: ({ backupId }: { readonly backupId: string }) => backupId,
+      project: (tx: StorageReadTx, input: WorkspaceBackupRemovalInput) => {
+        const { backupId } = input;
+        const resource = `workspace-backup:${backupId}`;
+        if (!readBackupRemovalsOfRequest(tx, input).some((event) => event.resource === resource))
+          throw refusal('recovery_required', 'workspace-backup-removal-audit', 'project');
+        return { backupId };
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'workspace.backup-remove',
+      keyFromInput: ({
+        caller,
+        workspaceId,
+        backupId,
+        requestId,
+      }: WorkspaceBackupRemovalInput) => ({
+        requestId,
+        scope: { workspaceId, actorId: caller.userId },
+        semanticInput: { workspaceId, backupId },
+        responseKind: 'workspace_backup',
+        responseId: backupId,
+      }),
+      authorizeReplay: (ctx, { caller }: WorkspaceBackupRemovalInput) =>
+        authorizeAdministrator(ctx, caller),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: WorkspaceBackupRemovalInput,
+        expired: StoredIdempotencyReceipt | null
+      ) => {
+        const [earlier] = readBackupRemovalsOfRequest(tx, input);
+        if (!earlier) return onlyReceiptTells(expired);
+        return earlier.resource === `workspace-backup:${input.backupId}`
+          ? { repeats: input.backupId }
+          : 'key-used';
+      },
+    },
+    handler: (ctx, { caller, workspaceId, backupId, requestId }: WorkspaceBackupRemovalInput) => {
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId,
+          action: 'workspace.backup-remove',
+          category: 'command',
+          actor: { kind: 'user', id: caller.userId },
+          requestId,
+          outcome: 'unknown',
+          resource: `workspace-backup:${backupId}`,
+          summary: `The removal of Workspace backup ${backupId} started. A later record tells its result.`,
+        })
+      );
     },
   },
 

@@ -18,6 +18,7 @@ import {
   UserInputQuestionSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { OperationError } from '../operation-error-core.js';
 import { OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
 
 /** Reserved built-in Worker MCP server supplied to every worker AgentSession. */
@@ -118,6 +119,14 @@ export const WorkReadPeerArgsSchema = z
   })
   .strip();
 
+/** Reads the arguments of a call, and names the fields that do not fit. */
+export function parseToolArguments<T>(schema: z.ZodType<T>, value: unknown): T {
+  const { success, data, error } = schema.safeParse(value);
+  if (success) return data;
+  const fields = [...new Set(error.issues.map(({ path }) => path.join('.')))].join(', ');
+  throw new OperationError('invalid_request', `These arguments are not valid: ${fields}.`, 400);
+}
+
 function mcpInputSchema(schema: z.ZodType): Record<string, unknown> {
   const projection = z.toJSONSchema(schema, { target: 'draft-2020-12', io: 'input' }) as Record<
     string,
@@ -166,13 +175,13 @@ export const OPENKIT_WORK_TOOL_DEFINITIONS = [
   {
     name: 'work.source.read',
     description:
-      'Preview or read one selected source or Knowledge page from this Turn Context Package. Use its exact sourceFiles or knowledgeSelections packagePath as path. Knowledge reads stay pinned to the selected Notebook commit and current source access. Preview is at most 2048 UTF-8 bytes or 50 lines; read is at most 51200 bytes or 2000 lines, also bounded by the complete result envelope. Continue with mode read and the returned cursor. EOF describes the named representation only; PDF coverage may be incomplete. No host path or unselected source is accepted.',
+      'Preview or read one selected source or Knowledge page from this Turn Context Package. Use its exact sourceFiles or knowledgeSelections packagePath as path. Current source access is checked for each call. A Knowledge page is read at the selected commit while that page still exists, is open, is not marked sensitive, and what it cites is still readable. A page that was deleted or closed since is refused. Preview is at most 2048 UTF-8 bytes or 50 lines; read is at most 51200 bytes or 2000 lines, also bounded by the complete result envelope. Continue with mode read and the returned cursor. EOF describes the named representation only; PDF coverage may be incomplete. No host path or unselected source is accepted.',
     inputSchema: mcpInputSchema(WorkReadSourceArgsSchema),
   },
   {
     name: 'work.source.search',
     description:
-      'Search one retained PDF text representation selected by its exact source inventory packagePath. Use lexical, exact or line-bounded regex mode. At most 20 bounded snippets return original identity, representation digest, processor and page coordinates. Partial text-layer coverage cannot prove absence in images or unprocessed pages. No unselected source or host path is accepted.',
+      'Search the text layer of one PDF selected by its exact source inventory packagePath. Use lexical, exact or line-bounded regex mode. At most 20 bounded snippets return original identity, representation digest, processor and page coordinates. Partial text-layer coverage cannot prove absence in images or unprocessed pages. No unselected source or host path is accepted.',
     inputSchema: mcpInputSchema(WorkSearchSourceArgsSchema),
   },
   {

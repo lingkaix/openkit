@@ -671,6 +671,19 @@ describe('protocol schemas', () => {
     expect(parsed.kind).toBe('personal');
   });
 
+  it('accepts an unknown knowledge count and keeps a known zero', () => {
+    const unknown = WorkspaceRecordSchema.parse({
+      id: 'ws_00000000-0000-7000-8000-000000000001',
+      name: 'Unread notebook',
+      kind: 'general',
+      status: 'active',
+      counts: { threadCount: 1, artifactCount: 0, knowledgeEntryCount: null },
+      createdAt: '2026-04-15T00:00:00Z',
+      updatedAt: '2026-04-15T00:00:00Z',
+    });
+    expect(unknown.counts.knowledgeEntryCount).toBeNull();
+  });
+
   it('parses workspace resources separately from the workspace record', () => {
     const parsed = WorkspaceResourcesSchema.parse({
       knowledge: [],

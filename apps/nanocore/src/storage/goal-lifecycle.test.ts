@@ -3,11 +3,11 @@ import { allocateEntityId, LifecycleGateError } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { stopAgent } from '../runtime/agent-stop.js';
 import { goalOperations } from '../runtime/goal-commands.js';
-import { createStorageFixture, type StorageFixture } from '../test-support/storage-fixture.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { type GoalFact, goalState, readGoal } from './lifecycle-bindings-agents.js';
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const userId = 'usr_00000000-0000-7000-8000-000000000001';
