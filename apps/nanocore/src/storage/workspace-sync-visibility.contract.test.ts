@@ -1063,4 +1063,197 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     expect(tc2.turnChangedPaths).toEqual([]);
     expect(tc2.changedPaths.map((p: { path: string }) => p.path)).toEqual(['ambiguous.txt']);
   }, 120_000);
+
+  it('resolves private-Thread repository inputs, earlier-release ids, exact context prefixes, and multi-Thread packages without a change set', async () => {
+    const { core } = await openWorkers(seed);
+    const { workspaceId, owner, member } = seed.team;
+    const now = new Date().toISOString();
+
+    const openThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Open thread for package lineage', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+    const privateThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Private thread with repo input', visibility: 'private' },
+        owner.session
+      )
+    ).id as string;
+
+    const appendTurn = async (threadId: string, text: string) => {
+      const reqId = randomUUID();
+      return ok(
+        await core.call(
+          'thread.message-append',
+          { workspaceId, threadId, text, requestId: reqId },
+          owner.session,
+          reqId
+        )
+      ).turnId as string;
+    };
+    const openTurnId = await appendTurn(openThreadId, 'Open worker turn');
+    const privateTurnId = await appendTurn(privateThreadId, 'Private worker turn');
+
+    const privPkg = 'pkg_priv_repo_01';
+    const privCtxSnap = `wis_${privPkg}_context_${privateTurnId}`;
+    const privCtxMat = `wmr_${privPkg}_context_${privateTurnId}`;
+    const privRepoSnap = `wis_${privPkg}_repo_app`;
+    const privRepoMat = `wmr_${privPkg}_repo_app`;
+
+    // Earlier-release shape: materialization id names context_<turnId> while resource_id does not.
+    const legacyPkg = 'pkg_legacy_id_01';
+    const legacySnap = `wis_${legacyPkg}_legacy_blob`;
+    const legacyMat = `wmr_${legacyPkg}_context_${openTurnId}`;
+
+    // Multi-Thread package: references BOTH openThreadId and privateThreadId -> member must see NONE.
+    const sharedPkg = 'pkg_shared_multi_01';
+    const sharedOpenSnap = `wis_${sharedPkg}_context_${openTurnId}`;
+    const sharedOpenMat = `wmr_${sharedPkg}_context_${openTurnId}`;
+    const sharedPrivSnap = `wis_${sharedPkg}_context_${privateTurnId}`;
+    const sharedPrivMat = `wmr_${sharedPkg}_context_${privateTurnId}`;
+    const sharedRepoSnap = `wis_${sharedPkg}_repo_shared`;
+    const sharedRepoMat = `wmr_${sharedPkg}_repo_shared`;
+
+    // LIKE wildcard trap: `contextX<turnId>` must NOT match `context_<turnId>` and must fail closed.
+    const wildcardPkg = 'pkg_wildcard_trap_01';
+    const wildcardSnap = 'wis_wildcard_trap_01';
+    const wildcardMat = 'wmr_wildcard_trap_01';
+
+    const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
+    try {
+      const tx = {
+        get: <T>(sql: string, ...params: unknown[]) =>
+          wsDb.sqlite.prepare(sql).get(...params) as T | undefined,
+        all: <T>(sql: string, ...params: unknown[]) =>
+          wsDb.sqlite.prepare(sql).all(...params) as T[],
+        run: (sql: string, ...params: unknown[]) => wsDb.sqlite.prepare(sql).run(...params),
+      };
+      const seedInputAndMat = (opts: {
+        snapId: string;
+        matId: string;
+        pkgId: string;
+        resourceId: string;
+        isGit?: boolean;
+      }) => {
+        const strategy = opts.isGit ? 'git' : 'filesystem';
+        recordWorkspaceInputSnapshot(tx, {
+          id: opts.snapId,
+          workspaceId,
+          resourceId: opts.resourceId,
+          resourceKind: opts.isGit ? 'git_repository' : 'filesystem',
+          strategy,
+          pathScope: [opts.resourceId],
+          writableRoots: [],
+          ignoredPaths: [],
+          generatedFiles: [],
+          base: { commit: null, contentDigest: null },
+          backend: { kind: 'openshell', label: 'openshell worker backend', capabilitySummary: [] },
+          createdAt: now,
+        });
+        recordWorkspaceMaterializationRecord(tx, {
+          id: opts.matId,
+          inputSnapshotId: opts.snapId,
+          workspaceId,
+          backendKind: 'openshell',
+          packageSnapshotId: opts.pkgId,
+          workerSessionId: `sbx_${opts.pkgId}`,
+          strategy,
+          materializedRootRef: `/work/${opts.resourceId}`,
+          base: { commit: null, contentDigest: null },
+          policyDigest: `sha256:${'3'.repeat(64)}`,
+          readinessEvidence: [{ kind: 'sandbox.created', ref: `sbx_${opts.pkgId}` }],
+          createdAt: now,
+        });
+      };
+
+      // 1. Private Thread with context + repository input and NO change set.
+      seedInputAndMat({
+        snapId: privCtxSnap,
+        matId: privCtxMat,
+        pkgId: privPkg,
+        resourceId: `context_${privateTurnId}`,
+      });
+      seedInputAndMat({
+        snapId: privRepoSnap,
+        matId: privRepoMat,
+        pkgId: privPkg,
+        resourceId: 'repo_app',
+        isGit: true,
+      });
+
+      // 2. Earlier-release wmr_<pkg>_context_<turnId> with non-context resource_id.
+      seedInputAndMat({
+        snapId: legacySnap,
+        matId: legacyMat,
+        pkgId: legacyPkg,
+        resourceId: 'legacy_blob',
+      });
+
+      // 3. Multi-Thread package linked to both openThreadId and privateThreadId.
+      seedInputAndMat({
+        snapId: sharedOpenSnap,
+        matId: sharedOpenMat,
+        pkgId: sharedPkg,
+        resourceId: `context_${openTurnId}`,
+      });
+      seedInputAndMat({
+        snapId: sharedPrivSnap,
+        matId: sharedPrivMat,
+        pkgId: sharedPkg,
+        resourceId: `context_${privateTurnId}`,
+      });
+      seedInputAndMat({
+        snapId: sharedRepoSnap,
+        matId: sharedRepoMat,
+        pkgId: sharedPkg,
+        resourceId: 'repo_shared',
+        isGit: true,
+      });
+
+      // 4. LIKE wildcard trap (`contextX<turnId>` must never resolve).
+      seedInputAndMat({
+        snapId: wildcardSnap,
+        matId: wildcardMat,
+        pkgId: wildcardPkg,
+        resourceId: `contextX${openTurnId}`,
+      });
+    } finally {
+      wsDb.sqlite.close();
+    }
+
+    const ownerMats = ok(
+      await core.call('sync.materialization-list', { workspaceId }, owner.session)
+    ).items.map((m: { id: string }) => m.id);
+    const ownerSnaps = ok(
+      await core.call('sync.input-snapshot-list', { workspaceId }, owner.session)
+    ).items.map((s: { id: string }) => s.id);
+    const memberMats = ok(
+      await core.call('sync.materialization-list', { workspaceId }, member.session)
+    ).items.map((m: { id: string }) => m.id);
+    const memberSnaps = ok(
+      await core.call('sync.input-snapshot-list', { workspaceId }, member.session)
+    ).items.map((s: { id: string }) => s.id);
+
+    // Owner sees both private inputs (context + repo), legacy open mat, and shared multi-thread records,
+    // and NEVER sees the LIKE-wildcard trap.
+    expect(ownerMats).toContain(privCtxMat);
+    expect(ownerMats).toContain(privRepoMat);
+    expect(ownerMats).toContain(legacyMat);
+    expect(ownerMats).toContain(sharedRepoMat);
+    expect(ownerMats).not.toContain(wildcardMat);
+
+    expect(ownerSnaps).toContain(privCtxSnap);
+    expect(ownerSnaps).toContain(privRepoSnap);
+    expect(ownerSnaps).toContain(legacySnap);
+    expect(ownerSnaps).toContain(sharedRepoSnap);
+    expect(ownerSnaps).not.toContain(wildcardSnap);
+
+    // Member sees ONLY the legacy open Thread record; private repo + multi-thread package + wildcard stay hidden.
+    expect(memberMats).toEqual([legacyMat]);
+    expect(memberSnaps).toEqual([legacySnap]);
+  }, 120_000);
 });

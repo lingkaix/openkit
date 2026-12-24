@@ -295,45 +295,204 @@ describe('the stored records of the work of a Worker', () => {
   });
 
   it('still name the places that an earlier release recorded', async () => {
-    const { workspaceId, owner } = seed.team;
+    const { workspaceId, owner, member } = seed.team;
     const core = await startCore({
       dataRoot: await copyRoot(seed.team.dataRoot),
       mode: 'server',
       identified: true,
     });
+    const openThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Earlier release workspace thread', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+    const openMsgReq = randomUUID();
+    const openTurnId = ok(
+      await core.call(
+        'thread.message-append',
+        { workspaceId, threadId: openThreadId, text: 'Open work', requestId: openMsgReq },
+        owner.session,
+        openMsgReq
+      )
+    ).turnId as string;
+    const privateThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Earlier release private thread', visibility: 'private' },
+        owner.session
+      )
+    ).id as string;
+    const privateMsgReq = randomUUID();
+    const privateTurnId = ok(
+      await core.call(
+        'thread.message-append',
+        { workspaceId, threadId: privateThreadId, text: 'Private work', requestId: privateMsgReq },
+        owner.session,
+        privateMsgReq
+      )
+    ).turnId as string;
     await core.stop();
+
     const at = '2026-11-02T09:00:00.000Z';
-    const handle = {
-      id: 'bwh_pkg_older_widgets',
+    const seedRc4Handle = (
+      database: Database.Database,
+      opts: { packageSnapshotId: string; turnId: string; sessionId: string; rootRef: string }
+    ) => {
+      const inputId = `context_${opts.turnId}`;
+      const inputSnapshotId = `wis_${opts.packageSnapshotId}_${inputId}`;
+      const materializationRecordId = `wmr_${opts.packageSnapshotId}_${inputId}`;
+      const handleId = `bwh_${materializationRecordId}`;
+      const inputSnapshot = {
+        id: inputSnapshotId,
+        workspaceId,
+        resourceId: inputId,
+        resourceKind: 'filesystem',
+        strategy: 'filesystem',
+        pathScope: [inputId],
+        writableRoots: [],
+        ignoredPaths: [],
+        generatedFiles: [],
+        base: { commit: null, contentDigest: null },
+        backend: { kind: 'openshell', label: 'openshell worker backend', capabilitySummary: [] },
+        createdAt: at,
+      };
+      const materialization = {
+        id: materializationRecordId,
+        inputSnapshotId,
+        workspaceId,
+        backendKind: 'openshell',
+        packageSnapshotId: opts.packageSnapshotId,
+        workerSessionId: opts.sessionId,
+        strategy: 'filesystem',
+        materializedRootRef: opts.rootRef,
+        base: { commit: null, contentDigest: null },
+        policyDigest: sha256(opts.packageSnapshotId),
+        readinessEvidence: [{ kind: 'sandbox.created', ref: opts.sessionId }],
+        createdAt: at,
+      };
+      const handle = {
+        id: handleId,
+        workspaceId,
+        materializationRecordId,
+        backendKind: 'openshell',
+        packageSnapshotId: opts.packageSnapshotId,
+        workerSessionId: opts.sessionId,
+        transportRefs: [{ kind: 'materialized-root', ref: opts.rootRef }],
+        cleanupStatus: 'pending',
+        retention: 'until-reconciliation',
+        createdAt: at,
+        updatedAt: at,
+      };
+      database
+        .prepare(
+          `INSERT INTO workspace_input_snapshots (
+             input_snapshot_id, workspace_id, resource_id, strategy,
+             payload_json, created_at, updated_at, schema_version
+           ) VALUES (?, ?, ?, 'filesystem', ?, ?, ?, 1)`
+        )
+        .run(inputSnapshotId, workspaceId, inputId, JSON.stringify(inputSnapshot), at, at);
+      database
+        .prepare(
+          `INSERT INTO workspace_materialization_records (
+             materialization_record_id, workspace_id, input_snapshot_id,
+             package_snapshot_id, worker_session_id, strategy, payload_json,
+             created_at, updated_at, schema_version
+           ) VALUES (?, ?, ?, ?, ?, 'filesystem', ?, ?, ?, 1)`
+        )
+        .run(
+          materializationRecordId,
+          workspaceId,
+          inputSnapshotId,
+          opts.packageSnapshotId,
+          opts.sessionId,
+          JSON.stringify(materialization),
+          at,
+          at
+        );
+      database
+        .prepare(`INSERT INTO backend_workspace_handles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(
+          ...[handle.id, workspaceId, handle.materializationRecordId, handle.backendKind],
+          ...[handle.packageSnapshotId, handle.workerSessionId, JSON.stringify(handle), at, at, 1]
+        );
+      return handle;
+    };
+
+    const database = new Database(
+      workspaceGenerationPath(join(core.dataRoot, 'workspaces', workspaceId), workspaceId, 1)
+    );
+    const openHandle = seedRc4Handle(database, {
+      packageSnapshotId: 'pkg_older_open',
+      turnId: openTurnId,
+      sessionId: 'sbxi_older_open',
+      rootRef: '/workspace/context-open',
+    });
+    const privateHandle = seedRc4Handle(database, {
+      packageSnapshotId: 'pkg_older_private',
+      turnId: privateTurnId,
+      sessionId: 'sbxi_older_private',
+      rootRef: '/workspace/context-private',
+    });
+    const orphanHandle = {
+      id: 'bwh_orphan_without_materialization',
       workspaceId,
-      materializationRecordId: 'wmr_pkg_older_widgets',
+      materializationRecordId: 'wmr_missing_materialization',
       backendKind: 'openshell',
-      packageSnapshotId: 'pkg_older',
-      workerSessionId: 'sbxi_older',
+      packageSnapshotId: 'pkg_orphan',
+      workerSessionId: 'sbxi_orphan',
       transportRefs: [],
       cleanupStatus: 'pending',
       retention: 'until-reconciliation',
       createdAt: at,
       updatedAt: at,
     };
-    const database = new Database(
-      workspaceGenerationPath(join(core.dataRoot, 'workspaces', workspaceId), workspaceId, 1)
-    );
     database
       .prepare(`INSERT INTO backend_workspace_handles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
-        ...[handle.id, workspaceId, handle.materializationRecordId, handle.backendKind],
-        ...[handle.packageSnapshotId, handle.workerSessionId, JSON.stringify(handle), at, at, 1]
+        ...[
+          orphanHandle.id,
+          workspaceId,
+          orphanHandle.materializationRecordId,
+          orphanHandle.backendKind,
+        ],
+        ...[
+          orphanHandle.packageSnapshotId,
+          orphanHandle.workerSessionId,
+          JSON.stringify(orphanHandle),
+          at,
+          at,
+          1,
+        ]
       );
     database.close();
+
     for (const _ of ['at first', 'after a restart']) {
       const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
-      const { items } = ok(
+      const ownerItems = ok(
         await later.call('sync.backend-handle-list', { workspaceId }, owner.session)
-      );
-      expect(items).toEqual([handle]);
+      ).items;
+      expect(ownerItems).toEqual([privateHandle, openHandle]);
+      const memberItems = ok(
+        await later.call('sync.backend-handle-list', { workspaceId }, member.session)
+      ).items;
+      expect(memberItems).toEqual([openHandle]);
       await later.stop();
     }
+
+    // The unlinked orphan row stays stored in SQLite even though reads fail closed on it.
+    const checkDb = new Database(
+      workspaceGenerationPath(join(core.dataRoot, 'workspaces', workspaceId), workspaceId, 1),
+      { readonly: true }
+    );
+    const storedOrphan = checkDb
+      .prepare(
+        `SELECT backend_workspace_handle_id AS id FROM backend_workspace_handles WHERE backend_workspace_handle_id = ?`
+      )
+      .get(orphanHandle.id) as { readonly id: string } | undefined;
+    checkDb.close();
+    expect(storedOrphan?.id).toBe(orphanHandle.id);
   });
 
   it('need no record of a Worker that got no place', async () => {

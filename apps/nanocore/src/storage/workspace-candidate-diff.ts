@@ -871,11 +871,21 @@ export function createWorkspaceSyncVisibilityFilter(
 ) {
   const owner = { kind: 'workspace' as const, workspaceId };
   const threadVisibility = new Map<string, boolean>();
+  const addToSetMap = (map: Map<string, Set<string>>, key: string, value: string) => {
+    let set = map.get(key);
+    if (!set) {
+      set = new Set<string>();
+      map.set(key, set);
+    }
+    set.add(value);
+  };
+
+  let threadByTurnIdCache: ReadonlyMap<string, string> | undefined;
   let collectionMaps:
     | {
-        readonly threadByChangeSetId: ReadonlyMap<string, string>;
-        readonly threadByCollectionId: ReadonlyMap<string, string>;
-        readonly threadByPackageSnapshotId: ReadonlyMap<string, string>;
+        readonly threadsByChangeSetId: ReadonlyMap<string, ReadonlySet<string>>;
+        readonly threadsByCollectionId: ReadonlyMap<string, ReadonlySet<string>>;
+        readonly threadsByPackageSnapshotId: ReadonlyMap<string, ReadonlySet<string>>;
       }
     | undefined;
   let changeSetMaps:
@@ -891,6 +901,7 @@ export function createWorkspaceSyncVisibilityFilter(
     | undefined;
   let materializationMaps:
     | {
+        readonly allIds: ReadonlySet<string>;
         readonly evidenceById: ReadonlyMap<
           string,
           readonly { readonly kind: string; readonly ref: string }[]
@@ -901,8 +912,9 @@ export function createWorkspaceSyncVisibilityFilter(
     | undefined;
   let packageThreadMaps:
     | {
-        readonly threadByPackageSnapshotId: ReadonlyMap<string, string>;
-        readonly threadByInputSnapshotId: ReadonlyMap<string, string>;
+        readonly threadsByPackageSnapshotId: ReadonlyMap<string, ReadonlySet<string>>;
+        readonly threadsByInputSnapshotId: ReadonlyMap<string, ReadonlySet<string>>;
+        readonly threadsByMaterializationId: ReadonlyMap<string, ReadonlySet<string>>;
       }
     | undefined;
   let reviewById:
@@ -919,11 +931,53 @@ export function createWorkspaceSyncVisibilityFilter(
     return allowed;
   };
 
+  const loadTurnThreads = (): ReadonlyMap<string, string> => {
+    if (threadByTurnIdCache) return threadByTurnIdCache;
+    const rows = tx.all<{ readonly id: string; readonly thread_id: string }>(
+      `SELECT t.id, t.thread_id
+       FROM control_turns t
+       JOIN control_threads th ON th.id = t.thread_id
+       WHERE th.workspace_id = ?`,
+      workspaceId
+    );
+    threadByTurnIdCache = new Map(rows.map((row) => [row.id, row.thread_id]));
+    return threadByTurnIdCache;
+  };
+
+  const resolveTurnThreadsFromId = (
+    id: string,
+    kind: 'resource' | 'wis' | 'wmr' | 'package'
+  ): readonly string[] => {
+    const turnThreads = loadTurnThreads();
+    if (kind === 'resource') {
+      if (!id.startsWith('context_')) return [];
+      const threadId = turnThreads.get(id.slice('context_'.length));
+      return threadId ? [threadId] : [];
+    }
+    if (kind === 'wis' || kind === 'wmr') {
+      const prefix = kind === 'wis' ? 'wis_' : 'wmr_';
+      if (!id.startsWith(prefix)) return [];
+      const markerIdx = id.lastIndexOf('_context_');
+      if (markerIdx === -1) return [];
+      const threadId = turnThreads.get(id.slice(markerIdx + '_context_'.length));
+      return threadId ? [threadId] : [];
+    }
+    if (!id.startsWith('aepsnap_')) return [];
+    const rest = id.slice('aepsnap_'.length);
+    const found: string[] = [];
+    for (const [turnId, threadId] of turnThreads) {
+      if (rest === turnId || rest.startsWith(`${turnId}_`)) {
+        found.push(threadId);
+      }
+    }
+    return found;
+  };
+
   const loadCollections = () => {
     if (collectionMaps) return collectionMaps;
-    const threadByChangeSetId = new Map<string, string>();
-    const threadByCollectionId = new Map<string, string>();
-    const threadByPackageSnapshotId = new Map<string, string>();
+    const threadsByChangeSetId = new Map<string, Set<string>>();
+    const threadsByCollectionId = new Map<string, Set<string>>();
+    const threadsByPackageSnapshotId = new Map<string, Set<string>>();
     const rows = tx.all<{
       readonly schemaVersion: unknown;
       readonly collection_id: string;
@@ -939,11 +993,13 @@ export function createWorkspaceSyncVisibilityFilter(
       const identity = readRetainedV1(row, () =>
         WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.identity_json))
       );
-      threadByCollectionId.set(row.collection_id, identity.threadId);
-      threadByPackageSnapshotId.set(identity.packageSnapshotId, identity.threadId);
-      if (row.change_set_id) threadByChangeSetId.set(row.change_set_id, identity.threadId);
+      addToSetMap(threadsByCollectionId, row.collection_id, identity.threadId);
+      addToSetMap(threadsByPackageSnapshotId, identity.packageSnapshotId, identity.threadId);
+      if (row.change_set_id) {
+        addToSetMap(threadsByChangeSetId, row.change_set_id, identity.threadId);
+      }
     }
-    collectionMaps = { threadByChangeSetId, threadByCollectionId, threadByPackageSnapshotId };
+    collectionMaps = { threadsByChangeSetId, threadsByCollectionId, threadsByPackageSnapshotId };
     return collectionMaps;
   };
 
@@ -993,6 +1049,7 @@ export function createWorkspaceSyncVisibilityFilter(
 
   const loadMaterializations = () => {
     if (materializationMaps) return materializationMaps;
+    const allIds = new Set<string>();
     const evidenceById = new Map<
       string,
       readonly { readonly kind: string; readonly ref: string }[]
@@ -1012,6 +1069,7 @@ export function createWorkspaceSyncVisibilityFilter(
       workspaceId
     );
     for (const row of rows) {
+      allIds.add(row.materialization_record_id);
       packageSnapshotById.set(row.materialization_record_id, row.package_snapshot_id);
       const list = idsByInputSnapshotId.get(row.input_snapshot_id) ?? [];
       list.push(row.materialization_record_id);
@@ -1027,34 +1085,57 @@ export function createWorkspaceSyncVisibilityFilter(
         evidenceById.set(row.materialization_record_id, parsed.readinessEvidence);
       }
     }
-    materializationMaps = { evidenceById, packageSnapshotById, idsByInputSnapshotId };
+    materializationMaps = { allIds, evidenceById, packageSnapshotById, idsByInputSnapshotId };
     return materializationMaps;
   };
 
   const loadPackageThreads = () => {
     if (packageThreadMaps) return packageThreadMaps;
-    const threadByPackageSnapshotId = new Map<string, string>(
-      loadCollections().threadByPackageSnapshotId
-    );
-    const threadByInputSnapshotId = new Map<string, string>();
+    const threadsByPackageSnapshotId = new Map<string, Set<string>>();
+    const threadsByInputSnapshotId = new Map<string, Set<string>>();
+    const threadsByMaterializationId = new Map<string, Set<string>>();
 
-    const contextRows = tx.all<{
+    for (const [pkgId, threads] of loadCollections().threadsByPackageSnapshotId) {
+      for (const threadId of threads) {
+        addToSetMap(threadsByPackageSnapshotId, pkgId, threadId);
+      }
+    }
+
+    const { idsByInputSnapshotId, packageSnapshotById, evidenceById } = loadMaterializations();
+
+    const inputRows = tx.all<{
       readonly input_snapshot_id: string;
       readonly resource_id: string;
-      readonly thread_id: string;
     }>(
-      `SELECT i.input_snapshot_id, i.resource_id, t.thread_id
-       FROM workspace_input_snapshots i
-       JOIN control_turns t ON t.id = substr(i.resource_id, 9)
-       WHERE i.workspace_id = ? AND i.resource_id LIKE 'context_%'`,
+      `SELECT input_snapshot_id, resource_id
+       FROM workspace_input_snapshots
+       WHERE workspace_id = ?`,
       workspaceId
     );
-    const { idsByInputSnapshotId, packageSnapshotById } = loadMaterializations();
-    for (const row of contextRows) {
-      threadByInputSnapshotId.set(row.input_snapshot_id, row.thread_id);
-      for (const matId of idsByInputSnapshotId.get(row.input_snapshot_id) ?? []) {
-        const pkgId = packageSnapshotById.get(matId);
-        if (pkgId) threadByPackageSnapshotId.set(pkgId, row.thread_id);
+    for (const row of inputRows) {
+      const resolved = new Set<string>([
+        ...resolveTurnThreadsFromId(row.resource_id, 'resource'),
+        ...resolveTurnThreadsFromId(row.input_snapshot_id, 'wis'),
+      ]);
+      for (const threadId of resolved) {
+        addToSetMap(threadsByInputSnapshotId, row.input_snapshot_id, threadId);
+        for (const matId of idsByInputSnapshotId.get(row.input_snapshot_id) ?? []) {
+          addToSetMap(threadsByMaterializationId, matId, threadId);
+          const pkgId = packageSnapshotById.get(matId);
+          if (pkgId) addToSetMap(threadsByPackageSnapshotId, pkgId, threadId);
+        }
+      }
+    }
+
+    for (const [matId, pkgId] of packageSnapshotById) {
+      const resolved = new Set<string>([
+        ...resolveTurnThreadsFromId(matId, 'wmr'),
+        ...resolveTurnThreadsFromId(pkgId, 'package'),
+        ...threadIdsFromEvidence(evidenceById.get(matId)),
+      ]);
+      for (const threadId of resolved) {
+        addToSetMap(threadsByMaterializationId, matId, threadId);
+        addToSetMap(threadsByPackageSnapshotId, pkgId, threadId);
       }
     }
 
@@ -1068,12 +1149,14 @@ export function createWorkspaceSyncVisibilityFilter(
       workspaceId
     );
     for (const row of callRows) {
-      if (!threadByPackageSnapshotId.has(row.package_snapshot_id)) {
-        threadByPackageSnapshotId.set(row.package_snapshot_id, row.thread_id);
-      }
+      addToSetMap(threadsByPackageSnapshotId, row.package_snapshot_id, row.thread_id);
     }
 
-    packageThreadMaps = { threadByPackageSnapshotId, threadByInputSnapshotId };
+    packageThreadMaps = {
+      threadsByPackageSnapshotId,
+      threadsByInputSnapshotId,
+      threadsByMaterializationId,
+    };
     return packageThreadMaps;
   };
 
@@ -1101,44 +1184,57 @@ export function createWorkspaceSyncVisibilityFilter(
     evidenceRefs?: readonly { readonly kind: string; readonly ref: string }[]
   ): string[] => {
     if (!evidenceRefs || evidenceRefs.length === 0) return [];
-    const { threadByCollectionId } = loadCollections();
+    const { threadsByCollectionId } = loadCollections();
     const found: string[] = [];
     for (const ref of evidenceRefs) {
       if (ref.kind === 'thread' && ref.ref) {
         found.push(ref.ref);
       } else if (ref.kind === 'workspace-collection' && ref.ref) {
-        const threadId = threadByCollectionId.get(ref.ref);
-        if (threadId) found.push(threadId);
+        for (const threadId of threadsByCollectionId.get(ref.ref) ?? []) {
+          found.push(threadId);
+        }
       }
     }
     return found;
   };
 
-  const resolveThreadId = (
+  const resolveThreadIds = (
     changeSetId: string | null | undefined,
     artifactIds?: readonly (string | null | undefined)[],
     evidenceRefs?: readonly { readonly kind: string; readonly ref: string }[]
-  ): string | null => {
+  ): ReadonlySet<string> => {
+    const found = new Set<string>();
     if (changeSetId) {
-      const fromCollection = loadCollections().threadByChangeSetId.get(changeSetId);
-      if (fromCollection) return fromCollection;
+      for (const threadId of loadCollections().threadsByChangeSetId.get(changeSetId) ?? []) {
+        found.add(threadId);
+      }
     }
     if (artifactIds) {
       for (const artifactId of artifactIds) {
         if (!artifactId) continue;
         const origin = artifactOriginThread(tx, artifactId);
-        if (typeof origin === 'string' && origin.length > 0) return origin;
+        if (typeof origin === 'string' && origin.length > 0) found.add(origin);
       }
     }
-    const fromEvidence = threadIdsFromEvidence(evidenceRefs);
-    if (fromEvidence[0]) return fromEvidence[0];
-    if (changeSetId) {
-      const fromStoredChangeSet = threadIdsFromEvidence(
-        loadChangeSets().evidenceRefsByChangeSetId.get(changeSetId)
-      );
-      if (fromStoredChangeSet[0]) return fromStoredChangeSet[0];
+    for (const threadId of threadIdsFromEvidence(evidenceRefs)) {
+      found.add(threadId);
     }
-    return null;
+    if (changeSetId) {
+      for (const threadId of threadIdsFromEvidence(
+        loadChangeSets().evidenceRefsByChangeSetId.get(changeSetId)
+      )) {
+        found.add(threadId);
+      }
+    }
+    return found;
+  };
+
+  const canReadAllThreads = (threads: ReadonlySet<string>): boolean => {
+    if (threads.size === 0) return false;
+    for (const threadId of threads) {
+      if (!canReadThread(threadId)) return false;
+    }
+    return true;
   };
 
   const canReadChangeSet = (
@@ -1147,8 +1243,8 @@ export function createWorkspaceSyncVisibilityFilter(
     evidenceRefs?: readonly { readonly kind: string; readonly ref: string }[]
   ): boolean => {
     if (caller.kind === 'core') return true;
-    const threadId = resolveThreadId(changeSetId, artifactIds, evidenceRefs);
-    return threadId !== null && canReadThread(threadId);
+    const threads = resolveThreadIds(changeSetId, artifactIds, evidenceRefs);
+    return canReadAllThreads(threads);
   };
 
   const canReadReview = (
@@ -1160,8 +1256,8 @@ export function createWorkspaceSyncVisibilityFilter(
     const stored = loadReviews().get(reviewId);
     const resolvedChangeSetId = changeSetId ?? stored?.changeSetId ?? null;
     const resolvedArtifactId = artifactId ?? stored?.artifactId ?? null;
-    const threadId = resolveThreadId(resolvedChangeSetId, [resolvedArtifactId]);
-    return threadId !== null && canReadThread(threadId);
+    const threads = resolveThreadIds(resolvedChangeSetId, [resolvedArtifactId]);
+    return canReadAllThreads(threads);
   };
 
   const canReadKnownChangeSetIds = (ids: readonly string[] | undefined): boolean => {
@@ -1176,25 +1272,28 @@ export function createWorkspaceSyncVisibilityFilter(
   ): boolean => {
     if (caller.kind === 'core') return true;
     const linkedIds = loadChangeSets().byMaterializationId.get(materializationRecordId);
-    const evidenceThreads = threadIdsFromEvidence(readinessEvidence);
+    const directThreads = new Set<string>(threadIdsFromEvidence(readinessEvidence));
+    const pkgThreads = loadPackageThreads();
+    for (const threadId of pkgThreads.threadsByMaterializationId.get(materializationRecordId) ??
+      []) {
+      directThreads.add(threadId);
+    }
     const pkgId = loadMaterializations().packageSnapshotById.get(materializationRecordId);
-    const packageThread = pkgId
-      ? loadPackageThreads().threadByPackageSnapshotId.get(pkgId)
-      : undefined;
-    if (
-      (!linkedIds || linkedIds.length === 0) &&
-      evidenceThreads.length === 0 &&
-      packageThread === undefined
-    ) {
+    if (pkgId) {
+      for (const threadId of pkgThreads.threadsByPackageSnapshotId.get(pkgId) ?? []) {
+        directThreads.add(threadId);
+      }
+    }
+    if ((!linkedIds || linkedIds.length === 0) && directThreads.size === 0) {
       return false;
     }
     if (linkedIds && linkedIds.length > 0 && !linkedIds.every((id) => canReadChangeSet(id))) {
       return false;
     }
-    if (packageThread !== undefined && !canReadThread(packageThread)) {
-      return false;
+    for (const threadId of directThreads) {
+      if (!canReadThread(threadId)) return false;
     }
-    return evidenceThreads.every(canReadThread);
+    return true;
   };
 
   return {
@@ -1204,11 +1303,11 @@ export function createWorkspaceSyncVisibilityFilter(
     canReadInputSnapshot: (inputSnapshotId: string): boolean => {
       if (caller.kind === 'core') return true;
       const linkedChangeSets = loadChangeSets().byInputSnapshotId.get(inputSnapshotId);
-      const directThread = loadPackageThreads().threadByInputSnapshotId.get(inputSnapshotId);
+      const directThreads = loadPackageThreads().threadsByInputSnapshotId.get(inputSnapshotId);
       const linkedMats = loadMaterializations().idsByInputSnapshotId.get(inputSnapshotId);
       if (
         (!linkedChangeSets || linkedChangeSets.length === 0) &&
-        directThread === undefined &&
+        (!directThreads || directThreads.size === 0) &&
         (!linkedMats || linkedMats.length === 0)
       ) {
         return false;
@@ -1220,7 +1319,7 @@ export function createWorkspaceSyncVisibilityFilter(
       ) {
         return false;
       }
-      if (directThread !== undefined && !canReadThread(directThread)) {
+      if (directThreads && directThreads.size > 0 && !canReadAllThreads(directThreads)) {
         return false;
       }
       if (linkedMats && linkedMats.length > 0) {
@@ -1259,9 +1358,11 @@ export function createWorkspaceSyncVisibilityFilter(
     },
     canReadBackendHandle: (handle: { readonly materializationRecordId: string }): boolean => {
       if (caller.kind === 'core') return true;
+      const mats = loadMaterializations();
+      if (!mats.allIds.has(handle.materializationRecordId)) return false;
       return canReadMaterialization(
         handle.materializationRecordId,
-        loadMaterializations().evidenceById.get(handle.materializationRecordId)
+        mats.evidenceById.get(handle.materializationRecordId)
       );
     },
     canReadReconciliation: (record: {
@@ -1292,19 +1393,22 @@ export function createWorkspaceSyncVisibilityFilter(
 
       const collections = loadCollections();
       if (record.id.startsWith('wrr_capture_')) {
-        const colThread = collections.threadByCollectionId.get(
+        for (const colThread of collections.threadsByCollectionId.get(
           record.id.slice('wrr_capture_'.length)
-        );
-        if (colThread) threads.add(colThread);
+        ) ?? []) {
+          threads.add(colThread);
+        }
       }
 
       const csMaps = loadChangeSets();
       const reviews = loadReviews();
       for (const refId of [...record.affectedRecordIds, ...record.collectedOutputManifestIds]) {
-        const fromCol = collections.threadByCollectionId.get(refId);
-        if (fromCol) threads.add(fromCol);
-        const fromCs = collections.threadByChangeSetId.get(refId);
-        if (fromCs) threads.add(fromCs);
+        for (const fromCol of collections.threadsByCollectionId.get(refId) ?? []) {
+          threads.add(fromCol);
+        }
+        for (const fromCs of collections.threadsByChangeSetId.get(refId) ?? []) {
+          threads.add(fromCs);
+        }
         if (csMaps.allIds.has(refId)) changeSetIds.add(refId);
         for (const csId of csMaps.byMaterializationId.get(refId) ?? []) changeSetIds.add(csId);
         for (const csId of csMaps.byInputSnapshotId.get(refId) ?? []) changeSetIds.add(csId);
@@ -1330,10 +1434,12 @@ export function createWorkspaceSyncVisibilityFilter(
       const threads = new Set<string>();
       const changeSetIds = new Set<string>();
       for (const refId of record.lifecycleRecordIds) {
-        const fromCol = collections.threadByCollectionId.get(refId);
-        if (fromCol) threads.add(fromCol);
-        const fromCs = collections.threadByChangeSetId.get(refId);
-        if (fromCs) threads.add(fromCs);
+        for (const fromCol of collections.threadsByCollectionId.get(refId) ?? []) {
+          threads.add(fromCol);
+        }
+        for (const fromCs of collections.threadsByChangeSetId.get(refId) ?? []) {
+          threads.add(fromCs);
+        }
         if (csMaps.allIds.has(refId)) changeSetIds.add(refId);
         for (const csId of csMaps.byMaterializationId.get(refId) ?? []) changeSetIds.add(csId);
         for (const csId of csMaps.byInputSnapshotId.get(refId) ?? []) changeSetIds.add(csId);
