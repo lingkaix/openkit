@@ -177,13 +177,15 @@ function createWorkspaceReviewAttentionSource(dataRoot: string): AttentionSource
     for (const item of result.reviews) {
       const inspectOnlyRecovery = conflicting.has(item.artifactId);
       if (!inspectOnlyRecovery && item.review.status !== 'pending') continue;
+      const collectionOrigin = result.originByChangeSetId[item.changeSet.id];
       const place = await visibleReviewTurn(
         dataRoot,
         workspaceId,
         context,
         item.artifactId,
-        result.originByChangeSetId[item.changeSet.id]
+        collectionOrigin
       );
+      if (collectionOrigin && !place) continue;
       rows.push({
         id: item.review.actionCenterRowId,
         kind: 'workspace_review',

@@ -76,6 +76,7 @@ import {
 } from '../storage/workspace-apply-result-records.js';
 import {
   type CollectionChangeSetOrigin,
+  createWorkspaceSyncVisibilityFilter,
   listCollectionOriginsByChangeSetIds,
   readCollectionByChangeSetId,
   readTurnWorkspaceChangesInDb,
@@ -703,13 +704,30 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     receipt: { mode: 'none' },
     handler: (
       ctx,
-      input: { readonly workspaceId: string; readonly decision: ControlWorkspaceReviewDecision }
+      input: {
+        readonly workspaceId: string;
+        readonly caller: StorageCaller;
+        readonly decision: ControlWorkspaceReviewDecision;
+      }
     ) => {
       try {
-        return applyWorkspaceReviewDecisionInDb(
-          writeTxAsWorkspaceDb(input.workspaceId, ctx.tx),
-          input.decision
-        );
+        const db = writeTxAsWorkspaceDb(input.workspaceId, ctx.tx);
+        const existing = getWorkspaceSyncReview(db, input.workspaceId, input.decision.reviewId);
+        if (
+          existing &&
+          !createWorkspaceSyncVisibilityFilter(
+            ctx.tx,
+            input.workspaceId,
+            input.caller
+          ).canReadReview(existing.review.id, existing.changeSet.id, existing.artifactId)
+        ) {
+          throw new StorageOperationRefusalError('not_found', {
+            owner: 'Files',
+            check: 'review-visibility',
+            stage: 'execute',
+          });
+        }
+        return applyWorkspaceReviewDecisionInDb(db, input.decision);
       } catch (error: unknown) {
         return mapFilesError(error, 'execute');
       }
@@ -765,10 +783,29 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     receipt: { mode: 'none' },
     handler: (
       ctx,
-      input: { readonly workspaceId: string; readonly finish: ControlWorkspaceReviewFinish }
+      input: {
+        readonly workspaceId: string;
+        readonly caller: StorageCaller;
+        readonly finish: ControlWorkspaceReviewFinish;
+      }
     ) => {
       try {
         const db = writeTxAsWorkspaceDb(input.workspaceId, ctx.tx);
+        const existing = getWorkspaceSyncReview(db, input.workspaceId, input.finish.reviewId);
+        if (
+          existing &&
+          !createWorkspaceSyncVisibilityFilter(
+            ctx.tx,
+            input.workspaceId,
+            input.caller
+          ).canReadReview(existing.review.id, existing.changeSet.id, existing.artifactId)
+        ) {
+          throw new StorageOperationRefusalError('not_found', {
+            owner: 'Files',
+            check: 'review-visibility',
+            stage: 'execute',
+          });
+        }
         if (input.finish.advanceCursor) {
           const { storageRef, workSlot, expectedAcceptedBase, nextAcceptedBase } =
             input.finish.advanceCursor;
@@ -938,7 +975,11 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     validateOutput: (value: unknown) => value,
     handler: (
       ctx,
-      input: { readonly workspaceId: string; readonly query: FilesSyncListQuery }
+      input: {
+        readonly workspaceId: string;
+        readonly caller: StorageCaller;
+        readonly query: FilesSyncListQuery;
+      }
     ):
       | WorkspaceSyncReviewItem[]
       | {
@@ -966,28 +1007,55 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       | null => {
       try {
         const db = readTxAsWorkspaceDb(input.workspaceId, ctx.tx) as WorkspaceDb;
+        const visibility = createWorkspaceSyncVisibilityFilter(
+          ctx.tx,
+          input.workspaceId,
+          input.caller
+        );
         switch (input.query.kind) {
           case 'reviews':
-            return listWorkspaceSyncReviews(db, input.workspaceId);
+            return listWorkspaceSyncReviews(db, input.workspaceId).filter((item) =>
+              visibility.canReadReview(item.review.id, item.changeSet.id, item.artifactId)
+            );
           case 'attention-reviews': {
-            const reviews = listWorkspaceSyncReviews(db, input.workspaceId);
+            const reviews = listWorkspaceSyncReviews(db, input.workspaceId).filter((item) =>
+              visibility.canReadReview(item.review.id, item.changeSet.id, item.artifactId)
+            );
             const conflictingArtifactIds = ctx.tx
               .all<{ readonly artifact_id: string }>(
                 'SELECT DISTINCT artifact_id FROM artifact_reviews WHERE workspace_id = ?',
                 input.workspaceId
               )
               .map((row) => row.artifact_id);
-            const originByChangeSetId = listCollectionOriginsByChangeSetIds(
-              ctx.tx,
-              input.workspaceId
-            );
+            const allOrigins = listCollectionOriginsByChangeSetIds(ctx.tx, input.workspaceId);
+            const originByChangeSetId: Record<
+              string,
+              { readonly threadId: string; readonly turnId: string }
+            > = {};
+            for (const item of reviews) {
+              const origin = allOrigins[item.changeSet.id];
+              if (origin) originByChangeSetId[item.changeSet.id] = origin;
+            }
             return { reviews, conflictingArtifactIds, originByChangeSetId };
           }
-          case 'review':
-            return getWorkspaceSyncReview(db, input.workspaceId, input.query.reviewId);
+          case 'review': {
+            const item = getWorkspaceSyncReview(db, input.workspaceId, input.query.reviewId);
+            if (
+              !item ||
+              !visibility.canReadReview(item.review.id, item.changeSet.id, item.artifactId)
+            ) {
+              return null;
+            }
+            return item;
+          }
           case 'review-decision-context': {
             const review = getWorkspaceSyncReview(db, input.workspaceId, input.query.reviewId);
-            if (!review) return null;
+            if (
+              !review ||
+              !visibility.canReadReview(review.review.id, review.changeSet.id, review.artifactId)
+            ) {
+              return null;
+            }
             const conflictRow = ctx.tx.get<{ readonly ok: number }>(
               'SELECT 1 AS ok FROM artifact_reviews WHERE workspace_id = ? AND artifact_id = ? LIMIT 1',
               input.workspaceId,
@@ -1014,6 +1082,13 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             };
           }
           case 'turn-changes':
+            if (!visibility.canReadThread(input.query.threadId)) {
+              throw new StorageOperationRefusalError('not_found', {
+                owner: 'Files',
+                check: 'turn-changes-visibility',
+                stage: 'read',
+              });
+            }
             return readTurnWorkspaceChangesInDb(
               db,
               ctx.tx,
@@ -1022,23 +1097,52 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
               input.query.turnId
             );
           case 'input-snapshots':
-            return listWorkspaceInputSnapshots(ctx.tx, input.workspaceId);
+            return listWorkspaceInputSnapshots(ctx.tx, input.workspaceId).filter((snapshot) =>
+              visibility.canReadInputSnapshot(snapshot.id)
+            );
           case 'materializations':
-            return listWorkspaceMaterializationRecords(ctx.tx, input.workspaceId);
+            return listWorkspaceMaterializationRecords(ctx.tx, input.workspaceId).filter((record) =>
+              visibility.canReadMaterialization(record.id, record.readinessEvidence)
+            );
           case 'backend-handles':
             return listBackendWorkspaceHandles(ctx.tx, input.workspaceId);
           case 'output-manifests':
-            return listWorkerOutputManifests(ctx.tx, input.workspaceId);
+            return listWorkerOutputManifests(ctx.tx, input.workspaceId).filter((manifest) =>
+              visibility.canReadOutputManifest(manifest)
+            );
           case 'change-sets':
-            return listWorkspaceChangeSets(ctx.tx, input.workspaceId);
+            return listWorkspaceChangeSets(ctx.tx, input.workspaceId).filter((changeSet) =>
+              visibility.canReadChangeSet(
+                changeSet.id,
+                changeSet.artifactIds,
+                changeSet.evidenceRefs
+              )
+            );
           case 'staged-reviews':
-            return listWorkspaceSyncReviews(db, input.workspaceId).map((item) => item.review);
+            return listWorkspaceSyncReviews(db, input.workspaceId)
+              .filter((item) =>
+                visibility.canReadReview(item.review.id, item.changeSet.id, item.artifactId)
+              )
+              .map((item) => item.review);
           case 'apply-results':
-            return listWorkspaceApplyResults(db, input.workspaceId);
-          case 'apply-result':
-            return getWorkspaceApplyResult(db, input.workspaceId, input.query.applyResultId);
+            return listWorkspaceApplyResults(db, input.workspaceId).filter((result) =>
+              visibility.canReadReview(result.reviewId, result.changeSetId)
+            );
+          case 'apply-result': {
+            const result = getWorkspaceApplyResult(
+              db,
+              input.workspaceId,
+              input.query.applyResultId
+            );
+            if (!result || !visibility.canReadReview(result.reviewId, result.changeSetId)) {
+              return null;
+            }
+            return result;
+          }
           case 'apply-plans':
-            return listWorkspaceApplyPlans(db, input.workspaceId);
+            return listWorkspaceApplyPlans(db, input.workspaceId).filter((plan) =>
+              visibility.canReadReview(plan.reviewId, plan.changeSetId)
+            );
           case 'reconciliations':
             return listWorkspaceReconciliationRecords(ctx.tx, input.workspaceId);
           case 'quarantines':

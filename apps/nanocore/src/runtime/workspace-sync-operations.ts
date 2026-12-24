@@ -98,6 +98,7 @@ function callerForContext(
   authorityOwner: { readonly dataRoot: string } | undefined,
   context: AdmittedOperationContext
 ): StorageCaller {
+  if (context.caller) return context.caller;
   if (context.kind === 'public') {
     return {
       kind: 'user',

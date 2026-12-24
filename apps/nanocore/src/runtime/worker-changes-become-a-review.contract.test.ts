@@ -478,4 +478,221 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
       []
     );
   }, 120_000);
+
+  it('hides private Thread file changes, reviews, attention rows, and sync lineage from other Workspace members (B3 + A2)', async () => {
+    const { core } = await openWorkers(seed);
+    const { workspaceId, owner, member, administrator } = seed.team;
+
+    const privateDiff = Buffer.from(
+      [
+        'diff --git a/private/secret-plan.md b/private/secret-plan.md',
+        'new file mode 100644',
+        'index 0000000..9999999',
+        '--- /dev/null',
+        '+++ b/private/secret-plan.md',
+        '@@ -0,0 +1 @@',
+        '+Owner private strategy',
+        '',
+      ].join('\n')
+    );
+
+    const privateThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Private work', visibility: 'private' },
+        owner.session
+      )
+    ).id as string;
+    const msgReqId = randomUUID();
+    const appended = ok(
+      await core.call(
+        'thread.message-append',
+        {
+          workspaceId,
+          threadId: privateThreadId,
+          text: 'Private task work',
+          requestId: msgReqId,
+        },
+        owner.session,
+        msgReqId
+      )
+    );
+    const privateTurnId = (appended.turnId ?? appended.turn?.id) as string;
+
+    const base = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
+    const head = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
+    const privateIdentity = {
+      workspaceId,
+      storageRef: allocateEntityId('wst'),
+      scopeDigest: `sha256:${'5'.repeat(64)}`,
+      workSlot: 'private-slot',
+      attachmentGeneration: 1,
+      sandboxId: allocateEntityId('sbxi'),
+      collectionId: 'col_private_turn',
+      launchId: allocateEntityId('launch'),
+      threadId: privateThreadId,
+      turnId: privateTurnId,
+      packageSnapshotId: 'pkg_private',
+    };
+    const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
+    const client = getCoreStorageClient(core.dataRoot);
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: { action: 'initialize', identity: privateIdentity },
+    });
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: {
+        action: 'accept',
+        identity: privateIdentity,
+        head: base,
+        expectedTree: base.tree,
+        acceptedCommit: null,
+      },
+    });
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: privateIdentity,
+        source: null,
+        result: {
+          outcome: 'candidate',
+          head,
+          previousHead: base,
+          acceptedBase: base,
+          unstable: false,
+          byteLength: privateDiff.length,
+          sha256: `sha256:${createHash('sha256').update(privateDiff).digest('hex')}`,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: privateDiff,
+    });
+
+    const ownerChanges = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: privateThreadId, turnId: privateTurnId },
+        owner.session
+      )
+    );
+    expect(ownerChanges.status).toBe('changed');
+    expect(ownerChanges.changedPaths).toEqual([
+      { path: 'private/secret-plan.md', status: 'added', binary: false, newPermissions: '0644' },
+    ]);
+    const reviewId = ownerChanges.review.reviewId as string;
+
+    // Member cannot see the private Thread's changes, review, attention row, or sync lineage.
+    const memberTurnChanges = await core.call(
+      'sync.turn-changes',
+      { workspaceId, threadId: privateThreadId, turnId: privateTurnId },
+      member.session
+    );
+    expect([403, 404]).toContain(memberTurnChanges.status);
+
+    expect(ok(await core.call('sync.review-list', { workspaceId }, member.session)).items).toEqual(
+      []
+    );
+    const memberReviewRead = await core.call(
+      'sync.review-read',
+      { workspaceId, reviewId },
+      member.session
+    );
+    expect([403, 404]).toContain(memberReviewRead.status);
+
+    const memberAttention = ok(await core.call('attention.list', { workspaceId }, member.session));
+    expect(
+      memberAttention.items.some(
+        (row: { source?: { reviewId?: string } }) => row.source?.reviewId === reviewId
+      )
+    ).toBe(false);
+
+    expect(
+      ok(await core.call('sync.staged-review-list', { workspaceId }, member.session)).items
+    ).toEqual([]);
+    expect(
+      ok(await core.call('sync.change-set-list', { workspaceId }, member.session)).items
+    ).toEqual([]);
+    expect(
+      ok(await core.call('sync.output-manifest-list', { workspaceId }, member.session)).items
+    ).toEqual([]);
+    expect(
+      ok(await core.call('sync.input-snapshot-list', { workspaceId }, member.session)).items
+    ).toEqual([]);
+    expect(
+      ok(await core.call('sync.materialization-list', { workspaceId }, member.session)).items
+    ).toEqual([]);
+
+    // Member cannot decide the private Thread's review.
+    const memberDecideReqId = randomUUID();
+    const memberDecide = await core.call(
+      'sync.review-decide',
+      {
+        workspaceId,
+        reviewId,
+        decision: 'rejected',
+        requestId: memberDecideReqId,
+      },
+      member.session,
+      memberDecideReqId
+    );
+    expect([403, 404]).toContain(memberDecide.status);
+
+    // Owner accepts the review, creating apply plan and apply result.
+    const ownerAcceptReqId = randomUUID();
+    const accepted = ok(
+      await core.call(
+        'sync.review-decide',
+        {
+          workspaceId,
+          reviewId,
+          decision: 'accepted',
+          requestId: ownerAcceptReqId,
+        },
+        owner.session,
+        ownerAcceptReqId
+      )
+    );
+    expect(accepted.review.status).toBe('accepted');
+    const applyResultId = accepted.workspaceApplyResult.id as string;
+
+    // Member still cannot see apply plans or apply results of the private Thread.
+    expect(
+      ok(await core.call('sync.apply-plan-list', { workspaceId }, member.session)).items
+    ).toEqual([]);
+    expect(
+      ok(await core.call('sync.apply-result-list', { workspaceId }, member.session)).items
+    ).toEqual([]);
+    const memberApplyRead = await core.call(
+      'sync.apply-result-read',
+      { workspaceId, applyResultId },
+      member.session
+    );
+    expect([403, 404]).toContain(memberApplyRead.status);
+
+    // Owner and deployment administrator CAN see the private Thread's review and apply records.
+    expect(
+      ok(await core.call('sync.review-list', { workspaceId }, owner.session)).items
+    ).toHaveLength(1);
+    expect(
+      ok(await core.call('sync.apply-result-read', { workspaceId, applyResultId }, owner.session))
+        .id
+    ).toBe(applyResultId);
+    expect(
+      ok(await core.call('sync.review-list', { workspaceId }, administrator.session)).items
+    ).toHaveLength(1);
+    expect(
+      ok(
+        await core.call(
+          'sync.apply-result-read',
+          { workspaceId, applyResultId },
+          administrator.session
+        )
+      ).id
+    ).toBe(applyResultId);
+  }, 120_000);
 });

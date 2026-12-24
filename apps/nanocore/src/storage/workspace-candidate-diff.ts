@@ -14,13 +14,16 @@ import {
   WorkspaceSyncReviewPatchPayloadSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
+import { readThreadRow } from '../runtime/history-records.js';
 import {
   type WorkspaceCollectionIdentity,
   WorkspaceCollectionIdentitySchema,
   type WorkspaceCollectionOutcome,
 } from '../runtime/workspace-snapshot-chain.js';
+import { artifactOriginThread } from './artifacts/artifact-version-records.js';
 import type { StorageReadTx, StorageWriteTx } from './core-write-operation-table.js';
 import type { WorkspaceDb } from './db.js';
+import { mayReadThreadRecord, type StorageCaller } from './storage-caller.js';
 import {
   recordWorkspaceInputSnapshot,
   recordWorkspaceMaterializationRecord,
@@ -635,6 +638,220 @@ export function readCollectionByChangeSetId(
     acceptedBase,
     head,
     acceptedCommit: typeof result.acceptedCommit === 'string' ? result.acceptedCommit : null,
+  };
+}
+
+/**
+ * One read-transaction visibility filter for workspace sync records, delegating every Thread check
+ * directly to `mayReadThreadRecord`.
+ */
+export function createWorkspaceSyncVisibilityFilter(
+  tx: StorageReadTx,
+  workspaceId: string,
+  caller: StorageCaller
+) {
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const threadVisibility = new Map<string, boolean>();
+  let collectionMaps:
+    | {
+        readonly threadByChangeSetId: ReadonlyMap<string, string>;
+        readonly threadByCollectionId: ReadonlyMap<string, string>;
+      }
+    | undefined;
+  let changeSetMaps:
+    | {
+        readonly byInputSnapshotId: ReadonlyMap<string, readonly string[]>;
+        readonly byMaterializationId: ReadonlyMap<string, readonly string[]>;
+      }
+    | undefined;
+  let reviewById:
+    | ReadonlyMap<string, { readonly changeSetId: string; readonly artifactId: string }>
+    | undefined;
+
+  const canReadThread = (threadId: string): boolean => {
+    if (caller.kind === 'core') return true;
+    const cached = threadVisibility.get(threadId);
+    if (cached !== undefined) return cached;
+    const thread = readThreadRow(tx, owner, threadId)?.thread;
+    const allowed = thread !== undefined && mayReadThreadRecord(thread, caller);
+    threadVisibility.set(threadId, allowed);
+    return allowed;
+  };
+
+  const loadCollections = () => {
+    if (collectionMaps) return collectionMaps;
+    const threadByChangeSetId = new Map<string, string>();
+    const threadByCollectionId = new Map<string, string>();
+    const rows = tx.all<{
+      readonly schemaVersion: unknown;
+      readonly collection_id: string;
+      readonly change_set_id: string | null;
+      readonly identity_json: string;
+    }>(
+      `SELECT schema_version AS schemaVersion, collection_id, change_set_id, identity_json
+       FROM workspace_snapshot_collections
+       WHERE workspace_id = ?`,
+      workspaceId
+    );
+    for (const row of rows) {
+      const identity = readRetainedV1(row, () =>
+        WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.identity_json))
+      );
+      threadByCollectionId.set(row.collection_id, identity.threadId);
+      if (row.change_set_id) threadByChangeSetId.set(row.change_set_id, identity.threadId);
+    }
+    collectionMaps = { threadByChangeSetId, threadByCollectionId };
+    return collectionMaps;
+  };
+
+  const loadChangeSets = () => {
+    if (changeSetMaps) return changeSetMaps;
+    const byInputSnapshotId = new Map<string, string[]>();
+    const byMaterializationId = new Map<string, string[]>();
+    const rows = tx.all<{
+      readonly change_set_id: string;
+      readonly input_snapshot_id: string;
+      readonly materialization_record_id: string;
+    }>(
+      `SELECT change_set_id, input_snapshot_id, materialization_record_id
+       FROM workspace_change_sets
+       WHERE workspace_id = ?`,
+      workspaceId
+    );
+    for (const row of rows) {
+      const byInput = byInputSnapshotId.get(row.input_snapshot_id) ?? [];
+      byInput.push(row.change_set_id);
+      byInputSnapshotId.set(row.input_snapshot_id, byInput);
+      const byMat = byMaterializationId.get(row.materialization_record_id) ?? [];
+      byMat.push(row.change_set_id);
+      byMaterializationId.set(row.materialization_record_id, byMat);
+    }
+    changeSetMaps = { byInputSnapshotId, byMaterializationId };
+    return changeSetMaps;
+  };
+
+  const loadReviews = () => {
+    if (reviewById) return reviewById;
+    const map = new Map<string, { readonly changeSetId: string; readonly artifactId: string }>();
+    const rows = tx.all<{
+      readonly review_id: string;
+      readonly change_set_id: string;
+      readonly artifact_id: string;
+    }>(
+      `SELECT review_id, change_set_id, artifact_id
+       FROM staged_workspace_reviews
+       WHERE workspace_id = ?`,
+      workspaceId
+    );
+    for (const row of rows) {
+      map.set(row.review_id, { changeSetId: row.change_set_id, artifactId: row.artifact_id });
+    }
+    reviewById = map;
+    return reviewById;
+  };
+
+  const threadIdsFromEvidence = (
+    evidenceRefs?: readonly { readonly kind: string; readonly ref: string }[]
+  ): string[] => {
+    if (!evidenceRefs || evidenceRefs.length === 0) return [];
+    const { threadByCollectionId } = loadCollections();
+    const found: string[] = [];
+    for (const ref of evidenceRefs) {
+      if (ref.kind === 'thread' && ref.ref) {
+        found.push(ref.ref);
+      } else if (ref.kind === 'workspace-collection' && ref.ref) {
+        const threadId = threadByCollectionId.get(ref.ref);
+        if (threadId) found.push(threadId);
+      }
+    }
+    return found;
+  };
+
+  const resolveThreadId = (
+    changeSetId: string | null | undefined,
+    artifactIds?: readonly (string | null | undefined)[],
+    evidenceRefs?: readonly { readonly kind: string; readonly ref: string }[]
+  ): string | null => {
+    if (changeSetId) {
+      const fromCollection = loadCollections().threadByChangeSetId.get(changeSetId);
+      if (fromCollection) return fromCollection;
+    }
+    if (artifactIds) {
+      for (const artifactId of artifactIds) {
+        if (!artifactId) continue;
+        const origin = artifactOriginThread(tx, artifactId);
+        if (typeof origin === 'string' && origin.length > 0) return origin;
+      }
+    }
+    const fromEvidence = threadIdsFromEvidence(evidenceRefs);
+    return fromEvidence[0] ?? null;
+  };
+
+  const canReadChangeSet = (
+    changeSetId: string,
+    artifactIds?: readonly (string | null | undefined)[],
+    evidenceRefs?: readonly { readonly kind: string; readonly ref: string }[]
+  ): boolean => {
+    if (caller.kind === 'core') return true;
+    const threadId = resolveThreadId(changeSetId, artifactIds, evidenceRefs);
+    return threadId === null ? true : canReadThread(threadId);
+  };
+
+  const canReadReview = (
+    reviewId: string,
+    changeSetId?: string | null,
+    artifactId?: string | null
+  ): boolean => {
+    if (caller.kind === 'core') return true;
+    const stored = loadReviews().get(reviewId);
+    const resolvedChangeSetId = changeSetId ?? stored?.changeSetId ?? null;
+    const resolvedArtifactId = artifactId ?? stored?.artifactId ?? null;
+    const threadId = resolveThreadId(resolvedChangeSetId, [resolvedArtifactId]);
+    return threadId === null ? true : canReadThread(threadId);
+  };
+
+  const canReadChangeSetIds = (ids: readonly string[] | undefined): boolean => {
+    if (caller.kind === 'core' || !ids || ids.length === 0) return true;
+    return ids.every((id) => canReadChangeSet(id));
+  };
+
+  return {
+    canReadThread,
+    canReadChangeSet,
+    canReadReview,
+    canReadInputSnapshot: (inputSnapshotId: string): boolean =>
+      canReadChangeSetIds(loadChangeSets().byInputSnapshotId.get(inputSnapshotId)),
+    canReadMaterialization: (
+      materializationRecordId: string,
+      readinessEvidence?: readonly { readonly kind: string; readonly ref: string }[]
+    ): boolean => {
+      if (caller.kind === 'core') return true;
+      if (!canReadChangeSetIds(loadChangeSets().byMaterializationId.get(materializationRecordId))) {
+        return false;
+      }
+      return threadIdsFromEvidence(readinessEvidence).every(canReadThread);
+    },
+    canReadOutputManifest: (manifest: {
+      readonly inputSnapshotId: string;
+      readonly materializationRecordId: string;
+      readonly artifactIds: readonly string[];
+      readonly evidenceRefs: readonly { readonly kind: string; readonly ref: string }[];
+    }): boolean => {
+      if (caller.kind === 'core') return true;
+      if (
+        !canReadChangeSetIds(
+          loadChangeSets().byMaterializationId.get(manifest.materializationRecordId)
+        ) ||
+        !canReadChangeSetIds(loadChangeSets().byInputSnapshotId.get(manifest.inputSnapshotId))
+      ) {
+        return false;
+      }
+      for (const artifactId of manifest.artifactIds) {
+        const origin = artifactOriginThread(tx, artifactId);
+        if (typeof origin === 'string' && origin.length > 0 && !canReadThread(origin)) return false;
+      }
+      return threadIdsFromEvidence(manifest.evidenceRefs).every(canReadThread);
+    },
   };
 }
 
