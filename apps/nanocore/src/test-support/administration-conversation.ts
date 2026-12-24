@@ -1,11 +1,13 @@
 import { type Core, ok, type Person } from './core-process.js';
 import { lastToolResult, type ModelProvider } from './model-provider-stub.js';
 
+type ModelCall = { readonly name: string; readonly arguments: unknown };
+
 /** What the model does next, from the results of its earlier calls in this message. */
 export type ModelStep = (
   // biome-ignore lint/suspicious/noExplicitAny: The model reads the documented members of each result.
   results: readonly any[]
-) => { readonly name: string; readonly arguments: unknown };
+) => ModelCall | Promise<ModelCall>;
 
 /**
  * An administrator writes one message, and the model makes these calls, one after the other, before it answers.
@@ -22,11 +24,11 @@ export async function administer(
   const before = provider.answer;
   // biome-ignore lint/suspicious/noExplicitAny: Each case reads the documented members of its own results.
   const results: any[] = [];
-  provider.answer = (request) => {
+  provider.answer = async (request) => {
     const result = lastToolResult(request);
     if (result !== undefined) results.push(result);
     const step = steps[results.length];
-    return step ? { toolCalls: [step(results)] } : { text: 'That is what I found.' };
+    return step ? { toolCalls: [await step(results)] } : { text: 'That is what I found.' };
   };
   try {
     const { turn, originatingWorkspaceId } = ok(

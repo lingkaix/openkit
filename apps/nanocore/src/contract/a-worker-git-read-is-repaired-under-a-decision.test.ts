@@ -46,10 +46,12 @@ const gitRead = (path: string) => [
   { method: 'GET', path: `${path}/info/refs*` },
   { method: 'POST', path: `${path}/git-upload-pack` },
 ];
-/** The operator allowed another repository, and one more read that no repair may touch. */
+/** The grant also serves the repository of another Workspace, and one more read. No repair may touch them. */
 const OTHER_READ = { method: 'GET', path: '/example/widgets/releases' };
-const BEFORE = [...gitRead('/example/gadgets.git'), OTHER_READ];
-const AFTER = [...gitRead('/example/widgets.git'), OTHER_READ];
+const OTHERS = [...gitRead('/example/gadgets.git'), OTHER_READ];
+/** The rule for this repository does not match the request that Git makes. */
+const BEFORE = [{ method: 'GET', path: '/example/widgets.git/info/refs' }, ...OTHERS];
+const AFTER = [...gitRead('/example/widgets.git'), ...OTHERS];
 const COMMENT = '// Kept by the operator: ask the network team before you change this.';
 
 let provider: ModelProvider;
@@ -213,17 +215,24 @@ const assignment = (over: {
 };
 type Assignment = Parameters<typeof assignment>[0];
 
-/** An administrator changes what the Assistant may repair, through a confirmed change of the Server Policy. */
-async function assign(core: Core, over: Assignment = {}) {
+/** A change of the Server Policy that sets what the Assistant may repair, ready for the administrator to confirm. */
+function proposeAssignment(core: Core, over: Assignment = {}) {
   const statement = assignment(over);
-  const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+  return proposePolicy(core, provider, administrator, (document) => ({
     ...document,
     statements: [
       ...document.statements.filter(({ id }: { id: string }) => id !== statement.id),
       statement,
     ],
   }));
-  expect(ok(await confirm(core, proposal))).toMatchObject({ persisted: true, reload: 'applied' });
+}
+
+/** An administrator changes what the Assistant may repair. */
+async function assign(core: Core, over: Assignment = {}) {
+  expect(ok(await confirm(core, await proposeAssignment(core, over)))).toMatchObject({
+    persisted: true,
+    reload: 'applied',
+  });
 }
 
 /** What the conversation shows about the changes that it prepared, in the order in which they came. */
@@ -247,6 +256,14 @@ const decisions = async (core: Core) =>
   ).permissionDecisions.filter(
     ({ action }: { action: string }) => action === 'administration.configuration.apply'
   );
+
+/** The Audit events that say that a write of this request started. */
+async function startsOf(core: Core, requestId: string) {
+  const { auditEvents } = ok(
+    await core.call('audit.server-list', { limit: 100 }, administrator.session)
+  );
+  return auditEvents.filter(({ summary }: { summary: string }) => summary.includes(requestId));
+}
 
 /** The rules that the next Worker of the Workspace gets for a Git read. */
 async function rulesOfNextWorker(core: Core, host: OutsideHost) {
@@ -305,6 +322,7 @@ describe('a repair of the Git read of a Worker', () => {
     const [, proposal, applied, again] = results;
     expect(applied).toMatchObject({ candidate: proposal.candidate, persisted: true });
     expect(again).toEqual(applied);
+    expect(await startsOf(core, requestId)).toHaveLength(1);
     expect(await shown(core, place)).toEqual([proposal.preview, applied]);
     const { rules } = JSON.parse(
       (await readFile(agentFile(core.dataRoot), 'utf8')).slice(COMMENT.length)
@@ -352,6 +370,83 @@ describe('a repair of the Git read of a Worker', () => {
     await core.stop();
   }, 180_000);
 
+  it.each<[string, string, (core: Core) => Promise<() => Promise<unknown>>]>([
+    [
+      'the Server Policy took the permission back',
+      'configuration_delegation_required',
+      async (core) => {
+        const withdrawal = await proposeAssignment(core, { state: 'inactive' });
+        return async () => ok(await confirm(core, withdrawal));
+      },
+    ],
+    [
+      'the operator changed the Agent',
+      'config_revision_conflict',
+      async (core) => async () => {
+        const file = agentFile(core.dataRoot);
+        await writeFile(file, `${await readFile(file, 'utf8')}// A later note.\n`);
+      },
+    ],
+  ])(
+    'is not applied by the Assistant when, after the proposal, %s',
+    async (_what, code, prepare) => {
+      const { core, host } = await openWorkers(seed);
+      await assign(core);
+      const change = await prepare(core);
+      const failure = await failedTask(core, host);
+      const requestId = randomUUID();
+      let left = '';
+      const { results, ...place } = await administer(core, provider, administrator, [
+        readAgent,
+        repair(failure),
+        async (earlier) => {
+          await change();
+          left = await readFile(agentFile(core.dataRoot), 'utf8');
+          return dispatch(requestId)(earlier);
+        },
+      ]);
+      expect(results[2]).toMatchObject({ code });
+      expect(await readFile(agentFile(core.dataRoot), 'utf8')).toBe(left);
+      expect(await shown(core, place)).toEqual([results[1].preview]);
+      expect(await startsOf(core, requestId)).toEqual([]);
+      await host.disconnect();
+      await core.stop();
+    },
+    180_000
+  );
+
+  it('is not applied when the administrator stops the conversation after the proposal', async () => {
+    const { core, host } = await openWorkers(seed);
+    await assign(core);
+    const failure = await failedTask(core, host);
+    const file = agentFile(core.dataRoot);
+    const before = await readFile(file, 'utf8');
+    const { workspaceId, threadId } = await administer(core, provider, administrator, []);
+    const requestId = randomUUID();
+    const { results } = await administer(
+      core,
+      provider,
+      administrator,
+      [
+        readAgent,
+        repair(failure),
+        async (earlier) => {
+          const { session } = administrator;
+          const { items } = ok(await core.call('thread.items', { workspaceId, threadId }, session));
+          const { turnId } = items.at(-1);
+          ok(await core.call('turn.interrupt', { workspaceId, threadId, turnId }, session));
+          return dispatch(requestId)(earlier);
+        },
+      ],
+      threadId
+    );
+    expect(await readFile(file, 'utf8')).toBe(before);
+    expect(await shown(core, { workspaceId, threadId })).toEqual([results[1].preview]);
+    expect(await startsOf(core, requestId)).toEqual([]);
+    await host.disconnect();
+    await core.stop();
+  }, 180_000);
+
   it('is the only change that the Assistant applies without a person', async () => {
     const { core, host } = await openWorkers(seed);
     await assign(core);
@@ -384,10 +479,12 @@ describe('a repair of the Git read of a Worker', () => {
     const outOfScope = [
       { networkGrantId: 'github-rest-read', rules: AFTER },
       { networkGrantId: GRANT, rules: BEFORE },
-      { networkGrantId: GRANT, rules: [...gitRead('/example/tools.git'), OTHER_READ] },
-      { networkGrantId: GRANT, rules: [...gitRead('/**'), OTHER_READ] },
-      { networkGrantId: GRANT, rules: [get, OTHER_READ] },
-      { networkGrantId: GRANT, rules: [get, post] },
+      { networkGrantId: GRANT, rules: [...gitRead('/example/tools.git'), ...OTHERS] },
+      { networkGrantId: GRANT, rules: [...gitRead('/example/tools.git'), ...AFTER] },
+      { networkGrantId: GRANT, rules: [...gitRead('/**'), ...OTHERS] },
+      { networkGrantId: GRANT, rules: [get, ...OTHERS] },
+      { networkGrantId: GRANT, rules: [get, post, OTHER_READ] },
+      { networkGrantId: GRANT, rules: [get, post, ...gitRead('/example/gadgets.git')] },
       { networkGrantId: GRANT, rules: [...AFTER, { method: 'GET', path: '/example/more' }] },
       {
         networkGrantId: GRANT,

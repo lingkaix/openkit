@@ -107,10 +107,6 @@ async function provenFailure(owner: WorkerGitReadRepairOwner, request: WorkerGit
   };
 }
 
-const isGitReadRule = ({ method, path }: Rule): boolean =>
-  (method === 'GET' && /\/info\/refs\*?$/.test(path)) ||
-  (method === 'POST' && path.endsWith('/git-upload-pack'));
-
 /**
  * Checks one repair against the current file of the Agent and the failure that it names.
  *
@@ -137,14 +133,19 @@ export async function prepareWorkerGitReadRepair(
     grant.port !== Number(repository.port || 443)
   )
     return refuse();
+  const base = repository.pathname;
   const gitRead: readonly Rule[] = [
-    { method: 'GET', path: `${repository.pathname}/info/refs*` },
-    { method: 'POST', path: `${repository.pathname}/git-upload-pack` },
+    { method: 'GET', path: `${base}/info/refs*` },
+    { method: 'POST', path: `${base}/git-upload-pack` },
   ];
-  const unrelated = (list: readonly Rule[]) => list.filter((rule) => !isGitReadRule(rule));
+  /** A rule that the repair replaces. The Git read of every other repository stays, like the rest. */
+  const isOwn = ({ method, path }: Rule): boolean =>
+    (method === 'GET' && (path === `${base}/info/refs*` || path === `${base}/info/refs`)) ||
+    (method === 'POST' && path === `${base}/git-upload-pack`);
+  const besides = (list: readonly Rule[]) => list.filter((rule) => !isOwn(rule));
   if (
-    !isDeepStrictEqual(rules.filter(isGitReadRule), gitRead) ||
-    !isDeepStrictEqual(unrelated(rules), unrelated(grant.rules as readonly Rule[])) ||
+    !isDeepStrictEqual(rules.filter(isOwn), gitRead) ||
+    !isDeepStrictEqual(besides(rules), besides(grant.rules as readonly Rule[])) ||
     isDeepStrictEqual(rules, grant.rules)
   )
     return refuse();

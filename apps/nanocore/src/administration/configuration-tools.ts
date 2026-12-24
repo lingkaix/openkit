@@ -127,7 +127,7 @@ export function createAdministrationConfigurationTools(
     {
       name: 'administration.configuration.propose',
       description:
-        'Publish an immutable registered Provider, Gateway, Policy or finite Worker Git-read candidate. Include the exact failed Turn for a Worker correction. This Tool never writes configuration.',
+        'Publish an immutable registered Provider, Gateway, Policy or finite Worker Git-read candidate. For a Worker correction, include the exact failed Turn and the complete rule list of the grant, with every rule for anything else as it is. This Tool never writes configuration.',
       inputSchema: PROPOSE_INPUT_SCHEMA,
       input: ProposeAdministrationConfigurationRequestSchema,
       execute: async (value) =>

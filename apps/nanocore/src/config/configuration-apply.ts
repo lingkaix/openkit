@@ -365,27 +365,22 @@ async function applyCandidate(
           permissionDecisionId = policyAdmission.decisionId;
         }
 
-        const delegation =
-          running && repair
-            ? await admitDelegatedRepair(services, {
-                ...{ ...running, workspaceId, userId: actor.userId, requestId: request.requestId },
-                candidate: request.candidate,
-                body: repair.body,
-                facts: repair.prepared.facts,
-              })
-            : null;
-        if (delegation) permissionDecisionId = delegation.decisionId;
-
         await requireHome(threadId, turnId);
         const currentPrepared = await prepareConfigurationCandidate(candidateOwner, body);
         if (JSON.stringify(currentPrepared.after) !== JSON.stringify(prepared.after)) {
           fail('configuration_candidate_conflict');
         }
         if (running) {
+          if (!repair) throw delegationRequired();
           const { status } = await getTurnMetadata(coreHistory, running.turnId);
-          await delegation?.requireUnchanged();
-          if (!delegation || status !== 'running' || signal?.aborted)
-            fail('configuration_cancelled');
+          if (status !== 'running' || signal?.aborted) fail('configuration_cancelled');
+          // The last question before the write starts, so the Policy of this moment decides.
+          permissionDecisionId = await admitDelegatedRepair(services, {
+            ...{ ...running, workspaceId, userId: actor.userId, requestId: request.requestId },
+            candidate: request.candidate,
+            body: repair.body,
+            facts: repair.prepared.facts,
+          });
         }
 
         const { startAuditEventId } = await recordConfigApplyStartOffMain(dataRoot, {

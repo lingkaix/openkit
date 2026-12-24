@@ -90,9 +90,9 @@ const assignmentsFor = ({ statements }: PolicyDocumentV1, { facts, userId }: Del
 
 /**
  * Decides whether the Policy of this moment lets the Assistant apply the repair, and records the
- * decision in both cases.
+ * decision in both cases. The caller starts the write directly after it.
  *
- * @returns The ID of the decision, and the check to repeat directly before the write.
+ * @returns The ID of the decision.
  */
 export async function admitDelegatedRepair(services: Services, repair: DelegatedRepair) {
   const { body, candidate, facts, requestId, threadId, turnId, userId } = repair;
@@ -134,16 +134,5 @@ export async function admitDelegatedRepair(services: Services, repair: Delegated
     now,
   });
   if (decision.effect !== 'allow') throw delegationRequired();
-  return {
-    decisionId,
-    /** Refuses when the configuration or what the Policy says about this repair has changed since. */
-    requireUnchanged: async (): Promise<void> => {
-      const current = await evaluate(services, repair);
-      if (
-        current.snapshot.contentHash !== snapshot.contentHash ||
-        current.decision.effect !== 'allow'
-      )
-        throw delegationRequired();
-    },
-  };
+  return decisionId;
 }
