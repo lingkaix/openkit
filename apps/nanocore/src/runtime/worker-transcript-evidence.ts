@@ -19,6 +19,7 @@ import {
   evidenceBundleFromRow,
   recordEvidenceBundleInTx,
 } from '../storage/evidence-bundle-records.js';
+import { deriveWorkerCheckpointStage } from '../storage/worker-checkpoint-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type AgentEnvironmentPackageSnapshotReadRecord,
@@ -402,7 +403,6 @@ interface CheckpointFacts {
   readonly request_input_hash: string;
   readonly worker_session_id: string | null;
   readonly context_digest: string | null;
-  readonly stop_reason: string | null;
 }
 
 const TAKEN_CONTEXT = /^ctxpkg_sha256_[a-f0-9]{64}$/;
@@ -470,12 +470,13 @@ export function recordWorkerRunEvidence(
   input: WorkerRunEvidence
 ): void {
   if (writer.owner.kind !== 'workspace') return;
-  const turn = readTurnRow(writer.tx, writer.owner, turnId)?.turn;
-  if (!turn) return;
+  const row = readTurnRow(writer.tx, writer.owner, turnId);
+  if (!row) return;
+  const turn = row.turn;
   const { workspaceId } = writer.owner;
   const checkpoint = writer.tx.get<CheckpointFacts>(
     `SELECT checkpoint_id, goal_id, task_id, request_input_hash, worker_session_id,
-            context_digest, stop_reason
+            context_digest
        FROM worker_turn_checkpoints
       WHERE workspace_id = ? AND turn_id = ?`,
     workspaceId,
@@ -489,15 +490,6 @@ export function recordWorkerRunEvidence(
       ? checkpoint.context_digest
       : null;
   const packageId = input.packageSnapshotId;
-  const placed =
-    packageId !== null &&
-    writer.tx.get<{ readonly placed: number }>(
-      `SELECT 1 AS placed FROM workspace_materialization_records
-        WHERE workspace_id = ? AND package_snapshot_id = ?
-        LIMIT 1`,
-      workspaceId,
-      packageId
-    ) !== undefined;
   const shared = {
     workspaceId,
     threadId: turn.threadId,
@@ -520,7 +512,11 @@ export function recordWorkerRunEvidence(
       sandboxSummary: null,
       controlSummary: null,
       outcome: evidenceOutcome(input.outcome),
-      stopReason: named(checkpoint.stop_reason),
+      // The checkpoint column is empty. The ended Turn says why it stopped.
+      stopReason: deriveWorkerCheckpointStage(
+        { worker_session_id: checkpoint.worker_session_id },
+        row
+      ).stopReason,
       contentDigests: [digest],
     });
   }
@@ -537,7 +533,9 @@ export function recordWorkerRunEvidence(
       stopReason: null,
       contentDigests: [taken],
     });
-  } else if (packageId !== null && placed) {
+  } else if (packageId !== null) {
+    // The ending names a package only after that package was placed. The materialization row is
+    // written later, once the Worker has started, so it cannot be the proof for this end.
     const summary =
       'An input was placed in the Sandbox. Nothing shows that the Worker started with it.';
     listRunFact(shared, {

@@ -2028,6 +2028,8 @@ export function createWorkerTurnRunner(deps: {
       | 'cleaned' = 'none';
 
     let sandboxCreateAdmitted = false;
+    /** True only after the Host proved this Sandbox was created, so the ending may name its package. */
+    let sandboxPlaced = false;
     let sessionOpened = false;
     let participantJoined = false;
     let turnStartDispatched = false;
@@ -2204,6 +2206,7 @@ export function createWorkerTurnRunner(deps: {
             409
           );
         }
+        sandboxPlaced = true;
 
         await activateWorkerStorageAttachment(
           { dataRoot },
@@ -3377,6 +3380,7 @@ export function createWorkerTurnRunner(deps: {
         ...(finalItems.length > 0 ? { items: finalItems } : {}),
         ...(transcriptCheck ? { transcript: transcriptCheck } : {}),
         ...(sandboxReleased ? { sandboxReleased: true } : {}),
+        ...(sandboxPlaced ? { packageSnapshotId, launchId } : {}),
         requestId: start.requestId,
       });
     }
@@ -3865,6 +3869,9 @@ export function createWorkerTurnRunner(deps: {
                   code: 'core_restarted_before_launch',
                   message: 'Core restarted before the Worker started. Send the request again.',
                 },
+                ...(attempt.launchId && attempt.inputRef
+                  ? { launchId: attempt.launchId, packageSnapshotId: attempt.inputRef }
+                  : {}),
               });
             } else if (launched) {
               // Core restarted while a Worker was running: outcome is unknown, project as interrupted (A3 / T11-T13)!

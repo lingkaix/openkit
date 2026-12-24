@@ -98,6 +98,7 @@ it('lists the Sandbox, the checkpoint and the teardown of an ordinary Worker Tur
       expect.objectContaining({
         phase: 'checkpoint',
         outcome: 'succeeded',
+        stopReason: 'completed',
         summary: 'The checkpoint of this Worker Turn.',
       }),
       expect.objectContaining({
@@ -148,7 +149,48 @@ it('does not list a teardown while the Sandbox is still held for its files', asy
   expect(
     runtime.find((record: { readonly phase: string }) => record.phase === 'teardown')
   ).toBeUndefined();
+  expect(
+    runtime.find((record: { readonly phase: string }) => record.phase === 'checkpoint')
+  ).toMatchObject({ outcome: 'failed', stopReason: 'error' });
 
   await host.disconnect();
   await core.kill();
+}, 120_000);
+
+it('lists the package of a Worker that did not start, and why the Turn stopped', async () => {
+  const { workspaceId, owner } = seed.team;
+  const { core, host } = await openWorkers(seed);
+  host.answer = (command) =>
+    command.operation === 'session.open'
+      ? { body: { reasonCode: 'dependency_failed' }, disposition: 'refused' }
+      : undefined;
+  const task = await startTask(core, workspaceId, owner, undefined, 'This Worker does not start.');
+  expect(await endOfTask(core, host, task, owner)).toMatchObject({
+    status: 'failed',
+    error: { code: 'harness_session_open_failed' },
+  });
+
+  const { runtime } = await listsOf(core, task.turnId);
+  const ofPhase = (phase: string) =>
+    runtime.filter((record: { readonly phase: string }) => record.phase === phase);
+  expect(ofPhase('transcript-collection')).toHaveLength(0);
+  expect(ofPhase('sandbox-create')).toEqual([
+    expect.objectContaining({
+      phase: 'sandbox-create',
+      outcome: 'succeeded',
+      summary: 'An input was placed in the Sandbox. Nothing shows that the Worker started with it.',
+    }),
+  ]);
+  expect(ofPhase('checkpoint')).toEqual([
+    expect.objectContaining({
+      phase: 'checkpoint',
+      outcome: 'failed',
+      stopReason: 'error',
+      summary: 'The checkpoint of this Worker Turn.',
+    }),
+  ]);
+  expect(ofPhase('teardown')).toHaveLength(1);
+
+  await host.disconnect();
+  await core.stop();
 }, 120_000);

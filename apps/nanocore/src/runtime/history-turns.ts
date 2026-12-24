@@ -84,6 +84,10 @@ export interface TurnEnding {
   readonly transcript?: WorkerTranscriptCheck | undefined;
   /** Present only when the Host proved that the Sandbox of this Turn is gone. */
   readonly sandboxReleased?: boolean | undefined;
+  /** The package placed for this Worker, when one was placed. */
+  readonly packageSnapshotId?: string | undefined;
+  /** The launch of that package. */
+  readonly launchId?: string | undefined;
 }
 
 export function isEndedTurn(state: TurnState): boolean {
@@ -450,8 +454,8 @@ export function endTurn(
   );
   if (ending.transcript) recordTranscriptCheck(writer, turnId, ending.transcript);
   recordWorkerRunEvidence(writer, turnId, {
-    packageSnapshotId: ending.transcript?.packageSnapshotId ?? null,
-    launchId: ending.transcript?.launchId ?? null,
+    packageSnapshotId: ending.packageSnapshotId ?? ending.transcript?.packageSnapshotId ?? null,
+    launchId: ending.launchId ?? ending.transcript?.launchId ?? null,
     sandboxReleased: ending.sandboxReleased === true,
     outcome,
   });

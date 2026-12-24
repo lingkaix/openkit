@@ -4,6 +4,7 @@ import {
   ActorRefSchema,
   type Item,
   ItemSchema,
+  LaunchIdSchema,
   ReasoningEffortSchema,
   readRetainedV1,
   type Thread,
@@ -247,6 +248,8 @@ const ENDING_FIELDS = [
   'items',
   'transcript',
   'sandboxReleased',
+  'packageSnapshotId',
+  'launchId',
 ] as const satisfies readonly (keyof TurnEnding)[];
 
 function text(payload: unknown, field: string): string {
@@ -717,6 +720,10 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       }
       if (ending.sandboxReleased !== undefined && typeof ending.sandboxReleased !== 'boolean') {
         refuse('invalid_request', 'sandbox-released');
+      }
+      if (ending.packageSnapshotId !== undefined) text(ending, 'packageSnapshotId');
+      if (ending.launchId !== undefined && !LaunchIdSchema.safeParse(ending.launchId).success) {
+        refuse('invalid_request', 'launch');
       }
       // What is unfinished goes through `recordTurn`; the ending seals it with an unknown outcome.
       if (ending.items?.some((item) => item.status === 'in_progress')) {
