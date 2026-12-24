@@ -366,6 +366,8 @@ async function fixture(
   };
   const harness = harnessFor(root, integration, nativeTarget, options);
   const close = async () => {
+    // A case that blocked the stop gives it back, so the adapter ends its Host itself and close waits for that.
+    for (const child of children) child.kill = child.realKill;
     for (const binding of harness.bindings) await binding.close().catch(() => undefined);
     for (const child of children.splice(0)) {
       child.realKill('SIGKILL');
@@ -862,17 +864,20 @@ describe('Pi real Integration lifecycle', () => {
           observeChannel: (value) => {
             channel = value;
           },
-          requestTimeoutMs: 1000,
+          // Long enough for the first Turn on a busy machine; the silent interrupt waits for all of it.
+          requestTimeoutMs: 5000,
         }
       );
       cleanup.push(f.close);
-      await f.open('launch_00000000-0000-7f03-8682-76a52604a84a');
-      await f.run(
+      const opened = await f.open('launch_00000000-0000-7f03-8682-76a52604a84a');
+      expect(opened, JSON.stringify(opened)).toMatchObject({ disposition: 'succeeded' });
+      const established = await f.run(
         'tu_00000000-0000-7e49-8268-e35715b55d0c',
         0,
         'launch_00000000-0000-7f03-8682-76a52604a84a',
         ['openkit-work']
       );
+      expect(established, JSON.stringify(established)).toMatchObject({ disposition: 'succeeded' });
       await vi.waitFor(() => expect(f.finalStatuses).toHaveLength(1), { timeout: 20000 });
       await waitIdle(f);
       f.capability.holdToolCall = true;
