@@ -3319,9 +3319,6 @@ describe('createCoreClient', () => {
           turnId: 'tu_00000000-0000-721e-b9c7-66142de81c58',
         },
       },
-      'POST /api/app/operations/scheduler.retry': {
-        body: { retried: true },
-      },
       'POST /api/app/operations/scheduler.cancel': {
         body: { cancelled: true },
       },
@@ -3764,14 +3761,6 @@ describe('createCoreClient', () => {
         ?.headers['x-openkit-request-id']
     ).toBe('req_worker_retry');
     await expect(
-      client.operations['scheduler.retry']({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        queueEntryId: 'queue_denied',
-      })
-    ).resolves.toEqual({
-      retried: true,
-    });
-    await expect(
       client.operations['scheduler.cancel']({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         queueEntryId: 'queue_queued',
@@ -3830,7 +3819,6 @@ describe('createCoreClient', () => {
       'POST /api/app/operations/attention.list',
       'POST /api/app/operations/recovery.worker-list',
       'POST /api/app/operations/recovery.checkpoint-retry',
-      'POST /api/app/operations/scheduler.retry',
       'POST /api/app/operations/scheduler.cancel',
       'POST /api/app/operations/scheduler.list',
     ]);
@@ -3847,18 +3835,14 @@ describe('createCoreClient', () => {
       referenceId: 'vault_00000000-0000-7f9a-ae09-1112bc878c49',
       materialBase64: Buffer.from('ws_00000000-0000-7610-8fe3-da032db53ed3').toString('base64'),
     });
-    expect(requests.at(-6)?.body).toEqual({
+    expect(requests.at(-5)?.body).toEqual({
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     });
-    expect(requests.at(-5)?.body).toEqual({});
-    expect(requests.at(-4)?.body).toEqual({
+    expect(requests.at(-4)?.body).toEqual({});
+    expect(requests.at(-3)?.body).toEqual({
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       turnId: 'tu_00000000-0000-721e-b9c7-66142de81c58',
-    });
-    expect(requests.at(-3)?.body).toEqual({
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      queueEntryId: 'queue_denied',
     });
     expect(requests.at(-2)?.body).toEqual({
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',

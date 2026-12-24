@@ -225,16 +225,6 @@ export interface DenySchedulerAdmissionEntryInput {
   readonly denialReason: SchedulerAdmissionDenialReason;
 }
 
-/** Input used to retry one denied scheduler admission entry. */
-export interface RetryDeniedSchedulerAdmissionEntryInput {
-  /** How many Turns wait in Execution. */
-  readonly othersWaiting: number;
-  /** Queue entry to retry. */
-  readonly queueEntryId: string;
-  /** Workspace that owns the scheduler admission. */
-  readonly workspaceId: string;
-}
-
 /** Input used to cancel one human-actionable scheduler admission entry. */
 export interface CancelSchedulerAdmissionEntryInput {
   /** Queue entry to cancel. */

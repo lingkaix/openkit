@@ -966,7 +966,6 @@ export function createExecutionModule(
       ...createSchedulerAdmissionOperationImplementations({
         dataRoot,
         runtimeConfig,
-        whileAdmitting: turnRunner.turnExecution.whileAdmitting,
       }),
       ...createRecoveryOperationImplementations({
         dataRoot,

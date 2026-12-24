@@ -1284,21 +1284,6 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'scheduler',
     },
   },
-  'scheduler.retry': {
-    binding: 'json',
-    scope: {
-      kind: 'body-workspace',
-      field: 'workspaceId',
-    },
-    mutating: true,
-    policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'scheduler',
-      group: 'scheduler',
-    },
-  },
   'scheduler.cancel': {
     binding: 'json',
     scope: {

@@ -15,7 +15,6 @@ import {
   type ListSchedulerAdmissionEntriesForWorkspaceInput,
   mapSchedulerAdmissionEntryRow,
   parseSchedulerWorkerStorageChoice,
-  type RetryDeniedSchedulerAdmissionEntryInput,
   type SchedulerAdmissionEntryRow,
   SchedulerCredentialRefSchema,
   schedulerAdmissionInputHash,
@@ -495,70 +494,6 @@ export const schedulerStorageOperations = defineOwnerStorageOperations('Executio
     },
   },
 
-  retry: {
-    kind: 'write',
-    op: 'execution.scheduler-admission.retry',
-    families: ['core'],
-    validateInput: (payload: unknown): RetryDeniedSchedulerAdmissionEntryInput => {
-      const obj = assertObject(payload, 'execution.scheduler-admission.retry');
-      return {
-        queueEntryId: assertNonEmptyString(obj.queueEntryId, 'queueEntryId'),
-        workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
-        othersWaiting: z.number().int().nonnegative().parse(obj.othersWaiting),
-      };
-    },
-    bindSubject: () => 'core',
-    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
-      allowed: true,
-      grant: CORE_CALLER,
-    }),
-    validateOutput: (value: unknown): CoreSchedulerQueueEntry => value as CoreSchedulerQueueEntry,
-    answer: {
-      requested: (_ctx, p: RetryDeniedSchedulerAdmissionEntryInput) => p.queueEntryId,
-      key: (entry: CoreSchedulerQueueEntry) => entry.queueEntryId,
-    },
-    receipt: { mode: 'none' },
-    handler: (ctx, p: RetryDeniedSchedulerAdmissionEntryInput): CoreSchedulerQueueEntry => {
-      const entry = readEntryByIdInTx(ctx.readTx, p.queueEntryId, p.workspaceId);
-      if (!entry) {
-        throw new StorageOperationRefusalError('scheduler_admission_not_found', {
-          owner: 'Execution',
-          check: 'retry-present',
-          stage: 'execute',
-        });
-      }
-      if (entry.status !== 'denied') {
-        throw new StorageOperationRefusalError('scheduler_admission_conflict', {
-          owner: 'Execution',
-          check: 'retry-status',
-          stage: 'execute',
-        });
-      }
-      if (isWaitingFull(ctx.readTx, p.othersWaiting)) {
-        throw new StorageOperationRefusalError('scheduler_queue_full', {
-          owner: 'Execution',
-          check: 'retry-queue-bound',
-          stage: 'execute',
-        });
-      }
-      const updated = ctx.tx.run(
-        `UPDATE scheduler_admission_entries
-         SET status = 'queued', denial_reason = NULL
-         WHERE queue_entry_id = ? AND workspace_id = ? AND status = 'denied'`,
-        p.queueEntryId,
-        p.workspaceId
-      );
-      if (updated.changes !== 1) {
-        throw new StorageOperationRefusalError('scheduler_admission_conflict', {
-          owner: 'Execution',
-          check: 'retry-update',
-          stage: 'execute',
-        });
-      }
-      return readEntryByIdInTx(ctx.readTx, p.queueEntryId, p.workspaceId)!;
-    },
-  },
-
   cancel: {
     kind: 'write',
     op: 'execution.scheduler-admission.cancel',
@@ -745,19 +680,6 @@ export async function enqueueSchedulerAdmissionOffMain(
     coreTarget(dataRoot),
     schedulerStorageOps.enqueue,
     { caller, input: rest, othersWaiting, timestamp: now?.() ?? new Date().toISOString() }
-  );
-  return value;
-}
-
-/** Requeues one denied scheduler admission entry off-Main inside the storage worker. */
-export async function retryDeniedSchedulerAdmissionOffMain(
-  dataRoot: string,
-  input: RetryDeniedSchedulerAdmissionEntryInput
-): Promise<CoreSchedulerQueueEntry> {
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    coreTarget(dataRoot),
-    schedulerStorageOps.retry,
-    input
   );
   return value;
 }

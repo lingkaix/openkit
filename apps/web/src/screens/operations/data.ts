@@ -109,16 +109,14 @@ export function workerActionMessage(error: unknown): string {
  * Maps a scheduler mutation failure to public action copy.
  *
  * @param error Unknown mutation failure.
- * @param action Retry or cancel that produced the failure.
+ * @param action Cancel that produced the failure.
  * @returns Safe message with no private server text.
  */
-export function schedulerActionMessage(error: unknown, action: 'retry' | 'cancel'): string {
+export function schedulerActionMessage(error: unknown, action: 'cancel'): string {
   if (error instanceof ApiCallError && error.code === 'workspace_access_denied') {
     return 'Access denied.';
   }
-  return action === 'retry'
-    ? "Couldn't retry scheduler admission."
-    : "Couldn't cancel scheduler admission.";
+  return "Couldn't cancel scheduler admission.";
 }
 
 /**
@@ -301,19 +299,6 @@ export function useRetryInterruptedWorker() {
         turnId: input.turnId,
         requestId: input.requestId,
       }),
-    retry: false,
-  });
-}
-
-/**
- * Requeues one denied scheduler admission through `client.operations['scheduler.retry']`.
- *
- * @returns Mutation over the typed client; settlement stays with the admissions read.
- */
-export function useRetrySchedulerAdmission() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: (input: SchedulerAdmissionTarget) => client.operations['scheduler.retry'](input),
     retry: false,
   });
 }

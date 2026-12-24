@@ -3,7 +3,6 @@ import {
   CancelSchedulerAdmissionResponseSchema,
   ConversationNavigationResponseSchema,
   InterruptedWorkerStateSchema,
-  RetrySchedulerAdmissionResponseSchema,
   SchedulerAdmissionReadModelSchema,
   ThreadDashboardResponseSchema,
   ThreadTimelineResponseSchema,
@@ -202,13 +201,6 @@ const QUEUED_ADMISSION = SchedulerAdmissionReadModelSchema.parse({
   queuePosition: 1,
 });
 
-const RETRIED_ADMISSION = SchedulerAdmissionReadModelSchema.parse({
-  ...DENIED_ADMISSION,
-  status: 'queued',
-  denialReason: null,
-  queuePosition: 2,
-});
-
 const WORKSPACE_B_QUEUED = SchedulerAdmissionReadModelSchema.parse({
   ...QUEUED_ADMISSION,
   queueEntryId: 'q_ws2',
@@ -228,13 +220,6 @@ const WORKSPACE_B_DENIED = SchedulerAdmissionReadModelSchema.parse({
   threadId: 'th_00000000-0000-778d-ac17-29db6cffa106',
   turnId: 'tu_00000000-0000-7941-8880-3fb2155f3604',
   requestedAgentId: 'agent_ops',
-});
-
-const WORKSPACE_B_DENIED_RETRIED = SchedulerAdmissionReadModelSchema.parse({
-  ...WORKSPACE_B_DENIED,
-  status: 'queued',
-  denialReason: null,
-  queuePosition: 4,
 });
 
 const SEARCH_THREAD = {
@@ -415,7 +400,6 @@ const WORKER_RETRY_MUTATION = RetryInterruptedWorkerCheckpointResponseSchema.par
   outcome: 'released_for_retry',
   turnId: 'tu_00000000-0000-7ed9-a8f0-4a8199ac8989',
 });
-const SCHEDULER_RETRY_MUTATION = RetrySchedulerAdmissionResponseSchema.parse({ retried: true });
 const SCHEDULER_CANCEL_MUTATION = CancelSchedulerAdmissionResponseSchema.parse({ cancelled: true });
 
 const ALL_WORKERS = [INTERRUPTED_WORKER, INSPECT_WORKER, WORKSPACE_B_WORKER];
@@ -465,7 +449,6 @@ function makeClient(app: AppOverrides = {}, core: CoreOverrides = {}): CoreClien
         .mockImplementation(({ workspaceId }: { workspaceId: string }) =>
           Promise.resolve({ items: schedulerItemsFor(workspaceId) })
         ),
-      'scheduler.retry': vi.fn().mockResolvedValue(SCHEDULER_RETRY_MUTATION),
       'scheduler.cancel': vi.fn().mockResolvedValue(SCHEDULER_CANCEL_MUTATION),
       'thread.list': vi.fn().mockResolvedValue({ items: [] }),
       'workspace.dashboard': vi.fn().mockResolvedValue({ activeWork: [] }),
@@ -549,6 +532,13 @@ function rowFor(region: HTMLElement, label: string) {
   return row;
 }
 
+/** The first scheduler cancel control; every admission row owns one, so cross-checks use the first. */
+function firstSchedulerCancel(scheduler: HTMLElement) {
+  const buttons = within(scheduler).getAllByRole('button', { name: 'Cancel' });
+  if (buttons.length === 0) throw new Error('missing scheduler cancel button');
+  return buttons[0] as HTMLElement;
+}
+
 /** Treats a missing control and a disabled control as equally unusable. */
 function expectActionUnavailable(scope: HTMLElement, name: string | RegExp) {
   for (const button of within(scope).queryAllByRole('button', { name })) {
@@ -574,7 +564,6 @@ function workerActionButton(scope: HTMLElement) {
 /** Worker mutation is absent or disabled, including generic Retry copy. */
 function expectWorkerActionUnavailable(scope: HTMLElement) {
   expectActionUnavailable(scope, WORKER_RELEASE_ACTION);
-  expectActionUnavailable(scope, 'Retry');
 }
 
 /** Captures the stable request identity from one interrupted-worker retry. */
@@ -768,10 +757,8 @@ describe('Recovery and search', () => {
       expect.soft(within(workers).queryByText(INSPECT_WORKER.contextDigest as string)).toBeNull();
       expect.soft(within(scheduler).queryByText(DENIED_ADMISSION.requestedAgentId)).toBeNull();
       expectWorkerActionUnavailable(workers);
-      expectActionUnavailable(scheduler, 'Retry');
       expectActionUnavailable(scheduler, 'Cancel');
       expect(client.operations['recovery.checkpoint-retry']).not.toHaveBeenCalled();
-      expect(client.operations['scheduler.retry']).not.toHaveBeenCalled();
       expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
     }
   );
@@ -817,7 +804,6 @@ describe('Recovery and search', () => {
     await toggleInspect(user, rowFor(workers, INSPECT_WORKER.diagnosticsSummary));
     expectInspectExpanded(rowFor(workers, INSPECT_WORKER.diagnosticsSummary));
     expectWorkerActionUnavailable(workers);
-    expectActionUnavailable(scheduler, 'Retry');
     expectActionUnavailable(scheduler, 'Cancel');
     await user.click(within(workerAlert).getByRole('button', { name: 'Try again' }));
     await user.click(within(schedulerAlert).getByRole('button', { name: 'Try again' }));
@@ -826,7 +812,6 @@ describe('Recovery and search', () => {
       expect(admissionsRead).toHaveBeenCalledTimes(3);
     });
     expectWorkerActionUnavailable(workers);
-    expectActionUnavailable(scheduler, 'Retry');
     expectActionUnavailable(scheduler, 'Cancel');
     await act(async () => {
       retryWorkers.resolve({ items: ALL_WORKERS });
@@ -834,9 +819,8 @@ describe('Recovery and search', () => {
       await Promise.all([retryWorkers.promise, retryAdmissions.promise]);
     });
     await waitFor(() => expect(workerActionButton(workers)).toBeEnabled());
-    expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled();
+    expect(firstSchedulerCancel(scheduler)).toBeEnabled();
     expect(client.operations['recovery.checkpoint-retry']).not.toHaveBeenCalled();
-    expect(client.operations['scheduler.retry']).not.toHaveBeenCalled();
     expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
   });
 
@@ -966,7 +950,6 @@ describe('Recovery and search', () => {
     expectWorkerActionUnavailable(workers);
     expectActionUnavailable(scheduler, 'Cancel');
     expect(client.operations['recovery.checkpoint-retry']).not.toHaveBeenCalled();
-    expect(client.operations['scheduler.retry']).not.toHaveBeenCalled();
     expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
   });
 
@@ -1089,7 +1072,6 @@ describe('Recovery and search', () => {
       await toggleInspect(user, rowFor(workers, INSPECT_WORKER.diagnosticsSummary));
       expectInspectExpanded(rowFor(workers, INSPECT_WORKER.diagnosticsSummary));
       expectWorkerActionUnavailable(workers);
-      expectActionUnavailable(scheduler, 'Retry');
       expectActionUnavailable(scheduler, 'Cancel');
       act(() => onlineManager.setOnline(true));
       await waitFor(() => {
@@ -1104,9 +1086,8 @@ describe('Recovery and search', () => {
         await Promise.all([workersReread.promise, admissionsReread.promise]);
       });
       await waitFor(() => expect(workerActionButton(workers)).toBeEnabled());
-      expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled();
+      expect(firstSchedulerCancel(scheduler)).toBeEnabled();
       expect(client.operations['recovery.checkpoint-retry']).not.toHaveBeenCalled();
-      expect(client.operations['scheduler.retry']).not.toHaveBeenCalled();
       expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
     } finally {
       act(() => onlineManager.setOnline(true));
@@ -1134,7 +1115,7 @@ describe('Recovery and search', () => {
       const client = makeClient(
         subject === 'worker'
           ? { 'recovery.worker-list': read, 'recovery.checkpoint-retry': mutation }
-          : { 'scheduler.list': read, 'scheduler.retry': mutation }
+          : { 'scheduler.list': read, 'scheduler.cancel': mutation }
       );
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false, staleTime: 5_000 } },
@@ -1151,7 +1132,7 @@ describe('Recovery and search', () => {
         await waitFor(() => expect(workerActionButton(region)).toBeEnabled());
         await user.click(workerActionButton(region));
       } else {
-        await user.click(within(region).getByRole('button', { name: 'Retry' }));
+        await user.click(within(region).getByRole('button', { name: 'Cancel' }));
       }
       await waitFor(() => expect(mutation).toHaveBeenCalledTimes(1));
       const originalCommand = mutation.mock.calls[0]?.[0];
@@ -1184,13 +1165,10 @@ describe('Recovery and search', () => {
         expectWorkerActionUnavailable(region);
         await user.click(workerActionButton(region));
       } else {
-        expectActionUnavailable(region, 'Retry');
         expectActionUnavailable(region, 'Cancel');
-        await user.click(within(region).getByRole('button', { name: 'Retry' }));
         await user.click(within(region).getByRole('button', { name: 'Cancel' }));
       }
       expect(mutation.mock.calls).toEqual([[originalCommand]]);
-      expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
       await act(async () => {
         await queryClient.refetchQueries({ queryKey, exact: true });
       });
@@ -1198,7 +1176,7 @@ describe('Recovery and search', () => {
       await user.click(within(secondReadError).getByRole('button', { name: 'Try again' }));
       await waitFor(() => expect(read).toHaveBeenCalledTimes(5));
       await act(async () => {
-        command.resolve(subject === 'worker' ? WORKER_RETRY_SUCCESS : SCHEDULER_RETRY_MUTATION);
+        command.resolve(subject === 'worker' ? WORKER_RETRY_SUCCESS : SCHEDULER_CANCEL_MUTATION);
         await command.promise;
       });
       await waitFor(() => expect(read).toHaveBeenCalledTimes(6));
@@ -1209,7 +1187,6 @@ describe('Recovery and search', () => {
       expect(mutation.mock.calls).toEqual([[originalCommand]]);
       if (subject === 'worker') expectWorkerActionUnavailable(region);
       else {
-        expectActionUnavailable(region, 'Retry');
         expectActionUnavailable(region, 'Cancel');
       }
       await act(async () => {
@@ -1220,7 +1197,7 @@ describe('Recovery and search', () => {
         await waitFor(() => expect(workerActionButton(region)).toBeEnabled());
       else
         await waitFor(() =>
-          expect(within(region).getByRole('button', { name: 'Retry' })).toBeEnabled()
+          expect(within(region).getByRole('button', { name: 'Cancel' })).toBeEnabled()
         );
       expect(mutation.mock.calls).toEqual([[originalCommand]]);
     }
@@ -1310,7 +1287,6 @@ describe('Recovery and search', () => {
       ).toBeEnabled()
     );
     expect(client.operations['recovery.checkpoint-retry']).not.toHaveBeenCalled();
-    expect(client.operations['scheduler.retry']).not.toHaveBeenCalled();
     expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
   });
 
@@ -1351,7 +1327,7 @@ describe('Recovery and search', () => {
     const scheduler = screen.getByRole('region', { name: 'Scheduler admissions' });
     expect(within(scheduler).getByText('Denied', { exact: true })).toBeInTheDocument();
     expect(within(scheduler).getByText('Queued', { exact: true })).toBeInTheDocument();
-    expect(within(scheduler).getAllByRole('button', { name: 'Retry' })).toHaveLength(1);
+    expect(within(scheduler).queryByRole('button', { name: 'Retry' })).toBeNull();
     expect(within(scheduler).getAllByRole('button', { name: 'Cancel' })).toHaveLength(2);
     expect(within(scheduler).queryByText('agent_ops', { exact: true })).not.toBeInTheDocument();
 
@@ -1403,7 +1379,7 @@ describe('Recovery and search', () => {
     const workers = await screen.findByRole('region', { name: 'Interrupted workers' });
     const scheduler = await screen.findByRole('region', { name: 'Scheduler admissions' });
     await waitFor(() => expect(workerActionButton(workers)).toBeEnabled());
-    expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled();
+    expect(firstSchedulerCancel(scheduler)).toBeEnabled();
 
     await user.click(screen.getByRole('button', { name: 'Needs you' }));
     expect(await screen.findByRole('heading', { level: 1, name: 'Needs you' })).toBeInTheDocument();
@@ -1415,7 +1391,6 @@ describe('Recovery and search', () => {
     });
 
     expectWorkerActionUnavailable(screen.getByRole('region', { name: 'Interrupted workers' }));
-    expectActionUnavailable(screen.getByRole('region', { name: 'Scheduler admissions' }), 'Retry');
     expectActionUnavailable(screen.getByRole('region', { name: 'Scheduler admissions' }), 'Cancel');
 
     await act(async () => {
@@ -1433,10 +1408,8 @@ describe('Recovery and search', () => {
       /couldn't load scheduler admissions/i
     );
     expectWorkerActionUnavailable(remountedWorkers);
-    expectActionUnavailable(remountedScheduler, 'Retry');
     expectActionUnavailable(remountedScheduler, 'Cancel');
     expect(client.operations['recovery.checkpoint-retry']).not.toHaveBeenCalled();
-    expect(client.operations['scheduler.retry']).not.toHaveBeenCalled();
     expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
     poisonDom();
   });
@@ -1461,16 +1434,12 @@ describe('Recovery and search', () => {
     renderApp('/recovery', client);
 
     const scheduler = await screen.findByRole('region', { name: 'Scheduler admissions' });
-    await waitFor(() =>
-      expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled()
-    );
+    await waitFor(() => expect(firstSchedulerCancel(scheduler)).toBeEnabled());
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
     await waitFor(() =>
       expect(within(scheduler).getByText('agent_ops', { exact: true })).toBeInTheDocument()
     );
-    await waitFor(() =>
-      expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled()
-    );
+    await waitFor(() => expect(firstSchedulerCancel(scheduler)).toBeEnabled());
 
     await user.click(screen.getByRole('button', { name: 'Needs you' }));
     expect(await screen.findByRole('heading', { level: 1, name: 'Needs you' })).toBeInTheDocument();
@@ -1480,7 +1449,7 @@ describe('Recovery and search', () => {
     await waitFor(() => expect(workspaceAReads).toBeGreaterThan(1));
     const remountedScheduler = screen.getByRole('region', { name: 'Scheduler admissions' });
     await waitFor(() =>
-      expect(within(remountedScheduler).getByRole('button', { name: 'Retry' })).toBeEnabled()
+      expect(within(remountedScheduler).getByRole('button', { name: 'Cancel' })).toBeEnabled()
     );
 
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
@@ -1488,7 +1457,6 @@ describe('Recovery and search', () => {
     await waitFor(() =>
       expect(within(remountedScheduler).getByText('agent_ops', { exact: true })).toBeInTheDocument()
     );
-    expectActionUnavailable(remountedScheduler, 'Retry');
     expectActionUnavailable(remountedScheduler, 'Cancel');
 
     await act(async () => {
@@ -1498,9 +1466,7 @@ describe('Recovery and search', () => {
     expect(await within(remountedScheduler).findByRole('alert')).toHaveTextContent(
       /couldn't load scheduler admissions/i
     );
-    expectActionUnavailable(remountedScheduler, 'Retry');
     expectActionUnavailable(remountedScheduler, 'Cancel');
-    expect(client.operations['scheduler.retry']).not.toHaveBeenCalled();
     expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
     poisonDom();
   });
@@ -1527,7 +1493,7 @@ describe('Recovery and search', () => {
     const scheduler = screen.getByRole('region', { name: 'Scheduler admissions' });
     expect(within(scheduler).getByText('Denied', { exact: true })).toBeInTheDocument();
     expect(within(scheduler).queryByText('agent_ops', { exact: true })).toBeNull();
-    expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled();
+    expect(firstSchedulerCancel(scheduler)).toBeEnabled();
 
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
 
@@ -1544,13 +1510,11 @@ describe('Recovery and search', () => {
     expect(within(workers).queryByText(INTERRUPTED_WORKER.diagnosticsSummary)).toBeNull();
     expect(within(workers).queryByText(INSPECT_WORKER.diagnosticsSummary)).toBeNull();
     expect(within(scheduler).queryByText('agent_ops', { exact: true })).toBeNull();
-    expectActionUnavailable(scheduler, 'Retry');
     expectActionUnavailable(scheduler, 'Cancel');
-    const staleRetry = within(scheduler).queryByRole('button', { name: 'Retry' });
-    if (staleRetry) {
-      await user.click(staleRetry);
+    const staleCancel = within(scheduler).queryByRole('button', { name: 'Cancel' });
+    if (staleCancel) {
+      await user.click(staleCancel);
     }
-    expect(client.operations['scheduler.retry']).not.toHaveBeenCalled();
     expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
 
     workspaceBScheduler.resolve({ items: [WORKSPACE_B_QUEUED] });
@@ -1559,7 +1523,6 @@ describe('Recovery and search', () => {
     );
     expect(within(scheduler).queryByText('Denied', { exact: true })).toBeNull();
     expect(within(scheduler).getByText('Queued', { exact: true })).toBeInTheDocument();
-    expect(within(scheduler).queryByRole('button', { name: 'Retry' })).toBeNull();
 
     await user.click(workerActionButton(workers));
     await waitFor(() => expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(1));
@@ -1577,10 +1540,9 @@ describe('Recovery and search', () => {
     poisonDom();
   });
 
-  it('retries and cancels through the typed client then settles from an authoritative refetch', async () => {
+  it('cancels through the typed client then settles from an authoritative refetch', async () => {
     const user = userEvent.setup();
     const workerRead = createDeferred<{ items: unknown[] }>();
-    const retryRead = createDeferred<{ items: unknown[] }>();
     const cancelRead = createDeferred<{ items: unknown[] }>();
     const listInterruptedWorkers = vi
       .fn()
@@ -1589,16 +1551,13 @@ describe('Recovery and search', () => {
     const listSchedulerAdmissions = vi
       .fn()
       .mockResolvedValueOnce({ items: [DENIED_ADMISSION] })
-      .mockReturnValueOnce(retryRead.promise)
       .mockReturnValueOnce(cancelRead.promise);
     const retryInterruptedWorkerCheckpoint = vi.fn().mockResolvedValue(WORKER_RETRY_MUTATION);
-    const retrySchedulerAdmission = vi.fn().mockResolvedValue(SCHEDULER_RETRY_MUTATION);
     const cancelSchedulerAdmission = vi.fn().mockResolvedValue(SCHEDULER_CANCEL_MUTATION);
     const client = makeClient({
       'recovery.worker-list': listInterruptedWorkers,
       'scheduler.list': listSchedulerAdmissions,
       'recovery.checkpoint-retry': retryInterruptedWorkerCheckpoint,
-      'scheduler.retry': retrySchedulerAdmission,
       'scheduler.cancel': cancelSchedulerAdmission,
     });
     renderApp('/recovery', client);
@@ -1636,48 +1595,27 @@ describe('Recovery and search', () => {
     );
 
     const scheduler = screen.getByRole('region', { name: 'Scheduler admissions' });
-    const schedulerRetry = within(scheduler).getByRole('button', { name: 'Retry' });
-    await user.click(schedulerRetry);
-
-    await waitFor(() =>
-      expect(retrySchedulerAdmission.mock.calls).toEqual([
-        [{ workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId }],
-      ])
-    );
-    expect(schedulerRetry).toBeDisabled();
-    await user.click(schedulerRetry);
-    expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(listSchedulerAdmissions).toHaveBeenCalledTimes(2));
-    expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeDisabled();
     expect(within(scheduler).getByText('Denied', { exact: true })).toBeInTheDocument();
 
-    retryRead.resolve({ items: [RETRIED_ADMISSION] });
-    await waitFor(() =>
-      expect(within(scheduler).queryByText('Denied', { exact: true })).toBeNull()
-    );
-    expect(within(scheduler).getByText('Queued', { exact: true })).toBeInTheDocument();
-    expect(within(scheduler).queryByRole('button', { name: 'Retry' })).toBeNull();
-
-    const cancel = within(scheduler).getByRole('button', { name: 'Cancel' });
+    const cancel = within(rowFor(scheduler, 'Denied')).getByRole('button', { name: 'Cancel' });
     await user.click(cancel);
 
     await waitFor(() =>
       expect(cancelSchedulerAdmission.mock.calls).toEqual([
-        [{ workspaceId: WORKSPACE.id, queueEntryId: RETRIED_ADMISSION.queueEntryId }],
+        [{ workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId }],
       ])
     );
     expect(cancel).toBeDisabled();
     await user.click(cancel);
     expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(listSchedulerAdmissions).toHaveBeenCalledTimes(3));
-    expect(within(scheduler).getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    await waitFor(() => expect(listSchedulerAdmissions).toHaveBeenCalledTimes(2));
+    expect(firstSchedulerCancel(scheduler)).toBeDisabled();
 
     cancelRead.resolve({ items: [] });
     await waitFor(() =>
-      expect(within(scheduler).queryByText('Queued', { exact: true })).toBeNull()
+      expect(within(scheduler).queryByText('Denied', { exact: true })).toBeNull()
     );
     expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(1);
-    expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1);
     expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
     poisonDom();
   });
@@ -1726,7 +1664,7 @@ describe('Recovery and search', () => {
       expect(within(workers).getByText(INTERRUPTED_WORKER.diagnosticsSummary)).toBeInTheDocument();
       expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
       expect(within(scheduler).queryByRole('alert')).toBeNull();
-      expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled();
+      expect(firstSchedulerCancel(scheduler)).toBeEnabled();
 
       if (listInterruptedWorkers.mock.calls.length === 1) {
         await user.click(within(alert).getByRole('button', { name: 'Try again' }));
@@ -1753,107 +1691,57 @@ describe('Recovery and search', () => {
         );
       }
       expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(1);
-      expect(client.operations['scheduler.retry']).not.toHaveBeenCalled();
       expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
       poisonDom();
     }
   );
 
-  it.each([
-    {
-      name: 'retry failed',
-      action: 'Retry',
-      label: 'Denied',
-      mutate: 'retrySchedulerAdmission' as const,
-      code: 'scheduler_admission_retry_failed',
-      status: 400,
-      message: /couldn't retry scheduler admission/i,
-      args: [{ workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId }],
-    },
-    {
-      name: 'cancel failed',
-      action: 'Cancel',
-      label: 'Queued',
-      mutate: 'cancelSchedulerAdmission' as const,
+  it('isolates a scheduler cancel failure and retries only the admissions read', async () => {
+    const user = userEvent.setup();
+    const failure = new ApiCallError(400, 'scheduler-private failure', {
       code: 'scheduler_admission_cancel_failed',
-      status: 400,
-      message: /couldn't cancel scheduler admission/i,
-      args: [{ workspaceId: WORKSPACE.id, queueEntryId: QUEUED_ADMISSION.queueEntryId }],
-    },
-    {
-      name: 'retry access denied',
-      action: 'Retry',
-      label: 'Denied',
-      mutate: 'retrySchedulerAdmission' as const,
-      code: 'workspace_access_denied',
-      status: 403,
-      message: /access denied/i,
-      args: [{ workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId }],
-    },
-  ])(
-    'isolates a scheduler $name failure and retries only the admissions read',
-    async (scenario) => {
-      const user = userEvent.setup();
-      const failure = new ApiCallError(scenario.status, 'scheduler-private failure', {
-        code: scenario.code,
-      });
-      const retrySchedulerAdmission =
-        scenario.mutate === 'retrySchedulerAdmission'
-          ? vi.fn().mockRejectedValue(failure)
-          : vi.fn().mockResolvedValue(SCHEDULER_RETRY_MUTATION);
-      const cancelSchedulerAdmission =
-        scenario.mutate === 'cancelSchedulerAdmission'
-          ? vi.fn().mockRejectedValue(failure)
-          : vi.fn().mockResolvedValue(SCHEDULER_CANCEL_MUTATION);
-      const client = makeClient({
-        'scheduler.retry': retrySchedulerAdmission,
-        'scheduler.cancel': cancelSchedulerAdmission,
-      });
-      renderApp('/recovery', client);
+    });
+    const cancelSchedulerAdmission = vi.fn().mockRejectedValue(failure);
+    const client = makeClient({
+      'scheduler.cancel': cancelSchedulerAdmission,
+    });
+    renderApp('/recovery', client);
 
-      const workers = await screen.findByRole('region', { name: 'Interrupted workers' });
-      const scheduler = screen.getByRole('region', { name: 'Scheduler admissions' });
-      expect(within(workers).getByText(INTERRUPTED_WORKER.diagnosticsSummary)).toBeInTheDocument();
-      expect(within(scheduler).getByText(scenario.label, { exact: true })).toBeInTheDocument();
+    const workers = await screen.findByRole('region', { name: 'Interrupted workers' });
+    const scheduler = screen.getByRole('region', { name: 'Scheduler admissions' });
+    expect(within(workers).getByText(INTERRUPTED_WORKER.diagnosticsSummary)).toBeInTheDocument();
+    expect(within(scheduler).getByText('Queued', { exact: true })).toBeInTheDocument();
 
-      await user.click(
-        within(rowFor(scheduler, scenario.label)).getByRole('button', { name: scenario.action })
-      );
-      const mutate =
-        scenario.mutate === 'retrySchedulerAdmission'
-          ? retrySchedulerAdmission
-          : cancelSchedulerAdmission;
-      await waitFor(() => expect(mutate.mock.calls).toEqual([scenario.args]));
+    await user.click(within(rowFor(scheduler, 'Queued')).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() =>
+      expect(cancelSchedulerAdmission.mock.calls).toEqual([
+        [{ workspaceId: WORKSPACE.id, queueEntryId: QUEUED_ADMISSION.queueEntryId }],
+      ])
+    );
 
-      const alert = await within(scheduler).findByRole('alert');
-      expect(alert).toHaveTextContent(scenario.message);
-      expect(alert).not.toHaveTextContent('scheduler-private failure');
-      expect(within(scheduler).getByText(scenario.label, { exact: true })).toBeInTheDocument();
-      expect(within(workers).queryByRole('alert')).toBeNull();
-      expect(workerActionButton(workers)).toBeEnabled();
+    const alert = await within(scheduler).findByRole('alert');
+    expect(alert).toHaveTextContent(/couldn't cancel scheduler admission/i);
+    expect(alert).not.toHaveTextContent('scheduler-private failure');
+    expect(within(scheduler).getByText('Queued', { exact: true })).toBeInTheDocument();
+    expect(within(workers).queryByRole('alert')).toBeNull();
+    expect(workerActionButton(workers)).toBeEnabled();
 
-      const workersBefore = vi.mocked(client.operations['recovery.worker-list']).mock.calls.length;
-      const schedulerBefore = vi.mocked(client.operations['scheduler.list']).mock.calls.length;
-      await user.click(within(alert).getByRole('button', { name: 'Try again' }));
-      await waitFor(() =>
-        expect(vi.mocked(client.operations['scheduler.list'])).toHaveBeenCalledTimes(
-          schedulerBefore + 1
-        )
-      );
-      expect(vi.mocked(client.operations['recovery.worker-list'])).toHaveBeenCalledTimes(
-        workersBefore
-      );
-      expect(retrySchedulerAdmission).toHaveBeenCalledTimes(
-        scenario.mutate === 'retrySchedulerAdmission' ? 1 : 0
-      );
-      expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(
-        scenario.mutate === 'cancelSchedulerAdmission' ? 1 : 0
-      );
-      expect(client.operations['recovery.checkpoint-retry']).not.toHaveBeenCalled();
-      expect(client.operations['app.search']).not.toHaveBeenCalled();
-      poisonDom();
-    }
-  );
+    const workersBefore = vi.mocked(client.operations['recovery.worker-list']).mock.calls.length;
+    const schedulerBefore = vi.mocked(client.operations['scheduler.list']).mock.calls.length;
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await waitFor(() =>
+      expect(vi.mocked(client.operations['scheduler.list'])).toHaveBeenCalledTimes(
+        schedulerBefore + 1
+      )
+    );
+    expect(vi.mocked(client.operations['recovery.worker-list'])).toHaveBeenCalledTimes(
+      workersBefore
+    );
+    expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
+    expect(client.operations['recovery.checkpoint-retry']).not.toHaveBeenCalled();
+    expect(client.operations['app.search']).not.toHaveBeenCalled();
+    poisonDom();
+  });
 
   it.each([
     {
@@ -1973,7 +1861,6 @@ describe('Recovery and search', () => {
       expect(listSchedulerAdmissions).not.toHaveBeenCalled();
     }
     expect(client.operations['recovery.checkpoint-retry']).not.toHaveBeenCalled();
-    expect(client.operations['scheduler.retry']).not.toHaveBeenCalled();
     expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
     poisonDom();
   });
@@ -1997,7 +1884,7 @@ describe('Recovery and search', () => {
       emptyOwner: 'listSchedulerAdmissions' as const,
       retainedRegion: 'Interrupted workers' as const,
       retainedText: INTERRUPTED_WORKER.diagnosticsSummary,
-      forbidden: ['Retry', 'Cancel'] as const,
+      forbidden: ['Cancel'] as const,
     },
     {
       name: 'search',
@@ -2095,14 +1982,13 @@ describe('Recovery and search', () => {
         name: /inspect/i,
       })
     ).toBeEnabled();
-    expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled();
+    expect(firstSchedulerCancel(scheduler)).toBeEnabled();
 
     await user.click(within(alert).getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(listInterruptedWorkers).toHaveBeenCalledTimes(3));
     expect(listInterruptedWorkers.mock.calls).toEqual([[{}], [{}], [{}]]);
     expect(listSchedulerAdmissions).toHaveBeenCalledTimes(schedulerReadsBefore);
     expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(1);
-    expect(client.operations['scheduler.retry']).not.toHaveBeenCalled();
     expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
     expect(within(workers).getByText(INTERRUPTED_WORKER.diagnosticsSummary)).toBeInTheDocument();
     expect(within(scheduler).getByText('Denied', { exact: true })).toBeInTheDocument();
@@ -2154,16 +2040,16 @@ describe('Recovery and search', () => {
     poisonDom();
   });
 
-  it('keeps scheduler actions locked after a successful retry when the authoritative refetch fails', async () => {
+  it('keeps scheduler actions locked after a successful cancel when the authoritative refetch fails', async () => {
     const user = userEvent.setup();
     const listSchedulerAdmissions = vi
       .fn()
       .mockResolvedValueOnce({ items: [DENIED_ADMISSION] })
       .mockRejectedValue(new Error('scheduler-private refetch failure'));
-    const retrySchedulerAdmission = vi.fn().mockResolvedValue(SCHEDULER_RETRY_MUTATION);
+    const cancelSchedulerAdmission = vi.fn().mockResolvedValue(SCHEDULER_CANCEL_MUTATION);
     const client = makeClient({
       'scheduler.list': listSchedulerAdmissions,
-      'scheduler.retry': retrySchedulerAdmission,
+      'scheduler.cancel': cancelSchedulerAdmission,
     });
     renderApp('/recovery', client);
 
@@ -2171,26 +2057,24 @@ describe('Recovery and search', () => {
     const scheduler = screen.getByRole('region', { name: 'Scheduler admissions' });
     const workersReadsBefore = vi.mocked(client.operations['recovery.worker-list']).mock.calls
       .length;
-    await user.click(within(scheduler).getByRole('button', { name: 'Retry' }));
-    await waitFor(() => expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1));
+    await user.click(within(rowFor(scheduler, 'Denied')).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(listSchedulerAdmissions).toHaveBeenCalledTimes(2));
 
     const alert = await within(scheduler).findByRole('alert');
     expect(alert).toHaveTextContent(/couldn't load scheduler admissions/i);
     expect(alert).not.toHaveTextContent('scheduler-private refetch failure');
     expect(within(scheduler).getByText('Denied', { exact: true })).toBeInTheDocument();
-    expectActionUnavailable(scheduler, 'Retry');
     expectActionUnavailable(scheduler, 'Cancel');
     expect(workerActionButton(workers)).toBeEnabled();
     expect(within(workers).queryByRole('alert')).toBeNull();
 
     await user.click(within(alert).getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(listSchedulerAdmissions).toHaveBeenCalledTimes(3));
-    expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1);
+    expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
     expect(vi.mocked(client.operations['recovery.worker-list'])).toHaveBeenCalledTimes(
       workersReadsBefore
     );
-    expectActionUnavailable(scheduler, 'Retry');
     expectActionUnavailable(scheduler, 'Cancel');
     poisonDom();
   });
@@ -2230,7 +2114,7 @@ describe('Recovery and search', () => {
       })
     ).toBeEnabled();
     expect(within(scheduler).queryByRole('alert')).toBeNull();
-    expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled();
+    expect(firstSchedulerCancel(scheduler)).toBeEnabled();
 
     await user.click(within(alert).getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(listInterruptedWorkers).toHaveBeenCalledTimes(3));
@@ -2258,7 +2142,7 @@ describe('Recovery and search', () => {
     expect(alert).toHaveTextContent(/couldn't (release|retry)/i);
     expect(alert).not.toHaveTextContent('worker-private failure');
     expect(within(scheduler).queryByRole('alert')).toBeNull();
-    expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled();
+    expect(firstSchedulerCancel(scheduler)).toBeEnabled();
 
     await user.click(within(alert).getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(2));
@@ -2351,13 +2235,13 @@ describe('Recovery and search', () => {
   it('does not apply old-Workspace scheduler error callbacks to a newly selected Workspace', async () => {
     const user = userEvent.setup();
     const mutation = createDeferred<unknown>();
-    const retrySchedulerAdmission = vi.fn().mockReturnValue(mutation.promise);
-    const client = makeClient({ 'scheduler.retry': retrySchedulerAdmission });
+    const cancelSchedulerAdmission = vi.fn().mockReturnValue(mutation.promise);
+    const client = makeClient({ 'scheduler.cancel': cancelSchedulerAdmission });
     renderApp('/recovery', client);
 
     const scheduler = await screen.findByRole('region', { name: 'Scheduler admissions' });
-    await user.click(within(scheduler).getByRole('button', { name: 'Retry' }));
-    await waitFor(() => expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1));
+    await user.click(within(rowFor(scheduler, 'Denied')).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1));
 
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
     await waitFor(() =>
@@ -2369,17 +2253,17 @@ describe('Recovery and search', () => {
     await act(async () => {
       mutation.reject(
         new ApiCallError(400, 'scheduler-private failure', {
-          code: 'scheduler_admission_retry_failed',
+          code: 'scheduler_admission_cancel_failed',
         })
       );
       await mutation.promise.catch(() => undefined);
     });
 
     expect(within(scheduler).queryByRole('alert')).toBeNull();
-    expect(screen.queryByText("Couldn't retry scheduler admission.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Couldn't cancel scheduler admission.")).not.toBeInTheDocument();
     expect(screen.queryByText('scheduler-private failure')).not.toBeInTheDocument();
-    expect(within(scheduler).getByRole('button', { name: 'Cancel' })).toBeEnabled();
-    expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1);
+    expect(firstSchedulerCancel(scheduler)).toBeEnabled();
+    expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
     poisonDom();
   });
 
@@ -2726,7 +2610,7 @@ describe('Recovery and search', () => {
       resolvedText: INELIGIBLE_AFTER_STALE_READ.diagnosticsSummary,
     },
     {
-      name: 'successful scheduler retry',
+      name: 'successful scheduler cancel',
       mutation: 'scheduler_success' as const,
       settledWorkers: ALL_WORKERS,
       resolvedText: 'Queued',
@@ -2756,12 +2640,12 @@ describe('Recovery and search', () => {
               .mockResolvedValueOnce({ items: initialWorkers })
               .mockRejectedValueOnce(new Error('workers-private refetch failure'))
               .mockReturnValue(settled.promise);
-      const retrySchedulerAdmission = vi.fn().mockResolvedValue(SCHEDULER_RETRY_MUTATION);
+      const cancelSchedulerAdmission = vi.fn().mockResolvedValue(SCHEDULER_CANCEL_MUTATION);
       const listSchedulerAdmissions =
         scenario.mutation === 'scheduler_success'
           ? vi
               .fn()
-              .mockResolvedValueOnce({ items: [DENIED_ADMISSION] })
+              .mockResolvedValueOnce({ items: [DENIED_ADMISSION, QUEUED_ADMISSION] })
               .mockRejectedValueOnce(new Error('scheduler-private refetch failure'))
               .mockReturnValue(settled.promise)
           : vi
@@ -2773,7 +2657,7 @@ describe('Recovery and search', () => {
         'recovery.worker-list': listInterruptedWorkers,
         'scheduler.list': listSchedulerAdmissions,
         'recovery.checkpoint-retry': workerMutation,
-        'scheduler.retry': retrySchedulerAdmission,
+        'scheduler.cancel': cancelSchedulerAdmission,
       });
       renderApp('/recovery', client);
 
@@ -2781,27 +2665,27 @@ describe('Recovery and search', () => {
       const scheduler = await screen.findByRole('region', { name: 'Scheduler admissions' });
 
       if (scenario.mutation === 'scheduler_success') {
-        await user.click(within(scheduler).getByRole('button', { name: 'Retry' }));
-        await waitFor(() => expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1));
+        await user.click(
+          within(rowFor(scheduler, 'Denied')).getByRole('button', { name: 'Cancel' })
+        );
+        await waitFor(() => expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1));
         await waitFor(() => expect(listSchedulerAdmissions).toHaveBeenCalledTimes(2));
         const alert = await within(scheduler).findByRole('alert');
         expect(alert).toHaveTextContent(/couldn't load scheduler admissions/i);
         expect(alert).not.toHaveTextContent('scheduler-private refetch failure');
         expect(within(scheduler).getByText('Denied', { exact: true })).toBeInTheDocument();
-        expectActionUnavailable(scheduler, 'Retry');
         expectActionUnavailable(scheduler, 'Cancel');
         expect(workerActionButton(workers)).toBeEnabled();
         expect(within(workers).queryByRole('alert')).toBeNull();
-        expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1);
+        expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
 
         await user.click(within(alert).getByRole('button', { name: 'Try again' }));
         await waitFor(() => expect(listSchedulerAdmissions).toHaveBeenCalledTimes(3));
-        expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1);
-        expectActionUnavailable(scheduler, 'Retry');
+        expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
         expectActionUnavailable(scheduler, 'Cancel');
         expect(within(scheduler).getByText('Denied', { exact: true })).toBeInTheDocument();
 
-        settled.resolve({ items: [RETRIED_ADMISSION] });
+        settled.resolve({ items: [QUEUED_ADMISSION] });
         await waitFor(() =>
           expect(within(scheduler).queryByText('Denied', { exact: true })).toBeNull()
         );
@@ -2810,10 +2694,9 @@ describe('Recovery and search', () => {
         ).toBeInTheDocument();
         await waitFor(() => {
           expect(within(scheduler).queryByRole('alert')).toBeNull();
-          expect(within(scheduler).queryByRole('button', { name: 'Retry' })).toBeNull();
-          expect(within(scheduler).getByRole('button', { name: 'Cancel' })).toBeEnabled();
+          expect(firstSchedulerCancel(scheduler)).toBeEnabled();
         });
-        expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1);
+        expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
         expect(workerMutation).not.toHaveBeenCalled();
         poisonDom();
         return;
@@ -2833,7 +2716,7 @@ describe('Recovery and search', () => {
         expectWorkerActionUnavailable(rowFor(workers, ELIGIBLE_PEER_WORKER.diagnosticsSummary));
       }
       expect(within(scheduler).queryByRole('alert')).toBeNull();
-      expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled();
+      expect(firstSchedulerCancel(scheduler)).toBeEnabled();
       expect(screen.queryByText(WORKER_RETRY_MUTATION.turnId)).not.toBeInTheDocument();
       expect(workerMutation).toHaveBeenCalledTimes(1);
 
@@ -2871,125 +2754,71 @@ describe('Recovery and search', () => {
         });
       }
       expect(workerMutation).toHaveBeenCalledTimes(1);
-      expect(retrySchedulerAdmission).not.toHaveBeenCalled();
-      expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
+      expect(cancelSchedulerAdmission).not.toHaveBeenCalled();
       expect(listSchedulerAdmissions.mock.calls).toEqual([[{ workspaceId: WORKSPACE.id }]]);
       poisonDom();
     }
   );
 
-  it.each([
-    {
-      name: 'retry',
-      action: 'Retry',
-      label: 'Denied',
-      mutate: 'retrySchedulerAdmission' as const,
-      code: 'scheduler_admission_retry_failed',
-      args: [{ workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId }],
-      settledItems: [RETRIED_ADMISSION],
-      originGone: 'Denied' as const,
-      retryAfterRead: false,
-    },
-    {
-      name: 'cancel',
-      action: 'Cancel',
-      label: 'Queued',
-      mutate: 'cancelSchedulerAdmission' as const,
+  it('keeps a scheduler cancel row locked after a post-mutation cancel failure until the admissions reread', async () => {
+    const user = userEvent.setup();
+    const settled = createDeferred<{ items: unknown[] }>();
+    const failure = new ApiCallError(400, 'scheduler-private failure', {
       code: 'scheduler_admission_cancel_failed',
-      args: [{ workspaceId: WORKSPACE.id, queueEntryId: QUEUED_ADMISSION.queueEntryId }],
-      settledItems: [DENIED_ADMISSION],
-      originGone: 'Queued' as const,
-      retryAfterRead: true,
-    },
-  ])(
-    'keeps a scheduler $name row locked after a post-mutation $name failure until the admissions reread',
-    async (scenario) => {
-      const user = userEvent.setup();
-      const settled = createDeferred<{ items: unknown[] }>();
-      const failure = new ApiCallError(400, 'scheduler-private failure', { code: scenario.code });
-      const retrySchedulerAdmission =
-        scenario.mutate === 'retrySchedulerAdmission'
-          ? vi.fn().mockRejectedValue(failure)
-          : vi.fn().mockResolvedValue(SCHEDULER_RETRY_MUTATION);
-      const cancelSchedulerAdmission =
-        scenario.mutate === 'cancelSchedulerAdmission'
-          ? vi.fn().mockRejectedValue(failure)
-          : vi.fn().mockResolvedValue(SCHEDULER_CANCEL_MUTATION);
-      const listSchedulerAdmissions = vi
-        .fn()
-        .mockResolvedValueOnce({ items: [DENIED_ADMISSION, QUEUED_ADMISSION] })
-        .mockReturnValue(settled.promise);
-      const client = makeClient({
-        'scheduler.list': listSchedulerAdmissions,
-        'scheduler.retry': retrySchedulerAdmission,
-        'scheduler.cancel': cancelSchedulerAdmission,
-      });
-      renderApp('/recovery', client);
+    });
+    const cancelSchedulerAdmission = vi.fn().mockRejectedValue(failure);
+    const listSchedulerAdmissions = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [DENIED_ADMISSION, QUEUED_ADMISSION] })
+      .mockReturnValue(settled.promise);
+    const client = makeClient({
+      'scheduler.list': listSchedulerAdmissions,
+      'scheduler.cancel': cancelSchedulerAdmission,
+    });
+    renderApp('/recovery', client);
 
-      const workers = await screen.findByRole('region', { name: 'Interrupted workers' });
-      const scheduler = await screen.findByRole('region', { name: 'Scheduler admissions' });
-      expect(within(workers).getByText(INTERRUPTED_WORKER.diagnosticsSummary)).toBeInTheDocument();
-      const origin = rowFor(scheduler, scenario.label);
-      await user.click(within(origin).getByRole('button', { name: scenario.action }));
-      const mutate =
-        scenario.mutate === 'retrySchedulerAdmission'
-          ? retrySchedulerAdmission
-          : cancelSchedulerAdmission;
-      await waitFor(() => expect(mutate.mock.calls).toEqual([scenario.args]));
-      expect(listSchedulerAdmissions).toHaveBeenCalledTimes(1);
+    const workers = await screen.findByRole('region', { name: 'Interrupted workers' });
+    const scheduler = screen.getByRole('region', { name: 'Scheduler admissions' });
+    expect(within(workers).getByText(INTERRUPTED_WORKER.diagnosticsSummary)).toBeInTheDocument();
+    const origin = rowFor(scheduler, 'Queued');
+    await user.click(within(origin).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() =>
+      expect(cancelSchedulerAdmission.mock.calls).toEqual([
+        [{ workspaceId: WORKSPACE.id, queueEntryId: QUEUED_ADMISSION.queueEntryId }],
+      ])
+    );
+    expect(listSchedulerAdmissions).toHaveBeenCalledTimes(1);
 
-      const alert = await within(scheduler).findByRole('alert');
-      expect(alert).toHaveTextContent(
-        scenario.mutate === 'retrySchedulerAdmission'
-          ? /couldn't retry scheduler admission/i
-          : /couldn't cancel scheduler admission/i
-      );
-      expect(alert).not.toHaveTextContent('scheduler-private failure');
-      expect(within(scheduler).getByText(scenario.label, { exact: true })).toBeInTheDocument();
-      expectActionUnavailable(origin, scenario.action);
-      expectActionUnavailable(origin, 'Cancel');
-      expect(within(workers).queryByRole('alert')).toBeNull();
-      expect(workerActionButton(workers)).toBeEnabled();
+    const alert = await within(scheduler).findByRole('alert');
+    expect(alert).toHaveTextContent(/couldn't cancel scheduler admission/i);
+    expect(alert).not.toHaveTextContent('scheduler-private failure');
+    expect(within(scheduler).getByText('Queued', { exact: true })).toBeInTheDocument();
+    expectActionUnavailable(origin, 'Cancel');
+    expect(within(workers).queryByRole('alert')).toBeNull();
+    expect(workerActionButton(workers)).toBeEnabled();
 
-      const staleRetry = within(origin).queryByRole('button', { name: 'Retry' });
-      if (staleRetry) await user.click(staleRetry);
-      const staleCancel = within(origin).queryByRole('button', { name: 'Cancel' });
-      if (staleCancel) await user.click(staleCancel);
-      expect(retrySchedulerAdmission).toHaveBeenCalledTimes(
-        scenario.mutate === 'retrySchedulerAdmission' ? 1 : 0
-      );
-      expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(
-        scenario.mutate === 'cancelSchedulerAdmission' ? 1 : 0
-      );
-      expect(mutate.mock.calls).toEqual([scenario.args]);
+    const staleCancel = within(origin).queryByRole('button', { name: 'Cancel' });
+    if (staleCancel) await user.click(staleCancel);
+    expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
 
-      await user.click(within(alert).getByRole('button', { name: 'Try again' }));
-      await waitFor(() => expect(listSchedulerAdmissions).toHaveBeenCalledTimes(2));
-      expect(mutate).toHaveBeenCalledTimes(1);
-      expect(mutate.mock.calls).toEqual([scenario.args]);
-      expectActionUnavailable(origin, scenario.action);
-      expectActionUnavailable(origin, 'Cancel');
-      expect(within(scheduler).getByText(scenario.label, { exact: true })).toBeInTheDocument();
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(listSchedulerAdmissions).toHaveBeenCalledTimes(2));
+    expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
+    expectActionUnavailable(origin, 'Cancel');
+    expect(within(scheduler).getByText('Queued', { exact: true })).toBeInTheDocument();
 
-      settled.resolve({ items: scenario.settledItems });
-      await waitFor(() => {
-        expect(within(scheduler).queryByRole('alert')).toBeNull();
-        expect(within(scheduler).queryByText(scenario.originGone, { exact: true })).toBeNull();
-      });
-      expect(mutate).toHaveBeenCalledTimes(1);
-      expect(mutate.mock.calls).toEqual([scenario.args]);
-      await waitFor(() => {
-        if (scenario.retryAfterRead) {
-          expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled();
-        } else {
-          expect(within(scheduler).queryByRole('button', { name: 'Retry' })).toBeNull();
-        }
-        expect(within(scheduler).getByRole('button', { name: 'Cancel' })).toBeEnabled();
-      });
-      expect(workerActionButton(workers)).toBeEnabled();
-      poisonDom();
-    }
-  );
+    settled.resolve({ items: [DENIED_ADMISSION] });
+    await waitFor(() => {
+      expect(within(scheduler).queryByRole('alert')).toBeNull();
+      expect(within(scheduler).queryByText('Queued', { exact: true })).toBeNull();
+    });
+    expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(firstSchedulerCancel(scheduler)).toBeEnabled();
+    });
+    expect(workerActionButton(workers)).toBeEnabled();
+    poisonDom();
+  });
 
   it('selects a workspace search hit from authorized discovery then navigates home', async () => {
     const user = userEvent.setup();
@@ -3360,20 +3189,20 @@ describe('Recovery and search', () => {
         if (workspaceAReads === 2) return firstARefetch.promise;
         return Promise.resolve({ items: [DENIED_ADMISSION] });
       });
-    const retrySchedulerAdmission = vi
+    const cancelSchedulerAdmission = vi
       .fn()
-      .mockResolvedValueOnce(SCHEDULER_RETRY_MUTATION)
+      .mockResolvedValueOnce(SCHEDULER_CANCEL_MUTATION)
       .mockReturnValueOnce(secondAMutation.promise);
     const client = makeClient({
       'scheduler.list': listSchedulerAdmissions,
-      'scheduler.retry': retrySchedulerAdmission,
+      'scheduler.cancel': cancelSchedulerAdmission,
     });
     renderApp('/recovery', client);
 
     const scheduler = await screen.findByRole('region', { name: 'Scheduler admissions' });
-    await user.click(within(scheduler).getByRole('button', { name: 'Retry' }));
+    await user.click(within(rowFor(scheduler, 'Denied')).getByRole('button', { name: 'Cancel' }));
     await waitFor(() =>
-      expect(retrySchedulerAdmission.mock.calls).toEqual([
+      expect(cancelSchedulerAdmission.mock.calls).toEqual([
         [{ workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId }],
       ])
     );
@@ -3389,14 +3218,11 @@ describe('Recovery and search', () => {
     await waitFor(() =>
       expect(within(scheduler).getByText('Denied', { exact: true })).toBeInTheDocument()
     );
-    expectActionUnavailable(scheduler, 'Retry');
     expectActionUnavailable(scheduler, 'Cancel');
-    const staleRetry = within(scheduler).queryByRole('button', { name: 'Retry' });
-    if (staleRetry) await user.click(staleRetry);
     const staleCancel = within(scheduler).queryByRole('button', { name: 'Cancel' });
     if (staleCancel) await user.click(staleCancel);
-    expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1);
-    expect(retrySchedulerAdmission.mock.calls).toEqual([
+    expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
+    expect(cancelSchedulerAdmission.mock.calls).toEqual([
       [{ workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId }],
     ]);
 
@@ -3405,17 +3231,23 @@ describe('Recovery and search', () => {
       await firstARefetch.promise;
     });
 
-    await waitFor(() =>
-      expect(within(scheduler).getByRole('button', { name: 'Retry' })).toBeEnabled()
+    await waitFor(() => expect(firstSchedulerCancel(scheduler)).toBeEnabled());
+    expect(firstSchedulerCancel(scheduler)).toBeEnabled();
+    expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
+    // The settlement re-enables the row and the next mutation becomes effective; repeat clicks
+    // before that point are inert because the owner lock or the press wiring is not yet live.
+    await waitFor(
+      async () => {
+        await user.click(
+          within(rowFor(scheduler, 'Denied')).getByRole('button', { name: 'Cancel' })
+        );
+        expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(2);
+      },
+      { timeout: 5000 }
     );
-    expect(within(scheduler).getByRole('button', { name: 'Cancel' })).toBeEnabled();
-    expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1);
-    await user.click(within(scheduler).getByRole('button', { name: 'Retry' }));
-    await waitFor(() => expect(retrySchedulerAdmission).toHaveBeenCalledTimes(2));
-    expect(retrySchedulerAdmission.mock.calls[1]).toEqual([
+    expect(cancelSchedulerAdmission.mock.calls[1]).toEqual([
       { workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId },
     ]);
-    expectActionUnavailable(scheduler, 'Retry');
     expectActionUnavailable(scheduler, 'Cancel');
     poisonDom();
   });
@@ -3542,7 +3374,7 @@ describe('Recovery and search', () => {
 
   it.each([
     {
-      name: 'generic retry failure after A→B→A',
+      name: 'generic cancel failure after A→B→A',
       mode: 'failure' as const,
     },
     {
@@ -3562,39 +3394,38 @@ describe('Recovery and search', () => {
         workspaceAReads += 1;
         if (workspaceAReads === 1) return Promise.resolve({ items: [DENIED_ADMISSION] });
         if (scenario.mode === 'settlement' && workspaceAReads >= 2) {
-          return Promise.resolve({ items: [RETRIED_ADMISSION] });
+          return Promise.resolve({ items: [] });
         }
         return Promise.resolve({ items: [DENIED_ADMISSION] });
       });
-    const retrySchedulerAdmission =
+    const cancelSchedulerAdmission =
       scenario.mode === 'failure'
         ? vi.fn().mockRejectedValue(
             new ApiCallError(400, 'scheduler-private failure', {
-              code: 'scheduler_admission_retry_failed',
+              code: 'scheduler_admission_cancel_failed',
             })
           )
         : vi.fn().mockReturnValue(mutation.promise);
     const client = makeClient({
       'scheduler.list': listSchedulerAdmissions,
-      'scheduler.retry': retrySchedulerAdmission,
+      'scheduler.cancel': cancelSchedulerAdmission,
     });
     renderApp('/recovery', client);
 
     const scheduler = await screen.findByRole('region', { name: 'Scheduler admissions' });
     const workers = screen.getByRole('region', { name: 'Interrupted workers' });
-    await user.click(within(scheduler).getByRole('button', { name: 'Retry' }));
+    await user.click(within(rowFor(scheduler, 'Denied')).getByRole('button', { name: 'Cancel' }));
     await waitFor(() =>
-      expect(retrySchedulerAdmission.mock.calls).toEqual([
+      expect(cancelSchedulerAdmission.mock.calls).toEqual([
         [{ workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId }],
       ])
     );
 
     if (scenario.mode === 'failure') {
       const originAlert = await within(scheduler).findByRole('alert');
-      expect(originAlert).toHaveTextContent(/couldn't retry scheduler admission/i);
+      expect(originAlert).toHaveTextContent(/couldn't cancel scheduler admission/i);
       expect(originAlert).not.toHaveTextContent('scheduler-private failure');
       expect(within(originAlert).getByRole('button', { name: 'Try again' })).toBeEnabled();
-      expectActionUnavailable(scheduler, 'Retry');
       expect(workerActionButton(workers)).toBeEnabled();
 
       act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
@@ -3603,19 +3434,18 @@ describe('Recovery and search', () => {
       );
       expect(within(scheduler).queryByText('Denied', { exact: true })).toBeNull();
       expect(within(scheduler).queryByRole('alert')).toBeNull();
-      expect(within(scheduler).getByRole('button', { name: 'Cancel' })).toBeEnabled();
+      expect(firstSchedulerCancel(scheduler)).toBeEnabled();
 
       act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE.id }));
       await waitFor(() =>
         expect(within(scheduler).getByText('Denied', { exact: true })).toBeInTheDocument()
       );
       const returnedAlert = within(scheduler).getByRole('alert');
-      expect(returnedAlert).toHaveTextContent(/couldn't retry scheduler admission/i);
+      expect(returnedAlert).toHaveTextContent(/couldn't cancel scheduler admission/i);
       expect(returnedAlert).not.toHaveTextContent('scheduler-private failure');
       const tryAgain = within(returnedAlert).getByRole('button', { name: 'Try again' });
       expect(tryAgain).toBeEnabled();
-      expectActionUnavailable(scheduler, 'Retry');
-      expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1);
+      expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
       const aReadsBeforeRetry = listSchedulerAdmissions.mock.calls.filter(
         ([{ workspaceId }]) => workspaceId === WORKSPACE.id
       ).length;
@@ -3628,10 +3458,9 @@ describe('Recovery and search', () => {
           ).length
         ).toBe(aReadsBeforeRetry + 1)
       );
-      expect(retrySchedulerAdmission.mock.calls).toEqual([
+      expect(cancelSchedulerAdmission.mock.calls).toEqual([
         [{ workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId }],
       ]);
-      expectActionUnavailable(scheduler, 'Retry');
       poisonDom();
       return;
     }
@@ -3642,10 +3471,10 @@ describe('Recovery and search', () => {
     );
     expect(within(scheduler).queryByText('Denied', { exact: true })).toBeNull();
     expect(within(scheduler).queryByRole('alert')).toBeNull();
-    expect(within(scheduler).getByRole('button', { name: 'Cancel' })).toBeEnabled();
+    expect(firstSchedulerCancel(scheduler)).toBeEnabled();
 
     await act(async () => {
-      mutation.resolve(SCHEDULER_RETRY_MUTATION);
+      mutation.resolve(SCHEDULER_CANCEL_MUTATION);
       await mutation.promise;
     });
     await waitFor(() =>
@@ -3657,20 +3486,16 @@ describe('Recovery and search', () => {
     );
     expect(within(scheduler).getByText('agent_ops', { exact: true })).toBeInTheDocument();
     expect(within(scheduler).queryByRole('alert')).toBeNull();
-    expect(within(scheduler).getByRole('button', { name: 'Cancel' })).toBeEnabled();
-    expect(retrySchedulerAdmission).toHaveBeenCalledTimes(1);
+    expect(firstSchedulerCancel(scheduler)).toBeEnabled();
+    expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
 
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE.id }));
     await waitFor(() =>
-      expect(within(scheduler).getByText('Queued', { exact: true })).toBeInTheDocument()
+      expect(within(scheduler).getByText('No scheduler admissions')).toBeInTheDocument()
     );
     expect(within(scheduler).queryByText('Denied', { exact: true })).toBeNull();
     expect(within(scheduler).queryByRole('alert')).toBeNull();
-    expect(within(scheduler).queryByRole('button', { name: 'Retry' })).toBeNull();
-    await waitFor(() =>
-      expect(within(scheduler).getByRole('button', { name: 'Cancel' })).toBeEnabled()
-    );
-    expect(retrySchedulerAdmission.mock.calls).toEqual([
+    expect(cancelSchedulerAdmission.mock.calls).toEqual([
       [{ workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId }],
     ]);
     poisonDom();
@@ -4002,38 +3827,6 @@ describe('Recovery and search', () => {
 
   it.each([
     {
-      name: 'retry success',
-      mode: 'success' as const,
-      action: 'Retry',
-      aLabel: 'Denied',
-      mutate: 'retrySchedulerAdmission' as const,
-      aArgs: [{ workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId }],
-      bArgs: [{ workspaceId: WORKSPACE_B.id, queueEntryId: WORKSPACE_B_DENIED.queueEntryId }],
-      aInitial: [DENIED_ADMISSION, QUEUED_ADMISSION],
-      bInitial: [WORKSPACE_B_DENIED],
-      bSettled: [WORKSPACE_B_DENIED_RETRIED],
-      aSettled: [RETRIED_ADMISSION, QUEUED_ADMISSION],
-      originGone: 'Denied' as const,
-      errorMessage: /couldn't retry scheduler admission/i,
-      errorCode: 'scheduler_admission_retry_failed',
-    },
-    {
-      name: 'retry failure',
-      mode: 'failure' as const,
-      action: 'Retry',
-      aLabel: 'Denied',
-      mutate: 'retrySchedulerAdmission' as const,
-      aArgs: [{ workspaceId: WORKSPACE.id, queueEntryId: DENIED_ADMISSION.queueEntryId }],
-      bArgs: [{ workspaceId: WORKSPACE_B.id, queueEntryId: WORKSPACE_B_DENIED.queueEntryId }],
-      aInitial: [DENIED_ADMISSION, QUEUED_ADMISSION],
-      bInitial: [WORKSPACE_B_DENIED],
-      bSettled: [WORKSPACE_B_DENIED_RETRIED],
-      aSettled: [DENIED_ADMISSION, QUEUED_ADMISSION],
-      originGone: 'Denied' as const,
-      errorMessage: /couldn't retry scheduler admission/i,
-      errorCode: 'scheduler_admission_retry_failed',
-    },
-    {
       name: 'cancel success',
       mode: 'success' as const,
       action: 'Cancel',
@@ -4085,29 +3878,14 @@ describe('Recovery and search', () => {
           if (aReads === 1) return Promise.resolve({ items: scenario.aInitial });
           return aSettlement.promise;
         });
-      const retrySchedulerAdmission =
-        scenario.mutate === 'retrySchedulerAdmission'
-          ? vi
-              .fn()
-              .mockImplementation(({ workspaceId }: { workspaceId: string }) =>
-                workspaceId === WORKSPACE.id ? pendingA.promise : pendingB.promise
-              )
-          : vi.fn().mockResolvedValue(SCHEDULER_RETRY_MUTATION);
-      const cancelSchedulerAdmission =
-        scenario.mutate === 'cancelSchedulerAdmission'
-          ? vi
-              .fn()
-              .mockImplementation(({ workspaceId }: { workspaceId: string }) =>
-                workspaceId === WORKSPACE.id ? pendingA.promise : pendingB.promise
-              )
-          : vi.fn().mockResolvedValue(SCHEDULER_CANCEL_MUTATION);
-      const mutate =
-        scenario.mutate === 'retrySchedulerAdmission'
-          ? retrySchedulerAdmission
-          : cancelSchedulerAdmission;
+      const cancelSchedulerAdmission = vi
+        .fn()
+        .mockImplementation(({ workspaceId }: { workspaceId: string }) =>
+          workspaceId === WORKSPACE.id ? pendingA.promise : pendingB.promise
+        );
+      const mutate = cancelSchedulerAdmission;
       const client = makeClient({
         'scheduler.list': listSchedulerAdmissions,
-        'scheduler.retry': retrySchedulerAdmission,
         'scheduler.cancel': cancelSchedulerAdmission,
       });
       renderApp('/recovery', client);
@@ -4118,7 +3896,6 @@ describe('Recovery and search', () => {
         within(rowFor(scheduler, scenario.aLabel)).getByRole('button', { name: scenario.action })
       );
       await waitFor(() => expect(mutate.mock.calls).toEqual([scenario.aArgs]));
-      expectActionUnavailable(scheduler, 'Retry');
       expectActionUnavailable(scheduler, 'Cancel');
 
       act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
@@ -4131,11 +3908,7 @@ describe('Recovery and search', () => {
       await waitFor(() => expect(mutate.mock.calls).toEqual([scenario.aArgs, scenario.bArgs]));
 
       await act(async () => {
-        pendingB.resolve(
-          scenario.mutate === 'retrySchedulerAdmission'
-            ? SCHEDULER_RETRY_MUTATION
-            : SCHEDULER_CANCEL_MUTATION
-        );
+        pendingB.resolve(SCHEDULER_CANCEL_MUTATION);
         await pendingB.promise;
       });
       await waitFor(() =>
@@ -4145,24 +3918,13 @@ describe('Recovery and search', () => {
         [{ workspaceId: WORKSPACE.id }],
       ]);
       expect(within(scheduler).queryByRole('alert')).toBeNull();
-      if (scenario.bSettled.length === 0) {
-        expect(within(scheduler).getByText('No scheduler admissions')).toBeInTheDocument();
-      } else {
-        expect(within(scheduler).getByText('Queued', { exact: true })).toBeInTheDocument();
-        expect(within(scheduler).queryByText('Denied', { exact: true })).toBeNull();
-        expect(within(scheduler).queryByRole('button', { name: 'Retry' })).toBeNull();
-        expect(within(scheduler).getByRole('button', { name: 'Cancel' })).toBeEnabled();
-      }
+      expect(within(scheduler).getByText('No scheduler admissions')).toBeInTheDocument();
       expect(mutate.mock.calls).toEqual([scenario.aArgs, scenario.bArgs]);
       expect(workerActionButton(workers)).toBeEnabled();
 
       if (scenario.mode === 'success') {
         await act(async () => {
-          pendingA.resolve(
-            scenario.mutate === 'retrySchedulerAdmission'
-              ? SCHEDULER_RETRY_MUTATION
-              : SCHEDULER_CANCEL_MUTATION
-          );
+          pendingA.resolve(SCHEDULER_CANCEL_MUTATION);
           await pendingA.promise;
         });
         await waitFor(() =>
@@ -4175,18 +3937,12 @@ describe('Recovery and search', () => {
         expect(schedulerReadsFor(listSchedulerAdmissions, WORKSPACE_B.id).length).toBe(2);
         expect(mutate.mock.calls).toEqual([scenario.aArgs, scenario.bArgs]);
         expect(within(scheduler).queryByRole('alert')).toBeNull();
-        if (scenario.bSettled.length === 0) {
-          expect(within(scheduler).getByText('No scheduler admissions')).toBeInTheDocument();
-        } else {
-          expect(within(scheduler).getByText('Queued', { exact: true })).toBeInTheDocument();
-          expect(within(scheduler).getByRole('button', { name: 'Cancel' })).toBeEnabled();
-        }
+        expect(within(scheduler).getByText('No scheduler admissions')).toBeInTheDocument();
 
         act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE.id }));
         await waitFor(() =>
           expect(within(scheduler).getByText(scenario.aLabel, { exact: true })).toBeInTheDocument()
         );
-        expectActionUnavailable(scheduler, 'Retry');
         expectActionUnavailable(scheduler, 'Cancel');
 
         await act(async () => {
@@ -4219,11 +3975,7 @@ describe('Recovery and search', () => {
       expect(schedulerReadsFor(listSchedulerAdmissions, WORKSPACE_B.id).length).toBe(2);
       expect(within(scheduler).queryByRole('alert')).toBeNull();
       expect(screen.queryByText('scheduler-private failure')).not.toBeInTheDocument();
-      if (scenario.bSettled.length === 0) {
-        expect(within(scheduler).getByText('No scheduler admissions')).toBeInTheDocument();
-      } else {
-        expect(within(scheduler).getByRole('button', { name: 'Cancel' })).toBeEnabled();
-      }
+      expect(within(scheduler).getByText('No scheduler admissions')).toBeInTheDocument();
       expect(mutate.mock.calls).toEqual([scenario.aArgs, scenario.bArgs]);
 
       act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE.id }));
@@ -4233,10 +3985,7 @@ describe('Recovery and search', () => {
       const returnedAlert = await within(scheduler).findByRole('alert');
       expect(returnedAlert).toHaveTextContent(scenario.errorMessage);
       expect(returnedAlert).not.toHaveTextContent('scheduler-private failure');
-      expectActionUnavailable(scheduler, 'Retry');
       expectActionUnavailable(scheduler, 'Cancel');
-      const staleRetry = within(scheduler).queryByRole('button', { name: 'Retry' });
-      if (staleRetry) await user.click(staleRetry);
       for (const staleCancel of within(scheduler).queryAllByRole('button', { name: 'Cancel' })) {
         await user.click(staleCancel);
       }
@@ -4254,7 +4003,6 @@ describe('Recovery and search', () => {
         bReadsBeforeRetry
       );
       expect(mutate.mock.calls).toEqual([scenario.aArgs, scenario.bArgs]);
-      expectActionUnavailable(scheduler, 'Retry');
       expectActionUnavailable(scheduler, 'Cancel');
       expect(workerActionButton(workers)).toBeEnabled();
       poisonDom();

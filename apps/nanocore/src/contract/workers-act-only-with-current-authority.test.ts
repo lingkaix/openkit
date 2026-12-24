@@ -104,7 +104,7 @@ describe('a running Worker of a person who loses access', () => {
 });
 
 describe('a waiting Task of a person who loses access', () => {
-  it('ends without a Worker, and a retry of its entry says so and lets nothing wait', async () => {
+  it('ends without a Worker, and its entry stays denied', async () => {
     const { workspaceId, owner, member } = seed.team;
     const { core, host } = await openBeforeTheHost(seed);
     const task = await startTask(core, workspaceId, member);
@@ -117,12 +117,6 @@ describe('a waiting Task of a person who loses access', () => {
       ok(await core.call('scheduler.list', { workspaceId }, owner.session)).items;
     const refused = await entries();
     expect(refused).toMatchObject([{ turnId: task.turnId, status: 'denied' }]);
-    const [{ queueEntryId }] = refused;
-    const retry = await core.call('scheduler.retry', { workspaceId, queueEntryId }, owner.session);
-    expect(retry).toMatchObject({
-      ...{ status: 409, body: { code: 'scheduler_admission_retry_failed' } },
-    });
-    expect(await entries()).toEqual(refused);
     expect(host.turns).toEqual([]);
   });
 });

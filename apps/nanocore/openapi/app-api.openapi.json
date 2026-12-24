@@ -79,7 +79,6 @@
     "automation.delete": "release-coupled",
     "automation.event-admit": "settled",
     "scheduler.list": "release-coupled",
-    "scheduler.retry": "release-coupled",
     "scheduler.cancel": "settled",
     "recovery.worker-list": "release-coupled",
     "recovery.checkpoint-retry": "release-coupled",
@@ -4134,56 +4133,6 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/scheduler.list.output"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Protocol error envelope.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/app/operations/scheduler.retry": {
-      "post": {
-        "operationId": "scheduler.retry",
-        "x-openkit-stability": "release-coupled",
-        "tags": [
-          "scheduler"
-        ],
-        "summary": "Retry one denied scheduler admission.",
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "sessionCookie": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/scheduler.retry.input"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Retry one denied scheduler admission.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/scheduler.retry.output"
                 }
               }
             }
@@ -36807,38 +36756,6 @@
         },
         "required": [
           "items"
-        ],
-        "additionalProperties": false
-      },
-      "scheduler.retry.input": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "workspaceId": {
-            "type": "string",
-            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-          },
-          "queueEntryId": {
-            "type": "string",
-            "minLength": 1
-          }
-        },
-        "required": [
-          "workspaceId",
-          "queueEntryId"
-        ],
-        "additionalProperties": false
-      },
-      "scheduler.retry.output": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "retried": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "retried"
         ],
         "additionalProperties": false
       },
@@ -191566,5 +191483,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:4ab70e48589277c51ac3321eeeb990fdde1e2b65f6055d26a05334c01d1ebe97"
+  "x-openkit-source-digest": "sha256:105a6dba23ab6d7b9c4911b3edf3073cee57b967b90181edae35541ae2c34da7"
 }

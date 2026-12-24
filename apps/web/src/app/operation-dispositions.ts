@@ -199,7 +199,6 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'recovery.worker-list', disposition: { kind: 'live', surface: 'recovery' } },
   { key: 'scheduler.cancel', disposition: { kind: 'live', surface: 'automations' } },
   { key: 'scheduler.list', disposition: { kind: 'live', surface: 'recovery' } },
-  { key: 'scheduler.retry', disposition: { kind: 'live', surface: 'recovery' } },
   { key: 'sync.apply-plan-list', disposition: { kind: 'live', surface: 'workspace-changes' } },
   { key: 'sync.apply-result-list', disposition: { kind: 'live', surface: 'workspace-changes' } },
   { key: 'sync.apply-result-read', disposition: { kind: 'live', surface: 'workspace-changes' } },

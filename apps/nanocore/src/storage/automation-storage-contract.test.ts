@@ -52,7 +52,6 @@ import {
   findSchedulerAdmissionForTurnOffMain,
   listQueuedSchedulerAdmissionsOffMain,
   listWorkspaceSchedulerAdmissionsOffMain,
-  retryDeniedSchedulerAdmissionOffMain,
 } from './scheduler-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
@@ -572,21 +571,13 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       expect(occItem.record.publicationIssue).toBe('turn_missing');
     }
 
-    // Deny, retry, and cancel route off-Main.
+    // Deny and cancel route off-Main.
     const denied = await denySchedulerAdmissionOffMain(dataRoot, {
       queueEntryId: queued.queueEntryId,
       denialReason: 'authority-denied',
     });
     expect(denied.status).toBe('denied');
     expect(denied.denialReason).toBe('authority-denied');
-
-    const retried = await retryDeniedSchedulerAdmissionOffMain(dataRoot, {
-      queueEntryId: queued.queueEntryId,
-      workspaceId,
-      othersWaiting: 0,
-    });
-    expect(retried.status).toBe('queued');
-    expect(retried.denialReason).toBeNull();
 
     const cancelled = await cancelSchedulerAdmissionOffMain(dataRoot, {
       queueEntryId: queued.queueEntryId,
@@ -1254,7 +1245,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     );
   });
 
-  it('enforces canonical active User (A1), Core queue reservation (A2), absent profile binding (A3), zero Main SQLite (Comp A1), and retry/cancel actor Audit (Comp A2)', async () => {
+  it('enforces canonical active User (A1), Core queue reservation (A2), absent profile binding (A3), zero Main SQLite (Comp A1), and cancel actor Audit (Comp A2)', async () => {
     const fixture = createAutomationFixture();
     const {
       dataRoot,

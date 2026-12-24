@@ -158,11 +158,6 @@ export const RetryInterruptedWorkerCheckpointRequestSchema = z
   })
   .strict();
 
-/** Response payload returned after retrying one denied scheduler admission. */
-export const RetrySchedulerAdmissionResponseSchema = z.object({
-  retried: z.boolean(),
-});
-
 /** Response payload returned after cancelling one scheduler admission. */
 export const CancelSchedulerAdmissionResponseSchema = z.object({
   cancelled: z.boolean(),
@@ -419,9 +414,6 @@ export type ListInterruptedWorkerStatesResponse = z.infer<
 export type RetryInterruptedWorkerCheckpointRequest = z.infer<
   typeof RetryInterruptedWorkerCheckpointRequestSchema
 >;
-
-/** Response payload returned after retrying one denied scheduler admission. */
-export type RetrySchedulerAdmissionResponse = z.infer<typeof RetrySchedulerAdmissionResponseSchema>;
 
 /** Response payload returned after cancelling one scheduler admission. */
 export type CancelSchedulerAdmissionResponse = z.infer<

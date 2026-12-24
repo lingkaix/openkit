@@ -205,7 +205,6 @@ describe('automation, scheduler and recovery definitions', () => {
         true,
       ],
       ['scheduler.list', { workspaceId }, false],
-      ['scheduler.retry', { workspaceId, queueEntryId: 'queue_one' }, true],
       ['scheduler.cancel', { workspaceId, queueEntryId: 'queue_one' }, true],
       ['recovery.worker-list', {}, false],
       [

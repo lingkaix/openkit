@@ -1709,7 +1709,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     }
   });
 
-  it('admits, denies, retries, and cancels scheduler queue entries off-Main through admitCoreScheduler', async () => {
+  it('admits, denies, and cancels scheduler queue entries off-Main through admitCoreScheduler', async () => {
     const userId = allocateEntityId('usr');
     const fixture = createStorageFixture([userId]);
     try {
@@ -1755,7 +1755,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       const replayed = await admitCoreScheduler({ dataRoot: fixture.dataRoot }, createDraft);
       expect(replayed.entry.queueEntryId).toBe(queueEntryId);
 
-      // Deny -> retry -> cancel transitions commit cleanly off-Main via admitCoreScheduler.
+      // Deny -> cancel transitions commit cleanly off-Main via admitCoreScheduler.
       const denied = await admitCoreScheduler(
         { dataRoot: fixture.dataRoot },
         {
@@ -1765,12 +1765,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         }
       );
       expect(denied.entry.status).toBe('denied');
-
-      const retried = await admitCoreScheduler(
-        { dataRoot: fixture.dataRoot },
-        { mode: 'retry', workspaceId: fixture.workspaceId, queueEntryId, othersWaiting: 0 }
-      );
-      expect(retried.entry.status).toBe('queued');
 
       const cancelled = await admitCoreScheduler(
         { dataRoot: fixture.dataRoot },

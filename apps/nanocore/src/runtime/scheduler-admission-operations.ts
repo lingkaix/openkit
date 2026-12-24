@@ -1,6 +1,6 @@
 import type { SCHEDULER_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { ListSchedulerAdmissionsResponseSchema } from '@openkit/app-api-schemas';
-import { type ActorRef, isSealedTurnTerminal, type ReasoningEffort } from '@openkit/protocol';
+import type { ActorRef, ReasoningEffort } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
@@ -30,7 +30,6 @@ import {
   findSchedulerAdmissionForStartOffMain,
   listQueuedSchedulerAdmissionsOffMain,
   listWorkspaceSchedulerAdmissionsOffMain,
-  retryDeniedSchedulerAdmissionOffMain,
 } from '../storage/scheduler-storage-ops.js';
 import type { SchedulerAdmissionDenialReason } from '../storage/schema/index.js';
 
@@ -39,8 +38,7 @@ type SchedulerCredentialRef = z.infer<typeof SchedulerCredentialRefSchema>;
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import type { WorkInputRef } from '../storage/workspace-work-inputs-storage-ops.js';
 import { mayUseThread, requireThreadAccess, type ThreadAccessEntry } from './thread-access.js';
-import type { TurnExecution } from './turn-execution.js';
-import { getThreadAudience, getTurnMetadata, workspaceHistory } from './work-history.js';
+import { getThreadAudience, workspaceHistory } from './work-history.js';
 import { endTurn } from './work-history-writes.js';
 
 /** External trigger attribution carried on a scheduled admission. */
@@ -76,13 +74,6 @@ export type CoreSchedulerDraft =
         readonly timestamp?: string | undefined;
       };
       readonly external?: CoreSchedulerExternalSource | undefined;
-    }
-  | {
-      readonly mode: 'retry';
-      readonly queueEntryId: string;
-      readonly workspaceId: string;
-      readonly othersWaiting: number;
-      readonly actor?: Actor | undefined;
     }
   | {
       readonly mode: 'cancel';
@@ -130,14 +121,6 @@ export async function admitCoreScheduler<I extends CoreSchedulerDraft>(
       );
       return { kind: 'queue', entry: created };
     }
-    if (prepared.mode === 'retry') {
-      const retried = await retryDeniedSchedulerAdmissionOffMain(db.dataRoot, {
-        queueEntryId: prepared.queueEntryId,
-        workspaceId: prepared.workspaceId,
-        othersWaiting: prepared.othersWaiting,
-      });
-      return { kind: 'queue', entry: retried };
-    }
     if (prepared.mode === 'cancel') {
       const cancelled = await cancelSchedulerAdmissionOffMain(db.dataRoot, {
         queueEntryId: prepared.queueEntryId,
@@ -158,13 +141,11 @@ export async function admitCoreScheduler<I extends CoreSchedulerDraft>(
   }
 }
 
-/** Off-Main dependencies for Scheduler JSON operations (`scheduler.list`, `scheduler.retry`, `scheduler.cancel`). */
+/** Off-Main dependencies for Scheduler JSON operations (`scheduler.list`, `scheduler.cancel`). */
 export interface SchedulerAdmissionOperationDependencies {
   readonly dataRoot?: string | undefined;
   readonly coreDb?: Pick<CoreDb, 'dataRoot'> | undefined;
   readonly runtimeConfig?: Pick<RuntimeConfigManager, 'current'> | undefined;
-  /** Counts a retried entry among the Turns that wait. */
-  readonly whileAdmitting: TurnExecution['whileAdmitting'];
 }
 
 function asThreadAccessEntry(context: OperationInvocationContext): ThreadAccessEntry {
@@ -287,65 +268,6 @@ export function createSchedulerAdmissionOperationImplementations(
         ) {
           throw new OperationError(
             'scheduler_admissions_failed',
-            publishedErrorMessage(error),
-            400,
-            { cause: error }
-          );
-        }
-        throw error;
-      }
-    },
-
-    'scheduler.retry': async (input, context) => {
-      try {
-        const dataRoot = resolveDataRoot();
-        const { workspaceId, queueEntryId } = input;
-        const actingActor = publicOperationActor(context);
-        const auditRequestId =
-          context.publicRequestId ?? ('requestId' in context ? context.requestId : null);
-        const { turnId } = await requireVisibleEntry(dataRoot, workspaceId, queueEntryId, context);
-        // A refused start ends its Turn, and an ended Turn never runs again. The entry would wait for good.
-        const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
-        if (isSealedTurnTerminal((await getTurnMetadata(history, turnId)).status))
-          throw new OperationError(
-            'scheduler_admission_retry_failed',
-            'The Turn of this entry has ended. Send the work again to start a new one.',
-            409
-          );
-        const published = await dependencies.whileAdmitting((othersWaiting) =>
-          admitCoreScheduler(
-            { dataRoot },
-            { mode: 'retry', queueEntryId, workspaceId, othersWaiting },
-            async (request) => {
-              await requireVisibleEntry(dataRoot, workspaceId, queueEntryId, context);
-              return request;
-            }
-          )
-        );
-        const retried = published.entry;
-        await recordWorkspaceAuditEvent(dataRoot, {
-          workspaceId,
-          threadId: retried.threadId,
-          turnId: retried.turnId,
-          actor: { kind: 'user', id: actingActor.userId },
-          ...(context.authentication ? { authentication: context.authentication } : {}),
-          requestId: auditRequestId,
-          action: 'scheduler.admission.retry',
-          resource: `scheduler-admission:${retried.queueEntryId}`,
-          outcome: 'succeeded',
-          summary: 'Scheduler admission retried.',
-        });
-        return { retried: true };
-      } catch (error) {
-        if (error instanceof OperationError) throw error;
-        if (
-          error instanceof SchedulerAdmissionTransitionError ||
-          error instanceof StoreRecordNotFoundError ||
-          error instanceof SyntaxError ||
-          error instanceof z.ZodError
-        ) {
-          throw new OperationError(
-            'scheduler_admission_retry_failed',
             publishedErrorMessage(error),
             400,
             { cause: error }

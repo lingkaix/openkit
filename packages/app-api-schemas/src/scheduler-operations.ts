@@ -3,7 +3,6 @@ import { z } from 'zod';
 import {
   CancelSchedulerAdmissionResponseSchema,
   ListSchedulerAdmissionsResponseSchema,
-  RetrySchedulerAdmissionResponseSchema,
 } from './dashboard.js';
 import type { OperationDefinition } from './operation-contract.js';
 
@@ -38,15 +37,6 @@ export const SCHEDULER_OPERATION_DEFINITIONS = {
     mutating: false,
     inputSchema: z.object({ workspaceId: WorkspaceIdSchema }).strict(),
     outputSchema: ListSchedulerAdmissionsResponseSchema,
-  },
-  'scheduler.retry': {
-    stability: 'release-coupled',
-    binding: 'json',
-    returnsOneTimeSecret: false,
-    successStatus: 200,
-    ...mutation,
-    description: 'Retry one denied scheduler admission.',
-    outputSchema: RetrySchedulerAdmissionResponseSchema,
   },
   'scheduler.cancel': {
     stability: 'settled',

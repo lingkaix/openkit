@@ -286,12 +286,6 @@ describe('client-level command denial invalidation', () => {
       scope: { kind: 'workspace', workspaceId: WORKSPACE_A } as const,
     },
     {
-      surface: 'Recovery admission command',
-      operation: 'scheduler.retry',
-      input: { workspaceId: WORKSPACE_A, queueEntryId: 'queue-1' },
-      scope: { kind: 'workspace', workspaceId: WORKSPACE_A } as const,
-    },
-    {
       surface: 'Recovery cancel admission command',
       operation: 'scheduler.cancel',
       input: { workspaceId: WORKSPACE_A, queueEntryId: 'queue-1' },

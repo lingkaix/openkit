@@ -24,7 +24,6 @@ import {
   useCurrentWorkspaceId,
   useInterruptedWorkers,
   useRetryInterruptedWorker,
-  useRetrySchedulerAdmission,
   useSchedulerAdmissions,
   useWorkspaces,
   workerActionMessage,
@@ -85,7 +84,6 @@ export function RecoveryScreen() {
     admissionsQuery.kind === 'denied' ||
     (admissionsQuery.kind === 'observed' && admissionsQuery.retained);
   const retryWorker = useRetryInterruptedWorker();
-  const retryAdmission = useRetrySchedulerAdmission();
   const cancelAdmission = useCancelSchedulerAdmission();
   const { failed: disconnected } = useConnection();
   const [inspectedId, setInspectedId] = useState<string | null>(null);
@@ -376,46 +374,6 @@ export function RecoveryScreen() {
     );
   }
 
-  function retryAdmissionRow(row: RecoveryAdmissionRow) {
-    if (
-      schedulerActionsBlocked ||
-      admissionsLoading ||
-      row.workspaceId !== workspaceId ||
-      row.status !== 'denied'
-    ) {
-      return;
-    }
-    writeSchedulerOwner(row.workspaceId, {
-      target: { workspaceId: row.workspaceId, queueEntryId: row.queueEntryId },
-      status: row.status,
-      settled: false,
-      message: null,
-    });
-    const originWorkspaceId = row.workspaceId;
-    const originQueueEntryId = row.queueEntryId;
-    void retryAdmission
-      .mutateAsync({ workspaceId: row.workspaceId, queueEntryId: row.queueEntryId })
-      .then(
-        () => {
-          if (!matchesSchedulerOrigin(originWorkspaceId, originQueueEntryId)) return;
-          const owner = schedulerOwnersRef.current.get(originWorkspaceId);
-          if (!owner) return;
-          writeSchedulerOwner(originWorkspaceId, { ...owner, settled: true });
-          void settleAdmissionRead(originWorkspaceId, originQueueEntryId);
-        },
-        (error) => {
-          if (!matchesSchedulerOrigin(originWorkspaceId, originQueueEntryId)) return;
-          const owner = schedulerOwnersRef.current.get(originWorkspaceId);
-          if (!owner) return;
-          writeSchedulerOwner(originWorkspaceId, {
-            ...owner,
-            settled: true,
-            message: schedulerActionMessage(error, 'retry'),
-          });
-        }
-      );
-  }
-
   function cancelAdmissionRow(row: RecoveryAdmissionRow) {
     if (schedulerActionsBlocked || admissionsLoading || row.workspaceId !== workspaceId) return;
     writeSchedulerOwner(row.workspaceId, {
@@ -632,15 +590,6 @@ export function RecoveryScreen() {
                       <p className="text-sm font-bold text-fg-strong">{row.requestedAgentId}</p>
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      {row.status === 'denied' ? (
-                        <Button
-                          size="sm"
-                          isDisabled={schedulerActionsBlocked}
-                          onPress={() => retryAdmissionRow(row)}
-                        >
-                          Retry
-                        </Button>
-                      ) : null}
                       <Button
                         variant="secondary"
                         size="sm"

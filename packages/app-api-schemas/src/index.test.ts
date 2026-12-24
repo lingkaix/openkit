@@ -115,7 +115,6 @@ import {
   ReadKnowledgeSourceResponseSchema,
   RegisterKnowledgeSourceResponseSchema,
   RetryInterruptedWorkerCheckpointRequestSchema,
-  RetrySchedulerAdmissionResponseSchema,
   ReverseKnowledgeProposalRequestSchema,
   ReverseKnowledgeProposalResponseSchema,
   RevokeInboundCredentialResponseSchema,
@@ -4738,7 +4737,6 @@ describe('app api schemas', () => {
       })
     ).toEqual({ outcome: 'released_for_retry', turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64' });
     expect(CancelSchedulerAdmissionResponseSchema.parse({ cancelled: true }).cancelled).toBe(true);
-    expect(RetrySchedulerAdmissionResponseSchema.parse({ retried: true }).retried).toBe(true);
     expect(
       appApiSchemas.SchedulerAdmissionDenialReasonSchema.safeParse('no-healthy-target').success
     ).toBe(false);

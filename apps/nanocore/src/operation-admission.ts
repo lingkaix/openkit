@@ -162,7 +162,6 @@ const AGENT_WORK: ReadonlySet<OperationId | null> = new Set<OperationId>([
   'memory.maintain',
   'knowledge.server.tell',
   'knowledge.server.maintain',
-  'scheduler.retry',
 ]);
 
 /** Reads that show Actions. Only who may call an Action now learns that it exists. */
