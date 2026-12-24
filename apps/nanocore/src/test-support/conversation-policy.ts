@@ -42,26 +42,37 @@ export function arrangeSwitchedOff(
   administratorId: string,
   ...groups: readonly string[]
 ): Promise<void> {
-  const server = { owner: { kind: 'server' as const }, kind: 'server' as const, id: 'server' };
   return arrangePolicy(
     dataRoot,
     administratorId,
-    groups.map((group) => ({
-      id: `route-group-switch.${group}`,
-      effect: 'prohibit',
-      scope: {
-        subjects: [personOf(administratorId)],
-        actions: ['workspace.configure'],
-        resources: [
-          {
-            kind: 'container',
-            container: { owner: server.owner, kind: 'route-group-switch', id: group },
-          },
-        ],
-      },
-      lifetime: { anchor: server },
-    }))
+    groups.map((group) => switchOf(administratorId, group))
   );
+}
+
+/** The statement of an administrator that turns one group of entries off. */
+export function switchOf(administratorId: string, group: string) {
+  const owner = { kind: 'server' as const };
+  return {
+    id: `route-group-switch.${group}`,
+    kind: 'permission' as const,
+    state: 'active' as const,
+    effect: 'prohibit' as const,
+    grant: { kind: 'ordinary' as const },
+    author: personOf(administratorId),
+    authority: { kind: 'human' as const, userId: administratorId },
+    authoredAt: '2026-12-22T00:00:00.000Z',
+    scope: {
+      subjects: [personOf(administratorId)],
+      actions: ['workspace.configure' as const],
+      resources: [
+        {
+          kind: 'container' as const,
+          container: { owner, kind: 'route-group-switch' as const, id: group },
+        },
+      ],
+    },
+    lifetime: { anchor: { owner, kind: 'server' as const, id: 'server' } },
+  };
 }
 
 /** Restricts one Tool for the work of one person in one Workspace. */

@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import type { SwitchableRoute } from '@openkit/protocol/operations';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { arrangeSwitchedOff } from '../test-support/conversation-policy.js';
+import { arrangeSwitchedOff, switchOf } from '../test-support/conversation-policy.js';
 import {
   type Core,
   copyRoot,
@@ -12,7 +12,11 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { DiscordSender } from '../test-support/discord-sender.js';
-import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  type ModelProvider,
+  proposePolicy,
+  startModelProvider,
+} from '../test-support/model-provider-stub.js';
 import { issueToken } from '../test-support/outside-agent.js';
 import {
   endOfTask,
@@ -51,38 +55,40 @@ const GROUPS = ['llm-gateway', 'thread', 'mcp', 'discord', 'worker-mcp'];
 const QUESTION = { model: 'smart', messages: [{ role: 'user', content: 'Which harbor?' }] };
 const discord = new DiscordSender();
 let provider: ModelProvider;
+let seed: WorkerSeed;
+let administrator: Person;
 let open: Deployment;
 let closed: Deployment;
+/** Starts one more copy of the seeded deployment in which these groups are turned off. */
+let deploymentWithout: (...groups: readonly string[]) => Promise<Deployment>;
 
 beforeAll(async () => {
   provider = await startModelProvider();
   provider.answer = () => ({ text: 'The north one.' });
-  const seed = await seedWorkers(provider);
+  seed = await seedWorkers(provider);
   await discord.configure(seed.team.dataRoot);
   // What a person cannot make any more when the entries are off.
-  const { administrator, dataRoot, owner: seeded, workspaceId } = seed.team;
+  const { dataRoot, owner: seeded, workspaceId } = seed.team;
   const before = await startCore({ dataRoot, mode: 'server' });
   const owner = await openSession(before, 'owner');
-  const { token } = await issueToken(before, await openSession(before, 'administrator'), seeded, {
+  administrator = await openSession(before, 'administrator');
+  const { token } = await issueToken(before, administrator, seeded, {
     scope: 'workspace',
     workspaceIds: [workspaceId],
   });
   const thread = { workspaceId, name: 'Work', visibility: 'workspace' };
   const { id: threadId } = ok(await before.call('thread.create', thread, owner.session));
   await before.stop();
-  const switched = await copyRoot(dataRoot);
-  await arrangeSwitchedOff(switched, administrator.userId, ...GROUPS);
 
-  const run = async (from: WorkerSeed): Promise<Deployment> => {
-    const { core, host } = await openWorkers(from);
+  deploymentWithout = async (...groups) => {
+    const { core, host } = await openWorkers(seed, async (root) => {
+      if (groups.length) await arrangeSwitchedOff(root, administrator.userId, ...groups);
+    });
     host.worker = (turn) => turn.start();
     const task = await startTask(core, workspaceId, owner, threadId);
     return { core, host, owner, token, task, worker: await workerTurn(host, task) };
   };
-  [open, closed] = await Promise.all([
-    run(seed),
-    run({ ...seed, team: { ...seed.team, dataRoot: switched } }),
-  ]);
+  [open, closed] = await Promise.all([deploymentWithout(), deploymentWithout(...GROUPS)]);
 });
 
 afterAll(async () => {
@@ -188,3 +194,101 @@ describe('a Worker whose entries are turned off', () => {
     expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
   });
 });
+
+/** An earlier version of Core stored a switch of these groups too, and turned nothing off for it. */
+const NOT_OFFERED = ['worker-control', 'nanohost'];
+
+describe('a stored switch of a group that Core cannot turn off', () => {
+  it('turns nothing off', async () => {
+    const stored = await deploymentWithout(...NOT_OFFERED);
+    const { core, host, owner, task, worker } = stored;
+    for (const [entry, [use]] of Object.entries(ENTRIES))
+      expect([entry, await use(stored)]).toEqual([entry, { status: 200, refusal: '' }]);
+    await worker.finish();
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+  });
+
+  it('does not block another change of the Policy, and an administrator can remove it', async () => {
+    const core = await coreWithStoredSwitches();
+    const added = switchOf(administrator.userId, 'thread');
+    await change(core, (statements) => [...statements, added]);
+    expect(await switchedOff(core)).toEqual([...NOT_OFFERED, 'thread']);
+    for (const [index, group] of NOT_OFFERED.entries()) {
+      await change(core, (statements) => statements.filter((one) => groupOf(one) !== group));
+      expect(await switchedOff(core)).toEqual([...NOT_OFFERED.slice(index + 1), 'thread']);
+    }
+  });
+
+  it.each(NOT_OFFERED)('is not changed by a new version of it: %s', async (group) => {
+    const core = await coreWithStoredSwitches();
+    const refusal = await refusalOf(core, (statements) =>
+      statements.map((one) => (groupOf(one) === group ? { ...one, state: 'inactive' } : one))
+    );
+    const { id } = switchOf(administrator.userId, group);
+    for (const told of ['policy_switch_not_offered', group, id]) expect(refusal).toContain(told);
+    expect(await switchedOff(core)).toEqual(NOT_OFFERED);
+  });
+});
+
+describe('a new switch', () => {
+  it.each([
+    ...NOT_OFFERED.map((group) => [group, ['policy_switch_not_offered', group, 'night-rest']]),
+    ['no-such-group', ['configuration_request_rejected']],
+  ] as const)('is refused for the group %s, which Core cannot turn off', async (group, told) => {
+    const { core } = open;
+    const added = { ...switchOf(administrator.userId, group), id: 'night-rest' };
+    const refusal = await refusalOf(core, (statements) => [...statements, added]);
+    for (const word of told) expect(refusal).toContain(word);
+    expect(await switchedOff(core)).toEqual([]);
+  });
+});
+
+/** A statement of the Policy, as an administrator reads it. */
+interface Statement {
+  readonly id: string;
+  readonly scope: {
+    readonly resources: readonly { readonly container?: { kind: string; id: string } }[];
+  };
+}
+type Revision = (statements: readonly Statement[]) => readonly object[];
+
+/** The group that a statement turns off, or nothing when it is no switch. */
+function groupOf({ scope }: Statement): string | undefined {
+  const [resource] = scope.resources;
+  return resource?.container?.kind === 'route-group-switch' ? resource.container.id : undefined;
+}
+
+/** Prepares a change of the Policy with the steps of an administrator. */
+const propose = (core: Core, revise: Revision) =>
+  proposePolicy(core, provider, administrator, (document) => ({
+    ...document,
+    statements: revise(document.statements),
+  }));
+
+async function change(core: Core, revise: Revision): Promise<void> {
+  const { session } = administrator;
+  const proposal = await propose(core, revise);
+  ok(await core.call('administration.configuration-apply', proposal, session));
+}
+
+/** What an administrator is told when Core prepares no candidate for a change. */
+async function refusalOf(core: Core, revise: Revision): Promise<string> {
+  const outcome = await propose(core, revise).catch((error: Error) => error);
+  if (!(outcome instanceof Error)) throw new Error('Core prepared a candidate for this change.');
+  return outcome.message;
+}
+
+/** The groups for which the Policy file has a switch. */
+async function switchedOff(core: Core): Promise<string[]> {
+  const { session } = administrator;
+  const { content } = ok(await core.call('runtime.file-read', { id: 'server.jsonc' }, session));
+  const statements: Statement[] = JSON.parse(content).policy?.mediation?.statements ?? [];
+  return statements.flatMap((statement) => groupOf(statement) ?? []);
+}
+
+/** A running Core whose Policy still has the switches of the earlier version. */
+async function coreWithStoredSwitches(): Promise<Core> {
+  const root = await copyRoot(seed.team.dataRoot);
+  await arrangeSwitchedOff(root, administrator.userId, ...NOT_OFFERED);
+  return startCore({ dataRoot: root, mode: 'server', identified: true });
+}
