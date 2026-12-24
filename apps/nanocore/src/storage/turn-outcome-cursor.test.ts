@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { historyReadOperations } from '../runtime/history-operations.js';
+import { historyReadOperations, isViewerWaitingOnTurnInTx } from '../runtime/history-operations.js';
 import { readViewerTurnOutcomesInTx } from '../runtime/work-lineage.js';
 import {
   createStorageOperationRegistry,
@@ -203,16 +203,18 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
       actor: { kind: 'user', id: OWNER_ID },
       text: 'Run this for me',
     });
+    const userMessageId = allocateEntityId('it');
     workspace
       .prepare(
         `INSERT INTO control_product_entries (
            kind, turn_id, sequence, id, revision, is_current,
+           turn_admission_order, item_order,
            schema_version, content_json, identity_json, read_metadata_json
-         ) VALUES ('item', ?, 1, ?, 1, 1, 1, ?, ?, '{}')`
+         ) VALUES ('item', ?, 1, ?, 1, 1, 1, 1, 1, ?, ?, '{}')`
       )
       .run(
         turn1Id,
-        allocateEntityId('it'),
+        userMessageId,
         JSON.stringify({
           reference: {
             representation: 'inline',
@@ -223,7 +225,14 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
           byteLength: Buffer.byteLength(userMessageBody, 'utf8'),
           mediaType: 'application/json',
         }),
-        JSON.stringify({ type: 'user-message' })
+        JSON.stringify({
+          id: userMessageId,
+          workspaceId,
+          threadId,
+          turnId: turn1Id,
+          type: 'user-message',
+          actor: { kind: 'user', id: OWNER_ID },
+        })
       );
 
     // Turn 2: an agent/system triggers a follow-up Turn that fails (viewerStartedRun is null/false,
@@ -274,6 +283,7 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
       owner: { kind: 'workspace', workspaceId },
       caller: ownerCaller,
       turnIds: [turn2Id],
+      includeViewerWaitsOn: true,
     });
     const memberStarts = executeRegisteredStorageRead<
       readonly { readonly turnId: string; readonly viewerWaitsOn?: boolean }[]
@@ -281,6 +291,7 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
       owner: { kind: 'workspace', workspaceId },
       caller: memberCaller,
       turnIds: [turn2Id],
+      includeViewerWaitsOn: true,
     });
 
     expect(ownerStarts[0]?.viewerWaitsOn).toBe(true);
@@ -303,5 +314,180 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
     );
     expect(ownerOutcomes.events.map((e) => e.turnId)).toEqual([turn2Id]);
     expect(memberOutcomes.events).toEqual([]);
+  });
+
+  it('N8-B2: resolves last-speaker sender from identity_json via control_items_thread_read_idx and skips viewerWaitsOn when not requested', () => {
+    const { workspace, workspaceId } = fixture;
+    const threadId = allocateEntityId('th');
+    const now = '2026-12-24T12:00:00.000Z';
+    const ownerCaller = {
+      kind: 'user' as const,
+      userId: OWNER_ID,
+      isDeploymentAdministrator: false,
+    };
+    const memberCaller = {
+      kind: 'user' as const,
+      userId: MEMBER_ID,
+      isDeploymentAdministrator: false,
+    };
+
+    workspace
+      .prepare(
+        `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
+         VALUES (?, ?, 'active', 1, 1, ?)`
+      )
+      .run(
+        threadId,
+        workspaceId,
+        JSON.stringify(
+          writeRetainedV1({
+            id: threadId,
+            owner: { kind: 'workspace', workspaceId },
+            name: 'Long message thread',
+            preview: 'Long message thread',
+            status: 'active',
+            entryPath: 'conversation',
+            visibility: 'workspace',
+            createdAt: now,
+            updatedAt: now,
+          })
+        )
+      );
+
+    // Turn 1 has triggerActor = MEMBER_ID, but its offloaded (non-inline) user-message Item
+    // carries sender actor = OWNER_ID in identity_json. Reading identity_json must return OWNER_ID
+    // without falling back to triggerActor or scanning content_json.
+    const turn1Id = allocateEntityId('tu');
+    workspace
+      .prepare(
+        `INSERT INTO control_turns (id, thread_id, status, admission_order, schema_version, revision, record_json)
+         VALUES (?, ?, 'Completed', 1, 1, 1, ?)`
+      )
+      .run(
+        turn1Id,
+        threadId,
+        JSON.stringify(
+          writeRetainedV1({
+            id: turn1Id,
+            threadId,
+            owner: { kind: 'workspace', workspaceId },
+            triggerActor: { kind: 'user', id: MEMBER_ID },
+            error: null,
+            configVersion: null,
+            createdAt: now,
+            updatedAt: now,
+            startedAt: now,
+            completedAt: now,
+            durationMs: 1,
+          })
+        )
+      );
+    const longItemId = allocateEntityId('it');
+    workspace
+      .prepare(
+        `INSERT INTO control_product_entries (
+           kind, turn_id, sequence, id, revision, is_current,
+           turn_admission_order, item_order,
+           schema_version, content_json, identity_json, read_metadata_json
+         ) VALUES ('item', ?, 1, ?, 1, 1, 1, 1, 1, ?, ?, '{}')`
+      )
+      .run(
+        turn1Id,
+        longItemId,
+        JSON.stringify({
+          reference: {
+            representation: 'file',
+            relativePath: 'items/offloaded.json',
+            contentDigest: `sha256:${'a'.repeat(64)}`,
+            ownerScope: { kind: 'workspace', workspaceId },
+          },
+          byteLength: 100_000,
+          mediaType: 'application/json',
+        }),
+        JSON.stringify({
+          id: longItemId,
+          workspaceId,
+          threadId,
+          turnId: turn1Id,
+          type: 'user-message',
+          actor: { kind: 'user', id: OWNER_ID },
+        })
+      );
+
+    const turn2Id = allocateEntityId('tu');
+    workspace
+      .prepare(
+        `INSERT INTO control_turns (id, thread_id, status, admission_order, schema_version, revision, record_json)
+         VALUES (?, ?, 'Failed', 2, 1, 1, ?)`
+      )
+      .run(
+        turn2Id,
+        threadId,
+        JSON.stringify(
+          writeRetainedV1({
+            id: turn2Id,
+            threadId,
+            owner: { kind: 'workspace', workspaceId },
+            triggerActor: { kind: 'agent', id: 'goal-coordinator', responsibleUserId: MEMBER_ID },
+            error: { code: 'worker_failed', message: 'boom' },
+            configVersion: null,
+            createdAt: now,
+            updatedAt: now,
+            startedAt: now,
+            completedAt: now,
+            durationMs: 1,
+          })
+        )
+      );
+
+    // Capture SQL statements executed by isViewerWaitingOnTurnInTx to verify index usage.
+    const executedSql: string[] = [];
+    const tx = {
+      get: <T>(sql: string, ...params: unknown[]) => {
+        executedSql.push(sql);
+        return workspace.prepare(sql).get(...params) as T | undefined;
+      },
+      all: <T>(sql: string, ...params: unknown[]) => {
+        executedSql.push(sql);
+        return workspace.prepare(sql).all(...params) as T[];
+      },
+    };
+
+    expect(
+      isViewerWaitingOnTurnInTx(
+        tx,
+        workspaceId,
+        threadId,
+        { kind: 'agent', id: 'goal-coordinator' },
+        ownerCaller
+      )
+    ).toBe(true);
+    expect(
+      isViewerWaitingOnTurnInTx(
+        tx,
+        workspaceId,
+        threadId,
+        { kind: 'agent', id: 'goal-coordinator' },
+        memberCaller
+      )
+    ).toBe(false);
+
+    const itemQuery = executedSql.find((sql) => sql.includes('control_product_entries'));
+    expect(itemQuery).toContain('INDEXED BY control_items_thread_read_idx');
+    const plan = workspace.prepare(`EXPLAIN QUERY PLAN ${itemQuery!}`).all(threadId) as Array<{
+      detail: string;
+    }>;
+    expect(plan.some((row) => row.detail.includes('control_items_thread_read_idx'))).toBe(true);
+
+    // thread.dashboard calls history.turn.starts without includeViewerWaitsOn -> viewerWaitsOn is omitted.
+    const registry = createStorageOperationRegistry([historyReadOperations]);
+    const dashboardStarts = executeRegisteredStorageRead<
+      readonly { readonly turnId: string; readonly viewerWaitsOn?: boolean }[]
+    >(registry, workspace, `workspace:${workspaceId}`, 'workspace', 1, 'history.turn.starts', {
+      owner: { kind: 'workspace', workspaceId },
+      caller: ownerCaller,
+      turnIds: [turn2Id],
+    });
+    expect(dashboardStarts[0]?.viewerWaitsOn).toBeUndefined();
   });
 });

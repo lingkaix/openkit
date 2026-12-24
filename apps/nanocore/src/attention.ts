@@ -59,12 +59,13 @@ export async function presentAttention(
     ...workspaceHistory(dataRoot, workspaceId, context.caller),
     signal: context.signal,
   };
+  const includeViewerWaitsOn = options?.includeViewerWaitsOn === true;
   const starts = await readTurnStarts(
     history,
-    rows.flatMap(({ turnId }) => (turnId ? [turnId] : []))
+    rows.flatMap(({ turnId }) => (turnId ? [turnId] : [])),
+    { includeViewerWaitsOn }
   );
   const viewerId = context.caller.kind === 'user' ? context.caller.userId : null;
-  const includeViewerWaitsOn = options?.includeViewerWaitsOn === true;
   return rows
     .flatMap((row) => {
       const start = row.turnId ? starts.get(row.turnId) : undefined;
@@ -130,6 +131,6 @@ function originOf(
         ? viewerStartedRun
         : false
       : null,
-    ...(includeViewerWaitsOn ? { viewerWaitsOn: start.viewerWaitsOn } : {}),
+    ...(includeViewerWaitsOn ? { viewerWaitsOn: start.viewerWaitsOn === true } : {}),
   };
 }

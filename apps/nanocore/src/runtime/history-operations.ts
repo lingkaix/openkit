@@ -1,10 +1,5 @@
 import type { Item, Thread } from '@openkit/protocol';
-import {
-  ContentBodySchema,
-  type ContentOwner,
-  contentMount,
-  readInlineContentBody,
-} from '../storage/content-body.js';
+import { type ContentOwner, contentMount } from '../storage/content-body.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
@@ -168,32 +163,22 @@ export function isViewerWaitingOnTurnInTx(
     const loaded = readGoal(tx, { workspaceId, goalId: goalRow.goalId });
     if (loaded?.goal.responsibleUserId === caller.userId) return true;
   }
-  const owner = { kind: 'workspace' as const, workspaceId };
-  const recentMessages = tx.all<{ readonly turnId: string; readonly content: string }>(
-    `SELECT e.turn_id AS turnId, e.content_json AS content
-     FROM control_product_entries e
-     JOIN control_turns t ON t.id = e.turn_id
-     WHERE e.kind = 'item' AND e.is_current = 1 AND t.thread_id = ?
-       AND json_extract(e.identity_json, '$.type') = 'user-message'
-     ORDER BY e.rowid DESC LIMIT 10`,
+  const recentMessages = tx.all<{ readonly identity: string }>(
+    `SELECT identity_json AS identity
+     FROM control_product_entries INDEXED BY control_items_thread_read_idx
+     WHERE kind = 'item' AND is_current = 1
+       AND json_extract(identity_json, '$.threadId') = ?
+       AND json_extract(identity_json, '$.type') = 'user-message'
+     ORDER BY turn_admission_order DESC, item_order DESC
+     LIMIT 10`,
     threadId
   );
   for (const row of recentMessages) {
     try {
-      const body = readInlineContentBody(owner, ContentBodySchema.parse(JSON.parse(row.content)));
-      if (body) {
-        const parsed = JSON.parse(body) as {
-          type?: unknown;
-          actor?: { kind?: unknown; id?: unknown };
-        };
-        if (parsed.type !== 'user-message') continue;
-        if (parsed.actor?.kind === 'user') return parsed.actor.id === caller.userId;
-        continue;
-      }
-      const msgTurn = readTurnRow(tx, owner, row.turnId);
-      if (msgTurn?.turn.triggerActor.kind === 'user') {
-        return msgTurn.turn.triggerActor.id === caller.userId;
-      }
+      const parsed = JSON.parse(row.identity) as {
+        actor?: { kind?: unknown; id?: unknown };
+      };
+      if (parsed.actor?.kind === 'user') return parsed.actor.id === caller.userId;
     } catch {
       // Ignore unparseable item metadata.
     }
@@ -210,8 +195,8 @@ export interface TurnStart extends Pick<TurnMetadata, 'triggerActor' | 'triggerS
   readonly waiting: boolean;
   /** How many Turns the Thread admitted after this one. */
   readonly laterTurns: number;
-  /** Whether the reading caller waits on this Turn (`isViewerWaitingOnTurnInTx`). */
-  readonly viewerWaitsOn: boolean;
+  /** Present only when requested (`attention.list`): whether the reading caller waits on this Turn. */
+  readonly viewerWaitsOn?: boolean;
 }
 
 /** The stored facts that decide who may use one Thread. */
@@ -363,11 +348,16 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
     validateInput: (payload: unknown) => ({
       ...parseHistoryRequest(payload),
       turnIds: requireTexts(payload, 'turnIds'),
+      includeViewerWaitsOn:
+        (payload as { includeViewerWaitsOn?: unknown }).includeViewerWaitsOn === true,
     }),
     validateOutput: (value: unknown) => value as TurnStart[],
     handler: (
       ctx: StorageReadContext,
-      input: HistoryRequest & { readonly turnIds: readonly string[] }
+      input: HistoryRequest & {
+        readonly turnIds: readonly string[];
+        readonly includeViewerWaitsOn: boolean;
+      }
     ): TurnStart[] =>
       [...new Set(input.turnIds)].flatMap((turnId) => {
         const row = readVisibleTurn(ctx.tx, input, turnId);
@@ -379,8 +369,8 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
           row.admissionOrder
         )!.count;
         const waiting = row.state === 'Waiting';
-        const viewerWaitsOn =
-          input.owner.kind === 'workspace'
+        const viewerWaitsOn = input.includeViewerWaitsOn
+          ? input.owner.kind === 'workspace'
             ? isViewerWaitingOnTurnInTx(
                 ctx.tx,
                 input.owner.workspaceId,
@@ -390,7 +380,8 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
               )
             : input.caller.kind === 'user' &&
               triggerActor.kind === 'user' &&
-              triggerActor.id === input.caller.userId;
+              triggerActor.id === input.caller.userId
+          : undefined;
         return [
           {
             turnId,
@@ -400,7 +391,7 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
             startedAt,
             waiting,
             laterTurns,
-            viewerWaitsOn,
+            ...(viewerWaitsOn !== undefined ? { viewerWaitsOn } : {}),
           },
         ];
       }),

@@ -131,11 +131,21 @@ export async function getTurnMetadata(scope: HistoryScope, turnId: string): Prom
 /** Reads who started each Turn. A Turn that is missing or that the caller may not see is left out. */
 export async function readTurnStarts(
   scope: HistoryScope,
-  turnIds: readonly string[]
+  turnIds: readonly string[],
+  readOptions?: { readonly includeViewerWaitsOn?: boolean | undefined }
 ): Promise<ReadonlyMap<string, TurnStart>> {
   if (turnIds.length === 0) return new Map();
   const { target, client, request, options } = await connectHistory(scope);
-  const starts = await client.read(target, operations.turnStarts, { ...request, turnIds }, options);
+  const starts = await client.read(
+    target,
+    operations.turnStarts,
+    {
+      ...request,
+      turnIds,
+      includeViewerWaitsOn: readOptions?.includeViewerWaitsOn === true,
+    },
+    options
+  );
   return new Map(starts.map((start) => [start.turnId, start]));
 }
 
