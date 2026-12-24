@@ -94,7 +94,6 @@ import {
   resolveReferenceChecks,
 } from './notebook-edit.js';
 import { withNotebookGate } from './notebook-gate.js';
-import type { NotebookComparison } from './notebook-origins.js';
 import { pageDigest, validateNotebookCandidate } from './notebook-validation.js';
 import { attributedNotebookPageBytes, createDefaultScopeKnowledgeSchemaText } from './okf.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
@@ -1869,10 +1868,9 @@ export function createKnowledgeOperationImplementations(dependencies: {
         });
         const compared = await compareForReader(
           viewOf(dataRoot, loaded, context),
-          history.revisions.map(({ metadata, parentRevision, revision }) => ({
+          history.revisions.map(({ parentRevision, revision }) => ({
             before: parentRevision,
             after: revision,
-            references: metadata.sourceReferences,
           }))
         );
         const revisions = history.revisions.map(({ metadata, parentRevision, revision }, index) => {
@@ -2208,6 +2206,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             ]),
           ];
           const refCheck = await resolveReferenceChecks({
+            ownerScope,
             pageScopeId,
             filesForPins: baseFiles,
             readableSources: readableSourceDigests,
@@ -2402,11 +2401,9 @@ export function createKnowledgeOperationImplementations(dependencies: {
           );
         }
         const loaded = await loadNotebookForHead(workspaceRoot, row.head, context.signal);
-        const { metadata } = await loaded.notebook.inspectRevisionAsync(proposal.candidateRevision);
         await assertVisible(viewOf(dataRoot, loaded, context), {
           before: proposal.baseRevision,
           after: proposal.candidateRevision,
-          references: metadata.sourceReferences,
         });
         const [before, after] = await Promise.all([
           loaded.notebook.readContentAsync(proposal.baseRevision),
@@ -2579,7 +2576,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
             await assertPublishable(viewOf(dataRoot, loaded, context), {
               before: proposal.baseRevision,
               after: proposal.candidateRevision,
-              references: retained.metadata.sourceReferences,
             });
             await loaded.notebook.verifyCandidateForPublishAsync({
               baseRevision: proposal.baseRevision,
@@ -2875,6 +2871,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           }
           const pageScopeId = `page/workspace/${workspaceId}/${loaded.head.knowledgeBaseId}`;
           const refCheck = await resolveReferenceChecks({
+            ownerScope,
             pageScopeId,
             filesForPins: candidateFiles,
             readableSources: readableSourceDigests,
@@ -3029,16 +3026,13 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
       if (open.length === 0) return [];
       const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
       const loaded = await loadNotebookForHead(workspaceRoot, listed.head, context.signal);
-      const comparisons: NotebookComparison[] = [];
-      for (const { proposal } of open) {
-        const { metadata } = await loaded.notebook.inspectRevisionAsync(proposal.candidateRevision);
-        comparisons.push({
-          before: proposal.baseRevision,
-          after: proposal.candidateRevision,
-          references: metadata.sourceReferences,
-        });
-      }
-      const compared = await compareForReader(viewOf(dataRoot, loaded, context), comparisons);
+      const compared = await compareForReader(
+        viewOf(dataRoot, loaded, context),
+        open.map(({ proposal: { baseRevision, candidateRevision } }) => ({
+          before: baseRevision,
+          after: candidateRevision,
+        }))
+      );
       const rows: HumanAttentionRow[] = [];
       for (const [index, entry] of open.entries()) {
         if (!compared[index]?.isVisible) continue;

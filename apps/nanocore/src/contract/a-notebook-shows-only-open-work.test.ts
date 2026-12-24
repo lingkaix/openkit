@@ -115,6 +115,25 @@ describe('Proposal Review, Application, And Reversal: what enters the notebook o
   });
 });
 
+describe('Scope And Relationships: a page that is marked as confidential', () => {
+  it('is cited by no other page, and by no Proposal', async () => {
+    const marked = notebook.text('vault', 'For few.').replace('"normal"', '"confidential"');
+    ok(await notebook.create('vault', marked));
+    const cited = await notebook.citing('vault');
+    const before = await notebook.revision();
+    const about = notebook.text('vault-about', 'What it says.', [cited]);
+    for (const reply of [
+      await notebook.create('vault-about', about),
+      await notebook.propose('vault-about', about, [cited]),
+      await notebook.propose('vault-about', notebook.text('vault-about', 'Beside.'), [cited]),
+    ]) {
+      expect(refusal(reply), reply.raw).toEqual(REFUSED);
+      expect(reply.raw).toContain('marked as restricted or confidential');
+    }
+    expect(await notebook.revision()).toBe(before);
+  });
+});
+
 describe('Scope And Relationships: a page whose origin is closed to a member', () => {
   it('is absent for that member, and nothing tells of it', async () => {
     const { threadId } = await writeChain('lock');
@@ -192,6 +211,46 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     ok(await read(team.owner));
     const { items } = ok(await notebook.call('attention.list', {}, team.member));
     expect(JSON.stringify(items)).not.toContain('coral');
+  });
+
+  it('stays closed when only its accepted Proposal named that origin, also through other pages', async () => {
+    const threadId = await notebook.thread('workspace');
+    const source = await notebook.source(threadId);
+    const accept = async (id: string, cites: readonly string[]) => {
+      const { proposal } = ok(await notebook.propose(id, notebook.text(id, `Of ${id}.`), cites));
+      const read = await notebook.call('knowledge.proposal.read', { proposalId: proposal.id });
+      ok(await notebook.accept(ok(read)));
+      return notebook.revision();
+    };
+    const before = await notebook.revision();
+    await accept('atoll', [source]);
+    const cited = await notebook.citing('atoll');
+    ok(await notebook.create('atoll-about', notebook.text('atoll-about', 'About it.', [cited])));
+    const accepted = await accept('atoll-near', [cited]);
+    ok(await notebook.create('islet', notebook.text('islet', 'Of its own.')));
+    const pages = ['atoll', 'atoll-about', 'atoll-near'];
+    expect(await notebook.ids(team.member)).toEqual(expect.arrayContaining([...pages, 'islet']));
+
+    await close(threadId);
+    const diff = async (id: string, person = team.member) =>
+      notebook.call(
+        'knowledge.notebook.diff',
+        { baseRevision: before, fromRevision: await notebook.revision(), pageIds: [id] },
+        person
+      );
+    const seen = await notebook.ids(team.member);
+    for (const id of pages) {
+      expect(seen).not.toContain(id);
+      expect(refusal(await diff(id)), id).toEqual(REFUSED);
+      ok(await diff(id, team.owner));
+    }
+    expect(seen).toContain('islet');
+    ok(await diff('islet'));
+
+    // The same text does not come back without its origin, whoever brings it.
+    const { contentDigest } = (await notebook.list()).find(({ id }) => id === 'atoll-near')!;
+    ok(await notebook.remove('atoll-near', contentDigest));
+    expect(refusal(await notebook.restore('atoll-near', accepted))).toEqual(REFUSED);
   });
 
   it('is changed and removed only by somebody who may read what goes away', async () => {

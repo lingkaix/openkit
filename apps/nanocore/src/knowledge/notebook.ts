@@ -45,6 +45,16 @@ function serializeCommitMetadata(metadata: NotebookCommitMetadata, marked: boole
   })}\n`;
 }
 
+/** One changed page in the raw log of Git: its new object and its path. */
+const PROPOSED_FILE = /:\d+ \d+ [a-f0-9]+ ([a-f0-9]+) [A-Z]\d*\0pages\/([^\0]+)\0/g;
+
+/** The text that a Proposal gave a page, and what the Proposal says that it was made from. */
+export interface ProposedText {
+  readonly path: string;
+  readonly content: string;
+  readonly sourceReferences: readonly string[];
+}
+
 export interface InitialNotebookRevision {
   readonly files?: Readonly<Record<string, string>>;
   readonly sourcePointers?: Readonly<Record<string, string>>;
@@ -564,20 +574,7 @@ export class KnowledgeNotebook {
     const boundary = commit.indexOf('\n\n');
     const headers = commit.slice(0, boundary).split('\n');
     const parents = headers.filter((header) => header.startsWith('parent '));
-    const message = commit.slice(boundary + 2);
-    let metadata: NotebookCommitMetadata;
-    try {
-      const parsed: unknown = JSON.parse(message);
-      metadata = NotebookCommitMetadataSchema.parse(parsed);
-      // Historical absence keeps its original canonical bytes; explicit markers remain closed.
-      const marked =
-        typeof parsed === 'object' && parsed !== null && Object.hasOwn(parsed, 'schemaVersion');
-      // Service serialization also rejects duplicate keys and trailing JSON fragments.
-      if (message !== serializeCommitMetadata(metadata, marked))
-        throw new Error('Invalid metadata.');
-    } catch {
-      throw new NotebookError('recovery_required');
-    }
+    const metadata = this.decodeMessage(commit.slice(boundary + 2));
     if (
       boundary < 0 ||
       parents.length > 1 ||
@@ -585,6 +582,23 @@ export class KnowledgeNotebook {
     )
       throw new NotebookError('recovery_required');
     return { revision, parentRevision: parents[0]?.slice('parent '.length) ?? null, metadata };
+  }
+
+  /** Decodes what the service wrote as the message of a commit. */
+  private decodeMessage(message: string): NotebookCommitMetadata {
+    try {
+      const parsed: unknown = JSON.parse(message);
+      const metadata = NotebookCommitMetadataSchema.parse(parsed);
+      // Historical absence keeps its original canonical bytes; explicit markers remain closed.
+      const marked =
+        typeof parsed === 'object' && parsed !== null && Object.hasOwn(parsed, 'schemaVersion');
+      // Service serialization also rejects duplicate keys and trailing JSON fragments.
+      if (message !== serializeCommitMetadata(metadata, marked))
+        throw new Error('Invalid metadata.');
+      return metadata;
+    } catch {
+      throw new NotebookError('recovery_required');
+    }
   }
 
   /** Validates Page and Source tree entries and requires the reserved index. */
@@ -1257,6 +1271,47 @@ export class KnowledgeNotebook {
   async revisionsOfPageAsync(revision: string, path: string): Promise<readonly string[]> {
     const args = ['--literal-pathspecs', 'log', '--format=%H', revision, '--', `pages/${path}`];
     return (await this.gitAsync(args)).split('\n').filter(Boolean);
+  }
+
+  /** The text of each page that a Proposal changed up to one of these revisions, with what the Proposal names. */
+  async proposedTextsAsync(revisions: readonly string[]): Promise<readonly ProposedText[]> {
+    if (revisions.length === 0) return [];
+    const log = await this.gitAsync([
+      'log',
+      ...['--fixed-strings', '--grep="kind":"proposal"', '--no-renames', '--no-abbrev', '--raw'],
+      ...['-z', '--format=%x01%B%x02', ...revisions, '--', 'pages/'],
+    ]);
+    const found: Omit<ProposedText, 'content'>[] = [];
+    const objects: string[] = [];
+    // The message of a commit is JSON, so it holds neither of the two marks.
+    for (const commit of log.split('\x01').slice(1)) {
+      const [message = '', files = ''] = commit.split('\x02');
+      const { authority, sourceReferences } = this.decodeMessage(message);
+      if (authority.kind !== 'proposal' || sourceReferences.length === 0) continue;
+      for (const [, object, path] of files.matchAll(PROPOSED_FILE)) {
+        if (!object || !path) throw new NotebookError('recovery_required');
+        if (/^0+$/.test(object)) continue;
+        found.push({ path, sourceReferences });
+        objects.push(object);
+      }
+    }
+    const contents = await this.readBlobsAsync(objects);
+    return found.map((text, index) => ({ ...text, content: contents[index] as string }));
+  }
+
+  private async readBlobsAsync(objects: readonly string[]): Promise<readonly string[]> {
+    if (objects.length === 0) return [];
+    const bytes = await this.gitBytesAsync(
+      ['cat-file', '--batch'],
+      objects.map((id) => `${id}\n`).join(''),
+      'OpenKit',
+      objects.length * (GIT_OUTPUT_BYTES + 128)
+    );
+    const blobs = this.decodeObjectsBatch(
+      objects.map((id) => ({ id, type: 'blob' })),
+      bytes
+    );
+    return blobs.map((blob, index) => this.decodeBlob(objects[index] as string, blob));
   }
 
   /** Returns the same bounded published ancestry page off the event loop without synchronous Git children. */

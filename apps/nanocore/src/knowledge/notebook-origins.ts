@@ -4,6 +4,7 @@ import type { KnowledgeNotebook } from './notebook.js';
 import { pageScopeOf } from './notebook-edit.js';
 import { pageDigest } from './notebook-validation.js';
 import {
+  attributedNotebookPageBytes,
   parseKnowledgePageSourceReference,
   parseOkfDocument,
   parseScopeKnowledgeSchema,
@@ -18,6 +19,9 @@ import { decodeSourcePointer } from './source-pointers.js';
  * A page names what it was made from. That can be another page, so the work behind a text is found
  * by following every step. A page names the exact text that it cites, so the text of that time
  * counts, and not what the cited page says today.
+ *
+ * A Proposal can name more than the text of its page does. That belongs to exactly this text, also
+ * after later changes of other pages, and when somebody brings the text back.
  */
 
 /** One page or Source, before and after a change. Null means that it does not exist there. */
@@ -34,7 +38,7 @@ export interface NotebookComparison {
   readonly after: string;
   /** The texts that an edit puts in place of the ones in `after`. It removes those that are null. */
   readonly edit?: Readonly<Record<string, string | null>> | undefined;
-  /** What the later state names beside its texts, for all of them. A Proposal can name more. */
+  /** What the edit names beside its texts, for all of them, while no Proposal is stored yet. */
   readonly references?: readonly string[] | undefined;
   /** Without them, every page and Source counts that is not the same in both states. */
   readonly paths?: readonly string[] | undefined;
@@ -91,6 +95,22 @@ export async function readNotebookOrigins(
   const texts = new Map<string, string>();
   const steps = new Map<string, Promise<Step>>();
   const revisions = new Map<string, Promise<readonly string[]>>();
+  const proposed = new Map<string, Set<string>>();
+  /** A text of one page. Who admitted it is written in the text and makes no other text of it. */
+  const textKey = (path: string, content: string) => {
+    try {
+      return `${path}\0${attributedNotebookPageBytes(path, content, ownerScope, 'user-authored')}`;
+    } catch {
+      return `${path}\0${content}`;
+    }
+  };
+  const compared = new Set(comparisons.flatMap(({ before, after }) => [before ?? after, after]));
+  for (const text of await notebook.proposedTextsAsync([...compared])) {
+    const key = textKey(text.path, text.content);
+    const names = proposed.get(key) ?? new Set();
+    for (const reference of text.sourceReferences) names.add(reference);
+    proposed.set(key, names);
+  }
 
   function stateOf(revision: string): Promise<State> {
     const known = states.get(revision);
@@ -169,7 +189,9 @@ export async function readNotebookOrigins(
     if (content === null) return follow(state, []);
     if (!path.startsWith('@sources/')) {
       const { document } = parseOkfDocument({ path, content });
-      return follow(state, (document && stringListFrontmatterField(document, 'source_refs')) ?? []);
+      const named = (document && stringListFrontmatterField(document, 'source_refs')) ?? [];
+      const beside = proposed.size > 0 ? proposed.get(textKey(path, content)) : undefined;
+      return follow(state, beside ? [...new Set([...named, ...beside])] : named);
     }
     const id = path.slice('@sources/'.length, -'.md'.length);
     const owner = { ownerScope, knowledgeBaseId, scopeSchemaText, parsedSchema };
