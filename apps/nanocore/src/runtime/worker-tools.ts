@@ -41,11 +41,12 @@ import {
   WorkerControlGatewayError,
 } from '../operation-error.js';
 import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
+import { PolicyInterception } from '../policy/interception.js';
 import {
   type PreparedControlPermissionDecision,
   recordPermissionDecisionOffMain,
 } from '../policy/policy-storage.js';
-import { selectHumanToolConditions } from '../policy/statements.js';
+import { selectHumanToolConditions, selectPolicyBindings } from '../policy/statements.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
@@ -191,6 +192,7 @@ export function createWorkerTools(
   ports: WorkerToolPorts
 ): { readonly mountRoutes: (app: CoreApp) => void; readonly capturedCall: CapturedCall } {
   const { admission, dataRoot, runtimeConfig, shutdown } = services;
+  const interception = new PolicyInterception();
   const builtIn = new Map([
     [OPENKIT_WORK_MCP_ID, createOpenkitWorkTools(services, ports.captureFile)],
     [OPENKIT_GENERATIVE_MCP_ID, createOpenkitGenerativeTools(services)],
@@ -331,6 +333,140 @@ export function createWorkerTools(
           return isInTask(serverId, toolName) ? conditions : [...conditions, 'prohibit'];
         },
     };
+  }
+
+  /**
+   * Asks each saved gate of `mcp.call-tool` before a team Tool runs. No binding leaves the existing
+   * permission check. An unresolved required gate stops the call.
+   */
+  async function askRequiredGate(
+    environment: AgentEnvironmentPackage,
+    server: ToolServer,
+    toolName: string,
+    callId: string,
+    input: unknown,
+    authorize: AuthorizeWorker,
+    signal: AbortSignal
+  ): Promise<{
+    readonly recorded: boolean;
+    readonly refusal: CallEnd | null;
+    readonly policyRevision: string;
+  }> {
+    if (server.needsRunningTurn)
+      return { recorded: false, refusal: null, policyRevision: 'unknown' };
+    const worker = await authorize();
+    const { workspaceId, threadId, turnId, triggerActor } = environment.scope;
+    const { agentId } = environment.agent;
+    const process = { workspaceId, threadId, turnId };
+    const [document, goal] = await Promise.all([
+      readAdmittedPolicyDocumentOffMain(
+        dataRoot,
+        runtimeConfig.current().openKitConfig.policy?.mediation
+      ),
+      getCoreStorageClient(dataRoot).read(
+        await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+        goalTaskOperations.ops.scope,
+        { ...process, caller: CORE_CALLER }
+      ),
+    ]);
+    const proposal = {
+      operation: 'mcp.call-tool' as const,
+      workspaceId,
+      resource: {
+        kind: 'mcp-tool' as const,
+        workspaceId,
+        serverId: server.id,
+        toolName,
+      },
+      inputReferences: {
+        argumentsDigest: policyDigest(input),
+        catalogRevision: server.catalogRevision,
+        packageSnapshotId: environment.snapshotId,
+        schemaDigest: null,
+      },
+      inputAttributes: { contract: 'mcp-tool-summary-v1' },
+      capabilityCallId: callId,
+      subject: {
+        principal: { kind: 'human' as const, id: worker.userId },
+        onBehalfOf: null,
+        actor: triggerActor,
+        process,
+        credentialKind: 'worker-package' as const,
+        responsibleHumanId: worker.userId,
+      },
+      restrictingPrincipals: [{ kind: 'agent' as const, id: agentId }],
+    };
+    const authorCurrent = () => true;
+    const anchorCurrent = (anchor: {
+      readonly owner: { readonly kind: string; readonly workspaceId?: string };
+      readonly kind: string;
+      readonly id: string;
+    }) =>
+      anchor.owner.kind === 'workspace' &&
+      anchor.owner.workspaceId === workspaceId &&
+      (anchor.kind === 'workspace'
+        ? anchor.id === workspaceId
+        : anchor.kind === 'turn' && anchor.id === turnId);
+    const bindings = selectPolicyBindings({
+      document,
+      proposal,
+      stage: 'decide',
+      now: Date.now(),
+      authorCurrent,
+      anchorCurrent,
+    });
+    const policyRevision = policyDigest(document);
+    if (bindings.length === 0) return { recorded: false, refusal: null, policyRevision };
+    const refused = ended(
+      'denied',
+      'mcp_call_denied',
+      'A required gate did not allow this Tool call.'
+    );
+    try {
+      const decision = await interception.decide({
+        workspaceDb: { scope: 'workspace', dataRoot, workspaceId },
+        document,
+        proposal,
+        authorizationRevision: policyDigest({ kernel: worker.kernel, policyRevision }),
+        resourceSummary: { serverId: server.id, toolName },
+        contextSummary: { threadId, turnId, packageSnapshotId: environment.snapshotId },
+        authorCurrent,
+        anchorCurrent,
+        participantAuthorized: (binding) =>
+          binding.author.kind === 'human' && binding.participant.kind !== 'agent',
+        stillCurrent: () => !signal.aborted,
+        finalKernel: () =>
+          goal
+            ? evaluateGoalTaskAccess({
+                domain: goal.domain,
+                resources: goal.resources,
+                responsibleHumanId: goal.responsibleUserId,
+                subject: {
+                  principal: { kind: 'agent', id: agentId },
+                  onBehalfOf: null,
+                  actor: { kind: 'agent', id: agentId, responsibleUserId: worker.userId },
+                  process,
+                  credentialKind: 'worker-package',
+                  responsibleHumanId: worker.userId,
+                },
+                operation: 'tool.use',
+                resource: proposal.resource,
+                humanKernel: worker.kernel,
+              })
+            : worker.kernel,
+      });
+      const current = policyDigest(
+        await readAdmittedPolicyDocumentOffMain(
+          dataRoot,
+          runtimeConfig.current().openKitConfig.policy?.mediation
+        )
+      );
+      if (current !== policyRevision || signal.aborted || decision.result !== 'allow')
+        return { recorded: true, refusal: refused, policyRevision };
+      return { recorded: true, refusal: null, policyRevision };
+    } catch {
+      return { recorded: false, refusal: refused, policyRevision };
+    }
   }
 
   /** Asks the person to approve this exact call, unless an equal call already waits for them. */
@@ -610,11 +746,28 @@ export function createWorkerTools(
     const recordsTeamDecision = !server.needsRunningTurn && !approval;
     // The decision about an approved call is stored with its start, and finding its Tool contacts nobody.
     const approved = approval && (await check());
-    const first = approved ?? (await admit());
+    let first = approved ?? (await admit());
+    let gateRecorded = false;
+    let gateRevision: string | undefined;
+    if (!first.refusal && !server.needsRunningTurn) {
+      const gate = await askRequiredGate(
+        environment,
+        server,
+        toolName,
+        id,
+        input,
+        authorize,
+        signal
+      );
+      gateRecorded = gate.recorded;
+      gateRevision = gate.policyRevision;
+      if (gate.refusal)
+        first = { policyRevision: first.policyRevision, refusal: gate.refusal, decided: true };
+    }
     const waitsForPerson = !first.refusal && first.needsApproval;
     const startDecision = approval
       ? decisionOf(first, approval, true)
-      : recordsTeamDecision && !waitsForPerson
+      : recordsTeamDecision && !waitsForPerson && !gateRecorded
         ? decidedOf(
             first.refusal && !first.decided ? { policyRevision: first.policyRevision } : first,
             true
@@ -670,6 +823,37 @@ export function createWorkerTools(
         }
         const { worker, call, needsApproval } = now;
         schemaSnapshotId = now.schemaSnapshotId;
+        if (!server.needsRunningTurn && !(gateRecorded && gateRevision === now.policyRevision)) {
+          const gate = await askRequiredGate(
+            environment,
+            server,
+            toolName,
+            id,
+            input,
+            authorize,
+            signal
+          );
+          if (gate.recorded) gateRecorded = true;
+          gateRevision = gate.policyRevision;
+          if (gate.refusal) {
+            if (approval)
+              await storeLater(
+                decisionOf(
+                  { policyRevision: now.policyRevision, refusal: gate.refusal, decided: true },
+                  approval,
+                  false
+                )
+              );
+            else if (recordsTeamDecision && startDecision?.result === 'allow')
+              await storeLater(
+                decidedOf(
+                  { policyRevision: now.policyRevision, refusal: gate.refusal, decided: true },
+                  false
+                )
+              );
+            return gate.refusal;
+          }
+        }
         if (needsApproval && !approval) {
           if (recordsTeamDecision && startDecision?.result === 'allow')
             await storeLater(
@@ -695,7 +879,8 @@ export function createWorkerTools(
           );
           return { status: 'denied', code: 'approval_required', result };
         }
-        if (recordsTeamDecision && !startDecision) await storeLater(decidedOf(now, true));
+        if (recordsTeamDecision && !startDecision && !gateRecorded)
+          await storeLater(decidedOf(now, true));
         try {
           isSending = true;
           const result = await call.run(id);

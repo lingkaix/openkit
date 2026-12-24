@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { deriveEntityId } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
   type Core,
@@ -872,6 +872,78 @@ it('refuses a grant when the complete change is too long to be shown, and lets i
   await upstream.setCatalogDescription('Short again.', false);
 });
 
+it('mediation.md: a required gate that an administrator saved stops the Worker Tool call', async () => {
+  const { core, worker } = await running();
+  const { administrator, owner, workspaceId } = seed.team;
+  const scope = {
+    subjects: [{ kind: 'human' as const, id: owner.userId }],
+    actions: ['tool.use'],
+    resources: [{ kind: 'mcp-tool' as const, workspaceId, serverId: SERVER, toolName: 'echo' }],
+  };
+  const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+    ...document,
+    statements: [
+      ...document.statements,
+      {
+        id: 'required-echo-gate',
+        kind: 'binding',
+        state: 'active',
+        operation: 'mcp.call-tool',
+        stage: 'decide',
+        mode: 'gate',
+        participant: {
+          kind: 'deterministic',
+          id: 'required-echo-gate',
+          version: policyDigest({ gate: 'required-echo-gate' }),
+        },
+        author: { kind: 'human', id: administrator.userId },
+        authority: { kind: 'human', userId: administrator.userId },
+        authoredAt: '2026-12-22T00:00:00.000Z',
+        scope,
+        inputDisclosure: scope,
+        order: 0,
+        timeoutMs: 1_000,
+        failure: 'error',
+        circuit: { failures: 2, recoveryAfterMs: 1_000 },
+        lifetime: {
+          anchor: { owner: { kind: 'workspace', workspaceId }, kind: 'workspace', id: workspaceId },
+        },
+      },
+    ],
+  }));
+  ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+  received.length = 0;
+  expect(await call(worker, 'gated', 'gated-once')).toMatchObject({ isError: true });
+  expect(received).toEqual([]);
+  const { capabilityCalls } = ok(await core.call('usage.read', { workspaceId }, owner.session));
+  const gated = capabilityCalls.find(
+    ({ operation }: { operation: string }) => operation === 'tools/call'
+  );
+  const { permissionDecisions } = ok(
+    await core.call('permission.workspace-list', { workspaceId }, owner.session)
+  );
+  const rows = permissionDecisions.filter(
+    (decision: { action: string; contextSummary: { capabilityCallId?: string } | null }) =>
+      decision.action === 'tool.use' && decision.contextSummary?.capabilityCallId === gated.id
+  );
+  expect(rows.length).toBeGreaterThan(0);
+  expect(rows.every((decision: { result: string }) => decision.result !== 'allow')).toBe(true);
+  await stopCores();
+});
+
+it('stops a running Worker from using a server that an administrator changed', async () => {
+  const { core, worker } = await running();
+  received.length = 0;
+  expect(await call(worker, 'before')).toMatchObject({ content: [{ text: 'before' }] });
+  await bind(core, { timeoutMs: 9_000 });
+  expect(await call(worker, 'after')).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'mcp-server-unavailable' },
+  });
+  expect(received).toEqual(['before']);
+  await stopCores();
+});
+
 it('stops a running Worker from using a server that an administrator turned off, and starts no other', async () => {
   const { core, host, task, worker, calls } = await running();
   await bind(core, { enabled: false });
@@ -944,4 +1016,71 @@ it('A-VLT-13: withdraws the credential of a Workspace server without a stop of t
   expect(received).toEqual(['before']);
   accepted(await worker.finish());
   expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+});
+
+it('stops a running Worker from using a Workspace server that an administrator changed', async () => {
+  const own = await seedWorkers(provider);
+  const { dataRoot, workspaceId, administrator } = own.team;
+  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
+  const text = await readFile(agent, 'utf8');
+  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
+  const setup = await startCore({ dataRoot, mode: 'server', identified: true });
+  const operator = await openOperator(setup, administrator);
+  const { revision } = await registerTool(
+    setup,
+    operator,
+    { kind: 'workspace', workspaceId },
+    upstream.url
+  );
+  const secret = { workspaceId, secretKind: 'tool-server', material: SECRET };
+  const { referenceId } = ok(await setup.call('vault.secret-create', secret, operator));
+  const { grantId } = ok(
+    await setup.call('vault.grant-create', { workspaceId, referenceId }, operator)
+  );
+  const { items } = ok(await setup.call('catalog.mcp-list', { workspaceId }, operator));
+  const binding = {
+    workspaceId,
+    mcpId: SERVER,
+    expectedRevision: revision,
+    bindingRevision: items.find(({ id }: { id: string }) => id === SERVER).bindingRevision,
+    allowedTools: ['echo'],
+    enabled: true,
+    schemaPolicy: 'tracking',
+    timeoutMs: 10_000,
+    credentialBindings: [
+      {
+        slot: 'token',
+        vaultGrantId: grantId,
+        presentation: 'bearer',
+        sink: { kind: 'header', name: 'Authorization' },
+      },
+    ],
+  };
+  ok(await setup.call('catalog.mcp-binding', binding, operator));
+  await setup.stop();
+
+  const { core, worker } = await running(own);
+  received.length = 0;
+  expect(await call(worker, 'before')).toMatchObject({ content: [{ text: 'before' }] });
+  const later = await openOperator(core, administrator);
+  const catalog = ok(await core.call('catalog.read', { workspaceId }, later));
+  const current = catalog.mcp.find(({ id }: { id: string }) => id === SERVER);
+  ok(
+    await core.call(
+      'catalog.mcp-binding',
+      {
+        ...binding,
+        expectedRevision: catalog.revision,
+        bindingRevision: current.bindingRevision,
+        timeoutMs: 9_000,
+      },
+      later
+    )
+  );
+  expect(await call(worker, 'after')).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'mcp-server-unavailable' },
+  });
+  expect(received).toEqual(['before']);
+  await stopCores();
 });

@@ -267,10 +267,6 @@ export interface RuntimeConfigManager {
   current(): RuntimeConfigSnapshot;
   /** Binds the App's transport fence and returns a reader for the lifetime admission latch. */
   bindNanoHostTransportFence(fence: () => Promise<void>): () => boolean;
-  /** Observes the exact replaced and installed snapshots for Workspace MCP cleanup after reload. */
-  bindWorkspaceMcpCatalogChange(
-    observe: (previous: RuntimeConfigSnapshot, active: RuntimeConfigSnapshot) => void
-  ): void;
   /** Calls `listener` each time that an administrator ends the pause of agent work. Returns its removal. */
   onAgentWorkResumed(listener: () => void): () => void;
   /** Confirms the installed identity and effect of just the saved entry. Null means no proof. */
@@ -662,9 +658,6 @@ export function createRuntimeConfigManager(
     process.env.PORT !== undefined ? 'PORT' : undefined,
   ].filter(Boolean);
   let fenceNanoHostTransport: (() => Promise<void>) | undefined;
-  let onWorkspaceMcpCatalogChange:
-    | ((previous: RuntimeConfigSnapshot, active: RuntimeConfigSnapshot) => void)
-    | undefined;
   let nanoHostTransportFenced = false;
 
   /** Check the actual service inputs, not the temporary tree used for draft validation. */
@@ -1069,10 +1062,8 @@ export function createRuntimeConfigManager(
                   'Provider credential supply changed during configuration publication.'
                 );
             },
-            (replaced, active) => {
+            () => {
               pendingRestart = plan.requiresRestart;
-              if (plan.deferred.some((entry) => entry.path === 'workspaceMcpServers'))
-                onWorkspaceMcpCatalogChange?.(replaced, active);
             },
             tls?.install
           );
@@ -1104,9 +1095,6 @@ export function createRuntimeConfigManager(
     bindNanoHostTransportFence: (fence) => {
       fenceNanoHostTransport = fence;
       return () => nanoHostTransportFenced;
-    },
-    bindWorkspaceMcpCatalogChange: (observe) => {
-      onWorkspaceMcpCatalogChange = observe;
     },
     onAgentWorkResumed: (listener) => {
       resumeListeners.add(listener);
