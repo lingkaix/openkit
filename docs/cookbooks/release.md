@@ -6,7 +6,9 @@ The owning contract is [`legacy:docs/specs/20260829-release_management.md`](lega
 
 ## Current Release Posture
 
-`v0.1.1` was the final release to use an RC before the 1.0 release cycle. It was publication-only. The next release is the direct stable `v0.2.0`, followed by an authorized fresh-root reinstall. Storage changes land on main before the release. Apply any urgent fix as the next new stable patch.
+`v0.1.1` was the final release to use an RC before the 1.0 release cycle. It was publication-only. The next stable release is the direct stable `v0.2.0`. Before it, a candidate `v0.2.0-rc.N` is published as a prerelease under [Candidates Of v0.2.0](#candidates-of-v020). Each of them needs a new installation on an empty Data Root. Storage changes land on main before the release. Apply any urgent fix as the next new stable patch.
+
+A production host takes a version only from the published GitHub Release and the GHCR images of its exact tag. Nothing is built or tested on such a host.
 
 The repository is public, and only `worker-common` is required to be anonymously public in GHCR. Visibility changes need separate authorization.
 
@@ -18,7 +20,7 @@ Use this procedure only for a release cycle that uses prereleases. Select the re
 
 ## Frozen Storage Release
 
-For the v0.2.0 reset, follow the [storage cutover gate](legacy:docs/specs/20260829-release_management.md#v020-storage-cutover). The prerelease deployment, story and promotion procedures in this cookbook describe the predecessor release process. Storage lands on main with green CI. v0.1.1 is publication-only. The hosts stay on their installed builds until the direct stable v0.2.0 reinstall. Main holds all releases until then. Any emergency fix for v0.1.1 starts on a branch from its tag.
+For the v0.2.0 reset, follow the [storage cutover gate](legacy:docs/specs/20260829-release_management.md#v020-storage-cutover). The prerelease deployment, story and promotion procedures in this cookbook describe the predecessor release process. Storage lands on main with green CI. v0.1.1 is publication-only. A host leaves its installed build through a new installation of a published `v0.2.0-rc.N` or of the stable `v0.2.0`. Any emergency fix for v0.1.1 starts on a branch from its tag.
 
 Before first reinstall, record both kernel fitness results, the NanoHost nonce file and transcript with restart read-back and release proof, the pinned external shape probes, current-authority restore/MOVE results, and a paired rollback rehearsal. Verify exact release provenance, image and archive digests. Record the fresh-root requirement and affected deployment scope. The in-platform helper refuses the 0.1.x to v0.2.0 transition.
 
@@ -38,6 +40,17 @@ One lowercase semantic-version tag identifies the complete product bundle:
 Private workspace packages are not npm release assets, and their `package.json` versions do not follow the product tag.
 
 `test-env`, the internal dogfood image, and GitHub-generated source archives are not controlled product release assets.
+
+## Candidates Of v0.2.0
+
+`v0.2.0-rc.N` is the only prerelease of a 0.x version that this repository publishes. It becomes a GitHub Release that is marked as a prerelease, with GHCR images under its exact version. It never moves `latest` and grants nothing for the stable `v0.2.0`, which keeps the [Direct Stable Path](#direct-stable-path).
+
+1. Commit `release-notes/<tag>.md` and `release-notes/<tag>.manifest.json`. Keep one unused notes input in the tree: remove the input of a candidate that was never tagged. The assessment is the one of a fresh installation: `migrationFree` and `retainedDataCompatible` are false, and it names no `previousAppImageId`, `recovery` or `forwardMigration`.
+2. Land the reviewed commit on main by fast-forward. Its complete main run builds, smokes and records the candidate images, and proves the preflight, the notes, the native NanoHost builds, the packaging and the qualification. It publishes nothing under a version. The run must end with success.
+3. Take the image digests from the `candidate-registry` record of the newest successful candidate run of that commit. The tag uses exactly this run, so start no further candidate run on the commit. Scan the digests, and write one record for each critical or known-exploited finding of the images and of the source. A record that says `not_affected` needs a reviewer who is not its author. A record that says `accepted` rests on a decision of the engineer, for this candidate or for candidates in general, and names it. It ends with the next candidate or after 30 days, whichever comes first. When a fixed version exists upstream, take it instead of renewing the record. Check the complete register against the digests with `check-security.mjs --release` and `release-security.mjs` before the coordinator sets the repository secret `OPENKIT_SECURITY_FINDINGS`. Scan the same digests again shortly before the tag.
+4. `release-publication-check.mjs` and `release-coordinate.mjs` compare a prerelease with an unchanged earlier publication and refuse this case. The person who sets the tag checks the same facts by hand and records them: the commit is reviewed and in main, its candidate run and every job of it succeeded, the version is unused as a tag, as a GitHub Release and in GHCR, no issue that blocks the release is open, and the publication is authorized for this tag.
+5. Set the tag on the commit and push it. All admissions, the native smoke and the qualification finish before the first image gets its version. A failure before that point leaves nothing published. A fault of the source needs a new commit and the next `N`; never move a tag.
+6. Follow [Verify And Close](#verify-and-close), and check that `latest` still names the earlier stable release on GitHub and in GHCR. A host installs only after that.
 
 ## Direct Stable Path
 
@@ -77,7 +90,7 @@ Calculate `triage.decisionSha256` with `node scripts/release-coordinate.mjs --in
 
 ### Rollout And Closeout
 
-Install the verified published release on a1 first. Run the golden path and exercise real use. Then deploy to dev. Deploy to a2 after a1 passes and dev is complete. The v0.2.0 storage reset alone proceeds dev → a1 → a2 so its first fresh-root boot occurs on dev. At each host’s cutover, stop writers and fence attempts before verifying the actually running predecessor and its matching cold archive. Follow the [serial reinstall procedure](persistent-live-acceptance.md#v020-storage-reinstall). A failed host check stops the dependent rollout. An S1 on a1 holds a2 and starts an immediate stable patch.
+Follow the rule for production hosts under [Current Release Posture](#current-release-posture). Install the verified published release on a1 first. Run the golden path and exercise real use. Then deploy to dev. Deploy to a2 after a1 passes and dev is complete. The v0.2.0 storage reset alone proceeds dev → a1 → a2 so its first fresh-root boot occurs on dev. At each host’s cutover, stop writers and fence attempts before verifying the actually running predecessor and its matching cold archive. Follow the [serial reinstall procedure](persistent-live-acceptance.md#v020-storage-reinstall). A failed host check stops the dependent rollout. An S1 on a1 holds a2 and starts an immediate stable patch.
 
 Record the golden path, affected stories and Worker results against the verified published stable build. Include the stable tag, C, exact digest, host attribution, scope, verdict, classification, evidence alias and digest. Use the [catalog’s actor and judge rules](legacy:docs/specs/20260529-l6_story_acceptance.md) and the [Worker case procedures](#codex-pi-and-opencode-v2). Carry-forward includes the public receipt and retained-data checks. The v0.2.0 reset uses its separate authorization and host evidence.
 
@@ -321,7 +334,7 @@ For a private closeout projection, supply `--header /example/private/header.json
 
 > Applies only to prerelease and 1.0-class cycles. Direct stable uses [Direct Stable Path](#direct-stable-path).
 
-Apply [Bounded Test Deployment Update](legacy:docs/specs/20260829-release_management.md#bounded-test-deployment-update). `a1` is staging; `a2`, the earlier persistent test deployment, is now stable production and excluded from automation. Supply the target explicitly, retain separate component results, and prove selected existing Workspace content through public reads. App receipt authentication predicates alone do not establish that content continuity. The App procedure uses prepare, idle preflight, start once, and status of the known request ID. Unknown handoff results require inspection of that ID, never a new start.
+Apply [Bounded Test Deployment Update](legacy:docs/specs/20260829-release_management.md#bounded-test-deployment-update). `a1` and `a2` are production, take only published versions, and are excluded from automation. Supply the target explicitly, retain separate component results, and prove selected existing Workspace content through public reads. App receipt authentication predicates alone do not establish that content continuity. The App procedure uses prepare, idle preflight, start once, and status of the known request ID. Unknown handoff results require inspection of that ID, never a new start.
 
 Use the external [component update command](../../scripts/host-worker-update/README.md#external-operator-command) for the bounded App→NanoHost→Worker sequence. It requires protected invocation inputs, an independent retained deployment binding and current grant, verified old and target NanoHost archives, and the qualified canonical systemd posture. Its concrete adapters invoke the existing component owners. The standalone App-only CLI in `release-update-app.mjs` remains disabled.
 
