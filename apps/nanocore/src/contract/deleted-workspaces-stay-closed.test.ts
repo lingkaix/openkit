@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { watch } from 'node:fs';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -89,6 +90,23 @@ function remove(core: Core, caller: Caller, requestId: string = randomUUID(), ch
     caller,
     requestId
   );
+}
+
+/** Counts the changes of the files of a Core, and ends its process right after the `last` one. */
+function watchChanges(core: Core, last = Number.POSITIVE_INFINITY) {
+  let changes = 0;
+  const watcher = watch(core.dataRoot, { recursive: true }, (kind) => {
+    if (kind !== 'rename') return;
+    changes += 1;
+    if (changes === last) void core.kill();
+  });
+  return {
+    /** Stops counting, and says how many changes there were. */
+    stop: (): number => {
+      watcher.close();
+      return changes;
+    },
+  };
 }
 
 const callers = (): readonly (readonly [string, Caller])[] => [
@@ -306,23 +324,38 @@ describe('a deleted Workspace', () => {
     expect(await access(core)).toBe('open');
   });
 
-  it.each([100, 300, 600, 1000, 1600])(
-    'is closed or complete, never something between, after a crash %i ms into its deletion',
-    async (delay) => {
-      // A-STO-101, A-FLT-57
+  it('is closed or complete, never something between, wherever a crash interrupts its deletion', async () => {
+    // A-STO-101, A-FLT-57
+    // How far a deletion is shows in the changes of its files, and a busy machine does not shift them.
+    const whole = await resume();
+    const files = watchChanges(whole);
+    ok(await remove(whole, team.owner.session));
+    // The crashes come closer and closer to the change that decides between open and closed.
+    let [open, closed] = [0, files.stop()];
+    await whole.stop();
+
+    let interrupted = 0;
+    while (closed - open > 1) {
+      const last = Math.floor((open + closed) / 2);
       let core = await resume();
       const requestId = randomUUID();
-      const reply = remove(core, team.owner.session, requestId).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      const crash = watchChanges(core, last);
+      const reply = await remove(core, team.owner.session, requestId).catch(() => undefined);
+      crash.stop();
       await core.kill();
-      const answered = await reply;
       core = await start(core.dataRoot);
       const state = await access(core);
-      if (answered?.status === 200) expect(state).toBe('closed');
+      if (reply?.status === 200) expect(state).toBe('closed');
+      else interrupted += 1;
+      if (state === 'closed') closed = last;
+      else open = last;
       // Without an answer the outcome is unknown; the same request settles it.
-      ok(await remove(core, team.owner.session, requestId));
+      const settled = await remove(core, team.owner.session, requestId);
+      expect(settled.status, `after change ${last} of a deletion: ${settled.raw}`).toBe(200);
       expect(await access(core)).toBe('closed');
       expect(await secretsOf(core.dataRoot, team.workspaceId)).toEqual([]);
+      await core.stop();
     }
-  );
+    expect(interrupted).toBeGreaterThan(0);
+  }, 300_000);
 });
