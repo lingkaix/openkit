@@ -1032,10 +1032,11 @@ export class OutsideHost {
   async #attend(sandbox: Sandbox): Promise<void> {
     if (!sandbox.harness) {
       sandbox.harness = this.#harness(sandbox);
-      // A failure belongs to the next look at this Sandbox. The end of the connection is none: the
-      // Harness then asks again over the next one.
-      sandbox.harness.catch(() => {
-        if (this.#stopped) sandbox.harness = undefined;
+      // Over the next connection the Harness asks again. The failure of one that is gone is none.
+      sandbox.harness.catch((error) => {
+        sandbox.harness = undefined;
+        if (!this.#stopped && [...this.#sandboxes.values()].includes(sandbox))
+          this.failure ??= error;
       });
     }
     const isDone = await Promise.race([
