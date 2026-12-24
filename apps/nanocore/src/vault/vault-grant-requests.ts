@@ -1166,8 +1166,6 @@ export function createVaultGrantRequestImplementations(
             const decidingActor = parseDecidingActorFromGate(claimedRequest);
             const claimedIntent = IntentSchema.parse(claimedRequest.governedIntent);
             const { terms } = claimedIntent;
-            await checkVaultGrantCommandIntentAsync(dependencies, claimedRequest, decidingActor);
-            await checkVaultGrantCommandIntentAsync(dependencies, claimedRequest, actor);
             await context.recheckAdmission?.();
 
             const grantId = allocateEntityId('grant');
@@ -1184,7 +1182,14 @@ export function createVaultGrantRequestImplementations(
               () => currentReferenceOffMain(dependencies, input.workspaceId, terms),
               async (policyDecisionId, beforeSubmit) => {
                 await beforeSubmit();
-                await currentReferenceOffMain(dependencies, input.workspaceId, terms);
+                // The decision of the Policy can take a while. The person who asked, the one who
+                // approved and the one who issues must all have their rights after it.
+                await checkVaultGrantCommandIntentAsync(
+                  dependencies,
+                  claimedRequest,
+                  decidingActor
+                );
+                await checkVaultGrantCommandIntentAsync(dependencies, claimedRequest, actor);
                 const audit = prepareAuditEvent({
                   workspaceId: terms.ownerScope === 'workspace' ? input.workspaceId : null,
                   actor: context.actorRef,
