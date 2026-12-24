@@ -31,6 +31,8 @@ pub(super) fn write_private_file(path: &Path, contents: &str) -> io::Result<()> 
 pub struct RecoveryObservation {
     /// Persisted prior initiated-fence timestamp, when one exists.
     pub fence_started: Option<SystemTime>,
+    /// Whether a fence began at a time that its damaged marker no longer tells.
+    pub fence_time_lost: bool,
     /// Redacted residual prior-epoch identities proving NanoHost-absent recovery.
     pub absent_prior_epochs: Option<String>,
     /// Number of residual prior epoch roots observed at startup.
@@ -220,7 +222,12 @@ pub fn observe_recovery_at(
     run_root: &Path,
     fence_path: &Path,
 ) -> io::Result<RecoveryObservation> {
-    let fence_started = read_fence_started(fence_path)?;
+    let mark = read_fence_mark(fence_path)?;
+    let fence_time_lost = matches!(mark, FenceMark::Damaged);
+    let fence_started = match mark {
+        FenceMark::Started(started) => Some(started),
+        FenceMark::Damaged | FenceMark::Absent => None,
+    };
     let mut prior_epochs = BTreeMap::new();
     for (root, state_observed) in [(run_root, false), (state_root, true)] {
         let entries = match fs::read_dir(root) {
@@ -242,6 +249,7 @@ pub fn observe_recovery_at(
     let residual_roots = prior_epochs.len();
     Ok(RecoveryObservation {
         fence_started,
+        fence_time_lost,
         absent_prior_epochs: (fence_started.is_none() && residual_roots > 0)
             .then(|| epoch_names(&prior_epochs)),
         residual_roots,
@@ -257,21 +265,31 @@ fn epoch_names(prior_epochs: &BTreeMap<String, bool>) -> String {
         .join(",")
 }
 
-/// Reads one optional first-fence timestamp without consulting forensic artifacts.
-fn read_fence_started(path: &Path) -> io::Result<Option<SystemTime>> {
-    match fs::read_to_string(path) {
-        Ok(value) => {
-            let nanos = value.parse::<u64>().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid fence timestamp")
-            })?;
-            Ok(Some(UNIX_EPOCH + Duration::from_nanos(nanos)))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+/// What one first-fence marker proves.
+enum FenceMark {
+    Absent,
+    Started(SystemTime),
+    /// The file exists and tells no time: a fence began, and its writer was cut off.
+    Damaged,
 }
 
-/// Creates one marker atomically and preserves an existing first-fence timestamp.
+/// Reads one first-fence marker without consulting forensic artifacts.
+fn read_fence_mark(path: &Path) -> io::Result<FenceMark> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(FenceMark::Absent),
+        Err(error) => return Err(error),
+    };
+    Ok(std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|nanos| UNIX_EPOCH.checked_add(Duration::from_nanos(nanos)))
+        .map_or(FenceMark::Damaged, FenceMark::Started))
+}
+
+/// Creates one marker, whole or not at all, and preserves an existing first-fence timestamp.
+///
+/// A damaged marker is replaced. It is never absent in between, because it still proves a fence.
 pub fn record_fence_started_at(path: &Path, fence_started: SystemTime) -> io::Result<()> {
     let nanos = u64::try_from(
         fence_started
@@ -280,22 +298,38 @@ pub fn record_fence_started_at(path: &Path, fence_started: SystemTime) -> io::Re
             .as_nanos(),
     )
     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fence timestamp overflow"))?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = match OpenOptions::new()
-        .create_new(true)
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("fence marker parent missing"))?;
+    fs::create_dir_all(parent)?;
+    let damaged = match read_fence_mark(path)? {
+        FenceMark::Started(_) => return Ok(()),
+        FenceMark::Damaged => true,
+        FenceMark::Absent => false,
+    };
+    // The name follows the content, so two writers of one name write the same bytes.
+    let draft = path.with_extension(format!("{nanos}.draft"));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
         .write(true)
         .mode(0o600)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) => return Err(error),
-    };
+        .open(&draft)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     write!(file, "{nanos}")?;
-    file.sync_all()
+    file.sync_all()?;
+    if damaged {
+        fs::rename(&draft, path)?;
+    } else {
+        // A link never replaces the marker of a fence that began in the meantime.
+        match fs::hard_link(&draft, path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        fs::remove_file(&draft)?;
+    }
+    sync_directory(parent)
 }
 
 /// Removes one consumed marker at an explicit path while preserving removal failures.
@@ -369,6 +403,33 @@ mod tests {
             Some(first)
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_damaged_marker_still_proves_a_fence_and_the_next_one_is_whole() {
+        for damaged in [&b""[..], &b"12x"[..], &[0xff, 0xfe][..]] {
+            let root = std::env::temp_dir().join(format!(
+                "openkit-damaged-fence-{}-{}",
+                std::process::id(),
+                NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).expect("marker root");
+            let marker = root.join("fence-started");
+            fs::write(&marker, damaged).expect("damaged marker");
+            let observe = || {
+                observe_recovery_at(&root.join("state"), &root.join("run"), &marker)
+                    .expect("recovery observation")
+            };
+            assert!(observe().fence_time_lost);
+            assert_eq!(observe().fence_started, None);
+
+            let started = UNIX_EPOCH + Duration::from_secs(3);
+            record_fence_started_at(&marker, started).expect("whole marker");
+            assert!(!observe().fence_time_lost);
+            assert_eq!(observe().fence_started, Some(started));
+            assert_eq!(fs::read_dir(&root).expect("marker root").count(), 1);
+            let _ = fs::remove_dir_all(root);
+        }
     }
 
     #[test]

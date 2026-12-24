@@ -287,7 +287,7 @@ fn prepare_epoch_rebuild(
 ) -> Result<(Option<SystemTime>, tokio::time::Instant), &'static str> {
     EpochCoordinator::require_prior_mounts_absent(state_root)?;
     EpochCoordinator::require_prior_mounts_absent(run_root)?;
-    let recovery = epoch_runtime::observe_recovery_at(state_root, run_root, marker)
+    let mut recovery = epoch_runtime::observe_recovery_at(state_root, run_root, marker)
         .map_err(|_| "nanohost recovery observation failed")?;
     let elapsed = recovery
         .fence_started
@@ -295,6 +295,14 @@ fn prepare_epoch_rebuild(
         .transpose()
         .map_err(|_| "epoch rebuild hard bound exceeded")?;
     let expired = elapsed.is_some_and(|elapsed| elapsed > EpochCoordinator::REBUILD_HARD_LIMIT);
+    if recovery.fence_time_lost {
+        // The fence began, and nobody knows when. The interval starts again here, and the
+        // prior roots go into custody as after an expired one.
+        EpochCoordinator::record_fence_started_at(marker, now)
+            .map_err(|_| "nanohost recovery measurement unavailable")?;
+        recovery.fence_started = Some(now);
+        eprintln!("nanohost rebuild fence marker damaged; the interval starts again");
+    }
     let mut fence_started = recovery.fence_started;
     if expired || recovery.absent_prior_epochs.is_some() {
         if fence_started.is_none() {
@@ -326,7 +334,7 @@ fn prepare_epoch_rebuild(
     // boundary can preserve its roots and start another bounded fresh attempt.
     let mut startup_deadline =
         SystemClock::tokio_now() + EpochCoordinator::STARTUP_READINESS_HARD_LIMIT;
-    if expired {
+    if expired || recovery.fence_time_lost {
         recovery
             .custody_prior_epoch_roots(state_root, run_root)
             .map_err(|_| "nanohost prior-epoch custody failed")?;
