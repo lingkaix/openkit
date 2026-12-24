@@ -807,6 +807,10 @@ impl PersistentVolumeStore {
         self.inspect_result(storage_ref, state, Some(&metadata))
     }
 
+    /// A command can name a later generation than this Host has: Core counts an attachment when it plans
+    /// one, and the Sandbox of that attachment was then never made here. The command is later than what
+    /// is stored, so it stands. A command that names an earlier generation is out of date.
+    ///
     /// Purges one exact detached association bounded by `ExecCtx` contact-point checks before rename and deletion (D5, D9).
     #[allow(dead_code)]
     pub(super) fn purge_with_ctx(
@@ -885,7 +889,7 @@ impl PersistentVolumeStore {
                 })());
             };
             if metadata.storage_ref != storage_ref
-                || metadata.attachment_generation != expected_generation
+                || metadata.attachment_generation > expected_generation
                 || metadata.attachment.is_some()
             {
                 return Ok(Ok("unknown"));
@@ -911,7 +915,7 @@ impl PersistentVolumeStore {
                 Err(_) => return Ok(Ok("unknown")),
             };
             if metadata.storage_ref != storage_ref
-                || metadata.attachment_generation != expected_generation
+                || metadata.attachment_generation > expected_generation
                 || metadata.attachment.is_some()
             {
                 return Ok(Ok("retained"));
@@ -984,12 +988,12 @@ impl PersistentVolumeStore {
         Ok(())
     }
 
-    /// Whether this Host finished the removal of exactly this Volume and generation.
+    /// Whether this Host finished the removal of this Volume, as it was at this generation or before.
     fn removal_is_proved(&self, storage_ref: &str, generation: u64) -> bool {
         self.read_identity_file(&self.purged_path(storage_ref))
             .is_ok_and(|removed| {
                 removed.storage_ref == storage_ref
-                    && removed.attachment_generation == generation
+                    && removed.attachment_generation <= generation
                     && removed.attachment.is_none()
             })
     }

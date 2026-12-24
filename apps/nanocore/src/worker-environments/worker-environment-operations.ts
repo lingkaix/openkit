@@ -33,6 +33,7 @@ import {
   WorkerStorageBindingError,
   type WorkerStorageContributor,
 } from '../runtime/worker-storage-bindings.js';
+import { attachmentsOnHost } from '../runtime/worker-storage-reuse.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   type AbsoluteMonotonicDeadline,
@@ -358,24 +359,28 @@ export function createWorkerEnvironmentOperations(
       const storageRef = input.storageRef;
       const readCurrentBinding = () => readAuthorizedBinding(context, storageRef, false);
       const binding = await readCurrentBinding();
-      const storage = await runtimeEffects.inspectStorage({
-        authorize: async () => {
-          try {
-            const current = await readCurrentBinding();
-            return (
-              current.storageRef === binding.storageRef &&
-              current.revision === binding.revision &&
-              current.attachmentGeneration === binding.attachmentGeneration &&
-              current.scopeDigest === binding.scopeDigest &&
-              current.layoutDigest === binding.layoutDigest
-            );
-          } catch {
-            return false;
-          }
-        },
-        binding,
-        commandRequestId: readRequestId('status', context, binding),
-      });
+      const authorize = async () => {
+        try {
+          const current = await readCurrentBinding();
+          return (
+            current.storageRef === binding.storageRef &&
+            current.revision === binding.revision &&
+            current.attachmentGeneration === binding.attachmentGeneration &&
+            current.scopeDigest === binding.scopeDigest &&
+            current.layoutDigest === binding.layoutDigest
+          );
+        } catch {
+          return false;
+        }
+      };
+      const [newest, earlier] = attachmentsOnHost(binding);
+      const ask = (attachment = newest) => {
+        const asked = { ...binding, ...attachment };
+        const commandRequestId = readRequestId('status', context, asked);
+        return runtimeEffects.inspectStorage({ authorize, binding: asked, commandRequestId });
+      };
+      let storage = await ask();
+      if (storage.state === 'conflicted' && earlier) storage = await ask(earlier);
       if ((await readCurrentBinding()).revision !== binding.revision) {
         throw new WorkerEnvironmentOperationError(
           'revision_conflict',

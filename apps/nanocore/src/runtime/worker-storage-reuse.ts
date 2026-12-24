@@ -13,6 +13,21 @@ const refused = (reason: string, cause?: unknown) =>
   );
 
 /**
+ * The attachments that the Host can have, the newest first. Core counts one when it plans a Sandbox, so
+ * the Host still has the one before it when that Sandbox was never made.
+ */
+export function attachmentsOnHost({
+  attachmentGeneration,
+  layoutDigest,
+  lastOnHost,
+}: Pick<WorkerStorageBinding, 'attachmentGeneration' | 'layoutDigest' | 'lastOnHost'>) {
+  const attachments = [{ attachmentGeneration, layoutDigest }];
+  if (lastOnHost && lastOnHost.attachmentGeneration !== attachmentGeneration)
+    attachments.push(lastOnHost);
+  return attachments;
+}
+
+/**
  * Asks the current Host for the storage before a new Sandbox gets it. An answer that does not prove the
  * whole storage, free and with every directory that Core knows, refuses the use and changes nothing.
  */
@@ -26,11 +41,9 @@ export async function inspectWorkerStorageForReuse(
     readonly signal: AbortSignal;
   }
 ): Promise<WorkerStorageOnHost> {
-  const { attachmentGeneration, layoutDigest, storageRef, scopeDigest, lastOnHost } = binding;
+  const { storageRef, scopeDigest, lastOnHost } = binding;
   const wasMade = lastOnHost !== undefined || binding.targets.some((target) => target.initialized);
-  const attachments = [{ attachmentGeneration, layoutDigest }];
-  if (lastOnHost && lastOnHost.attachmentGeneration !== attachmentGeneration)
-    attachments.push(lastOnHost);
+  const attachments = attachmentsOnHost(binding);
   for (const attachment of attachments) {
     const found = await inspect({
       binding: { storageRef, scopeDigest, ...attachment },
