@@ -190,6 +190,9 @@ describe('an outside agent of a person', () => {
     expect(named).toEqual(
       expect.arrayContaining(['conversation.submit', 'goal.create', 'goal.read', 'goal.cancel'])
     );
+    expect(guide).toMatch(/person does .* in OpenKit/);
+    expect(guide).toMatch(/accepts your bearer Token/);
+    expect(guide).toContain('/api/openapi.json');
     for (const id of named) {
       expect(definitions[id], id).toBeDefined();
       expect(operationMcpEligible(definitions[id]!), id).toBe(true);
@@ -387,10 +390,18 @@ describe('the authority of a call', () => {
       const { answer } = await tool(id);
       expect(answer.code, id).toMatch(/^mcp_(secret_returning|streaming|person_only)_operation$/);
       if (definition.binding !== 'json') {
-        expect(answer.code, id).toBe('mcp_streaming_operation');
-        expect(answer.message, id).toContain('published App API');
-        expect(answer.message, id).not.toContain('Web App');
-        expect(published.has(id), id).toBe(true);
+        if (definition.credentials.some((credential) => credential === 'user-bearer')) {
+          expect(answer.code, id).toBe('mcp_streaming_operation');
+          expect(answer.message, id).toContain('published App API');
+          expect(answer.message, id).toContain('/api/openapi.json');
+          expect(answer.message, id).not.toContain('Web App');
+          expect(published.has(id), id).toBe(true);
+        } else {
+          expect(answer.code, id).toBe('mcp_person_only_operation');
+          expect(answer.message, id).toContain('Only a signed-in person');
+          expect(answer.message, id).not.toContain('published App API');
+          expect(answer.message, id).not.toContain('/api/openapi.json');
+        }
       }
       expect((await agent.use('openkit_search', { query: id })).texts[0], id).not.toContain(
         `"id":"${id}"`

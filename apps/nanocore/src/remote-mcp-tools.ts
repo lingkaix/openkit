@@ -149,6 +149,14 @@ export function knownOperation(id: string): OfferedOperation {
   return { id: id as JsonOperationId, definition };
 }
 
+/** The refusal for an operation that no outside bearer Token of a person may use. */
+const personOnlyOperation = () =>
+  new OperationError(
+    'mcp_person_only_operation',
+    'Only a signed-in person can use this operation, so it is not available over MCP.',
+    400
+  );
+
 /** Refuses an operation whose result or whose caller does not fit an outside agent. */
 export function requireOffered({ definition }: OfferedOperation): void {
   if (operationMcpEligible(definition)) return;
@@ -158,17 +166,16 @@ export function requireOffered({ definition }: OfferedOperation): void {
       'This operation returns a secret once, so it is not available over MCP.',
       400
     );
-  if (definition.binding !== 'json')
+  if (definition.binding !== 'json') {
+    if (!definition.credentials.some((credential) => credential === 'user-bearer'))
+      throw personOnlyOperation();
     throw new OperationError(
       'mcp_streaming_operation',
-      'This operation carries files as a stream, so it is not available over MCP. Use the published App API for this operation.',
+      'This operation carries files as a stream, so it is not available over MCP. Use the published App API for this operation; the API operations are described at /api/openapi.json.',
       400
     );
-  throw new OperationError(
-    'mcp_person_only_operation',
-    'Only a signed-in person can use this operation, so it is not available over MCP.',
-    400
-  );
+  }
+  throw personOnlyOperation();
 }
 
 /** Refuses an operation that has a Tool of its own, so that each one has a single way in. */

@@ -62,4 +62,4 @@ A person answers approvals, questions and reviews in OpenKit. This connection ca
 
 ## What is not here
 
-Operations that return a secret once, that only a person may use, or that carry files as a stream are not available. Restricted Material is not given to an outside agent. Use the published App API for an operation that carries files as a stream. Never put a Token or another secret in a message, a record or a log.`;
+Operations that return a secret once or that only a person may use are not available, and Restricted Material is not given to an outside agent; a person does those in OpenKit. Operations that carry files as a stream are not available. For one that accepts your bearer Token, use the published App API; the API operations are described at /api/openapi.json. Never put a Token or another secret in a message, a record or a log.`;
