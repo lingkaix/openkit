@@ -46,6 +46,8 @@ An accepted instruction is one that the Worker took in, and nothing more. So the
 
 A Worker that reported its end keeps that end when Core is lost before the Turn ended. The next Core gets the answer and the files from its own evidence or from the Sandbox, and the Turn says what is gone (`A-FLT-57`, `A-FLT-60`; `reported-turns.ts`, `worker-turn-end.ts`).
 
+`nanohost-lifecycle.ts` decides whether a Host is online, unreachable or fenced, and what a change of that does to its Sandboxes and storages. `nanohost-transport-readiness.ts` watches the connected Host and gives it up after 60 seconds of silence.
+
 Core can also stop, or lose its Host, while a Worker still runs. The Turn then ends as interrupted with an unknown outcome, and its attempt stays `closing` until the Host proves the stop. Until then the Thread takes no new Turn, because two Workers could otherwise change the same files (`A-FLT-54`).
 
 `administration.cleanup-read` shows an administrator what is still held. It takes the Epoch of the Host from the live connection and not from the last stored report, so without a connected Host the state of a Sandbox is shown as unknown. For each attempt that is `closing` it also gives what an abandonment has to name: a revision, the logical scopes (the Turn, the Thread and the session) with everything that never arrived for them, and the Sandboxes and Volumes that stay held.

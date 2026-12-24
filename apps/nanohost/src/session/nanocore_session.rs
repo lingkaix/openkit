@@ -2878,6 +2878,9 @@ where
                         Some("nanohost_transport_host_connected") => {
                             reason = "another connection of this NanoHost works with NanoCore";
                         }
+                        Some("nanohost_transport_other_host_configured") => {
+                            reason = "NanoCore is configured to work with another NanoHost";
+                        }
                         _ => {}
                     }
                 }

@@ -23,7 +23,7 @@ import {
 } from './nanohost-runtime-target.js';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
-/** How long Core waits for a silent Host. The Host derives its own limits from the same contract value. */
+/** How long Core waits for a silent Host. The Host has its own limit; a test of the Host compares the two. */
 export const DEFAULT_HOST_LEASE_TTL_MS = 60_000;
 const HOST_LEASE_FAILURE_RETRY_MS = 1_000;
 

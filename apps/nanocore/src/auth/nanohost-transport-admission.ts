@@ -23,6 +23,7 @@ import {
   formatCloseOccurrenceKey,
   freezeTransportAdmission,
 } from '../storage/nanohost-transport-utils.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import type { AuthVariables } from './middleware.js';
 import { completeAdmittedTransportAllocation } from './nanohost-place.js';
@@ -92,6 +93,7 @@ export interface AdmitNanoHostTransportConnectionFailure {
     | 'unauthorized'
     | 'rejected'
     | 'host_connected'
+    | 'other_host_configured'
     | 'storage_unavailable'
     | 'nanohost_protocol_mismatch';
 }
@@ -339,6 +341,11 @@ export async function admitNativeNanoHostTransportConnection(
       });
       return mapTransportAdmissionProjection(error.outcome, projection);
     }
+    // The stored record of the Host refuses this connection. Its storage works, so waiting changes nothing.
+    if (error instanceof StorageOperationRefusalError) {
+      logRedactedErrorCause('nanohost_admission_refused_by_its_record', error, {});
+      return { ok: false, reason: 'rejected' };
+    }
     // A missing read, refused epoch or unknown owner commit cannot admit the physical connection.
     return { ok: false, reason: 'storage_unavailable' };
   } finally {
@@ -382,6 +389,12 @@ async function admitTransportConnection(
 
   if (request.transportRevision !== String(transportRevision)) {
     return { ok: false, reason: 'nanohost_protocol_mismatch' };
+  }
+
+  // The place belongs to the Host that the configuration names. A Token of an earlier one can still be
+  // valid, and its call must not take the place or its record.
+  if (request.targetId && request.targetId !== verified.ownerNanoHostIdentityId) {
+    return { ok: false, reason: 'other_host_configured' };
   }
 
   if (!consumeNanoHostPhysicalConnectionAdmission(physicalConnection)) {
@@ -478,6 +491,13 @@ export function registerNanoHostTransportAdmissionRoutes({
         return asApiError(
           'NanoHost transport revision does not match NanoCore.',
           'nanohost_protocol_mismatch',
+          409
+        );
+      }
+      if (admitted.reason === 'other_host_configured') {
+        return asApiError(
+          'NanoCore is configured to work with another NanoHost.',
+          'nanohost_transport_other_host_configured',
           409
         );
       }

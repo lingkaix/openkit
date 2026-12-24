@@ -369,7 +369,8 @@ async function lastingPort(): Promise<number> {
  */
 async function configureHost(
   dataRoot: string,
-  slots = join(dirname(dataRoot), 'host-credentials')
+  slots = join(dirname(dataRoot), 'host-credentials'),
+  identityId = 'stand-in-host'
 ): Promise<HostPlace> {
   const port = await lastingPort();
   await mkdir(slots, { recursive: true });
@@ -387,7 +388,7 @@ async function configureHost(
         bind: { host: '127.0.0.1', port },
         credentialRef: 'nanohost-transport:stand-in',
         credentialSlots: { A: slot('A'), B: slot('B') },
-        identityId: 'stand-in-host',
+        identityId,
         rendezvousUrl: `http://127.0.0.1:${port}`,
       },
     })
@@ -396,7 +397,7 @@ async function configureHost(
 }
 
 /** Enrolls the configured Host; Core writes its credential to the place that the configuration names. */
-async function enrollHost(core: Core, administrator: Person): Promise<void> {
+export async function enrollHost(core: Core, administrator: Person): Promise<void> {
   const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
   ok(await core.call('nanohost.enroll', { targetSlot: 'A', expiresAt }, administrator.session));
 }
@@ -468,7 +469,7 @@ export class OutsideHost {
   /** The first thing that Core refused, or the loss of the connection; both end the work of the Host. */
   failure: unknown;
 
-  readonly #place: HostPlace;
+  #place: HostPlace;
   #epoch: string;
   readonly #receiptStoreId: string;
   /** What this Host reported so far, for the message of a case that waits in vain. */
@@ -520,6 +521,11 @@ export class OutsideHost {
         attached: attached && { ...attached },
       });
     for (const [storageRef, generation] of like.#purged) this.#purged.set(storageRef, generation);
+  }
+
+  /** Calls the port of Core where the other Host calls it. It keeps its own credential. */
+  moveTo(other: OutsideHost): void {
+    this.#place = { ...this.#place, port: other.#place.port };
   }
 
   /** One more connection of the same process, which connects again before Core sees that the earlier one is closed. */
@@ -1575,6 +1581,22 @@ export async function openWorkers(
   const opened = await openBeforeTheHost(seed, author, start);
   await opened.host.connect();
   return opened;
+}
+
+/**
+ * Gives the deployment another Host, as an administrator does: a new identity in the configuration, and a
+ * restart of Core. The new Host has its own machine and no credential yet.
+ */
+export async function configureNewHost(
+  core: Core,
+  identityId: string
+): Promise<{ core: Core; host: OutsideHost }> {
+  const { dataRoot } = core;
+  await core.stop();
+  const slots = join(dirname(dataRoot), `${identityId}-credentials`);
+  const place = await configureHost(dataRoot, slots, identityId);
+  const next = await startCore({ dataRoot, mode: 'server', identified: true });
+  return { core: next, host: new OutsideHost(place) };
 }
 
 /** One Turn of a Task, in a Thread that the whole Workspace sees. */
