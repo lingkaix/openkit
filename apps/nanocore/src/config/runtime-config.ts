@@ -633,6 +633,9 @@ function gatewayCompositionDiagnostics(
   return gatewayDiagnostics;
 }
 
+/** Tells the reload loop that another snapshot was installed while its files were read. */
+const READ_AGAIN = Symbol('runtime-config-read-again');
+
 /**
  * Creates a runtime config manager backed by one data root.
  *
@@ -991,8 +994,9 @@ export function createRuntimeConfigManager(
       const run = async (
         tree: ConfigFileTreeSnapshot,
         tls?: Awaited<ReturnType<typeof stageListenerTls>>,
-        checkedVaultSource?: string
-      ): Promise<RuntimeConfigReloadResponse> => {
+        checkedVaultSource?: string,
+        installedBeforeRead?: RuntimeConfigSnapshot
+      ): Promise<RuntimeConfigReloadResponse | typeof READ_AGAIN> => {
         nextVersion = current.version + 1;
         try {
           const previous = current;
@@ -1002,7 +1006,7 @@ export function createRuntimeConfigManager(
           if (vaultSource && vaultSource !== checkedVaultSource && options.verifyVaultKeyFile) {
             await options.verifyVaultKeyFile(vaultSource);
             // Another configuration can be installed by now, so the plan is made again.
-            return await run(tree, tls, vaultSource);
+            return await run(tree, tls, vaultSource, installedBeforeRead);
           }
           if (tls) {
             if (tls.install) plan.applied.push(tls.entry);
@@ -1046,6 +1050,10 @@ export function createRuntimeConfigManager(
             return respond('dry-run', plan, { previous, next: snapshot });
           }
 
+          // A publication or another reload can install while the files are read or the unlock
+          // source is checked. Installing the older tree here would drop what it carried. No
+          // wait stands between this check and the synchronous installation.
+          if (current !== installedBeforeRead) return READ_AGAIN;
           installSnapshot(
             snapshot,
             () => {
@@ -1083,11 +1091,18 @@ export function createRuntimeConfigManager(
 
       try {
         const dataRoot = requireDataRoot(options.dataRoot);
-        const [tree, tls] = await Promise.all([
-          fileWorkerReadConfigTree({ dataRoot, scope: 'all' }),
-          options.checkListenerTlsChange ? stageListenerTls() : Promise.resolve(undefined),
-        ]);
-        return await run(tree, tls);
+        for (;;) {
+          const installedBeforeRead = current;
+          const [tree, tls] = await Promise.all([
+            fileWorkerReadConfigTree({ dataRoot, scope: 'all' }),
+            options.checkListenerTlsChange ? stageListenerTls() : Promise.resolve(undefined),
+          ]);
+          const outcome = await run(tree, tls, undefined, installedBeforeRead);
+          // The files are read again when anything was installed while they were read; the new
+          // read carries it. Every installation is one synchronous step, so an installation that
+          // answers is never replaced by a tree that ended before it.
+          if (outcome !== READ_AGAIN) return outcome;
+        }
       } catch (error) {
         return await failed(error);
       }
