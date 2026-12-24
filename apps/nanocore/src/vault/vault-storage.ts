@@ -293,7 +293,6 @@ const PlanListInputSchema = z
     status: z.enum(['active', 'revoked', 'expired']).optional(),
   })
   .strict();
-
 const PlanCreateInputSchema = z
   .object({
     planId: z.string().min(1),
@@ -2641,6 +2640,42 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     },
   },
 
+  /**
+   * Plans and receipts in one read. A withdrawal updates both in one write, so two reads can pair
+   * the plan from before it with the receipt from after it.
+   */
+  exportList: {
+    kind: 'read',
+    op: 'vault.injection.export-list',
+    families: ['core'],
+    validateInput: (payload: unknown): z.infer<typeof EmptyInputSchema> =>
+      EmptyInputSchema.parse(payload),
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly plans: VaultInjectionPlanRecord[];
+        readonly receipts: VaultInjectionReceiptRecord[];
+      },
+    handler: (
+      ctx: StorageReadContext
+    ): {
+      readonly plans: VaultInjectionPlanRecord[];
+      readonly receipts: VaultInjectionReceiptRecord[];
+    } => ({
+      plans: ctx.tx
+        .all<VaultInjectionPlanRow>(
+          `SELECT ${PLAN_COLUMNS} FROM vault_injection_plans ORDER BY created_at ASC, plan_id ASC`
+        )
+        .map(mapVaultInjectionPlanRow),
+      receipts: ctx.tx
+        .all<VaultInjectionReceiptRow>(
+          `SELECT ${RECEIPT_COLUMNS} FROM vault_injection_receipts ORDER BY injected_at ASC, receipt_id ASC`
+        )
+        .map(mapVaultInjectionReceiptRow),
+    }),
+  },
+
   receiptCreate: {
     kind: 'write',
     op: 'vault.receipt.create',
@@ -4085,6 +4120,14 @@ export async function getVaultInjectionReceiptOffMain(
   return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), vaultOps.receiptGet, {
     receiptId,
   });
+}
+
+/** The plans and the receipts as one read, so a withdrawal cannot change only one of them. */
+export async function listVaultInjectionExportOffMain(dataRoot: string): Promise<{
+  readonly plans: VaultInjectionPlanRecord[];
+  readonly receipts: VaultInjectionReceiptRecord[];
+}> {
+  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), vaultOps.exportList, {});
 }
 
 export async function listVaultInjectionReceiptsOffMain(

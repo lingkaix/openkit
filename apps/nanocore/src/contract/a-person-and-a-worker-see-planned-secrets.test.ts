@@ -137,6 +137,35 @@ function inventoryOf(text: string): InventoryEntry[] {
   });
 }
 
+interface InjectionLine {
+  readonly planId?: string;
+  readonly status?: string;
+  readonly receiptId?: string;
+  readonly revocationStatus?: string;
+}
+
+function field(entry: object, key: string): string | undefined {
+  const value: unknown = Object.getOwnPropertyDescriptor(entry, key)?.value;
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** One object per line of an injection file. A missing field stays absent. */
+function linesOf(text: string): InjectionLine[] {
+  return text.split('\n').flatMap((line): InjectionLine[] => {
+    if (line.length === 0) return [];
+    const parsed: unknown = JSON.parse(line);
+    if (typeof parsed !== 'object' || parsed === null) return [];
+    return [
+      {
+        planId: field(parsed, 'planId'),
+        status: field(parsed, 'status'),
+        receiptId: field(parsed, 'receiptId'),
+        revocationStatus: field(parsed, 'revocationStatus'),
+      },
+    ];
+  });
+}
+
 /** The two injection files, and the inventory that names them. */
 async function injectionExport(
   core: Core,
@@ -312,6 +341,30 @@ describe('who can see which secrets were planned', () => {
       expect(secondText).toContain(receipt.receiptId);
     }
     expect(secondText).not.toContain(SECRET);
+  });
+
+  it('keeps a plan with its receipt when the grant is withdrawn during the export', async () => {
+    const { core, host, task, complete } = await workerWithSecretAtWork(seed, secret);
+    complete();
+    const { workspaceId, administrator, owner } = seed.team;
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+    const pending = core.call('workspace.export', { workspaceId }, administrator.session);
+    ok(await withdrawSecret(core, seed, secret, 'vault.grant-revoke'));
+    const reply = await pending;
+    if (reply.status === 409) expect(reply.body.code).toBe('conflict');
+    else expect(reply.status).toBe(200);
+    const again = ok(await core.call('workspace.export', { workspaceId }, administrator.session));
+    const { plans, receipts } = await injectionExport(core, again.exportId);
+    const planRows = linesOf(plans);
+    const receiptRows = linesOf(receipts);
+    expect(planRows.length).toBeGreaterThan(0);
+    expect(receiptRows.length).toBeGreaterThan(0);
+    for (const receipt of receiptRows) {
+      const plan = planRows.find((item) => item.planId === receipt.planId);
+      expect(plan?.status).toBe('revoked');
+      expect(receipt.revocationStatus).not.toBe('active');
+    }
+    expect(`${plans}\n${receipts}`).not.toContain(SECRET);
   });
 
   it('shows a Worker only its own launch, and not that another launch has a plan', async () => {

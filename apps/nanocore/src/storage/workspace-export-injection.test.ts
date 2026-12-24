@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { describe, expect, it } from 'vitest';
-import { injectionRowsAtCopy } from './workspace-export-files.js';
+import { injectionRowsAtCopy, sameInjectionExport } from './workspace-export-files.js';
 
 const GRANT = 'grant_in_the_copy';
 const LATER_GRANT = 'grant_after_the_copy';
@@ -52,5 +52,47 @@ describe('injection rows of one export', () => {
     expect(next.receipts.map((receipt) => receipt.receiptId).sort()).toEqual(
       ['rcpt_kept', 'rcpt_later'].sort()
     );
+  });
+});
+
+const PLAN = {
+  planId: 'plan_kept',
+  status: 'active',
+  createdAt: '2026-12-24T02:00:00.000Z',
+};
+const RECEIPT = {
+  receiptId: 'rcpt_kept',
+  planId: PLAN.planId,
+  revocationStatus: 'active',
+  injectedAt: '2026-12-24T02:00:00.000Z',
+};
+
+describe('a withdrawal while an export reads its plans and receipts', () => {
+  it('keeps the pair when both reads are from before the withdrawal', () => {
+    const history = { plans: [PLAN], receipts: [RECEIPT] };
+    expect(sameInjectionExport(history, history)).toBe(true);
+  });
+
+  it('keeps the pair when both reads are from after the withdrawal', () => {
+    const withdrawn = {
+      plans: [{ ...PLAN, status: 'revoked' }],
+      receipts: [{ ...RECEIPT, revocationStatus: 'stale-session' }],
+    };
+    expect(sameInjectionExport(withdrawn, withdrawn)).toBe(true);
+  });
+
+  it('refuses when the withdrawal lands between the two reads', () => {
+    const before = { plans: [PLAN], receipts: [RECEIPT] };
+    const after = {
+      plans: [{ ...PLAN, status: 'revoked' }],
+      receipts: [{ ...RECEIPT, revocationStatus: 'stale-session' }],
+    };
+    expect(sameInjectionExport(before, after)).toBe(false);
+    expect(
+      sameInjectionExport(before, {
+        plans: [PLAN],
+        receipts: [{ ...RECEIPT, revocationStatus: 'stale-session' }],
+      })
+    ).toBe(false);
   });
 });

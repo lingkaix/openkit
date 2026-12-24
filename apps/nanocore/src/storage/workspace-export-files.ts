@@ -299,6 +299,48 @@ function isReceiptLine(value: unknown): value is InjectionReceiptLine {
  * Plans and receipts from the moment the copy was taken. A later row, or a plan whose grant is
  * not in the copy, belongs to the next export.
  */
+interface InjectionMark {
+  readonly planId: string;
+  readonly status: string;
+  readonly createdAt: string;
+}
+
+interface ReceiptMark {
+  readonly receiptId: string;
+  readonly planId: string;
+  readonly revocationStatus: string;
+  readonly injectedAt: string;
+}
+
+/**
+ * Whether two reads describe the same plans and receipts. A withdrawal changes the plan status and
+ * the receipt together and leaves the times as they were, so the times alone cannot see it.
+ */
+export function sameInjectionExport(
+  left: { readonly plans: readonly InjectionMark[]; readonly receipts: readonly ReceiptMark[] },
+  right: { readonly plans: readonly InjectionMark[]; readonly receipts: readonly ReceiptMark[] }
+): boolean {
+  const mark = (
+    plans: readonly InjectionMark[],
+    receipts: readonly ReceiptMark[]
+  ): { readonly plans: string[][]; readonly receipts: string[][] } => ({
+    plans: [...plans]
+      .map((plan) => [plan.planId, plan.status, plan.createdAt])
+      .sort((a, b) => compareCodeUnits(a[0] ?? '', b[0] ?? '')),
+    receipts: [...receipts]
+      .map((receipt) => [
+        receipt.receiptId,
+        receipt.planId,
+        receipt.revocationStatus,
+        receipt.injectedAt,
+      ])
+      .sort((a, b) => compareCodeUnits(a[0] ?? '', b[0] ?? '')),
+  });
+  const leftMark = mark(left.plans, left.receipts);
+  const rightMark = mark(right.plans, right.receipts);
+  return JSON.stringify(leftMark) === JSON.stringify(rightMark);
+}
+
 export function injectionRowsAtCopy<
   TPlan extends InjectionPlanLine,
   TReceipt extends InjectionReceiptLine,
