@@ -23,6 +23,7 @@
 
 - A command without a request id gets one. To retry a command whose result is unknown, send the same input with the same request id.
 - The client repeats a request on its own in one case only: NanoCore refused it before any effect because the Workspace is being captured. The repeat keeps the original input and identity and has a time limit (`src/capture-retry.ts`). Network errors, unknown results and other refusals are returned to the caller.
+- A sign-in, sign-up or sign-out cancels every request of the client that is still open, so an answer for the former account does not arrive after it.
 - Before its first command, a client compares the protocol version of the server with its own and refuses to send when they differ.
 - A response that does not match its schema is a `ProtocolValidationError`. A refusal by the server is an `ApiCallError`.
 - The event stream checks each envelope, keeps the cursor and reconnects. After an invalid event it delivers what was already valid and then fails once (`src/events.ts`, `src/sse.ts`).
