@@ -334,7 +334,7 @@ describe('knowledge package off-Main export and import', () => {
     await importStage.remove();
   });
 
-  it('A1 + A4: imports and streams off-Main within latency budget, marks imported revision externallyInfluenced=true, and inherits influence on subsequent human edits', async () => {
+  it('A1 + A4: imports and streams off-Main, marks imported revision externallyInfluenced=true, and inherits influence on subsequent human edits', async () => {
     const ownerId = allocateEntityId('usr');
     const ownerCtx = makeContext(ownerId);
 
@@ -384,7 +384,7 @@ describe('knowledge package off-Main export and import', () => {
       dataRoot: fixtureB.dataRoot,
       reviewRequiredPageIds: () => [],
     });
-    // Warm fixtureB's storage worker and empty bootstrap seed before measuring serving latency.
+    // Warm fixtureB's storage worker and empty bootstrap seed before the import.
     await opsB['knowledge.notebook.list']({ workspaceId: fixtureB.workspaceId }, ownerCtx as never);
 
     const exportStage = await createKnowledgePackageStaging(fixtureA.dataRoot);

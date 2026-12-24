@@ -1022,7 +1022,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     ).rejects.toMatchObject({ status: 503, code: 'recovery_required' });
   });
 
-  it('A5 + CoreModule.search: searches Knowledge pages off-Main with Policy/lineage filtering and stays within Main-loop latency budget', async () => {
+  it('A5 + CoreModule.search: searches Knowledge pages off-Main with Policy/lineage filtering', async () => {
     const ownerId = allocateEntityId('usr');
     const memberId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId, memberId]);
