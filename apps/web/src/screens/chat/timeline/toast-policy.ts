@@ -26,7 +26,7 @@ const RESPOND_ACTIONS = new Set([
   'withdraw_request',
 ]);
 
-export type PolicyEvent = 'decision' | 'failure' | 'handoff' | 'ignore';
+export type PolicyEvent = 'decision' | 'failure' | 'completion' | 'handoff' | 'ignore';
 
 /** One attention row, already classified, plus the facts the reads actually carry. */
 export interface PolicyRow {
@@ -147,7 +147,8 @@ export function attentionAgeLabel(ageSeconds: number | undefined): string | null
 
 function canShow(row: PolicyRow, viewingThreadId: string | null): boolean {
   if (row.event === 'ignore') return false;
-  if (row.event === 'failure' && row.viewerWaitsOn !== true) return false;
+  if ((row.event === 'failure' || row.event === 'completion') && row.viewerWaitsOn !== true)
+    return false;
   if (row.event === 'handoff' && row.viewerCaused !== true) return false;
   if (row.audience !== 'open') return false;
   if (!row.href) return false;

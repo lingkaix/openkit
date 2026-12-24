@@ -690,3 +690,39 @@ export const ServerTurnEventEnvelopeSchema = SseEventEnvelopeSchema.omit({
 
 /** Retained Server transcript envelope. */
 export type ServerTurnEventEnvelope = z.infer<typeof ServerTurnEventEnvelopeSchema>;
+
+/** Initial cursor frame emitted when subscribing to a Workspace's live Turn outcomes without `since`. */
+export const TurnOutcomePrimedEventSchema = z
+  .object({
+    type: z.literal('primed'),
+    cursor: z.number().int().nonnegative(),
+  })
+  .strict();
+
+/** Authorized Workspace-scoped Turn outcome frame emitted when a Turn the viewer waits on ends. */
+export const TurnOutcomeNotificationEventSchema = z
+  .object({
+    type: z.literal('turn-outcome'),
+    cursor: z.number().int().positive(),
+    workspaceId: WorkspaceIdSchema,
+    threadId: ThreadIdSchema,
+    threadName: z.string(),
+    turnId: TurnIdSchema,
+    outcome: z.enum(['failed', 'completed']),
+    status: z.enum(['failed', 'completed']),
+    title: z.string().min(1),
+    summary: z.string().nullable(),
+    completedAt: TimestampSchema,
+    viewerWaitsOn: z.literal(true),
+  })
+  .strict();
+
+/** Validated SSE frame emitted by `GET /api/workspaces/:workspaceId/turn-outcomes`. */
+export const TurnOutcomeStreamEventSchema = z.discriminatedUnion('type', [
+  TurnOutcomePrimedEventSchema,
+  TurnOutcomeNotificationEventSchema,
+]);
+
+export type TurnOutcomePrimedEvent = z.infer<typeof TurnOutcomePrimedEventSchema>;
+export type TurnOutcomeNotificationEvent = z.infer<typeof TurnOutcomeNotificationEventSchema>;
+export type TurnOutcomeStreamEvent = z.infer<typeof TurnOutcomeStreamEventSchema>;

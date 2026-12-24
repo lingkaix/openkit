@@ -10,14 +10,19 @@ import {
 } from './operation-disposition';
 import { OPERATION_DISPOSITIONS } from './operation-dispositions';
 
-/** The one stream of a person that is not an operation of the catalog. */
+/** The streams of a person that are not operations of the catalog. */
 const EVENTS_KEY = 'GET /api/workspaces/:workspaceId/threads/:threadId/events';
+const TURN_OUTCOMES_KEY = 'GET /api/workspaces/:workspaceId/turn-outcomes';
 
 function guard(
   dispositions: readonly DispositionRecord[],
   definitions: Readonly<Record<string, OperationAudience>> = OPERATION_DEFINITIONS
 ) {
-  const included = [EVENTS_KEY, ...includedOrdinaryUserOperationIds(definitions)];
+  const included = [
+    EVENTS_KEY,
+    TURN_OUTCOMES_KEY,
+    ...includedOrdinaryUserOperationIds(definitions),
+  ];
   return {
     included,
     errors: dispositionGuardErrors({

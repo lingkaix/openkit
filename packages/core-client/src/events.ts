@@ -2,6 +2,8 @@ import {
   isSealedTurnTerminal,
   ProductSseEventEnvelopeSchema,
   ProductTurnSchema,
+  type TurnOutcomeStreamEvent,
+  TurnOutcomeStreamEventSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
 
@@ -523,4 +525,194 @@ async function readSseBody(
  */
 function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError';
+}
+
+export type { TurnOutcomeStreamEvent };
+
+/** Options for subscribing to one Workspace's authorized Turn-outcome SSE stream. */
+export interface SubscribeWorkspaceTurnOutcomesOptions {
+  headers?: HeadersInit | undefined;
+  workspaceId: string;
+  since?: number | undefined;
+  signal?: AbortSignal | undefined;
+  baseUrl: string;
+  fetch?: FetchLike | undefined;
+}
+
+function buildWorkspaceTurnOutcomesUrl(
+  normalizedBaseUrl: string,
+  workspaceId: string,
+  since?: number
+): string {
+  const path = `/api/workspaces/${encodeURIComponent(workspaceId)}/turn-outcomes`;
+  const params = new URLSearchParams();
+  if (since !== undefined) params.set('since', String(since));
+  const query = params.toString();
+  const suffix = query ? `${path}?${query}` : path;
+  if (normalizedBaseUrl === '') return suffix;
+  const url = new URL(path, normalizedBaseUrl);
+  url.search = query;
+  return url.toString();
+}
+
+/**
+ * Subscribes to authorized Workspace-scoped Turn outcomes with cursor-aware reconnects.
+ * Access denial (401/403) stops immediately without reconnecting so callers can clear notifications.
+ */
+export function subscribeWorkspaceTurnOutcomes(
+  options: SubscribeWorkspaceTurnOutcomesOptions
+): AsyncIterable<TurnOutcomeStreamEvent> {
+  const fetcher = options.fetch ?? globalThis.fetch;
+  if (fetcher === undefined) {
+    throw new Error('fetch is required to subscribe to workspace turn outcomes');
+  }
+  const normalizedBaseUrl = options.baseUrl.replace(/\/$/, '');
+  const values: TurnOutcomeStreamEvent[] = [];
+  const errors: unknown[] = [];
+  const resolvers: Array<() => void> = [];
+  let activeController: AbortController | null = null;
+  let stopped = Boolean(options.signal?.aborted);
+  let lastCursor: number | undefined = options.since;
+
+  const wake = (): void => {
+    const waiting = resolvers.splice(0);
+    for (const resolve of waiting) resolve();
+  };
+
+  const stop = (): void => {
+    stopped = true;
+    activeController?.abort();
+    wake();
+  };
+
+  options.signal?.addEventListener('abort', stop, { once: true });
+
+  const pushError = (error: unknown): void => {
+    errors.push(error);
+    stop();
+  };
+
+  const pushFrame = (data: string): void => {
+    try {
+      const payload: unknown = JSON.parse(data);
+      const parsed = TurnOutcomeStreamEventSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new ProtocolValidationError(
+          parsed.error.issues[0] ?? {
+            path: [],
+            code: 'invalid_payload',
+            message: 'Turn outcome SSE frame failed protocol validation.',
+          },
+          { cause: parsed.error }
+        );
+      }
+      const event = parsed.data;
+      if (event.type === 'primed') {
+        if (lastCursor === undefined || event.cursor > lastCursor) lastCursor = event.cursor;
+        values.push(event);
+        wake();
+        return;
+      }
+      if (lastCursor !== undefined && event.cursor <= lastCursor) return;
+      lastCursor = event.cursor;
+      values.push(event);
+      wake();
+    } catch (error) {
+      pushError(error);
+    }
+  };
+
+  const run = async (): Promise<void> => {
+    let attempt = 0;
+    while (!stopped) {
+      const controller = new AbortController();
+      activeController = controller;
+      try {
+        const response = await fetcher(
+          buildWorkspaceTurnOutcomesUrl(normalizedBaseUrl, options.workspaceId, lastCursor),
+          {
+            credentials: 'include',
+            headers: mergeHeaders(options.headers, { accept: 'text/event-stream' }),
+            signal: controller.signal,
+          }
+        );
+
+        if (response.status === 204) {
+          stop();
+          return;
+        }
+        if (!response.ok) {
+          await parseJsonResponse(response, z.never());
+        }
+        if (response.body === null) {
+          throw new Error('SSE response body was empty.');
+        }
+
+        attempt = 0;
+        await readSseBody(response, pushFrame, () => stopped);
+      } catch (error) {
+        if (stopped || isAbortError(error)) {
+          wake();
+          return;
+        }
+        // Fail closed on auth/access denial or schema mismatch; retry transient stream drops.
+        if (
+          error instanceof ProtocolValidationError ||
+          (typeof error === 'object' &&
+            error !== null &&
+            'status' in error &&
+            typeof (error as { status: unknown }).status === 'number' &&
+            (error as { status: number }).status >= 400 &&
+            (error as { status: number }).status < 500)
+        ) {
+          pushError(error);
+          return;
+        }
+        attempt += 1;
+        const delayMs = Math.min(5_000, 250 * 2 ** Math.min(attempt, 4));
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, delayMs);
+          controller.signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+      } finally {
+        if (activeController === controller) activeController = null;
+      }
+    }
+    wake();
+  };
+
+  let started = false;
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<TurnOutcomeStreamEvent> {
+      if (!started) {
+        started = true;
+        void run();
+      }
+      return {
+        async next(): Promise<IteratorResult<TurnOutcomeStreamEvent>> {
+          while (true) {
+            const nextValue = values.shift();
+            if (nextValue !== undefined) return { value: nextValue, done: false };
+            const nextError = errors.shift();
+            if (nextError !== undefined) throw nextError;
+            if (stopped) return { value: undefined, done: true };
+            await new Promise<void>((resolve) => {
+              resolvers.push(resolve);
+            });
+          }
+        },
+        async return(): Promise<IteratorResult<TurnOutcomeStreamEvent>> {
+          stop();
+          return { value: undefined, done: true };
+        },
+      };
+    },
+  };
 }

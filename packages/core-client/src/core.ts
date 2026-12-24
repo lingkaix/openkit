@@ -6,7 +6,12 @@ import {
   type WorkspaceRecordSchema,
 } from '@openkit/protocol';
 import type { z } from 'zod';
-import { type SseEventEnvelope, subscribeTurnEvents } from './events.js';
+import {
+  type SseEventEnvelope,
+  subscribeTurnEvents,
+  subscribeWorkspaceTurnOutcomes,
+  type TurnOutcomeStreamEvent,
+} from './events.js';
 import type { EventSourceConstructor } from './sse.js';
 import type { ClientTransport } from './transport.js';
 
@@ -35,6 +40,12 @@ export interface CoreProjectionClient {
     turnId: string;
     since?: number;
   }): AsyncIterable<SseEventEnvelope>;
+  /** Subscribes to authorized Turn outcomes (failed and completed) for one Workspace. */
+  subscribeWorkspaceTurnOutcomes(options: {
+    workspaceId: string;
+    since?: number;
+    signal?: AbortSignal;
+  }): AsyncIterable<TurnOutcomeStreamEvent>;
 }
 
 /** Creates the Core metadata and Thread SSE projection client. */
@@ -50,6 +61,13 @@ export function createCoreProjectionClient(
         baseUrl: transport.baseUrl,
         ...(transport.headers === undefined ? {} : { headers: transport.headers }),
         ...(eventSource === undefined ? { fetch: transport.fetch } : { eventSource }),
+      }),
+    subscribeWorkspaceTurnOutcomes: (subscribeOptions) =>
+      subscribeWorkspaceTurnOutcomes({
+        ...subscribeOptions,
+        baseUrl: transport.baseUrl,
+        ...(transport.headers === undefined ? {} : { headers: transport.headers }),
+        fetch: transport.fetch,
       }),
   };
 }

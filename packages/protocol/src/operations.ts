@@ -5788,6 +5788,9 @@ export const NON_API_EXPOSURE_METADATA = deepFreeze({
   'GET /api/workspaces/:workspaceId/threads/:threadId/events': {
     exposure: { kind: 'switchable', owner: 'thread', group: 'thread' },
   },
+  'GET /api/workspaces/:workspaceId/turn-outcomes': {
+    exposure: { kind: 'switchable', owner: 'thread', group: 'thread' },
+  },
   // The agents that people connect. Every other method of the entry is refused by itself.
   'POST /mcp': {
     exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },

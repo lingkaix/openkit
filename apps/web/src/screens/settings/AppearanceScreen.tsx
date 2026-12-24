@@ -1,6 +1,7 @@
 import { lazy, Suspense, useState } from 'react';
 import { Button as AriaButton, Disclosure, DisclosurePanel, Heading } from 'react-aria-components';
 import { useLocation } from 'react-router-dom';
+import { useNotifyOnCompletion } from '../../app/notification-prefs';
 import { ThemePicker } from '../../app/ThemePicker';
 import {
   ActionButton,
@@ -17,6 +18,7 @@ import {
   Picker,
   Skeleton,
   StatusLight,
+  Switch,
   TextField,
   UserMessage,
 } from '../../primitives';
@@ -112,6 +114,7 @@ function AppearancePreview() {
 export function AppearanceScreen() {
   const { pathname } = useLocation();
   const [galleryOpen, setGalleryOpen] = useState(pathname === ALL_COMPONENTS_PATH);
+  const [notifyOnCompletion, setNotifyOnCompletion] = useNotifyOnCompletion();
 
   return (
     <Page>
@@ -125,6 +128,20 @@ export function AppearanceScreen() {
           Theme
         </h2>
         <ThemePicker />
+      </section>
+      <section aria-labelledby="appearance-notifications" className="flex flex-col gap-3">
+        <h2 id="appearance-notifications" className="text-lg font-heading text-fg-strong">
+          Notifications
+        </h2>
+        <div className="flex flex-col gap-1.5 rounded-ok-lg border border-separator bg-card p-4">
+          <Switch isSelected={notifyOnCompletion} onChange={setNotifyOnCompletion}>
+            Notify when work finishes
+          </Switch>
+          <p className="text-xs text-fg-muted">
+            Show a notice when a run you started finishes in another conversation. Failure notices
+            always show.
+          </p>
+        </div>
       </section>
       <section aria-labelledby="appearance-preview" className="flex flex-col gap-3">
         <h2 id="appearance-preview" className="text-lg font-heading text-fg-strong">

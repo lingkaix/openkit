@@ -1,6 +1,9 @@
 import type { HumanAttentionRow } from '@openkit/app-api-schemas';
+import type { TurnOutcomeNotificationEvent } from '@openkit/protocol';
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { useOptionalCoreClient } from '../../../app/core-client';
+import { useNotifyOnCompletion } from '../../../app/notification-prefs';
 import { usePersistentNavigation } from '../../../app/persistent-nav';
 import { toastQueue } from '../../../primitives/Toast';
 import { useCurrentWorkspaceId } from '../../chat/data';
@@ -10,6 +13,7 @@ import { isDeniedRead } from './degraded';
 import { viewingThreadId } from './navigation-state';
 import { timelineNotices } from './notices';
 import { attentionRefFromRow, hrefOf, resolve } from './resolve';
+import { claimCrossTabToast } from './toast-broadcast';
 import {
   armToastLifetime,
   clearAllToastLifetimes,
@@ -38,8 +42,10 @@ import {
  * the admitted confirm or selection response in this tab.
  */
 export function TimelineToasts() {
+  const client = useOptionalCoreClient();
   const workspaceId = useCurrentWorkspaceId();
   const attention = useHumanAttention(workspaceId);
+  const [notifyOnCompletion] = useNotifyOnCompletion();
   // A thread name is only needed once a row exists.
   const audience = useThreadAudience((attention.data?.length ?? 0) > 0 ? [workspaceId] : []);
   const phone = !usePersistentNavigation();
@@ -53,6 +59,12 @@ export function TimelineToasts() {
   );
   const [dialogOpen, setDialogOpen] = useState(false);
   const deniedReset = useRef(false);
+  const [outcomeRows, setOutcomeRows] = useState<readonly TurnOutcomeNotificationEvent[]>([]);
+  const [streamDenied, setStreamDenied] = useState(false);
+  const notifyOnCompletionRef = useRef(notifyOnCompletion);
+  notifyOnCompletionRef.current = notifyOnCompletion;
+  const viewingThreadRef = useRef<string | null>(viewingThreadId(location.pathname));
+  viewingThreadRef.current = viewingThreadId(location.pathname);
 
   useEffect(() => {
     return subscribeToastSession(() => {
@@ -94,10 +106,52 @@ export function TimelineToasts() {
     };
   }, []);
 
+  useEffect(() => {
+    setOutcomeRows([]);
+    setStreamDenied(false);
+    if (!workspaceId || !client) return;
+    if (typeof client.core?.subscribeWorkspaceTurnOutcomes !== 'function') return;
+
+    const controller = new AbortController();
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        for await (const frame of client.core.subscribeWorkspaceTurnOutcomes({
+          workspaceId,
+          signal: controller.signal,
+        })) {
+          if (cancelled) return;
+          if (frame.type !== 'turn-outcome') continue;
+          if (frame.outcome === 'completed' && !notifyOnCompletionRef.current) continue;
+          if (frame.threadId === viewingThreadRef.current) continue;
+          if (!claimCrossTabToast(`turn-outcome:${frame.turnId}`)) continue;
+          setOutcomeRows((current) => {
+            if (current.some((item) => item.turnId === frame.turnId)) return current;
+            const next = [...current, frame];
+            return next.length > 50 ? next.slice(next.length - 50) : next;
+          });
+        }
+      } catch (error) {
+        if (cancelled || controller.signal.aborted) return;
+        if (isDeniedRead(error)) {
+          setStreamDenied(true);
+          setOutcomeRows([]);
+          resetToastPolicy();
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [client, workspaceId]);
+
   const sheetOpen = ['decision', 'steps', 'inspect'].some((key) =>
     new URLSearchParams(location.search).has(key)
   );
-  const denied = isDeniedRead(attention.error);
+  const denied = isDeniedRead(attention.error) || streamDenied;
   const admission = (attention.data ?? [])
     .map((row) => {
       const threadId =
@@ -123,16 +177,53 @@ export function TimelineToasts() {
   // A denied navigation refetch keeps the attention payload and is not pending.
   // biome-ignore lint/correctness/useExhaustiveDependencies: admission is that audience change, so a visible toast can close
   useEffect(() => {
-    if (denied || !attention.data || audience.pending) return;
+    if (denied || (!attention.data && outcomeRows.length === 0) || audience.pending) return;
     const viewing = viewingThreadId(location.pathname);
-    const rows = attention.data.map((row) => policyRow(row, audienceRef.current));
-    const step = stepToastPolicy(getToastSession(), {
+    const attentionRows = (attention.data ?? []).map((row) => policyRow(row, audienceRef.current));
+    const failedTurnIdsFromAttention = new Set(
+      (attention.data ?? [])
+        .map((row) =>
+          'turnId' in row.source && typeof row.source.turnId === 'string' ? row.source.turnId : null
+        )
+        .filter((id): id is string => id !== null)
+    );
+    const streamRows: PolicyRow[] = outcomeRows
+      .filter((event) => {
+        if (event.outcome === 'completed' && !notifyOnCompletion) return false;
+        if (event.outcome === 'failed' && failedTurnIdsFromAttention.has(event.turnId))
+          return false;
+        return true;
+      })
+      .map((event) => ({
+        id: `turn-outcome:${event.turnId}`,
+        objectId: `turn-outcome:${event.turnId}`,
+        blocking: false,
+        threadId: event.threadId,
+        threadName: event.threadName?.trim() || timelineNotices.untitledConversation,
+        audience: 'open',
+        event: event.outcome === 'failed' ? 'failure' : 'completion',
+        title: event.summary ? `${event.title} — ${event.summary}` : event.title,
+        ageLabel: 'now',
+        href: `/w/${encodeURIComponent(event.workspaceId)}/t/${encodeURIComponent(event.threadId)}`,
+        viewerWaitsOn: true,
+      }));
+    const currentSession = getToastSession();
+    const stepInput = {
       now: Date.now(),
       phone,
       focused,
       sheetOrDialogOpen: sheetOpen || dialogOpen,
       viewingThreadId: viewing,
-      rows,
+    };
+    // Attention priming only suppresses pre-existing attention rows; Turn outcomes from the
+    // already-primed SSE stream are always live events and must never be swallowed by priming.
+    const baseSession =
+      currentSession.priming && streamRows.length > 0
+        ? stepToastPolicy(currentSession, { ...stepInput, rows: attentionRows }).session
+        : currentSession;
+    const step = stepToastPolicy(baseSession, {
+      ...stepInput,
+      rows: [...attentionRows, ...streamRows],
     });
     publishToastSession(step.session);
     syncVisibleToasts(step.session.visible, (href) => navigate(href), shown.current);
@@ -145,6 +236,8 @@ export function TimelineToasts() {
     focused,
     location.pathname,
     navigate,
+    notifyOnCompletion,
+    outcomeRows,
     phone,
     sheetOpen,
   ]);

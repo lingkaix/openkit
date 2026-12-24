@@ -27,6 +27,7 @@ import { createThreadDashboard } from '../thread-dashboard.js';
 import { createThreadOperations } from '../thread-operations.js';
 import { type ReferenceAudience, registerTurnEventRoutes } from '../turn-event-routes.js';
 import { createTurnOperations, type ReadTurnExecutionFacts } from '../turn-operations.js';
+import { registerTurnOutcomeRoutes } from '../turn-outcome-routes.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Reads the current Gate authority inside a request admitted by Core. */
@@ -130,6 +131,7 @@ export function createHistoryModule(
     routes: (app) => {
       registerArtifactFileRoutes({ app, owner: admission, fileAdmission });
       registerTurnEventRoutes({ app, owner: admission, mayReadReference });
+      registerTurnOutcomeRoutes({ app, owner: admission });
     },
     recover: async () => {
       await settleInterruptedCommands(dataRoot);

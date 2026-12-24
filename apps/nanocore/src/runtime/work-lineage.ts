@@ -4,8 +4,15 @@ import type {
   CascadePreviewRequest,
   CascadePreviewResponse,
 } from '@openkit/app-api-schemas';
-import { ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import {
+  ThreadIdSchema,
+  TimestampSchema,
+  TurnIdSchema,
+  type TurnOutcomeNotificationEvent,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
+import { ContentBodySchema, readInlineContentBody } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   defineOwnerStorageOperations,
@@ -24,7 +31,7 @@ import {
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { rowToGateRecord } from './gate.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';
-import { openGoalIds, readCard, readCards, readTaskLinks } from './goal-cards.js';
+import { openGoalIds, readCard, readCards, readTaskLink, readTaskLinks } from './goal-cards.js';
 import { visibleGoal } from './goal-owner.js';
 import {
   listThreadFamilyRows,
@@ -557,7 +564,196 @@ export function readCascadeAffectedInTx(
   };
 }
 
-/** Storage operations owned by History for live cascade blast-radius previews. */
+const TurnOutcomeNotificationLocalSchema = z
+  .object({
+    type: z.literal('turn-outcome'),
+    cursor: z.number().int().positive(),
+    workspaceId: WorkspaceIdSchema,
+    threadId: ThreadIdSchema,
+    threadName: z.string(),
+    turnId: TurnIdSchema,
+    outcome: z.enum(['failed', 'completed']),
+    status: z.enum(['failed', 'completed']),
+    title: z.string().min(1),
+    summary: z.string().nullable(),
+    completedAt: TimestampSchema,
+    viewerWaitsOn: z.literal(true),
+  })
+  .strict();
+
+const TurnOutcomesReadInputSchema = z
+  .object({
+    workspaceId: WorkspaceIdSchema,
+    afterCursor: z.number().int().nonnegative().nullable(),
+    caller: z.unknown().transform(parseStorageCaller),
+  })
+  .strict();
+
+const TurnOutcomesReadOutputSchema = z
+  .object({
+    cursor: z.number().int().nonnegative(),
+    events: z.array(TurnOutcomeNotificationLocalSchema),
+  })
+  .strict();
+
+type TurnOutcomesReadInput = z.output<typeof TurnOutcomesReadInputSchema>;
+
+function isViewerWaitingOnTurnInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  triggerActor: { readonly kind: string; readonly id: string },
+  caller: StorageCaller
+): boolean {
+  if (caller.kind !== 'user') return false;
+  if (triggerActor.kind === 'user' && triggerActor.id === caller.userId) return true;
+  // Goal responsible user waits on their Goal Thread and its linked Task Threads.
+  const goalRow =
+    tx.get<{ goalId: string }>(
+      'SELECT goal_id AS goalId FROM goals WHERE thread_id = ?',
+      threadId
+    ) ??
+    (() => {
+      const link = readTaskLink(tx, threadId);
+      return link ? { goalId: link.goalId } : null;
+    })();
+  if (goalRow) {
+    const loaded = readGoal(tx, { workspaceId, goalId: goalRow.goalId });
+    if (loaded?.goal.responsibleUserId === caller.userId) return true;
+  }
+  // Viewer who sent the latest user message in this Thread waits on work in it.
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const recentItems = tx.all<{ content: string }>(
+    `SELECT e.content_json AS content
+     FROM control_product_entries e
+     JOIN control_turns t ON t.id = e.turn_id
+     WHERE e.kind = 'item' AND e.is_current = 1 AND t.thread_id = ?
+     ORDER BY e.rowid DESC LIMIT 40`,
+    threadId
+  );
+  for (const row of recentItems) {
+    try {
+      const body = readInlineContentBody(owner, ContentBodySchema.parse(JSON.parse(row.content)));
+      if (!body) continue;
+      const parsed = JSON.parse(body) as {
+        type?: unknown;
+        actor?: { kind?: unknown; id?: unknown };
+      };
+      if (parsed.type !== 'user-message') continue;
+      return parsed.actor?.kind === 'user' && parsed.actor?.id === caller.userId;
+    } catch {
+      // Ignore unparseable item metadata.
+    }
+  }
+  return false;
+}
+
+function outcomeSummaryForTurn(turn: {
+  readonly status: string;
+  readonly error?:
+    | { readonly message?: string | null; readonly code?: string | null }
+    | null
+    | undefined;
+}): { readonly title: string; readonly summary: string | null } {
+  if (turn.status === 'failed') {
+    const code = turn.error?.code;
+    if (code === 'worker_files_contain_secret') {
+      return {
+        title: 'Run failed',
+        summary: 'A credential was found in the output files.',
+      };
+    }
+    if (code === 'agent_not_configured' || code === 'agent_not_ready') {
+      return {
+        title: 'Run failed',
+        summary: 'The assigned worker is not ready.',
+      };
+    }
+    return {
+      title: 'Run failed',
+      summary: null,
+    };
+  }
+  return {
+    title: 'Run finished',
+    summary: null,
+  };
+}
+
+/**
+ * Reads newly completed or failed Turn outcomes for one Workspace strictly after `afterCursor`.
+ * When `afterCursor` is null, returns the current stream head cursor without replaying older Turns.
+ * Only Turns whose Thread is visible to `caller` AND that `caller` waits on are emitted.
+ */
+export function readViewerTurnOutcomesInTx(
+  tx: StorageReadTx,
+  input: { readonly workspaceId: string; readonly afterCursor: number | null },
+  caller: StorageCaller
+): { readonly cursor: number; readonly events: readonly TurnOutcomeNotificationEvent[] } {
+  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+  const head =
+    tx.get<{ head: number }>(
+      `SELECT coalesce(max(rowid), 0) AS head FROM control_product_entries WHERE kind = 'event'`
+    )?.head ?? 0;
+
+  if (input.afterCursor === null) {
+    return { cursor: head, events: [] };
+  }
+
+  const rows = tx.all<{ readonly rowid: number; readonly turnId: string }>(
+    `SELECT e.rowid AS rowid, e.turn_id AS turnId
+     FROM control_product_entries e
+     JOIN control_turns t ON t.id = e.turn_id
+     WHERE e.kind = 'event' AND e.rowid > ?
+       AND t.status IN ('Completed', 'Failed')
+       AND e.sequence = (
+         SELECT max(e2.sequence) FROM control_product_entries e2
+         WHERE e2.kind = 'event' AND e2.turn_id = e.turn_id
+       )
+     ORDER BY e.rowid ASC LIMIT 200`,
+    input.afterCursor
+  );
+
+  const events: TurnOutcomeNotificationEvent[] = [];
+  let cursor = Math.max(input.afterCursor, head);
+  for (const row of rows) {
+    if (row.rowid > cursor) cursor = row.rowid;
+
+    const turnRow = readTurnRow(tx, owner, row.turnId);
+    if (!turnRow) continue;
+    const { turn } = turnRow;
+    if (turn.status !== 'failed' && turn.status !== 'completed') continue;
+    if (!turn.completedAt) continue;
+
+    const threadRow = readThreadRow(tx, owner, turn.threadId);
+    if (!threadRow || !mayReadThreadRecord(threadRow.thread, caller)) continue;
+    if (
+      !isViewerWaitingOnTurnInTx(tx, input.workspaceId, turn.threadId, turn.triggerActor, caller)
+    ) {
+      continue;
+    }
+
+    const { title, summary } = outcomeSummaryForTurn(turn);
+    events.push({
+      type: 'turn-outcome',
+      cursor: row.rowid,
+      workspaceId: input.workspaceId,
+      threadId: turn.threadId,
+      threadName: threadDisplayName(threadRow),
+      turnId: turn.id,
+      outcome: turn.status,
+      status: turn.status,
+      title,
+      summary,
+      completedAt: turn.completedAt,
+      viewerWaitsOn: true,
+    });
+  }
+
+  return { cursor, events };
+}
+
+/** Storage operations owned by History for live cascade blast-radius previews and Turn outcome streams. */
 export const workLineageOperations = defineOwnerStorageOperations('History', {
   previewCascade: {
     kind: 'read',
@@ -583,7 +779,84 @@ export const workLineageOperations = defineOwnerStorageOperations('History', {
       };
     },
   },
+  listTurnOutcomes: {
+    kind: 'read',
+    op: 'history.work.turn-outcomes',
+    families: ['workspace'],
+    bindSubject: (input: TurnOutcomesReadInput) => `workspace:${input.workspaceId}`,
+    validateInput: (payload: unknown) => TurnOutcomesReadInputSchema.parse(payload),
+    validateOutput: (value: unknown) => TurnOutcomesReadOutputSchema.parse(value),
+    authorize: (ctx: StorageReadContext, input: TurnOutcomesReadInput) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    handler: (ctx: StorageReadContext, input: TurnOutcomesReadInput) =>
+      readViewerTurnOutcomesInTx(
+        ctx.tx,
+        { workspaceId: input.workspaceId, afterCursor: input.afterCursor },
+        input.caller
+      ),
+  },
 });
+
+/** Reads viewer-authorized Turn outcomes for one Workspace off-Main. */
+export async function readViewerTurnOutcomes(
+  dataRoot: string,
+  input: { readonly workspaceId: string; readonly afterCursor: number | null },
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<{ readonly cursor: number; readonly events: readonly TurnOutcomeNotificationEvent[] }> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, {
+    access: 'read',
+    signal,
+  });
+  return getCoreStorageClient(dataRoot).read(
+    target,
+    workLineageOperations.ops.listTurnOutcomes,
+    { ...input, caller },
+    { signal }
+  );
+}
+
+/** Creates a wakeup handle over all committed Turn stream writes in this Core process. */
+export function watchWorkspaceTurnGrowth(dataRoot: string, keepaliveMs = 25_000) {
+  let dirty = false;
+  let closed = false;
+  let wakeup: (() => void) | null = null;
+  const unsubscribe = getCoreStorageClient(dataRoot).onAnyTurnStreamGrowth(() => {
+    dirty = true;
+    const next = wakeup;
+    wakeup = null;
+    next?.();
+  });
+  return {
+    wait(): Promise<'growth' | 'keepalive' | 'closed'> {
+      if (closed) return Promise.resolve('closed');
+      if (dirty) {
+        dirty = false;
+        return Promise.resolve('growth');
+      }
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          if (wakeup === onWake) wakeup = null;
+          resolve(closed ? 'closed' : 'keepalive');
+        }, keepaliveMs);
+        const onWake = () => {
+          clearTimeout(timer);
+          dirty = false;
+          resolve(closed ? 'closed' : 'growth');
+        };
+        wakeup = onWake;
+      });
+    },
+    end(): void {
+      if (closed) return;
+      closed = true;
+      unsubscribe();
+      const next = wakeup;
+      wakeup = null;
+      next?.();
+    },
+  };
+}
 
 /** Runs a live blast-radius preview against the Workspace database off-Main. */
 export async function previewCascadeImpact(
