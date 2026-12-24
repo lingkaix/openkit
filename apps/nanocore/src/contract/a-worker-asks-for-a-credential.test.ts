@@ -2,7 +2,14 @@
 import { createPublicKey, generateKeyPairSync, randomUUID, verify } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeMissingCheck } from '../test-support/conversation-policy.js';
-import { type Core, copyRoot, disposeCores, ok, stopCores } from '../test-support/core-process.js';
+import {
+  type Core,
+  copyRoot,
+  disposeCores,
+  ok,
+  startCore,
+  stopCores,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -15,6 +22,7 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import {
+  countOpenSandboxes,
   type DeclaredSecret,
   openWorkersWithSecrets,
   WORKER_ARCHIVE,
@@ -254,6 +262,37 @@ describe('a credential that a program of a Worker asks for', () => {
     expect(receipts).toHaveLength(2);
     for (const { revocationStatus } of receipts) expect(revocationStatus).toBe('revoked');
   });
+
+  it('is looked for in the files also when Core started again after the request', async () => {
+    const { core, host } = await openWorkersWithSecrets(seed, [GIT, SSH]);
+    let isGone = () => {};
+    const gone = new Promise<void>((resolve) => {
+      isGone = resolve;
+    });
+    host.beforeChecks = async (mode) => {
+      if (mode === 'baseline') return;
+      await core.kill();
+      isGone();
+    };
+    host.worker = async (turn) => {
+      await turn.start();
+      await ask(turn, 'git', ASK_GIT);
+      host.leave(turn, WORKER_ARCHIVE);
+      accepted(await turn.finish());
+    };
+    await startTask(core, seed.team.workspaceId, seed.team.owner);
+    await gone;
+    await host.disconnect();
+    host.beforeChecks = async () => {};
+    const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    await expect.poll(() => countOpenSandboxes(later, seed), { timeout: 60_000 }).toBe(0);
+    expect(host.failure).toBeUndefined();
+    expect(host.checks.at(-1)?.runtimeEnv.toSorted()).toEqual(
+      ['the-build-user', SECRET].toSorted()
+    );
+    expect(await receiptsOf(later)).toHaveLength(1);
+  }, 120_000);
 
   it('is refused when the saved Policy wants a check that cannot run', async () => {
     const { workspaceId, owner } = seed.team;
