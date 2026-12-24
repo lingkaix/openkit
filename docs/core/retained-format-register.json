@@ -601,7 +601,7 @@
       "versionMarkerOrIdentity": "Independent metadata schemaVersion 1; snapshot ID, SQLite digest, kernel format, definitionVersion and app/schema revisions",
       "readerBoundary": "C/generative-kernel/snapshots.ts checks the shared marker before its fixed native v1 decoder, ignores descriptive additions, seals SQLite bytes before metadata publication and validates exact snapshot identity on restore",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
-      "gapOrLimit": "Full Data Root backup preserves these copies. Logical Workspace export excludes them. Restored older kernel formats require explicit upgrade."
+      "gapOrLimit": "Full Data Root backup preserves these copies. Logical Workspace export excludes them. A copy whose kernel format is not current is unreadable in this release; the reserved upgrade operation supports no earlier format."
     },
     {
       "family": "Host desired objects (FORMAT-02)",

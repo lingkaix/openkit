@@ -123,7 +123,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'kernel.apps.instantiate', disposition: { kind: 'live', surface: 'catalog' } },
   { key: 'kernel.apps.list', disposition: { kind: 'live', surface: 'catalog' } },
   { key: 'kernel.apps.retire', disposition: { kind: 'workflow', surface: 'thread' } },
-  { key: 'kernel.format.upgrade', disposition: { kind: 'live', surface: 'catalog' } },
+  { key: 'kernel.format.upgrade', disposition: { kind: 'roadmap', issue: 1011 } },
   { key: 'kernel.records.batch', disposition: { kind: 'workflow', surface: 'thread' } },
   { key: 'kernel.records.create', disposition: { kind: 'workflow', surface: 'thread' } },
   { key: 'kernel.records.get', disposition: { kind: 'workflow', surface: 'thread' } },

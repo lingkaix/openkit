@@ -16778,7 +16778,7 @@
         "tags": [
           "kernel"
         ],
-        "summary": "Upgrade a known older app format through the current native journal after an automatic snapshot.",
+        "summary": "Reserved for upgrading earlier Light App kernel formats; this release supports no earlier format.",
         "security": [
           {
             "bearerAuth": []
@@ -16810,7 +16810,7 @@
         },
         "responses": {
           "200": {
-            "description": "Upgrade a known older app format through the current native journal after an automatic snapshot.",
+            "description": "Reserved for upgrading earlier Light App kernel formats; this release supports no earlier format.",
             "content": {
               "application/json": {
                 "schema": {
@@ -191483,5 +191483,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:105a6dba23ab6d7b9c4911b3edf3073cee57b967b90181edae35541ae2c34da7"
+  "x-openkit-source-digest": "sha256:ff9f2363eb8eb07b6481ea4b6b91b4a4056f27a2858aaeb486a9ea146dfa34e3"
 }

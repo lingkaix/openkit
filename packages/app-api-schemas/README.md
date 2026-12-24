@@ -284,7 +284,7 @@ User-scoped client credentials can call only five Memory operations on their own
 
 `assertOperationNames` checks current composed operation and supplied Tool ids for canonical grammar, the 40-character model limit and collisions after additional hyphen folding. Repeated use of the same canonical id is allowed. `operationToolName` replaces dots with underscores and preserves hyphens.
 
-`light-apps.ts` exposes the actual kernel format, admitted definition digest, and nullable explicit catalog source separately. It also declares snapshot inventory and exact-revision rollback payloads. Snapshots identify consistent recovery copies with original format, definition and app/schema revisions, time, cause and content digest. Restoring an older kernel format produces an unavailable app until explicit format upgrade; the response keeps the actual restored marker and revision instead of inferring current compatibility.
+`light-apps.ts` exposes the actual kernel format, admitted definition digest, and nullable explicit catalog source separately. It also declares snapshot inventory and exact-revision rollback payloads. Snapshots identify consistent recovery copies with original format, definition and app/schema revisions, time, cause and content digest. The format-upgrade operation is reserved: this release supports no earlier kernel format, so an app whose actual kernel format is not current stays unavailable; responses keep the actual marker and revision instead of inferring current compatibility.
 
 Catalog responses and portable Light App history can identify an integration by kind and ID. Provenance grants no decision or withdrawal authority.
 

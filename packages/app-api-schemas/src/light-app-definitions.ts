@@ -278,7 +278,7 @@ export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
-      'Upgrade a known older app format through the current native journal after an automatic snapshot.',
+      'Reserved for upgrading earlier Light App kernel formats; this release supports no earlier format.',
     inputSchema: z.object(appCommand).strict(),
     outputSchema: UpdateLightAppSchemaResponseSchema,
     credentials,

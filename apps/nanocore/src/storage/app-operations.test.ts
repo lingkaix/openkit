@@ -58,6 +58,17 @@ async function log() {
   return { workspaceId: fixture.workspaceId, appId, collection: 'entries', schemaRevision: 1 };
 }
 
+it('the reserved kernel format upgrade fails closed without an earlier format', async () => {
+  await log();
+  let refusal: unknown;
+  try {
+    operations['kernel.format.upgrade']();
+  } catch (error) {
+    refusal = error;
+  }
+  expect(refusal).toMatchObject({ code: 'unsupported_operation', status: 400 });
+});
+
 it('A-PRT-106: app and record receipts require the same authenticated Worker lineage', async () => {
   const workspaceId = fixture.workspaceId;
   const actor = { kind: 'agent' as const, id: 'writer', responsibleUserId: userId };
