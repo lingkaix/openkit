@@ -6,7 +6,7 @@ level: L2
 decider: Engineer
 ruling: "ENG-RC6-METRICS-REFERENCE-1224, 12-24 07:15Z: coverage is a quality value for 0.2.0-rc.6 and not a release gate; text and details by CLEAN-BASE-1222 primary 6fea68ab"
 discussion: "CLEAN-BASE-1222 coverage-gate; plan row coverage-quality-record-1224"
-supersedes: coverage_counts_the_core (only that a coverage below its threshold fails the run)
+supersedes: coverage_counts_the_core (only that a coverage below its threshold fails the run); rc6_ci_collects_no_coverage (only that the switch of the CI workflow is off)
 ---
 
 # For 0.2.0-rc.6 a missed coverage threshold is reported and does not fail CI
@@ -28,6 +28,7 @@ D-P5, D-P11 and D-P13. A check may block only for what it can decide. A loss of 
 
 ## Choice
 
+- `OPENKIT_CI_COVERAGE` of the shards and of their merge in the CI workflow is `on` again, because the measurement is repaired (`coverage_of_ended_processes`). `off` keeps its meaning.
 - CI prints lines, functions, branches and statements of every package with coverage, each with its threshold, and writes `MISSED` beside each miss. A miss is also a warning of the workflow run. The merge job of a package with shards puts the same table into its summary.
 - A miss fails nothing. These still fail: a case that fails or is missing, a skip that is not declared, an error of the run outside every case, a missing shard, report or blob, and a run or a merge that gives no number.
 - A started process whose coverage report is lost fails nothing either. It is an observation that the number lacks, and a loss can only lower the number. The run names it, and the merge adds the lost reports of all shards and puts them beside the numbers in the log and in the summary. That is not the same as a missing execution report, inventory, blob or process count of a shard, which fails.

@@ -504,8 +504,8 @@ jobs:
     env:
       # Incremental artifacts are never reused here and exhaust runner disk.
       CARGO_INCREMENTAL: "0"
-      # Every case and guard runs; only the collection of coverage is off (docs/decisions/20261224-rc6_ci_collects_no_coverage.md).
-      OPENKIT_CI_COVERAGE: "off"
+      # With "off" every case and guard still runs, and no coverage is collected.
+      OPENKIT_CI_COVERAGE: "on"
     permissions:
       contents: read
       packages: read
@@ -640,8 +640,8 @@ jobs:
     # Bound hung installs while retaining every in-case test deadline.
     timeout-minutes: 120
     env:
-      # Without collected coverage the merge proves that every case ran exactly once and passed.
-      OPENKIT_CI_COVERAGE: "off"
+      # With "off" the merge still proves that every case ran exactly once and passed.
+      OPENKIT_CI_COVERAGE: "on"
     permissions:
       contents: read
       packages: read
@@ -727,7 +727,9 @@ jobs:
         run: |
           chown -R node:node "${GITHUB_WORKSPACE}" "${HOME}" "/pnpm/store"
           runuser -u node -- env HOME="${HOME}" node scripts/ci-l0-l2.mjs --merge-coverage "${SHARD_ID}"
-          cat "temp/ci-shards/${SHARD_ID}/${SHARD_ID}-merged-execution.report.coverage.md" >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${OPENKIT_CI_COVERAGE}" = on ]; then
+            cat "temp/ci-shards/${SHARD_ID}/${SHARD_ID}-merged-execution.report.coverage.md" >> "${GITHUB_STEP_SUMMARY}"
+          fi
       - name: Retain successful coverage evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

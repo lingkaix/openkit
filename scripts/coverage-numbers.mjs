@@ -52,7 +52,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       `Started processes: ${counted} counted, ${killed} left out because a case killed them, ${lost.length} with a lost report${lost.length ? ', so the coverage is too low' : ''}.`,
       ...lost.map((reason) => `- Lost: ${reason}`)
     );
-  }
+  } else if (name === '@openkit/nanocore')
+    notes.push(
+      'Started processes: no counts were given, so it is unknown how many reports are lost.'
+    );
   for (const note of notes) console.log(`  ${note}`);
   const missed = rows.filter((row) => row.missed);
   if (missed.length && process.env.GITHUB_ACTIONS)
