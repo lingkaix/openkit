@@ -2,6 +2,12 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  arrangeActionRules,
+  arrangeConversationPolicy,
+  arrangeSwitchedOff,
+  arrangeToolRestriction,
+} from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -419,6 +425,43 @@ describe('the repository of a Workspace', () => {
     await core.stop();
     const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
     expect(await listed(later)).toEqual(told);
+  });
+
+  const person = () => ({
+    workspaceId: seed.team.workspaceId,
+    userId: seed.team.owner.userId,
+    effect: 'prohibit' as const,
+  });
+  it.each<[string, (dataRoot: string, administratorId: string) => Promise<void>]>([
+    ['gives a right', arrangeConversationPolicy],
+    [
+      'restricts a Tool',
+      (dataRoot, administratorId) => {
+        const tool = { ...person(), serverId: 'openkit-work', toolName: 'work_artifact_submit' };
+        return arrangeToolRestriction(dataRoot, administratorId, tool);
+      },
+    ],
+    [
+      'restricts the Actions of the Apps',
+      (dataRoot, administratorId) => {
+        const rule = { ...person(), right: 'action.execute' as const };
+        return arrangeActionRules(dataRoot, administratorId, [rule]);
+      },
+    ],
+    [
+      'switches a setting off',
+      (dataRoot, administratorId) => arrangeSwitchedOff(dataRoot, administratorId, 'automation'),
+    ],
+  ])('is there also while the Server Policy %s', async (_, arrange) => {
+    const { core, host } = await openWorkers(seed, async (dataRoot) => {
+      await withSources(attached)(dataRoot);
+      await arrange(dataRoot, seed.team.administrator.userId);
+    });
+    const { end, turn } = await work(core, host);
+    expect(end).toMatchObject({ status: 'completed', error: null });
+    expect(turn.package.workspace.inputs).toContainEqual(
+      expect.objectContaining({ source: expect.objectContaining({ url: REPOSITORY }) })
+    );
   });
 
   it('is not accepted at another commit', async () => {
