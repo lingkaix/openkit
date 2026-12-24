@@ -77,6 +77,9 @@ import {
 import {
   type CollectionChangeSetOrigin,
   createWorkspaceSyncVisibilityFilter,
+  findBlockingSlotCollectionInCore,
+  isChangeSetSuperseded,
+  isCollectionReviewSuperseded,
   listCollectionOriginsByChangeSetIds,
   readCollectionByChangeSetId,
   readTurnWorkspaceChangesInDb,
@@ -682,6 +685,13 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             stage: 'execute',
           });
         }
+        if (existing && isChangeSetSuperseded(ctx.tx, input.workspaceId, existing.changeSet.id)) {
+          throw new StorageOperationRefusalError('review_superseded', {
+            owner: 'Files',
+            check: 'review-superseded',
+            stage: 'execute',
+          });
+        }
         return applyWorkspaceReviewDecisionInDb(db, input.decision);
       } catch (error: unknown) {
         return mapFilesError(error, 'execute');
@@ -692,6 +702,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     kind: 'write',
     op: 'files.review.finish',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (payload: unknown) => {
       const workspaceId = requireField(payload, 'workspaceId');
       const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
@@ -726,14 +737,26 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       return authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller);
     },
     validateOutput: (value: unknown) =>
-      value as {
-        readonly review: StagedWorkspaceReview;
-        readonly workspaceApplyResult: WorkspaceApplyResult;
-      },
+      value as
+        | {
+            readonly outcome: 'applied';
+            readonly review: StagedWorkspaceReview;
+            readonly workspaceApplyResult: WorkspaceApplyResult;
+          }
+        | {
+            readonly outcome: 'refused';
+            readonly reviewId: string;
+            readonly code: 'review_superseded' | 'slot_collection_active' | 'base_changed';
+            readonly blockingTurnId: string | null;
+          },
     answer: {
       requested: (_ctx, input: { readonly finish: ControlWorkspaceReviewFinish }) =>
         input.finish.reviewId,
-      key: (result: { readonly review: StagedWorkspaceReview }) => result.review.id,
+      key: (
+        result:
+          | { readonly outcome: 'applied'; readonly review: StagedWorkspaceReview }
+          | { readonly outcome: 'refused'; readonly reviewId: string }
+      ) => (result.outcome === 'applied' ? result.review.id : result.reviewId),
     },
     receipt: { mode: 'none' },
     handler: (
@@ -764,13 +787,52 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         if (input.finish.advanceCursor) {
           const { storageRef, workSlot, expectedAcceptedBase, nextAcceptedBase } =
             input.finish.advanceCursor;
+          const origin = existing
+            ? readCollectionByChangeSetId(ctx.tx, input.workspaceId, existing.changeSet.id)
+            : null;
+          if (!origin || isCollectionReviewSuperseded(ctx.tx, input.workspaceId, origin)) {
+            return {
+              outcome: 'refused' as const,
+              reviewId: input.finish.reviewId,
+              code: 'review_superseded' as const,
+              blockingTurnId: null,
+            };
+          }
           const cursor = readWorkspaceSnapshotCursor(ctx.tx, {
             workspaceId: input.workspaceId,
             storageRef,
             workSlot,
           });
           if (!cursor || !sameWorkspaceSnapshot(cursor.acceptedBase, expectedAcceptedBase)) {
-            throw new WorkspaceReviewDecisionRefusal('base_changed');
+            return {
+              outcome: 'refused' as const,
+              reviewId: input.finish.reviewId,
+              code: 'base_changed' as const,
+              blockingTurnId: null,
+            };
+          }
+          if (!sameWorkspaceSnapshot(cursor.head, nextAcceptedBase)) {
+            return {
+              outcome: 'refused' as const,
+              reviewId: input.finish.reviewId,
+              code: 'review_superseded' as const,
+              blockingTurnId: null,
+            };
+          }
+          const blocking = findBlockingSlotCollectionInCore(
+            ctx.tx,
+            ctx.coreTx,
+            input.workspaceId,
+            storageRef,
+            workSlot
+          );
+          if (blocking) {
+            return {
+              outcome: 'refused' as const,
+              reviewId: input.finish.reviewId,
+              code: 'slot_collection_active' as const,
+              blockingTurnId: blocking.blockingTurnId,
+            };
           }
           ctx.tx.run(
             'UPDATE workspace_snapshot_cursors SET accepted_base_json = ? WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ?',
@@ -796,6 +858,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           ...(input.finish.authentication ? { authentication: input.finish.authentication } : {}),
         });
         return {
+          outcome: 'applied' as const,
           review: updatedReview.review,
           workspaceApplyResult,
         };
@@ -965,7 +1028,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         readonly query: FilesSyncListQuery;
       }
     ):
-      | WorkspaceSyncReviewItem[]
+      | (WorkspaceSyncReviewItem & { readonly superseded?: boolean })[]
       | {
           readonly reviews: readonly WorkspaceSyncReviewItem[];
           readonly conflictingArtifactIds: readonly string[];
@@ -974,7 +1037,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             { readonly threadId: string; readonly turnId: string }
           >;
         }
-      | WorkspaceSyncReviewItem
+      | (WorkspaceSyncReviewItem & { readonly superseded?: boolean })
       | FilesSyncReviewDecisionContext
       | StoredTurnWorkspaceChanges
       | WorkspaceInputSnapshot[]
@@ -998,12 +1061,19 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         );
         switch (input.query.kind) {
           case 'reviews':
-            return listWorkspaceSyncReviews(db, input.workspaceId).filter((item) =>
-              visibility.canReadReview(item.review.id, item.changeSet.id, item.artifactId)
-            );
+            return listWorkspaceSyncReviews(db, input.workspaceId)
+              .filter((item) =>
+                visibility.canReadReview(item.review.id, item.changeSet.id, item.artifactId)
+              )
+              .map((item) => ({
+                ...item,
+                superseded: isChangeSetSuperseded(ctx.tx, input.workspaceId, item.changeSet.id),
+              }));
           case 'attention-reviews': {
-            const reviews = listWorkspaceSyncReviews(db, input.workspaceId).filter((item) =>
-              visibility.canReadReview(item.review.id, item.changeSet.id, item.artifactId)
+            const reviews = listWorkspaceSyncReviews(db, input.workspaceId).filter(
+              (item) =>
+                visibility.canReadReview(item.review.id, item.changeSet.id, item.artifactId) &&
+                !isChangeSetSuperseded(ctx.tx, input.workspaceId, item.changeSet.id)
             );
             const conflictingArtifactIds = ctx.tx
               .all<{ readonly artifact_id: string }>(
@@ -1030,7 +1100,10 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             ) {
               return null;
             }
-            return item;
+            return {
+              ...item,
+              superseded: isChangeSetSuperseded(ctx.tx, input.workspaceId, item.changeSet.id),
+            };
           }
           case 'review-decision-context': {
             const review = getWorkspaceSyncReview(db, input.workspaceId, input.query.reviewId);

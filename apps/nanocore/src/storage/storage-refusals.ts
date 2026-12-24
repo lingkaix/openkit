@@ -493,6 +493,11 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Resource catalog revision conflict.',
   },
+  // Files
+  review_superseded: {
+    status: 409,
+    message: 'This review was replaced by a newer change on this work slot.',
+  },
   catalog_not_found: {
     status: 404,
     message: 'Resource catalog entry not found.',

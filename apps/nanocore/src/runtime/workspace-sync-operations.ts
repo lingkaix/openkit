@@ -446,7 +446,8 @@ export function createWorkspaceSyncOperationImplementations({
         review: stored.review
           ? {
               ...stored.review,
-              canDecide: mayApply && stored.review.status === 'pending',
+              canDecide:
+                mayApply && stored.review.status === 'pending' && !stored.review.superseded,
             }
           : null,
       });

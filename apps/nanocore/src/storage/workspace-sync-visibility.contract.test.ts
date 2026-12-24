@@ -1,11 +1,15 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { recordUnavailableWorkerFiles } from '../runtime/workspace-snapshot-chain.js';
+import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { openWorkers, seedWorkers, type WorkerSeed } from '../test-support/outside-host.js';
-import { openWorkspaceDb } from './db.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { openCoreDb, openWorkspaceDb } from './db.js';
+import { CORE_CALLER } from './storage-caller.js';
 import { recordWorkspaceApplyPlanInDb } from './workspace-apply-plan-records.js';
 import { recordWorkspaceApplyResult } from './workspace-apply-result-records.js';
 import {
@@ -14,6 +18,7 @@ import {
 } from './workspace-materialization-records.js';
 import { recordWorkspaceReconciliationRecord } from './workspace-reconciliation-records.js';
 import { recordWorkspaceSyncReview } from './workspace-stage-review-records.js';
+import { workspaceTarget } from './workspace-target.js';
 
 /*
  * #1114 storage-owner contract: unknown-Thread sync records fail closed across every sync list,
@@ -528,5 +533,418 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
       )
     );
     expect(ownerAbandon.reconciliationRecord.stateAfter).toBe('unrecoverable');
+  }, 120_000);
+
+  it('refuses accepting a review while an open collect transfer or uncollected attempt belongs to the slot, including unavailable-history and not_accepted-choice follow-up Turns (A1)', async () => {
+    const { core } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const now = new Date().toISOString();
+
+    const createThread = async (name: string) =>
+      ok(
+        await core.call(
+          'thread.create',
+          { workspaceId, name, visibility: 'workspace' },
+          owner.session
+        )
+      ).id as string;
+
+    const appendTurn = async (threadId: string, text: string) => {
+      const reqId = randomUUID();
+      return ok(
+        await core.call(
+          'thread.message-append',
+          { workspaceId, threadId, text, requestId: reqId },
+          owner.session,
+          reqId
+        )
+      ).turnId as string;
+    };
+
+    const thread1 = await createThread('Slot owner Thread T1');
+    const thread2Unavailable = await createThread('Follow-up Thread T2 with unavailable files');
+    const thread3NotAccepted = await createThread('Follow-up Thread T3 stopped before message');
+    const t1Turn1 = await appendTurn(thread1, 'T1 Turn 1 edits file');
+    const t1Turn2 = await appendTurn(thread1, 'T1 Turn 2 uncollected');
+    const t2Turn1 = await appendTurn(thread2Unavailable, 'T2 Turn 1 unavailable');
+    const t2Turn2 = await appendTurn(thread2Unavailable, 'T2 Turn 2 no choice');
+    const t3Turn1 = await appendTurn(thread3NotAccepted, 'T3 Turn 1 not_accepted');
+    const t3Turn2 = await appendTurn(thread3NotAccepted, 'T3 Turn 2 no choice');
+
+    const storageRef = allocateEntityId('wst');
+    const scopeDigest = `sha256:${'9'.repeat(64)}`;
+    const workSlot = 'slot-a1-guard';
+    const sandboxId = allocateEntityId('sbxi');
+    const base = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
+    const head1 = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
+
+    const client = getCoreStorageClient(core.dataRoot);
+    const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
+    const t1Launch1 = allocateEntityId('launch');
+    const id1 = {
+      workspaceId,
+      storageRef,
+      scopeDigest,
+      workSlot,
+      attachmentGeneration: 1,
+      sandboxId,
+      collectionId: 'col_a1_t1_1',
+      launchId: t1Launch1,
+      threadId: thread1,
+      turnId: t1Turn1,
+      packageSnapshotId: 'pkg_a1_1',
+    };
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: { action: 'initialize', identity: id1 },
+    });
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: {
+        action: 'accept',
+        identity: id1,
+        head: base,
+        expectedTree: base.tree,
+        acceptedCommit: null,
+      },
+    });
+    const diff1 = Buffer.from(
+      'diff --git a/a1.txt b/a1.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n--- /dev/null\n+++ b/a1.txt\n@@ -0,0 +1 @@\n+guard\n'
+    );
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: id1,
+        source: null,
+        result: {
+          outcome: 'candidate',
+          previousHead: base,
+          head: head1,
+          acceptedBase: base,
+          unstable: false,
+          sha256: `sha256:${createHash('sha256').update(diff1).digest('hex')}`,
+          byteLength: diff1.byteLength,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: diff1,
+    });
+
+    const reviewId = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: thread1, turnId: t1Turn1 },
+        owner.session
+      )
+    ).review.reviewId as string;
+
+    const withCoreDb = (fn: (coreDb: ReturnType<typeof openCoreDb>) => void) => {
+      const coreDb = openCoreDb(core.dataRoot);
+      try {
+        fn(coreDb);
+      } finally {
+        coreDb.sqlite.close();
+      }
+    };
+
+    const insertAdmissionAndAttempt = (
+      coreDb: ReturnType<typeof openCoreDb>,
+      opts: {
+        queueEntryId: string;
+        attemptId: string;
+        threadId: string;
+        turnId: string;
+        launchId: string | null;
+        disposition: 'not_accepted' | 'accepted' | 'unknown';
+        phase: 'open' | 'closing' | 'closed';
+        choice: unknown;
+      }
+    ) => {
+      coreDb.sqlite
+        .prepare(
+          `INSERT INTO scheduler_admission_entries (
+             schema_version, backend_id, input_hash, queue_entry_id, request_id,
+             trigger_actor_json, server_admin_token_id, credential_ref_json,
+             workspace_cwd, workspace_roots_json, workspace_id, thread_id, turn_id,
+             input_id, input_digest, worker_storage_choice_json, requested_agent_id,
+             profile_ref, model_id, reasoning_effort, enqueued_at, status, denial_reason
+           ) VALUES (1, 'nanohost', ?, ?, NULL, ?, NULL, NULL, NULL, '[]', ?, ?, ?, 'in_1', ?, ?, 'worker', NULL, NULL, NULL, ?, 'admitted', NULL)`
+        )
+        .run(
+          `hash_${opts.queueEntryId}`,
+          opts.queueEntryId,
+          JSON.stringify({ kind: 'user', id: owner.userId }),
+          workspaceId,
+          opts.threadId,
+          opts.turnId,
+          '0'.repeat(64),
+          opts.choice ? JSON.stringify(opts.choice) : null,
+          now
+        );
+      coreDb.sqlite
+        .prepare(
+          `INSERT INTO scheduler_execution_attempts (
+             schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
+             launch_id, input_ref, binding_ref, phase, disposition, operation_id,
+             deadline, terminal_cause, created_at, input_obligations_json, loopback_digests_json
+           ) VALUES (1, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, NULL, NULL, ?, NULL, NULL)`
+        )
+        .run(
+          opts.attemptId,
+          opts.queueEntryId,
+          workspaceId,
+          opts.threadId,
+          opts.turnId,
+          opts.launchId,
+          opts.phase,
+          opts.disposition,
+          now
+        );
+    };
+
+    const tryAccept = async () => {
+      const reqId = randomUUID();
+      return core.call(
+        'sync.review-decide',
+        { workspaceId, reviewId, decision: 'accepted', requestId: reqId },
+        owner.session,
+        reqId
+      );
+    };
+
+    // Case (c1): Open collect transfer in host_desired_objects blocks accept.
+    const transferObjId = `tr_collect_${randomUUID()}`;
+    withCoreDb((coreDb) => {
+      coreDb.sqlite
+        .prepare(
+          `INSERT INTO host_desired_objects (
+             target_id, object_id, kind, want, spec_json, spec_digest, desired_revision,
+             ever_contacted, origin_epoch_id, settlement_meta_json, created_at, updated_at,
+             last_observed_epoch, last_observed_seq, last_observed_attempt, last_status_json,
+             settled_at, forgotten_at, schema_version
+           ) VALUES ('tgt_1', ?, 'transfer', 'run', ?, ?, 1, 1, NULL, NULL, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 1)`
+        )
+        .run(
+          transferObjId,
+          JSON.stringify({
+            operation: 'collect',
+            incarnationId: 'inc_1',
+            sandboxId,
+            mode: 'capture',
+            storageRef,
+            scopeDigest,
+            attachmentGeneration: 1,
+            workSlot,
+            collectionId: 'col_a1_open_transfer',
+            acceptedBase: base,
+            lastCaptured: head1,
+            hasCredentialChecks: false,
+            attemptNonce: 'nonce_1',
+          }),
+          `sha256:${'1'.repeat(64)}`,
+          now,
+          now
+        );
+    });
+    const blockedByTransfer = await tryAccept();
+    expect(blockedByTransfer.status).toBe(409);
+    expect(blockedByTransfer.body.code).toBe('slot_collection_active');
+
+    // Settle the collect transfer -> no longer blocks.
+    withCoreDb((coreDb) => {
+      coreDb.sqlite
+        .prepare('UPDATE host_desired_objects SET settled_at = ? WHERE object_id = ?')
+        .run(now, transferObjId);
+    });
+
+    // Case (c2): Ended or running attempt on T1 without recorded files outcome blocks accept and names turnId.
+    const t1Launch2 = allocateEntityId('launch');
+    withCoreDb((coreDb) => {
+      insertAdmissionAndAttempt(coreDb, {
+        queueEntryId: 'qe_t1_2',
+        attemptId: 'att_t1_2',
+        threadId: thread1,
+        turnId: t1Turn2,
+        launchId: t1Launch2,
+        disposition: 'accepted',
+        phase: 'closed',
+        choice: null,
+      });
+    });
+    const blockedByT1Attempt = await tryAccept();
+    expect(blockedByT1Attempt.status).toBe(409);
+    expect(blockedByT1Attempt.body.code).toBe('slot_collection_active');
+    expect(JSON.stringify(blockedByT1Attempt.body)).toContain(t1Turn2);
+
+    // Record files outcome (no_new_head) for t1Launch2 -> T1 attempt is now settled.
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: {
+          ...id1,
+          collectionId: 'col_a1_t1_2',
+          launchId: t1Launch2,
+          turnId: t1Turn2,
+          packageSnapshotId: 'pkg_a1_2',
+        },
+        source: null,
+        result: { outcome: 'no_new_head', unstable: false },
+        idleAnchor: null,
+      },
+      candidateBytes: null,
+    });
+
+    // Case (e) (28e5fe96 Case a): Thread T2 once chose T1's storage and its first Turn's files
+    // were recorded as 'unavailable' on T1's slot. T2's second Turn runs WITHOUT a choice.
+    // Accepting on T1's slot MUST be refused and name t2Turn2.
+    const t2Launch1 = allocateEntityId('launch');
+    const t2Launch2 = allocateEntityId('launch');
+    const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
+    try {
+      const tx = {
+        get: <T>(sql: string, ...params: unknown[]) =>
+          wsDb.sqlite.prepare(sql).get(...params) as T | undefined,
+        all: <T>(sql: string, ...params: unknown[]) =>
+          wsDb.sqlite.prepare(sql).all(...params) as T[],
+        run: (sql: string, ...params: unknown[]) => wsDb.sqlite.prepare(sql).run(...params),
+      };
+      recordUnavailableWorkerFiles(
+        tx,
+        {
+          ...id1,
+          collectionId: 'col_a1_t2_1_unavail',
+          launchId: t2Launch1,
+          threadId: thread2Unavailable,
+          turnId: t2Turn1,
+          packageSnapshotId: 'pkg_a1_t2_1',
+        },
+        'host_could_not_read',
+        now
+      );
+    } finally {
+      wsDb.sqlite.close();
+    }
+    withCoreDb((coreDb) => {
+      insertAdmissionAndAttempt(coreDb, {
+        queueEntryId: 'qe_t2_1',
+        attemptId: 'att_t2_1',
+        threadId: thread2Unavailable,
+        turnId: t2Turn1,
+        launchId: t2Launch1,
+        disposition: 'accepted',
+        phase: 'closed',
+        choice: {
+          kind: 'selected',
+          storageRef,
+          expectedRevision: 1,
+          purpose: 'work',
+          goalId: null,
+          taskId: null,
+        },
+      });
+      insertAdmissionAndAttempt(coreDb, {
+        queueEntryId: 'qe_t2_2',
+        attemptId: 'att_t2_2',
+        threadId: thread2Unavailable,
+        turnId: t2Turn2,
+        launchId: t2Launch2,
+        disposition: 'accepted',
+        phase: 'open',
+        choice: null,
+      });
+    });
+    const blockedByT2 = await tryAccept();
+    expect(blockedByT2.status).toBe(409);
+    expect(blockedByT2.body.code).toBe('slot_collection_active');
+    expect(JSON.stringify(blockedByT2.body)).toContain(t2Turn2);
+
+    // Settle T2 Turn 2 by recording its files outcome.
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: {
+          ...id1,
+          collectionId: 'col_a1_t2_2',
+          launchId: t2Launch2,
+          threadId: thread2Unavailable,
+          turnId: t2Turn2,
+          packageSnapshotId: 'pkg_a1_t2_2',
+        },
+        source: null,
+        result: { outcome: 'no_new_head', unstable: false },
+        idleAnchor: null,
+      },
+      candidateBytes: null,
+    });
+
+    // Case (f) (28e5fe96 Case b): Thread T3's first Turn chose T1's storage and stopped before
+    // the message (not_accepted, ZERO collection rows exist for T3). T3's second Turn runs with
+    // choice: 'fresh' (which NEVER proves it is elsewhere). Accepting on T1's slot MUST be refused!
+    const t3Launch2 = allocateEntityId('launch');
+    withCoreDb((coreDb) => {
+      insertAdmissionAndAttempt(coreDb, {
+        queueEntryId: 'qe_t3_1',
+        attemptId: 'att_t3_1',
+        threadId: thread3NotAccepted,
+        turnId: t3Turn1,
+        launchId: null,
+        disposition: 'not_accepted',
+        phase: 'closed',
+        choice: {
+          kind: 'selected',
+          storageRef,
+          expectedRevision: 1,
+          purpose: 'work',
+          goalId: null,
+          taskId: null,
+        },
+      });
+      insertAdmissionAndAttempt(coreDb, {
+        queueEntryId: 'qe_t3_2',
+        attemptId: 'att_t3_2',
+        threadId: thread3NotAccepted,
+        turnId: t3Turn2,
+        launchId: t3Launch2,
+        disposition: 'unknown',
+        phase: 'closing',
+        choice: { kind: 'fresh', goalId: null, taskId: null },
+      });
+    });
+    const blockedByT3 = await tryAccept();
+    expect(blockedByT3.status).toBe(409);
+    expect(blockedByT3.body.code).toBe('slot_collection_active');
+    expect(JSON.stringify(blockedByT3.body)).toContain(t3Turn2);
+
+    // Once T3 Turn 2 records an outcome, accept succeeds cleanly!
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: {
+          ...id1,
+          collectionId: 'col_a1_t3_2',
+          launchId: t3Launch2,
+          threadId: thread3NotAccepted,
+          turnId: t3Turn2,
+          packageSnapshotId: 'pkg_a1_t3_2',
+        },
+        source: null,
+        result: { outcome: 'no_new_head', unstable: false },
+        idleAnchor: null,
+      },
+      candidateBytes: null,
+    });
+
+    const acceptedNow = ok(await tryAccept());
+    expect(acceptedNow.review.status).toBe('accepted');
   }, 120_000);
 });

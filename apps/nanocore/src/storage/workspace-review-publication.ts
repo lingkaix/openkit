@@ -3,6 +3,7 @@ import type {
   WorkspaceApplyResult,
   WorkspaceSyncReviewItem,
 } from '@openkit/protocol/retained';
+import { OperationError } from '../operation-error-core.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import type { WorkspaceDb } from './db.js';
@@ -54,5 +55,33 @@ export async function publishWorkspaceReviewFinish(
     filesSyncStorageOperations.ops.reviewFinish,
     { workspaceId: workspaceDb.workspaceId, caller, finish: parsed }
   );
-  return outcome.value;
+  if (outcome.value.outcome === 'refused') {
+    const { code, blockingTurnId } = outcome.value;
+    if (code === 'review_superseded') {
+      throw new OperationError(
+        'review_superseded',
+        'This review was replaced by a newer change on this work slot.',
+        409
+      );
+    }
+    if (code === 'slot_collection_active') {
+      throw new OperationError(
+        'slot_collection_active',
+        blockingTurnId
+          ? `Cannot accept while Turn ${blockingTurnId} still has uncollected files on this work slot.`
+          : 'Cannot accept while file collection is still active on this work slot.',
+        409,
+        blockingTurnId ? { details: { blockingTurnId } } : undefined
+      );
+    }
+    throw new OperationError(
+      'base_changed',
+      'Workspace snapshot accepted base changed during apply.',
+      409
+    );
+  }
+  return {
+    review: outcome.value.review,
+    workspaceApplyResult: outcome.value.workspaceApplyResult,
+  };
 }

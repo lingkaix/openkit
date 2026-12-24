@@ -15,7 +15,10 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { readThreadRow } from '../runtime/history-records.js';
+import { workerStorageDefaultWorkSlotRef } from '../runtime/worker-storage-binding-records.js';
+import { sameWorkspaceSnapshot } from '../runtime/workspace-collect-wire.js';
 import {
+  readWorkspaceSnapshotCursor,
   type WorkspaceCollectionIdentity,
   WorkspaceCollectionIdentitySchema,
   type WorkspaceCollectionOutcome,
@@ -585,6 +588,7 @@ export function stageCapturedCandidateInDb(
 }
 
 export interface CollectionChangeSetOrigin {
+  readonly rowid: number;
   readonly storageRef: string;
   readonly workSlot: string;
   readonly collectionId: string;
@@ -607,6 +611,7 @@ export function readCollectionByChangeSetId(
   changeSetId: string
 ): CollectionChangeSetOrigin | null {
   const row = tx.get<{
+    readonly rowid: number;
     readonly schemaVersion: unknown;
     readonly storage_ref: string;
     readonly work_slot: string;
@@ -614,7 +619,7 @@ export function readCollectionByChangeSetId(
     readonly identity_json: string;
     readonly result_json: string;
   }>(
-    `SELECT schema_version AS schemaVersion, storage_ref, work_slot, collection_id, identity_json, result_json
+    `SELECT rowid, schema_version AS schemaVersion, storage_ref, work_slot, collection_id, identity_json, result_json
      FROM workspace_snapshot_collections
      WHERE workspace_id = ? AND change_set_id = ?
      ORDER BY rowid DESC LIMIT 1`,
@@ -630,6 +635,7 @@ export function readCollectionByChangeSetId(
   const acceptedBase = SnapshotPairSchema.parse(result.acceptedBase);
   const head = SnapshotPairSchema.parse(result.head);
   return {
+    rowid: row.rowid,
     storageRef: row.storage_ref,
     workSlot: row.work_slot,
     collectionId: row.collection_id,
@@ -639,6 +645,176 @@ export function readCollectionByChangeSetId(
     head,
     acceptedCommit: typeof result.acceptedCommit === 'string' ? result.acceptedCommit : null,
   };
+}
+
+/**
+ * Derives whether a collection-backed review was superseded on its work slot without mutating
+ * stored review statuses (Q1): true when the slot's cursor head or acceptedBase has moved, or when
+ * a later candidate or empty-revert collection was recorded on the same slot.
+ */
+export function isCollectionReviewSuperseded(
+  tx: StorageReadTx,
+  workspaceId: string,
+  origin: CollectionChangeSetOrigin
+): boolean {
+  const cursor = readWorkspaceSnapshotCursor(tx, {
+    workspaceId,
+    storageRef: origin.storageRef,
+    workSlot: origin.workSlot,
+  });
+  if (!cursor) return true;
+  if (!sameWorkspaceSnapshot(cursor.head, origin.head)) return true;
+  if (!sameWorkspaceSnapshot(cursor.acceptedBase, origin.acceptedBase)) return true;
+  const laterRows = tx.all<{ readonly result_json: string }>(
+    `SELECT result_json
+     FROM workspace_snapshot_collections
+     WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ? AND is_link = 1 AND rowid > ?`,
+    workspaceId,
+    origin.storageRef,
+    origin.workSlot,
+    origin.rowid
+  );
+  for (const later of laterRows) {
+    try {
+      const parsed = JSON.parse(later.result_json) as { readonly outcome?: unknown };
+      if (parsed.outcome === 'candidate' || parsed.outcome === 'empty') return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Derives whether one change set's collection-backed review is superseded on its work slot. */
+export function isChangeSetSuperseded(
+  tx: StorageReadTx,
+  workspaceId: string,
+  changeSetId: string
+): boolean {
+  const origin = readCollectionByChangeSetId(tx, workspaceId, changeSetId);
+  if (!origin) return false;
+  return isCollectionReviewSuperseded(tx, workspaceId, origin);
+}
+
+/**
+ * Correction A1 single-step slot-collection guard run inside `files.review.finish` (`readsCore`):
+ * refuses advancing `acceptedBase` when any unsettled `collect` transfer targets this slot, or
+ * when any execution attempt in this Workspace that may have worked (`disposition !== 'not_accepted'`)
+ * belongs to this slot and has no recorded files outcome (matched by `launchId` in stored
+ * `workspace_snapshot_collections.identity_json`; an `unavailable` row counts as an outcome).
+ */
+export function findBlockingSlotCollectionInCore(
+  workspaceTx: StorageReadTx,
+  coreTx: StorageReadTx | undefined,
+  workspaceId: string,
+  storageRef: string,
+  workSlot: string
+): { readonly blockingTurnId: string | null } | null {
+  if (!coreTx) return { blockingTurnId: null };
+
+  // (i) Any open collect transfer for this (storageRef, workSlot) keeps its original acceptedBase.
+  const openTransfers = coreTx.all<{ readonly spec_json: string }>(
+    `SELECT spec_json
+     FROM host_desired_objects
+     WHERE kind = 'transfer' AND settled_at IS NULL AND forgotten_at IS NULL`
+  );
+  for (const row of openTransfers) {
+    try {
+      const spec = JSON.parse(row.spec_json) as {
+        readonly operation?: unknown;
+        readonly storageRef?: unknown;
+        readonly workSlot?: unknown;
+      };
+      if (
+        spec.operation === 'collect' &&
+        spec.storageRef === storageRef &&
+        spec.workSlot === workSlot
+      ) {
+        return { blockingTurnId: null };
+      }
+    } catch {
+      return { blockingTurnId: null };
+    }
+  }
+
+  // (ii) Collect all recorded files outcomes (by launchId) and every Thread with any record on this
+  // slot (including `unavailable` rows).
+  const recordedLaunchIds = new Set<string>();
+  const threadsWithRecordOnSlot = new Set<string>();
+  const collectionRows = workspaceTx.all<{
+    readonly schemaVersion: unknown;
+    readonly storage_ref: string;
+    readonly work_slot: string;
+    readonly identity_json: string;
+  }>(
+    `SELECT schema_version AS schemaVersion, storage_ref, work_slot, identity_json
+     FROM workspace_snapshot_collections
+     WHERE workspace_id = ?`,
+    workspaceId
+  );
+  for (const row of collectionRows) {
+    const identity = readRetainedV1(row, () =>
+      WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.identity_json))
+    );
+    recordedLaunchIds.add(identity.launchId);
+    if (row.storage_ref === storageRef && row.work_slot === workSlot) {
+      threadsWithRecordOnSlot.add(identity.threadId);
+    }
+  }
+
+  // (iii) Any Thread for which ANY admission entry chose this storage (`kind: 'selected'`).
+  // A stored choice `fresh` never proves a Worker is elsewhere.
+  const threadsThatChoseStorage = new Set<string>();
+  const admissionRows = coreTx.all<{
+    readonly thread_id: string;
+    readonly worker_storage_choice_json: string;
+  }>(
+    `SELECT thread_id, worker_storage_choice_json
+     FROM scheduler_admission_entries
+     WHERE workspace_id = ? AND worker_storage_choice_json IS NOT NULL`,
+    workspaceId
+  );
+  for (const row of admissionRows) {
+    try {
+      const choice = JSON.parse(row.worker_storage_choice_json) as {
+        readonly kind?: unknown;
+        readonly storageRef?: unknown;
+      };
+      if (choice.kind === 'selected' && choice.storageRef === storageRef) {
+        threadsThatChoseStorage.add(row.thread_id);
+      }
+    } catch {
+      // Ignore malformed historical choice payloads; fail-closed on active attempts below if matched elsewhere.
+    }
+  }
+
+  // (iv) Any attempt in this Workspace that may have worked (`disposition !== 'not_accepted'`)
+  // without a recorded files outcome whose Thread belongs to this slot.
+  const attempts = coreTx.all<{
+    readonly thread_id: string;
+    readonly turn_id: string;
+    readonly launch_id: string | null;
+  }>(
+    `SELECT thread_id, turn_id, launch_id
+     FROM scheduler_execution_attempts
+     WHERE workspace_id = ? AND disposition <> 'not_accepted'
+     ORDER BY rowid ASC`,
+    workspaceId
+  );
+  for (const attempt of attempts) {
+    if (attempt.launch_id !== null && recordedLaunchIds.has(attempt.launch_id)) {
+      continue;
+    }
+    const belongsToSlot =
+      threadsWithRecordOnSlot.has(attempt.thread_id) ||
+      threadsThatChoseStorage.has(attempt.thread_id) ||
+      workSlot === workerStorageDefaultWorkSlotRef(workspaceId, attempt.thread_id);
+    if (belongsToSlot) {
+      return { blockingTurnId: attempt.turn_id };
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -1069,6 +1245,7 @@ export interface StoredTurnWorkspaceChanges {
     readonly changeSetId: string;
     readonly artifactId: string;
     readonly status: 'pending' | 'accepted' | 'needs_refinement' | 'rejected' | 'blocked';
+    readonly superseded: boolean;
     readonly canDecide: boolean;
     readonly updatedAt: string;
   } | null;
@@ -1186,11 +1363,13 @@ export function readTurnWorkspaceChangesInDb(
       if (reviewItem) {
         patchPayload = reviewItem.patchPayload;
         diffSummary = reviewItem.review.diffSummary;
+        const superseded = isChangeSetSuperseded(tx, workspaceId, reviewItem.changeSet.id);
         reviewSummary = {
           reviewId: reviewItem.review.id,
           changeSetId: reviewItem.changeSet.id,
           artifactId: reviewItem.artifactId,
           status: reviewItem.review.status,
+          superseded,
           canDecide: false,
           updatedAt: reviewItem.review.updatedAt,
         };

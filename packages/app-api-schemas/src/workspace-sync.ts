@@ -26,15 +26,20 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
+/** App API review projection carrying derived read-time status without mutating retained records. */
+export const WorkspaceSyncReviewViewSchema = WorkspaceSyncReviewItemSchema.extend({
+  superseded: z.boolean().optional(),
+}).strict();
+
 /** App API response listing workspace synchronization reviews for one workspace. */
 export const ListWorkspaceSyncReviewsResponseSchema = z
   .object({
-    items: z.array(WorkspaceSyncReviewItemSchema),
+    items: z.array(WorkspaceSyncReviewViewSchema),
   })
   .strict();
 
 /** App API response reading one workspace synchronization review by id. */
-export const GetWorkspaceSyncReviewResponseSchema = WorkspaceSyncReviewItemSchema;
+export const GetWorkspaceSyncReviewResponseSchema = WorkspaceSyncReviewViewSchema;
 
 /** Request payload for recording one durable workspace synchronization review decision. */
 export const SubmitWorkspaceSyncReviewDecisionRequestSchema = z
@@ -149,6 +154,7 @@ export const TurnWorkspaceChangesReviewSummarySchema = z
     changeSetId: z.string().min(1),
     artifactId: ArtifactIdSchema,
     status: StagedWorkspaceReviewStatusSchema,
+    superseded: z.boolean(),
     canDecide: z.boolean(),
     updatedAt: TimestampSchema,
   })

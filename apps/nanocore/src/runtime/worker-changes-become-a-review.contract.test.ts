@@ -695,4 +695,316 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
       ).id
     ).toBe(applyResultId);
   }, 120_000);
+
+  it('derives superseded status on replaced reviews, refuses both accept and reject on older or empty-reverted reviews, and allows accept on a settled staying slot (B1 + Q1)', async () => {
+    const { core } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const threadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Superseded review check', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+
+    const appendTurn = async (text: string) => {
+      const reqId = randomUUID();
+      return ok(
+        await core.call(
+          'thread.message-append',
+          { workspaceId, threadId, text, requestId: reqId },
+          owner.session,
+          reqId
+        )
+      ).turnId as string;
+    };
+
+    const turn1Id = await appendTurn('Turn 1 edits a.txt');
+    const turn2Id = await appendTurn('Turn 2 edits b.txt');
+    const turn3Id = await appendTurn('Turn 3 edits c.txt after accept');
+    const turn4Id = await appendTurn('Turn 4 reverts everything back to acceptedBase');
+
+    const storageRef = allocateEntityId('wst');
+    const scopeDigest = `sha256:${'7'.repeat(64)}`;
+    const workSlot = 'slot-superseded-q1';
+    const sandboxId = allocateEntityId('sbxi');
+    const base = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
+    const head1 = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
+    const head2 = { tree: '5'.repeat(40), manifest: '6'.repeat(40) };
+    const head3 = { tree: '7'.repeat(40), manifest: '8'.repeat(40) };
+
+    const client = getCoreStorageClient(core.dataRoot);
+    const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
+
+    const id1 = {
+      workspaceId,
+      storageRef,
+      scopeDigest,
+      workSlot,
+      attachmentGeneration: 1,
+      sandboxId,
+      collectionId: 'col_q1_turn1',
+      launchId: allocateEntityId('launch'),
+      threadId,
+      turnId: turn1Id,
+      packageSnapshotId: 'pkg_q1_1',
+    };
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: { action: 'initialize', identity: id1 },
+    });
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: {
+        action: 'accept',
+        identity: id1,
+        head: base,
+        expectedTree: base.tree,
+        acceptedCommit: null,
+      },
+    });
+
+    const diff1 = Buffer.from(
+      'diff --git a/a.txt b/a.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+one\n'
+    );
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: id1,
+        source: null,
+        result: {
+          outcome: 'candidate',
+          previousHead: base,
+          head: head1,
+          acceptedBase: base,
+          unstable: false,
+          sha256: `sha256:${createHash('sha256').update(diff1).digest('hex')}`,
+          byteLength: diff1.byteLength,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: diff1,
+    });
+
+    const id2 = {
+      ...id1,
+      collectionId: 'col_q1_turn2',
+      launchId: allocateEntityId('launch'),
+      turnId: turn2Id,
+      packageSnapshotId: 'pkg_q1_2',
+    };
+    const diff2 = Buffer.from(
+      `${diff1.toString('utf8')}diff --git a/b.txt b/b.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..2222222222222222222222222222222222222222\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+two\n`
+    );
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: id2,
+        source: null,
+        result: {
+          outcome: 'candidate',
+          previousHead: head1,
+          head: head2,
+          acceptedBase: base,
+          unstable: false,
+          sha256: `sha256:${createHash('sha256').update(diff2).digest('hex')}`,
+          byteLength: diff2.byteLength,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: diff2,
+    });
+
+    const turn1Changes = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId, turnId: turn1Id },
+        owner.session
+      )
+    );
+    const turn2Changes = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId, turnId: turn2Id },
+        owner.session
+      )
+    );
+    const r1Id = turn1Changes.review.reviewId as string;
+    const r2Id = turn2Changes.review.reviewId as string;
+
+    // Case (a): R1 is derived superseded on read, stored status remains 'pending',
+    // R1 is removed from attention.list, and BOTH accept and reject on R1 return 409 review_superseded.
+    expect(turn1Changes.review.status).toBe('pending');
+    expect(turn1Changes.review.superseded).toBe(true);
+    expect(turn1Changes.review.canDecide).toBe(false);
+    expect(turn2Changes.review.superseded).toBe(false);
+    expect(turn2Changes.review.canDecide).toBe(true);
+
+    const reviewList = ok(
+      await core.call('sync.review-list', { workspaceId }, owner.session)
+    ).items;
+    expect(reviewList.find((r: { review: { id: string } }) => r.review.id === r1Id)).toMatchObject({
+      superseded: true,
+      review: { status: 'pending' },
+    });
+    expect(reviewList.find((r: { review: { id: string } }) => r.review.id === r2Id)).toMatchObject({
+      superseded: false,
+      review: { status: 'pending' },
+    });
+
+    const attentionBefore = ok(await core.call('attention.list', { workspaceId }, owner.session));
+    const reviewRows = attentionBefore.items.filter(
+      (row: { kind?: string }) => row.kind === 'workspace_review'
+    );
+    expect(reviewRows.map((row: { source: { reviewId: string } }) => row.source.reviewId)).toEqual([
+      r2Id,
+    ]);
+
+    const acceptR1Req = randomUUID();
+    const acceptR1 = await core.call(
+      'sync.review-decide',
+      { workspaceId, reviewId: r1Id, decision: 'accepted', requestId: acceptR1Req },
+      owner.session,
+      acceptR1Req
+    );
+    expect(acceptR1.status).toBe(409);
+    expect(acceptR1.body.code).toBe('review_superseded');
+
+    const rejectR1Req = randomUUID();
+    const rejectR1 = await core.call(
+      'sync.review-decide',
+      { workspaceId, reviewId: r1Id, decision: 'rejected', requestId: rejectR1Req },
+      owner.session,
+      rejectR1Req
+    );
+    expect(rejectR1.status).toBe(409);
+    expect(rejectR1.body.code).toBe('review_superseded');
+
+    // Case (d): Accepting current R2 succeeds on an idle settled slot, advances acceptedBase to head2,
+    // and Turn 3's next capture on that staying slot uses acceptedBase = head2 cleanly.
+    const acceptR2Req = randomUUID();
+    const acceptedR2 = ok(
+      await core.call(
+        'sync.review-decide',
+        { workspaceId, reviewId: r2Id, decision: 'accepted', requestId: acceptR2Req },
+        owner.session,
+        acceptR2Req
+      )
+    );
+    expect(acceptedR2.review.status).toBe('accepted');
+
+    const id3 = {
+      ...id1,
+      collectionId: 'col_q1_turn3',
+      launchId: allocateEntityId('launch'),
+      turnId: turn3Id,
+      packageSnapshotId: 'pkg_q1_3',
+    };
+    const diff3 = Buffer.from(
+      'diff --git a/c.txt b/c.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..3333333333333333333333333333333333333333\n--- /dev/null\n+++ b/c.txt\n@@ -0,0 +1 @@\n+three\n'
+    );
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: id3,
+        source: null,
+        result: {
+          outcome: 'candidate',
+          previousHead: head2,
+          head: head3,
+          acceptedBase: head2,
+          unstable: false,
+          sha256: `sha256:${createHash('sha256').update(diff3).digest('hex')}`,
+          byteLength: diff3.byteLength,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: diff3,
+    });
+    const turn3Changes = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId, turnId: turn3Id },
+        owner.session
+      )
+    );
+    const r3Id = turn3Changes.review.reviewId as string;
+    expect(turn3Changes.review.superseded).toBe(false);
+
+    // Case (b): Turn 4 reverts everything back to acceptedBase (outcome: 'empty').
+    // R3 becomes superseded, disappears from attention.list, and both accept and reject return 409 review_superseded.
+    const id4 = {
+      ...id1,
+      collectionId: 'col_q1_turn4',
+      launchId: allocateEntityId('launch'),
+      turnId: turn4Id,
+      packageSnapshotId: 'pkg_q1_4',
+    };
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: id4,
+        source: null,
+        result: {
+          outcome: 'empty',
+          previousHead: head3,
+          head: head2,
+          acceptedBase: head2,
+          unstable: false,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: null,
+    });
+
+    const turn3AfterEmpty = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId, turnId: turn3Id },
+        owner.session
+      )
+    );
+    expect(turn3AfterEmpty.review.status).toBe('pending');
+    expect(turn3AfterEmpty.review.superseded).toBe(true);
+    expect(turn3AfterEmpty.review.canDecide).toBe(false);
+
+    const attentionAfterEmpty = ok(
+      await core.call('attention.list', { workspaceId }, owner.session)
+    );
+    expect(
+      attentionAfterEmpty.items.some(
+        (row: { source?: { reviewId?: string } }) => row.source?.reviewId === r3Id
+      )
+    ).toBe(false);
+
+    const acceptR3Req = randomUUID();
+    const acceptR3 = await core.call(
+      'sync.review-decide',
+      { workspaceId, reviewId: r3Id, decision: 'accepted', requestId: acceptR3Req },
+      owner.session,
+      acceptR3Req
+    );
+    expect(acceptR3.status).toBe(409);
+    expect(acceptR3.body.code).toBe('review_superseded');
+
+    const rejectR3Req = randomUUID();
+    const rejectR3 = await core.call(
+      'sync.review-decide',
+      { workspaceId, reviewId: r3Id, decision: 'rejected', requestId: rejectR3Req },
+      owner.session,
+      rejectR3Req
+    );
+    expect(rejectR3.status).toBe(409);
+    expect(rejectR3.body.code).toBe('review_superseded');
+  }, 120_000);
 });
