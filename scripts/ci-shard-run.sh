@@ -158,8 +158,8 @@ record_mem() {
   rows=''
   node_count=0
   node_rss=0
-  for cmd in /proc/[0-9]*/cmdline; do
-    pid=${cmd#/proc/}
+  for proc_cmd in /proc/[0-9]*/cmdline; do
+    pid=${proc_cmd#/proc/}
     pid=${pid%/cmdline}
     case "${pid}" in
       '' | *[!0-9]*) continue ;;
@@ -173,7 +173,7 @@ record_mem() {
     case "${rss}" in
       '' | *[!0-9]*) continue ;;
     esac
-    label=$(tr '\000' '\n' <"${cmd}" 2>/dev/null | awk '
+    label=$(tr '\000' '\n' <"${proc_cmd}" 2>/dev/null | awk '
       {
         n = split($0, parts, "/")
         base = parts[n]
@@ -186,7 +186,8 @@ record_mem() {
       '') label=Core ;;
       *[!A-Za-z0-9._-]*) label=Core ;;
     esac
-    rows="${rows}$(printf '%s %s\n' "${rss}" "${label}")"
+    rows="${rows}${rss} ${label}
+"
     node_count=$((node_count + 1))
     node_rss=$((node_rss + rss))
   done

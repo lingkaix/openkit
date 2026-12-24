@@ -104,6 +104,7 @@ if (process.platform === 'linux') {
         line,
         /^mem shard=nanocore-1 avail=\d+kB node=\d+ rss=\d+kB top=(?:-|[A-Za-z0-9._-]+:\d+(?:,[A-Za-z0-9._-]+:\d+){0,2})$/u
       );
+      assert.doesNotMatch(line, /Core[0-9]|\.ts[0-9]/u);
     }
     assert.equal(result.stdout.includes(token), false);
     assert.equal(result.stderr.includes(token), false);
