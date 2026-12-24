@@ -6,11 +6,11 @@ import {
   WORKER_OBSERVATION_CHUNK_MAX_BYTES,
   WORKER_OBSERVATION_CONTENT_MAX_BYTES,
 } from '@openkit/worker-protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { readAcceptedWorkerFinalStatusOffMain } from '../storage/worker-control-storage-ops.js';
-import { type Core, disposeCores } from '../test-support/core-process.js';
+import { type Core, disposeCores, stopCaseCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -28,6 +28,8 @@ import { crash, restart } from '../test-support/worker-files.js';
 import { TURN_OBSERVATION_LIMITS } from './turn-observation-account.js';
 import { listTurnObservations } from './turn-observations.js';
 import { workspaceHistory } from './work-history.js';
+
+afterEach(stopCaseCores);
 
 /*
  * What Core does with the reports of a running Worker. The Worker keeps a report until it has the

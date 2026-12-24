@@ -5,15 +5,17 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
   disposeCores,
   ok,
   type Person,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import {
   lastToolResult,
@@ -24,12 +26,18 @@ import {
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 
+afterEach(stopCaseCores);
+
 /*
  * What the people who administer a server get from its shared notebook: A-POL-56, and "Server
  * Knowledge" in docs/core/knowledge.md.
  */
 
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 /** A Workspace that the administrator is a member of. */

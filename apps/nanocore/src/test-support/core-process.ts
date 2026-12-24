@@ -55,6 +55,142 @@ const running = new Set<Core>();
 const roots = new Set<string>();
 /** What each reply answered, for the message about an unexpected refusal. */
 const requested = new WeakMap<Reply, string>();
+/** A Core started while no case is running belongs to the file, until that file ends. */
+const fileScope: object = {};
+const caseOf = new WeakMap<Core, object>();
+const startedWith = new WeakMap<Core, CoreStart>();
+
+interface CaseHelper {
+  readonly label: string;
+  readonly scope: object;
+  alive(): boolean;
+  stop(): Promise<void>;
+}
+
+const helpers: CaseHelper[] = [];
+
+function scopeNow(): object {
+  // `getCurrentTest` is the runner's current case. The package type exposes it on `TestRunner`.
+  return vitest?.TestRunner.getCurrentTest() ?? fileScope;
+}
+
+function parentSuite(value: object): object | undefined {
+  if (!('suite' in value)) return undefined;
+  const suite = value.suite;
+  return typeof suite === 'object' && suite !== null ? suite : undefined;
+}
+
+function caseLabel(task: object): string {
+  if (
+    'fullTestName' in task &&
+    typeof task.fullTestName === 'string' &&
+    task.fullTestName.length > 0
+  )
+    return task.fullTestName;
+  const names: string[] = [];
+  let current: object | undefined = task;
+  for (let depth = 0; current && depth < 20; depth += 1) {
+    if ('name' in current && typeof current.name === 'string' && current.name.length > 0)
+      names.push(current.name);
+    current = parentSuite(current);
+  }
+  return names.reverse().join(' > ');
+}
+
+function coresOf(scope: object): Core[] {
+  return [...running].filter((core) => caseOf.get(core) === scope);
+}
+
+async function releaseHelpers(scope: object): Promise<string[]> {
+  const owned = helpers.filter((helper) => helper.scope === scope);
+  for (let index = helpers.length - 1; index >= 0; index -= 1)
+    if (helpers[index]?.scope === scope) helpers.splice(index, 1);
+  const stuck: string[] = [];
+  for (const helper of owned) {
+    if (!helper.alive()) continue;
+    try {
+      await helper.stop();
+    } catch {
+      // A second close can reject. The next check reports a helper that stayed up.
+    }
+    if (helper.alive()) stuck.push(helper.label);
+  }
+  return stuck;
+}
+
+/** Stops what this case or this file left running, and names a Core that outlived its case. */
+async function endStartedBy(scope: object): Promise<void> {
+  const cores = coresOf(scope);
+  const stuck = await releaseHelpers(scope);
+  if (cores.length === 0 && stuck.length === 0) return;
+  await Promise.all(cores.map((core) => core.stop()));
+  const lines: string[] = [];
+  if (cores.length > 0) {
+    if (scope === fileScope)
+      lines.push(
+        `A Core started outside a case was still running when its file ended (${cores.length}).`
+      );
+    else {
+      const count = cores.length > 1 ? ` (${cores.length})` : '';
+      lines.push(
+        `A Core started by "${caseLabel(scope)}" was still running when that case ended.${count}`
+      );
+    }
+  }
+  for (const label of stuck)
+    lines.push(
+      scope === fileScope
+        ? `A ${label} started outside a case was still running when its file ended.`
+        : `A ${label} started by "${caseLabel(scope)}" was still running when that case ended.`
+    );
+  throw new Error(lines.join('\n'));
+}
+
+// Registered while the file is collected, so the file's own hooks run first and this one sees what they left.
+if (vitest) {
+  vitest.afterEach(async (context) => {
+    await endStartedBy(context.task);
+  });
+  vitest.afterAll(async () => {
+    await endStartedBy(fileScope);
+  });
+}
+
+/**
+ * Remembers one stand-in until the case that started it ends.
+ * One that a hook such as `beforeAll` starts stays until the file ends.
+ * A stand-in that is still up after its own close fails that case.
+ */
+export function endsWhenItsCaseEnds(
+  label: string,
+  alive: () => boolean,
+  stop: () => Promise<void>
+): void {
+  helpers.push({ label, scope: scopeNow(), alive, stop });
+}
+
+/** Ends every Core that the current case started. A Core that a hook started stays until its file ends. */
+export async function stopCaseCores(): Promise<void> {
+  const scope = scopeNow();
+  if (scope === fileScope) return;
+  await Promise.all(coresOf(scope).map((core) => core.kill()));
+}
+
+/**
+ * The Core a case still has, or a new one with the same Data Root when the case before this one ended it.
+ * A later case does not keep the process of the case before it.
+ */
+export async function runningCore(current: Core): Promise<Core> {
+  let ended = false;
+  void current.exited.then(() => {
+    ended = true;
+  });
+  await Promise.resolve();
+  if (!ended) return current;
+  const options = startedWith.get(current);
+  if (!options) throw new Error('This Core has no recorded start.');
+  return startCore(options);
+}
 
 /** Creates one private directory that `disposeCores` removes. */
 export async function fixtureRoot(): Promise<string> {
@@ -301,6 +437,8 @@ export async function startCore(options: CoreStart) {
       ),
   };
   running.add(core);
+  caseOf.set(core, scopeNow());
+  startedWith.set(core, options);
   const deadline = Date.now() + 60_000;
   for (;;) {
     // Another case can have taken the port meanwhile. Its Core answers too, and knows nobody of this one.

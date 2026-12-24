@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -6,6 +6,7 @@ import {
   type Person,
   removeMember,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -23,6 +24,8 @@ import {
   type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
+
+afterEach(stopCaseCores);
 
 let provider: ModelProvider;
 let seed: WorkerSeed;

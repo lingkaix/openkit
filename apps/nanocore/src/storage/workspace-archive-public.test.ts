@@ -3,16 +3,19 @@ import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterAll, expect, it } from 'vitest';
+import { afterAll, afterEach, expect, it } from 'vitest';
 import {
   disposeCores,
   joinWorkspace,
   ok,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { openCoreDb } from './db.js';
 import { workspaceGenerationPath } from './fs-layout.js';
+
+afterEach(stopCaseCores);
 
 afterAll(disposeCores);
 

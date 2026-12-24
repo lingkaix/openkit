@@ -2,15 +2,17 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   type Person,
   type Reply,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
@@ -22,6 +24,8 @@ import {
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 
+afterEach(stopCaseCores);
+
 /*
  * What people get who give the Knowledge Manager work. Each case names the promise that it proves: a
  * clause id, or a section of docs/core/knowledge.md. "KM runtime" is the accepted archived contract
@@ -29,6 +33,10 @@ import { page } from '../test-support/workspace-content.js';
  */
 
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });

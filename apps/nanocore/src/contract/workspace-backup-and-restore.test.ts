@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { open, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Caller,
   type Core,
@@ -13,6 +13,7 @@ import {
   type Reply,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
@@ -22,6 +23,8 @@ import {
   writeLightApp,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
+
+afterEach(stopCaseCores);
 
 /** Codes with which Core says that another storage operation holds the Workspace for a moment. */
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];

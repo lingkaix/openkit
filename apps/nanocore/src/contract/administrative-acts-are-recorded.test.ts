@@ -1,15 +1,19 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   type Person,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
+
+afterEach(stopCaseCores);
 
 const MATERIAL = 'recorded-act-fixture-material-41c7';
 
@@ -21,6 +25,9 @@ interface AuditRecord {
 }
 
 let core: Core;
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let team: Awaited<ReturnType<typeof seedTeam>>;
 
 beforeAll(async () => {

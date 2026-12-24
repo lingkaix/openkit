@@ -1,13 +1,14 @@
 // openkit-test-platform: posix
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Caller,
   type Core,
   disposeCores,
   ok,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -29,6 +30,8 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { openOperator } from '../test-support/stored-credentials.js';
+
+afterEach(stopCaseCores);
 
 const AGENT_FILE = 'agents/codex.agent.jsonc';
 const SKILL = 'house-rules';

@@ -14,6 +14,7 @@ import {
   type Person,
   removeMember,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import {
   lastToolResult,
@@ -31,6 +32,8 @@ import {
   WORKER_AGENT,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
+
+afterEach(stopCaseCores);
 
 /*
  * A person talks to the Assistant, the Assistant proposes work, and the person decides. Each case goes

@@ -1,9 +1,17 @@
 // openkit-test-platform: posix
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterAll, expect, it } from 'vitest';
-import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { afterAll, afterEach, expect, it } from 'vitest';
+import {
+  disposeCores,
+  ok,
+  seedTeam,
+  startCore,
+  stopCaseCores,
+} from '../test-support/core-process.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
+
+afterEach(stopCaseCores);
 
 afterAll(disposeCores);
 

@@ -2,7 +2,7 @@
 import { mkdir, readdir, rm, truncate, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Caller,
   type Core,
@@ -13,7 +13,10 @@ import {
   type Person,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
+
+afterEach(stopCaseCores);
 
 const DAY_MS = 86_400_000;
 

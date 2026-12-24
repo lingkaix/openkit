@@ -1,14 +1,22 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
-import { type Core, ok, type Person } from './core-process.js';
+import { type Core, endsWhenItsCaseEnds, ok, type Person } from './core-process.js';
 
 /** The input of one operation or Tool. */
 export type Issue = Readonly<Record<string, unknown>>;
 
 const clients = new Set<Client>();
+const closedClients = new WeakSet<Client>();
+
+async function closeOne(client: Client): Promise<void> {
+  if (closedClients.has(client)) return;
+  closedClients.add(client);
+  clients.delete(client);
+  await client.close().catch(() => undefined);
+}
 
 /** Ends every connection that this file opened. */
 export async function closeAgents(): Promise<void> {
-  await Promise.all([...clients].map((client) => client.close()));
+  await Promise.all([...clients].map((client) => closeOne(client)));
   clients.clear();
 }
 
@@ -47,6 +55,11 @@ export async function connectAgent(core: Core, token: string, mode: 'auto' | 'le
     })
   );
   clients.add(client);
+  endsWhenItsCaseEnds(
+    'outside agent',
+    () => !closedClients.has(client),
+    () => closeOne(client)
+  );
   /** Calls one Tool and reads its answer. A refusal is the answer of a call that did nothing. */
   const use = async (name: string, input: Issue = {}) => {
     const { content, isError } = await client.callTool({ name, arguments: { ...input } });

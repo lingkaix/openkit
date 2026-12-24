@@ -1,13 +1,15 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   type Person,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { patient, recordOf, toolNames } from '../test-support/goals.js';
 import { restrictThread } from '../test-support/governed-change.js';
@@ -21,12 +23,18 @@ import {
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 
+afterEach(stopCaseCores);
+
 /*
  * What a person gets who addresses the Knowledge Manager, or the Coordinator of a Goal, in the
  * composer: `A-FLT-60` for the one result of a request, `A-POL-53` for what a private conversation keeps.
  */
 
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });

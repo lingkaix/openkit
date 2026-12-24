@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -10,8 +10,11 @@ import {
   type Reply,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { openNotebook } from '../test-support/notebook.js';
+
+afterEach(stopCaseCores);
 
 /* The people of a Workspace name pages that nobody changes without a Review. */
 

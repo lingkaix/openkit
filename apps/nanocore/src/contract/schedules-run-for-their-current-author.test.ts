@@ -1,6 +1,12 @@
 // openkit-test-platform: posix
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, removeMember } from '../test-support/core-process.js';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  removeMember,
+  stopCaseCores,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   openWorkers,
@@ -8,6 +14,8 @@ import {
   seedWorkers,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
+
+afterEach(stopCaseCores);
 
 let provider: ModelProvider;
 let seed: WorkerSeed;

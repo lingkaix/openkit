@@ -1,16 +1,20 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   type Person,
   type Reply,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { page } from '../test-support/workspace-content.js';
+
+afterEach(stopCaseCores);
 
 const KEPT = { id: 'kept', text: 'Memory wagtail' };
 const FORGOTTEN = { id: 'forgotten', text: 'Memory dunnock' };
@@ -19,6 +23,10 @@ const MEMORY_READS = ['memory.list', 'memory.read', 'memory.search', 'memory.not
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let personalId: string;
 /** The Memory of the owner while it still held both pages. */
 let revision: string;

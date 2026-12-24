@@ -1,6 +1,12 @@
 // openkit-test-platform: posix
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  startCore,
+  stopCaseCores,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   CANCELLED,
@@ -17,6 +23,8 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { released } from '../test-support/worker-files.js';
+
+afterEach(stopCaseCores);
 
 const ANSWER = 'The answer of the Worker';
 

@@ -2,9 +2,15 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, renameSync } from 'node:fs';
 import type { ConnectorDeclaration } from '@openkit/config-schema/action-declaration';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
-import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import {
+  disposeCores,
+  ok,
+  seedTeam,
+  startCore,
+  stopCaseCores,
+} from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { eventually } from '../test-support/outside-host.js';
 import {
@@ -13,6 +19,8 @@ import {
   presentCredential,
   registerTool,
 } from '../test-support/stored-credentials.js';
+
+afterEach(stopCaseCores);
 
 let upstream: McpHttpStub | undefined;
 

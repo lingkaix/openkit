@@ -11,17 +11,21 @@ import { join } from 'node:path';
 import { KNOWLEDGE_NOTEBOOK_COMMIT_SCHEMA_VERSION } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   openSession,
   type Person,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { page } from '../test-support/workspace-content.js';
+
+afterEach(stopCaseCores);
 
 function sha256(content: string): string {
   return `sha256:${createHash('sha256').update(content, 'utf8').digest('hex')}`;
@@ -181,6 +185,9 @@ function seedPersistedUserProposal(input: {
 
 describe('User Memory decisions over public HTTP operations and persisted records (CR-MEMORY-DECISION-1222)', () => {
   let core: Core;
+  beforeEach(async () => {
+    core = await runningCore(core);
+  });
   let team: Awaited<ReturnType<typeof seedTeam>>;
   let extra1: Person;
   let extra2: Person;

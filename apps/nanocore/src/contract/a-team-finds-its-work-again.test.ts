@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -13,6 +13,7 @@ import {
   setUpAdministrator,
   startCore,
   startEmptyDeployment,
+  stopCaseCores,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import {
@@ -28,6 +29,8 @@ import {
   writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
+
+afterEach(stopCaseCores);
 
 const QUESTION = 'What did we decide about the launch?';
 const ANSWER = 'You decided to launch in the spring.';

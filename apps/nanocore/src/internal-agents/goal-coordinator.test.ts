@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
-import { afterAll, expect, it } from 'vitest';
-import { ok } from '../test-support/core-process.js';
+import { afterAll, afterEach, expect, it } from 'vitest';
+import { ok, stopCaseCores } from '../test-support/core-process.js';
 import {
   arrangeGoalResult,
   arrangeGoals,
@@ -11,6 +11,8 @@ import {
   toolNames,
 } from '../test-support/goals.js';
 import { lastToolResult } from '../test-support/model-provider-stub.js';
+
+afterEach(stopCaseCores);
 
 afterAll(disposeGoals);
 

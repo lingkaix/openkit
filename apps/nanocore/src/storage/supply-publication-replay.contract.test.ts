@@ -12,13 +12,21 @@ import { createCatalogOperationImplementations } from '../catalog/catalog-operat
 import * as resourceCatalog from '../catalog/resource-catalog.js';
 import { readToolServersOffMain, supplyStorageOperations } from '../catalog/supply-storage.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import {
+  disposeCores,
+  ok,
+  seedTeam,
+  startCore,
+  stopCaseCores,
+} from '../test-support/core-process.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
+
+afterEach(stopCaseCores);
 
 function skillTree(name: string, body: string) {
   return [

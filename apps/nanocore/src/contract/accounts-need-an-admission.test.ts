@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -10,8 +10,11 @@ import {
   setUpAdministrator,
   startCore,
   startEmptyDeployment,
+  stopCaseCores,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
+
+afterEach(stopCaseCores);
 
 let core: Core;
 let setupToken: string;

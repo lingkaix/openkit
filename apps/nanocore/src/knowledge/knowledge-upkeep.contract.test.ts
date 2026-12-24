@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { retrievalTraceRelativePath, writeRetrievalTrace } from '../storage/retrieval-traces.js';
@@ -13,15 +13,23 @@ import {
   ok,
   openSession,
   type Person,
+  runningCore,
   seedTeam,
   startCore,
+  stopCaseCores,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { contentDigest, page } from '../test-support/workspace-content.js';
 
+afterEach(stopCaseCores);
+
 /* How a person looks after the notebook of a Workspace: its indexes, its health and its Scope Schema. */
 
 let core: Core;
+
+beforeEach(async () => {
+  core = await runningCore(core);
+});
 let team: Awaited<ReturnType<typeof seedTeam>>;
 
 beforeAll(async () => {

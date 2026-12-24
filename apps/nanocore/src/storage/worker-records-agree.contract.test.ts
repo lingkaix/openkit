@@ -3,8 +3,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import {
+  type Core,
+  copyRoot,
+  disposeCores,
+  ok,
+  startCore,
+  stopCaseCores,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
@@ -16,6 +23,8 @@ import {
   type WorkerTask,
 } from '../test-support/outside-host.js';
 import { workspaceGenerationPath } from './fs-layout.js';
+
+afterEach(stopCaseCores);
 
 /** A new identity for a backup. */
 const newBackupId = () => `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
