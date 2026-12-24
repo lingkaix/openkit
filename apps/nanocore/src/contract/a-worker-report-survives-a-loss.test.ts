@@ -1,11 +1,14 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { dispatchFor, openGoal, patient, planFirst } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
+  firstRun,
   type OutsideHost,
   openWorkers,
+  scheduleWork,
   seedWorkers,
   startTask,
   type WorkerSeed,
@@ -234,17 +237,7 @@ describe('a Turn that a person stopped before Core died', () => {
     // A-FLT-41, A-FLT-77
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
-    const ordinary = host.exported;
-    let died = () => {};
-    const isDead = new Promise<void>((resolve) => {
-      died = resolve;
-    });
-    host.exported = async () => {
-      host.exported = ordinary;
-      await core.kill();
-      died();
-      return null;
-    };
+    const isDead = loseCoreAtTheAnswer(host, () => core.kill());
     host.worker = (turn) => turn.start();
     const task = await startTask(core, workspaceId, owner);
     const worker = await workerTurn(host, task);
@@ -259,6 +252,77 @@ describe('a Turn that a person stopped before Core died', () => {
     expect(await endOfTask(next, host, task, owner)).toMatchObject({
       ...{ status: 'interrupted', error: { code: 'turn_interrupted' } },
     });
+    expect(host.turns).toHaveLength(1);
+  }, 180_000);
+});
+
+/** Loses Core when it asks for the answer of the next Worker that reported its end. */
+function loseCoreAtTheAnswer(host: OutsideHost, lose: () => Promise<void>): Promise<void> {
+  const ordinary = host.exported;
+  return new Promise((resolve) => {
+    host.exported = async () => {
+      host.exported = ordinary;
+      await lose();
+      resolve();
+      return null;
+    };
+  });
+}
+
+describe('what waits for the end of a Worker that reported it before Core died', () => {
+  it('is a Goal whose Coordinator then sees one completed Task, and gives the work once', async () => {
+    // A-FLT-1, A-FLT-57, A-FLT-60
+    const seen: string[] = [];
+    const goal = await openGoal(seed, provider, (view) => {
+      const planning = planFirst(view);
+      if (planning) return planning;
+      const [task] = view.record.tasks;
+      if (task) seen.push(task.turns.map(({ status }: { status: string }) => status).join());
+      return task || view.results.length > 0
+        ? { text: 'I look at the work.' }
+        : dispatchFor(view.record, 'Write the guide.');
+    });
+    const { host } = goal;
+    await goal.decide('goal.plan.approve');
+    const worker = await goal.worker();
+    const isDead = loseCoreAtTheAnswer(host, goal.crash);
+    worker.say(ANSWER);
+    await worker.finish();
+    await isDead;
+    await host.disconnect();
+    await goal.restart();
+    await host.connect();
+
+    const { tasks } = await goal.shows('the end of the Task', (view) =>
+      view.tasks[0]?.turns[0]?.completedAt ? view : null
+    );
+    expect(tasks).toMatchObject([{ turns: [{ status: 'completed' }] }]);
+    expect(answers(await goal.turn(worker.lineage.threadId, worker.lineage.turnId))).toEqual([
+      ANSWER,
+    ]);
+    await expect.poll(() => seen.at(-1), patient).toBe('completed');
+    expect(host.turns).toHaveLength(1);
+  }, 240_000);
+
+  it('is an Automation whose run then counts once', async () => {
+    // A-FLT-1, A-FLT-57, A-FLT-60
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = answering;
+    const isDead = loseCoreAtTheAnswer(host, () => core.kill());
+    const work = await scheduleWork(core, workspaceId, owner, new Date().toISOString());
+    const run = await firstRun(core, workspaceId, owner, work);
+    await isDead;
+    await host.disconnect();
+    const next = await again(core);
+    await host.connect();
+
+    const turn = await endOfTask(next, host, run, owner);
+    expect(turn).toMatchObject({ status: 'completed', error: null });
+    expect(answers(turn)).toEqual([ANSWER]);
+    const { automationId } = work;
+    const { items } = ok(await next.call('automation.history', { automationId }, owner.session));
+    expect(items).toHaveLength(1);
     expect(host.turns).toHaveLength(1);
   }, 180_000);
 });
