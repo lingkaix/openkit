@@ -421,7 +421,7 @@ function verifyExport(root: string, { workspaceId, exportId }: FileWorkerExportP
     refuse('The export and its Turns disagree about openkit.work-observations.truncation.v1.');
   if (
     manifest.requiredFeatures.includes(GIVEN_TURN_FILES_FEATURE) !==
-    [...turnsIn(root, checkedFiles)].some(({ fileInputsTurn }) => fileInputsTurn !== undefined)
+    namesFilesOfAnotherTurn(root, checkedFiles)
   )
     refuse(`The export and its Turns disagree about ${GIVEN_TURN_FILES_FEATURE}.`);
   return {
@@ -436,6 +436,13 @@ function verifyExport(root: string, { workspaceId, exportId }: FileWorkerExportP
 
 const turnsIn = (root: string, files: readonly string[]) =>
   files.includes('records/turns.jsonl') ? recordsIn(join(root, 'records', 'turns.jsonl')) : [];
+
+/** Whether a Turn of an export names the files of another one. It holds one Turn at a time. */
+function namesFilesOfAnotherTurn(root: string, files: readonly string[]): boolean {
+  for (const { fileInputsTurn } of turnsIn(root, files))
+    if (fileInputsTurn !== undefined) return true;
+  return false;
+}
 
 /** Whether a Turn of an export says that its record of observations is incomplete. Checks each Turn. */
 function omitsObservations(root: string, files: readonly string[]): boolean {
