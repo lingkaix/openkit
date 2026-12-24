@@ -24,10 +24,15 @@ use std::sync::{Arc, OnceLock};
 
 use crate::epoch_runtime::MemberFailureSignal;
 #[cfg(test)]
-use crate::exec_core::test_points as cr2;
-use crate::exec_core::{EpochCancelToken, ExecCtx, ExecDeadline};
+use crate::exec_core::OwnerBudget;
 #[cfg(test)]
-use crate::exec_core::{OwnerBudget, SystemClock};
+use crate::exec_core::test_points as cr2;
+use crate::exec_core::{EpochCancelToken, ExecCtx, ExecDeadline, SystemClock};
+
+/// How long the Host waits for Core on one link before it makes a new one. A link can end without a word,
+/// and the system then keeps it for about 15 minutes. Core gives a silent Host up after 60 seconds, with
+/// the work of its Workers (A-FLT-39), so the Host has to be back before that.
+pub const CORE_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 tokio::task_local! {
     static MEMBER_FAILURE_WATCH: MemberFailureSignal;
@@ -3602,6 +3607,25 @@ pub(super) async fn exchange_objects_inner(
     sender: &SessionSender,
     inventory: &crate::contract::HostObjectInventory,
 ) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
+    ExecDeadline::from_std_deadline(SystemClock::std_now() + CORE_ANSWER_LIMIT)
+        .run_cancellable(exchange_objects_unbounded(authority, sender, inventory))
+        .await
+        .unwrap_or_else(|_| {
+            Err(OuterSessionFailure::reconnect(
+                OuterSessionStage::Poll,
+                OuterSessionOperation::None,
+                None,
+                "object exchange had no answer in time",
+                None,
+            ))
+        })
+}
+
+async fn exchange_objects_unbounded(
+    authority: &str,
+    sender: &SessionSender,
+    inventory: &crate::contract::HostObjectInventory,
+) -> Result<(crate::contract::HostDesiredSet, String), OuterSessionFailure> {
     let body_value = serde_json::to_value(inventory).map_err(|_| {
         OuterSessionFailure::terminal(
             OuterSessionStage::Poll,
@@ -5746,6 +5770,19 @@ mod tests {
         }
     }
 
+    /// A-FLT-39: Core gives a silent Host up after 60 seconds, so the Host leaves a dead link before that.
+    #[tokio::test]
+    async fn a_link_without_an_answer_ends_in_time_for_a_new_one() {
+        let failure = tokio::time::timeout(
+            std::time::Duration::from_secs(40),
+            exchange_session(1, serde_json::json!([]), vec![ExchangeReply::Silence]),
+        )
+        .await
+        .expect("the Host leaves the silent link")
+        .unwrap_err();
+        assert_eq!(failure.disposition(), OuterSessionDisposition::Reconnect);
+    }
+
     fn staged_export(
         bytes: &[u8],
     ) -> (
@@ -7001,6 +7038,8 @@ mod tests {
         Rejected(StatusCode),
         PhysicalClose,
         OversizedBody,
+        /// The link stays open and nothing comes any more.
+        Silence,
     }
 
     fn inventory(
@@ -7239,6 +7278,10 @@ mod tests {
                 );
                 let (status, payload) = match reply {
                     ExchangeReply::PhysicalClose => return,
+                    ExchangeReply::Silence => {
+                        while connection.accept().await.is_some_and(|next| next.is_ok()) {}
+                        return;
+                    }
                     ExchangeReply::Rejected(status) => (status, br#"{"code":"unavailable"}"#.to_vec()),
                     ExchangeReply::OversizedBody => (
                         StatusCode::OK, vec![b'x'; crate::contract::MAX_SNAPSHOT_BYTES + 1],

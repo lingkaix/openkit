@@ -2516,6 +2516,10 @@ async fn run_sessions(
             }
             let connect_url = session_inputs.rendezvous_url.clone();
             let connect_transport = session_inputs.transport.clone();
+            // A new link has to come while Core still waits for this Host, also over a network that is silent.
+            let connect_deadline = initial_startup_deadline.unwrap_or_else(|| {
+                SystemClock::tokio_now() + session::CORE_ANSWER_LIMIT
+            });
             let (conn_tx, mut conn_rx) = tokio::sync::oneshot::channel();
             let _connect_task = SessionTaskGuard::from_handle(
                 crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.connect", async move {
@@ -2523,7 +2527,7 @@ async fn run_sessions(
                     exec_core::test_points::record_connect_task_id();
                     let res = connect_transport.connect(
                         &connect_url,
-                        startup_deadline,
+                        connect_deadline,
                     )
                     .await;
                     let _ = conn_tx.send(res);

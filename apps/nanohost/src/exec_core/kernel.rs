@@ -2273,10 +2273,11 @@ impl HostKernel {
         attempt: u64,
         now_ms: u64,
         step: &str,
-        _actions: &mut Vec<KernelAction>,
+        actions: &mut Vec<KernelAction>,
     ) {
         let order = self.next_release_order;
         self.next_release_order += 1;
+        let mut sandbox_io = None;
         if let Some(obj) = self.objects.get_mut(id) {
             if obj.kind == HostObjectKind::Sandbox
                 && !matches!(obj.lineage, SandboxLineage::Admitted { .. })
@@ -2311,8 +2312,48 @@ impl HostKernel {
                         release_deadline_ms,
                     },
                 };
+                sandbox_io = obj
+                    .spec
+                    .get("incarnationId")
+                    .and_then(Value::as_str)
+                    .filter(|incarnation_id| !incarnation_id.is_empty())
+                    .map(|incarnation_id| format!("sandbox-io:{incarnation_id}"));
             }
             self.dirty = true;
+        }
+        if let Some(sandbox_io) = sandbox_io {
+            self.cancel_transfers_of_stopping_sandbox(&sandbox_io, now_ms, actions);
+        }
+    }
+
+    /// Ends the running transfer of a Sandbox that has to stop. The stop waits for it, and a transfer may
+    /// take longer than a stop: a stop that never starts closes the Epoch, with the work of every other
+    /// Sandbox (A-FLT-49, A-FLT-53). Core does not ask for a stop while it still needs the transfer.
+    fn cancel_transfers_of_stopping_sandbox(
+        &mut self,
+        sandbox_io: &str,
+        now_ms: u64,
+        actions: &mut Vec<KernelAction>,
+    ) {
+        for obj in self.objects.values_mut() {
+            if obj.kind == HostObjectKind::Transfer
+                && obj.transient_pools.iter().any(|pool| pool == sandbox_io)
+                && let ObjectPhaseState::Attempting {
+                    step,
+                    cancelling_grace_ms,
+                    ..
+                } = &mut obj.phase
+                && cancelling_grace_ms.is_none()
+            {
+                *cancelling_grace_ms =
+                    Some(now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS));
+                *step = "sandbox_stopping".to_string();
+                actions.push(KernelAction::CancelAttempt {
+                    id: obj.id.clone(),
+                    kind: obj.kind,
+                });
+                self.dirty = true;
+            }
         }
     }
 
@@ -5136,6 +5177,17 @@ mod tests {
             withdraw_actions
                 .iter()
                 .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbxi_c"))
+        );
+        // The stop does not wait for the whole transfer. It ends that one, and no transfer of another Sandbox.
+        assert_eq!(
+            withdraw_actions
+                .iter()
+                .filter_map(|a| match a {
+                    KernelAction::CancelAttempt { id, .. } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            ["tr-a"]
         );
 
         // 4. Once tr-a actually exits, sandbox-io:sbxi_a frees -> sbxi_a StopObject dispatches immediately.
