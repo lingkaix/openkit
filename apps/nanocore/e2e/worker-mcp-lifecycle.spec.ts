@@ -1942,6 +1942,9 @@ async function assertPublicDurableOutcome(
     await publicOperation(app, 'turn.read', { workspaceId, threadId, turnId })
   );
   assert.equal(turn.id, turnId);
+  assert.equal(turn.status, 'completed');
+  assert.equal(turn.error, null);
+  assert.equal(turn.agentId, 'agent_codex_host');
   const item = turn.items.find(
     (candidate) =>
       candidate.type === 'tool-call' && candidate.server === 'echo' && candidate.tool === 'echo'
@@ -1974,6 +1977,7 @@ async function assertPublicDurableOutcome(
       (decision.contextSummary as { capabilityCallId?: string } | null)?.capabilityCallId ===
         call.id
   );
+  const caller = await publicOperation<{ userId: string }>(app, 'caller.read', {});
   assert.deepEqual(
     permission.map((decision) => ({
       action: decision.action,
@@ -1987,7 +1991,9 @@ async function assertPublicDurableOutcome(
       responsibleUserId: (decision.subjectSummary as { responsibleUserId?: string } | null)
         ?.responsibleUserId,
       hasPolicyRevision:
-        typeof decision.policySnapshotId === 'string' && decision.policySnapshotId !== '',
+        typeof decision.policySnapshotId === 'string' &&
+        decision.policySnapshotId !== '' &&
+        decision.policySnapshotId !== 'unknown',
     })),
     [
       {
@@ -1998,9 +2004,7 @@ async function assertPublicDurableOutcome(
         serverId: 'echo',
         toolName: 'echo',
         capabilityCallId: call.id,
-        responsibleUserId: (
-          permission[0]?.subjectSummary as { responsibleUserId?: string } | undefined
-        )?.responsibleUserId,
+        responsibleUserId: caller.userId,
         hasPolicyRevision: true,
       },
     ]

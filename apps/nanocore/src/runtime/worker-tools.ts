@@ -154,8 +154,12 @@ interface ToolCall {
 
 /** What a check before a call decided: what the call can use, or how it ends without an effect. */
 type Checked<T> = { readonly policyRevision: string } & (
-  | { readonly refusal: CallEnd }
-  | ({ readonly refusal?: undefined } & T)
+  | {
+      readonly refusal: CallEnd;
+      /** True when Policy or the person's authority refused. Other ends are of the call. */
+      readonly decided: boolean;
+    }
+  | ({ readonly refusal?: undefined; readonly decided?: undefined } & T)
 );
 /** A call that this Worker may ask for, as far as Core knows without the server. */
 type AdmittedCall = Checked<{ readonly worker: CallingWorker; readonly needsApproval: boolean }>;
@@ -444,19 +448,31 @@ export function createWorkerTools(
         error: status === 'succeeded' ? null : redactInternalAgentText(String(result.message)),
       };
     };
+    const decidedRefusal = Symbol('decided');
+    const refuseByDecision = (error: unknown): never => {
+      if (error && typeof error === 'object')
+        Object.defineProperty(error, decidedRefusal, { value: true });
+      throw error;
+    };
+    const isDecisionRefusal = (error: unknown) =>
+      Boolean(error && typeof error === 'object' && decidedRefusal in error);
     const use: ToolUse = {
       signal,
       authorize: async (operation) => {
-        const worker = await authorize(operation);
-        if (!isSending) return worker;
-        const conditions = (await readToolLimits(worker)).conditionsOf(server.id)(toolName);
-        if (conditions.includes('prohibit') || (conditions.length > 0 && !approval))
-          throw new OperationError(
-            'tool_unavailable',
-            'The Policy of this Tool changed before the call was sent, so nothing was sent.',
-            409
-          );
-        return worker;
+        try {
+          const worker = await authorize(operation);
+          if (!isSending) return worker;
+          const conditions = (await readToolLimits(worker)).conditionsOf(server.id)(toolName);
+          if (conditions.includes('prohibit') || (conditions.length > 0 && !approval))
+            throw new OperationError(
+              'tool_unavailable',
+              'The Policy of this Tool changed before the call was sent, so nothing was sent.',
+              409
+            );
+          return worker;
+        } catch (error) {
+          return refuseByDecision(error);
+        }
       },
       approvedBy: approval && {
         kind: 'user',
@@ -473,17 +489,17 @@ export function createWorkerTools(
         const conditions = limits.conditionsOf(server.id)(toolName);
         if (server.refusal) {
           const { code, message } = server.refusal;
-          return { policyRevision, refusal: ended('denied', code, message) };
+          return { policyRevision, refusal: ended('denied', code, message), decided: false };
         }
         // Policy hides a Tool that it prohibits, so a call of it is answered like that of an unknown one.
         if (!server.supplies(toolName) || conditions.includes('prohibit')) {
           const refusal = ended('denied', 'tool_unavailable', 'This Tool is not available.');
-          return { policyRevision, refusal };
+          return { policyRevision, refusal, decided: true };
         }
         createSecretCheck(ports.secretsOf(turnId))(Buffer.from(textsIn(input).join('\n')));
         return { policyRevision, worker, needsApproval: conditions.length > 0 };
       } catch (error) {
-        return { policyRevision, refusal: endFor(error) };
+        return { policyRevision, refusal: endFor(error), decided: true };
       }
     };
     /** Checks everything. A running Turn that uses a server first makes Core read its definitions. */
@@ -493,13 +509,17 @@ export function createWorkerTools(
       const { policyRevision, worker, needsApproval } = admitted;
       try {
         const tool = await server.find(toolName, use);
-        if (!tool)
+        if (!tool) {
+          const again = await admit();
+          if (again.refusal) return again;
           return {
             policyRevision,
             refusal: approval
               ? leftSupply()
               : ended('denied', 'tool_unavailable', 'This Tool is not available now.'),
+            decided: false,
           };
+        }
         return {
           policyRevision,
           worker,
@@ -508,7 +528,11 @@ export function createWorkerTools(
           schemaSnapshotId: tool.schemaSnapshotId,
         };
       } catch (error) {
-        return { policyRevision, refusal: endFor(error) };
+        return {
+          policyRevision,
+          refusal: endFor(error),
+          decided: isDecisionRefusal(error),
+        };
       }
     };
     /** The decision about an approved call, under the identity that its approval gives it. */
@@ -582,7 +606,10 @@ export function createWorkerTools(
     const startDecision = approval
       ? decisionOf(first, approval, true)
       : recordsTeamDecision && !waitsForPerson
-        ? decidedOf(first, true)
+        ? decidedOf(
+            first.refusal && !first.decided ? { policyRevision: first.policyRevision } : first,
+            true
+          )
         : undefined;
     const started = await startCapabilityCallOffMain(owner, {
       callId: id,
@@ -628,7 +655,8 @@ export function createWorkerTools(
         const now = await check();
         if (now.refusal) {
           if (approval) await storeLater(decisionOf(now, approval, false));
-          else if (recordsTeamDecision) await storeLater(decidedOf(now, false));
+          else if (recordsTeamDecision && now.decided && startDecision?.result === 'allow')
+            await storeLater(decidedOf(now, false));
           return now.refusal;
         }
         const { worker, call, needsApproval } = now;
@@ -644,6 +672,7 @@ export function createWorkerTools(
                     'approval_required',
                     'This call waits for a person, so it did not run.'
                   ),
+                  decided: true,
                 },
                 false
               )
@@ -671,6 +700,13 @@ export function createWorkerTools(
           };
         } catch (error) {
           used = !isWithoutContact(error, server);
+          if (recordsTeamDecision && isDecisionRefusal(error) && startDecision?.result === 'allow')
+            await storeLater(
+              decidedOf(
+                { policyRevision: now.policyRevision, refusal: endFor(error), decided: true },
+                false
+              )
+            );
           throw error;
         }
       }));

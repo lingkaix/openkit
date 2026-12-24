@@ -5,9 +5,19 @@ import { join } from 'node:path';
 import { deriveEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  type Person,
+  startCore,
+} from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
-import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  type ModelProvider,
+  proposePolicy,
+  startModelProvider,
+} from '../test-support/model-provider-stub.js';
 import {
   accepted,
   endOfTask,
@@ -38,6 +48,7 @@ let whenReceived: ((message: string) => void) | undefined;
 
 let upstream: McpHttpStub;
 let listFails = false;
+let whenListing: (() => Promise<void>) | undefined;
 let provider: ModelProvider;
 let seed: WorkerSeed;
 
@@ -52,6 +63,7 @@ beforeAll(async () => {
     callFaults: true,
     beforeList: async () => {
       if (listFails) throw new Error('Injected list failure.');
+      await whenListing?.();
     },
   });
   provider = await startModelProvider();
@@ -347,7 +359,8 @@ it('shows each call of the server once in the Thread, with how it ended', async 
 });
 
 it('permission.workspace-list: each decided call to a team server leaves one record, and a repeat adds none', async () => {
-  const listed = async (core: Core, session: string, callId: string) => {
+  type Session = Person['session'];
+  const listed = async (core: Core, session: Session, callId: string) => {
     const { permissionDecisions } = ok(
       await core.call('permission.workspace-list', { workspaceId: seed.team.workspaceId }, session)
     );
@@ -356,33 +369,46 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
         decision.action === 'tool.use' && decision.contextSummary?.capabilityCallId === callId
     );
   };
-  const callIdOf = async (core: Core, session: string) => {
+  const callsOf = async (core: Core, session: Session) => {
     const { capabilityCalls } = ok(
       await core.call('usage.read', { workspaceId: seed.team.workspaceId }, session)
     );
-    const calls = capabilityCalls.filter(
+    return capabilityCalls.filter(
       ({ operation }: { operation: string }) => operation === 'tools/call'
-    );
-    expect(calls).toHaveLength(1);
-    return calls[0].id as string;
+    ) as Array<{ id: string; errorCode: string | null; status: string }>;
+  };
+  const onlyAllow = (
+    rows: Array<{
+      result: string;
+      policySnapshotId?: string;
+      subjectSummary: { responsibleUserId?: string } | null;
+    }>,
+    userId: string
+  ) => {
+    expect(rows).toMatchObject([
+      {
+        action: 'tool.use',
+        result: 'allow',
+        reasonCode: 'workspace_role_allows_tool_use',
+        enforcementPoint: 'worker.tool-call',
+        subjectSummary: { responsibleUserId: userId },
+        resourceSummary: { serverId: SERVER, toolName: 'echo' },
+      },
+    ]);
+    expect(rows[0]?.policySnapshotId).toEqual(expect.any(String));
+    expect(rows[0]?.policySnapshotId).not.toBe('unknown');
+    expect(rows[0]?.policySnapshotId).not.toBe('');
   };
 
   const allowed = await running();
   expect(await call(allowed.worker, 'listed', 'allow-once')).toEqual({
     content: [{ type: 'text', text: 'listed' }],
   });
-  const allowedId = await callIdOf(allowed.core, allowed.owner.session);
+  const allowedCalls = await callsOf(allowed.core, allowed.owner.session);
+  expect(allowedCalls).toHaveLength(1);
+  const allowedId = allowedCalls[0]!.id;
   const allowedRows = await listed(allowed.core, allowed.owner.session, allowedId);
-  expect(allowedRows).toMatchObject([
-    {
-      action: 'tool.use',
-      result: 'allow',
-      reasonCode: 'workspace_role_allows_tool_use',
-      enforcementPoint: 'worker.tool-call',
-      resourceSummary: { serverId: SERVER, toolName: 'echo' },
-      contextSummary: { capabilityCallId: allowedId },
-    },
-  ]);
+  onlyAllow(allowedRows, allowed.owner.userId);
   expect(JSON.stringify(allowedRows)).not.toContain(SECRET);
   expect(JSON.stringify(allowedRows)).not.toContain('listed');
   expect(await call(allowed.worker, 'listed', 'allow-once')).toMatchObject({
@@ -391,18 +417,122 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
   });
   expect(await listed(allowed.core, allowed.owner.session, allowedId)).toHaveLength(1);
 
+  const badArgs = await running();
+  expect(await call(badArgs.worker, 7, 'bad-args')).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'mcp-invalid-arguments' },
+  });
+  const badArgsCalls = await callsOf(badArgs.core, badArgs.owner.session);
+  expect(badArgsCalls).toHaveLength(1);
+  onlyAllow(
+    await listed(badArgs.core, badArgs.owner.session, badArgsCalls[0]!.id),
+    badArgs.owner.userId
+  );
+
+  const undiscovered = await running();
+  listFails = true;
+  expect(await call(undiscovered.worker, 'discover', 'discover-fail')).toMatchObject({
+    isError: true,
+  });
+  listFails = false;
+  const undiscoveredCalls = await callsOf(undiscovered.core, undiscovered.owner.session);
+  expect(undiscoveredCalls).toHaveLength(1);
+  onlyAllow(
+    await listed(undiscovered.core, undiscovered.owner.session, undiscoveredCalls[0]!.id),
+    undiscovered.owner.userId
+  );
+
+  const unavailable = await running();
+  await bind(unavailable.core, { enabled: false });
+  expect(await call(unavailable.worker, 'off', 'server-off')).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'mcp-server-unavailable' },
+  });
+  await bind(unavailable.core, { enabled: true });
+  const unavailableCalls = await callsOf(unavailable.core, unavailable.owner.session);
+  expect(unavailableCalls).toHaveLength(1);
+  onlyAllow(
+    await listed(unavailable.core, unavailable.owner.session, unavailableCalls[0]!.id),
+    unavailable.owner.userId
+  );
+
   const refusingSeed = await restrictTool(seed, 'echo', 'prohibit', SERVER);
   const refusing = await running(refusingSeed);
   await call(refusing.worker, 'no', 'deny-once');
-  const refusedId = await callIdOf(refusing.core, refusing.owner.session);
+  const refusedCalls = await callsOf(refusing.core, refusing.owner.session);
+  expect(refusedCalls).toHaveLength(1);
+  const refusedId = refusedCalls[0]!.id;
   expect(await listed(refusing.core, refusing.owner.session, refusedId)).toMatchObject([
     {
       action: 'tool.use',
       result: 'deny',
       reasonCode: 'tool_unavailable',
       enforcementPoint: 'worker.tool-call',
+      subjectSummary: { responsibleUserId: refusing.owner.userId },
       resourceSummary: { serverId: SERVER, toolName: 'echo' },
       contextSummary: { capabilityCallId: refusedId, refusalReason: 'tool_unavailable' },
+    },
+  ]);
+
+  const changing = await running();
+  whenListing = async () => {
+    whenListing = undefined;
+    const { administrator, workspaceId } = seed.team;
+    const proposal = await proposePolicy(changing.core, provider, administrator, (document) => ({
+      ...document,
+      statements: [
+        ...document.statements,
+        {
+          id: 'restricted-tool',
+          kind: 'permission',
+          effect: 'prohibit',
+          state: 'active',
+          grant: { kind: 'ordinary' },
+          author: { kind: 'human', id: administrator.userId },
+          authority: { kind: 'human', userId: administrator.userId },
+          authoredAt: '2026-12-22T00:00:00.000Z',
+          scope: {
+            subjects: [{ kind: 'human', id: changing.owner.userId }],
+            actions: ['tool.use'],
+            resources: [{ kind: 'mcp-tool', workspaceId, serverId: SERVER, toolName: 'echo' }],
+          },
+          lifetime: {
+            anchor: {
+              owner: { kind: 'workspace', workspaceId },
+              kind: 'workspace',
+              id: workspaceId,
+            },
+          },
+        },
+      ],
+    }));
+    ok(
+      await changing.core.call(
+        'administration.configuration-apply',
+        proposal,
+        administrator.session
+      )
+    );
+  };
+  expect(await call(changing.worker, 'changed', 'policy-changed')).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'tool_unavailable' },
+  });
+  whenListing = undefined;
+  expect(received).not.toContain('changed');
+  const changedCalls = await callsOf(changing.core, changing.owner.session);
+  expect(changedCalls).toHaveLength(1);
+  const changedRows = await listed(changing.core, changing.owner.session, changedCalls[0]!.id);
+  expect(changedRows).toHaveLength(2);
+  onlyAllow(
+    changedRows.filter(({ result }: { result: string }) => result === 'allow'),
+    changing.owner.userId
+  );
+  expect(changedRows.filter(({ result }: { result: string }) => result === 'deny')).toMatchObject([
+    {
+      result: 'deny',
+      reasonCode: 'tool_unavailable',
+      subjectSummary: { responsibleUserId: changing.owner.userId },
     },
   ]);
 });
