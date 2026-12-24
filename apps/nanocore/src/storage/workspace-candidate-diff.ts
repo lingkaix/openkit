@@ -875,6 +875,7 @@ export function createWorkspaceSyncVisibilityFilter(
     | {
         readonly threadByChangeSetId: ReadonlyMap<string, string>;
         readonly threadByCollectionId: ReadonlyMap<string, string>;
+        readonly threadByPackageSnapshotId: ReadonlyMap<string, string>;
       }
     | undefined;
   let changeSetMaps:
@@ -888,8 +889,21 @@ export function createWorkspaceSyncVisibilityFilter(
         >;
       }
     | undefined;
-  let materializationEvidenceById:
-    | ReadonlyMap<string, readonly { readonly kind: string; readonly ref: string }[]>
+  let materializationMaps:
+    | {
+        readonly evidenceById: ReadonlyMap<
+          string,
+          readonly { readonly kind: string; readonly ref: string }[]
+        >;
+        readonly packageSnapshotById: ReadonlyMap<string, string>;
+        readonly idsByInputSnapshotId: ReadonlyMap<string, readonly string[]>;
+      }
+    | undefined;
+  let packageThreadMaps:
+    | {
+        readonly threadByPackageSnapshotId: ReadonlyMap<string, string>;
+        readonly threadByInputSnapshotId: ReadonlyMap<string, string>;
+      }
     | undefined;
   let reviewById:
     | ReadonlyMap<string, { readonly changeSetId: string; readonly artifactId: string }>
@@ -909,6 +923,7 @@ export function createWorkspaceSyncVisibilityFilter(
     if (collectionMaps) return collectionMaps;
     const threadByChangeSetId = new Map<string, string>();
     const threadByCollectionId = new Map<string, string>();
+    const threadByPackageSnapshotId = new Map<string, string>();
     const rows = tx.all<{
       readonly schemaVersion: unknown;
       readonly collection_id: string;
@@ -925,9 +940,10 @@ export function createWorkspaceSyncVisibilityFilter(
         WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.identity_json))
       );
       threadByCollectionId.set(row.collection_id, identity.threadId);
+      threadByPackageSnapshotId.set(identity.packageSnapshotId, identity.threadId);
       if (row.change_set_id) threadByChangeSetId.set(row.change_set_id, identity.threadId);
     }
-    collectionMaps = { threadByChangeSetId, threadByCollectionId };
+    collectionMaps = { threadByChangeSetId, threadByCollectionId, threadByPackageSnapshotId };
     return collectionMaps;
   };
 
@@ -976,19 +992,30 @@ export function createWorkspaceSyncVisibilityFilter(
   };
 
   const loadMaterializations = () => {
-    if (materializationEvidenceById) return materializationEvidenceById;
-    const map = new Map<string, readonly { readonly kind: string; readonly ref: string }[]>();
+    if (materializationMaps) return materializationMaps;
+    const evidenceById = new Map<
+      string,
+      readonly { readonly kind: string; readonly ref: string }[]
+    >();
+    const packageSnapshotById = new Map<string, string>();
+    const idsByInputSnapshotId = new Map<string, string[]>();
     const rows = tx.all<{
       readonly schemaVersion: unknown;
       readonly materialization_record_id: string;
+      readonly input_snapshot_id: string;
+      readonly package_snapshot_id: string;
       readonly payload_json: string;
     }>(
-      `SELECT schema_version AS schemaVersion, materialization_record_id, payload_json
+      `SELECT schema_version AS schemaVersion, materialization_record_id, input_snapshot_id, package_snapshot_id, payload_json
        FROM workspace_materialization_records
        WHERE workspace_id = ?`,
       workspaceId
     );
     for (const row of rows) {
+      packageSnapshotById.set(row.materialization_record_id, row.package_snapshot_id);
+      const list = idsByInputSnapshotId.get(row.input_snapshot_id) ?? [];
+      list.push(row.materialization_record_id);
+      idsByInputSnapshotId.set(row.input_snapshot_id, list);
       const parsed = readRetainedV1(
         row,
         () =>
@@ -997,11 +1024,57 @@ export function createWorkspaceSyncVisibilityFilter(
           }
       );
       if (Array.isArray(parsed.readinessEvidence) && parsed.readinessEvidence.length > 0) {
-        map.set(row.materialization_record_id, parsed.readinessEvidence);
+        evidenceById.set(row.materialization_record_id, parsed.readinessEvidence);
       }
     }
-    materializationEvidenceById = map;
-    return materializationEvidenceById;
+    materializationMaps = { evidenceById, packageSnapshotById, idsByInputSnapshotId };
+    return materializationMaps;
+  };
+
+  const loadPackageThreads = () => {
+    if (packageThreadMaps) return packageThreadMaps;
+    const threadByPackageSnapshotId = new Map<string, string>(
+      loadCollections().threadByPackageSnapshotId
+    );
+    const threadByInputSnapshotId = new Map<string, string>();
+
+    const contextRows = tx.all<{
+      readonly input_snapshot_id: string;
+      readonly resource_id: string;
+      readonly thread_id: string;
+    }>(
+      `SELECT i.input_snapshot_id, i.resource_id, t.thread_id
+       FROM workspace_input_snapshots i
+       JOIN control_turns t ON t.id = substr(i.resource_id, 9)
+       WHERE i.workspace_id = ? AND i.resource_id LIKE 'context_%'`,
+      workspaceId
+    );
+    const { idsByInputSnapshotId, packageSnapshotById } = loadMaterializations();
+    for (const row of contextRows) {
+      threadByInputSnapshotId.set(row.input_snapshot_id, row.thread_id);
+      for (const matId of idsByInputSnapshotId.get(row.input_snapshot_id) ?? []) {
+        const pkgId = packageSnapshotById.get(matId);
+        if (pkgId) threadByPackageSnapshotId.set(pkgId, row.thread_id);
+      }
+    }
+
+    const callRows = tx.all<{
+      readonly package_snapshot_id: string;
+      readonly thread_id: string;
+    }>(
+      `SELECT DISTINCT package_snapshot_id, thread_id
+       FROM capability_calls
+       WHERE workspace_id = ? AND package_snapshot_id IS NOT NULL`,
+      workspaceId
+    );
+    for (const row of callRows) {
+      if (!threadByPackageSnapshotId.has(row.package_snapshot_id)) {
+        threadByPackageSnapshotId.set(row.package_snapshot_id, row.thread_id);
+      }
+    }
+
+    packageThreadMaps = { threadByPackageSnapshotId, threadByInputSnapshotId };
+    return packageThreadMaps;
   };
 
   const loadReviews = () => {
@@ -1104,8 +1177,21 @@ export function createWorkspaceSyncVisibilityFilter(
     if (caller.kind === 'core') return true;
     const linkedIds = loadChangeSets().byMaterializationId.get(materializationRecordId);
     const evidenceThreads = threadIdsFromEvidence(readinessEvidence);
-    if ((!linkedIds || linkedIds.length === 0) && evidenceThreads.length === 0) return false;
+    const pkgId = loadMaterializations().packageSnapshotById.get(materializationRecordId);
+    const packageThread = pkgId
+      ? loadPackageThreads().threadByPackageSnapshotId.get(pkgId)
+      : undefined;
+    if (
+      (!linkedIds || linkedIds.length === 0) &&
+      evidenceThreads.length === 0 &&
+      packageThread === undefined
+    ) {
+      return false;
+    }
     if (linkedIds && linkedIds.length > 0 && !linkedIds.every((id) => canReadChangeSet(id))) {
+      return false;
+    }
+    if (packageThread !== undefined && !canReadThread(packageThread)) {
       return false;
     }
     return evidenceThreads.every(canReadThread);
@@ -1115,8 +1201,36 @@ export function createWorkspaceSyncVisibilityFilter(
     canReadThread,
     canReadChangeSet,
     canReadReview,
-    canReadInputSnapshot: (inputSnapshotId: string): boolean =>
-      canReadKnownChangeSetIds(loadChangeSets().byInputSnapshotId.get(inputSnapshotId)),
+    canReadInputSnapshot: (inputSnapshotId: string): boolean => {
+      if (caller.kind === 'core') return true;
+      const linkedChangeSets = loadChangeSets().byInputSnapshotId.get(inputSnapshotId);
+      const directThread = loadPackageThreads().threadByInputSnapshotId.get(inputSnapshotId);
+      const linkedMats = loadMaterializations().idsByInputSnapshotId.get(inputSnapshotId);
+      if (
+        (!linkedChangeSets || linkedChangeSets.length === 0) &&
+        directThread === undefined &&
+        (!linkedMats || linkedMats.length === 0)
+      ) {
+        return false;
+      }
+      if (
+        linkedChangeSets &&
+        linkedChangeSets.length > 0 &&
+        !canReadKnownChangeSetIds(linkedChangeSets)
+      ) {
+        return false;
+      }
+      if (directThread !== undefined && !canReadThread(directThread)) {
+        return false;
+      }
+      if (linkedMats && linkedMats.length > 0) {
+        const evidenceMap = loadMaterializations().evidenceById;
+        if (!linkedMats.every((matId) => canReadMaterialization(matId, evidenceMap.get(matId)))) {
+          return false;
+        }
+      }
+      return true;
+    },
     canReadMaterialization,
     canReadOutputManifest: (manifest: {
       readonly inputSnapshotId: string;
@@ -1147,7 +1261,7 @@ export function createWorkspaceSyncVisibilityFilter(
       if (caller.kind === 'core') return true;
       return canReadMaterialization(
         handle.materializationRecordId,
-        loadMaterializations().get(handle.materializationRecordId)
+        loadMaterializations().evidenceById.get(handle.materializationRecordId)
       );
     },
     canReadReconciliation: (record: {
