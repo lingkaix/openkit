@@ -1,20 +1,12 @@
-# Native Drizzle SQL
+# Database Journals
 
-This directory owns NanoCore's native Drizzle Kit journals. Each of `core`, `user`, `workspace`, and `app` has its own SQL files and `meta/_journal.json`. Startup reads those journals with `drizzle-orm/migrator` `readMigrationFiles` and applies them through the SQLite dialect migrator on a `drizzle-orm/better-sqlite3` session. The TypeScript table exports under `src/storage/schema` mix scopes and must not generate every table into every database.
+This directory holds the SQL that creates and changes the databases of NanoCore. `core`, `user`, `workspace` and `app` each have their own numbered SQL files and a `meta/_journal.json`; `extensions/nanohost` is described in [its own guide](extensions/nanohost/README.md). Core applies a journal with the Drizzle migrator for SQLite (`src/storage/migrate.ts`). It checks the recorded migrations of a database before it uses that database, and it refuses a history that it does not know.
 
-The v0.2.0 fresh-root cutover folds Core, User, Workspace, and App into one `0000_baseline.sql` per scope at Drizzle index 0. The Workspace baseline includes the corrected current AgentSession predicate. App opens require the explicit Light App kernel format 1. See [Control Kernel And Service Storage](legacy:docs/decisions/20261120-control_kernel_and_service_storage.md#baseline-and-cutover).
+An installation from v0.2.0-rc.1 or earlier is not migrated: v0.2.0 needs a new Data Root. A database of a Light App also names its kernel format, and Core opens only format 1.
 
-v0.2.0-rc.2 requires a fresh installation; v0.2.0-rc.1 and older pilot Data Roots are not migrated.
+## Change a schema
 
-The Workspace execution step trigger permits one write-ahead reservation transition on an open NanoHost Create intent for its original request and generation. The transition preserves the step identity and span. An ended step still rejects every update.
-
-Server Threads, Turns, product entries, observations, Calls, Usage and evidence bundles, and Channel bindings, pairing challenges, disclosures and notification delivery, are Core tables. They have no separate service database and no intent table: one Core transaction records the product change and its receipt.
-
-After the cutover, schema-changing releases append one SQL file per affected scope. Boot and restore verify the installed Core baseline hash and native journal identity before admitting the root. Each database also verifies its supported journal identities before ordinary use.
-
-## Create SQL for one scope
-
-Use the per-scope Kit configs with `--custom`. `drizzle.config.ts` re-exports the Core config. From `apps/nanocore`:
+Add one new SQL file to each scope that changes. Never edit a file that a release has shipped. Use the Kit configuration of the scope with `--custom`:
 
 ```bash
 pnpm --filter @openkit/nanocore exec drizzle-kit generate --custom --config drizzle.config.ts --name <tag>
@@ -23,4 +15,6 @@ pnpm --filter @openkit/nanocore exec drizzle-kit generate --custom --config driz
 pnpm --filter @openkit/nanocore exec drizzle-kit generate --custom --config drizzle.app.config.ts --name <tag>
 ```
 
-Replace the generated placeholder with the exact custom SQL for that scope. Custom SQL is required for owner-guard triggers and other statements Kit would not emit from the mixed TypeScript exports. Do not invent a generic SQL generator, and do not run generate against `src/storage/schema`.
+`drizzle.config.ts` is the Core scope. Replace the placeholder with the SQL. Write it by hand, because the triggers and the partial indexes cannot be generated, and because [the TypeScript tables](../src/storage/schema/README.md) mix the scopes: never run `generate` against `src/storage/schema` without `--custom`. Then change the TypeScript tables to match.
+
+A new table in a Workspace also needs an owner that copies, restores and exports it; see [Copies of a Workspace](../src/storage/README.md#copies-of-a-workspace).

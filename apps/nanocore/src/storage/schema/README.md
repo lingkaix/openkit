@@ -1,24 +1,21 @@
 # Storage Schemas
 
-This directory projects the current durable record shapes for NanoCore's Core, User and Workspace databases. Keep these definitions aligned with the result of applying the [native journals](../../../drizzle/README.md). The Workspace AgentSession index includes the migration that follows its baseline. Do not run Drizzle Kit generate against this mixed-scope TypeScript tree.
+This directory holds the TypeScript form of the tables in the Core, User and Workspace databases. The SQL in [the native journals](../../../drizzle/README.md) creates the tables; keep these definitions the same as the result of applying it. The tables of a Light App and of the NanoHost extension store are described only in SQL and by their owners.
 
-## Boundaries
+## Rules
 
-- Keep each record family with its feature and export it through `index.ts` only for a real consumer. A schema declaration grants neither serving authority nor a second writer.
-- Add only constraints and indexes required by current access, lineage or queries. Match the physical scope; never generate every table into every database.
-- Fresh Workspace setup publishes the complete schema, original prepared Notebook head and initial Audits, and ledger in the original Drizzle transaction. Raw DDL is not Knowledge authority. There is no predecessor import, post-journal Goal/host cutover or file fallback.
-- `execution-journal.ts` projects Core and Workspace execution roots/steps. Closed producer definitions and native physical-owner checks remain separate from stored history; a retained row grants no execution allowance.
-- `goals.ts` owns current intent/card/Plan/Task constraints and terminal wake facts. Shared Thread and Task owners retain their current publication and replay predicates.
-- Snapshot cursors distinguish accepted and captured tree/manifest pairs and contextual Core Git commits. Collection rows retain exact lineage, candidate bytes, credential-check evidence and review association. Capture lifecycle rows do not prove physical close or exclusion.
-- Backend image lineage, storage-target observations and scheduler storage-choice JSON admit only supported retained descriptive additions. Effect-admitting commands remain exact. Attempt rows retain only non-secret route-token SHA-256 projections.
-- Vault grants require explicit `target` or `imported-history` issuance, with no default or inferred provenance. Runtime/Vault exposure and account-quota records retain their distinct owners.
+- Each table belongs to one owner, and that owner writes it through its storage operations. A definition here gives nobody the right to read or write.
+- The tree mixes the scopes. Never create every table in every database, and never run `drizzle-kit generate` against it.
+- Export a table from `index.ts` only when code uses it.
+- Add a constraint or an index only when a current read or rule needs it.
+- Stored JSON tolerates additional descriptive fields. The input of a command does not.
+- A route Token is stored only as its SHA-256.
+- A Vault grant always says how it came to be: `issuance` is `target` or `imported-history`. There is no default.
 
-## Command Log And Recurring History
+## Receipts of commands
 
-`idempotency_requests` is the existing scope-owned command log. Core external-event commands use NULL expiry. Their full stored scope contains `coreId`, `scheduleId`, `eventKey` and `sourceTurnId`; the canonical key covers all fields, and the response points to the original scheduler entry. Core partial indexes preserve one event per schedule/event key and queue lookup. The permanent `channel.inbound` receipt uses the deterministic request ID of the original channel occurrence as its key. A partial unique index enforces one row per inbound request ID. The Communication owner retains the signed envelope, and the kernel receipt binds the original authorization and outcome. The pairing Audit relay and the other kernel storage receipts also use NULL expiry.
-
-Native queue and event-command insertion share the original Core transaction. Readers validate the command identity and retained schedule/queue lineage; source Turn publication remains file-owned. Portable recurring history remains an inert nested projection, not restored scheduler authority. Native ordinary expiry pruning excludes permanent events and never removes App receipt metadata; expired App reuse requires recovery.
+The table `idempotency_requests` keeps the receipt of a command, so a repeat gets the first result. A receipt lives for seven days unless its operation says otherwise. The receipt of an outside message (`channel.inbound`) has no expiry, and a unique index allows one for each message, so Core never takes the same message twice. An expired receipt cannot prove what an earlier request did, so its owner has to refuse or to prove the result from another record.
 
 ## Verification
 
-Run the covering record-family tests, current fresh-setup tests and the gates in the [NanoCore source guide](../../README.md). Preserve native transaction rollback, read-only admission, exact retained bytes and truthful physical/FULL acknowledgement. A passing schema test is not runtime or all-writer qualification.
+Run the tests of the owner of the table, and then the package gates in the [NanoCore source guide](../../README.md).

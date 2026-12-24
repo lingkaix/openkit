@@ -1,9 +1,9 @@
-# NanoHost storage journal
+# NanoHost Journal
 
-This journal provisions `server/extensions/nanohost/state.sqlite` under the Data Root. Migration `0001` drops the view `participant_launches`, which only retired readers used. Migration `0002` adds to `worker_storage_bindings` which attachment and layout the Host had when Core last admitted the storage for another Sandbox. Its baseline owns transport identities and token records, native target and session placement, Worker receipts and sequence evidence, image results, and persistent storage associations.
+This journal creates `server/extensions/nanohost/state.sqlite` in the Data Root. The database holds the identities and transport Tokens of a Host, its target and session placement, the receipts and sequence evidence of Workers, the results of image work, and the bindings of persistent storage. The shared storage worker opens it. [`nanoHostStoreDescriptor`](../../../src/storage/nanohost-store-descriptor.ts) lists the tables that must exist before Core serves it.
 
-The NanoCore owner descriptor [`nanoHostStoreDescriptor`](../../../src/storage/nanohost-store-descriptor.ts) lists the tables required for serving. The shared storage worker controls provisioning, existing-only serving opens and the durable commit acknowledgement. Kernel grants and work-owner publication remain with their existing owners. All six foreign keys in this journal connect only NanoHost tables. The covered-close acknowledgement belongs to its RuntimeTarget and is removed with that target.
+- Every foreign key here joins two NanoHost tables. The database refers to a Workspace or a Turn only by its ID.
+- A storage binding names one Sandbox and the work slot in use. Each attachment has one contributor that reserved it (`reservation_launch_id`), and its row names the original Thread, also when others share the slot. Releasing an attachment keeps the contributors, because they still decide who may use the storage again.
+- `inspected_generation` and `inspected_layout_digest` say which attachment and which layout the Host had when Core last admitted the storage for another Sandbox.
 
-A Volume binding names one Sandbox and its selected work slot. Each attachment generation has one reservation contributor, identified by `reservation_launch_id`. The contributor row supplies the original Thread even when another contributor shares the slot. Recovery reads only the reservation for the held generation. An exact release clears the attachment, not the contributor history that still gates reuse.
-
-This baseline is staged for the v0.2.0 fresh-root cutover. The serving switch requires the shared worker and the NanoHost handlers to use the admitted extension owner.
+[The journal guide](../../README.md) tells how to add a migration.
