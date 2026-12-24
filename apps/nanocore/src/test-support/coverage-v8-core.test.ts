@@ -109,6 +109,66 @@ describe('Core coverage', () => {
     expect(urls.some((url) => url.endsWith('/worker.mjs'))).toBe(false);
   });
 
+  it('keeps waiting for the main isolate when a worker of that process exits', async () => {
+    const root = temporary();
+    const directory = join(root, 'cov');
+    mkdirSync(directory);
+    const worker = join(root, 'worker.mjs');
+    const parent = join(root, 'parent.mjs');
+    writeFileSync(
+      worker,
+      [
+        "import { writeSync } from 'node:fs';",
+        'function work(n) { if (n > 0) return n + 1; return 0; }',
+        "setTimeout(() => { work(2); writeSync(1, 'worker-out\\n'); }, 200);",
+        '',
+      ].join('\n')
+    );
+    writeFileSync(
+      parent,
+      [
+        "import { Worker } from 'node:worker_threads';",
+        "import { writeSync } from 'node:fs';",
+        "writeSync(1, 'ready\\n');",
+        "new Worker(new URL('./worker.mjs', import.meta.url));",
+        'const end = Date.now() + 700;',
+        'while (Date.now() < end) {}',
+        "writeSync(1, 'loop-done\\n');",
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n')
+    );
+    process.env.NODE_V8_COVERAGE = directory;
+    const env = coreProcessEnv({ dataRoot: root }, 1);
+    const child = spawn(process.execPath, [parent], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+    let buf = '';
+    const ready = new Promise<void>((resolve, reject) => {
+      child.stdout?.on('data', (chunk: Buffer) => {
+        buf += String(chunk);
+        if (buf.includes('ready')) resolve();
+      });
+      child.once('error', reject);
+      child.once('exit', () => reject(new Error('exited before ready')));
+    });
+    try {
+      await ready;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await flushChildCoverage(child, env.NODE_V8_COVERAGE);
+      child.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once('close', () => resolve());
+      });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+    const urls = coverageUrls(directory);
+    expect(buf.includes('loop-done')).toBe(true);
+    expect(child.signalCode).toBe('SIGKILL');
+    expect(urls.some((url) => url.endsWith('/parent.mjs'))).toBe(true);
+    expect(urls.some((url) => url.endsWith('/worker.mjs'))).toBe(true);
+  });
+
   it('waits for each process when two Cores share the coverage directory', async () => {
     const root = temporary();
     const directory = join(root, 'cov');

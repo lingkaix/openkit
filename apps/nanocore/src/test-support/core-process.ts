@@ -15,7 +15,7 @@ import {
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 /** Vitest is present for NanoCore cases. Browser e2e loads this helper without the Vitest runner. */
 const vitest = await import('vitest')
@@ -374,13 +374,44 @@ export function coreProcessEnv(options: CoreStart, port: number): NodeJS.Process
   return env;
 }
 
+/** The script this process was started with, in the form Node writes as a coverage `url`. */
+function startedScriptUrl(child: ReturnType<typeof spawn>): string | undefined {
+  const script = child.spawnargs.find((arg, index) => index > 0 && !arg.startsWith('-'));
+  return script === undefined ? undefined : pathToFileURL(script).href;
+}
+
 /**
- * Asks this Core to write the main isolate's coverage, then returns once that process's file is visible.
+ * True when this file is the main isolate's finished report.
+ * False when the file is complete and belongs to another isolate. Null while the write is still open.
+ */
+async function mainIsolateReport(
+  directory: string,
+  name: string,
+  entry: string | undefined
+): Promise<boolean | null> {
+  let text: string;
+  try {
+    text = await readFile(join(directory, name), 'utf8');
+  } catch {
+    return null;
+  }
+  let json: { result?: { url?: string }[] };
+  try {
+    json = JSON.parse(text) as { result?: { url?: string }[] };
+  } catch {
+    return null;
+  }
+  if (!entry) return false;
+  return (json.result ?? []).some((script) => script.url === entry);
+}
+
+/**
+ * Asks this Core to write the main isolate's coverage, then returns once that report is visible.
  *
- * Node names the file `coverage-<pid>-<time>-<n>.json`. Another process's file in the same directory
- * does not count: `stopCores` kills every Core at once. A hard kill follows. Workers are another
- * isolate and do not write on this signal. Two seconds with no file from this process means this
- * process contributes nothing.
+ * Node names every isolate's file `coverage-<pid>-<time>-<n>.json`. A worker shares the process id
+ * and writes that prefix when it exits. The main report lists the script this process was started with.
+ * Another Core's file does not count: `stopCores` kills every Core at once. A hard kill follows.
+ * Two seconds with no main report means this process contributes nothing.
  */
 export async function flushChildCoverage(
   child: ReturnType<typeof spawn>,
@@ -390,12 +421,14 @@ export async function flushChildCoverage(
   if (!directory || pid === undefined || child.exitCode !== null || child.signalCode !== null)
     return;
   const own = `coverage-${pid}-`;
+  const entry = startedScriptUrl(child);
   let before: Set<string>;
   try {
     before = new Set(await readdir(directory));
   } catch {
     before = new Set();
   }
+  const other = new Set<string>();
   child.kill('SIGUSR2');
   const deadline = Date.now() + 2_000;
   while (Date.now() < deadline) {
@@ -405,8 +438,13 @@ export async function flushChildCoverage(
     } catch {
       names = [];
     }
-    if (names.some((name) => name.startsWith(own) && name.endsWith('.json') && !before.has(name)))
-      return;
+    for (const name of names) {
+      if (!name.startsWith(own) || !name.endsWith('.json') || before.has(name) || other.has(name))
+        continue;
+      const report = await mainIsolateReport(directory, name, entry);
+      if (report === true) return;
+      if (report === false) other.add(name);
+    }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }
