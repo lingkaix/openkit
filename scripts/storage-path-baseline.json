@@ -62,6 +62,27 @@
   "storage/workspace-stage-review-records.ts": {
     "native-database": 9
   },
+  "table artifact_reviews": {
+    "several-writers": 2
+  },
+  "table capability_calls": {
+    "several-writers": 2
+  },
+  "table server_settings": {
+    "several-writers": 4
+  },
+  "table usage_records": {
+    "several-writers": 2
+  },
+  "table users": {
+    "several-writers": 2
+  },
+  "table workspace_invitations": {
+    "several-writers": 2
+  },
+  "table workspace_members": {
+    "several-writers": 2
+  },
   "workspace-materials.ts": {
     "native-database": 2
   }

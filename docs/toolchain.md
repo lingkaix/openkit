@@ -126,7 +126,7 @@ A decision enters this registry only when at least two owners need it, divergenc
 
 ### Test File Types
 
-No check type-checks the test files. To see the type errors of one package's tests, run `node_modules/.bin/tsc --noEmit -p <package>/tsconfig.test.json`. The configuration starts from the production one, relaxes `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess` and `noImplicitAny`, and widens `rootDir` so that cross-package source imports add no noise.
+`pnpm check:test-types` compiles every package that has a `tsconfig.test.json`, and `check:repo` includes it. `scripts/test-types-baseline.json` holds the known errors, counted for each package and TypeScript error code; a count that grows fails, and `node scripts/check-test-types.mjs --update` only lowers counts. To see all type errors of one package's tests, run `node_modules/.bin/tsc --noEmit -p <package>/tsconfig.test.json`. The configuration starts from the production one, relaxes `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess` and `noImplicitAny`, and widens `rootDir` so that cross-package source imports add no noise.
 
 ### Version Maintenance
 
