@@ -14,7 +14,11 @@ import type { WorkerShimEnvironment } from './turn.js';
 
 const execFileAsync = promisify(execFile);
 
-const PROBE_TIMEOUT_MS = 5_000;
+/**
+ * A program that gives no answer counts as missing, and Core then refuses the Worker for good. A busy Host
+ * can start a program slowly, so the limit only ends one that hangs. Core bounds the whole start.
+ */
+const PROBE_TIMEOUT_MS = 60_000;
 const PROBE_MAX_BUFFER = 4_096;
 
 /** Bounded executable probe contract injected for unit tests or default OS execution. */
