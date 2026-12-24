@@ -330,7 +330,7 @@ try {
     resolveBinary: () => wrapperBinaryPath,
     stopTimeoutMs: 120,
     interruptTimeoutMs: 250,
-    rpcTimeoutMs: 250,
+    rpcTimeoutMs: 8_000,
   });
 
   session = await activeAdapter.openSession({

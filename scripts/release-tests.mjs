@@ -65,8 +65,8 @@ export function compareInventory(unit, covered) {
 }
 
 /** Keep the ordinary skip guard and check every required result, even when Vitest matches fewer files. */
-export function runLatencyTests(root = process.cwd()) {
-  if (nanoCoreLatencyFiles.length === 0) return;
+export function runLatencyTests(root = process.cwd(), files = nanoCoreLatencyFiles) {
+  if (files.length === 0) throw Error('NanoCore latency: the job selected no case.');
   const cwd = join(root, 'apps/nanocore');
   const directory = join(root, 'temp/ci-latency');
   mkdirSync(directory, { recursive: true });
@@ -86,13 +86,13 @@ export function runLatencyTests(root = process.cwd()) {
       '--reporter=verbose',
       '--reporter=json',
       `--outputFile.json=${reportFile}`,
-      ...nanoCoreLatencyFiles,
+      ...files,
     ],
   });
   if (errors.length) throw Error(`NanoCore latency: ${errors.join('; ')}`);
   const report = JSON.parse(readFileSync(reportFile, 'utf8'));
   verifyExecutionInventory(
-    nanoCoreLatencyFiles.map((file) => ({ file: join(cwd, file) })),
+    files.map((file) => ({ file: join(cwd, file) })),
     report
   );
   for (const file of report.testResults) {

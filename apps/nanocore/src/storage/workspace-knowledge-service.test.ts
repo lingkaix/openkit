@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -1036,197 +1035,177 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const memberCtx = makeContext(fixture.workspaceId, memberId);
     const search = searchWorkspaceKnowledge(fixture.dataRoot);
 
-    // Measure event-loop lag across a real burst of Knowledge source + notebook writes via the off-Main file worker.
-    const samples: number[] = [];
-    const intervalMs = 5;
-    let lastTick = performance.now();
-    const timer = setInterval(() => {
-      const now = performance.now();
-      samples.push(Math.max(0, now - lastTick - intervalMs));
-      lastTick = now;
-    }, intervalMs);
+    const nb0 = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ownerCtx
+    );
+    const closedThread = await createThread(
+      {
+        dataRoot: fixture.dataRoot,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        caller: ownerCtx.caller,
+      },
+      {
+        id: allocateEntityId('th'),
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        name: 'Search thread',
+        preview: 'Search thread',
+        status: 'active',
+        entryPath: 'conversation',
+        visibility: 'workspace',
+        createdAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+      }
+    );
+    const privateSource = await ops['knowledge.source.register'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        kind: 'document',
+        title: 'Private heron dossier',
+        content: 'Sensitive heron note',
+        originatingThreadId: closedThread.id,
+      },
+      ownerCtx
+    );
+    const afterSrc = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ownerCtx
+    );
+    let rev = afterSrc.notebookRevision;
+    const publicPage = await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: rev,
+        path: 'marsh.md',
+        summary: 'Add marsh notes',
+        content: makePage(
+          'Marsh Guide',
+          'A blue heron visits the northern reedbed.',
+          fixture.workspaceId
+        ),
+      },
+      ownerCtx
+    );
+    rev = publicPage.notebookRevision;
+    const privateRef = `source:${privateSource.source.id}@${privateSource.source.contentDigest}`;
+    const privateDerived = await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: rev,
+        path: 'private-heron.md',
+        summary: 'Add page backed by private source',
+        content: makePage(
+          'Private Heron',
+          'Private heron sighting details.',
+          fixture.workspaceId
+        ).replace('source_refs: []', `source_refs: ${JSON.stringify([privateRef])}`),
+      },
+      ownerCtx
+    );
+    rev = privateDerived.notebookRevision;
+    expect(nb0.knowledgeBaseId).toMatch(/^kb_/);
 
-    try {
-      const nb0 = await ops['knowledge.notebook.list'](
-        { workspaceId: fixture.workspaceId },
-        ownerCtx
-      );
-      const closedThread = await createThread(
-        {
-          dataRoot: fixture.dataRoot,
-          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-          caller: ownerCtx.caller,
-        },
-        {
-          id: allocateEntityId('th'),
-          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-          name: 'Search thread',
-          preview: 'Search thread',
-          status: 'active',
-          entryPath: 'conversation',
-          visibility: 'workspace',
-          createdAt: '2026-12-22T00:00:00.000Z',
-          updatedAt: '2026-12-22T00:00:00.000Z',
-        }
-      );
-      const privateSource = await ops['knowledge.source.register'](
-        {
-          workspaceId: fixture.workspaceId,
-          requestId: randomUUID(),
-          kind: 'document',
-          title: 'Private heron dossier',
-          content: 'Sensitive heron note',
-          originatingThreadId: closedThread.id,
-        },
-        ownerCtx
-      );
-      const afterSrc = await ops['knowledge.notebook.list'](
-        { workspaceId: fixture.workspaceId },
-        ownerCtx
-      );
-      let rev = afterSrc.notebookRevision;
-      const publicPage = await ops['knowledge.notebook.create'](
-        {
-          workspaceId: fixture.workspaceId,
-          requestId: randomUUID(),
-          baseRevision: rev,
-          path: 'marsh.md',
-          summary: 'Add marsh notes',
-          content: makePage(
-            'Marsh Guide',
-            'A blue heron visits the northern reedbed.',
-            fixture.workspaceId
-          ),
-        },
-        ownerCtx
-      );
-      rev = publicPage.notebookRevision;
-      const privateRef = `source:${privateSource.source.id}@${privateSource.source.contentDigest}`;
-      const privateDerived = await ops['knowledge.notebook.create'](
-        {
-          workspaceId: fixture.workspaceId,
-          requestId: randomUUID(),
-          baseRevision: rev,
-          path: 'private-heron.md',
-          summary: 'Add page backed by private source',
-          content: makePage(
-            'Private Heron',
-            'Private heron sighting details.',
-            fixture.workspaceId
-          ).replace('source_refs: []', `source_refs: ${JSON.stringify([privateRef])}`),
-        },
-        ownerCtx
-      );
-      rev = privateDerived.notebookRevision;
-      expect(nb0.knowledgeBaseId).toMatch(/^kb_/);
-
-      // Run Knowledge search under loaded membership authority snapshots for owner and member.
-      const authoritySnapshot = (ctx: AdmittedOperationContext) => {
-        const userId = ctx.actorRef.id;
-        const sessionId = ctx.actor.kind === 'session' ? ctx.actor.sessionId : '';
-        return {
-          snapshots: [
-            {
-              dataRoot: fixture.dataRoot,
-              workspaceId: fixture.workspaceId,
-              generation: 1,
-              members: [ownerId, memberId].map((id) => ({
-                workspace_id: fixture.workspaceId,
-                user_id: id,
-                status: 'active' as const,
-                invitation_id: null,
-                joined_at: '2026-12-22T00:00:00.000Z',
-                removed_at: null,
-                revision: 1,
-                created_at: '2026-12-22T00:00:00.000Z',
-                updated_at: '2026-12-22T00:00:00.000Z',
-              })),
-              invitations: [],
-            },
-          ],
-          authority: {
+    // Run Knowledge search under loaded membership authority snapshots for owner and member.
+    const authoritySnapshot = (ctx: AdmittedOperationContext) => {
+      const userId = ctx.actorRef.id;
+      const sessionId = ctx.actor.kind === 'session' ? ctx.actor.sessionId : '';
+      return {
+        snapshots: [
+          {
             dataRoot: fixture.dataRoot,
-            mode: 'workspace' as const,
-            targetWorkspaceId: fixture.workspaceId,
-            workspaces: {
-              [fixture.workspaceId]: {
-                workspaceId: fixture.workspaceId,
-                ownerUserId: ownerId,
-                status: 'active' as const,
-                lifecycleState: 'active' as const,
-                generation: 1,
-                deleteAfter: 0 as const,
-                revision: 1,
-              },
+            workspaceId: fixture.workspaceId,
+            generation: 1,
+            members: [ownerId, memberId].map((id) => ({
+              workspace_id: fixture.workspaceId,
+              user_id: id,
+              status: 'active' as const,
+              invitation_id: null,
+              joined_at: '2026-12-22T00:00:00.000Z',
+              removed_at: null,
+              revision: 1,
+              created_at: '2026-12-22T00:00:00.000Z',
+              updated_at: '2026-12-22T00:00:00.000Z',
+            })),
+            invitations: [],
+          },
+        ],
+        authority: {
+          dataRoot: fixture.dataRoot,
+          mode: 'workspace' as const,
+          targetWorkspaceId: fixture.workspaceId,
+          workspaces: {
+            [fixture.workspaceId]: {
+              workspaceId: fixture.workspaceId,
+              ownerUserId: ownerId,
+              status: 'active' as const,
+              lifecycleState: 'active' as const,
+              generation: 1,
+              deleteAfter: 0 as const,
+              revision: 1,
             },
-            workspacesComplete: true,
-            actor: { kind: 'session' as const, userId, sessionId },
-            presentedSession: {
-              userId,
-              expiresAt: Date.now() + 60_000,
-            },
+          },
+          workspacesComplete: true,
+          actor: { kind: 'session' as const, userId, sessionId },
+          presentedSession: {
+            userId,
+            expiresAt: Date.now() + 60_000,
+          },
+          users: {
+            [ownerId]: { active: true, kind: 'human' },
+            [memberId]: { active: true, kind: 'human' },
+          },
+          tokensById: {},
+        },
+      };
+    };
+
+    const ownerHits = await runWithWorkspaceMembershipContext(
+      fixture.dataRoot,
+      fixture.workspaceId,
+      async () => authoritySnapshot(ownerCtx),
+      () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: ownerCtx })
+    );
+    expect(ownerHits.map((r) => `${r.kind}:${r.id}`).sort()).toEqual([
+      'knowledge:marsh',
+      'knowledge:private-heron',
+    ]);
+
+    // A Policy that closes the Thread to the member later also closes the page that came from it.
+    const threadIds = [closedThread.id];
+    const closed = { threadIds, restrictedThreadIds: threadIds, workspaceIds: [] };
+    const closedCtx = { ...memberCtx, caller: { ...memberCtx.caller, closed } };
+    const memberHits = await runWithWorkspaceMembershipContext(
+      fixture.dataRoot,
+      fixture.workspaceId,
+      async () => authoritySnapshot(memberCtx),
+      () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: closedCtx })
+    );
+    expect(memberHits.map((r) => `${r.kind}:${r.id}`)).toEqual(['knowledge:marsh']);
+
+    const outsiderId = allocateEntityId('usr');
+    const outsiderCtx = makeContext(fixture.workspaceId, outsiderId);
+    const outsiderHits = await runWithWorkspaceMembershipContext(
+      fixture.dataRoot,
+      fixture.workspaceId,
+      async () => {
+        const base = authoritySnapshot(outsiderCtx);
+        return {
+          ...base,
+          authority: {
+            ...base.authority,
             users: {
-              [ownerId]: { active: true, kind: 'human' },
-              [memberId]: { active: true, kind: 'human' },
+              ...base.authority.users,
+              [outsiderId]: { active: true, kind: 'human' },
             },
-            tokensById: {},
           },
         };
-      };
-
-      const ownerHits = await runWithWorkspaceMembershipContext(
-        fixture.dataRoot,
-        fixture.workspaceId,
-        async () => authoritySnapshot(ownerCtx),
-        () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: ownerCtx })
-      );
-      expect(ownerHits.map((r) => `${r.kind}:${r.id}`).sort()).toEqual([
-        'knowledge:marsh',
-        'knowledge:private-heron',
-      ]);
-
-      // A Policy that closes the Thread to the member later also closes the page that came from it.
-      const threadIds = [closedThread.id];
-      const closed = { threadIds, restrictedThreadIds: threadIds, workspaceIds: [] };
-      const closedCtx = { ...memberCtx, caller: { ...memberCtx.caller, closed } };
-      const memberHits = await runWithWorkspaceMembershipContext(
-        fixture.dataRoot,
-        fixture.workspaceId,
-        async () => authoritySnapshot(memberCtx),
-        () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: closedCtx })
-      );
-      expect(memberHits.map((r) => `${r.kind}:${r.id}`)).toEqual(['knowledge:marsh']);
-
-      const outsiderId = allocateEntityId('usr');
-      const outsiderCtx = makeContext(fixture.workspaceId, outsiderId);
-      const outsiderHits = await runWithWorkspaceMembershipContext(
-        fixture.dataRoot,
-        fixture.workspaceId,
-        async () => {
-          const base = authoritySnapshot(outsiderCtx);
-          return {
-            ...base,
-            authority: {
-              ...base.authority,
-              users: {
-                ...base.authority.users,
-                [outsiderId]: { active: true, kind: 'human' },
-              },
-            },
-          };
-        },
-        () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: outsiderCtx })
-      );
-      expect(outsiderHits).toEqual([]);
-    } finally {
-      clearInterval(timer);
-    }
-
-    const sorted = [...samples].sort((a, b) => a - b);
-    const p99 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.99))] ?? 0;
-    const p999 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.999))] ?? 0;
-    expect(p99).toBeLessThanOrEqual(20);
-    expect(p999).toBeLessThanOrEqual(50);
+      },
+      () => search({ workspaceId: fixture.workspaceId, query: 'heron', context: outsiderCtx })
+    );
+    expect(outsiderHits).toEqual([]);
   });
 
   it('R2-A1: keeps Workspace admission until an aborted cold file-worker mutation finishes and isolates replacement worker tasks', async () => {

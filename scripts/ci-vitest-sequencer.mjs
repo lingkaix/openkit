@@ -6,8 +6,8 @@ const timings = JSON.parse(readFileSync(new URL('./ci-nanocore-timings.json', im
 export const nanoCorePartitionCount = 12;
 export const nanoCoreSoloFiles = Object.freeze([]);
 
-// No single-case latency files remain. The serial latency job runs this list.
-export const nanoCoreLatencyFiles = Object.freeze([]);
+// The serial latency job runs this list alone, with one worker and no coverage.
+export const nanoCoreLatencyFiles = Object.freeze(['src/contract/main-loop-stays-free.test.ts']);
 
 /** Start expensive files first, with path ties independent of discovery order. */
 function longestFirst(files, duration) {
