@@ -3,7 +3,7 @@
 This directory lets an administrator update the server through a helper program on its host. Core cannot replace itself, so it only asks the helper and shows what the helper reports. [The operations manual](../../../../skills/openkit-ops/references/nanocore-operations.en.md) tells an operator how to update and what to do when it fails.
 
 - `app-update-operations.ts` holds the operations. A model can never call them.
-- `app-update-storage.ts` counts the work that an update would interrupt, without its content. A Host attempt that only waits for a proof does not count. The count informs a person; it does not stop new work.
+- `app-update-storage.ts` counts the work that an update would interrupt, without its content. Every open and closing Worker attempt and every running or waiting Turn counts, also an attempt that waits for its Host. When one Workspace cannot be read, the count is refused. The count informs a person; it does not stop new work.
 - `host-request.ts` checks what goes to the helper and what comes back.
 - `host-transport.ts` starts the helper over SSH with fixed arguments and a pinned host key. A prepared update keeps the connection with which it was prepared, also when the configuration changes later. When the helper ends without an answer, the server log gets only its exit code or signal (`app_update_helper_exit_before_envelope`), and the caller gets `app_update_unavailable`.
 

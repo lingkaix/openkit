@@ -49,7 +49,7 @@ A NanoHost has Tokens of a class of its own (`nanohost-transport`). No App route
 
 - `nanohost-operations.ts` enrolls a Host and issues, rotates and withdraws its Token.
 - `nanohost-transport-sink.ts` writes the Token into one of two credential files, which a rotation uses in turn, with the mode `0600`.
-- `nanohost-transport-session.ts` lets only the newest connection of a Host work. A new one waits until the one before it is shut out. This state lives in the process, so a Host connects again after a restart.
+- `nanohost-transport-session.ts` lets one connection of a Host work. While that one answers, Core refuses another one (`nanohost_transport_host_connected`); when it gives no sign of life, Core closes it and the new one takes its place. This state lives in the process, so a Host connects again after a restart.
 - `nanohost-transport-admission.ts` admits a connection. `nanohost-transport-lifecycle.ts` ends a rotation: when the new Token has proved itself, the old one ends, and an aborted rotation brings back only a Token that was not withdrawn.
 
 ## Verification

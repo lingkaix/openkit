@@ -8,9 +8,9 @@ The promises are in [Runtime model](../../docs/core/runtime-model.md), [Sandbox]
 
 - **Orders.** Core sends the complete list of what must exist: images, Sandboxes, storage and transfers of files. The Host compares it with what it has, starts and stops what differs, and answers with its complete state. It repeats this after each change and at short intervals, also without a change. File contents travel on routes of their own. At most two Sandboxes run at a time.
 - **Runtime Epoch.** One Epoch is one start of the private containerd, Docker, network and Gateway. When one of them fails, or the Host cannot prove what happened, the whole Epoch ends and systemd starts the service again. A new Epoch begins only after every process of the old one is gone.
-- **Lost connection.** The Host keeps its Epoch and its Sandboxes and connects again until Core answers. It is ready only after Core accepted it.
+- **Lost connection.** The Host keeps its Epoch and its Sandboxes and connects again until Core answers. It is ready only after Core accepted it. Core refuses a second connection while the first one of this Host works.
 - **Unknown results.** When the Host cannot prove a result, it says so. It never repeats a deletion blindly, and it never reports a Sandbox as gone without looking at Docker, the processes and the mounts.
-- **What stays.** Images, the volumes of Workers, the baselines for collecting files and the receipts of created Sandboxes lie outside the Epoch. A cleanup of the Epoch never touches them. Only an exact order of Core purges a volume.
+- **What stays.** Images, the volumes of Workers, the baselines for collecting files and the receipts of created Sandboxes lie outside the Epoch. A cleanup of the Epoch never touches them. Only an exact order of Core purges a volume. A Host that finds earlier state without its receipts does not start.
 - **Secrets.** The Host reads its Token from one of two files with the mode `0600`. Secrets for a Worker stay in memory or in a temporary memory file, and never go to the log. The Host searches the files of a Worker for them before Core gets the files.
 - **TLS.** Only a Core on the same machine may be reached without TLS. A wrong certificate ends the start.
 

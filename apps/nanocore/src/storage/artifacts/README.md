@@ -11,7 +11,7 @@ A read of a record checks inline content against its digest and a file against i
 ## Files
 
 - `file-payload.ts` receives an upload in `workspaces/.staging` without any change of its bytes, checks size and digest, and removes what an interrupted request leaves. A file that waits there is not accepted.
-- `file-admission.ts` reserves the disk space for upload, extraction and publication, and keeps the server reserve free. The caller holds the reservation until the file is published or its remains are proved gone. `../canonical-write-capacity.ts` uses the same reservation for records.
+- `file-admission.ts` reserves the disk space for upload, extraction and publication, and keeps the server reserve free. The caller holds the reservation until the file is published or its remains are proved gone. A small record is written without a reservation; a full disk refuses the write, and the earlier file stays.
 - `file-records.ts` finds and checks the payload of one version. `readArtifactFileText` gives a complete UTF-8 text up to the limit of its caller and refuses a larger or a different file; it never returns a part. `readArtifactFileBytes` does the same for bytes.
 - `zip-snapshot.ts` and `artifact-folder-cache.ts` show the contents of a ZIP file as a folder. The folder is a cache below its version: Core checks the original and the whole folder before it uses it again, and it may be deleted. Extraction stops at its limits of time, entries and bytes, which stand in these two files, and leaves the original unchanged. An archive inside an archive stays a file.
 - `worker-credential-scan.ts` describes the request that asks the retrieval process to look for digests of secrets in a private file. The process gets lengths and digests, never a secret.

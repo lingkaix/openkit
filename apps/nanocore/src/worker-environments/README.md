@@ -7,7 +7,7 @@ This directory lets an administrator look after the persistent storage of Worker
 `worker-environment-operations.ts` lists the storage of a Workspace, shows its state, chooses one for later work and purges one.
 
 - The caller must be an administrator, and every Thread that contributed to the storage must be visible to them. Core checks this again before it asks the Host and before it answers. An answer never shows a path of the Host, a handle, a credential or the contents.
-- A choice only checks and records what a person wants. The next Task takes it.
+- A choice only checks and records what a person wants. The next Task takes it. An administrator can choose only storage in which nobody else worked.
 - A purge erases the whole storage. It is refused while work that is waiting, running or part of an open Goal can still need it, and it names the exact revision that the person saw. Core first reserves the storage, then asks its Host, and stores one of three results: purged, kept, or unknown. A storage that no Host ever made needs no Host. When the Host does not prove the erasure before the deadline, the result is unknown, and Core sends no second deletion.
 
 ## A new image

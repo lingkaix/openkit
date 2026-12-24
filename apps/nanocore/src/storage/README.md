@@ -27,7 +27,7 @@ Each kind of record has one home. A database row accepts a file: a file that no 
 ## Rules for files
 
 - Store a path relative to the Data Root. The text of a person can mention an absolute path; no check looks for that.
-- Replace a file with `writeFileAtomic` or `writeFileAtomicAsync` (`canonical-write-capacity.ts`): they write a temporary file, bring it to the disk, rename it, and bring the directory to the disk. Publish a whole directory with `publishCanonicalPath` or `publishCanonicalPathAsync` from `@openkit/storage`. The Vault has its own writer, because its errors may not show a path or a value.
+- Replace a file with `writeFileAtomic` or `writeFileAtomicAsync` (`atomic-file-write.ts`): they write a temporary file, bring it to the disk, rename it, and bring the directory to the disk. Publish a whole directory with `publishCanonicalPath` or `publishCanonicalPathAsync` from `@openkit/storage`. The Vault has its own writer, because its errors may not show a path or a value.
 - A file and a database row never change in one step. Publish the file first and accept it with the row; after a fault, the row decides.
 - Reserve the space before a large write. Core refuses the write when the disk would fall below its reserve.
 - Stop on a damaged record, a wrong owner, a feature that this release does not know, or a path that leaves its directory. Never replace a damaged record by a default.
