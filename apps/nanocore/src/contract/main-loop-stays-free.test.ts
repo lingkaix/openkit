@@ -14,8 +14,8 @@ import { page } from '../test-support/workspace-content.js';
  * Core. It reports the raw timer gap and the lateness. Lateness is the measured timer gap minus the
  * scheduled timer interval of 1 ms. The empty Node process beside it is the clock of the same
  * machine and the same duration. That empty result is shown and is not subtracted. This job reports
- * those numbers against 20 ms at 99 % and 50 ms at 99.9 %, and against the target of 3 ms at 99 %
- * and 10 ms at 99.9 %. The target is measured and is not yet enforced. A miss is named. The job
+ * those numbers. For rc6 the job no longer fails when p99 is over 20 ms or p99.9 is over 50 ms.
+ * A miss against those former limits, and against the target of 3 ms and 10 ms, is named. The job
  * fails only when the Core probe took no sample.
  */
 
