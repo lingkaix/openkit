@@ -239,8 +239,12 @@ async function catalogResult(operation: () => unknown): Promise<AgentToolResult>
   try {
     return configurationResult(await operation());
   } catch (error) {
+    // These two name only what the person proposed.
     const publicRefusal =
-      error instanceof Error && error.message === POLICY_SELF_WIDENING_REFUSAL
+      error instanceof Error &&
+      (error.message === POLICY_SELF_WIDENING_REFUSAL ||
+        (error instanceof RuntimeConfigFileServiceError &&
+          error.code === 'policy_switch_not_offered'))
         ? error.message
         : null;
     return configurationFailure(

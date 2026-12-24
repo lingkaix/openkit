@@ -20,6 +20,7 @@ The server Policy accepts a control that turns a group of entries off. Of the se
 - Enforce all seven groups. Rejected. Core stops Workers, takes their results and recovers their files through Worker control and the Host transport, so these two switches would cut the only path on which the work ends. The accepted clause on route-group switches refuses such a mapping.
 - Check every route in one middleware before the handlers. Rejected. A call that waits for an approval and a stream that is already open need the check again before each effect, and a self-authenticated entry would answer about its switch before it knows who asks.
 - Compare the table and the routes in a repository script. Rejected. The routes exist only in the composed application, so a script would keep a second list of them.
+- Refuse a stored Policy that still holds a control of a group without a switch. Rejected. Core would refuse the whole document, so ordinary work would stop for everybody, and the governed change could not remove the control.
 - Enforce five groups at the place of the effect, offer no switch for the two private ones, and compare the table with the composed routes when Core starts. Chosen.
 
 ## Criteria
@@ -33,12 +34,12 @@ The groups `llm-gateway`, `thread`, `mcp`, `discord` and `worker-mcp` keep their
 ## Premises
 
 1. The public listener answers 404 for the paths of the private listener, so the two groups without a switch are not reachable from outside (`nanohost-listener.ts`).
-2. Authored configuration has no compatibility obligation before the first stable release (`docs/core/contract-evolution.md`, A-EVO-7).
+2. Authored configuration has no compatibility obligation before the first stable release (`docs/core/contract-evolution.md`, A-EVO-7). Reading the two stored groups costs one line and keeps a server at work.
 
 ## Effects
 
 - `NON_API_EXPOSURE_METADATA` in `packages/protocol/src/operations.ts` lists the served routes under their real paths.
-- A server Policy that contains a control for `worker-control` or `nanohost` is refused as unavailable. Such a control never had an effect.
+- A change of the server Policy that adds or changes a control for `worker-control` or `nanohost` is refused with `policy_switch_not_offered`, which names the group and the statement. A control that an earlier version stored stays readable, turns nothing off as before, and an administrator can remove it by an ordinary change.
 - `SwitchableRoute` names each route that can be turned off. The contract case has one use of each of them, so a new one does not compile without its proof.
 
 ## Reasoning

@@ -183,6 +183,22 @@ export function policyProposalDigest(proposal: PolicyProposal): string {
 /** Empty Policy still has an exact revision and cannot supply a participant grant. */
 export const EMPTY_POLICY_DOCUMENT: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
 
+/**
+ * Entries that had a switch which never turned anything off. A stored Policy may still hold such a
+ * control: it stays readable and without effect, and a change of the Policy cannot add one.
+ */
+const GROUPS_WITHOUT_SWITCH: ReadonlySet<string> = new Set(['worker-control', 'nanohost']);
+
+/** The group that a control names although it has no switch, or null. */
+export function groupWithoutSwitch(
+  statement: PolicyDocumentV1['statements'][number]
+): string | null {
+  const control = serverControl(statement);
+  return control?.kind === 'route-group-switch' && GROUPS_WITHOUT_SWITCH.has(control.id)
+    ? control.id
+    : null;
+}
+
 /** Reserved Server controls activate fixed narrowing templates, never a requesting Agent grant. */
 function serverControl(statement: PolicyDocumentV1['statements'][number]): {
   kind: 'route-group-switch' | 'context-preset';
@@ -235,6 +251,7 @@ function serverControl(statement: PolicyDocumentV1['statements'][number]): {
     if (!['owner-direct', 'workspace-members', 'agent-initiated'].includes(id))
       throw new Error('Context preset is unavailable.');
   } else if (
+    !GROUPS_WITHOUT_SWITCH.has(id) &&
     ![...Object.values(OPERATION_METADATA), ...Object.values(NON_API_EXPOSURE_METADATA)].some(
       (descriptor) =>
         descriptor.exposure.kind === 'switchable' &&

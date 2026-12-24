@@ -43,6 +43,7 @@ import {
 } from './permission-decisions.js';
 import {
   EMPTY_POLICY_DOCUMENT,
+  groupWithoutSwitch,
   policyResourceUser,
   policyResourceWorkspace,
   preparePolicyDocument,
@@ -267,6 +268,15 @@ export async function preparePolicyConfiguration(input: {
       409
     );
   const changedIds = new Set([...prepared.diff.added, ...prepared.diff.changed]);
+  for (const statement of prepared.document.statements) {
+    const group = changedIds.has(statement.id) ? groupWithoutSwitch(statement) : null;
+    if (group)
+      throw new RuntimeConfigFileServiceError(
+        'policy_switch_not_offered',
+        `The group "${group}" has no switch, because Core ends and recovers the work of agents through it. Leave the statement "${statement.id}" out.`,
+        409
+      );
+  }
   const replacedIds = new Set([...prepared.diff.changed, ...prepared.diff.removed]);
   // E10's complete-diff ceiling includes the old constraint that a candidate removes or weakens.
   const priorRestrictions = currentDocument.statements.filter(
