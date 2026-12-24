@@ -20,7 +20,6 @@ const STORAGE_TEST_GRANDFATHERED_PATHS = new Set([
   'apps/nanocore/e2e/workspace-archive-download.spec.ts',
   'apps/nanocore/e2e/workspace-scope-admission.spec.ts',
   'apps/nanocore/src/artifact-reviews.test.ts',
-  'apps/nanocore/src/auth/access-token-attribution.test.ts',
   'apps/nanocore/src/auth/admin-recovery.test.ts',
   'apps/nanocore/src/auth/better-auth.test.ts',
   'apps/nanocore/src/auth/bootstrap-token.test.ts',
@@ -43,7 +42,6 @@ const STORAGE_TEST_SUPPORT = 'apps/nanocore/src/storage/test-support/';
 const STORAGE_TEST_SUPPORT_IMPORTERS = new Set([
   'apps/nanocore/src/artifact-reviews.test.ts',
   'apps/nanocore/src/attention.test.ts',
-  'apps/nanocore/src/auth/access-token-attribution.test.ts',
   'apps/nanocore/src/bootstrap/audit.test.ts',
   'apps/nanocore/src/conversation/navigation.test.ts',
   'apps/nanocore/src/docker/app-persistence-smoke.test.ts',
