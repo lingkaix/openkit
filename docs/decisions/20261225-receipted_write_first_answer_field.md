@@ -18,7 +18,7 @@ How does a receipted storage write return an ephemeral pre-mutation summary comp
 ## Options
 
 - Pass `handler`'s return value into `answer.project` for every receipted write. Rejected: any future receipted write could quietly bypass stored-row projection and return an unverified handler value once.
-- Store `affected` in the idempotency receipt or in a new SQLite column. Rejected: violates the frozen stored-format boundary and stores answer data inside receipts.
+- Store `affected` in the idempotency receipt or in a new SQLite column. Rejected: `affected` is filtered for one caller and is true only at the moment of the write, so it is not a durable fact to store in a receipt.
 - Read a separate preview before the write transaction and attach it outside storage. Rejected: introduces a TOCTOU race for callers without a confirmation digest (such as the Goal Coordinator on `goal.card.cancel`).
 - Keep `source.written === undefined` for every receipted write's `answer.project`, and allow a receipted write to declare one explicit `answer.freshWriteField` that the operation table merges on a fresh write only, refusing overlap with any field already returned by `answer.project`, guarded by a closed real-registry test. Chosen.
 
@@ -36,7 +36,7 @@ Amends the receipted-write answer rule in [write_answer_and_storage_path_check](
 
 ## Premises
 
-A-1. Stored formats remain frozen during `v0.2.0-rc.8`; ephemeral cascade summaries are omitted on idempotent replay.
+A-1. `affected` is caller-filtered and describes only what the write stopped at the moment it ran, so it is omitted on idempotent replay rather than stored in a receipt.
 
 A-2. The real registry contains 132 receipted writes, of which only `history.goal.cancel` and `history.goal.card.cancel` require this exception.
 
