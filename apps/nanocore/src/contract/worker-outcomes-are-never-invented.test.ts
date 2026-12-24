@@ -223,6 +223,28 @@ describe('the end that a person sees of a Worker Turn', () => {
       await released(core, seed);
     }
   );
+
+  it.each([
+    // The start may take 25 minutes, and the work after it two hours. Here that is five and eight seconds.
+    ['never gets ready', 'session.open', { overMs: 20 * 60_000, by: 300 }, 'failed'],
+    ['says nothing after its start', null, { overMs: 60 * 60_000, by: 900 }, 'interrupted'],
+  ])(
+    'comes without a person who stops the Worker, also when it %s',
+    async (_, silentAbout, shorterWaits, status) => {
+      // A-FLT-41, A-FLT-50, A-FLT-59
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed, undefined, { shorterWaits });
+      host.worker = running;
+      const held = silentAbout && holdAnswer(host, silentAbout);
+      const task = await startTask(core, workspaceId, owner);
+      await (held ? held.asked : workerTurn(host, task));
+      expect(await endOfTask(core, host, task, owner)).toMatchObject({
+        ...{ status, error: { code: 'worker_deadline_exceeded' } },
+      });
+      if (held) held.letGo();
+      await released(core, seed);
+    }
+  );
 });
 
 /** Holds the answer of the Harness to this command until the case lets it go. */

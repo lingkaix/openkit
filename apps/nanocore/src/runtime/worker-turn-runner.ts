@@ -205,10 +205,10 @@ const HARNESS_END_MAX_MS = 5_000;
 const TERMINAL_EXPORT_MAX_BYTES = 256 * 1024 * 1024;
 const ALLOC_DEADLINE_MS = 300_000;
 const STOP_DEADLINE_MS = 120_000;
-const DEFAULT_STARTUP_BUDGET_MS = 1_500_000;
-const DEFAULT_INTERRUPT_GRACE_MS = 30_000;
+const STARTUP_BUDGET_MS = 1_500_000;
+const INTERRUPT_GRACE_MS = 30_000;
 /** How long Core tries to collect the files of one Worker before it records that it could not. */
-const DEFAULT_COLLECT_MS = 300_000;
+const COLLECT_MS = 300_000;
 /** The Host reads only its own records to say what it has of a storage. */
 const STORAGE_ANSWER_MS = 60_000;
 /** How long the next Turn of a Thread waits for the end of the one before it. */
@@ -244,15 +244,6 @@ const UNSUPPORTED_GATEWAY_FEATURE = {
   message:
     'The Gateway cannot preserve the requested features for the selected model route. Choose a compatible model route and start a new Task in the same Thread to continue its native conversation. If you need a fresh native conversation, start the Task in a new Thread.',
 } as const;
-
-/** Configurable allowances for startup, execution, interrupt confirmation, and stop waits. */
-export interface WorkerTurnBudgets {
-  readonly startupMs?: number | undefined;
-  readonly executionMs?: number | undefined;
-  readonly interruptGraceMs?: number | undefined;
-  readonly stopWaitMs?: number | undefined;
-  readonly collectMs?: number | undefined;
-}
 
 /** Whether the Worker of a Sandbox is done while its files are still mounted, so Core can ask for them. */
 function isHeldForItsFiles(sandbox: OpenExecutionSandboxSummary): boolean {
@@ -447,7 +438,6 @@ export function createWorkerTurnRunner(deps: {
   readonly broker: WorkerHarnessBroker;
   readonly vault: CoreServices['vault'];
   readonly automationStore?: AutomationStore | undefined;
-  readonly budgets?: WorkerTurnBudgets | undefined;
   readonly shutdown: AbortSignal;
 }): WorkerTurnRunner {
   const {
@@ -459,14 +449,9 @@ export function createWorkerTurnRunner(deps: {
     broker,
     vault,
     automationStore,
-    budgets,
     shutdown,
   } = deps;
-  const startupBudgetMs = budgets?.startupMs ?? DEFAULT_STARTUP_BUDGET_MS;
-  const executionBudgetMs = budgets?.executionMs ?? EXECUTION_ATTEMPT_BUDGET_MS;
-  const interruptGraceMs = budgets?.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
-  const stopWaitMs = budgets?.stopWaitMs ?? STOP_DEADLINE_MS;
-  const workerFiles = createWorkerFiles(dataRoot, budgets?.collectMs ?? DEFAULT_COLLECT_MS);
+  const workerFiles = createWorkerFiles(dataRoot, COLLECT_MS);
 
   const queue: QueuedWorkerJob[] = [];
   /** Whether the job that left the queue last still waits for capacity on the Host. */
@@ -1039,7 +1024,7 @@ export function createWorkerTurnRunner(deps: {
         sandbox.sandboxRuntimeId
       );
     const stopDeadlineAt =
-      sandbox.stopDeadlineAt ?? new Date(Date.now() + stopWaitMs).toISOString();
+      sandbox.stopDeadlineAt ?? new Date(Date.now() + STOP_DEADLINE_MS).toISOString();
 
     if (sandbox.lifecycleState === 'allocating' || sandbox.lifecycleState === 'open') {
       await mutateExecutionSandboxLifecycleOffMain(
@@ -1084,7 +1069,7 @@ export function createWorkerTurnRunner(deps: {
     } else if (sandbox.lifecycleState !== 'lost') {
       // One deadline bounds the whole stop, across passes and restarts, whatever the Host answers.
       const deadlineMs = Date.parse(stopDeadlineAt);
-      const waitMs = Math.min(stopWaitMs, deadlineMs - Date.now());
+      const waitMs = Math.min(STOP_DEADLINE_MS, deadlineMs - Date.now());
       if (isHostReady() && waitMs > 0) {
         try {
           const deleteResult = await executeTurnSandboxObject(
@@ -2112,13 +2097,13 @@ export function createWorkerTurnRunner(deps: {
       });
 
       // Single placement & launch allowance covering sandbox.create through turn.start (A3).
-      const placementDeadlineAt = Date.now() + startupBudgetMs;
+      const placementDeadlineAt = Date.now() + STARTUP_BUDGET_MS;
       const onShutdownPlacement = () => placementController.abort();
       shutdown.addEventListener('abort', onShutdownPlacement, { once: true });
       const placementTimer = setTimeout(() => {
         timedOutByBudget = true;
         placementController.abort();
-      }, startupBudgetMs);
+      }, STARTUP_BUDGET_MS);
 
       let runSecrets: string[];
       let executionDeadlineAt: number;
@@ -2451,9 +2436,9 @@ export function createWorkerTurnRunner(deps: {
 
         // Single monotonic execution + collection deadline started BEFORE turn.start handover (CR-PLACE-RELEASE-1222 / A3).
         // Bounds turn.start reply wait, final-status wait, transcript export, keepTranscript, workspace.collect, and capturePublish.
-        executionDeadline = deadlineFromTimeoutMs(executionBudgetMs);
+        executionDeadline = deadlineFromTimeoutMs(EXECUTION_ATTEMPT_BUDGET_MS);
         activeRunRecord.executionDeadline = executionDeadline;
-        executionDeadlineAt = Date.now() + executionBudgetMs;
+        executionDeadlineAt = Date.now() + EXECUTION_ATTEMPT_BUDGET_MS;
         const deadline = new Date(executionDeadlineAt).toISOString();
         runWaitController = new AbortController();
         onShutdownRun = () => runWaitController?.abort();
@@ -2461,13 +2446,13 @@ export function createWorkerTurnRunner(deps: {
         runTimer = scheduleMonotonicTimer(() => {
           timedOutByBudget = true;
           runWaitController?.abort();
-        }, executionBudgetMs);
+        }, EXECUTION_ATTEMPT_BUDGET_MS);
         const armInterruptDeadline = () => {
           if (interruptTimer !== undefined) return;
           interruptTimer = scheduleMonotonicTimer(() => {
             timedOutByBudget = true;
             runWaitController?.abort();
-          }, interruptGraceMs);
+          }, INTERRUPT_GRACE_MS);
         };
         activeRunRecord.armInterruptDeadline = armInterruptDeadline;
 
@@ -2795,7 +2780,6 @@ export function createWorkerTurnRunner(deps: {
       }
 
       // Some Agents write their conversation only while they work, so the Harness proves it now.
-      const bestEffortCloseMs = Math.min(SESSION_CLOSE_TIMEOUT_MS, stopWaitMs);
       let conversationProblem: { readonly code: string; readonly message: string } | null = null;
       if (!isConversationKept) {
         try {
@@ -2803,7 +2787,7 @@ export function createWorkerTurnRunner(deps: {
             sandboxBindingRef,
             'session.inspect',
             { launchId, harnessHandleId },
-            AbortSignal.any([shutdown, AbortSignal.timeout(bestEffortCloseMs)])
+            AbortSignal.any([shutdown, AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS)])
           );
           const { nativeHandleDigest, nativeHandleState } = HarnessSuccessBodySchemas[
             'session.inspect'
@@ -2821,7 +2805,10 @@ export function createWorkerTurnRunner(deps: {
       }
 
       // Close Harness session (bounded best-effort before Sandbox stop).
-      const closeTimeout = AbortSignal.any([shutdown, AbortSignal.timeout(bestEffortCloseMs)]);
+      const closeTimeout = AbortSignal.any([
+        shutdown,
+        AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS),
+      ]);
       await broker
         .sendHarnessCommand(
           sandboxBindingRef,
@@ -3015,12 +3002,14 @@ export function createWorkerTurnRunner(deps: {
     // BEFORE unmount (without file.export!). If uncontrollable or silent, proceed immediately to whole stop.
     let noFinalQuiescedCleanly = false;
     if (turnStartDispatched && !finalStatusAccepted && !isHostReplaced) {
-      const bestEffortStopMs = Math.min(HARNESS_END_MAX_MS, Math.floor(stopWaitMs / 3));
       let interruptProvedStopped = Boolean(activeRunRecord?.interruptSent);
       let harnessResponsive = true;
       if (activeRunRecord && !activeRunRecord.interruptSent) {
         activeRunRecord.interruptSent = true;
-        const interruptSignal = AbortSignal.any([shutdown, AbortSignal.timeout(bestEffortStopMs)]);
+        const interruptSignal = AbortSignal.any([
+          shutdown,
+          AbortSignal.timeout(HARNESS_END_MAX_MS),
+        ]);
         const interruptRes = await broker
           .sendHarnessCommand(
             sandboxBindingRef,
@@ -3042,7 +3031,7 @@ export function createWorkerTurnRunner(deps: {
           interruptRes?.disposition === 'succeeded' && interruptRes.body.childState === 'absent';
       }
       if (sessionOpened && harnessResponsive) {
-        const closeTimeout = AbortSignal.any([shutdown, AbortSignal.timeout(bestEffortStopMs)]);
+        const closeTimeout = AbortSignal.any([shutdown, AbortSignal.timeout(HARNESS_END_MAX_MS)]);
         const closeRes = await broker
           .sendHarnessCommand(
             sandboxBindingRef,
@@ -3066,7 +3055,7 @@ export function createWorkerTurnRunner(deps: {
       sessionOpened = false;
       if (noFinalQuiescedCleanly) {
         const { problem } = await settleFiles(
-          AbortSignal.any([shutdown, AbortSignal.timeout(stopWaitMs)])
+          AbortSignal.any([shutdown, AbortSignal.timeout(STOP_DEADLINE_MS)])
         );
         if (problem && finalError)
           finalError = { ...finalError, message: `${finalError.message} ${problem.message}` };
@@ -3128,7 +3117,7 @@ export function createWorkerTurnRunner(deps: {
             kind: 'begin-stop',
             sandboxRuntimeId: incarnationId,
             stopRequestId,
-            stopDeadlineAt: new Date(Date.now() + stopWaitMs).toISOString(),
+            stopDeadlineAt: new Date(Date.now() + STOP_DEADLINE_MS).toISOString(),
           },
           shutdown
         );
@@ -3156,7 +3145,7 @@ export function createWorkerTurnRunner(deps: {
         if (sandboxCreateAdmitted) {
           const proofOf = (stopped: Readonly<Record<string, unknown>>) =>
             stopProofOf(stopped, slot.physicalEpoch, incarnationId, stopRequestId);
-          const stopSignal = AbortSignal.any([shutdown, AbortSignal.timeout(stopWaitMs)]);
+          const stopSignal = AbortSignal.any([shutdown, AbortSignal.timeout(STOP_DEADLINE_MS)]);
           const deleteResult = await timed(
             'cleanup.release',
             () =>
@@ -3955,7 +3944,7 @@ export function createWorkerTurnRunner(deps: {
               sandbox.sandboxRuntimeId
             );
           const stopDeadlineAt =
-            sandbox.stopDeadlineAt ?? new Date(Date.now() + stopWaitMs).toISOString();
+            sandbox.stopDeadlineAt ?? new Date(Date.now() + STOP_DEADLINE_MS).toISOString();
           await mutateExecutionSandboxLifecycleOffMain(
             dataRoot,
             {

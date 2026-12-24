@@ -20,6 +20,7 @@ import {
 import { z } from 'zod';
 import {
   type Core,
+  type CoreStart,
   copyRoot,
   ok,
   type Person,
@@ -1363,22 +1364,24 @@ export type Author = (dataRoot: string) => Promise<void>;
 /** Starts one more copy of a seeded deployment. Its Host exists and is not connected yet. */
 export async function openBeforeTheHost(
   seed: WorkerSeed,
-  author?: Author
+  author?: Author,
+  start?: Pick<CoreStart, 'shorterWaits'>
 ): Promise<{ core: Core; host: OutsideHost }> {
   const dataRoot = await copyRoot(seed.team.dataRoot);
   await author?.(dataRoot);
   const place = await configureHost(dataRoot, seed.place.slots);
-  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const core = await startCore({ ...start, dataRoot, mode: 'server', identified: true });
   return { core, host: new OutsideHost(place, seed.host) };
 }
 
 /** Starts one more copy of a seeded deployment with its Host, so that a case can lose its Core or its Host. */
 export async function openWorkers(
   seed: WorkerSeed,
-  author?: Author
+  author?: Author,
+  start?: Pick<CoreStart, 'shorterWaits'>
 ): Promise<{ core: Core; host: OutsideHost }> {
   seed.needHost();
-  const opened = await openBeforeTheHost(seed, author);
+  const opened = await openBeforeTheHost(seed, author, start);
   await opened.host.connect();
   return opened;
 }

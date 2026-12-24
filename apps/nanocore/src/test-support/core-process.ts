@@ -161,12 +161,16 @@ globalThis.Date = new Proxy(Date, {
   return `data:text/javascript,${encodeURIComponent(module)}`;
 }
 
-/**
- * Starts the real compiled Core entry on one Data Root and drives it only through its public HTTP surface.
- *
- * The build is the one that the Vitest setup compiles once for each run. A start that does not become healthy rejects with the process output.
- */
-export async function startCore(options: {
+/** A module that runs before the program in each of its threads and shortens only its long timers. */
+function shorterWaits({ overMs, by }: NonNullable<CoreStart['shorterWaits']>): string {
+  const module = `const wait = globalThis.setTimeout;
+const shorter = (run, ms, ...rest) => wait(run, ms > ${overMs} ? ms / ${by} : ms, ...rest);
+globalThis.setTimeout = Object.defineProperties(shorter, Object.getOwnPropertyDescriptors(wait));`;
+  return `data:text/javascript,${encodeURIComponent(module)}`;
+}
+
+/** How one Core process starts. */
+export interface CoreStart {
   readonly dataRoot: string;
   readonly mode?: 'local' | 'server';
   /** Runs a build that names its source commit, which backup, restore and deletion need. */
@@ -174,10 +178,23 @@ export async function startCore(options: {
   readonly env?: Readonly<Record<string, string>>;
   /** Moves the clock of the process this many days ahead, as when the deployment starts again after that time. */
   readonly daysLater?: number;
-}) {
+  /** Divides every timer over this length, so that a case sees the end of a wait that takes hours. Clocks stay. */
+  readonly shorterWaits?: { readonly overMs: number; readonly by: number };
+}
+
+/**
+ * Starts the real compiled Core entry on one Data Root and drives it only through its public HTTP surface.
+ *
+ * The build is the one that the Vitest setup compiles once for each run. A start that does not become healthy rejects with the process output.
+ */
+export async function startCore(options: CoreStart) {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const app = await compiledCore(options.identified ?? false);
+  const before = [
+    ...(options.daysLater ? [laterClock(options.daysLater)] : []),
+    ...(options.shorterWaits ? [shorterWaits(options.shorterWaits)] : []),
+  ];
   const child = spawn(process.execPath, [join(app, 'dist', 'index.js')], {
     cwd: app,
     env: {
@@ -191,7 +208,9 @@ export async function startCore(options: {
       ...(options.mode === 'server'
         ? { BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters' }
         : {}),
-      ...(options.daysLater ? { NODE_OPTIONS: `--import=${laterClock(options.daysLater)}` } : {}),
+      ...(before.length > 0
+        ? { NODE_OPTIONS: before.map((module) => `--import=${module}`).join(' ') }
+        : {}),
       ...options.env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
