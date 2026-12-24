@@ -11,6 +11,7 @@ import {
 import {
   artifactStorageOperations,
   type CommitArtifactVersionInput,
+  type ConfigurationOutcomeInput,
   type ImportArtifactInput,
   type IntroduceArtifactInput,
   type OutputArtifactInput,
@@ -134,6 +135,23 @@ export async function outputArtifact(
   const contentRoot = contentMount(scope.dataRoot, scope.owner).root;
   return (await client.write(target, ops.output, { ...request, contentRoot, ...input }, options))
     .value;
+}
+
+/** Keeps the outcome of a confirmed configuration change, and shows it in the Thread that prepared it. */
+export async function keepConfigurationOutcome(
+  scope: WorkspaceHistoryScope,
+  input: Omit<ConfigurationOutcomeInput, Scoped>
+): Promise<{ artifactId: string; artifactVersion: 1 }> {
+  const { client, target, request, options } = await connectArtifacts(scope, 'write');
+  const contentRoot = contentMount(scope.dataRoot, scope.owner).root;
+  return (
+    await client.write(
+      target,
+      ops.configurationOutcome,
+      { ...request, contentRoot, ...input },
+      options
+    )
+  ).value;
 }
 
 /** Presents an imported Artifact in an idle Thread. */

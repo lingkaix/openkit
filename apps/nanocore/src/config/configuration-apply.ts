@@ -7,7 +7,8 @@ import {
 } from '@openkit/app-api-schemas';
 import { PolicyWriteOutcomeV1Schema } from '@openkit/protocol';
 import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
-import { openArtifactContent, readArtifact } from '../artifacts.js';
+import { configurationOutcomeArtifactId } from '../artifact-storage-operations.js';
+import { keepConfigurationOutcome, openArtifactContent, readArtifact } from '../artifacts.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import {
   DeploymentAdminRequiredError,
@@ -22,11 +23,9 @@ import { OperationError } from '../operation-error.js';
 import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { recordPolicyWriteDecision } from '../policy/configuration.js';
 import {
-  configApplyOutcomeArtifactId,
   findConfigApplyReplayOffMain,
   finishConfigApplyOffMain,
   recordConfigApplyStartOffMain,
-  storeConfigApplyOutcomeOffMain,
 } from '../policy/policy-storage.js';
 import {
   getThread,
@@ -245,7 +244,7 @@ export async function applyAdministrationConfiguration(
             ? ('policy.write' as const)
             : ('administration.configuration.apply' as const);
         const resource = `${body.targetFamily}:${body.targetId}`;
-        const expectedOutcomeArtifactId = configApplyOutcomeArtifactId({
+        const expectedOutcomeArtifactId = configurationOutcomeArtifactId({
           actor: context.actorRef,
           workspaceId,
           requestId: request.requestId,
@@ -397,14 +396,12 @@ export async function applyAdministrationConfiguration(
             })
           : undefined;
 
-        const { artifactId: outcomeArtifactId } = await storeConfigApplyOutcomeOffMain(dataRoot, {
-          workspaceId,
-          caller: context.caller,
+        const { artifactId: outcomeArtifactId } = await keepConfigurationOutcome(history, {
           actor: context.actorRef,
           requestId: request.requestId,
+          threadId,
           title: 'Configuration candidate and outcome',
           body: JSON.stringify(result),
-          signal: context.signal,
         });
 
         const auditOutcome = policyWriteOutcome
