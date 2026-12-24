@@ -6,7 +6,9 @@ import { permitsEntry } from '../auth/operation-authorizer.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error-core.js';
 import { disposeCores, ok } from '../test-support/core-process.js';
+import { dispatchFor, openGoal, patient, planFirst } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
 import {
   askQuestion,
   openWorkers,
@@ -694,5 +696,134 @@ describe('#978 Cascade blast-radius contract', () => {
     expect(sessionGoalWithDigest.affected.goals).toEqual([
       expect.objectContaining({ goalId, threadId: goalThreadId }),
     ]);
+  }, 120_000);
+
+  it('allows a Goal Coordinator to cancel a card with a running Task on its own Goal without confirmation and refuses a remote MCP agent calling goal.cancel while work runs (N2-B2)', async () => {
+    let cancelCardNow = false;
+    let coordinatorCancelResult: unknown = null;
+    const goal = await openGoal(seed, provider, (view) => {
+      const planning = planFirst(view);
+      if (planning) return planning;
+      const { record, results } = view;
+      if (record.tasks.length === 0 && results.length === 0) {
+        return dispatchFor(record, 'Hold work until cancelled.');
+      }
+      if (cancelCardNow && results.length === 0) {
+        const activeCard = record.cards.find(
+          (c: { cancelled?: boolean; stopping?: unknown }) => !c.cancelled && !c.stopping
+        );
+        if (activeCard) {
+          return {
+            toolCalls: [
+              {
+                name: 'goal_card_cancel',
+                arguments: {
+                  cardId: activeCard.cardId,
+                  expectedRevision: activeCard.revision,
+                  reason: 'Coordinator cancelling running card inside own Goal.',
+                },
+              },
+            ],
+          };
+        }
+      }
+      if (cancelCardNow && results.length > 0) {
+        coordinatorCancelResult = results[0];
+        return { text: 'Card cancelled.' };
+      }
+      return { text: 'Waiting on running task.' };
+    });
+
+    try {
+      await goal.decide('goal.plan.approve');
+      // Hold the dispatched Worker alive so the Goal has a running Task.
+      const runningWorker = await goal.worker();
+      const core = goal.core();
+      const { workspaceId, owner, administrator } = seed.team;
+      const { goalId, threadId: goalThreadId } = goal.address;
+      const before = await goal.read();
+      const targetCardId = before.cards[0]!.cardId as string;
+
+      // 1. Remote MCP client (delivery:'model', modelRole:'other') is refused on goal.cancel
+      // BOTH without a digest (409 cascade_confirmation_required) AND with a matching digest (403).
+      const { token } = await issueToken(core, administrator, owner, {
+        scope: 'user',
+      });
+      const mcpAgent = await connectAgent(core, token);
+      const preview = ok(
+        await core.call(
+          'work.cascade-preview',
+          { workspaceId, action: 'goal.cancel', threadId: goalThreadId, goalId },
+          owner.session
+        )
+      );
+      expect(preview.affected.hasRunningDescendants).toBe(true);
+
+      const mcpNoDigest = await mcpAgent.call(
+        'goal.cancel',
+        {
+          workspaceId,
+          threadId: goalThreadId,
+          goalId,
+          expectedRevision: before.goal.changeRevision,
+          reason: 'Remote MCP cancel without digest',
+        },
+        randomUUID()
+      );
+      expect(mcpNoDigest.refused).toBe(true);
+      expect(JSON.stringify(mcpNoDigest)).toContain('cascade_confirmation_required');
+
+      const mcpWithDigest = await mcpAgent.call(
+        'goal.cancel',
+        {
+          workspaceId,
+          threadId: goalThreadId,
+          goalId,
+          expectedRevision: before.goal.changeRevision,
+          reason: 'Remote MCP forged confirm',
+          confirmCascadeDigest: preview.confirmationDigest,
+        },
+        randomUUID()
+      );
+      expect(mcpWithDigest.refused).toBe(true);
+
+      // 2. Wake the Goal Coordinator to call goal.card.cancel on its OWN Goal while the Task runs.
+      cancelCardNow = true;
+      const wakeReq = randomUUID();
+      ok(
+        await core.call(
+          'goal.card.create',
+          {
+            workspaceId,
+            threadId: goalThreadId,
+            goalId,
+            description: 'Trigger coordinator wake',
+            priority: 2,
+            requestId: wakeReq,
+          },
+          owner.session,
+          wakeReq
+        )
+      );
+
+      await expect
+        .poll(async () => {
+          const latest = await goal.read();
+          const card = latest.cards.find((c: { cardId: string }) => c.cardId === targetCardId);
+          return Boolean(card?.stopping || card?.cancelled) && coordinatorCancelResult !== null;
+        }, patient)
+        .toBe(true);
+
+      expect(coordinatorCancelResult).toMatchObject({
+        affected: {
+          hasRunningDescendants: true,
+          cards: [expect.objectContaining({ cardId: targetCardId })],
+        },
+      });
+      // Release the worker cleanly before teardown.
+      await runningWorker.finish().catch(() => {});
+    } finally {
+      await closeAgents();
+    }
   }, 120_000);
 });
