@@ -462,7 +462,7 @@ export function createWorkerTools(
         )
       );
       if (current !== policyRevision || signal.aborted || decision.result !== 'allow')
-        return { recorded: true, refusal: refused, policyRevision };
+        return { recorded: true, refusal: refused, policyRevision: current };
       return { recorded: true, refusal: null, policyRevision };
     } catch {
       return { recorded: false, refusal: refused, policyRevision };
@@ -651,14 +651,13 @@ export function createWorkerTools(
     const check = async (): Promise<RunnableCall> => {
       const admitted = await admit();
       if (admitted.refusal) return admitted;
-      const { policyRevision, worker, needsApproval } = admitted;
       try {
         const tool = await server.find(toolName, use);
+        const again = await admit();
+        if (again.refusal) return again;
         if (!tool) {
-          const again = await admit();
-          if (again.refusal) return again;
           return {
-            policyRevision,
+            policyRevision: again.policyRevision,
             refusal: approval
               ? leftSupply()
               : ended('denied', 'tool_unavailable', 'This Tool is not available now.'),
@@ -666,17 +665,18 @@ export function createWorkerTools(
           };
         }
         return {
-          policyRevision,
-          worker,
-          needsApproval,
-          call: tool.check(worker, input),
+          policyRevision: again.policyRevision,
+          worker: again.worker,
+          needsApproval: again.needsApproval,
+          call: tool.check(again.worker, input),
           schemaSnapshotId: tool.schemaSnapshotId,
         };
       } catch (error) {
+        const again = await admit();
         return {
-          policyRevision,
-          refusal: endFor(error),
-          decided: isDecisionRefusal(error),
+          policyRevision: again.policyRevision,
+          refusal: again.refusal ?? endFor(error),
+          decided: again.refusal ? again.decided : isDecisionRefusal(error),
         };
       }
     };
@@ -762,7 +762,7 @@ export function createWorkerTools(
       gateRecorded = gate.recorded;
       gateRevision = gate.policyRevision;
       if (gate.refusal)
-        first = { policyRevision: first.policyRevision, refusal: gate.refusal, decided: true };
+        first = { policyRevision: gate.policyRevision, refusal: gate.refusal, decided: true };
     }
     const waitsForPerson = !first.refusal && first.needsApproval;
     const startDecision = approval
@@ -839,7 +839,7 @@ export function createWorkerTools(
             if (approval)
               await storeLater(
                 decisionOf(
-                  { policyRevision: now.policyRevision, refusal: gate.refusal, decided: true },
+                  { policyRevision: gate.policyRevision, refusal: gate.refusal, decided: true },
                   approval,
                   false
                 )
@@ -847,7 +847,7 @@ export function createWorkerTools(
             else if (recordsTeamDecision && startDecision?.result === 'allow')
               await storeLater(
                 decidedOf(
-                  { policyRevision: now.policyRevision, refusal: gate.refusal, decided: true },
+                  { policyRevision: gate.policyRevision, refusal: gate.refusal, decided: true },
                   false
                 )
               );

@@ -931,6 +931,95 @@ it('mediation.md: a required gate that an administrator saved stops the Worker T
   await stopCores();
 });
 
+it('records the Policy revision that refused a gate saved while the Tool list was read', async () => {
+  const changing = await running();
+  const { administrator, owner, workspaceId } = seed.team;
+  const scope = {
+    subjects: [{ kind: 'human' as const, id: owner.userId }],
+    actions: ['tool.use'],
+    resources: [{ kind: 'mcp-tool' as const, workspaceId, serverId: SERVER, toolName: 'echo' }],
+  };
+  whenListing = async () => {
+    whenListing = undefined;
+    const proposal = await proposePolicy(changing.core, provider, administrator, (document) => ({
+      ...document,
+      statements: [
+        ...document.statements,
+        {
+          id: 'required-echo-gate',
+          kind: 'binding',
+          state: 'active',
+          operation: 'mcp.call-tool',
+          stage: 'decide',
+          mode: 'gate',
+          participant: {
+            kind: 'deterministic',
+            id: 'required-echo-gate',
+            version: policyDigest({ gate: 'required-echo-gate' }),
+          },
+          author: { kind: 'human', id: administrator.userId },
+          authority: { kind: 'human', userId: administrator.userId },
+          authoredAt: '2026-12-22T00:00:00.000Z',
+          scope,
+          inputDisclosure: scope,
+          order: 0,
+          timeoutMs: 1_000,
+          failure: 'error',
+          circuit: { failures: 2, recoveryAfterMs: 1_000 },
+          lifetime: {
+            anchor: {
+              owner: { kind: 'workspace', workspaceId },
+              kind: 'workspace',
+              id: workspaceId,
+            },
+          },
+        },
+      ],
+    }));
+    ok(
+      await changing.core.call(
+        'administration.configuration-apply',
+        proposal,
+        administrator.session
+      )
+    );
+  };
+  received.length = 0;
+  expect(await call(changing.worker, 'gated-later', 'gate-during-list')).toMatchObject({
+    isError: true,
+  });
+  whenListing = undefined;
+  expect(received).toEqual([]);
+  const { capabilityCalls } = ok(
+    await changing.core.call('usage.read', { workspaceId }, owner.session)
+  );
+  const gated = capabilityCalls.find(
+    ({ operation }: { operation: string }) => operation === 'tools/call'
+  );
+  const { permissionDecisions } = ok(
+    await changing.core.call('permission.workspace-list', { workspaceId }, owner.session)
+  );
+  const rows = permissionDecisions.filter(
+    (decision: { action: string; contextSummary: { capabilityCallId?: string } | null }) =>
+      decision.action === 'tool.use' && decision.contextSummary?.capabilityCallId === gated.id
+  );
+  const allowed = rows.filter(({ result }: { result: string }) => result === 'allow');
+  const deciding = rows.find(
+    ({ enforcementPoint }: { enforcementPoint: string }) =>
+      enforcementPoint === 'mcp.call-tool@decide'
+  );
+  const later = rows.find(
+    ({ result, enforcementPoint }: { result: string; enforcementPoint: string }) =>
+      result === 'deny' && enforcementPoint === 'worker.tool-call'
+  );
+  expect(allowed).toHaveLength(1);
+  expect(deciding?.policySnapshotId).toEqual(expect.any(String));
+  expect(deciding?.policySnapshotId).not.toBe('unknown');
+  expect(later?.policySnapshotId).toBe(deciding?.policySnapshotId);
+  expect(later?.policySnapshotId).not.toBe(allowed[0]?.policySnapshotId);
+  await stopCores();
+});
+
 it('stops a running Worker from using a server that an administrator changed', async () => {
   const { core, worker } = await running();
   received.length = 0;
