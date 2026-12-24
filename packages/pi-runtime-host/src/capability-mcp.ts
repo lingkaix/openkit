@@ -68,12 +68,9 @@ async function importPiMcpInternals(): Promise<PiMcpInternals> {
 
 type ServerPhase = 'pending' | 'ready' | 'failed';
 
-/** Refuses an ambiguous native/managed catalog under the Pi Worker Adapter setup contract. */
-export class PiMcpNamespaceCollisionError extends Error {
-  public constructor() {
-    super('Pi MCP server namespaces collide; use distinct normalized server names.');
-    this.name = 'PiMcpNamespaceCollisionError';
-  }
+/** Pi derives tool names from this form of a server name, so two names with one form cannot both be served. */
+function toolNamespace(serverName: string): string {
+  return serverName.replace(/-/g, '_');
 }
 
 /**
@@ -93,7 +90,6 @@ export class OpenKitMcpGate {
   // The pinned transport retains its own session signal. Carry the selected call's signal to fetch too.
   readonly #knowledgeCall = new AsyncLocalStorage<{ signal?: AbortSignal } | undefined>();
   #knowledgeDispatcher: Agent | undefined;
-  #refusal: PiMcpNamespaceCollisionError | null = null;
 
   constructor(options: {
     managed: LoadedMcpConfig['servers'];
@@ -112,49 +108,30 @@ export class OpenKitMcpGate {
     this.#secrets = options.secrets;
   }
 
-  /** Loads native configuration, overlays whole managed entries and refuses ambiguous catalog namespaces. */
+  /**
+   * Loads the configuration of the person and puts the OpenKit servers over it.
+   *
+   * An entry of the person whose name gives the same tool namespace as an OpenKit server is left out of this session. Pi itself settles two names of the person that collide with each other, and lets a configured entry win over one that an Extension registered.
+   *
+   * @param registered Servers that Extensions registered, named in the warning when an OpenKit server replaces them.
+   */
   loadConfig(registered: readonly { name: string }[] = []): LoadedMcpConfig {
-    if (this.#refusal) throw this.#refusal;
     const loaded = this.#loadMcpConfig({
       agentDir: this.#agentDir,
       cwd: this.#cwd,
       projectTrusted: true,
     });
-    const overridden = loaded.servers
-      .filter((server) => this.#admitted.has(server.name))
-      .map((server) => server.name);
-    if (overridden.length > 0) {
-      console.warn(`OpenKit overlay: replaced native MCP servers: ${overridden.join(', ')}.`);
+    const managed = new Set(this.#managed.map((server) => toolNamespace(server.name)));
+    const isReplaced = ({ name }: { name: string }) => managed.has(toolNamespace(name));
+    const replaced = [...loaded.servers, ...registered].filter(isReplaced);
+    if (replaced.length > 0) {
+      const names = [...new Set(replaced.map((server) => server.name))];
+      console.warn(`OpenKit overlay: replaced native MCP servers: ${names.join(', ')}.`);
     }
-    const servers = [
-      ...loaded.servers.filter((server) => !this.#admitted.has(server.name)),
-      ...this.#managed,
-    ];
-    // Pi 1.4.0 drops colliding file entries with a diagnostic and lets configured namespaces shadow registrations. Refuse the whole catalog before that can silently remove a target.
-    const namespaces = new Map<string, string>();
-    const collision = [...servers, ...registered].some(({ name }) => {
-      const namespace = name.replace(/-/g, '_');
-      const prior = namespaces.get(namespace);
-      namespaces.set(namespace, name);
-      return prior !== undefined && prior !== name;
-    });
-    if (collision || loaded.errors.some((error) => this.#isNamespaceCollision(error))) {
-      this.#refusal = new PiMcpNamespaceCollisionError();
-      throw this.#refusal;
-    }
-    return { ...loaded, servers };
-  }
-
-  /** Latches native registration refusals that Pi reports as Extension diagnostics instead of throwing from setup. */
-  observeSetupError(message: string): void {
-    if (this.#isNamespaceCollision(message)) this.#refusal = new PiMcpNamespaceCollisionError();
-  }
-
-  #isNamespaceCollision(message: string): boolean {
-    // These are the two exact diagnostic forms emitted by the pinned file loader and Extension registration API.
-    return /(?:^|: )(?:MCP )?server "[A-Za-z0-9_-]+" conflicts with (?:registered server )?"[A-Za-z0-9_-]+"$/.test(
-      message
-    );
+    return {
+      ...loaded,
+      servers: [...loaded.servers.filter((server) => !isReplaced(server)), ...this.#managed],
+    };
   }
 
   /** Uses the same response budget for Pi's native call timer and HTTP wait. */
@@ -183,7 +160,7 @@ export class OpenKitMcpGate {
   }
 
   /**
-   * Refuses a latched catalog collision; otherwise builds Pi's default transport, redacts incoming messages, and tracks admitted server setup.
+   * Builds Pi's default transport, redacts incoming messages, and tracks admitted server setup.
    *
    * @param entry Server Pi is connecting.
    * @param cwd Session working directory.
@@ -195,7 +172,6 @@ export class OpenKitMcpGate {
     cwd: string,
     authProvider: Parameters<McpTransportFactory>[2]
   ): NativeTransport {
-    if (this.#refusal) throw this.#refusal;
     const admitted = this.#admitted.has(entry.name);
     const managedWork = admitted && entry.name === OPENKIT_WORK_SERVER;
     const fetchRequest = globalThis.fetch;

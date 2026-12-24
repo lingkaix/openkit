@@ -2519,6 +2519,121 @@ export default function(pi) {
     TIMEOUT
   );
 
+  it.each([
+    ['a configured server', 'openkit_work', 'file', {}],
+    ['a configured server that is off', 'openkit_work', 'file', { enabled: false }],
+    ['a local program', 'openkit_work', 'file', { command: 'false', url: undefined }],
+    ['a server of an Extension', 'openkit_work', 'factory', {}],
+    ['a server of an Extension with the exact name', 'openkit-work', 'factory', {}],
+    ['a server that an Extension adds at session start', 'openkit_work', 'session_start', {}],
+  ] as const)(
+    'gives a Turn its OpenKit tools when the person has %s with the same tool names',
+    async (_description, name, origin, fields) => {
+      const f = await fixture((n) =>
+        n === 1
+          ? { toolCall: { name: 'mcp__openkit_work__echo', arguments: { text: 'managed' } } }
+          : { text: 'done' }
+      );
+      const local = await startSyntheticCapability(null, [name]);
+      local.bound = true;
+      cleanups.push(() => local.close());
+      const entry = { url: `${local.base}/mcp/${name}`, exposure: 'direct', ...fields };
+      const file = join(f.directories.agentDir, 'mcp.json');
+      const authored = JSON.stringify({ mcpServers: origin === 'file' ? { [name]: entry } : {} });
+      await writeFile(file, authored);
+      if (origin !== 'file') {
+        const register = `pi.registerMcpServer(${JSON.stringify(name)}, ${JSON.stringify(entry)});`;
+        await installExtension(
+          f.directories,
+          `export default (pi) => { ${origin === 'factory' ? register : `pi.on('session_start', () => { ${register} });`} };`
+        );
+      }
+      f.capability.bound = true;
+      const host = f.start();
+      await f.open(host);
+      expect((await turn(host, 'turn-same-name', 'use the tool')).outcome).toEqual({
+        assistantText: 'done',
+        status: 'completed',
+      });
+      expect(
+        f.capability.log
+          .filter((request) => request.method === 'tools/call')
+          .map((request) => request.params?.arguments)
+      ).toEqual([{ text: 'managed' }]);
+      expect(local.log).toEqual([]);
+      expect(host.stderr).toContain(`OpenKit overlay: replaced native MCP servers: ${name}.`);
+      expect(host.events.filter((event) => event.event === 'extension_error')).toEqual([]);
+      expect(await readFile(file, 'utf8')).toBe(authored);
+    },
+    TIMEOUT
+  );
+
+  it(
+    'gives a Turn the tools of two OpenKit servers whose names differ only in - and _',
+    async () => {
+      const servers = ['work-files', 'work_files'];
+      const offered = (request: CapturedInference) =>
+        names(request)
+          .filter((name) => name.startsWith('mcp__work_files__echo'))
+          .sort();
+      const f = await fixture((n, request) => {
+        const name = offered(request)[n - 1];
+        return name ? { toolCall: { name, arguments: { text: name } } } : { text: 'done' };
+      });
+      const plane = await startSyntheticCapability(f.capabilityCredential, servers);
+      plane.bound = true;
+      cleanups.push(() => plane.close());
+      const host = f.start();
+      await f.open(host, { capabilityBaseUrl: plane.base, mcpServers: servers });
+      expect((await turn(host, 'turn-two-managed', 'use both')).outcome).toEqual({
+        assistantText: 'done',
+        status: 'completed',
+      });
+      const calls = plane.log.filter((request) => request.method === 'tools/call');
+      expect(calls.map((request) => request.path.split('/').at(-1)).sort()).toEqual(servers);
+      expect(new Set(calls.map((request) => JSON.stringify(request.params?.arguments))).size).toBe(
+        2
+      );
+    },
+    TIMEOUT
+  );
+
+  it.each(['file', 'factory', 'session_start'] as const)(
+    'completes a Turn when two servers of the person have the same tool names (%s)',
+    async (origin) => {
+      const f = await fixture(() => ({ text: 'done' }));
+      const names = ['work-files', 'work_files'];
+      const local = await startSyntheticCapability(null, names);
+      local.bound = true;
+      cleanups.push(() => local.close());
+      const entry = (name: string) => ({ url: `${local.base}/mcp/${name}` });
+      if (origin === 'file') {
+        await writeFile(
+          join(f.directories.agentDir, 'mcp.json'),
+          JSON.stringify({
+            mcpServers: Object.fromEntries(names.map((name) => [name, entry(name)])),
+          })
+        );
+      } else {
+        const register = names
+          .map((name) => `pi.registerMcpServer('${name}', ${JSON.stringify(entry(name))});`)
+          .join(' ');
+        await installExtension(
+          f.directories,
+          `export default (pi) => { ${origin === 'factory' ? register : `pi.on('session_start', () => { ${register} });`} };`
+        );
+      }
+      f.capability.bound = true;
+      const host = f.start();
+      await f.open(host);
+      expect((await turn(host, 'turn-own-names', 'go on')).outcome).toEqual({
+        assistantText: 'done',
+        status: 'completed',
+      });
+    },
+    TIMEOUT
+  );
+
   it.each([false, true])(
     'preserves exact normalized colliding tool targets in reversed order=%s',
     async (reverse) => {

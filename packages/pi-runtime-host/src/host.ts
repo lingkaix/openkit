@@ -697,18 +697,13 @@ export class PiRuntimeHost {
     checkpoint();
     const base = request.capabilityBaseUrl.replace(/\/+$/, '');
     const authorization = `Bearer ${request.capabilityCredential}`;
-    const managedServers = request.mcpServers.map((id) => ({
-      authorization,
-      id,
-      url: `${base}/mcp/${encodeURIComponent(id)}`,
-    }));
     const gate = new OpenKitMcpGate({
-      managed: managedServers.map((server) => ({
-        name: server.id,
+      managed: request.mcpServers.map((id) => ({
+        name: id,
         config: {
           exposure: 'direct' as const,
-          headers: { Authorization: server.authorization },
-          url: server.url,
+          headers: { Authorization: authorization },
+          url: `${base}/mcp/${encodeURIComponent(id)}`,
         },
         scope: 'extension' as const,
         source: 'OpenKit',
@@ -723,7 +718,7 @@ export class PiRuntimeHost {
     // current Turn on each hook invocation and never retains this first Turn's state. The MCP
     // factories are applied after native resources; authored exclusions cannot remove them.
     const extensionFactories = [
-      hostControl(managedServers, () => {
+      hostControl(() => {
         const current = this.#turn;
         return current === null || cancelled(current) || this.#state !== 'active';
       }),
@@ -843,7 +838,6 @@ export class PiRuntimeHost {
         };
       },
     });
-    gate.loadConfig();
     await resourceLoader.reload();
     checkpoint();
     const protectedProvider = binding.runtime.getRegisteredProviderConfig(PI_PROVIDER_ALIAS);
@@ -886,19 +880,16 @@ export class PiRuntimeHost {
       throw new Error('Host-supplied native MCP or search factory is unavailable.');
     }
     const recordExtensionError = (message: string): void => {
-      gate.observeSetupError(message);
       this.#io.send({ event: 'extension_error', message });
     };
     for (const error of extensionsResult.errors) {
       recordExtensionError(`${error.path}: ${error.error}`);
     }
-    gate.loadConfig(extensionsResult.runtime.mcpServers.list());
     await session.bindExtensions({
       onError: (error) =>
         recordExtensionError(`${error.extensionPath} ${error.event}: ${error.error}`),
       uiContext: this.#headlessUi(session.extensionRunner.getUIContext()),
     });
-    gate.loadConfig(extensionsResult.runtime.mcpServers.list());
     // session_start may change a protected binding; the managed layer is seated last.
     // Later Extension execution remains outside supported setup supply.
     for (const extension of extensionsResult.extensions) {
@@ -1142,21 +1133,10 @@ const OPENKIT_MCP_CONNECT_TIMEOUT_MS = 15_000;
  * active. These checks stop new work; they do not prove rollback of an already-dispatched
  * external effect.
  *
- * @param servers OpenKit servers to register before `session_start`.
  * @param isFenced Reads, at each invocation, whether native work must not proceed.
  */
-function hostControl(
-  servers: readonly { authorization: string; id: string; url: string }[],
-  isFenced: () => boolean
-): ExtensionFactory {
+function hostControl(isFenced: () => boolean): ExtensionFactory {
   return (pi) => {
-    for (const server of servers) {
-      pi.registerMcpServer(server.id, {
-        exposure: 'direct',
-        headers: { Authorization: server.authorization },
-        url: server.url,
-      });
-    }
     pi.on('session_before_compact', () => (isFenced() ? { cancel: true } : undefined));
     pi.on('agent_start', (_event, ctx) => {
       if (isFenced()) ctx.abort();
