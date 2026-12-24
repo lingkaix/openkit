@@ -449,12 +449,10 @@ function nativeOutcome({ status }: BrokerWorkerFinalStatus): LifecycleOutcome {
 }
 
 /** Refuses a Turn whose Thread still holds what an earlier Worker left. */
-const threadHeld = () =>
-  new OperationError(
-    'recovery_required',
-    'The Worker of an earlier Turn of this Thread did not end yet. Try again when it ended.',
-    409
-  );
+const threadHeld = {
+  code: 'recovery_required',
+  message: 'The Worker of an earlier Turn of this Thread did not end yet. Try again when it ended.',
+} as const;
 
 /** Creates the off-Main Worker Turn execution runner and `TurnExecution` seam. */
 export function createWorkerTurnRunner(deps: {
@@ -537,7 +535,7 @@ export function createWorkerTurnRunner(deps: {
   async function claimFreeThread(
     { threadId, turnId }: AdmittedTurn,
     claim: (othersWaiting: number) => Promise<WorkerTurnClaimResult>
-  ): Promise<Exclude<WorkerTurnClaimResult, { readonly status: 'thread-held' }>> {
+  ): Promise<WorkerTurnClaimResult> {
     const deadline = deadlineFromTimeoutMs(THREAD_RELEASE_MS);
     const othersWaiting = waitingTurns();
     turnsBeforeClaim += 1;
@@ -550,13 +548,33 @@ export function createWorkerTurnRunner(deps: {
           await Promise.race([Promise.all(before), delay(remainingTimeMs(deadline), shutdown)]);
         const claimed = await claim(othersWaiting);
         if (claimed.status !== 'thread-held') return claimed;
-        if (!hosts.readCurrentReadiness() || remainingTimeMs(deadline) <= 0) throw threadHeld();
+        if (!hosts.readCurrentReadiness() || remainingTimeMs(deadline) <= 0) return claimed;
         void triggerReconcileUnreleasedSandboxes();
         await delay(SLOT_POLL_INTERVAL_MS, shutdown);
       }
     } finally {
       turnsBeforeClaim -= 1;
     }
+  }
+
+  /**
+   * Ends a Turn that found its Thread held, and gives the refusal. Nobody comes back to such a Turn, and
+   * a Turn that stays open would hold the Thread for everybody.
+   */
+  async function endHeldTurn(turn: AdmittedTurn, requestId: string): Promise<OperationError> {
+    const { code, message } = threadHeld;
+    await updateWorkerAttemptOffMain(
+      dataRoot,
+      { kind: 'close-cancelled-queued', ...turn, terminalCause: code },
+      shutdown
+    );
+    await safeEndTurn(turn.workspaceId, turn.turnId, {
+      outcome: 'failed',
+      completedAt: new Date().toISOString(),
+      error: { code, message },
+      requestId,
+    });
+    return new OperationError(code, message, 409);
   }
 
   /** The Sandbox of each job, from before it exists; recovery must not stop one that is still starting. */
@@ -3490,6 +3508,9 @@ export function createWorkerTurnRunner(deps: {
           shutdown
         )
       );
+      if (claim.status === 'thread-held') {
+        throw await endHeldTurn(turn, start.requestId);
+      }
       if (claim.status === 'too-many-wait') {
         // Requests that came together all found room. The Turn of this one ends, so that nothing runs later.
         const { code, message } = TOO_MANY_WAIT;
@@ -3665,39 +3686,40 @@ export function createWorkerTurnRunner(deps: {
       text: occurrence.snapshot.prompt,
       outcomesDigest: null,
     };
-    turnsBeingAdmitted += 1;
-    const claim = await claimWorkerTurnOffMain(
-      dataRoot,
-      {
-        queueEntryId: reservation.queueEntryId,
-        backendId: reservation.backendId,
-        requestId: occurrence.requestId,
-        workspaceId,
-        threadId,
-        turnId,
-        inputId: reservation.inputRef.inputId,
-        inputDigest: occurrence.inputDigest,
-        triggerActor: occurrence.snapshot.actor,
-        requestedAgentId: reservation.requestedAgentId,
-        profileRef: reservation.profileRef,
-        modelId: reservation.modelId,
-        reasoningEffort: reservation.reasoningEffort,
-        workerStorageChoice: reservation.workerStorageChoice ?? {
-          kind: 'fresh',
-          goalId: null,
-          taskId: null,
+    const turn = { workspaceId, threadId, turnId };
+    const claim = await claimFreeThread(turn, () =>
+      claimWorkerTurnOffMain(
+        dataRoot,
+        {
+          queueEntryId: reservation.queueEntryId,
+          backendId: reservation.backendId,
+          requestId: occurrence.requestId,
+          workspaceId,
+          threadId,
+          turnId,
+          inputId: reservation.inputRef.inputId,
+          inputDigest: occurrence.inputDigest,
+          triggerActor: occurrence.snapshot.actor,
+          requestedAgentId: reservation.requestedAgentId,
+          profileRef: reservation.profileRef,
+          modelId: reservation.modelId,
+          reasoningEffort: reservation.reasoningEffort,
+          workerStorageChoice: reservation.workerStorageChoice ?? {
+            kind: 'fresh',
+            goalId: null,
+            taskId: null,
+          },
+          credentialRef: null,
+          workspaceRoots: reservation.workspaceRoots,
+          serverAdminTokenId: null,
+          // It has waited since its reservation, which counted it.
+          othersWaiting: null,
         },
-        credentialRef: null,
-        workspaceRoots: reservation.workspaceRoots,
-        serverAdminTokenId: null,
-        // It has waited since its reservation, which counted it.
-        othersWaiting: null,
-      },
-      shutdown
-    ).finally(() => {
-      turnsBeingAdmitted -= 1;
-    });
-    if (claim.status === 'thread-held' || claim.status === 'too-many-wait') throw threadHeld();
+        shutdown
+      )
+    );
+    if (claim.status === 'thread-held' || claim.status === 'too-many-wait')
+      throw await endHeldTurn(turn, occurrence.requestId);
     if (claim.status === 'already-owned') {
       // Across restart before the Host connects, reattach the exact proved unsubmitted attempt
       // (open + not_accepted) once; preserve exclusion for any accepted, unknown, or closing attempt (9f9083994 A1).
@@ -3706,7 +3728,7 @@ export function createWorkerTurnRunner(deps: {
       }
     }
     queue.push({
-      turn: { workspaceId, threadId, turnId },
+      turn,
       start: {
         requestId: occurrence.requestId,
         modelId: reservation.modelId,

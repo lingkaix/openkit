@@ -873,25 +873,23 @@ export function createExecutionModule(
             }
           },
         });
-        for (const result of results) {
-          if (result.status === 'accepted') {
+        // One of them can wait until its Thread is free. The others do not wait for that.
+        await Promise.all(
+          results.map(async (result) => {
+            if (result.status !== 'accepted') return;
+            const { occurrence, turn } = result;
+            const { workspaceId, queueEntryId } = occurrence;
+            const { threadId } = occurrence.snapshot;
             await turnRunner
-              .beginAutomationTurn({
-                workspaceId: result.occurrence.workspaceId,
-                threadId: result.occurrence.snapshot.threadId,
-                turnId: result.turn.id,
-                queueEntryId: result.occurrence.queueEntryId,
-              })
+              .beginAutomationTurn({ workspaceId, threadId, turnId: turn.id, queueEntryId })
               .catch((error) => {
-                if (!shutdown.aborted) {
+                if (!shutdown.aborted)
                   logRedactedErrorCause('automation_dispatch_error', error, {
-                    workspaceId: result.occurrence.workspaceId,
-                    turnId: result.turn.id,
+                    ...{ workspaceId, turnId: turn.id },
                   });
-                }
               });
-          }
-        }
+          })
+        );
       } catch (error) {
         if (!shutdown.aborted) {
           logRedactedErrorCause('automation_scan_tick_error', error, {});
