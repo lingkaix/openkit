@@ -4,7 +4,14 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  runningCore,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -39,6 +46,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
+  core = await runningCore(core);
   workspaceId = ok(await core.call('workspace.create', { name: 'Old' }, team.owner.session)).id;
   threadId = ok(await call('thread.create', { name: 'Talk', visibility: 'private' })).id;
   ok((await say(QUESTION, ANSWER)).response);

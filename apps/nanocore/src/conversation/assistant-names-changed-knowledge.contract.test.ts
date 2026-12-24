@@ -311,9 +311,13 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
       { items: expect.arrayContaining([expect.objectContaining(answer)]) },
       { items: expect.arrayContaining([expect.objectContaining(answer)]) },
     ]);
-    // Each later run is told, and what was published stays where it is.
+    // Each later run is told, also about the answer of the run that read the first one again. What was
+    // published stays where it is.
     const later = await say('Go on.', 'Done.');
-    expect(toldOf(later.seen).answers).toHaveLength(1);
+    expect(toldOf(later.seen).answers).toMatchObject([
+      { answerBeginsWith: 'I look again.', pages: [changed] },
+      { answerBeginsWith: ANSWER, pages: [changed] },
+    ]);
     expect(await publishedWith(MARKER)).toHaveLength(1);
   });
 });

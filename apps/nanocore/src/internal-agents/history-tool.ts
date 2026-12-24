@@ -396,9 +396,7 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     tool,
     mayStillUse: async (signal) =>
       used.size === 0 ||
-      (await readAs(
-        async (history) => (await openItems(history, [...used])).size === used.size,
-        signal
-      )),
+      (await readAs(async (history) => (await openItems(history, [...used])).size, signal)) ===
+        used.size,
   };
 }
