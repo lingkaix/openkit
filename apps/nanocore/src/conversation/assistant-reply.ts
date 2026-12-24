@@ -16,10 +16,8 @@ import { createAssistantTools } from '../internal-agents/assistant-tools.js';
 import type { AssistantRun, AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import { createHistoryReader } from '../internal-agents/history-tool.js';
-import {
-  internalContextDigest,
-  internalContextSourceUnavailable,
-} from '../internal-agents/rolling-context.js';
+import { InternalAgentProviderError } from '../internal-agents/internal-agent-loop.js';
+import { internalContextDigest } from '../internal-agents/rolling-context.js';
 import { createSkillReadTool } from '../internal-agents/skill-tool.js';
 import { assertTurnRetrievalTracesCurrent } from '../knowledge/knowledge-retrieval.js';
 import { admitRequest, workspaceAuthority } from '../operation-admission.js';
@@ -158,9 +156,13 @@ export function createAssistantReplies(
           );
           return internalContextDigest({ version: 1, entries: traces });
         } catch (error) {
-          if (error instanceof OperationError)
-            throw internalContextSourceUnavailable('assertKnowledgeRetrievalTraceReadable');
-          throw internalContextSourceUnavailable('readTurnRetrievalTraces');
+          throw new InternalAgentProviderError(
+            'internal_agent_context_source_unavailable',
+            error instanceof OperationError
+              ? 'Required internal context source verification failed: assertKnowledgeRetrievalTraceReadable.'
+              : 'Required internal context source verification failed: readTurnRetrievalTraces.',
+            { cause: error }
+          );
         }
       },
       refusalOf: (error) =>
