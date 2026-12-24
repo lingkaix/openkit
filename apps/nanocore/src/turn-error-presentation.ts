@@ -35,6 +35,7 @@ export const TURN_ERROR_CODE_CLASSES: Readonly<Record<string, ErrorClass>> = Obj
   worker_image_unavailable: 'system',
   worker_storage_unavailable: 'system',
   worker_package_snapshot_failed: 'system',
+  worker_host_lost: 'system',
   worker_host_restarted: 'system',
   core_restarted_before_launch: 'system',
   sandbox_create_mismatch: 'system',

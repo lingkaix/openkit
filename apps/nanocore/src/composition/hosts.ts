@@ -65,6 +65,8 @@ export interface HostsCoreModule extends CoreModule {
   readonly nativeStorage: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
   readonly objectExchange: NanoHostObjectExchange;
   readonly readCurrentReadiness: () => NanoHostLiveReadiness | null;
+  /** How this Epoch of the Host ended, or null while it can still carry work or come back. */
+  readonly readEpochEnd: (targetId: string, physicalEpoch: string) => 'replaced' | 'lost' | null;
   readonly renewHostLease: (targetId: string, physicalEpoch: string) => void;
   readonly readNanoHostTargetAsync: (
     targetId: string,
@@ -506,6 +508,12 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     nativeStorage,
     objectExchange,
     readCurrentReadiness: () => readinessController?.readCurrentReadiness() ?? null,
+    readEpochEnd: (targetId, physicalEpoch) => {
+      const lease = readinessController?.readHostLease(targetId);
+      if (!lease) return null;
+      if (lease.physicalEpoch !== physicalEpoch) return 'replaced';
+      return lease.loss.aborted ? 'lost' : null;
+    },
     renewHostLease: (targetId, physicalEpoch) => {
       readinessController?.renewHostLease(targetId, physicalEpoch);
     },
@@ -552,7 +560,8 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       if (!nanoHostConfig || !readinessController) return;
       try {
         const target = await readNanoHostRuntimeTargetOffMain(dataRoot, nanoHostConfig.identityId);
-        if (target?.ready && target.physicalEpoch) {
+        // A Host that was not ready when Core ended keeps its Epoch, and its time runs from now.
+        if (target?.physicalEpoch) {
           readinessController.armBootLease({
             targetId: target.targetId,
             deploymentId: target.deploymentId,

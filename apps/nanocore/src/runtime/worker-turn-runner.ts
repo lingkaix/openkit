@@ -203,6 +203,7 @@ function createDeferred<T>(): {
 const DEFAULT_SUPPORTED_FEATURES = ['turn.steer'] as const;
 const SLOT_POLL_INTERVAL_MS = 100;
 const HOST_WATCH_INTERVAL_MS = 1_000;
+const HOST_END_TEXT = { replaced: 'The Host restarted', lost: 'The Host was lost' } as const;
 const RECONCILE_RETRY_MS = 200;
 const SESSION_CLOSE_TIMEOUT_MS = 3_000;
 /** A Harness asks for its next command every 250 ms, and then has to end its Worker. */
@@ -2097,7 +2098,7 @@ export function createWorkerTurnRunner(deps: {
     let turnStartAcknowledged = false;
     let finalStatusAccepted = false;
     let timedOutByBudget = false;
-    let isHostReplaced = false;
+    let hostEnd: ReturnType<HostsCoreModule['readEpochEnd']> = null;
     let cleanupNeedsReconcile = false;
     let runWaitController: AbortController | null = null;
     let endRunWithCore: (() => void) | null = null;
@@ -2144,13 +2145,11 @@ export function createWorkerTurnRunner(deps: {
       isConversationKept = true;
     };
 
-    // The Sandbox ends with the process of its Host, so nobody waits for its Worker any longer.
+    // The Sandbox ends with the Epoch of its Host, so nobody waits for its Worker any longer.
     const hostWatch = setInterval(() => {
-      const readiness = hosts.readCurrentReadiness();
-      if (readiness?.targetId !== slot.targetId || readiness.physicalEpoch === slot.physicalEpoch)
-        return;
+      hostEnd = hosts.readEpochEnd(slot.targetId, slot.physicalEpoch);
+      if (!hostEnd) return;
       clearInterval(hostWatch);
-      isHostReplaced = true;
       placementController.abort();
       runWaitController?.abort();
     }, HOST_WATCH_INTERVAL_MS);
@@ -2182,8 +2181,8 @@ export function createWorkerTurnRunner(deps: {
               code: 'workspace_collection_failed',
               message: shutdown.aborted
                 ? 'Core stopped before it stored the files of the Worker. They stay in the directory of the Thread, and Core gets them after its start.'
-                : isHostReplaced
-                  ? 'The Host restarted before it sent the files of the Worker. They stay in the directory of the Thread.'
+                : hostEnd
+                  ? `${HOST_END_TEXT[hostEnd]} before it sent the files of the Worker. They stay in the directory of the Thread.`
                   : 'Workspace collection exceeded the Turn budget. The changes are not in the Workspace yet. Core tries it again, and otherwise the next Task of the Thread brings them.',
             }
           : {
@@ -3129,10 +3128,10 @@ export function createWorkerTurnRunner(deps: {
         // has an unknown execution result: report interrupted, mark attempt unknown, and NEVER
         // claim Workspace cleanup without verified collection (A2).
         finalOutcome = 'interrupted';
-        finalError = isHostReplaced
+        finalError = hostEnd
           ? {
               code: 'worker_outcome_unknown',
-              message: 'The Host restarted while the Worker was running; its outcome is unknown.',
+              message: `${HOST_END_TEXT[hostEnd]} while the Worker was running; its outcome is unknown.`,
             }
           : timedOutByBudget
             ? {
@@ -3171,11 +3170,11 @@ export function createWorkerTurnRunner(deps: {
       } else if (error instanceof OperationError && error.code === 'turn_interrupted') {
         finalOutcome = 'interrupted';
         finalError = { code: 'turn_interrupted', message: error.message };
-      } else if (isHostReplaced) {
+      } else if (hostEnd) {
         finalOutcome = 'failed';
         finalError = {
-          code: 'worker_host_restarted',
-          message: 'The Host restarted before the Worker started. Send the request again.',
+          code: hostEnd === 'lost' ? 'worker_host_lost' : 'worker_host_restarted',
+          message: `${HOST_END_TEXT[hostEnd]} before the Worker started. Send the request again.`,
         };
       } else if (timedOutByBudget) {
         finalOutcome = 'failed';
@@ -3227,7 +3226,7 @@ export function createWorkerTurnRunner(deps: {
     // and privateState='absent' while the Sandbox mount is still intact, perform read-only workspace.collect
     // BEFORE unmount (without file.export!). If uncontrollable or silent, proceed immediately to whole stop.
     let noFinalQuiescedCleanly = false;
-    if (turnStartDispatched && !finalStatusAccepted && !isHostReplaced) {
+    if (turnStartDispatched && !finalStatusAccepted && !hostEnd) {
       let interruptProvedStopped = Boolean(activeRunRecord?.interruptSent);
       let harnessResponsive = true;
       if (activeRunRecord && !activeRunRecord.interruptSent) {
@@ -3295,7 +3294,7 @@ export function createWorkerTurnRunner(deps: {
       (finalStatusAccepted || noFinalQuiescedCleanly) &&
       ((settledFiles as FilesSettlement | null)?.canCollectLater ?? true);
     // The next look at the unreleased Sandboxes also gives back the one of a Host process that is gone.
-    if (waitsForFiles || isHostReplaced) {
+    if (waitsForFiles || hostEnd) {
       cleanupNeedsReconcile = true;
       await updateWorkerAttemptOffMain(
         dataRoot,

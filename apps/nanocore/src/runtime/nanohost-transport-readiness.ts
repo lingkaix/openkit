@@ -99,14 +99,6 @@ export function registerNanoHostTransportReadinessRoute(input: {
   let hostLeaseTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
 
-  const sameHost = (
-    left: { readonly deploymentId: string; readonly targetId: string; readonly identityId: string },
-    right: { readonly deploymentId: string; readonly targetId: string; readonly identityId: string }
-  ): boolean =>
-    left.deploymentId === right.deploymentId &&
-    left.targetId === right.targetId &&
-    left.identityId === right.identityId;
-
   const scheduleHostLeaseTimer = (lease: HostLease, delayMs: number): void => {
     if (stopped) return;
     if (hostLeaseTimer) clearTimeout(hostLeaseTimer);
@@ -135,22 +127,13 @@ export function registerNanoHostTransportReadinessRoute(input: {
           retryAfterFailure();
           return;
         }
-        const retired = result.value;
-        if (
-          retired &&
-          sameHost(lease, retired) &&
-          !retired.ready &&
-          retired.physicalEpoch === null
-        ) {
-          if (
-            currentReadiness &&
-            currentReadiness.targetId === lease.targetId &&
-            currentReadiness.physicalEpoch === lease.physicalEpoch
-          ) {
-            currentReadiness = null;
-          }
-          lease.loss.abort();
+        // The Epoch of this lease is over when the store no longer names it, whoever ended it.
+        if (result.value?.physicalEpoch === lease.physicalEpoch) {
+          retryAfterFailure();
+          return;
         }
+        if (currentReadiness?.physicalEpoch === lease.physicalEpoch) currentReadiness = null;
+        lease.loss.abort();
       }, retryAfterFailure);
     }, delayMs);
     hostLeaseTimer.unref?.();
@@ -447,13 +430,10 @@ export function registerNanoHostTransportReadinessRoute(input: {
         }
       });
 
-      const targetRef = { targetId, deploymentId, identityId };
-      if (!hostLease || !sameHost(hostLease, targetRef) || hostLease.loss.signal.aborted) {
-        armHostLease(targetRef, physicalEpoch);
-      } else if (hostLease.physicalEpoch !== physicalEpoch) {
-        const previous = hostLease;
-        armHostLease(targetRef, physicalEpoch);
-        previous.loss.abort();
+      const previous = hostLease;
+      if (previous?.physicalEpoch !== physicalEpoch || previous.loss.signal.aborted) {
+        armHostLease({ targetId, deploymentId, identityId }, physicalEpoch);
+        previous?.loss.abort();
       }
       return c.body(null, 204);
     } catch (error) {
