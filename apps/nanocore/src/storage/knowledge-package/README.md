@@ -1,17 +1,24 @@
 # Knowledge Package Format
 
-This module owns the directory form of Knowledge package v1: a shared retained-v1 manifest, exact byte inventory, fresh private writer and integrity validator. The [file-storage owner](legacy:docs/specs/20261018-file_storage_and_knowledge_packages.md#knowledge-package-format) owns its meaning. This is separate from Workspace export V3 and deployment backup.
+A Knowledge package carries one Knowledge Base from a Workspace to another one. This directory holds its format: `format.ts` writes and checks the directory form, `archive.ts` packs it as an uncompressed tar file and receives one, and `markdown.ts` changes the links in a page. `../../knowledge/knowledge-package-service.ts` runs the export and the import. A package is not a backup and not an export of a Workspace.
 
-`format.ts` uses Protocol scope, Knowledge Base, digest and retained-format codecs. `schemaVersion: 1` is the sole version marker, and `format: openkit.knowledge-package` identifies the family. Each mount declaration belongs to the single manifest Knowledge Base; live mount records keep their owning base identity. Derivative entries and `derived/` payloads are deferred until a real exporter registers their semantics through `requiredFeatures`. Source pointers keep their canonical paths without a duplicate registry. `format.ts` keeps package admission and uses the internal Storage `verifyPrivateFileCopy` for already-admitted local regular files in 64 KiB chunks, preserving captured lengths, digests and stable file metadata. Manifest parsing is limited to 1 MiB. Caller-supplied positive safe-integer byte and entry limits include the manifest and directories; only the package root is excluded from the entry count.
+## Format
 
-`writeKnowledgePackageFormat({directory, metadata, files, limits})` requires a nonexistent directory below a trusted private parent. Each file supplies a private `sourcePath` and its expected package path, digest and byte length. Source parent directories must already be admitted and stable. The writer exclusively creates its own staging, preserves authored bytes, writes canonical manifest JSON, verifies the result and removes only its new directory on failure. It never overwrites an existing output or publishes a live Knowledge Base. A process interruption can leave private staging for its caller to discard.
+The manifest names the format `openkit.knowledge-package` and its version (`schemaVersion: 1`), the Knowledge Base, its mounts, and every file with its size and digest. The writer needs a directory that does not exist yet, checks what it wrote, and removes only its own directory when it fails. The check refuses links, special files, a file that the manifest does not name, a missing file, and any other bytes. It reads the version before anything else, and it never runs a file or contacts a mount. The limits stand in `archive.ts` and `format.ts`; they count the manifest and the directories too.
 
-`verifyKnowledgePackageFormat({directory, limits})` requires private immutable staging. It validates the shared version marker before interpreting family data, then mount bindings, confined unique paths, quotas and the complete regular-file inventory. It refuses links, special files, undeclared or missing files and incorrect byte identities. It does not execute files or contact external mount roots. Additional mount namespaces are reserved even when a conflicting folder is empty.
+## Import
 
-Import verifies every inventory member before target effects, reuses Source and page reminting, and rewrites parsed inline, image and reference-definition destinations before calculating dependent page pins. Markdown prose, code, labels and original line endings stay unchanged. It accepts only an unchanged empty Notebook seed attributed to the actual creating User or the service initializer, with no authored retained history, Source pointers, proposals or raw originals, and with exactly one `workspace.knowledgeMounts` declaration whose value remains the creation owner's default managed mount configuration. Schema validation, current protected-page rules and the existing human Notebook publisher remain authoritative. Imported Review labels cannot supply a target human decision. The publisher writes pages and Source pointers in one new commit whose parent is the target seed; raw digests stay unchanged. The existing Audit and command receipt supply publication evidence; no package receipt or store is added. Validation and staging failures preserve the target; a published or unknown result remains subject to the existing explicit recovery outcome. Private request staging uses the existing boot-cleaned archive-request namespace and is removed on completion, failure or response cancellation. Request-tree allocation, member-directory creation and caller-owned removal use the existing Storage primitives; tar validation, file streaming and reservation accounting stay in this module.
-
-The minimal public round trip is Workspace-to-Workspace and does not select historical content, activate remote mounts, export derivatives or import deployment authority. Those exclusions add no compatibility reader or converter.
+- The target must be untouched: a notebook with only its first revision and its default page, no Sources and no Proposals, and the one mount that Core made for it.
+- The whole package is checked before the target changes.
+- Pages and Sources get new IDs. The links between them change with them; text, code, labels and line ends stay as they are.
+- A Review label in the package is not a decision of a person in the target.
+- One new notebook revision takes over all pages and Source pointers. The audit and the receipt of the command record the import. A failure before that leaves the target unchanged.
+- A package holds the current content, not its history. Import does not activate a remote mount.
 
 ## Verification
 
-Run the complete module regression directory with `pnpm --filter @openkit/nanocore exec vitest run src/storage/knowledge-package`, then NanoCore typecheck and lint through the repository gate. Fixtures freeze page/schema bytes, binary originals and canonical manifest output independently of the implementation.
+```bash
+pnpm --filter @openkit/nanocore exec vitest run src/storage/knowledge-package
+```
+
+The fixtures hold frozen bytes. Do not produce them with the code under test.

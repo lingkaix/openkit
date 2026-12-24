@@ -1,21 +1,20 @@
-# Product Policy Bridge
+# Policy
 
-This directory owns NanoCore's product Policy projection, authored Policy admission, I16 mediation and pending-request admission.
+This directory decides whether a subject may do something now, and records that decision. The rules of the evaluation are in `@openkit/policy-kernel`; this directory gives it the current facts.
 
-The Policy agent participant refuses new execution while `security.pauseAgentWork` is set. Its current model boundary repeats the check immediately before the first Provider submission; ordinary interception retains its existing failure/escalation behavior.
+- `workspace-access.ts` turns memberships, Tokens, delegations and Policy into the graph that the kernel evaluates, and lists what a member may do.
+- `interception.ts` runs a decision that a person or an Agent can narrow. Rules, approvals and a reviewing Agent can refuse or ask for a person; the kernel decides last, and only it can allow. A reviewing Agent never gives a right that the kernel does not give. A failed review asks for a person.
+- `statements.ts` defines the operations and limits that a Policy statement can name. `configuration.ts` prepares a change of the Policy and records who made it. `admitted-document.ts` proves that the Policy in the file is one that a person was admitted to write.
+- `action-conditions.ts` holds the human conditions on Actions. `resource-policy-*.ts` handle a request for access to a Workspace resource, its Review and its application.
+- `worker-lineage-authorizer.ts` ties a call of a Worker to the admission of its Turn.
+- `permission-decisions.ts` and `policy-storage.ts` store decisions and their audit events. `retained-records-v1.ts` reads the stored form.
 
-The `policy` interface domain (this directory plus the permission-decision and server-settings Storage schemas) is CLOSED for the migration and deep-module close-out. CorePolicy and the two deep-module cuts are complete; the storage-access ratchet enforces the shrink-only E/I ceilings in `scripts/storage-path-baseline.json`; importer cardinality is diagnostic.
+## Rules
 
-## Boundaries
-
-- `permission-decisions.ts` maps policy-kernel outcomes into redacted, scope-owned decision and audit records.
-
-- Configuration reload policy belongs in `packages/config-schema`; boot policy-kernel loading belongs in `../bootstrap/`.
-
-- Keep subject, resource, and context summaries redacted and write them only to the database for their declared owner scope.
+- A decision is stored in the database of its owner: server, person or Workspace. Its summaries hold no secret and no content.
+- A check runs again directly before the effect. An earlier allow does not cover a later change.
+- While `security.pauseAgentWork` is set, no reviewing Agent runs.
 
 ## Verification
 
-Run `pnpm --filter @openkit/nanocore exec vitest run src/policy` and the affected route or workflow tests, then the NanoCore package gates.
-
-See [Policy Enforcement Mapping](legacy:docs/specs/20260703-policy_enforcement_mapping.md).
+Run `pnpm --filter @openkit/nanocore exec vitest run src/policy` and the tests of the operations that you changed, and then the package gates.

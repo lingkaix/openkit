@@ -1,15 +1,7 @@
-# Container Artifact Tests
+# Container Image Tests
 
-This directory owns tests for NanoCore container build and run artifacts; the artifacts themselves remain under the repository's Docker and script paths.
+`container-images-manifest.test.ts` checks the catalog of the container images: each Dockerfile and smoke script exists, the common Worker base stays empty, the four runtime images are in order, and the bases of a release are pinned by digest. The images themselves are in `containers/` at the root of the repository.
 
-## File Map
+`../storage/app-persistence-smoke.test.ts` checks that a Workspace survives a restart. It is there because it arranges stored rows directly.
 
-- `container-images-manifest.test.ts` validates the image catalog: existing Dockerfiles and smoke scripts, the empty common worker base, the ordered four-runtime deployment set, and digest-pinned release bases.
-
-The host persistence smoke lives in `../storage/app-persistence-smoke.test.ts` because it arranges storage-owned rows directly. It verifies the SQLite-owned Workspace record through `workspace.list` after restart; its layout checks cover directories, configuration, and smoke markers without requiring a `workspace-record.json` projection.
-
-## Verification
-
-Run `pnpm --filter @openkit/nanocore exec vitest run src/docker` and the relevant built-process smoke tests after changing a container artifact.
-
-See [NanoCore README](../../README.md) for package-level container and smoke commands.
+Run `pnpm --filter @openkit/nanocore exec vitest run src/docker`. The [NanoCore guide](../../README.md) lists the container commands.

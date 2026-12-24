@@ -1,3 +1,11 @@
-# NanoCore Operator Scripts
+# NanoCore Scripts
 
-This directory contains NanoCore build-time and stopped-server helpers. `build-control-store-worker.mjs` runs after TypeScript in the package build and emits `dist/storage/storage-worker-entry.bundle.mjs` and `dist/storage/file-worker-entry.bundle.mjs` plus their source maps with the existing workspace esbuild. Internal static and lazy imports share one bundled instance; native addons and the lazy PDF engine (writer only) stay external, and neither bundle may include `models-dev-catalog`. Each original module keeps a relocatable `dist` resource base. The compiled production client selects these shipped bundles; Vitest setup compiles the same `storage-worker-entry.bundle.mjs` and `file-worker-entry.bundle.mjs` artifacts, while ordinary source development remains unchanged. `generate-openapi.ts` and `validate-openapi.ts` own the generated App API projection checks, `restore-data-root.ts` owns stopped-server restore, and `clean-cancelled-admission-task-checkpoints.ts` owns explicit deletion of proved missing-Turn Task checkpoints. Run them only through the package commands documented in the parent [README](../README.md).
+Run these through the package commands in the [NanoCore guide](../README.md).
+
+- `build-control-store-worker.mjs` runs after TypeScript in the build. It bundles the storage worker and the file worker into `dist/storage/`. Each bundle holds one copy of the internal modules; native addons and the PDF engine stay outside. The tests build the same bundles.
+- `build-source.mjs` builds NanoCore from source, and `write-source-build-identity.mjs` records the commit of a clean tree in that build. A build of a changed tree gets no identity.
+- `generate-openapi.ts` and `validate-openapi.ts` make and check [the OpenAPI document](../openapi/README.md).
+- `restore-data-root.ts` restores a backup of the whole Data Root while the server is stopped.
+- `measure-streamed-tool-arguments.ts` is a measurement for development.
+
+`clean-cancelled-admission-task-checkpoints.ts` does not start now: the module that it imports was removed.

@@ -1,31 +1,30 @@
-# LLM Context Projection
+# Model Context
 
-This directory owns deterministic projection of durable OpenKit items into provider-visible LLM context, the local model-request admission estimate, and the bounded media and document processors that derive inspectable representations from immutable sources.
+This directory makes what a model reads: the messages of an internal Agent from the stored history, and readable forms of images and documents.
 
-## Boundaries
+## Messages
 
-- `projection-policy.ts` classifies item types and records versioned inclusion or exclusion decisions.
-- `model-request-admission.ts` supplies the shared local text estimate for internal Agent rolling-window preparation and final serialized Provider admission by internal Agents and Worker inference. It includes native overlays, continuity, and the existing output reserve under [Bounded Model Projection](legacy:docs/specs/20260703-worker_context_package.md#bounded-model-projection). It selects no route, contacts no count endpoint, and mutates no history or durable accounting. It adds an approximate local allowance of 8,192 tokens for each currently admitted inline PNG/JPEG occurrence; only Native Responses user-message content and function-result output arrays receive this treatment.
-- `llm-projection.ts` creates provider messages, deterministic context digests, and attachment records. The fixed LLM projection tuple uses the shared Protocol canonical digest, preserving ordered messages, policy decisions and the `ctxpkg_sha256_` tag. Run `llm-projection.test.ts` for the projection contract.
-- `bounded-source-view.ts` verifies one immutable UTF-8 representation with bounded source reads, pins its separate original and representation identities, and serves exact preview/read ranges with continuation and full serialized envelope limits. Its caller owns current authorization, source acquisition, file handles and disposal.
-- Projection must not dispatch providers, mutate thread history, or become a second persistence owner. Every excluded item keeps a stable policy reason; provider-visible content must follow the selected projection policy.
+- `projection-policy.ts` decides for each kind of Item whether a model sees it, and gives a reason for each one that it does not see.
+- `llm-projection.ts` makes the messages and the digest that names this exact context. It sends nothing and changes no history.
+- `model-request-admission.ts` estimates whether a request fits the model, before it is sent: from the bytes of the complete request, a fixed amount for each inline image, and the room for the answer. It is a local estimate; no provider confirms it.
 
-`media-process.ts` holds the shared processor boundary: an authorized immutable `MediaByteSource` emits at most 64 KiB per chunk and honors cancellation, the staged reservation records written bytes before release, and failures are closed `MediaProcessFailure` reasons without peer text, host paths or source bodies.
+## Images and documents
 
-Private PDF and vision input staging uses Storage's internal `withStagedMediaSource`. It reserves capacity before copying bounded chunks, verifies the complete captured digest, makes the private input read-only and retains it through consumption. Cleanup precedes reservation release; uncertain cleanup retains capacity. NanoCore retains metadata validation, its original failure class, processor supervision and current-source authority. This private scratch input has close-only completion and is not durable publication.
+`../runtime/openkit-work-sources.ts` decides which source a Worker may read; the processors here decide nothing about access.
 
-`pdf-text-layer.ts` processes explicitly selected PDF Artifacts through a short-lived pure-JS page-splitting Node child (`pdf-text-layer-child.ts` using `pdf-lib`) paired with the pinned static `weavon` binary (`scripts/document-reader-tools.json`) via the shared `weavon-document-text.ts` verification and `prlimit` envelope. No PDF parser runs in the NanoCore parent or Retrieval Kernel. Input (64 MiB), extracted-text (2 MiB), page (64 pages with exact `totalPages` preserved), splitter V8 old-generation heap (512 MiB), and wall-time (20 s) defaults stay in `pdf-text-layer.ts`; each per-page Weavon spawn runs under fixed `/usr/bin/prlimit` or `/bin/prlimit` (`--as=2147483648 --fsize=<remaining> --`), `--sandbox --no-config --diagnostics=json -f pdf -t plain -o <out> <page.pdf>`, `cwd=/`, and sterile environment (`LC_ALL=C`, `LANG=C`, `TZ=UTC`) after SHA-256 and full ancestor-directory trust verification. Pages are framed as `# Page N\n\n` in UTF-8 representation byte coordinates with visual reading order (`weavon-pdf-text-layer-v1` / `weavon-plain-per-page-v1`) and per-page `hasText` / `pagesWithoutText` tracking (`provesCompleteBodyAbsence: false`). Encrypted PDFs (including passwordless encryption), malformed or truncated files, missing dependencies, and resource exhaustion return closed value-free unavailable descriptors with no representation path, stderr, or source bytes. Parent cancellation or deadline kills active children and waits for exit before staging cleanup. PDF page rendering for vision stays on packaged `pdfjs-dist` (`vision-view.ts`). See [Work Resource Interaction](legacy:docs/specs/20260713-work_resource_interaction_model.md#bounded-media-processors).
+- `bounded-source-view.ts` gives a preview or a range of a text, with the place to go on.
+- `pdf-text-layer.ts` gives the text of a PDF page by page. `pdf-text-layer-child.ts` cuts the file into pages, and the pinned program `weavon` reads each page. A page without text is named; that does not prove that it is empty.
+- `vision-view.ts` gives a JPEG of an image or of one PDF page, whole or cut, made by `vision-view-child.ts`.
+- `weavon-document-text.ts` starts `weavon` for a file. It can also read DOCX, PPTX, ODT, EPUB and HTML, but no production code uses that part.
+- `media-process.ts` holds what they share.
 
-`weavon-document-text.ts` derives bounded UTF-8 plain text for explicitly selected DOCX, PPTX, ODT, EPUB, and HTML Artifacts through the same pinned static `weavon` binary (`scripts/document-reader-tools.json`), SHA-256 verification, ancestor-directory path trust walk, and system `prlimit --as=<bytes> --` envelope shared with `pdf-text-layer.ts`. Each conversion runs in one short-lived child with `--sandbox --no-config --diagnostics=json -f <format> -t plain`, one privately staged input path via `withStagedMediaSource`, `cwd=/`, minimal environment (`LC_ALL=C`, `LANG=C`, `TZ=UTC`), and parent-enforced input, output, diagnostics, memory, and wall-clock ceilings. Failures carry a closed reason only with no host path, stderr text, or source bytes; when the `weavon` binary is absent, fails runtime SHA-256 or path-trust verification, or system `prlimit` is unavailable, the source fails closed as an `unsupported` descriptor (`unavailable-weavon-plain-v1`).
+The rules for all of them:
 
-`vision-view.ts` launches `vision-view-child.ts` with no inherited secrets. The child uses packaged `@napi-rs/canvas` and PDF.js. PNG/JPEG magic, dimensions and static frame structure are checked before decode. PDF requires an explicit page; only that page is rasterized after its rotated 72-dpi viewport passes the bounds. Optional crops use integer original-image pixels or selected-page raster pixels. JPEG output uses the quality declared in `vision-view.ts`, a white background and no upscale. Original, crop, page, processor configuration and delivered-byte identities remain separate. Current vision input, edge, pixel, and decoded-RGBA defaults stay in `vision-view.ts`. The RGBA limit bounds each decoded raster and the live sum of processor-created canvases; it does not bound all decoder internals or process RSS. Cancellation, deadline or output overflow kills the child; the parent waits for exit before cleanup and storage release. Missing dependencies and failed processing return a value-free unavailable result. These resource limits do not establish model-specific image token cost; final request media admission has its separate owner.
-
-`../runtime/openkit-work-sources.ts` is the only consumer of `pdf-text-layer.ts`, `vision-view.ts` and `bounded-source-view.ts`. It decides which source a Worker may read; the processors decide nothing about access. No production code calls the text path of `weavon-document-text.ts` for DOCX, PPTX, ODT, EPUB and HTML.
-
-Vision uses the direct runtime dependency `@napi-rs/canvas@1.1.0`, added through `pnpm --filter @openkit/nanocore add --save-exact @napi-rs/canvas@1.1.0` under the repository toolchain procedure. Its optional transitive presence alone does not qualify runtime packaging. Run `src/context/vision-view.test.ts` for processor evidence. A source checkpoint alone does not qualify these checks or generated fixture bytes.
+- The parser runs in a child process with limits and an almost empty environment, never in NanoCore itself. The limits stand at the top of each file.
+- Core checks the digest of `weavon` (`scripts/document-reader-tools.json`) and the directories above it before each use.
+- The input is a private copy with a checked digest. Core removes it after the child has ended, and keeps its space reserved until then.
+- A failure gives a closed reason, without a path, an error text of the child or a part of the source. When a program is missing, the source counts as not readable; there is no other parser.
 
 ## Verification
 
-Run `pnpm --filter @openkit/nanocore exec vitest run src/context` and the workflows that exercise the processors.
-
-See [Work Model](../../../../docs/core/work-model.md).
+Run `pnpm --filter @openkit/nanocore exec vitest run src/context` and the tests of `../runtime/openkit-work-sources.ts`.

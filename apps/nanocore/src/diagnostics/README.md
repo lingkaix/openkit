@@ -1,25 +1,19 @@
 # Diagnostics
 
-This directory owns redacted NanoCore diagnostics projections; canonical public response schemas remain in `@openkit/app-api-schemas`.
+This directory shows a deployment administrator the state of the server. `diagnostics.app` and `diagnostics.setup` are the only diagnostic operations; `@openkit/app-api-schemas` holds the shape of their answers.
 
-## Boundaries
+- `diagnostics-operations.ts` answers both operations. In server mode Core checks the administrator before it samples anything.
+- `readiness.ts` says separately whether the services run, whether Core takes work, whether an update is configured, and whether a restart is safe now. It gives the last stored observation of the execution Host with its age and does not ask the Host. An observation from the future counts as unknown. `freshEmpty` means that the Host had nothing at that observation, not that the deployment is idle.
+- `setup.ts` shows which configuration and which Agents are ready.
+- `process-sample.ts` samples the process. It says nothing about the health of the machine.
+- `release-identity.ts` reads the file with the identity of the release at the start. Without the file the identity is unknown. A build without a tag names its commit and no tag. A broken file stops the start with `invalid_release_identity`.
 
-- `diagnostics-operations.ts` owns the JSON `diagnostics.app` and `diagnostics.setup` handlers over live off-Main Gateway supply (`observeSupply`, for which the file worker reads the subscription accounts and checks each secret as a use would) and operational readiness without performing storage work on the serving thread.
-- `readiness.ts` owns operational readiness projection across service availability, product admission, update configuration, content-free maintenance safety from App Update preflight, and stored execution-host snapshots.
-- `setup.ts` projects configuration and agent-setup readiness from current runtime inputs and the off-Main supply snapshot.
-- `process-sample.ts` samples authorized process observations and local telemetry configuration without persistence or host-health claims.
-- `release-identity.ts` reads the App image release identity file at boot. A missing file has unknown identity. Untagged source builds retain an exact source commit with a null tag; internal-agent observations reuse this identity instead of the package version. A present malformed file fails boot with `invalid_release_identity`. The file supplies an independent immutable build identity. App updates replay environment overrides while the candidate supplies its own defaults.
-- Do not duplicate public response DTOs, expose host paths or secret material, or read deployment-owned state before deployment-admin authorization.
-- Diagnostics are projections only; configuration, OAuth, provider, storage, and readiness owners remain in their respective modules.
+Diagnostics only show; the owners of configuration, providers, storage and readiness decide. An answer holds no host path and no secret.
 
 ## Verification
 
-Run `pnpm --filter @openkit/nanocore exec vitest run src/diagnostics src/bootstrap/readiness.test.ts src/bootstrap/core-start-and-stop.test.ts` and the App API schema tests, then regenerate and validate OpenAPI when a public shape changes.
+```bash
+pnpm --filter @openkit/nanocore exec vitest run src/diagnostics src/bootstrap/readiness.test.ts src/bootstrap/core-start-and-stop.test.ts
+```
 
-See [NanoCore Bootstrap And Readiness](legacy:docs/specs/20260704-nanocore_bootstrap_readiness.md).
-
-`diagnostics-operations.ts` joins the JSON `diagnostics.app` and `diagnostics.setup` definitions to the existing samples and setup owner. Common admission requires deployment-administrator authority in server mode before sampling. Those two operations are the diagnostics surface. Core does not serve a separate raw diagnostics route.
-
-`diagnostics.app` projects the secure NanoHost listener leaf expiry only through the existing boot readiness Config reasons owned by `../bootstrap/readiness.ts`; it adds no readiness wire field and no independent certificate probe.
-
-`readiness.ts` separates service availability, product admission, update configuration and prepare-required qualification, and content-free maintenance safety. It includes the configured execution-host observation time and age without a live-probe claim; `freshEmpty` is not deployment idleness. Future-dated host observations retain their timestamp but report unknown readiness, null age and null `freshEmpty`. Completed index rebuilds remain informational on ready storage.
+Generate and check the OpenAPI document again when an answer changes its shape.
