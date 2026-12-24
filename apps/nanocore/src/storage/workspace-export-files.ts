@@ -62,7 +62,11 @@ import {
   requireReadableCopy,
   walkClosedWorkspace,
 } from './workspace-backup-files.js';
-import { exportWorkspaceRecords, type WorkspaceExportWriter } from './workspace-copy.js';
+import {
+  exportWorkspaceRecords,
+  type WorkspaceCopy,
+  type WorkspaceExportWriter,
+} from './workspace-copy.js';
 
 /**
  * Exports of a Workspace, for work outside OpenKit.
@@ -264,18 +268,76 @@ const copyFor = (input: FileWorkerExportPlace) => {
   };
 };
 
+interface InjectionPlanLine {
+  readonly planId: string;
+  readonly grantId: string;
+  readonly createdAt: string;
+}
+
+interface InjectionReceiptLine {
+  readonly planId: string;
+  readonly injectedAt: string;
+}
+
+function isPlanLine(value: unknown): value is InjectionPlanLine {
+  if (typeof value !== 'object' || value === null) return false;
+  const row = value as Record<string, unknown>;
+  return (
+    typeof row.planId === 'string' &&
+    typeof row.grantId === 'string' &&
+    typeof row.createdAt === 'string'
+  );
+}
+
+function isReceiptLine(value: unknown): value is InjectionReceiptLine {
+  if (typeof value !== 'object' || value === null) return false;
+  const row = value as Record<string, unknown>;
+  return typeof row.planId === 'string' && typeof row.injectedAt === 'string';
+}
+
 /**
- * The plans and receipts rc.4 carried, and only when this Workspace has some. An empty file would
- * change the inventory of every export that has no plan.
+ * Plans and receipts from the moment the copy was taken. A later row, or a plan whose grant is
+ * not in the copy, belongs to the next export.
+ */
+export function injectionRowsAtCopy<
+  TPlan extends InjectionPlanLine,
+  TReceipt extends InjectionReceiptLine,
+>(
+  grantIds: ReadonlySet<string>,
+  plans: readonly TPlan[],
+  receipts: readonly TReceipt[],
+  copiedAt: string
+): { readonly plans: readonly TPlan[]; readonly receipts: readonly TReceipt[] } {
+  const keptPlans = plans.filter(
+    (plan) => grantIds.has(plan.grantId) && plan.createdAt <= copiedAt
+  );
+  const planIds = new Set(keptPlans.map((plan) => plan.planId));
+  const keptReceipts = receipts.filter(
+    (receipt) => planIds.has(receipt.planId) && receipt.injectedAt <= copiedAt
+  );
+  return { plans: keptPlans, receipts: keptReceipts };
+}
+
+/**
+ * The two injection files rc.4 carried. Both stay in the inventory when they are empty: the export
+ * contract requires the files, and the lines authorize nothing.
  */
 async function addVaultInjection(
   input: FileWorkerWriteExportInput,
-  files: ExportFiles
+  files: ExportFiles,
+  copy: WorkspaceCopy
 ): Promise<void> {
-  const plans = input.vaultInjectionPlans ?? [];
-  const receipts = input.vaultInjectionReceipts ?? [];
-  if (plans.length > 0) await files.lines('records/vault-injection-plans.jsonl', plans);
-  if (receipts.length > 0) await files.lines('records/vault-injection-receipts.jsonl', receipts);
+  const grantIds = new Set(
+    [...copy.rows<{ readonly grant_id: string }>('vault_grants', 'grant_id')].map(
+      (row) => row.grant_id
+    )
+  );
+  const plans = (input.vaultInjectionPlans ?? []).filter(isPlanLine);
+  const receipts = (input.vaultInjectionReceipts ?? []).filter(isReceiptLine);
+  const kept = injectionRowsAtCopy(grantIds, plans, receipts, input.copiedAt);
+  // The third argument keeps an empty file. Measure and write both come through here.
+  await files.lines('records/vault-injection-plans.jsonl', kept.plans, true);
+  await files.lines('records/vault-injection-receipts.jsonl', kept.receipts, true);
 }
 
 /** Checks the copy with the owners of its records, and says how many bytes its export needs. */
@@ -284,10 +346,10 @@ export async function measureWorkspaceExport(
 ): Promise<{ readonly bytes: number }> {
   await requireReadableCopy(copyFor(input));
   const files = new ExportFiles(input.workspace, stagedPlaces(input).source, null, Infinity);
-  await readClosedCopy(copyFor(input), (copy) =>
-    exportWorkspaceRecords(WORKSPACE_RECORDS, copy, files)
-  );
-  await addVaultInjection(input, files);
+  await readClosedCopy(copyFor(input), async (copy) => {
+    await exportWorkspaceRecords(WORKSPACE_RECORDS, copy, files);
+    await addVaultInjection(input, files, copy);
+  });
   return { bytes: files.bytes + Buffer.byteLength(manifestOf(input, files)) };
 }
 
@@ -299,10 +361,10 @@ export async function writeWorkspaceExport(
   ensureDirectoriesTrackingCreated(root, ['export']);
   try {
     const files = new ExportFiles(input.workspace, source, tree, input.maxAllowedBytes);
-    await readClosedCopy(copyFor(input), (copy) =>
-      exportWorkspaceRecords(WORKSPACE_RECORDS, copy, files)
-    );
-    await addVaultInjection(input, files);
+    await readClosedCopy(copyFor(input), async (copy) => {
+      await exportWorkspaceRecords(WORKSPACE_RECORDS, copy, files);
+      await addVaultInjection(input, files, copy);
+    });
     const { bytes: totalBytes } = files;
     const fileCount = files.inventory.length;
     await files.text(WORKSPACE_EXPORT_MANIFEST_FILE, manifestOf(input, files));

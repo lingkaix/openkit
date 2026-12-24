@@ -8,6 +8,7 @@ import {
   disposeCores,
   ok,
   type Person,
+  startCore,
   stopCores,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -15,6 +16,7 @@ import {
   accepted,
   endOfTask,
   seedWorkers,
+  startTask,
   type WorkerSeed,
   type WorkerTask,
   type WorkerTurn,
@@ -23,6 +25,7 @@ import {
   openWorkersWithSecret,
   type StoredSecret,
   storeSecret,
+  withdrawSecret,
   workerWithSecretAtWork,
 } from '../test-support/worker-secret.js';
 
@@ -43,6 +46,7 @@ const INJECTION_FILES = [
   'records/vault-injection-plans.jsonl',
   'records/vault-injection-receipts.jsonl',
 ] as const;
+const PATIENCE = { timeout: 45_000, interval: 100 };
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -113,19 +117,54 @@ async function readList(core: Core, operation: string, person: Person): Promise<
   return seen.items;
 }
 
-async function injectionText(core: Core, exportId: string): Promise<string> {
-  const hit = new Set<string>();
-  const parts: string[] = [];
+interface InventoryEntry {
+  readonly path: string;
+  readonly bytes: number;
+}
+
+function inventoryOf(text: string): InventoryEntry[] {
+  const parsed: unknown = JSON.parse(text);
+  if (typeof parsed !== 'object' || parsed === null || !('contentInventory' in parsed))
+    throw new Error('Export manifest has no inventory.');
+  const { contentInventory } = parsed;
+  if (!Array.isArray(contentInventory)) throw new Error('Export inventory is not a list.');
+  return contentInventory.flatMap((entry): InventoryEntry[] => {
+    if (typeof entry !== 'object' || entry === null) return [];
+    if (!('path' in entry) || !('bytes' in entry)) return [];
+    const { path, bytes } = entry;
+    if (typeof path !== 'string' || typeof bytes !== 'number') return [];
+    return [{ path, bytes }];
+  });
+}
+
+/** The two injection files, and the inventory that names them. */
+async function injectionExport(
+  core: Core,
+  exportId: string
+): Promise<{ plans: string; receipts: string; inventory: InventoryEntry[] }> {
+  let plans: string | undefined;
+  let receipts: string | undefined;
+  let manifest: string | undefined;
   for (const entry of await readdir(core.dataRoot, { recursive: true, withFileTypes: true })) {
     const path = join(entry.parentPath, entry.name);
     if (!entry.isFile() || !path.includes(exportId)) continue;
-    const name = INJECTION_FILES.find((file) => path.endsWith(file));
-    if (!name) continue;
-    hit.add(name);
-    parts.push(await readFile(path, 'utf8'));
+    if (entry.name === 'openkit-workspace-export.json') manifest = await readFile(path, 'utf8');
+    if (path.endsWith(INJECTION_FILES[0])) plans = await readFile(path, 'utf8');
+    if (path.endsWith(INJECTION_FILES[1])) receipts = await readFile(path, 'utf8');
   }
-  expect([...hit].sort()).toEqual([...INJECTION_FILES].sort());
-  return parts.join('\n');
+  expect(plans).toBeDefined();
+  expect(receipts).toBeDefined();
+  expect(manifest).toBeDefined();
+  return {
+    plans: plans ?? '',
+    receipts: receipts ?? '',
+    inventory: inventoryOf(manifest ?? ''),
+  };
+}
+
+async function injectionText(core: Core, exportId: string): Promise<string> {
+  const { plans, receipts } = await injectionExport(core, exportId);
+  return `${plans}\n${receipts}`;
 }
 
 async function asked(
@@ -205,6 +244,74 @@ describe('who can see which secrets were planned', () => {
     expect(text).toContain(plan?.planId);
     expect(text).toContain(receipt?.receiptId);
     expect(text).not.toContain(SECRET);
+  });
+
+  it('writes both injection files when the Workspace has no plan', async () => {
+    const { dataRoot, administrator, owner } = seed.team;
+    const core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const workspaceId = ok(await core.call('workspace.create', { name: 'Empty' }, owner.session))
+      .id as string;
+    const exported = ok(
+      await core.call('workspace.export', { workspaceId }, administrator.session)
+    );
+    const { plans, receipts, inventory } = await injectionExport(core, exported.exportId);
+    expect(plans).toBe('');
+    expect(receipts).toBe('');
+    expect(
+      inventory.filter((entry) => INJECTION_FILES.some((file) => file === entry.path))
+    ).toEqual([
+      { path: INJECTION_FILES[0], bytes: 0 },
+      { path: INJECTION_FILES[1], bytes: 0 },
+    ]);
+  });
+
+  it('writes an empty receipts file when a plan has no receipt', async () => {
+    const { core, host } = await openWorkersWithSecret(seed, secret);
+    const { workspaceId, administrator, owner } = seed.team;
+    host.provesSecretFiles = false;
+    const task = await startTask(core, workspaceId, owner);
+    await expect.poll(async () => (await listed(core, PLAN)).length, PATIENCE).toBe(1);
+    const [plan] = await listed(core, PLAN);
+    ok(await withdrawSecret(core, seed, secret, 'vault.grant-revoke'));
+    expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');
+    expect(await listed(core, RECEIPT)).toEqual([]);
+    const exported = ok(
+      await core.call('workspace.export', { workspaceId }, administrator.session)
+    );
+    const { plans, receipts, inventory } = await injectionExport(core, exported.exportId);
+    expect(plans).toContain(plan?.planId);
+    expect(receipts).toBe('');
+    expect(inventory.find((entry) => entry.path === INJECTION_FILES[1])).toMatchObject({
+      bytes: 0,
+    });
+    expect(plans).not.toContain(SECRET);
+  });
+
+  it('puts a row that was written after an export into the next one', async () => {
+    const { core, host, task, complete } = await workerWithSecretAtWork(seed, secret);
+    complete();
+    const { workspaceId, administrator, owner } = seed.team;
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+    const earlier = await listed(core, RECEIPT);
+    const first = ok(await core.call('workspace.export', { workspaceId }, administrator.session));
+    const firstText = await injectionText(core, first.exportId);
+    host.worker = async (turn) => {
+      await turn.start();
+      accepted(await turn.finish());
+    };
+    const again = await startTask(core, workspaceId, owner);
+    expect(await endOfTask(core, host, again, owner)).toMatchObject({ status: 'completed' });
+    const later = (await listed(core, RECEIPT)).filter(
+      (item) => !earlier.some((before) => before.receiptId === item.receiptId)
+    );
+    expect(later.length).toBeGreaterThan(0);
+    const second = ok(await core.call('workspace.export', { workspaceId }, administrator.session));
+    const secondText = await injectionText(core, second.exportId);
+    for (const receipt of later) {
+      expect(firstText).not.toContain(receipt.receiptId);
+      expect(secondText).toContain(receipt.receiptId);
+    }
+    expect(secondText).not.toContain(SECRET);
   });
 
   it('shows a Worker only its own launch, and not that another launch has a plan', async () => {
