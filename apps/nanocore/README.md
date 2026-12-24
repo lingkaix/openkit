@@ -351,16 +351,6 @@ docker run --rm --entrypoint openkit-restore \
 
 From a source checkout, `pnpm --filter @openkit/nanocore run data-root:restore -- --backup-root /absolute/path/to/backup --data-root /absolute/path/to/restore-parent/data` still runs the same helper. The target must remain a child of a writable same-filesystem parent.
 
-An old `memory.forget` intent still holds the page text. Stop NanoCore, then convert that data directory once before the new version serves it. A dry run reports counts and writes nothing. The command refuses to run while Core holds the data directory, and it prints no page text:
-
-```bash
-pnpm --filter @openkit/nanocore run forget-requests:convert -- \
-  --data-root /absolute/path/to/openkit-data \
-  --dry-run
-pnpm --filter @openkit/nanocore run forget-requests:convert -- \
-  --data-root /absolute/path/to/openkit-data
-```
-
 Stopped missing-Turn Task checkpoint cleanup is separate from restore. Stop NanoCore, then dry-run explicit identities and apply only the proved rows:
 
 ```bash
