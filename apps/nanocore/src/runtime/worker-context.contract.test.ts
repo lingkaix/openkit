@@ -151,6 +151,7 @@ describe('a Worker', () => {
     );
     expect(given.text(selected?.packagePath)).toContain('walnut oil');
     expect(given.overview).toMatch(/^<knowledge_overviews>.*<\/knowledge_overviews>$/s);
+    expect(given.overview).toContain('"truncated":false');
   });
 
   it('gets nothing of a closed conversation through the notebook', async () => {

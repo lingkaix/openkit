@@ -504,7 +504,13 @@ function beginningOf(first: Uint8Array, byteLength: number, limit = PREVIEW): Bu
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes, {
       stream: bytes.byteLength < byteLength,
     });
-    return Buffer.from(text.split(/(?<=\n)/, limit.lines).join(''), 'utf8');
+    return Buffer.from(
+      text
+        .split(/(?<=\n)/)
+        .slice(0, limit.lines)
+        .join(''),
+      'utf8'
+    );
   } catch {
     return null;
   }
