@@ -227,7 +227,7 @@ test('grouped coverage prepares once and writes a distinct original-owner execut
     );
     mkdirSync(join(root, 'scripts'));
     writeFileSync(
-      join(root, 'scripts/check-openkit-cli.mjs'),
+      join(root, 'scripts/check-generated-files.mjs'),
       "import { writeFileSync } from 'node:fs'; writeFileSync('compared', 'yes');"
     );
     const preparation = spawnSync(
@@ -693,13 +693,13 @@ test('CLI drift stops the root shard after input builds and before tests or rege
   writeFileSync(join(root, 'bin/git'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   writeFileSync(join(root, 'bin/pnpm'), '#!/bin/sh\necho "$*" >> commands\n', { mode: 0o755 });
   writeFileSync(
-    join(root, 'scripts/check-openkit-cli.mjs'),
+    join(root, 'scripts/check-generated-files.mjs'),
     "import { appendFileSync } from 'node:fs'; appendFileSync('commands', 'compare\\n'); process.exitCode = 1;"
   );
   const previousPath = process.env.PATH;
   try {
     process.env.PATH = `${join(root, 'bin')}:${previousPath}`;
-    assert.throws(() => rootSuite({ root }), /check-openkit-cli\.mjs/);
+    assert.throws(() => rootSuite({ root }), /check-generated-files\.mjs/);
   } finally {
     process.env.PATH = previousPath;
   }
@@ -748,7 +748,7 @@ if (process.platform === 'linux') {
         join(root, 'scripts/docker/app-admin-recovery-smoke.test.mjs'),
         '// openkit-test-container-subject\nthrow Error("host test must not run in root");\n'
       );
-      writeFileSync(join(root, 'scripts/check-openkit-cli.mjs'), '');
+      writeFileSync(join(root, 'scripts/check-generated-files.mjs'), '');
       writeFileSync(
         join(root, '.github/workflows/ci.yml'),
         `jobs:\n  app-image-admin-recovery:\n    if: ${hostCondition}\n    steps:\n      - run: bash scripts/test-env.sh host node --test scripts/docker/app-admin-recovery-smoke.test.mjs\n`

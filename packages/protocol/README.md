@@ -35,6 +35,7 @@ The shared entity ID codec covers `host`, `hepoch`, `sbx`, `sbxi`, and `wkr` in 
 - `pnpm --filter @openkit/protocol test:coverage`
 - `pnpm --filter @openkit/protocol typecheck`
 - `pnpm --filter @openkit/protocol build`
+- `pnpm --filter @openkit/protocol generate:schema` rewrites the checked-in JSON Schema projections after a Zod source change; `node scripts/check-generated-files.mjs` compares them read-only from the repository root.
 
 Thread visibility is explicit and immutable. Private Threads require `privateOwnerUserId`; shared Threads omit it. Public creation defaults to private and binds ownership to the requesting user; formal Task/Goal callers request `visibility: workspace` at creation. Personal Workspace conversations and administration stay private.
 

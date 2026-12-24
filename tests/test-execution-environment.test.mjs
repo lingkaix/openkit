@@ -177,7 +177,7 @@ test('ordinary root scripts use any placement rather than image', () => {
     'bundle:openkit must build @openkit/core-client and @openkit/nanocore inputs before bundling'
   );
   const unitCommand = rootManifest.scripts['test:unit'] ?? '';
-  const unitComparisonIndex = unitCommand.indexOf('node scripts/check-openkit-cli.mjs');
+  const unitComparisonIndex = unitCommand.indexOf('node scripts/check-generated-files.mjs');
   const workspaceTestsIndex = unitCommand.indexOf('turbo run test');
   const rootTestsIndex = unitCommand.indexOf('node scripts/release-tests.mjs --root-node');
   assert.ok(

@@ -598,7 +598,7 @@ function prepareRootSuite(root) {
     '--filter=@openkit/nanocore...',
     '--concurrency=1',
   ]);
-  command([process.execPath, 'scripts/check-openkit-cli.mjs']);
+  command([process.execPath, 'scripts/check-generated-files.mjs']);
 }
 
 /** A standalone root shard cannot rely on an earlier preparation job. */

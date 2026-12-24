@@ -27,10 +27,21 @@ import {
 } from '../src/index.js';
 
 /**
+ * Resolves the directory that receives generated JSON Schema files.
+ */
+function outputDirectory(argv: readonly string[]): string {
+  const index = argv.indexOf('--out-dir');
+  if (index === -1) return path.resolve(process.cwd(), 'generated/json-schema');
+  const value = argv[index + 1];
+  if (!value || value.startsWith('--')) throw new Error('--out-dir needs a directory');
+  return path.resolve(process.cwd(), value);
+}
+
+/**
  * Writes selected protocol schemas as JSON Schema files.
  */
 async function main(): Promise<void> {
-  const outputDir = path.resolve(process.cwd(), 'generated/json-schema');
+  const outputDir = outputDirectory(process.argv.slice(2));
 
   await mkdir(outputDir, { recursive: true });
 

@@ -248,7 +248,7 @@ test('routine test:ci refuses a non-Vitest skip before root tests', (t) => {
     );
   }
   mkdirSync(path.join(root, 'scripts'));
-  writeFileSync(path.join(root, 'scripts/check-openkit-cli.mjs'), '');
+  writeFileSync(path.join(root, 'scripts/check-generated-files.mjs'), '');
   const result = runAdmissionFixture(`releaseTests(${JSON.stringify({ root })});`);
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stdout, /fixture.native > injected # SKIP/);

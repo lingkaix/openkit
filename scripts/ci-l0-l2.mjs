@@ -280,7 +280,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
         ['pnpm', 'exec', 'turbo', 'run', 'build', '--filter=@openkit/core-client...'],
         process.cwd()
       );
-      command([process.execPath, 'scripts/check-openkit-cli.mjs'], process.cwd());
+      command([process.execPath, 'scripts/check-generated-files.mjs'], process.cwd());
     } else if (
       args[0] === '--run' &&
       (args.length === 2 || (args.length === 4 && args[2] === '--workers'))

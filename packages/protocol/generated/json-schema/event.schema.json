@@ -3879,6 +3879,10 @@
                     }
                   ]
                 },
+                "logicalModelId": {
+                  "type": "string",
+                  "minLength": 1
+                },
                 "reasoningEffort": {
                   "type": "string",
                   "enum": [
@@ -14931,6 +14935,10 @@
                       "type": "null"
                     }
                   ]
+                },
+                "logicalModelId": {
+                  "type": "string",
+                  "minLength": 1
                 },
                 "reasoningEffort": {
                   "type": "string",
