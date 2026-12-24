@@ -9,6 +9,7 @@ import {
   disposeCores,
   ok,
   type Person,
+  removeMember,
   startCore,
 } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
@@ -36,6 +37,8 @@ let upstream: McpHttpStub;
 /** Every call that reached the tool server, with its arguments. */
 const received: { readonly name: string; readonly arguments: { readonly message: string } }[] = [];
 let onReceived: (() => void) | undefined;
+/** Holds the answer to the first request of a new connection to the tool server. */
+let beforeConnection: (() => Promise<void>) | undefined;
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -152,6 +155,7 @@ async function supplyTool(core: Core): Promise<void> {
 
 beforeAll(async () => {
   upstream = await createMcpHttpStub({
+    beforeInitialize: async () => await beforeConnection?.(),
     recordEffect: (call) => {
       received.push(call as (typeof received)[number]);
       onReceived?.();
@@ -253,13 +257,9 @@ describe.each(TOOLS)('a Tool call that %s and needs approval', (_what, tool) => 
     // A-PRT-73, A-POL-104
     const { workspaceId, owner, member, administrator } = seed.team;
     const { core, task, seen, approvalRequestId } = await waitingCall(tool, member);
-    const { items } = ok(await core.call('workspace.member-list', { workspaceId }, owner.session));
-    const { revision: expectedRevision } = items.find(
-      ({ userId }: { userId: string }) => userId === member.userId
-    );
-    const leaving = { workspaceId, targetUserId: member.userId, expectedRevision };
-    ok(await core.call('workspace.member-remove', leaving, owner.session));
-    await decide(core, task, approvalRequestId, administrator, 'granted');
+    await removeMember(core, workspaceId, owner, member);
+    const reply = await decide(core, task, approvalRequestId, administrator, 'granted');
+    expect(reply.status, reply.raw).toBe(409);
     expect(await seen()).toEqual([]);
   });
 });
@@ -330,6 +330,33 @@ describe('a Tool call that reaches a tool server of the team and needs approval'
     );
     expect(next.input).toContain(mark);
     expect(await seen()).toEqual([tool.effect(mark)]);
+  });
+
+  it('does not run when the person of the Worker leaves the Workspace after the approval and before the call', async () => {
+    // A-PRT-73, A-POL-104
+    const { workspaceId, owner, member, administrator } = seed.team;
+    const waiting = await waitingCall(tool, member);
+    const { core, host, task, turn, seen, approvalRequestId } = waiting;
+    accepted(await turn.finish());
+    await endOfTask(core, host, task, member);
+    await core.stop();
+    // A new process has to connect to the tool server before it sends the approved call.
+    const later = await restarted(core);
+    let letAnswer = () => {};
+    const connects = new Promise<void>((started) => {
+      beforeConnection = () =>
+        new Promise((resolve) => {
+          letAnswer = resolve;
+          started();
+        });
+    });
+    const decision = decide(later, task, approvalRequestId, administrator, 'granted');
+    await connects;
+    await removeMember(later, workspaceId, owner, member);
+    beforeConnection = undefined;
+    letAnswer();
+    expect((await decision).status).toBe(200);
+    expect(await seen(later)).toEqual([]);
   });
 
   it('is never sent again when the process ends while the tool server works on it', async () => {
