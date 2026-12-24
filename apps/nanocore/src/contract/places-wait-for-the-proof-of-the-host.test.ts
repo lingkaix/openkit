@@ -85,6 +85,30 @@ describe('the place of a Worker on the Host', () => {
     expect((await endOfTask(next, host, later, owner)).status).toBe('completed');
   });
 
+  it('is free when the proof comes after the time for the stop is over, also after a crash of Core', async () => {
+    // A-FLT-16, A-FLT-50, A-FLT-53
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const ordinary = host.worker;
+    host.worker = (turn) => turn.start();
+    host.stops = false;
+    await workerTurn(host, await startTask(core, workspaceId, owner));
+    await core.kill();
+    await host.disconnect();
+
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    host.worker = ordinary;
+    const second = await startTask(next, workspaceId, owner);
+    // Core asks for a stop for two minutes. After that the Sandbox counts as lost, and its place is taken.
+    await new Promise((resolve) => setTimeout(resolve, 130_000));
+    expect(host.failure).toBeUndefined();
+    expect(host.turns).toHaveLength(1);
+
+    host.stops = true;
+    expect((await endOfTask(next, host, second, owner)).status).toBe('completed');
+  }, 300_000);
+
   it('is given up after a crash of Core only by an administrator who knows its current state', async () => {
     // A-POL-60, A-POL-65
     const { workspaceId, owner, member, outsider, administrator } = seed.team;
