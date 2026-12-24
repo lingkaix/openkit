@@ -989,6 +989,8 @@ export function createWorkerTurnRunner(deps: {
     } catch (error) {
       const refusal = refusalOf(error);
       if (!refusal) return giveUp(error);
+      // This Core is about to end, and the next one reads the result of the Worker again.
+      if (endingsOver.signal.aborted) return giveUp(error);
       logRedactedErrorCause('worker_turn_end_waits', error, { workspaceId, turnId, refusal });
       const since = ending.completedAt ?? new Date().toISOString();
       const waiting: WaitingEnding = { workspaceId, since, refusal, stored: Promise.resolve() };
