@@ -1227,7 +1227,9 @@ function isCollectiblePlaceMember(
 
 export type PendingPlaceFileDeliveryReason =
   | 'sandbox_open'
-  | 'sandbox_lost_or_stopping'
+  | 'sandbox_stopping'
+  | 'sandbox_lost'
+  | 'host_unreachable'
   | 'fenced_answer_held';
 
 export interface PendingPlaceFileDeliveryBlocker {
@@ -1393,9 +1395,13 @@ export function findPendingPlaceFileDeliveriesInTx(
         }
 
         const reason: PendingPlaceFileDeliveryReason =
-          sandbox.lifecycleState === 'lost' || sandbox.lifecycleState === 'closing'
-            ? 'sandbox_lost_or_stopping'
-            : 'sandbox_open';
+          hostLifecycleState === 'Unreachable'
+            ? 'host_unreachable'
+            : sandbox.lifecycleState === 'closing'
+              ? 'sandbox_stopping'
+              : sandbox.lifecycleState === 'lost'
+                ? 'sandbox_lost'
+                : 'sandbox_open';
         return {
           status: 'waiting',
           blocker: {
@@ -1408,8 +1414,12 @@ export function findPendingPlaceFileDeliveriesInTx(
     }
 
     return { status: 'clear' };
-  } catch {
-    return { status: 'unreadable', detail: 'place-sandbox-state-unreadable' };
+  } catch (error) {
+    const detail =
+      error instanceof StorageOperationRefusalError && error.diagnostic?.check
+        ? error.diagnostic.check
+        : 'place-sandbox-state-unreadable';
+    return { status: 'unreadable', detail };
   }
 }
 

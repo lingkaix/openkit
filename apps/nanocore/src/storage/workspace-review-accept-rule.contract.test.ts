@@ -822,8 +822,42 @@ describe('Clean-room accept rule contract (cleanroom-s2-accept-1224.md)', () => 
     expect(blockedLost.status).toBe(409);
     expect(blockedLost.body.code).toBe('slot_collection_active');
     expect(blockedLost.body.message).toBe(
-      `The Host that holds these files cannot be reached yet, so files from Turn ${turn2} may still arrive. Accept after the Host is back or an administrator fences it.`
+      `The Host that holds these files cannot be reached right now, so files from Turn ${turn2} may still arrive. Accept after the Host is back, or ask an administrator.`
     );
+    expect(blockedLost.body.message).not.toMatch(/fence/i);
+
+    // AR1: When the Host is Online and the Sandbox is only stopping (`closing`),
+    // Core must NOT falsely claim the Host is unreachable or suggest fencing.
+    seedHost(core.dataRoot, { targetId, lifecycleState: 'Online' });
+    seedSandbox(core.dataRoot, {
+      sandboxRuntimeId,
+      sandboxBindingRef,
+      targetId,
+      lifecycleState: 'closing',
+    });
+    const blockedStoppingOnline = await decideAccept(core, workspaceId, reviewId, owner.session);
+    expect(blockedStoppingOnline.status).toBe(409);
+    expect(blockedStoppingOnline.body.code).toBe('slot_collection_active');
+    expect(blockedStoppingOnline.body.message).toBe(
+      `Core is still finishing cleanup and file collection for Turn ${turn2}. Accept after it finishes; any remaining changes will be in a newer review.`
+    );
+    expect(blockedStoppingOnline.body.message).not.toMatch(/cannot be reached|fence/i);
+
+    // AR1: When the Host is Online and the Sandbox is `lost` (reconciling after reconnect),
+    // Core must NOT falsely claim the Host cannot be reached or suggest fencing.
+    seedSandbox(core.dataRoot, {
+      sandboxRuntimeId,
+      sandboxBindingRef,
+      targetId,
+      lifecycleState: 'lost',
+    });
+    const blockedLostOnline = await decideAccept(core, workspaceId, reviewId, owner.session);
+    expect(blockedLostOnline.status).toBe(409);
+    expect(blockedLostOnline.body.code).toBe('slot_collection_active');
+    expect(blockedLostOnline.body.message).toBe(
+      `Core is still reconciling the stopped Sandbox for Turn ${turn2}, so its files may still arrive. Try again after reconciliation finishes, or ask an administrator.`
+    );
+    expect(blockedLostOnline.body.message).not.toMatch(/cannot be reached|fence/i);
 
     // Host becomes Fenced, BUT Core ALREADY holds a succeeded Host capture answer for Turn 2 ->
     // Standard 2: Fenced Host MUST NOT lift the guard while Core still holds the unstored answer!
@@ -1292,6 +1326,11 @@ describe('Clean-room accept rule contract (cleanroom-s2-accept-1224.md)', () => 
     expect(unreadable.body.message).toBe(
       'Core cannot read the state of the Sandbox that holds these files. An operator must repair it.'
     );
+    // AR3: Operator log records the closed check name for unreadable state, without private IDs.
+    expect(core.output()).toContain('Workspace review accept needs recovery.');
+    expect(core.output()).toContain('place-sandbox-state-unreadable');
+    expect(core.output()).not.toContain(badT2);
+    expect(core.output()).not.toContain(badReview);
 
     // Superseded review actionable copy.
     const slotSup = await createThreadAndTurns(core, workspaceId, owner, 'workspace', 2);
@@ -1523,5 +1562,82 @@ describe('Clean-room accept rule contract (cleanroom-s2-accept-1224.md)', () => 
     // Accepting Turn 1's review MUST succeed (200) rather than sending the person to a non-existent review.
     const accepted = ok(await decideAccept(core, workspaceId, reviewId, owner.session));
     expect(accepted.review.status).toBe('accepted');
+  }, 60_000);
+
+  it('AR2 (work slot scoping): an uncollected Worker on slot B of the same storage does NOT block accepting a review on slot A', async () => {
+    const { core, workspaceId, owner } = await bootFreshCore();
+    const { threadId, turnIds } = await createThreadAndTurns(
+      core,
+      workspaceId,
+      owner,
+      'workspace',
+      2
+    );
+    const [turnA, turnB] = turnIds as [string, string];
+
+    const sharedStorageRef = allocateEntityId('wst');
+    const slotA = 'slot_ar2_a';
+    const slotB = 'slot_ar2_b';
+    const targetId = 'tgt_ar2_slots';
+    const sandboxRuntimeId = allocateEntityId('sbxi');
+    const sandboxBindingRef = `bind_${sandboxRuntimeId}`;
+    const launchA = allocateEntityId('launch');
+    const launchB = allocateEntityId('launch');
+
+    seedHost(core.dataRoot, { targetId, lifecycleState: 'Online' });
+    seedVolume(core.dataRoot, {
+      workspaceId,
+      storageRef: sharedStorageRef,
+      targetId,
+      workSlot: slotB,
+      state: 'attached',
+      sandboxBindingRef,
+    });
+    seedSandbox(core.dataRoot, {
+      sandboxRuntimeId,
+      sandboxBindingRef,
+      targetId,
+      lifecycleState: 'open',
+    });
+
+    // Turn A produced a pending review on (sharedStorageRef, slotA).
+    const { reviewId: reviewA } = await publishReviewForTurn(
+      core,
+      {
+        workspaceId,
+        threadId,
+        turnId: turnA,
+        storageRef: sharedStorageRef,
+        workSlot: slotA,
+        sandboxRuntimeId,
+        attemptId: 'att_ar2_a',
+        launchId: launchA,
+        packageSnapshotId: 'pkg_ar2_a',
+        base: snapshot('c'),
+        head: snapshot('d'),
+      },
+      owner.session
+    );
+
+    // Turn B is an uncollected Worker in the open Sandbox on the SAME storageRef, but on slotB!
+    seedAttemptAndMember(core.dataRoot, {
+      workspaceId,
+      userId: owner.userId,
+      threadId,
+      turnId: turnB,
+      attemptId: 'att_ar2_b',
+      launchId: launchB,
+      packageSnapshotId: 'pkg_ar2_b',
+      storageRef: sharedStorageRef,
+      workSlot: slotB,
+      targetId,
+      sandboxRuntimeId,
+      sandboxBindingRef,
+      includeParticipant: true,
+    });
+
+    // Accepting slotA MUST succeed (200) because Turn B owes files only on slotB.
+    const acceptedA = ok(await decideAccept(core, workspaceId, reviewA, owner.session));
+    expect(acceptedA.review.status).toBe('accepted');
   }, 60_000);
 });

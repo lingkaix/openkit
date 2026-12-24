@@ -764,6 +764,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
               | 'recovery_required';
             readonly blockingTurnId: string | null;
             readonly reason?: PendingPlaceFileDeliveryReason | 'unreadable' | null;
+            readonly detail?: string | null;
           },
     answer: {
       requested: (_ctx, input: { readonly finish: ControlWorkspaceReviewFinish }) =>
@@ -845,6 +846,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
               code: 'recovery_required' as const,
               blockingTurnId: null,
               reason: 'unreadable' as const,
+              detail: pending.detail,
             };
           }
           if (pending.status === 'waiting') {
