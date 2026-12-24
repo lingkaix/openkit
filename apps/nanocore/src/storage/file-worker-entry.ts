@@ -1773,6 +1773,13 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
   }
 }
 
+/** What failed. The text of a file system error ends with its call and its paths, and an answer shows no path (A-PRT-122). */
+function messageOf(error: unknown): string {
+  if (!(error instanceof Error)) return 'File worker operation failed.';
+  const { syscall } = error as NodeJS.ErrnoException;
+  return syscall ? (error.message.split(`, ${syscall}`)[0] ?? '') : error.message;
+}
+
 if (parentPort) {
   const port = parentPort;
   port.on('message', (message: FileWorkerRequest) => {
@@ -1791,7 +1798,7 @@ if (parentPort) {
                 id: message.id,
                 ok: false,
                 code: 'io_error',
-                message: error instanceof Error ? error.message : 'File worker operation failed.',
+                message: messageOf(error),
               };
         port.postMessage(reply);
       });
