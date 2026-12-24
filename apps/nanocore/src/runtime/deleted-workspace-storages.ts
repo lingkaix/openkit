@@ -79,12 +79,20 @@ export function createDeletedWorkspaceStorageRemoval({
     };
   };
 
+  /** Records the end if Core has the answer of the Host, and tells whether the storage is gone. */
+  const isRemoved = async (storageRef: string): Promise<boolean> => {
+    await settle(storageRef);
+    return (await readWorkerStorageBindingOffMain(dataRoot, storageRef))?.state === 'purged';
+  };
+
   const remove = async (binding: WorkerStorageBinding): Promise<boolean> => {
     // A stop still has to prove its end first, and that proof makes the storage idle.
     if (binding.state !== 'idle' && binding.state !== 'purge-pending') return false;
     const volumeTarget = await readyHostOf(binding);
     if (binding.hostStoreId && !volumeTarget) return false;
     const { storageRef } = binding;
+    // The Host may have answered while nobody waited, or before Core ended. It is not asked twice.
+    if (binding.state === 'purge-pending' && (await isRemoved(storageRef))) return true;
     const pending =
       binding.state === 'purge-pending'
         ? binding
@@ -105,8 +113,7 @@ export function createDeletedWorkspaceStorageRemoval({
       deadline: Date.now() + HOST_ANSWER_MS,
       signal: shutdown,
     });
-    await settle(storageRef);
-    return (await readWorkerStorageBindingOffMain(dataRoot, storageRef))?.state === 'purged';
+    return isRemoved(storageRef);
   };
 
   /** Returns whether a later attempt has something to do. */
