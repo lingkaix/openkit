@@ -214,14 +214,16 @@ export function createWorkerEnvironmentOperations(
     };
   }
 
-  function contributorIsAuthorized(
+  /**
+   * Whether the caller may read the work that used a storage. The storage belongs to its Workspace:
+   * who worked in it is a fact about it, and gives no right to it.
+   */
+  function contributorIsVisible(
     context: WorkerEnvironmentOperationContext,
     visible: ReadonlySet<string>
   ): (contributor: WorkerStorageContributor) => boolean {
     return (contributor) =>
-      contributor.workspaceId === context.workspaceId &&
-      contributor.responsibleUserId === context.actor.userId &&
-      visible.has(contributor.threadId);
+      contributor.workspaceId === context.workspaceId && visible.has(contributor.threadId);
   }
 
   async function readAuthorizedBinding(
@@ -239,7 +241,7 @@ export function createWorkerEnvironmentOperations(
       context,
       binding.contributors.map((contributor) => contributor.threadId)
     );
-    if (!binding.contributors.every(contributorIsAuthorized(context, visible))) {
+    if (!binding.contributors.every(contributorIsVisible(context, visible))) {
       throw new WorkerEnvironmentOperationError('not_found', 'Worker environment was not found.');
     }
     return binding;
@@ -277,22 +279,15 @@ export function createWorkerEnvironmentOperations(
       await requireOperationAuthority(context, false);
       const allBindings = await listWorkerStorageBindingsOffMain(dataRoot, context.workspaceId);
       await requireOperationAuthority(context, false);
-      const ownCandidates = allBindings.filter((binding) =>
-        binding.contributors.every(
-          (contributor) =>
-            contributor.workspaceId === context.workspaceId &&
-            contributor.responsibleUserId === context.actor.userId
-        )
-      );
-      const threadIds = ownCandidates.flatMap((binding) =>
+      const threadIds = allBindings.flatMap((binding) =>
         binding.contributors.map((contributor) => contributor.threadId)
       );
       const { visible } =
         threadIds.length > 0
           ? await visibleThreadsFor(context, threadIds)
           : { visible: new Set<string>() };
-      const items = ownCandidates.filter((binding) =>
-        binding.contributors.every(contributorIsAuthorized(context, visible))
+      const items = allBindings.filter((binding) =>
+        binding.contributors.every(contributorIsVisible(context, visible))
       );
       const start = input.after
         ? items.findIndex((binding) => binding.storageRef === input.after) + 1
@@ -337,7 +332,11 @@ export function createWorkerEnvironmentOperations(
       ]);
       if (
         !visible.has(input.threadId) ||
-        !selected.binding.contributors.every(contributorIsAuthorized(context, visible))
+        !selected.binding.contributors.every(contributorIsVisible(context, visible)) ||
+        // New work in the storage of another person waits for the shared Worker environment.
+        selected.binding.contributors.some(
+          ({ responsibleUserId }) => responsibleUserId !== context.actor.userId
+        )
       ) {
         throw new WorkerEnvironmentOperationError('not_found', 'Worker environment was not found.');
       }
@@ -436,7 +435,7 @@ export function createWorkerEnvironmentOperations(
             context,
             binding.contributors.map((contributor) => contributor.threadId)
           );
-          if (!binding.contributors.every(contributorIsAuthorized(context, visible))) {
+          if (!binding.contributors.every(contributorIsVisible(context, visible))) {
             throw new WorkerEnvironmentOperationError(
               'not_found',
               'Worker environment was not found.'
@@ -466,7 +465,7 @@ export function createWorkerEnvironmentOperations(
             priorVolumeCommit.binding.contributors.map((contributor) => contributor.threadId)
           );
           if (
-            !priorVolumeCommit.binding.contributors.every(contributorIsAuthorized(context, visible))
+            !priorVolumeCommit.binding.contributors.every(contributorIsVisible(context, visible))
           ) {
             throw new WorkerEnvironmentOperationError(
               'not_found',
