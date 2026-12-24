@@ -5,13 +5,13 @@ import type { WorkspaceDb } from '../storage/db.js';
 import {
   beginWorkerCheckpointOffMain,
   bindWorkerCheckpointOffMain,
-  deriveWorkerCheckpointStage,
   findWorkerCheckpointByTurnOffMain,
   getWorkerCheckpointOffMain,
   listExportableWorkerCheckpointsOffMain,
   listThreadWorkerCheckpointsOffMain,
   type WorkerCheckpointRecord,
 } from '../storage/worker-checkpoint-storage-ops.js';
+import { deriveWorkerCheckpointStage } from './worker-checkpoint-stage.js';
 
 export {
   beginWorkerCheckpointOffMain,

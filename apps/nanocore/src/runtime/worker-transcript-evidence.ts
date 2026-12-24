@@ -19,7 +19,6 @@ import {
   evidenceBundleFromRow,
   recordEvidenceBundleInTx,
 } from '../storage/evidence-bundle-records.js';
-import { deriveWorkerCheckpointStage } from '../storage/worker-checkpoint-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type AgentEnvironmentPackageSnapshotReadRecord,
@@ -29,6 +28,7 @@ import { type HistoryWriter, refuseHistoryConflict } from './history-events.js';
 import { historyIntegrityError, readTurnRow, type TurnRow } from './history-records.js';
 import { type RuntimeEvidence, recordRuntimeEvidenceInTx } from './runtime-evidence-v1.js';
 import type { WorkspaceHistoryScope } from './work-history.js';
+import { deriveWorkerCheckpointStage } from './worker-checkpoint-stage.js';
 
 /** What Core knows about one file that a Worker writes about its Turn, before it looks at its records. */
 export const TranscriptFileSchema = z.strictObject({
