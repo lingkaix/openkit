@@ -628,6 +628,58 @@ it('starts nothing when nobody answered in time, and the conversation shows it',
   expect(titled(await items(), 'Task Mode handoff')).toEqual([]);
 });
 
+it('XM2 (INTERRUPT-CONTRACT-1224): stopping an active Assistant chat answers the waiting submission with 499 provider_call_aborted and stores the Turn as interrupted, while a provider failure stays 502', async () => {
+  const { core } = await open(seed);
+  const talking = await talk(core);
+  const previousAnswer = provider.answer;
+  provider.answer = () => ({ text: 'Holding...', hold: true });
+  try {
+    const requestId = randomUUID();
+    const pendingSubmit = talking.submit('Draft a summary that I will stop mid-flight.', requestId);
+    await expect
+      .poll(() => provider.waiting(), { timeout: 15_000, interval: 50 })
+      .toBeGreaterThanOrEqual(1);
+
+    const activeTurn = ok(
+      await talking.call('thread.timeline', { threadId: talking.threadId })
+    ).runs.find((run: { status: string }) => run.status === 'running');
+    expect(activeTurn).toBeDefined();
+
+    ok(await talking.call('turn.interrupt', { threadId: talking.threadId, turnId: activeTurn.id }));
+
+    const abortedResponse = await pendingSubmit;
+    expect(abortedResponse).toMatchObject({
+      status: 499,
+      body: { code: 'provider_call_aborted' },
+    });
+
+    const storedTurn = ok(
+      await talking.call('turn.read', { threadId: talking.threadId, turnId: activeTurn.id })
+    );
+    expect(storedTurn.status).toBe('interrupted');
+    expect(storedTurn.error?.code).toBe('provider_call_aborted');
+
+    // Replaying the exact same requestId returns the same typed 499 confirmation.
+    const replayAborted = await talking.submit(
+      'Draft a summary that I will stop mid-flight.',
+      requestId
+    );
+    expect(replayAborted).toMatchObject({
+      status: 499,
+      body: { code: 'provider_call_aborted' },
+    });
+
+    // Negative control: a provider failure without a stop must NOT look like a stop.
+    provider.answer = () => ({ status: 500, message: 'Upstream down' });
+    const failedResponse = await talking.submit('Trigger a provider error without stopping.');
+    expect(failedResponse.status).toBe(502);
+    expect(failedResponse.body.code).not.toBe('provider_call_aborted');
+  } finally {
+    provider.answer = previousAnswer;
+    provider.settle('complete');
+  }
+}, 60_000);
+
 it('cannot be answered by an administrator for the person, and nothing starts', async () => {
   const { core, host } = await open(seed);
   const { workspaceId, administrator } = seed.team;

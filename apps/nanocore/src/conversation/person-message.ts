@@ -6,6 +6,7 @@ import type { CoreServices } from '../composition/core-module.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
 import { type AssistantRun, assistantResultItem } from '../internal-agents/assistant-turn.js';
 import { OperationError } from '../operation-error.js';
+import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
 import type { ConversationMessage } from '../runtime/conversation-turns.js';
 import { openTurnFile } from '../runtime/turn-files.js';
 import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
@@ -177,6 +178,13 @@ export function requireResult(turn: Turn): Item {
   if (turn.status === 'completed' && item) return item;
   const code = turn.error?.code ?? 'internal_agent_aborted';
   const message = turn.error?.message ?? 'The request ended without an answer.';
+  if (
+    turn.status === 'interrupted' &&
+    turn.agentId === QUICK_CHAT_AGENT_ID &&
+    (code === 'provider_call_aborted' || code === 'internal_agent_aborted')
+  ) {
+    throw new OperationError('provider_call_aborted', message, 499);
+  }
   // A failed Turn without an Agent asked no model: what it wanted to change had changed meanwhile.
   const isModelFailure = turn.status === 'failed' && turn.agentId !== null;
   throw new OperationError(

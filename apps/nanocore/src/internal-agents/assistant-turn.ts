@@ -2,6 +2,7 @@ import { deriveEntityId, type Item, type Turn } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { recoverWorkspaces } from '../bootstrap/workspace-recovery-walk.js';
 import { OperationError } from '../operation-error.js';
+import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
 import { handoffIds, handoffRequestId } from '../runtime/assistant-handoff.js';
 import type { ProposedHandoff } from '../runtime/assistant-handoff-operations.js';
 import { askForHandoff } from '../runtime/assistant-handoffs.js';
@@ -245,7 +246,10 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     }
     const stopped = stop.controller.signal.aborted
       ? {
-          code: 'internal_agent_aborted',
+          code:
+            stop.as === 'interrupted' && input.turn.agentId === QUICK_CHAT_AGENT_ID
+              ? 'provider_call_aborted'
+              : 'internal_agent_aborted',
           explanation:
             stop.as === 'cancelled'
               ? `${role.name} stopped because nobody waits for its answer any more.`
