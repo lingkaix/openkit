@@ -25,7 +25,6 @@ const STORAGE_TEST_GRANDFATHERED_PATHS = new Set([
   'apps/nanocore/src/auth/bootstrap-token.test.ts',
   'apps/nanocore/src/auth/identity.test.ts',
   'apps/nanocore/src/auth/user-lifecycle.test.ts',
-  'apps/nanocore/src/bootstrap/audit.test.ts',
   'apps/nanocore/src/docker/app-persistence-smoke.test.ts',
   // Existing Mode assertions moved unchanged to isolated files; no new storage-coupled cases.
   'apps/nanocore/src/policy/goal-task-classification.test.ts',
@@ -42,7 +41,6 @@ const STORAGE_TEST_SUPPORT = 'apps/nanocore/src/storage/test-support/';
 const STORAGE_TEST_SUPPORT_IMPORTERS = new Set([
   'apps/nanocore/src/artifact-reviews.test.ts',
   'apps/nanocore/src/attention.test.ts',
-  'apps/nanocore/src/bootstrap/audit.test.ts',
   'apps/nanocore/src/conversation/navigation.test.ts',
   'apps/nanocore/src/docker/app-persistence-smoke.test.ts',
   'apps/nanocore/src/evaluation/evaluation-storage.test.ts',
