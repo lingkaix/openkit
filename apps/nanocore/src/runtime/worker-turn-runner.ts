@@ -3852,7 +3852,8 @@ export function createWorkerTurnRunner(deps: {
               attempt?.disposition === 'accepted' ||
               sandboxTurnIds.has(row.turnId);
             if (launched && attempt?.disposition === 'not_accepted') {
-              // Core prepared a Sandbox, but the Worker never got its Turn, so nothing is unknown.
+              // The Worker never got its Turn. Core may have stopped before the Host made a Sandbox,
+              // so this ending does not name a package.
               await updateWorkerAttemptOffMain(
                 dataRoot,
                 {
@@ -3869,9 +3870,6 @@ export function createWorkerTurnRunner(deps: {
                   code: 'core_restarted_before_launch',
                   message: 'Core restarted before the Worker started. Send the request again.',
                 },
-                ...(attempt.launchId && attempt.inputRef
-                  ? { launchId: attempt.launchId, packageSnapshotId: attempt.inputRef }
-                  : {}),
               });
             } else if (launched) {
               // Core restarted while a Worker was running: outcome is unknown, project as interrupted (A3 / T11-T13)!
