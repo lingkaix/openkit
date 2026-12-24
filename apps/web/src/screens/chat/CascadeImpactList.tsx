@@ -93,8 +93,9 @@ export function CascadeImpactList({
   if (!preview) return null;
 
   const affected: CascadeAffectedSummary = preview.affected;
+  const hasHiddenWork = Boolean(affected.hiddenWorkNotice);
 
-  if (affected.totalAffectedCount === 0) {
+  if (affected.totalAffectedCount === 0 && !hasHiddenWork) {
     return (
       <p className="text-xs text-fg-muted" data-testid="cascade-impact-empty">
         No active work or waiting requests will be affected.
@@ -111,10 +112,12 @@ export function CascadeImpactList({
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <p className="text-xs font-bold text-fg">What this will affect</p>
-        {affected.hasRunningDescendants ? (
+        {affected.runningCount > 0 ? (
           <Badge tone="negative">
             {affected.runningCount} running {affected.runningCount === 1 ? 'item' : 'items'}
           </Badge>
+        ) : affected.hasRunningDescendants ? (
+          <Badge tone="negative">Running work</Badge>
         ) : (
           <Badge tone="neutral">{affected.totalAffectedCount} affected</Badge>
         )}
@@ -123,6 +126,12 @@ export function CascadeImpactList({
       {affected.hasRunningDescendants ? (
         <p className="text-xs text-fg">
           Active work is still running. Confirming stops the running work listed below.
+        </p>
+      ) : null}
+
+      {affected.hiddenWorkNotice ? (
+        <p className="text-xs text-fg-muted" data-testid="cascade-hidden-work-notice">
+          {affected.hiddenWorkNotice}
         </p>
       ) : null}
 

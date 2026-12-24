@@ -68,11 +68,20 @@ describe.each(intents)('A-PRT-59: the grant of $operation', (intent) => {
     const goal = await arrangeGoalResult();
     const request = await intent.raise(goal);
     const before = await goal.read();
+    const preview = ok(
+      await goal.call('work.cascade-preview', {
+        ...goal.address,
+        action: 'goal.cancel',
+      })
+    );
     ok(
       await goal.call('goal.cancel', {
         ...goal.address,
         expectedRevision: before.goal.changeRevision,
         reason: 'Abandoned',
+        ...(preview.confirmationRequired
+          ? { confirmCascadeDigest: preview.confirmationDigest }
+          : {}),
       })
     );
     expect((await goal.decide(intent.operation, request.requestId)).status).toBe(409);

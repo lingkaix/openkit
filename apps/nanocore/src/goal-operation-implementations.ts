@@ -10,8 +10,9 @@ import {
 import { OperationError } from './operation-error.js';
 import { type Change, goalOperations } from './runtime/goal-commands.js';
 import { COMPLETION_ACCEPTANCE, PLAN_APPROVAL } from './runtime/goal-decisions.js';
-import { assertCascadeConfirmation, previewCascadeImpact } from './runtime/work-lineage.js';
+import { formatCascadeConfirmationRefusal, previewCascadeImpact } from './runtime/work-lineage.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
+import { StorageOperationRefusalError } from './storage/core-write-operation-table.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 
 type OmitAuthority<T> = T extends Change
@@ -33,7 +34,10 @@ export function createGoalOperationImplementations(
   coordinator: GoalCoordinator,
   nameNewThread: NameNewThread
 ) {
-  async function command(context: AdmittedOperationContext, input: OmitAuthority<Change>) {
+  async function commandWithReplay(
+    context: AdmittedOperationContext,
+    input: OmitAuthority<Change>
+  ) {
     const byCoordinator =
       context.kind === 'coordinator' && COORDINATOR_WORK.includes(input.operation);
     if (context.kind !== 'public' && !byCoordinator)
@@ -61,7 +65,78 @@ export function createGoalOperationImplementations(
         ...{ workspaceId: goal.workspaceId, threadId: goal.threadId, words: goal.intent },
         actor: context.actorRef,
       });
-    return result.value;
+    return result;
+  }
+  async function command(context: AdmittedOperationContext, input: OmitAuthority<Change>) {
+    return (await commandWithReplay(context, input)).value;
+  }
+  async function runCascadingGoalCommand<Op extends 'goal.cancel' | 'goal.card.cancel'>(
+    context: AdmittedOperationContext,
+    operation: Op,
+    input: Omit<Extract<OmitAuthority<Change>, { operation: Op }>, 'operation' | 'modelRole'>
+  ) {
+    if (context.modelRole === undefined) {
+      throw new OperationError(
+        'forbidden',
+        'Missing admission modelRole; cannot verify cascade caller authority.',
+        403
+      );
+    }
+    const cardId = 'cardId' in input && typeof input.cardId === 'string' ? input.cardId : undefined;
+    const previewInput = {
+      workspaceId: input.workspaceId,
+      action: operation,
+      threadId: input.threadId,
+      goalId: input.goalId,
+      ...(cardId !== undefined ? { cardId } : {}),
+    };
+    const preCommitPreview = await previewCascadeImpact(
+      dataRoot,
+      previewInput,
+      context.caller,
+      context.signal
+    ).catch((error: unknown) => {
+      if (
+        (error instanceof StorageOperationRefusalError || error instanceof OperationError) &&
+        error.code === 'not_found'
+      ) {
+        return null;
+      }
+      throw error;
+    });
+    try {
+      const result = await commandWithReplay(context, {
+        ...input,
+        operation,
+        modelRole: context.modelRole,
+      } as OmitAuthority<Change>);
+      // Omit `affected` on an idempotent replay; only a fresh commit reports what it stopped.
+      if (result.replayed || !preCommitPreview) return result.value;
+      return { ...result.value, affected: preCommitPreview.affected };
+    } catch (error) {
+      if (
+        (error instanceof StorageOperationRefusalError || error instanceof OperationError) &&
+        error.code === 'cascade_confirmation_required'
+      ) {
+        const fresh = await previewCascadeImpact(
+          dataRoot,
+          previewInput,
+          context.caller,
+          context.signal
+        );
+        const refusal = formatCascadeConfirmationRefusal({
+          action: operation,
+          affected: fresh.affected,
+          confirmationDigest: fresh.confirmationDigest,
+          isModelCaller: context.modelRole !== null,
+        });
+        throw new OperationError('cascade_confirmation_required', refusal.message, 409, {
+          details: refusal.details,
+          cause: error,
+        });
+      }
+      throw error;
+    }
   }
   async function view(
     context: AdmittedOperationContext,
@@ -130,31 +205,8 @@ export function createGoalOperationImplementations(
       command(context, { ...input, operation: 'goal.card.create' }),
     'goal.card.edit': (input, context) =>
       command(context, { ...input, operation: 'goal.card.edit' }),
-    'goal.card.cancel': async (input, context) => {
-      const { confirmCascadeDigest, ...rest } = input;
-      const preview = await previewCascadeImpact(
-        dataRoot,
-        {
-          workspaceId: rest.workspaceId,
-          action: 'goal.card.cancel',
-          threadId: rest.threadId,
-          goalId: rest.goalId,
-          cardId: rest.cardId,
-        },
-        context.caller,
-        context.signal
-      );
-      assertCascadeConfirmation({
-        action: 'goal.card.cancel',
-        affected: preview.affected,
-        confirmationDigest: preview.confirmationDigest,
-        confirmCascadeDigest,
-        context,
-        targetGoalId: rest.goalId,
-      });
-      const viewResult = await command(context, { ...rest, operation: 'goal.card.cancel' });
-      return { ...viewResult, affected: preview.affected };
-    },
+    'goal.card.cancel': (input, context) =>
+      runCascadingGoalCommand(context, 'goal.card.cancel', input),
     'goal.plan.propose': (input, context) =>
       command(context, { ...input, operation: 'goal.plan.propose' }),
     'goal.plan.approve': (input, context) => decide(context, PLAN_APPROVAL, input),
@@ -170,29 +222,7 @@ export function createGoalOperationImplementations(
         );
       return decide(context, COMPLETION_ACCEPTANCE, { ...address, pendingRequestId, decision });
     },
-    'goal.cancel': async (input, context) => {
-      const { confirmCascadeDigest, ...rest } = input;
-      const preview = await previewCascadeImpact(
-        dataRoot,
-        {
-          workspaceId: rest.workspaceId,
-          action: 'goal.cancel',
-          threadId: rest.threadId,
-          goalId: rest.goalId,
-        },
-        context.caller,
-        context.signal
-      );
-      assertCascadeConfirmation({
-        action: 'goal.cancel',
-        affected: preview.affected,
-        confirmationDigest: preview.confirmationDigest,
-        confirmCascadeDigest,
-        context,
-      });
-      const viewResult = await command(context, { ...rest, operation: 'goal.cancel' });
-      return { ...viewResult, affected: preview.affected };
-    },
+    'goal.cancel': (input, context) => runCascadingGoalCommand(context, 'goal.cancel', input),
     'goal.read': (input, context) => view(context, input),
   } satisfies Partial<FamilyImplementations<typeof GOAL_OPERATION_DEFINITIONS>>;
 }

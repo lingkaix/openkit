@@ -97,6 +97,8 @@ export const CascadeAffectedSummarySchema = z
     totalAffectedCount: z.number().int().nonnegative(),
     runningCount: z.number().int().nonnegative(),
     hasRunningDescendants: z.boolean(),
+    /** Plain notice present only when work the caller cannot view will also be stopped. */
+    hiddenWorkNotice: z.string().min(1).optional(),
   })
   .strict();
 

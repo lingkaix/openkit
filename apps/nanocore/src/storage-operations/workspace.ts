@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import type { CascadeAffectedSummary } from '@openkit/app-api-schemas';
 import { WorkspaceConfigSchema } from '@openkit/config-schema';
 import {
   type ActorRef,
@@ -63,6 +64,10 @@ import {
   readThreadRow,
 } from '../runtime/history-records.js';
 import { isEndedTurn } from '../runtime/history-turns.js';
+import {
+  LocalCascadeAffectedSummarySchema,
+  planAndProjectCascadeInTx,
+} from '../runtime/work-lineage.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import {
   archiveWorkEffects,
@@ -2040,7 +2045,17 @@ function createOwnershipTransferSpec<TOp extends string>(
 /** Workspace-owned off-Main storage operations registered in the shared storage worker. */
 type ArchiveCommand = 'workspace.archive' | 'workspace.unarchive';
 type ArchiveCommit = z.output<typeof WorkspaceLifecycleArchiveCommitSchema>;
-type ArchiveInput = { caller: StorageCaller; commit: ArchiveCommit };
+const ArchiveModelRoleSchema = z.enum(['coordinator', 'worker', 'other']).nullable();
+const ArchiveCascadeDigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+type ArchiveInput = {
+  caller: StorageCaller;
+  commit: ArchiveCommit;
+  modelRole?: 'coordinator' | 'worker' | 'other' | null | undefined;
+  confirmCascadeDigest?: string | undefined;
+};
+type ArchiveRecordResult = CoreWorkspaceRegistryRecord & {
+  readonly affected?: CascadeAffectedSummary | undefined;
+};
 const DeleteCut = z.strictObject({
   generation: z.int().positive(),
   revision: z.int().positive(),
@@ -2258,17 +2273,35 @@ function archiveStep<const Op extends string>(
   op: Op,
   stage: 'begin' | 'finish' | 'chain' | 'reopen'
 ) {
+  const outputSchema =
+    stage === 'begin'
+      ? CoreWorkspaceRegistryRecordSchema.extend({
+          affected: LocalCascadeAffectedSummarySchema.optional(),
+        })
+      : CoreWorkspaceRegistryRecordSchema;
   return {
     kind: 'write',
     op,
     whileFrozen: (input: { commit: { workspaceId: string } }) => input.commit.workspaceId,
+    ...(stage === 'begin'
+      ? {
+          readsOwnerOf: (input: ArchiveInput) => ({
+            scope: 'workspace' as const,
+            workspaceId: input.commit.workspaceId,
+          }),
+        }
+      : {}),
     families: ['core'],
     lifecycleObjects: ['Workspace'],
-    validateInput: (payload: unknown) => {
-      const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
-      const parsed = WorkspaceLifecycleArchiveCommitSchema.safeParse(
-        (payload as { commit?: unknown } | null)?.commit
-      );
+    validateInput: (payload: unknown): ArchiveInput => {
+      const obj = payload as {
+        caller?: unknown;
+        commit?: unknown;
+        modelRole?: unknown;
+        confirmCascadeDigest?: unknown;
+      } | null;
+      const caller = parseStorageCaller(obj?.caller);
+      const parsed = WorkspaceLifecycleArchiveCommitSchema.safeParse(obj?.commit);
       if (
         !parsed.success ||
         stage !==
@@ -2282,7 +2315,31 @@ function archiveStep<const Op extends string>(
       ) {
         throw refusal('invalid_request', 'workspace-archive-commit', 'validate');
       }
-      return { caller, commit: parsed.data };
+      if (stage !== 'begin') {
+        return { caller, commit: parsed.data };
+      }
+      let modelRole: 'coordinator' | 'worker' | 'other' | null | undefined;
+      if (obj?.modelRole !== undefined) {
+        const parsedRole = ArchiveModelRoleSchema.safeParse(obj.modelRole);
+        if (!parsedRole.success) {
+          throw refusal('invalid_request', 'workspace-archive-model-role', 'validate');
+        }
+        modelRole = parsedRole.data;
+      }
+      let confirmCascadeDigest: string | undefined;
+      if (obj?.confirmCascadeDigest !== undefined) {
+        const parsedDigest = ArchiveCascadeDigestSchema.safeParse(obj.confirmCascadeDigest);
+        if (!parsedDigest.success) {
+          throw refusal('invalid_request', 'workspace-archive-digest', 'validate');
+        }
+        confirmCascadeDigest = parsedDigest.data;
+      }
+      return {
+        caller,
+        commit: parsed.data,
+        ...(modelRole !== undefined ? { modelRole } : {}),
+        ...(confirmCascadeDigest !== undefined ? { confirmCascadeDigest } : {}),
+      };
     },
     bindSubject: () => 'core',
     authorize: authorizeArchiveStep,
@@ -2302,18 +2359,25 @@ function archiveStep<const Op extends string>(
         },
       ];
     },
-    validateOutput: (value: unknown) => CoreWorkspaceRegistryRecordSchema.parse(value),
+    validateOutput: (value: unknown): ArchiveRecordResult => outputSchema.parse(value),
     answer: {
       requested: (_ctx, input: ArchiveInput) => input.commit.workspaceId,
-      key: (result: CoreWorkspaceRegistryRecord) => result.workspaceId,
-      project: (tx, input: ArchiveInput) => {
+      key: (result: ArchiveRecordResult) => result.workspaceId,
+      project: (
+        tx,
+        input: ArchiveInput,
+        source: { readonly written: CascadeAffectedSummary | undefined }
+      ): ArchiveRecordResult => {
         const row = readRegistryRow(tx, input.commit.workspaceId);
         if (!row) {
           throw refusal('recovery_required', 'workspace-archive-project', 'project');
         }
         if (stage === 'finish' || stage === 'reopen')
           verifyArchiveOriginal(tx, archiveAttempt(input));
-        return projectRegistryRow(row);
+        const record = projectRegistryRow(row);
+        return stage === 'begin' && source.written
+          ? { ...record, affected: source.written }
+          : record;
       },
     },
     receipt:
@@ -2327,7 +2391,7 @@ function archiveStep<const Op extends string>(
             checkPriorEffectOnMiss: (tx: StorageReadTx, input: ArchiveInput) =>
               assertArchiveMiss(tx, archiveAttempt(input)),
           },
-    handler: (ctx, input: ArchiveInput): void => {
+    handler: (ctx, input: ArchiveInput): CascadeAffectedSummary | undefined => {
       const { commit, caller } = input;
       const row = readRegistryRow(ctx.tx, commit.workspaceId);
       if (!row) {
@@ -2342,6 +2406,31 @@ function archiveStep<const Op extends string>(
       const attempt = archiveAttempt(input);
       if (commit.edgeId === 'W4' && archiveReplay(ctx.tx, attempt, row))
         throw refusal('recovery_required', 'archive-original-exists', 'execute');
+      let archiveAffected: CascadeAffectedSummary | undefined;
+      if (commit.edgeId === 'W4') {
+        if (input.modelRole !== undefined && input.modelRole !== null) {
+          throw refusal('forbidden', 'workspace-archive-model', 'execute');
+        }
+        // Condition 3 (A4): missing ownerTx must explicitly refuse; never treat an unread DB as idle.
+        if (!ctx.ownerTx) {
+          throw refusal('recovery_required', 'workspace-archive-owner-tx-missing', 'execute');
+        }
+        const planned = planAndProjectCascadeInTx(
+          ctx.ownerTx,
+          { workspaceId: commit.workspaceId, action: 'workspace.archive' },
+          caller
+        );
+        if (planned.confirmationRequired) {
+          if (input.confirmCascadeDigest !== planned.confirmationDigest) {
+            throw new StorageOperationRefusalError('cascade_confirmation_required', {
+              owner: 'Workspace',
+              check: 'workspace-archive-cascade',
+              stage: 'execute',
+            });
+          }
+        }
+        archiveAffected = planned.affected;
+      }
       let evidence: WorkspaceEdgeEvidence | undefined = commit.evidence;
       const { edgeId, workspaceId } = commit;
       const start =
@@ -2533,15 +2622,16 @@ function archiveStep<const Op extends string>(
             }
           : {}),
       });
+      return archiveAffected;
     },
   } as const satisfies StorageWriteSpec<
     Op,
     'core',
     ArchiveInput,
-    CoreWorkspaceRegistryRecord,
+    ArchiveRecordResult,
     unknown,
     unknown,
-    void
+    CascadeAffectedSummary | undefined
   >;
 }
 

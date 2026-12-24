@@ -5,8 +5,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { permitsEntry } from '../auth/operation-authorizer.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error-core.js';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { disposeCores, ok } from '../test-support/core-process.js';
 import { dispatchFor, openGoal, patient, planFirst } from '../test-support/goal-work.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
 import {
@@ -262,6 +264,7 @@ describe('#978 Cascade blast-radius contract', () => {
   beforeAll(async () => {
     provider = await startModelProvider();
     seed = await seedWorkers(provider);
+    await arrangeConversationPolicy(seed.team.dataRoot, seed.team.administrator.userId);
   });
 
   afterAll(async () => {
@@ -315,22 +318,28 @@ describe('#978 Cascade blast-radius contract', () => {
       )
       .toBe(1);
 
+    // B6: thread.archive stops no running Turn and cancels no Goal; preview lists ONLY
+    // the Thread itself and the pending requests that `planCloseout` closes out.
     expect(threadPreview).toMatchObject({
       workspaceId,
       action: 'thread.archive',
-      confirmationRequired: true,
-      agentBlockedByDefault: true,
+      confirmationRequired: false,
+      agentBlockedByDefault: false,
       affected: {
-        hasRunningDescendants: true,
-        runningCount: 1,
-        threads: [expect.objectContaining({ threadId: task.threadId, running: true })],
-        turns: [expect.objectContaining({ turnId: task.turnId, running: true })],
-        workers: [expect.objectContaining({ turnId: task.turnId, role: 'worker', running: true })],
+        hasRunningDescendants: false,
+        runningCount: 0,
+        goals: [],
+        cards: [],
+        tasks: [],
+        threads: [expect.objectContaining({ threadId: task.threadId, running: false })],
+        turns: [],
+        workers: [],
         pendingRequests: [expect.objectContaining({ threadId: task.threadId })],
       },
     });
 
     // Turn interrupt preview names the running Turn, Worker, and pending request.
+    // Because an open pending request would be closed too, confirmationRequired is true (N4).
     const turnPreview = ok(
       await core.call(
         'work.cascade-preview',
@@ -338,11 +347,13 @@ describe('#978 Cascade blast-radius contract', () => {
         owner.session
       )
     );
+    expect(turnPreview.confirmationRequired).toBe(true);
     expect(turnPreview.affected.turns).toHaveLength(1);
     expect(turnPreview.affected.workers).toHaveLength(1);
     expect(turnPreview.affected.pendingRequests).toHaveLength(1);
 
-    // Workspace archive preview includes the running work and NEVER leaks member's private thread.
+    // Workspace archive preview includes the running work and NEVER leaks member's private thread,
+    // while noting via hiddenWorkNotice that hidden work (member's private thread) exists (A5).
     const wsPreview = ok(
       await core.call(
         'work.cascade-preview',
@@ -351,13 +362,21 @@ describe('#978 Cascade blast-radius contract', () => {
       )
     );
     expect(wsPreview.affected.hasRunningDescendants).toBe(true);
+    expect(wsPreview.affected.hiddenWorkNotice).toBe(
+      'Other work that you cannot view will also be stopped.'
+    );
     expect(
       wsPreview.affected.threads.some(
         (t: { threadId: string }) => t.threadId === memberPrivateThread.id
       )
     ).toBe(false);
 
-    // Unconfirmed workspace.archive with running Turn is refused 409 with exact affected set and digest.
+    // Unconfirmed workspace.archive with running Turn is refused 409 in W4 (A4), leaves Workspace active,
+    // uses the #1050 wording ("Stop that running work first and archive then"), and matches preview exactly.
+    const beforeWsList = ok(await core.call('workspace.list', {}, owner.session)).items;
+    const beforeWsEntry = beforeWsList.find(
+      (row: { workspace: { id: string } }) => row.workspace.id === workspaceId
+    );
     const wsReq1 = randomUUID();
     const refusedWsArchive = await core.call(
       'workspace.archive',
@@ -367,8 +386,21 @@ describe('#978 Cascade blast-radius contract', () => {
     );
     expect(refusedWsArchive.status).toBe(409);
     expect(refusedWsArchive.body.code).toBe('cascade_confirmation_required');
-    expect(refusedWsArchive.body.details.affected.hasRunningDescendants).toBe(true);
+    expect(refusedWsArchive.body.message).toContain(
+      'Stop that running work first and archive then'
+    );
+    expect(refusedWsArchive.body.message).not.toContain('Confirm in OpenKit');
+    expect(refusedWsArchive.body.message).not.toContain('Member secret notes');
+    expect(refusedWsArchive.body.details.affected).toEqual(wsPreview.affected);
     expect(refusedWsArchive.body.details.confirmationDigest).toBe(wsPreview.confirmationDigest);
+
+    // Workspace MUST remain active with unchanged registryRevision after W4 refusal (A4).
+    const afterWsList = ok(await core.call('workspace.list', {}, owner.session)).items;
+    const afterWsEntry = afterWsList.find(
+      (row: { workspace: { id: string } }) => row.workspace.id === workspaceId
+    );
+    expect(afterWsEntry.workspace.status).toBe('active');
+    expect(afterWsEntry.registryRevision).toBe(beforeWsEntry.registryRevision);
 
     // Interrupt the running Turn, then archive the Thread and verify `affected` is returned.
     const interruptReq = randomUUID();
@@ -825,5 +857,387 @@ describe('#978 Cascade blast-radius contract', () => {
     } finally {
       await closeAgents();
     }
+  }, 120_000);
+
+  it('enforces stale-digest refusal in-tx for workspace.archive (A4) and goal.cancel (N3), keeps non-cascading Stop confirmation-free (N4), and hides private running work while counting only visible items (A5)', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner, member } = seed.team;
+
+    // 1. Non-cascading turn.interrupt (running Turn with NO pending requests) sets confirmationRequired: false (N4).
+    let releaseFirst: (() => void) | null = null;
+    const holdFirst = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    host.worker = async (turn) => {
+      await turn.start();
+      await holdFirst;
+      await turn.finish();
+    };
+    const plainTask = await startTask(core, workspaceId, owner);
+    await workerTurn(host, plainTask);
+
+    const plainStopPreview = ok(
+      await core.call(
+        'work.cascade-preview',
+        {
+          workspaceId,
+          action: 'turn.interrupt',
+          threadId: plainTask.threadId,
+          turnId: plainTask.turnId,
+        },
+        owner.session
+      )
+    );
+    expect(plainStopPreview.confirmationRequired).toBe(false);
+    expect(plainStopPreview.affected.turns).toHaveLength(1);
+    expect(plainStopPreview.affected.pendingRequests).toEqual([]);
+
+    // Capture the Workspace archive digest while ONLY `plainTask` is running.
+    const wsPreviewBefore = ok(
+      await core.call(
+        'work.cascade-preview',
+        { workspaceId, action: 'workspace.archive' },
+        owner.session
+      )
+    );
+    expect(wsPreviewBefore.confirmationRequired).toBe(true);
+    expect(wsPreviewBefore.affected.runningCount).toBe(1);
+    expect(wsPreviewBefore.affected.hiddenWorkNotice).toBeUndefined();
+
+    // 2. Start a SECOND running Turn inside a PRIVATE Thread owned by `member` (A5).
+    const secretTitle = 'Top secret quarterly plan';
+    const privateThread = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: secretTitle, visibility: 'private' },
+        member.session
+      )
+    );
+    // Hold the Assistant response so the private Thread has a real running Turn.
+    const previousAnswer = provider.answer;
+    provider.answer = () => ({ text: 'Drafting secret plan...', hold: true });
+    const targets = ok(
+      await core.call(
+        'conversation.targets',
+        { workspaceId, threadId: privateThread.id },
+        member.session
+      )
+    );
+    const assistantTarget = targets.targets.find((t: { kind: string }) => t.kind === 'assistant');
+    expect(assistantTarget).toBeDefined();
+    const privateSubmit = core.call(
+      'conversation.submit',
+      {
+        workspaceId,
+        threadId: privateThread.id,
+        targetRef: assistantTarget.targetRef,
+        input: 'Draft the secret plan.',
+        artifactRefs: [],
+      },
+      member.session,
+      randomUUID()
+    );
+    // Attach rejection handler immediately so teardown never leaks an unhandled fetch rejection.
+    privateSubmit.catch(() => {});
+    try {
+      // Wait until the Assistant Turn inside the private Thread is actively held in provider.
+      await expect
+        .poll(() => provider.waiting(), { timeout: 15_000, interval: 100 })
+        .toBeGreaterThanOrEqual(1);
+
+      // Verify the private Turn changed the unfiltered confirmationDigest.
+      let wsPreviewWithPrivate: Awaited<ReturnType<typeof ok>> | null = null;
+      await expect
+        .poll(
+          async () => {
+            wsPreviewWithPrivate = ok(
+              await core.call(
+                'work.cascade-preview',
+                { workspaceId, action: 'workspace.archive' },
+                owner.session
+              )
+            );
+            return wsPreviewWithPrivate.confirmationDigest !== wsPreviewBefore.confirmationDigest;
+          },
+          { timeout: 15_000, interval: 100 }
+        )
+        .toBe(true);
+
+      // A5 checks on owner's preview:
+      // - Private Thread title/id/Turn NEVER appear.
+      // - runningCount counts ONLY visible work (1, NOT 2!).
+      // - hiddenWorkNotice is present and names no person, title, id, or number.
+      expect(JSON.stringify(wsPreviewWithPrivate!.affected)).not.toContain(secretTitle);
+      expect(JSON.stringify(wsPreviewWithPrivate!.affected)).not.toContain(privateThread.id);
+      expect(wsPreviewWithPrivate!.affected.runningCount).toBe(1);
+      expect(wsPreviewWithPrivate!.affected.totalAffectedCount).toBe(
+        wsPreviewBefore.affected.totalAffectedCount
+      );
+      expect(wsPreviewWithPrivate!.affected.hiddenWorkNotice).toBe(
+        'Other work that you cannot view will also be stopped.'
+      );
+      expect(wsPreviewWithPrivate!.confirmationRequired).toBe(true);
+
+      // 3. Stale digest (from before private Turn started) is REFUSED atomically in W4 (A4 + N3),
+      // leaving Workspace active and registryRevision unchanged.
+      const regBefore = ok(await core.call('workspace.list', {}, owner.session)).items.find(
+        (row: { workspace: { id: string } }) => row.workspace.id === workspaceId
+      );
+      const staleArchive = await core.call(
+        'workspace.archive',
+        { workspaceId, confirmCascadeDigest: wsPreviewBefore.confirmationDigest },
+        owner.session,
+        randomUUID()
+      );
+      expect(staleArchive.status).toBe(409);
+      expect(staleArchive.body.code).toBe('cascade_confirmation_required');
+      expect(staleArchive.body.message).toContain('1 running item');
+      expect(staleArchive.body.message).toContain(
+        'Other work that you cannot view will also be stopped.'
+      );
+      expect(staleArchive.body.message).toContain('Stop that running work first and archive then');
+      expect(staleArchive.body.message).not.toContain(secretTitle);
+      expect(staleArchive.body.details.affected).toEqual(wsPreviewWithPrivate!.affected);
+      expect(staleArchive.body.details.confirmationDigest).toBe(
+        wsPreviewWithPrivate!.confirmationDigest
+      );
+      const regAfterStale = ok(await core.call('workspace.list', {}, owner.session)).items.find(
+        (row: { workspace: { id: string } }) => row.workspace.id === workspaceId
+      );
+      expect(regAfterStale.workspace.status).toBe('active');
+      expect(regAfterStale.registryRevision).toBe(regBefore.registryRevision);
+
+      // 4. Stop the visible Worker so ONLY hidden work runs:
+      // owner sees runningCount: 0, totalAffectedCount excludes private work,
+      // YET confirmationRequired is STILL true and hiddenWorkNotice is shown!
+      releaseFirst?.();
+      await expect
+        .poll(
+          async () =>
+            ok(
+              await core.call(
+                'turn.read',
+                { workspaceId, threadId: plainTask.threadId, turnId: plainTask.turnId },
+                owner.session
+              )
+            ).completedAt,
+          { timeout: 15_000, interval: 100 }
+        )
+        .toBeTruthy();
+
+      const onlyHiddenPreview = ok(
+        await core.call(
+          'work.cascade-preview',
+          { workspaceId, action: 'workspace.archive' },
+          owner.session
+        )
+      );
+      expect(onlyHiddenPreview.confirmationRequired).toBe(true);
+      expect(onlyHiddenPreview.affected.runningCount).toBe(0);
+      expect(onlyHiddenPreview.affected.hasRunningDescendants).toBe(true);
+      expect(onlyHiddenPreview.affected.hiddenWorkNotice).toBe(
+        'Other work that you cannot view will also be stopped.'
+      );
+
+      const hiddenOnlyRefusal = await core.call(
+        'workspace.archive',
+        { workspaceId },
+        owner.session,
+        randomUUID()
+      );
+      expect(hiddenOnlyRefusal.status).toBe(409);
+      expect(hiddenOnlyRefusal.body.code).toBe('cascade_confirmation_required');
+      expect(hiddenOnlyRefusal.body.message).not.toMatch(/\d/);
+      expect(hiddenOnlyRefusal.body.message).toContain(
+        'Other work that you cannot view will also be stopped.'
+      );
+      expect(hiddenOnlyRefusal.body.details.affected).toEqual(onlyHiddenPreview.affected);
+
+      // 5. Stale digest on goal.cancel is refused atomically inside the Goal transaction (N3),
+      // and idempotent replay of the successful cancel omits `affected`.
+      const goalCreateReq = randomUUID();
+      const goalCreated = ok(
+        await core.call(
+          'goal.create',
+          { workspaceId, intent: 'Test stale goal digest', requestId: goalCreateReq },
+          owner.session,
+          goalCreateReq
+        )
+      );
+      const gId = goalCreated.goal.goalId as string;
+      const gThreadId = goalCreated.goal.threadId as string;
+      const gPreview1 = ok(
+        await core.call(
+          'work.cascade-preview',
+          { workspaceId, action: 'goal.cancel', threadId: gThreadId, goalId: gId },
+          owner.session
+        )
+      );
+      // Create a card to change the blast radius after the first preview.
+      const cardReq = randomUUID();
+      const withCard = ok(
+        await core.call(
+          'goal.card.create',
+          {
+            workspaceId,
+            threadId: gThreadId,
+            goalId: gId,
+            description: 'Added after preview',
+            priority: 1,
+            requestId: cardReq,
+          },
+          owner.session,
+          cardReq
+        )
+      );
+      // Hold Coordinator running so goal.cancel requires confirmation.
+      const gPreview2 = ok(
+        await core.call(
+          'work.cascade-preview',
+          { workspaceId, action: 'goal.cancel', threadId: gThreadId, goalId: gId },
+          owner.session
+        )
+      );
+      expect(gPreview2.confirmationDigest).not.toBe(gPreview1.confirmationDigest);
+      if (gPreview2.confirmationRequired) {
+        const staleReqId = randomUUID();
+        const staleGoalCancel = await core.call(
+          'goal.cancel',
+          {
+            workspaceId,
+            threadId: gThreadId,
+            goalId: gId,
+            expectedRevision: withCard.goal.changeRevision,
+            reason: 'Stale digest',
+            requestId: staleReqId,
+            confirmCascadeDigest: gPreview1.confirmationDigest,
+          },
+          owner.session,
+          staleReqId
+        );
+        expect(staleGoalCancel.status).toBe(409);
+        expect(staleGoalCancel.body.code).toBe('cascade_confirmation_required');
+        expect(staleGoalCancel.body.details.confirmationDigest).toBe(gPreview2.confirmationDigest);
+      }
+
+      const goalCancelReqId = randomUUID();
+      const confirmedGoalCancel = ok(
+        await core.call(
+          'goal.cancel',
+          {
+            workspaceId,
+            threadId: gThreadId,
+            goalId: gId,
+            expectedRevision: withCard.goal.changeRevision,
+            reason: 'Fresh digest',
+            requestId: goalCancelReqId,
+            ...(gPreview2.confirmationRequired
+              ? { confirmCascadeDigest: gPreview2.confirmationDigest }
+              : {}),
+          },
+          owner.session,
+          goalCancelReqId
+        )
+      );
+      expect(confirmedGoalCancel.affected).toEqual(gPreview2.affected);
+
+      // Replay of the exact same goal.cancel requestId omits `affected` (Note C).
+      const replayedGoalCancel = ok(
+        await core.call(
+          'goal.cancel',
+          {
+            workspaceId,
+            threadId: gThreadId,
+            goalId: gId,
+            expectedRevision: withCard.goal.changeRevision,
+            reason: 'Fresh digest',
+            requestId: goalCancelReqId,
+            ...(gPreview2.confirmationRequired
+              ? { confirmCascadeDigest: gPreview2.confirmationDigest }
+              : {}),
+          },
+          owner.session,
+          goalCancelReqId
+        )
+      );
+      expect(replayedGoalCancel.affected).toBeUndefined();
+    } finally {
+      // Release the held assistant cleanly before teardown.
+      provider.answer = previousAnswer;
+      provider.settle('complete');
+      await privateSubmit.catch(() => {});
+    }
+  }, 120_000);
+
+  it('hides a Goal Task Thread closed by a resource Policy while keeping goal.cancel confirmationRequired, full digest, visible-only counts, and hiddenWorkNotice (A5)', async () => {
+    const goal = await openGoal(seed, provider, (view) => {
+      const planning = planFirst(view);
+      if (planning) return planning;
+      const { record, results } = view;
+      if (record.tasks.length === 0 && results.length === 0) {
+        return dispatchFor(record, 'Secret task objective');
+      }
+      return { text: 'Dispatched.' };
+    });
+
+    await goal.decide('goal.plan.approve');
+    const runningWorker = await goal.worker();
+    const core = goal.core();
+    const { workspaceId, owner, member } = seed.team;
+    const { goalId, threadId: goalThreadId } = goal.address;
+    const taskThreadId = runningWorker.lineage.threadId;
+
+    // Wait until the Coordinator Turn finishes so ONLY the Task Worker is running.
+    await expect
+      .poll(async () => {
+        const preview = ok(
+          await core.call(
+            'work.cascade-preview',
+            { workspaceId, action: 'goal.cancel', threadId: goalThreadId, goalId },
+            owner.session
+          )
+        );
+        return preview.affected.runningCount;
+      }, patient)
+      .toBe(1);
+
+    const ownerPreview = ok(
+      await core.call(
+        'work.cascade-preview',
+        { workspaceId, action: 'goal.cancel', threadId: goalThreadId, goalId },
+        owner.session
+      )
+    );
+    expect(ownerPreview.affected.tasks).toHaveLength(1);
+    expect(ownerPreview.affected.runningCount).toBe(1);
+    expect(ownerPreview.affected.hiddenWorkNotice).toBeUndefined();
+
+    // Close the Task Thread to `member` via a real resource Policy (keeping the Goal Thread open).
+    await restrictThread(core, workspaceId, owner, { target: taskThreadId, readers: [owner] });
+
+    const memberPreview = ok(
+      await core.call(
+        'work.cascade-preview',
+        { workspaceId, action: 'goal.cancel', threadId: goalThreadId, goalId },
+        member.session
+      )
+    );
+    // A5 on goal.cancel: Task Thread is hidden by name/id AND excluded from visible counts,
+    // while confirmationRequired is true, confirmationDigest matches the full unfiltered digest,
+    // and hiddenWorkNotice is shown.
+    expect(JSON.stringify(memberPreview.affected)).not.toContain(taskThreadId);
+    expect(JSON.stringify(memberPreview.affected)).not.toContain('Secret task objective');
+    expect(memberPreview.affected.tasks).toEqual([]);
+    expect(memberPreview.affected.turns).toEqual([]);
+    expect(memberPreview.affected.workers).toEqual([]);
+    expect(memberPreview.affected.runningCount).toBe(0);
+    expect(memberPreview.affected.hasRunningDescendants).toBe(true);
+    expect(memberPreview.confirmationRequired).toBe(true);
+    expect(memberPreview.confirmationDigest).toBe(ownerPreview.confirmationDigest);
+    expect(memberPreview.affected.hiddenWorkNotice).toBe(
+      'Other work that you cannot view will also be stopped.'
+    );
+
+    await runningWorker.finish().catch(() => {});
   }, 120_000);
 });

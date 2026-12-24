@@ -509,11 +509,20 @@ describe('a Goal that a person cancels while a Worker works', () => {
       .poll(async () => (await goal.items(goal.address.threadId)).at(-1)?.text, patient)
       .toBe('Given.');
     const { goal: before } = await goal.read();
+    const cancelPreview = ok(
+      await goal.call('work.cascade-preview', {
+        ...goal.address,
+        action: 'goal.cancel',
+      })
+    );
     const { goal: stopping } = ok(
       await goal.call('goal.cancel', {
         ...goal.address,
         reason: 'It is not needed any more.',
         expectedRevision: before.changeRevision,
+        ...(cancelPreview.confirmationRequired
+          ? { confirmCascadeDigest: cancelPreview.confirmationDigest }
+          : {}),
       })
     );
     expect(stopping).toMatchObject({ disposition: null, stopping: { reason: expect.any(String) } });

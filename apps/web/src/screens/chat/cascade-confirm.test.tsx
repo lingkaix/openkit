@@ -313,4 +313,193 @@ describe('CascadeImpactList (#978)', () => {
       );
     });
   });
+
+  it('renders plain hiddenWorkNotice without leaking hidden counts when only hidden work runs (A5)', () => {
+    render(
+      <StrictMode>
+        <CascadeImpactList
+          action="workspace.archive"
+          preview={{
+            workspaceId: WORKSPACE_ID,
+            action: 'workspace.archive',
+            confirmationRequired: true,
+            confirmationDigest: RUNNING_DIGEST,
+            agentBlockedByDefault: true,
+            affected: {
+              goals: [],
+              cards: [],
+              tasks: [],
+              threads: [],
+              turns: [],
+              workers: [],
+              pendingRequests: [],
+              totalAffectedCount: 0,
+              runningCount: 0,
+              hasRunningDescendants: true,
+              hiddenWorkNotice: 'Other work that you cannot view will also be stopped.',
+            },
+          }}
+          isLoading={false}
+          isError={false}
+        />
+      </StrictMode>
+    );
+
+    expect(screen.getByText('Running work')).toBeInTheDocument();
+    expect(screen.getByTestId('cascade-hidden-work-notice')).toHaveTextContent(
+      'Other work that you cannot view will also be stopped.'
+    );
+    expect(screen.queryByText(/0 running/i)).not.toBeInTheDocument();
+  });
+
+  it('stops a non-cascading Turn immediately with no confirmation modal (N4)', async () => {
+    const { ThreadScreen } = await import('./ThreadScreen');
+    const turnInterrupt = vi.fn().mockResolvedValue({
+      id: TURN_ID,
+      threadId: THREAD_ID,
+      status: 'interrupted',
+    });
+    const cascadePreview = vi.fn().mockResolvedValue({
+      workspaceId: WORKSPACE_ID,
+      action: 'turn.interrupt',
+      confirmationRequired: false,
+      confirmationDigest: RUNNING_DIGEST,
+      agentBlockedByDefault: true,
+      affected: {
+        goals: [],
+        cards: [],
+        tasks: [],
+        threads: [],
+        turns: [
+          {
+            turnId: TURN_ID,
+            threadId: THREAD_ID,
+            status: 'running',
+            agentId: 'codex-default',
+            running: true,
+          },
+        ],
+        workers: [
+          {
+            workerId: 'codex-default',
+            threadId: THREAD_ID,
+            turnId: TURN_ID,
+            role: 'worker',
+            running: true,
+          },
+        ],
+        pendingRequests: [],
+        totalAffectedCount: 2,
+        runningCount: 1,
+        hasRunningDescendants: true,
+      },
+    });
+    const client = {
+      core: {
+        health: vi.fn().mockResolvedValue({ status: 'ok' }),
+        meta: vi.fn().mockResolvedValue({ version: '0.7.0' }),
+      },
+      health: vi.fn().mockResolvedValue({ status: 'ok' }),
+      subscribeTurnEvents: vi.fn().mockReturnValue(() => {}),
+      operations: {
+        'work.cascade-preview': cascadePreview,
+        'turn.interrupt': turnInterrupt,
+        'thread.dashboard': vi.fn().mockResolvedValue({
+          thread: {
+            id: THREAD_ID,
+            owner: { kind: 'workspace', workspaceId: WORKSPACE_ID },
+            name: 'Direct run',
+            preview: 'Direct run',
+            status: 'active',
+            visibility: 'workspace',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            updatedAt: '2026-12-24T00:00:00.000Z',
+          },
+          turns: [
+            {
+              id: TURN_ID,
+              threadId: THREAD_ID,
+              owner: { kind: 'workspace', workspaceId: WORKSPACE_ID },
+              status: 'running',
+              triggerActor: { kind: 'user', id: 'usr_00000000-0000-7609-aed5-db4b5c95e76c' },
+              agentId: 'codex-default',
+              error: null,
+              startedAt: '2026-12-24T00:00:00.000Z',
+              completedAt: null,
+              durationMs: null,
+            },
+          ],
+          artifacts: [],
+          pendingRequests: [],
+          workStatus: { state: 'running', activeTurnId: TURN_ID, activeTurnStatus: 'running' },
+          composer: { disabled: false, defaultAgentId: 'codex-default' },
+          itemLog: { itemCount: 0, hasMore: false },
+          participants: [],
+          viewerUserId: 'usr_00000000-0000-7609-aed5-db4b5c95e76c',
+        }),
+        'thread.items': vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+        'thread.timeline': vi.fn().mockResolvedValue({
+          runs: [],
+          hasEarlier: false,
+          hasLater: false,
+          digest: null,
+          earlierUnread: null,
+        }),
+        'conversation.targets': vi.fn().mockResolvedValue({ targets: [] }),
+        'attention.list': vi.fn().mockResolvedValue({ items: [] }),
+        'goal.read': vi
+          .fn()
+          .mockResolvedValue({ goal: null, cards: [], versions: [], tasks: [], requests: [] }),
+        'workspace.list': vi.fn().mockResolvedValue({
+          items: [
+            {
+              workspace: {
+                id: WORKSPACE_ID,
+                name: 'Main',
+                kind: 'project',
+                createdAt: '2026-12-24T00:00:00.000Z',
+                updatedAt: '2026-12-24T00:00:00.000Z',
+              },
+              access: { role: 'owner', effectiveOperations: ['workspace.read', 'workspace.write'] },
+              registryRevision: 1,
+            },
+          ],
+        }),
+      },
+    } as unknown as CoreClient;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={[`/w/${WORKSPACE_ID}/t/${THREAD_ID}`]}>
+          <QueryClientProvider client={queryClient}>
+            <CoreClientProvider client={client}>
+              <Routes>
+                <Route path="/w/:workspaceId/t/:threadId" element={<ThreadScreen />} />
+              </Routes>
+            </CoreClientProvider>
+          </QueryClientProvider>
+        </MemoryRouter>
+      </StrictMode>
+    );
+
+    const user = userEvent.setup();
+    const stopButton = await screen.findByRole('button', { name: 'Stop run' });
+    await waitFor(() => expect(cascadePreview).toHaveBeenCalled());
+    await user.click(stopButton);
+
+    await waitFor(() => {
+      expect(turnInterrupt).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workspaceId: WORKSPACE_ID,
+          threadId: THREAD_ID,
+          turnId: TURN_ID,
+        })
+      );
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
 });

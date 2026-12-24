@@ -7,6 +7,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { getTurn, listTurnItems, workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
+import { previewCascadeImpact } from '../runtime/work-lineage.js';
 import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
@@ -827,11 +828,18 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       ],
     });
 
+    const runningPreview = await previewCascadeImpact(
+      dataRoot,
+      { workspaceId: generalId, action: 'workspace.archive' },
+      ownerCaller
+    );
     await expect(
       archiveWorkspaceOffMain(dataRoot, {
         requestId: randomUUID(),
         caller: ownerCaller,
         workspaceId: generalId,
+        modelRole: null,
+        confirmCascadeDigest: runningPreview.confirmationDigest,
       })
     ).rejects.toThrow();
     const whileRunning = await readCoreWorkspaceRegistryOffMain(dataRoot, {
@@ -1584,9 +1592,16 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       workspaceId: forgedWs.id,
     });
     const forgedRev1 = forgedReg1.kind === 'registry' ? forgedReg1.record!.registryRevision : 0;
+    const forgedPreview = await previewCascadeImpact(
+      dataRoot,
+      { workspaceId: forgedWs.id, action: 'workspace.archive' },
+      adminCaller
+    );
     const forgedW4 = await client.withWorkspaceFreeze(forgedWs.id, () =>
       client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
         caller: adminCaller,
+        modelRole: null,
+        confirmCascadeDigest: forgedPreview.confirmationDigest,
         commit: {
           dataRoot,
           workspaceId: forgedWs.id,

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { CascadeAffectedSummary } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -6,9 +7,11 @@ import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
 import { assertScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import { wakeDeletedWorkspaceStorageRemoval } from './runtime/deleted-workspace-storages.js';
+import { formatCascadeConfirmationRefusal, previewCascadeImpact } from './runtime/work-lineage.js';
 import type { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { type CoreStorageClient, getCoreStorageClient } from './storage/core-write-entry.js';
+import { StorageOperationRefusalError } from './storage/core-write-operation-table.js';
 import {
   fileWorkerRemoveDeletedWorkspace,
   fileWorkerRemoveSecretsOfWorkspaces,
@@ -335,6 +338,8 @@ type LifecycleRequest = {
   readonly caller: StorageCaller;
   readonly requestId: string;
   readonly deleteAfter?: boolean | undefined;
+  readonly modelRole?: 'coordinator' | 'worker' | 'other' | null | undefined;
+  readonly confirmCascadeDigest?: string | undefined;
   readonly fileAdmission?: FileStorageAdmission | undefined;
   readonly signal?: AbortSignal | undefined;
 };
@@ -380,6 +385,7 @@ export async function archiveWorkspaceOffMain(
   readonly deletionPending?: boolean;
   readonly state: 'active' | 'archiving' | 'archived' | 'deleted';
   readonly remainingBackupIds?: string[];
+  readonly affected?: CascadeAffectedSummary | undefined;
 }> {
   return withWorkspacePublisherGate(dataRoot, input.workspaceId, async () => {
     try {
@@ -404,23 +410,59 @@ export async function archiveWorkspaceOffMain(
       const client = getCoreStorageClient(dataRoot);
       const core = coreTarget(dataRoot);
       let currentRecord: CoreWorkspaceRegistryRecord = reg.record;
+      let archiveAffected: CascadeAffectedSummary | undefined;
 
       try {
         if (currentRecord.lifecycleState === 'active') {
-          const w4 = await client.withWorkspaceFreeze(input.workspaceId, () =>
-            client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
-              caller: input.caller,
-              commit: {
+          let w4: {
+            readonly value: CoreWorkspaceRegistryRecord & {
+              readonly affected?: CascadeAffectedSummary | undefined;
+            };
+          };
+          try {
+            w4 = await client.withWorkspaceFreeze(input.workspaceId, () =>
+              client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
+                caller: input.caller,
+                ...(input.modelRole !== undefined ? { modelRole: input.modelRole } : {}),
+                ...(input.confirmCascadeDigest !== undefined
+                  ? { confirmCascadeDigest: input.confirmCascadeDigest }
+                  : {}),
+                commit: {
+                  dataRoot,
+                  workspaceId: input.workspaceId,
+                  edgeId: 'W4',
+                  expectedRegistryRevision: currentRecord.registryRevision,
+                  deleteAfter: Boolean(input.deleteAfter),
+                  requestId: input.requestId,
+                },
+              })
+            );
+          } catch (error) {
+            if (
+              (error instanceof StorageOperationRefusalError || error instanceof OperationError) &&
+              error.code === 'cascade_confirmation_required'
+            ) {
+              const fresh = await previewCascadeImpact(
                 dataRoot,
-                workspaceId: input.workspaceId,
-                edgeId: 'W4',
-                expectedRegistryRevision: currentRecord.registryRevision,
-                deleteAfter: Boolean(input.deleteAfter),
-                requestId: input.requestId,
-              },
-            })
-          );
+                { workspaceId: input.workspaceId, action: 'workspace.archive' },
+                input.caller,
+                input.signal
+              );
+              const refusal = formatCascadeConfirmationRefusal({
+                action: 'workspace.archive',
+                affected: fresh.affected,
+                confirmationDigest: fresh.confirmationDigest,
+                isModelCaller: input.modelRole !== undefined && input.modelRole !== null,
+              });
+              throw new OperationError('cascade_confirmation_required', refusal.message, 409, {
+                details: refusal.details,
+                cause: error,
+              });
+            }
+            throw error;
+          }
           currentRecord = w4.value;
+          archiveAffected = w4.value.affected;
         }
 
         if (currentRecord.lifecycleState === 'archiving')
@@ -429,6 +471,9 @@ export async function archiveWorkspaceOffMain(
             signal: input.signal,
           });
       } catch (error) {
+        if (error instanceof OperationError && error.code === 'cascade_confirmation_required') {
+          throw error;
+        }
         // A Turn that still ends wakes the archive itself.
         if (!waits.get(client)?.has(input.workspaceId)) goOnLater(client, input.workspaceId);
         throwUnfinished(
@@ -456,6 +501,7 @@ export async function archiveWorkspaceOffMain(
         ...(currentRecord.lifecycleState === 'deleted'
           ? await remainingBackupIds(dataRoot, input.workspaceId)
           : {}),
+        ...(archiveAffected ? { affected: archiveAffected } : {}),
       };
     } catch (error) {
       throwWorkspaceError(error);

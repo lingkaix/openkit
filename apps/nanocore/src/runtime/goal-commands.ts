@@ -50,10 +50,18 @@ import { StoredGoalCardV1Schema } from './goal-retained-v1.js';
 import { cancelCard, stopCardEffects, stopGoal, stopGoalEffects } from './goal-stop.js';
 import { readActiveTurnRow, readThreadRow } from './history-records.js';
 import { createThread, createTurn, endTurn } from './history-turns.js';
+import { planUnfilteredCascadeInTx } from './work-lineage.js';
 
 const id = z.string().min(1).max(160);
 const text = z.string().trim().min(1).max(16000);
 const revision = z.int().nonnegative();
+const cascadeAuth = {
+  modelRole: z.enum(['coordinator', 'worker', 'other']).nullable().optional(),
+  confirmCascadeDigest: z
+    .string()
+    .regex(/^sha256:[0-9a-f]{64}$/)
+    .optional(),
+};
 const scope = { workspaceId: WorkspaceIdSchema, caller: z.unknown().transform(parseStorageCaller) };
 const lookup = z.strictObject({ ...scope, threadId: ThreadIdSchema, goalId: id.optional() });
 type Lookup = z.output<typeof lookup>;
@@ -103,7 +111,12 @@ const changes = z.discriminatedUnion('operation', [
     description: text,
     priority: z.int(),
   }),
-  z.strictObject({ ...card, operation: z.literal('goal.card.cancel'), reason: text }),
+  z.strictObject({
+    ...card,
+    ...cascadeAuth,
+    operation: z.literal('goal.card.cancel'),
+    reason: text,
+  }),
   z.strictObject({
     ...work,
     ...planProposal,
@@ -117,6 +130,7 @@ const changes = z.discriminatedUnion('operation', [
   }),
   z.strictObject({
     ...address,
+    ...cascadeAuth,
     operation: z.literal('goal.cancel'),
     reason: text,
     expectedRevision: revision,
@@ -342,6 +356,45 @@ function create(ctx: StorageWriteContext, input: Creation) {
     decide: () => ({ authorized: true, data: { originalKey, turnId: null } }),
   });
 }
+function assertGoalCascadeInTx(
+  tx: StorageReadTx,
+  input:
+    | Extract<Change, { operation: 'goal.cancel' }>
+    | Extract<Change, { operation: 'goal.card.cancel' }>,
+  row: GoalRow,
+  coordinatorTurnId: string | null
+): void {
+  const plan = planUnfilteredCascadeInTx(tx, {
+    workspaceId: row.goal.workspaceId,
+    action: input.operation,
+    threadId: row.goal.threadId,
+    goalId: row.goal.goalId,
+    ...(input.operation === 'goal.card.cancel' ? { cardId: input.cardId } : {}),
+  });
+  if (!plan.confirmationRequired) return;
+  if (
+    input.operation === 'goal.card.cancel' &&
+    input.modelRole === 'coordinator' &&
+    coordinatorTurnId !== null
+  ) {
+    return;
+  }
+  if (input.modelRole !== null) {
+    throw new StorageOperationRefusalError('cascade_confirmation_required', {
+      owner: 'History',
+      check: 'cascade-confirmation',
+      stage: 'execute',
+    });
+  }
+  if (input.confirmCascadeDigest !== plan.confirmationDigest) {
+    throw new StorageOperationRefusalError('cascade_confirmation_required', {
+      owner: 'History',
+      check: 'cascade-confirmation',
+      stage: 'execute',
+    });
+  }
+}
+
 function cancel(
   ctx: StorageWriteContext,
   input: Extract<Change, { operation: 'goal.cancel' }>,
@@ -350,6 +403,7 @@ function cancel(
   const { tx, now, generation } = ctx;
   const { requestId, workspaceId, actor, reason } = input;
   expectRevision(before.goal.changeRevision, input.expectedRevision);
+  assertGoalCascadeInTx(tx, input, before, null);
   endGoalRequests(tx, before, { reason: 'goal-cancelled', actorId: actor.userId, now });
   // An open request blocks the Goal, so its end can change the state that the stop starts from.
   const row = current(tx, input);
@@ -428,6 +482,7 @@ function apply(ctx: StorageWriteContext, input: Change) {
     if (card.record.cancelled || card.record.stopping)
       throw new StorageOperationRefusalError('card_cancelled');
     if (input.operation === 'goal.card.cancel') {
+      assertGoalCascadeInTx(tx, input, row, coordinatorTurnId);
       const owner = { kind: 'workspace' as const, workspaceId };
       const writer = { tx, now, owner, contentRoot: null, requestId, generation: ctx.generation };
       cancelCard(writer, row, card, { actorId: input.actor.userId, reason: input.reason });
@@ -472,7 +527,10 @@ function write<K extends GoalCommand>(operation: K) {
       mode: 'required' as const,
       commandName: operation,
       keyFromInput: (input: Change) => {
-        const { caller: _caller, actor, requestId, ...semanticInput } = input;
+        const { caller: _caller, actor, requestId, ...rawSemantic } = input;
+        const semanticInput = { ...rawSemantic } as Record<string, unknown>;
+        delete semanticInput.modelRole;
+        delete semanticInput.confirmCascadeDigest;
         return {
           requestId,
           scope: { workspaceId: input.workspaceId, actorId: actor.userId },

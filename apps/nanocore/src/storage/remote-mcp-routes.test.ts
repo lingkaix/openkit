@@ -255,10 +255,24 @@ describe('an outside agent of a person', () => {
       await core.call('workspace.create', { name: 'Old work' }, owner.session)
     );
     const requestId = randomUUID();
+    // SUP-CASCADE-AGENT-RULE-1224: model callers over /mcp are always refused on workspace.archive,
+    // leaving the Workspace active.
     expect((await agent.call('workspace.archive', { workspaceId })).refused).toBe(true);
-    const first = await agent.call('workspace.archive', { workspaceId }, requestId);
+    expect((await agent.call('workspace.archive', { workspaceId }, requestId)).refused).toBe(true);
+    expect(ok(await core.call('workspace.read', { workspaceId }, owner.session)).status).toBe(
+      'active'
+    );
+
+    // Archive as the human owner, then verify an MCP-allowed change without a schema requestId
+    // field (`workspace.unarchive`) requires and replays on the beside-the-input requestId.
+    ok(await core.call('workspace.archive', { workspaceId }, owner.session, randomUUID()));
+    const unarchiveRequestId = randomUUID();
+    expect((await agent.call('workspace.unarchive', { workspaceId })).refused).toBe(true);
+    const first = await agent.call('workspace.unarchive', { workspaceId }, unarchiveRequestId);
     expect([first.refused, first.texts]).toEqual([false, first.texts]);
-    expect((await agent.call('workspace.archive', { workspaceId }, requestId)).refused).toBe(false);
+    expect(
+      (await agent.call('workspace.unarchive', { workspaceId }, unarchiveRequestId)).refused
+    ).toBe(false);
 
     const material = { workspaceId: team.workspaceId, name: 'x', requestId: randomUUID() };
     const { answer } = await agent.call('thread.update', material, randomUUID());

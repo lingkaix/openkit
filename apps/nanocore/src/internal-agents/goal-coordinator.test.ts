@@ -124,11 +124,18 @@ it('A-FLT-57: goal.cancel stops the Coordinator, and its late answer is never pu
   const { address, read, items } = await goalOf();
   await expect.poll(provider.waiting, patient).toBe(1);
   const { goal } = await read();
+  const preview = ok(
+    await call('work.cascade-preview', {
+      ...address,
+      action: 'goal.cancel',
+    })
+  );
   const cancelled = ok(
     await call('goal.cancel', {
       ...address,
       expectedRevision: goal.changeRevision,
       reason: 'Abandoned',
+      ...(preview.confirmationRequired ? { confirmCascadeDigest: preview.confirmationDigest } : {}),
     })
   );
   expect(cancelled.goal.disposition).toMatchObject({ kind: 'cancelled' });

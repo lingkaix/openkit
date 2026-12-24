@@ -130,7 +130,20 @@ it('A-FLT-57/A-STO-12: goal.create and goal.read retain shared intent and cards 
     })
   );
   expect(closed.cards[0]).toMatchObject({ cancelled: true, revision: 2 });
-  const cancel = { ...address, expectedRevision: closed.goal.changeRevision, reason: 'Abandoned' };
+  const cancelPreview = ok(
+    await call('work.cascade-preview', {
+      ...address,
+      action: 'goal.cancel',
+    })
+  );
+  const cancel = {
+    ...address,
+    expectedRevision: closed.goal.changeRevision,
+    reason: 'Abandoned',
+    ...(cancelPreview.confirmationRequired
+      ? { confirmCascadeDigest: cancelPreview.confirmationDigest }
+      : {}),
+  };
   const stopRequest = randomUUID();
   const stopped = ok(await call('goal.cancel', cancel, stopRequest));
   expect(stopped.goal.disposition).toMatchObject({
@@ -138,9 +151,14 @@ it('A-FLT-57/A-STO-12: goal.create and goal.read retain shared intent and cards 
     actorId: owner.userId,
     reason: cancel.reason,
   });
-  expect(ok(await call('goal.cancel', cancel, stopRequest))).toEqual(stopped);
+  expect(stopped.affected).toMatchObject({
+    goals: [expect.objectContaining({ goalId: address.goalId })],
+  });
+  const { affected: _stoppedAffected, ...stoppedView } = stopped;
+  // Idempotent replay omits `affected` and matches the stored Goal view.
+  expect(ok(await call('goal.cancel', cancel, stopRequest))).toEqual(stoppedView);
   expect((await call('goal.card.create', card)).body.code).toBe('goal_closed');
-  expect(ok(await call('goal.read', address))).toEqual(stopped);
+  expect(ok(await call('goal.read', address))).toEqual(stoppedView);
 });
 
 async function goalTeam() {
@@ -279,11 +297,20 @@ it('A-FLT-57: approval.respond activates a Plan like goal.plan.approve does; goa
   expect((await read()).goal.activePlanVersionId).toBe(proposed.versions[0].planVersionId);
 
   const open = await propose('Day walks only');
+  const openCancelPreview = ok(
+    await call('work.cascade-preview', {
+      ...address,
+      action: 'goal.cancel',
+    })
+  );
   const cancelled = ok(
     await call('goal.cancel', {
       ...address,
       expectedRevision: open.goal.changeRevision,
       reason: 'Abandoned',
+      ...(openCancelPreview.confirmationRequired
+        ? { confirmCascadeDigest: openCancelPreview.confirmationDigest }
+        : {}),
     })
   );
   expect(cancelled.goal.disposition).toMatchObject({ kind: 'cancelled', reason: 'Abandoned' });

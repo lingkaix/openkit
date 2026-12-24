@@ -196,14 +196,28 @@ export function isCommandRecorded(
   return earlier !== undefined;
 }
 
+/** Reads the exact pending requests that archiving a Thread closes out, and A-PRT-70 block facts. */
+export function readThreadArchiveCloseout(
+  tx: StorageReadTx,
+  owner: ThreadCommandRequest['owner'],
+  threadId: string
+): {
+  readonly executing: boolean;
+  readonly busy: boolean;
+  readonly closed: ReturnType<typeof requestsToCloseOut>;
+} {
+  const executing = hasExecutingRequest(tx, threadId);
+  const closed = requestsToCloseOut(tx, threadId);
+  const busy = closed.length > 0 && readActiveTurnRow(tx, owner, threadId) !== null;
+  return { executing, busy, closed };
+}
+
 /** What the archive of a Thread closes out, or why it cannot be archived now (`A-PRT-70`). */
 function planCloseout(tx: StorageReadTx, input: ChangeThreadInput) {
-  if (hasExecutingRequest(tx, input.threadId)) refuse('request_executing', 'claimed-request');
-  const closed = requestsToCloseOut(tx, input.threadId);
+  const { executing, busy, closed } = readThreadArchiveCloseout(tx, input.owner, input.threadId);
+  if (executing) refuse('request_executing', 'claimed-request');
   // The Turn may still need its answers, and a person can stop it first.
-  if (closed.length > 0 && readActiveTurnRow(tx, input.owner, input.threadId)) {
-    refuse('thread_busy', 'open-request');
-  }
+  if (busy) refuse('thread_busy', 'open-request');
   return {
     closed,
     turnId: closeoutTurnId({

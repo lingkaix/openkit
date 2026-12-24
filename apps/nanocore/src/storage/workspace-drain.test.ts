@@ -174,8 +174,20 @@ const restore = (backupId: string) =>
     requestId: randomUUID(),
     acknowledgeLostSafety: true,
   });
-const archive = () =>
-  archiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: randomUUID() });
+const archive = async () => {
+  const preview = await previewCascadeImpact(
+    dataRoot,
+    { workspaceId, action: 'workspace.archive' },
+    caller
+  );
+  return archiveWorkspaceOffMain(dataRoot, {
+    workspaceId,
+    caller,
+    modelRole: null,
+    ...(preview.confirmationRequired ? { confirmCascadeDigest: preview.confirmationDigest } : {}),
+    requestId: randomUUID(),
+  });
+};
 function states(generation: number) {
   const path = workspaceGenerationPath(
     join(dataRoot, 'workspaces', workspaceId),

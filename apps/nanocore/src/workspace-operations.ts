@@ -71,7 +71,6 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
-import { assertCascadeConfirmation, previewCascadeImpact } from './runtime/work-lineage.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import {
   fileWorkerListNotebookPageOrigins,
@@ -1702,35 +1701,25 @@ export function createWorkspaceOperations(
       try {
         const actor = publicOperationActor(context);
         await context.recheckAdmission?.();
-        let preview: Awaited<ReturnType<typeof previewCascadeImpact>> | undefined;
-        try {
-          preview = await previewCascadeImpact(
-            dataRoot,
-            { workspaceId: value.workspaceId, action: 'workspace.archive' },
-            context.caller,
-            context.signal
+        if (context.modelRole === undefined) {
+          throw new OperationError(
+            'forbidden',
+            'Missing admission modelRole; cannot verify cascade caller authority.',
+            403
           );
-        } catch {
-          // If the Workspace is already archived or missing its active DB, let lifecycle handling decide.
         }
-        if (preview) {
-          assertCascadeConfirmation({
-            action: 'workspace.archive',
-            affected: preview.affected,
-            confirmationDigest: preview.confirmationDigest,
-            confirmCascadeDigest: value.confirmCascadeDigest,
-            context,
-          });
-        }
-        const archived = await archiveWorkspaceOffMain(dataRoot, {
+        return await archiveWorkspaceOffMain(dataRoot, {
           caller: userCaller(actor, context),
           workspaceId: value.workspaceId,
           deleteAfter: value.deleteAfter,
+          modelRole: context.modelRole,
+          ...(value.confirmCascadeDigest !== undefined
+            ? { confirmCascadeDigest: value.confirmCascadeDigest }
+            : {}),
           requestId: lifecycleRequestId(context),
           fileAdmission,
           signal: context.signal,
         });
-        return preview ? { ...archived, affected: preview.affected } : archived;
       } catch (error) {
         throwWorkspaceError(error);
       }

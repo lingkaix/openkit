@@ -392,7 +392,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
     workspaceId && activeTurn
       ? { workspaceId, action: 'turn.interrupt', threadId, turnId: activeTurn.id }
       : null,
-    stopConfirmOpen
+    Boolean(activeTurn && workspaceId)
   );
   const failedTurn = latestTurn?.status === 'failed' ? latestTurn : undefined;
   const failedTurnMessage =
@@ -585,7 +585,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                       interruptState?.status === 'pending' ? 'stop-wait' : 'stop-consequence'
                     }
                     onPress={() => {
-                      if (supportsCascadePreview) {
+                      if (supportsCascadePreview && stopPreview.data?.confirmationRequired) {
                         setStopConfirmOpen(true);
                         return;
                       }
@@ -942,7 +942,10 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                             engaged: Boolean(activeTurn),
                             onStop: () => {
                               if (!activeTurn) return;
-                              if (supportsCascadePreview) {
+                              if (
+                                supportsCascadePreview &&
+                                stopPreview.data?.confirmationRequired
+                              ) {
                                 setStopConfirmOpen(true);
                                 return;
                               }

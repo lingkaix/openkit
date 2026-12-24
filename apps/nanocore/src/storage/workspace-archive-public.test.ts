@@ -71,12 +71,28 @@ it('Deleted discloses only the initiating person’s archive outcome', async () 
   // The person also learns which backups are left. Core can have made one of its own meanwhile.
   const backups = await readdir(join(dataRoot, 'server', 'backups', 'workspaces', workspaceId));
   expect(backups).not.toEqual([]);
+  const emptyAffected = {
+    goals: [],
+    cards: [],
+    tasks: [],
+    threads: [],
+    turns: [],
+    workers: [],
+    pendingRequests: [],
+    totalAffectedCount: 0,
+    runningCount: 0,
+    hasRunningDescendants: false,
+  };
   expect({ ...result, remainingBackupIds: result.remainingBackupIds.toSorted() }).toEqual({
     workspaceId,
     state: 'deleted',
     remainingBackupIds: backups.toSorted(),
+    affected: emptyAffected,
   });
-  expect(ok(await core.call('workspace.archive', input, owner.session, requestId))).toEqual(result);
+  const { affected: _firstAffected, ...replayedResult } = result;
+  expect(ok(await core.call('workspace.archive', input, owner.session, requestId))).toEqual(
+    replayedResult
+  );
   for (const actor of [administrator, member]) {
     const denied = await core.call('workspace.archive', input, actor.session, requestId);
     expect(denied.status).toBe(403);
@@ -115,8 +131,20 @@ it('pending deletion is visible to the current owner and administrator, never to
   const requestId = randomUUID();
   const input = { workspaceId, deleteAfter: true };
   const pending = { workspaceId, state: 'archived', deletionPending: true };
+  const emptyAffected = {
+    goals: [],
+    cards: [],
+    tasks: [],
+    threads: [],
+    turns: [],
+    workers: [],
+    pendingRequests: [],
+    totalAffectedCount: 0,
+    runningCount: 0,
+    hasRunningDescendants: false,
+  };
   expect(ok(await core.call('workspace.archive', input, administrator.session, requestId))).toEqual(
-    pending
+    { ...pending, affected: emptyAffected }
   );
   expect(ok(await core.call('workspace.archive', input, administrator.session, requestId))).toEqual(
     pending

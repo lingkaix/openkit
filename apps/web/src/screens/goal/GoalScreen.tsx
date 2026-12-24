@@ -69,6 +69,15 @@ function cardLabel(card: GoalCard): string {
   return plainName(card.description) ?? timelineCopy.linkedTask;
 }
 
+function isCascadeConfirmationError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'cascade_confirmation_required'
+  );
+}
+
 /** Current card editing is separate from immutable Plan bytes and admitted Task input. */
 function CardEditor({
   card,
@@ -198,19 +207,30 @@ function CardEditor({
                     variant="negative"
                     isDisabled={disabled || !reason.trim()}
                     onPress={() => {
-                      command.mutate({
-                        operation: 'goal.card.cancel',
-                        input: {
-                          ...scope,
-                          cardId: card.cardId,
-                          expectedRevision: card.revision,
-                          reason,
-                          ...(cardPreview.data?.affected.hasRunningDescendants
-                            ? { confirmCascadeDigest: cardPreview.data.confirmationDigest }
-                            : {}),
+                      command.mutate(
+                        {
+                          operation: 'goal.card.cancel',
+                          input: {
+                            ...scope,
+                            cardId: card.cardId,
+                            expectedRevision: card.revision,
+                            reason,
+                            ...(cardPreview.data?.confirmationRequired
+                              ? { confirmCascadeDigest: cardPreview.data.confirmationDigest }
+                              : {}),
+                          },
                         },
-                      });
-                      setCancelOpen(false);
+                        {
+                          onSuccess: () => setCancelOpen(false),
+                          onError: (error) => {
+                            if (isCascadeConfirmationError(error)) {
+                              void cardPreview.refetch();
+                              return;
+                            }
+                            setCancelOpen(false);
+                          },
+                        }
+                      );
                     }}
                   >
                     Confirm cancel card
@@ -622,18 +642,29 @@ export function GoalScreen() {
                     aria-describedby={CANCEL_CONSEQUENCE}
                     isDisabled={disabled || !reason.trim()}
                     onPress={() => {
-                      command.mutate({
-                        operation: 'goal.cancel',
-                        input: {
-                          ...scope,
-                          expectedRevision: goal.changeRevision,
-                          reason,
-                          ...(goalCancelPreview.data?.affected.hasRunningDescendants
-                            ? { confirmCascadeDigest: goalCancelPreview.data.confirmationDigest }
-                            : {}),
+                      command.mutate(
+                        {
+                          operation: 'goal.cancel',
+                          input: {
+                            ...scope,
+                            expectedRevision: goal.changeRevision,
+                            reason,
+                            ...(goalCancelPreview.data?.confirmationRequired
+                              ? { confirmCascadeDigest: goalCancelPreview.data.confirmationDigest }
+                              : {}),
+                          },
                         },
-                      });
-                      setCancelGoalOpen(false);
+                        {
+                          onSuccess: () => setCancelGoalOpen(false),
+                          onError: (error) => {
+                            if (isCascadeConfirmationError(error)) {
+                              void goalCancelPreview.refetch();
+                              return;
+                            }
+                            setCancelGoalOpen(false);
+                          },
+                        }
+                      );
                     }}
                   >
                     {timelineCopy.confirmCancel}
