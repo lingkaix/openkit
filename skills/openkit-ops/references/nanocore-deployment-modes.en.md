@@ -80,7 +80,7 @@ docker run --rm --entrypoint openkit-operator \
   --confirm issue-server-admin-token:user_example:<future-expiry-ISO8601>
 ```
 
-Use the deployment's named volume instead of the first bind mount when it owns `/data/openkit`. The command refuses a held data-root lock and never stops NanoCore. Do not run it against a live mount, print or inspect the recovery envelope, or reuse an output path for a different owner or expiry. Pass the complete `0600` envelope directly through stdin to the bundled Skill's `credential.store`; only its Token enters endpoint credential storage.
+Use the deployment's named volume instead of the first bind mount when it owns `/data/openkit`. The command refuses a held data-root lock and never stops NanoCore. Do not run it against a live mount, print or inspect the recovery envelope, or reuse an output path for a different owner or expiry. Pass the complete `0600` envelope directly through stdin to the bundled Skill's `credential.store`; only its Token enters endpoint credential storage. When the command cannot create, open, inspect or parse the envelope file, it refuses and writes the operator event `admin_recovery_replaced_error` with the failed stage and a redacted cause.
 
 ## Vault Startup
 
@@ -140,10 +140,12 @@ For an existing enrolled host, use [installed NanoHost release replacement](nano
 
 ## Verification
 
-Read deployment diagnostics through the authenticated deployment surface:
+Check that the App answers, then read its readiness with an administrator credential through the bundled CLI, run from the installed `openkit-ops` directory:
 
 ```bash
-curl -s http://127.0.0.1:3000/api/diagnostics
+curl -fsS http://127.0.0.1:3000/api/health
+scripts/openkit doctor
+scripts/openkit ops call diagnostics.app --input - <<< '{}'
 ```
 
 Run deterministic local verification with the package and repository gates documented in [NanoCore](https://github.com/lingkaix/openkit/blob/main/apps/nanocore/README.md).
@@ -153,8 +155,6 @@ Run the explicit real Task Mode gate only after accepting provider quota and sup
 ```bash
 pnpm -w test:e2e:real-task-mode
 ```
-
-NanoCore restart continuity, NanoHost fail-stop behavior, execution-server restart recovery, and Gateway failure recovery are stage acceptance scenarios owned by [NanoHost Runtime And Transport](legacy:docs/specs/20260802-nanohost_runtime_and_transport.md), not a separate Cell runner.
 
 ## Administrator CLI And Remote MCP Access
 
@@ -172,7 +172,7 @@ url = "https://openkit.example.com/mcp"
 bearer_token_env_var = "OPENKIT_NANOCORE_TOKEN"
 ```
 
-The example contains only an environment-variable name, never a Token value. First arrange an administrator-issued Token through the existing supported delivery procedure and keep persistent credentials in supported protected storage, preferring a secret-safe OS credential writer or the permitted encrypted fallback. Use this example only when an existing protected launch mechanism can supply `OPENKIT_NANOCORE_TOKEN` to the Codex process as an explicitly selected ephemeral override. Codex does not automatically read or transfer the administrator CLI's endpoint or named credential slots. If that delivery prerequisite is unavailable, report it as unmet; do not copy secrets into TOML, shell arguments, prompts, logs or Artifacts. See [credential storage and delivery](legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md#client-credential-storage).
+The example contains only an environment-variable name, never a Token value. First arrange an administrator-issued Token through the existing supported delivery procedure and keep persistent credentials in supported protected storage, preferring a secret-safe OS credential writer or the permitted encrypted fallback. Use this example only when an existing protected launch mechanism can supply `OPENKIT_NANOCORE_TOKEN` to the Codex process as an explicitly selected ephemeral override. Codex does not automatically read or transfer the administrator CLI's endpoint or named credential slots. If that delivery prerequisite is unavailable, report it as unmet; do not copy secrets into TOML, shell arguments, prompts, logs or Artifacts.
 
 Where supported, configure per-tool rules to allow selected read-only tools and ask on mutations. A client prompt grants no server authority. An administrator-issued Token acts as its owner, with authority limited by its scope, current usability and applicable permissions. NanoCore's Sandbox checks, effect-specific approvals and exact server-side human decisions remain required; a client prompt or its absence cannot substitute for them. Plan approval does not authorize publication.
 
