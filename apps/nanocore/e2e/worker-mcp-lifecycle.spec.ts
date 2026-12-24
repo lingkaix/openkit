@@ -2023,28 +2023,14 @@ async function assertPublicDurableOutcome(
     assert.equal(coverage?.availability, 'available');
     assert.equal(coverage?.incomplete, false);
   }
-  const backends = cleanup.items.filter(
-    (item) => item.source === 'backend-session' && item.target.turnId === turnId
+  assert.deepEqual(
+    cleanup.items.filter(
+      (item) =>
+        (item.source === 'backend-session' || item.source === 'execution-attempt') &&
+        item.target.turnId === turnId
+    ),
+    []
   );
-  assert.equal(backends.length, 1);
-  const backend = backends[0]!;
-  assert.equal(backend.source, 'backend-session');
-  if (backend.source !== 'backend-session')
-    throw new Error('Expected the correlated backend source.');
-  assert.equal(backend.state.state, 'cleaned');
-  assert.equal(backend.state.workspaceHandoffState, 'complete');
-  const attempts = cleanup.items.filter(
-    (item) =>
-      item.source === 'execution-attempt' &&
-      item.target.turnId === turnId &&
-      item.target.attemptId === backend.target.attemptId
-  );
-  assert.equal(attempts.length, 1);
-  const attempt = attempts[0]!;
-  assert.equal(attempt.source, 'execution-attempt');
-  if (attempt.source !== 'execution-attempt')
-    throw new Error('Expected the correlated attempt source.');
-  assert.equal(attempt.state.phase, 'closed');
 }
 
 /** Authors accepted configuration; public commands produce all retained lifecycle state. */
