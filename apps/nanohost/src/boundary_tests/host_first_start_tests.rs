@@ -1,4 +1,4 @@
-//! A first start of the Host that was cut off never blocks the next start.
+//! Nothing that a cut-off first start or an earlier installation left behind blocks the start of the Host.
 
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
@@ -60,4 +60,30 @@ async fn a_cut_off_first_start_goes_on_and_a_store_with_history_does_not_begin_a
     fs::remove_file(receipts.join(".store-identity.json")).unwrap();
     leave_private_file(&receipts.join(format!("{}.json", "a".repeat(64))), b"{}");
     assert!(open(&receipts).is_err());
+}
+
+#[tokio::test]
+async fn a_new_host_starts_beside_what_an_earlier_installation_left() {
+    let root = FixtureRoot::new("host-beside-earlier");
+    let inputs = crate::tests::loopback_session_inputs(&root.0, "http://127.0.0.1:1");
+    let (host, _) = EpochCoordinator::collection_fixture(&root.0);
+    let run = root.0.join("earlier-run");
+    fs::create_dir_all(run.join("epoch-earlier")).unwrap();
+    crate::prepare_epoch_rebuild(
+        &root.0.join("new-state"),
+        &run,
+        &inputs.rebuild_marker,
+        true,
+        std::time::SystemTime::now(),
+    )
+    .expect("the preparation of a first start");
+    ReceiptStore::open(
+        &root.0.join("new-receipts"),
+        &root.0.join("no-volumes"),
+        &inputs.rebuild_marker,
+        &inputs.selection_context,
+        host.physical_epoch(),
+    )
+    .expect("the first start");
+    assert!(!run.join("epoch-earlier").exists());
 }

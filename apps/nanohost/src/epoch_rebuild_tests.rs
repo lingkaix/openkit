@@ -147,7 +147,7 @@ async fn inv_1049_rebuild_disposes_runtime_only_epoch_roots() {
         if expired {
             crate::epoch_runtime::record_fence_started_at(&marker, started).unwrap();
         }
-        crate::prepare_epoch_rebuild(&state, &run, &marker, now).unwrap();
+        crate::prepare_epoch_rebuild(&state, &run, &marker, false, now).unwrap();
 
         assert!(!prior.exists(), "runtime-only predecessor remained live");
         assert!(preserved.is_dir());
@@ -190,7 +190,7 @@ async fn expired_rebuild_custodies_prior_roots_and_acknowledges_fresh_readiness(
     crate::epoch_runtime::record_fence_started_at(&marker, started).unwrap();
     let old_marker = fs::read(&marker).unwrap();
     let now = SystemTime::now();
-    let (fence_started, deadline) = crate::prepare_epoch_rebuild(&state, &run, &marker, now)
+    let (fence_started, deadline) = crate::prepare_epoch_rebuild(&state, &run, &marker, false, now)
         .expect("expired interval must permit a new process attempt");
     assert_eq!(fence_started, Some(now));
     assert_eq!(
@@ -279,7 +279,7 @@ async fn invalid_rebuild_clock_keeps_prior_roots_and_marker() {
     let now = SystemTime::now();
     crate::epoch_runtime::record_fence_started_at(&marker, now + Duration::from_secs(301)).unwrap();
     let before = fs::read(&marker).unwrap();
-    assert!(crate::prepare_epoch_rebuild(&state, &run, &marker, now).is_err());
+    assert!(crate::prepare_epoch_rebuild(&state, &run, &marker, false, now).is_err());
     assert!(state.join("epoch-prior").is_dir());
     assert!(run.join("epoch-prior").is_dir());
     assert_eq!(fs::read(&marker).unwrap(), before);
@@ -312,6 +312,7 @@ async fn startup_core_outage_across_three_processes_recovers_after_400_seconds()
             &state,
             &run,
             &marker,
+            false,
             wall_start + Duration::from_secs(at),
         )
         .expect("each process start must retain a supported recovery path");
@@ -388,7 +389,7 @@ async fn expired_rebuild_with_unproved_runtime_root_stays_held() {
     let now = SystemTime::now();
     crate::epoch_runtime::record_fence_started_at(&marker, now - Duration::from_secs(301)).unwrap();
     let before = fs::read(&marker).unwrap();
-    assert!(crate::prepare_epoch_rebuild(&state, &run, &marker, now).is_err());
+    assert!(crate::prepare_epoch_rebuild(&state, &run, &marker, false, now).is_err());
     assert_eq!(fs::read(&marker).unwrap(), before);
     assert!(state.join("epoch-prior").is_dir());
     assert_eq!(fs::read(unrelated.join("bytes")).unwrap(), b"keep");
@@ -428,7 +429,7 @@ async fn expired_rebuild_resumes_partial_custody_and_bounds_completed_sets() {
         fs::write(custody.join("unrelated"), b"keep unrelated").unwrap();
     }
     crate::epoch_runtime::record_fence_started_at(&marker, started).unwrap();
-    let (fence, _) = crate::prepare_epoch_rebuild(&state, &run, &marker, now).unwrap();
+    let (fence, _) = crate::prepare_epoch_rebuild(&state, &run, &marker, false, now).unwrap();
     assert_eq!(fence, Some(now));
     assert_eq!(
         fs::read(
@@ -469,7 +470,7 @@ async fn expired_rebuild_with_absent_runtime_parent_still_custodies_persistent_r
     let now = SystemTime::now();
     let started = now - Duration::from_secs(301);
     crate::epoch_runtime::record_fence_started_at(&marker, started).unwrap();
-    let (fence, _) = crate::prepare_epoch_rebuild(&state, &run, &marker, now).unwrap();
+    let (fence, _) = crate::prepare_epoch_rebuild(&state, &run, &marker, false, now).unwrap();
     assert_eq!(fence, Some(now));
     let set = format!(
         "rebuild-{}",

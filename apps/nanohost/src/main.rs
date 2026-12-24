@@ -276,6 +276,9 @@ type EffectExecution = Result<ExecutedEffectResult, &'static str>;
 
 /// Prepares one fresh process attempt after the supervisor proves its predecessor absent.
 ///
+/// A first start has no Host to rebuild, so it measures no interval and leaves no marker. What it
+/// removes is from an earlier installation. A marker would forbid the first identity of this one.
+///
 /// # Errors
 ///
 /// Returns a bounded error if recovery observation, evidence, timing, or root cleanup fails.
@@ -283,6 +286,7 @@ fn prepare_epoch_rebuild(
     state_root: &Path,
     run_root: &Path,
     marker: &Path,
+    first_start: bool,
     now: SystemTime,
 ) -> Result<(Option<SystemTime>, tokio::time::Instant), &'static str> {
     EpochCoordinator::require_prior_mounts_absent(state_root)?;
@@ -305,7 +309,7 @@ fn prepare_epoch_rebuild(
     }
     let mut fence_started = recovery.fence_started;
     if expired || recovery.absent_prior_epochs.is_some() {
-        if fence_started.is_none() {
+        if fence_started.is_none() && !first_start {
             EpochCoordinator::record_fence_started_at(marker, now)
                 .map_err(|_| "nanohost recovery measurement unavailable")?;
             fence_started = Some(now);
@@ -380,6 +384,7 @@ async fn run() -> Result<(), NanoHostRunFailure> {
         Path::new("/var/lib/openkit/nanohost"),
         Path::new("/run/openkit/nanohost"),
         &session_inputs.rebuild_marker,
+        !ReceiptStore::was_opened_before().map_err(|_| "nanohost receipt store unavailable")?,
         SystemClock::wall_now(),
     )?;
     let mut image_store =
@@ -396,7 +401,10 @@ async fn run() -> Result<(), NanoHostRunFailure> {
         &session_inputs.rebuild_marker,
         &EpochCoordinator::physical_epoch_for_plan(&plan),
     )
-    .map_err(|_| "nanohost receipt store unavailable")?;
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => "nanohost receipts are missing beside earlier Host state",
+        _ => "nanohost receipt store unavailable",
+    })?;
     let mut image_backend = Some(DockerImageBackend::new(plan.docker_socket().to_path_buf()));
     let mut persistent_volumes = Some(
         PersistentVolumeStore::open_fixed(plan.docker_socket().to_path_buf())

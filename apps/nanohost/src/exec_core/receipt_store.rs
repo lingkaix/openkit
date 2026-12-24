@@ -851,6 +851,11 @@ pub struct ReceiptStore {
 }
 
 impl ReceiptStore {
+    /// Whether the fixed Host directory has its identity. Without one, this is a first start.
+    pub fn was_opened_before() -> io::Result<bool> {
+        Ok(!is_missing(&Path::new(ROOT).join(IDENTITY))?)
+    }
+
     /// Opens the fixed Host directory, allowing a new identity only before any retained history.
     pub fn open_fixed(
         context: &CredentialSelectionContext,
@@ -926,7 +931,8 @@ impl ReceiptStore {
                         })
                     })
                 {
-                    return Err(invalid());
+                    // The identity is lost and not new. A new one would hide the receipts of that work.
+                    return Err(io::ErrorKind::NotFound.into());
                 }
                 let mut bytes = [0; 32];
                 SystemRandom::new()
