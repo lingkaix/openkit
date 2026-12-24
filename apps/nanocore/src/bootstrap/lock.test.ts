@@ -246,34 +246,22 @@ describe('data-root instance lock', () => {
     }
   );
 
-  it.skipIf(process.platform === 'win32')(
-    'keeps ownership when a linked entry fails the heartbeat write',
-    () => {
-      vi.useFakeTimers();
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      const dataRoot = createDataRoot();
-      const lock = acquireDataRootLock(dataRoot, { bootId: 'boot_current' });
-      const otherPath = join(dataRoot, 'retained.txt');
-      try {
-        writeFileSync(otherPath, 'retained bytes\n');
-        unlinkSync(lock.path);
-        symlinkSync(otherPath, lock.path);
-
-        expect(() => vi.advanceTimersByTime(10_000)).not.toThrow();
-        expect(warn).toHaveBeenCalledOnce();
-        expect(warn).toHaveBeenCalledWith(expect.stringContaining('ELOOP'));
-        expect(readFileSync(otherPath, 'utf8')).toBe('retained bytes\n');
-        expect(() => acquireDataRootLock(dataRoot, { bootId: 'boot_candidate' }).release()).toThrow(
-          DataRootLockError
-        );
-      } finally {
-        lock.release();
-        warn.mockRestore();
-        vi.useRealTimers();
-      }
-      expect(() => acquireDataRootLock(dataRoot, { bootId: 'boot_next' }).release()).not.toThrow();
+  it('writes its note once, so that a slow disk does not stop a running Core', () => {
+    vi.useFakeTimers();
+    const dataRoot = createDataRoot();
+    const lock = acquireDataRootLock(dataRoot, { bootId: 'boot_current' });
+    try {
+      unlinkSync(lock.path);
+      vi.advanceTimersByTime(60_000);
+      expect(existsSync(lock.path)).toBe(false);
+      expect(() => acquireDataRootLock(dataRoot, { bootId: 'boot_other' })).toThrow(
+        DataRootLockError
+      );
+    } finally {
+      lock.release();
+      vi.useRealTimers();
     }
-  );
+  });
 
   it('breaks a stale lock whose local holder is dead', () => {
     const dataRoot = createDataRoot();

@@ -18,4 +18,9 @@ impl ImageStore {
         drop(lock);
         result
     }
+
+    /// Leaves the content of one image as an interrupted write does: without its index entry.
+    pub(crate) fn forget_index_entry(&self, digest: &str) {
+        std::fs::remove_file(self.index_path(digest).unwrap()).unwrap();
+    }
 }

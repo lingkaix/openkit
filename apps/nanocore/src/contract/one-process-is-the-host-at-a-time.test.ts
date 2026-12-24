@@ -7,6 +7,7 @@ import {
   endOfTask,
   eventually,
   type OutsideHost,
+  openBeforeTheHost,
   openWorkers,
   readTask,
   seedWorkers,
@@ -17,10 +18,10 @@ import {
 
 /*
  * Two processes can hold the credential of one Host: somebody starts it twice, or copies the machine.
- * Core works with one of them at a time (A-FLT-22, A-FLT-24). A newer connection closes the one before,
- * because that is also how a Host comes back after a dead network link. So the process that works has to
- * connect again, and it keeps its work. The other one gets no work, and a process that lost its place does
- * not get it back while it still has its old Sandboxes.
+ * Core works with one of them at a time (A-FLT-22, A-FLT-24). A connection that still answers keeps its
+ * place beside a newer one, and a connection that is dead without a word gives its place to the newer one,
+ * because that is how a Host comes back after a lost network. The other process gets no work, and a process
+ * that lost its place does not get it back while it still has its old Sandboxes.
  */
 
 let provider: ModelProvider;
@@ -99,6 +100,25 @@ describe('a Host that connects again before Core sees that its earlier connectio
     },
     120_000
   );
+});
+
+describe('a Host whose connection died without a word to Core', () => {
+  it('is back while Core still counts the dead connection as open, and keeps its running Worker', async () => {
+    // A-FLT-39
+    const { owner } = seed.team;
+    seed.needHost();
+    const { core, host } = await openBeforeTheHost(seed);
+    host.canLoseNetwork = true;
+    await host.connect();
+    const { task, worker } = await workingTask(core, host);
+    await host.loseNetwork();
+    await expect
+      .poll(() => host.connect().then(() => 'accepted', String), { timeout: 20_000, interval: 500 })
+      .toBe('accepted');
+    worker.say('The work is done.');
+    accepted(await worker.finish());
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+  }, 120_000);
 });
 
 describe('a second process with the credential of the Host', () => {

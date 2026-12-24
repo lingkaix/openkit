@@ -5910,6 +5910,75 @@ mod tests {
             .expect("refetched archive is retained");
     }
 
+    /// A Host that ended between the last byte and the index entry has the whole image already.
+    #[tokio::test]
+    async fn an_interrupted_image_is_finished_without_a_second_download() {
+        let _registry_guard = REGISTRY_TEST_LOCK.lock().await;
+        let bytes = host_platform_bytes();
+        let root = test_root("interrupted-image");
+        let _root_cleanup = remove_test_root(root.clone());
+        let _fixture_cleanup = clear_fixture_on_drop();
+        install_registry_fixture(
+            BTreeMap::from([(
+                bytes.selected_digest.clone(),
+                bytes.selected_manifest.clone(),
+            )]),
+            BTreeMap::from([
+                (
+                    bytes.selected_config_digest.clone(),
+                    bytes.selected_config.clone(),
+                ),
+                (bytes.layer_digest.clone(), bytes.layer.clone()),
+            ]),
+        );
+        let acquisition = RegistryAcquisition::validate(
+            AcquisitionTrigger::AuthorizedAttempt,
+            &format!("ghcr.io/openkit/worker@{}", bytes.selected_digest),
+            &BTreeSet::from(["ghcr.io".to_string()]),
+        )
+        .expect("manifest reference");
+        let store = open_store(&root);
+        let stem = bytes
+            .selected_digest
+            .strip_prefix("sha256:")
+            .expect("canonical digest");
+        let content = root.join("store/content").join(stem);
+        let left_over = root
+            .join("store/content")
+            .join(format!("{stem}.content.tmp"));
+        let digest = bytes.selected_digest.clone();
+        acquisition
+            .acquire(&root.join("staging-first"), &store, 1)
+            .await
+            .expect("first download");
+        let downloads = registry_fixture_blob_downloads();
+
+        // The complete image, whose index entry was never written.
+        fs::rename(&content, &left_over).unwrap();
+        store.forget_index_entry(&digest);
+        assert_eq!(
+            acquisition
+                .acquire(&root.join("staging-second"), &store, 2)
+                .await,
+            Ok(digest.clone())
+        );
+        assert_eq!(registry_fixture_blob_downloads(), downloads);
+        store.read_verified(&digest).expect("the image is kept");
+
+        // Only a part of the image.
+        fs::remove_file(&content).unwrap();
+        fs::write(&left_over, b"a part").unwrap();
+        store.forget_index_entry(&digest);
+        assert_eq!(
+            acquisition
+                .acquire(&root.join("staging-third"), &store, 3)
+                .await,
+            Ok(digest.clone())
+        );
+        assert!(registry_fixture_blob_downloads() > downloads);
+        store.read_verified(&digest).expect("the image is kept");
+    }
+
     /// Keeps backend failures distinct from observed filesystem evidence.
     #[test]
     fn non_filesystem_acquisition_failure_does_not_invent_io_diagnostic() {

@@ -1,8 +1,10 @@
 //! Losing the connection to Core never costs the Host its Epoch or its Sandboxes.
 
+use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use serde_json::Value;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
@@ -69,20 +71,55 @@ async fn the_host_keeps_its_epoch_over_a_lost_connection_and_a_core_restart() {
     }
 }
 
-/// A Worker without work always has one unanswered poll, so each Core update meets this state.
-#[test]
-fn an_idle_worker_keeps_its_sandbox_and_gets_its_answer_from_the_next_core() {
+/// Runs one case on the stack that the creation of a Sandbox needs.
+fn on_a_wide_stack<F: Future<Output = ()>>(case: impl FnOnce() -> F + Send + 'static) {
     crate::epoch_runtime::tests::on_create_fixture_stack(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .unwrap()
-            .block_on(replace_core_under_an_idle_worker());
+            .block_on(case());
     });
 }
 
-async fn replace_core_under_an_idle_worker() {
+/// A Worker without work always has one unanswered poll, so each Core update meets this state.
+#[test]
+fn an_idle_worker_keeps_its_sandbox_and_gets_its_answer_from_the_next_core() {
+    on_a_wide_stack(|| lose_the_connection_under_an_idle_worker(0));
+}
+
+/// After a stall, Core still counts the closed connection as open, and gives the next one no work yet.
+#[test]
+fn an_idle_worker_keeps_its_sandbox_while_core_still_holds_the_lost_connection() {
+    on_a_wide_stack(|| lose_the_connection_under_an_idle_worker(2));
+}
+
+/// An answer for another Host or another deployment is no question of time.
+#[tokio::test]
+async fn the_host_ends_when_core_takes_it_for_another_host() {
+    for field in ["identityId", "deploymentId"] {
+        let root = FixtureRoot::new("another-host");
+        let (coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        let peer = CorePeer::start_admitting(
+            move |_, answer| answer[field] = "another".into(),
+            |seen, _| panic!("the Host must not work for this Core: {seen:?}"),
+        )
+        .await;
+        let ended = crate::run_sessions_fixture(
+            crate::tests::loopback_session_inputs(&root.0, &peer.url),
+            coordinator,
+            None,
+            Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(10), ended).await;
+        assert!(ended.expect("the Host must end").is_err());
+        assert_eq!(peer.seen().len(), 1, "one connection decides it");
+    }
+}
+
+/// Core refuses work to this many connections after the lost one.
+async fn lose_the_connection_under_an_idle_worker(refused: usize) {
     const POLL: &str = "/worker-control/harness/poll";
     const READINESS: &str = "/api/nanohost/transport/session/readiness";
 
@@ -95,7 +132,14 @@ async fn replace_core_under_an_idle_worker() {
     let id = sandbox["id"].as_str().unwrap().to_owned();
     let epoch = coordinator.physical_epoch().to_owned();
     let wanted = id.clone();
-    let mut peer = CorePeer::start(move |seen, earlier| {
+    let back = refused + 1;
+    let admission = move |connection: usize, answer: &mut Value| {
+        if (1..back).contains(&connection) {
+            answer["role"] = "candidate".into();
+            answer["mayCarryWork"] = false.into();
+        }
+    };
+    let mut peer = CorePeer::start_admitting(admission, move |seen, earlier| {
         let first = seen.connection == 0;
         if seen.path.ends_with(POLL) {
             return idle_poll_answer(seen, earlier);
@@ -120,7 +164,7 @@ async fn replace_core_under_an_idle_worker() {
     let answered = async {
         loop {
             let still_running = peer.seen().iter().any(|request| {
-                request.connection == 1
+                request.connection == back
                     && status(request, &id).is_some_and(|entry| entry["phase"] == "running")
             });
             if still_running && gateway.answered_polls.load(Ordering::SeqCst) == 2 {
@@ -147,7 +191,7 @@ async fn replace_core_under_an_idle_worker() {
         .filter(|request| request.path.ends_with(POLL))
         .map(|request| request.connection)
         .collect();
-    assert!(polls.starts_with(&[0, 0, 1]), "polls: {polls:?}");
+    assert!(polls.starts_with(&[0, 0, back]), "polls: {polls:?}");
     let ready: Vec<_> = seen
         .iter()
         .filter(|request| request.path == READINESS)

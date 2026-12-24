@@ -317,6 +317,8 @@ pub(crate) enum Reply {
 }
 
 type Script = Box<dyn FnMut(&Seen, &[Seen]) -> Reply + Send>;
+/// Changes Core's ordinary answer to the admission of one connection.
+type Admission = Arc<dyn Fn(usize, &mut Value) + Send + Sync>;
 
 /// Accepts every connection the Host opens, answers admission and readiness, and asks the
 /// script for every other answer.
@@ -342,6 +344,21 @@ impl CorePeer {
         Self::start_after(0, script).await
     }
 
+    /// Lets the test change what Core answers to each new connection.
+    pub(crate) async fn start_admitting(
+        admission: impl Fn(usize, &mut Value) + Send + Sync + 'static,
+        mut script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
+    ) -> Self {
+        Self::listen(0, false, Arc::new(admission), move |request, prior| {
+            if request.path == READINESS {
+                Reply::Status(204)
+            } else {
+                script(request, prior)
+            }
+        })
+        .await
+    }
+
     /// Reopens the peer without lowering the durable connection generation.
     async fn start_after(
         previous_generation: usize,
@@ -362,12 +379,13 @@ impl CorePeer {
         previous_generation: usize,
         script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
     ) -> Self {
-        Self::listen(previous_generation, false, script).await
+        Self::listen(previous_generation, false, Arc::new(|_, _| {}), script).await
     }
 
     async fn listen(
         previous_generation: usize,
         single: bool,
+        admission: Admission,
         script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -393,6 +411,7 @@ impl CorePeer {
                     previous_generation + index + 1,
                     log.clone(),
                     changed.clone(),
+                    admission.clone(),
                     script.clone(),
                 ));
                 accepted.lock().unwrap().push(AcceptedDial {
@@ -436,6 +455,7 @@ async fn serve_connection(
     generation: usize,
     log: Arc<Mutex<Vec<Seen>>>,
     changed: Arc<tokio::sync::watch::Sender<usize>>,
+    admission: Admission,
     script: Arc<Mutex<Script>>,
 ) {
     let mut builder = h2::server::Builder::new();
@@ -459,6 +479,7 @@ async fn serve_connection(
                     break;
                 };
                 let (log, changed, script) = (log.clone(), changed.clone(), script.clone());
+                let admission = admission.clone();
                 streams.spawn(async move {
                     let path = request.uri().path().to_string();
                     let mut body = request.into_body();
@@ -474,13 +495,15 @@ async fn serve_connection(
                         body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
                     };
                     let reply = if path == ADMIT {
-                        Reply::Json(json!({
+                        let mut answer = json!({
                             "connectionGeneration": generation,
                             "deploymentId": "deployment-main",
                             "identityId": "integration_nanohost_main",
                             "mayCarryWork": true,
                             "role": "authoritative"
-                        }))
+                        });
+                        admission(index, &mut answer);
+                        Reply::Json(answer)
                     } else {
                         let previous = log.lock().unwrap().clone();
                         let mut script = script.lock().unwrap();

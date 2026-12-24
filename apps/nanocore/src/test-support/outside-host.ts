@@ -2,7 +2,7 @@ import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { type ClientHttp2Session, connect } from 'node:http2';
-import { createServer } from 'node:net';
+import { createConnection, createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { WorkerCredentialBindingsSchema } from '@openkit/config-schema/worker-credentials';
 import { allocateEntityId } from '@openkit/protocol';
@@ -461,6 +461,8 @@ export class OutsideHost {
   unprovedSecretFiles = 0;
   /** Whether the Harness of a Sandbox asks Core for its next command. */
   harnessAsks = true;
+  /** Whether the next connection can lose its network without a word to Core. */
+  canLoseNetwork = false;
   /** The first thing that Core refused, or the loss of the connection; both end the work of the Host. */
   failure: unknown;
 
@@ -488,6 +490,7 @@ export class OutsideHost {
   #sequence = 0;
   #applied = 0;
   #loop: Promise<void> | undefined;
+  #cutLine: (() => void) | undefined;
   #stopped = false;
 
   /** @param like The Host whose state this one continues, when the case copied the Data Root that knows it. */
@@ -575,8 +578,9 @@ export class OutsideHost {
   /** Core opens the port of its Host a moment after it answers people, so the Host tries again. */
   async #reach(): Promise<ClientHttp2Session> {
     const deadline = Date.now() + 10_000;
+    const port = this.canLoseNetwork ? await this.#breakableLine() : this.#place.port;
     for (;;) {
-      const client = connect(`http://127.0.0.1:${this.#place.port}`);
+      const client = connect(`http://127.0.0.1:${port}`);
       client.on('error', () => {});
       try {
         await once(client, 'connect');
@@ -587,6 +591,34 @@ export class OutsideHost {
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
     }
+  }
+
+  /** Puts a line between the Host and Core that can go silent while Core still counts it as open. */
+  async #breakableLine(): Promise<number> {
+    let cut = false;
+    const relay = createServer((near) => {
+      const far = createConnection(this.#place.port, '127.0.0.1');
+      const endFar = () => cut || far.destroy();
+      near.on('data', (bytes) => cut || far.write(bytes)).on('error', () => {});
+      far.on('data', (bytes) => cut || near.write(bytes)).on('error', () => {});
+      near.once('close', endFar);
+      far.once('close', () => near.destroy());
+    });
+    relay.unref();
+    await new Promise<void>((resolve) => relay.listen(0, '127.0.0.1', resolve));
+    this.#cutLine = () => {
+      cut = true;
+      relay.close();
+    };
+    return (relay.address() as { port: number }).port;
+  }
+
+  /** Loses the network under the connection. The Host gives it up, and Core hears nothing of that. */
+  async loseNetwork(): Promise<void> {
+    if (!this.#cutLine) throw new Error('This connection cannot lose its network.');
+    this.#cutLine();
+    this.canLoseNetwork = false;
+    await this.disconnect();
   }
 
   /** Ends the connection, as a network fault or the end of the Host does. */
