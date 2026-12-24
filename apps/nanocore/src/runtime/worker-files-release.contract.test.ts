@@ -314,6 +314,7 @@ it('starts the next Task of the same Thread when the files of the one before can
   expect(await fileRecords(core)).toEqual([notTaken(task), taken(next)]);
   const captures = host.collections.filter(({ mode }) => mode === 'capture');
   const [first] = captures;
+  expect(first?.acceptedBase).toBeDefined();
   expect(new Set(captures.map(({ collectionId }) => collectionId)).size).toBe(2);
   for (const { acceptedBase, lastCaptured } of captures)
     expect({ acceptedBase, lastCaptured }).toEqual({
