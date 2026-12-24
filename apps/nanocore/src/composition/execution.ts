@@ -35,6 +35,7 @@ import {
   type AutomationSelectionOutcome,
   runAutomationScanOnce,
 } from '../runtime/automation-admission.js';
+import { createDeletedWorkspaceStorageRemoval } from '../runtime/deleted-workspace-storages.js';
 import { createEnvironmentOperationImplementations } from '../runtime/environment-operation-implementations.js';
 import { createExecutionAttentionSource } from '../runtime/execution-attention.js';
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
@@ -345,6 +346,15 @@ export function createExecutionModule(
 
   const workerEnvironmentRuntimeEffects = createWorkerEnvironmentRuntimeEffects({
     objectExchange: hosts.objectExchange,
+  });
+
+  const deletedWorkspaceStorages = createDeletedWorkspaceStorageRemoval({
+    dataRoot,
+    purgeStorage: workerEnvironmentRuntimeEffects.purgeStorage,
+    waitForHost: (signal) => hosts.objectExchange.waitForSessionReady(signal),
+    settle: (storageRef) =>
+      runVolumePurgeSettlementSweep({ storageRef, settleTimelyBeforeDeadline: true }),
+    shutdown,
   });
 
   const workerEnvironmentOperations = createWorkerEnvironmentOperations({
@@ -1039,6 +1049,7 @@ export function createExecutionModule(
           });
         }) ?? null;
       void runVolumePurgeSettlementSweep();
+      deletedWorkspaceStorages.start();
       turnRunner.start();
       runScheduledScanTick();
       automationScanTimer = setInterval(runScheduledScanTick, 500);
@@ -1060,6 +1071,7 @@ export function createExecutionModule(
       cancelMonotonicTimer(volumePurgeExpiryTimer);
       volumePurgeExpiryTimer = undefined;
       volumePurgeScheduledAtMs = null;
+      await deletedWorkspaceStorages.stop();
       await volumePurgeSweepInFlight?.catch(() => {});
       if (automationScanTimer) {
         clearInterval(automationScanTimer);

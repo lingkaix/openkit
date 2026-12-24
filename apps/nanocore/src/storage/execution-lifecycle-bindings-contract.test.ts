@@ -68,7 +68,6 @@ import {
   mutateWorkerStorageBindingOffMain,
   readWorkerStorageBindingForSandboxOffMain,
   readWorkerStorageBindingOffMain,
-  wipeDeletedWorkspaceVolumesOffMain,
 } from './worker-storage-binding-storage-ops.js';
 import { workspaceTarget } from './workspace-target.js';
 import {
@@ -559,12 +558,13 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       layout,
       now: '2026-12-22T01:07:00.000Z',
     });
-    const wiped = await wipeDeletedWorkspaceVolumesOffMain(dataRoot, {
-      workspaceId,
+    const removed3 = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      kind: 'purge-pending',
+      storageRef: ref3,
+      expectedRevision: 1,
       now: '2026-12-22T01:07:05.000Z',
     });
-    expect(wiped).toBe(1);
-    expect((await readWorkerStorageBindingOffMain(dataRoot, ref3))?.state).toBe('purged');
+    expect(removed3.state).toBe('purged');
 
     // A2 regression: after fencing Host, activate and release refuse BOTH with and without createOriginPhysicalEpoch.
     const ref4 = 'vol_test_4_fenced';

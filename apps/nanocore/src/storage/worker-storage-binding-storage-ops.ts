@@ -45,7 +45,7 @@ import {
 } from './lifecycle-commit-p03.js';
 import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
 import type { ApprovedStorageRefusalCode } from './storage-refusals.js';
-import { nanohostTarget } from './workspace-target.js';
+import { coreTarget, nanohostTarget } from './workspace-target.js';
 
 /** Coupled Sandbox(Allocating) fields created atomically with Volume V1 when supplied. */
 export interface VolumeSandboxAllocationInput {
@@ -1549,6 +1549,26 @@ function mutateVolumeInTx(
   }
 }
 
+function listRemainingVolumesInTx(tx: StorageReadTx, workspaceId: string): WorkerStorageBinding[] {
+  return tx
+    .all<WorkerStorageBindingRow>(
+      `SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings
+       WHERE workspace_id = ? AND state <> 'purged'
+       ORDER BY created_at, storage_ref`,
+      workspaceId
+    )
+    .map((row) =>
+      projectWorkerStorageBindingRow(
+        row,
+        tx.all<WorkerStorageContributorRow>(
+          `SELECT * FROM worker_storage_contributors
+           WHERE storage_ref = ? ORDER BY attachment_generation`,
+          row.storage_ref
+        )
+      )
+    );
+}
+
 const VALID_COMMAND_KINDS = new Set<WorkerStorageBindingCommand['kind']>([
   'create',
   'create-and-reserve',
@@ -1629,20 +1649,45 @@ export const workerStorageBindingStorageOperations = defineOwnerStorageOperation
     }),
     validateOutput: (value: unknown): WorkerStorageBinding[] => value as WorkerStorageBinding[],
     handler: (ctx, p: { readonly workspaceId: string }): WorkerStorageBinding[] => {
-      const rows = ctx.tx.all<WorkerStorageBindingRow>(
-        `SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings
-         WHERE workspace_id = ? AND state <> 'purged'
-         ORDER BY created_at, storage_ref`,
-        p.workspaceId
+      return listRemainingVolumesInTx(ctx.tx, p.workspaceId);
+    },
+  },
+
+  listOfDeletedWorkspaces: {
+    kind: 'read',
+    op: 'execution.volume.list-of-deleted-workspaces',
+    families: ['core'],
+    readsOwnerOf: () => ({ scope: 'nanohost' }),
+    validateInput: (payload: unknown): { readonly workspaceId?: string } => {
+      const obj = assertObject(payload, 'execution.volume.list-of-deleted-workspaces');
+      return obj.workspaceId === undefined
+        ? {}
+        : { workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId') };
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown): WorkerStorageBinding[] => value as WorkerStorageBinding[],
+    handler: (ctx, p: { readonly workspaceId?: string }): WorkerStorageBinding[] => {
+      const { ownerTx } = ctx;
+      // Without this view no Host store was ever created, so no Worker had a storage.
+      if (!ownerTx) return [];
+      const workspaceIds = ownerTx.all<{ readonly workspace_id: string }>(
+        `SELECT DISTINCT workspace_id FROM worker_storage_bindings WHERE state <> 'purged'`
       );
-      return rows.map((row) => {
-        const contributorRows = ctx.tx.all<WorkerStorageContributorRow>(
-          `SELECT * FROM worker_storage_contributors
-           WHERE storage_ref = ? ORDER BY attachment_generation`,
-          row.storage_ref
-        );
-        return projectWorkerStorageBindingRow(row, contributorRows);
-      });
+      return workspaceIds
+        .filter(
+          ({ workspace_id }) =>
+            (p.workspaceId === undefined || workspace_id === p.workspaceId) &&
+            ctx.tx.get(
+              `SELECT 1 FROM workspace_registry
+               WHERE workspace_id = ? AND lifecycle_state = 'deleted'`,
+              workspace_id
+            ) !== undefined
+        )
+        .flatMap(({ workspace_id }) => listRemainingVolumesInTx(ownerTx, workspace_id));
     },
   },
 
@@ -2522,32 +2567,14 @@ export async function settleExpiredWorkerStoragePurgesOffMain(
   return value;
 }
 
-/** Starts per-Volume deletion (V6 hostless, V5 materialized) for a Deleted Workspace off-Main. */
-export async function wipeDeletedWorkspaceVolumesOffMain(
+/** Lists the storages, except removed ones, of all deleted Workspaces or of one of them. */
+export async function listStoragesOfDeletedWorkspacesOffMain(
   dataRoot: string,
-  input: {
-    readonly workspaceId: string;
-    readonly volumeRefs?: readonly string[] | undefined;
-    readonly now?: string | undefined;
-  }
-): Promise<number> {
-  const bindings = await listWorkerStorageBindingsOffMain(dataRoot, input.workspaceId);
-  let wiped = 0;
-  for (const binding of bindings) {
-    if (binding.state !== 'idle') continue;
-    if (input.volumeRefs && !input.volumeRefs.includes(binding.storageRef)) continue;
-    await mutateWorkerStorageBindingOffMain(dataRoot, {
-      kind: 'purge-pending',
-      storageRef: binding.storageRef,
-      expectedRevision: binding.revision,
-      hostless:
-        !binding.hostStoreId &&
-        binding.attachmentGeneration === 0 &&
-        binding.contributors.length === 0 &&
-        binding.targets.every((target) => !target.initialized),
-      ...(input.now ? { now: input.now } : {}),
-    });
-    wiped += 1;
-  }
-  return wiped;
+  workspaceId?: string
+): Promise<readonly WorkerStorageBinding[]> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workerStorageBindingStorageOps.listOfDeletedWorkspaces,
+    workspaceId === undefined ? {} : { workspaceId }
+  );
 }

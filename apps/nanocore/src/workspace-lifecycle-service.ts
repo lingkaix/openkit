@@ -5,6 +5,7 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
 import { assertScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
+import { wakeDeletedWorkspaceStorageRemoval } from './runtime/deleted-workspace-storages.js';
 import type { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { type CoreStorageClient, getCoreStorageClient } from './storage/core-write-entry.js';
@@ -17,6 +18,7 @@ import {
 import type { DeletedWorkspace } from './storage/file-worker-protocol.js';
 import type { WorkspaceEdgeEvidence } from './storage/lifecycle-bindings-workspace.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
+import { listStoragesOfDeletedWorkspacesOffMain } from './storage/worker-storage-binding-storage-ops.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './storage/workspace-target.js';
 import {
   type CoreWorkspaceRegistryRecord,
@@ -684,6 +686,21 @@ async function cleanUpDeletedWorkspaces(
   return left;
 }
 
+/**
+ * Wakes the removal of the storages that the Workers of a deleted Workspace used on a Host. It goes
+ * on by itself, so the answer to the person only tells whether anything is still there.
+ */
+async function isEveryStorageGone(dataRoot: string, workspaceId: string): Promise<boolean> {
+  try {
+    if ((await listStoragesOfDeletedWorkspacesOffMain(dataRoot, workspaceId)).length === 0)
+      return true;
+  } catch (error) {
+    logRedactedErrorCause('deleted_workspace_storages_not_read', error, { workspaceId });
+  }
+  wakeDeletedWorkspaceStorageRemoval(dataRoot);
+  return false;
+}
+
 async function deleteUnderGate(
   dataRoot: string,
   input: ArchiveDelete,
@@ -761,7 +778,10 @@ async function deleteUnderGate(
           workspaceId: input.workspaceId,
           requestId: input.requestId,
           status: 'deleted',
-          phase: left.size === 0 ? 'cleaned' : 'deleted',
+          phase:
+            (await isEveryStorageGone(dataRoot, input.workspaceId)) && left.size === 0
+              ? 'cleaned'
+              : 'deleted',
           recoveryBackupId: attempt.committed.recoveryBackupId,
           closureId: attempt.committed.closureId,
           retainedStaging: false,
@@ -1046,7 +1066,7 @@ async function deleteUnderGate(
         ]);
         if (left.get(input.workspaceId) === 'unfinished') goOnLater(client, input.workspaceId);
         return {
-          cleaned: left.size === 0,
+          cleaned: (await isEveryStorageGone(dataRoot, input.workspaceId)) && left.size === 0,
           recoveryBackupId: committedBackupId,
           closureId: committedClosureId,
         };
@@ -1109,6 +1129,7 @@ async function settleDeletedWorkspaces(
     );
   }
   const left = await cleanUpDeletedWorkspaces(dataRoot, deleted);
+  wakeDeletedWorkspaceStorageRemoval(dataRoot);
   return new Set([...left].flatMap(([id, end]) => (end === 'unfinished' ? [id] : [])));
 }
 
