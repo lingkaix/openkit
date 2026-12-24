@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { open, readdir, stat } from 'node:fs/promises';
+import { open, readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -87,6 +87,13 @@ function restore(core: Core, caller: Caller = team.administrator.session): Promi
     { workspaceId, backupId, acknowledgeLostSafety: true },
     caller
   );
+}
+
+/** The input of one backup of the Workspace; the first one is the backup that the cases restore. */
+function backup(last: number) {
+  const { workspaceId } = team;
+  const backupId = captured.backupId.replace(/.$/, last.toString(16));
+  return { workspaceId, backupId, purpose: 'backup' };
 }
 
 async function threadNames(core: Core): Promise<string[]> {
@@ -313,60 +320,76 @@ describe('a Workspace backup', () => {
   });
 
   it('keeps Core able to start, and the Workspace intact, wherever a crash interrupts it', async () => {
-    // A-FLT-57, A-FLT-58
+    // A-FLT-57, A-FLT-58, A-PRT-106
     const { workspaceId, administrator } = team;
-    const input = {
-      workspaceId,
-      backupId: captured.backupId.replace(/1$/, '3'),
-      purpose: 'backup',
+    const capture = (core: Core, last: number, requestId?: string) =>
+      call(core, 'workspace.backup-capture', backup(last), administrator.session, requestId);
+    const verdict = async (core: Core, last: number) => {
+      const { backupId } = backup(last);
+      const input = { workspaceId, backupId };
+      const reply = await call(core, 'workspace.backup-verify', input, administrator.session);
+      return reply.body.disposition;
     };
-    // The same request again, as a client sends it when it got no answer.
-    const requestId = randomUUID();
     let core = await resume(false);
     // An interrupted backup leaves different files behind at different moments.
-    for (let delay = 400; delay <= 3200; delay += 400) {
-      const reply = call(
-        core,
-        'workspace.backup-capture',
-        input,
-        administrator.session,
-        requestId
-      ).catch(() => undefined);
+    let last = 1;
+    let interrupted = 0;
+    for (const delay of [10, 20, 35, 50, 70, 100, 400, 1600]) {
+      last += 1;
+      const requestId = randomUUID();
+      const reply = capture(core, last, requestId).catch(() => undefined);
       await new Promise((resolve) => setTimeout(resolve, delay));
       await core.kill();
-      await reply;
+      const first = await reply;
       core = await start(core.dataRoot);
+      // The same request again gives a complete backup, never the rest of the interrupted one.
+      expect(ok(await capture(core, last, requestId)).disposition).toBe('sealed');
+      expect(await verdict(core, last)).toBe('verified');
+      if (first?.status !== 200) interrupted += 1;
     }
+    expect(interrupted).toBeGreaterThan(0);
     expect(await readContent(core)).toEqual(original);
-    const { disposition } = ok(
-      await call(core, 'workspace.backup-capture', input, administrator.session, requestId)
-    );
-    expect(disposition).toBe('sealed');
+    expect(ok(await capture(core, last + 1)).disposition).toBe('sealed');
+    expect(await verdict(core, last + 1)).toBe('verified');
   });
 
-  it('is refused when it is damaged, and leaves the Workspace as it is', async () => {
-    // A-STO-120, A-FLT-57
-    const { workspaceId, administrator, owner } = team;
-    const { backupId, later } = captured;
+  it('is never passed off as the backup of a later request', async () => {
+    // A-PRT-104: the later request asks for the state of now, which the earlier backup does not hold.
+    const { administrator } = team;
     const core = await resume(false);
-    await damage(core.dataRoot, backupId);
-    const verified = await call(
-      core,
-      'workspace.backup-verify',
-      { workspaceId, backupId },
-      administrator.session
-    );
-    expect(verified.body.disposition, verified.raw).not.toBe('verified');
-    ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
-    expect((await restore(core)).body.disposition).not.toBe('restored');
-    ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
-    expect(await threadNames(core)).toContain(later);
-    expect(await readContent(core)).toEqual(original);
+    const later = await call(core, 'workspace.backup-capture', backup(1), administrator.session);
+    expect([400, 409], later.raw).toContain(later.status);
   });
+
+  it.each([
+    ['damaged', changeOneByte],
+    ['incomplete', rm],
+  ] as const)(
+    'is refused when it is %s, and leaves the Workspace as it is',
+    async (_what, fault) => {
+      // A-STO-120, A-FLT-57
+      const { workspaceId, administrator, owner } = team;
+      const { backupId, later } = captured;
+      const core = await resume(false);
+      await fault(await largestFile(core.dataRoot, backupId));
+      const verified = await call(
+        core,
+        'workspace.backup-verify',
+        { workspaceId, backupId },
+        administrator.session
+      );
+      expect(verified.body.disposition, verified.raw).not.toBe('verified');
+      ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
+      expect((await restore(core)).body.disposition).not.toBe('restored');
+      ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
+      expect(await threadNames(core)).toContain(later);
+      expect(await readContent(core)).toEqual(original);
+    }
+  );
 });
 
-/** Changes one byte in the middle of the largest file that this backup keeps on disk. */
-async function damage(dataRoot: string, backupId: string): Promise<void> {
+/** The largest file that this backup keeps on disk. */
+async function largestFile(dataRoot: string, backupId: string): Promise<string> {
   const files: { readonly path: string; readonly size: number }[] = [];
   for (const entry of await readdir(dataRoot, { recursive: true, withFileTypes: true })) {
     const path = join(entry.parentPath, entry.name);
@@ -375,10 +398,15 @@ async function damage(dataRoot: string, backupId: string): Promise<void> {
   }
   const largest = files.sort((left, right) => right.size - left.size)[0];
   if (!largest) throw new Error('The Data Root names no file of this backup.');
-  const file = await open(largest.path, 'r+');
+  return largest.path;
+}
+
+/** Changes one byte in the middle of a file, as a failing disk does. */
+async function changeOneByte(path: string): Promise<void> {
+  const file = await open(path, 'r+');
   try {
     const byte = Buffer.alloc(1);
-    const middle = Math.floor(largest.size / 2);
+    const middle = Math.floor((await file.stat()).size / 2);
     await file.read(byte, 0, 1, middle);
     byte[0] = byte[0]! ^ 0xff;
     await file.write(byte, 0, 1, middle);
