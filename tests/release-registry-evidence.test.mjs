@@ -94,7 +94,7 @@ function fixture() {
     tag: 'v0.1.0-rc.99',
     inputs: 'b'.repeat(64),
     candidate: { runId: 41, attempt: 2, jobs: [{ id: 81, name: 'Candidate index (app)' }] },
-    registry: { runId: 42, attempt: 3, jobs: [{ id: 82, name: 'Prerelease registry admission' }] },
+    registry: { runId: 41, attempt: 3, jobs: [{ id: 82, name: 'Prerelease registry admission' }] },
     images: [image],
     notBefore: '2026-10-15T00:00:00Z',
     validUntil: '2026-10-15T01:00:00Z',
@@ -138,7 +138,7 @@ function fixture() {
     sha: context.source,
     tag: context.tag,
     inputs: context.inputs,
-    provenance: { runId: 42, attempt: 3 },
+    provenance: { runId: 41, attempt: 3 },
     candidate: { runId: 41, attempt: 2 },
     inspectionStartedAt: '2026-10-15T00:14:00Z',
     checkedAt: '2026-10-15T00:15:00Z',
@@ -237,8 +237,9 @@ test('local observation downloads only repository artifacts and rechecks the cur
       );
       return '';
     };
-    const observe = () => {
+    const observe = ({ runId }) => {
       reads++;
+      assert.equal(runId, context.candidate.runId, 'the record comes from the candidate run');
       if (reads === 2 && outcome === 'changed-local-record')
         writeFileSync(join(directory, 'registry-admission.json'), '{}\n');
       return {
@@ -255,7 +256,7 @@ test('local observation downloads only repository artifacts and rechecks the cur
           name: 'registry-admission-3',
           expired: outcome === 'expired',
           workflow_run: {
-            id: 42,
+            id: 41,
             head_sha: outcome === 'foreign-artifact' ? 'd'.repeat(40) : context.source,
           },
         };
@@ -263,10 +264,7 @@ test('local observation downloads only repository artifacts and rechecks the cur
         return [{ total_count: artifacts.length, artifacts }];
       };
       const invoke = () =>
-        readRegistryEvidence(
-          { ...context, registryRunId: 42 },
-          { run, observe, read, directory, now: context.now }
-        );
+        readRegistryEvidence(context, { run, observe, read, directory, now: context.now });
       if (outcome === 'passed' || outcome === 'changed-local-record') {
         const proof = invoke();
         assert.equal(proof.sha, context.source);

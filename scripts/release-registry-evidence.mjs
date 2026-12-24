@@ -84,23 +84,13 @@ export function validateRegistryEvidence(
 
 /** Download from one observed current attempt; no registry command or credential is needed here. */
 export function readRegistryEvidence(
-  {
-    repository,
-    source,
-    tag,
-    inputs,
-    candidate,
-    registryRunId = candidate.runId,
-    images,
-    notBefore,
-    validUntil,
-  },
+  { repository, source, tag, inputs, candidate, images, notBefore, validUntil },
   { run = command, observe = observeRun, read = githubJson, directory, now = new Date() } = {}
 ) {
   const registry = observe({
     repository,
     sha: source,
-    runId: registryRunId,
+    runId: candidate.runId,
     required: [registryJob],
   });
   const artifactMetadata = () => {

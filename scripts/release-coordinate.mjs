@@ -151,7 +151,6 @@ export function collectAdmission(
     tag: e.tag,
     inputs: inputs.sha256,
     candidate: e.candidate,
-    registryRunId: e.candidate.runId,
     images,
     notBefore: e.observedAt,
     validUntil: e.validUntil,
