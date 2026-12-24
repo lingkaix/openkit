@@ -4,7 +4,7 @@ id: two_link_lists_are_deleted
 date: "2026-12-25"
 level: L1
 decider: Documentation truth sprint primary
-ruling: "SUPERVISOR brief docs-truth-sprint-1224: one home for each fact, delete first, and the counts of archive markers only fall"
+ruling: "SUPERVISOR brief docs-truth-sprint-1224: one home for each fact, delete first, and the counts of archive markers only fall; SUP-DOCS-DEPLOYMENT-DELETE-1224"
 discussion: "Reading of the reference documents against the tree: the deployment and App API references in docs/ were lists of links, most of them to archived specifications"
 supersedes: none
 ---
@@ -25,7 +25,7 @@ Engineering Doctrine D-P5, D-P6 and D-P12; `AGENTS.md` DM-1 and DM-2.
 
 ## Choice
 
-The two documents end. The recommended size of a host that runs NanoCore and NanoHost together (2 CPU, 8 GiB memory, 30 GiB disk) moves to the guide for a first installation, and `apps/nanohost/deploy/host-manifest.json` decides it. The deployment reference said that an engineer decides whether it stays a reference document; the deletion ends that open question. The snapshot of version 0.1 of the Open Knowledge Format also ends: the product reads and writes version 0.2.
+The two documents end. The recommended size of a host that runs NanoCore and NanoHost together (2 CPU, 8 GiB memory, 30 GiB disk) moves to the guide for a first installation, and `apps/nanohost/deploy/host-manifest.json` decides it. The deployment reference said that an engineer resolves whether it stays a reference document. The engineer's direction for this sprint, to clean the documents now, and the ruling SUP-DOCS-DEPLOYMENT-DELETE-1224 answer that: it is deleted. The snapshot of version 0.1 of the Open Knowledge Format also ends: the product reads and writes version 0.2.
 
 ## Premises
 
