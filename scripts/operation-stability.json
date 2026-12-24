@@ -1106,7 +1106,7 @@
     },
     "scheduler.retry": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "storage.layout-report": {
       "stability": "release-coupled",
