@@ -463,7 +463,7 @@ it('boot finishes a deletion that was interrupted before W8, with copies of its 
   expect(used).not.toEqual(sealed);
   expect(
     await archiveWorkspaceOffMain(dataRoot, { caller, workspaceId, requestId, deleteAfter: true })
-  ).toEqual({ workspaceId, state: 'deleted' });
+  ).toEqual({ workspaceId, state: 'deleted', remainingBackupIds: used[0] });
 });
 
 it('boot verifies a lost W8 answer and retires without another capture', async () => {
@@ -489,15 +489,14 @@ it('boot verifies a lost W8 answer and retires without another capture', async (
   expect(lost).toBe(1);
   expect(await lifecycleState()).toBe('deleted');
   expect(existsSync(join(dataRoot, 'workspaces', workspaceId))).toBe(false);
-  expect(readdirSync(join(dataRoot, 'server', 'backups', 'workspaces', workspaceId))).toHaveLength(
-    1
-  );
+  const kept = readdirSync(join(dataRoot, 'server', 'backups', 'workspaces', workspaceId));
+  expect(kept).toHaveLength(1);
   expect(
     readdirSync(join(dataRoot, 'server', 'exports', 'workspace-closures', workspaceId))
   ).toHaveLength(1);
   expect(
     await archiveWorkspaceOffMain(dataRoot, { caller, workspaceId, requestId, deleteAfter: true })
-  ).toEqual({ workspaceId, state: 'deleted' });
+  ).toEqual({ workspaceId, state: 'deleted', remainingBackupIds: kept });
 });
 
 it('a busy retired tree cannot break boot for healthy Workspaces', async () => {
