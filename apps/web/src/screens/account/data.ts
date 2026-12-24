@@ -1,6 +1,6 @@
 import { ApiCallError, type CoreClient, parseWorkspaceSharingError } from '@openkit/core-client';
 import { useIsFetching, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { chatKeys, useCurrentWorkspaceId } from '../chat/data';
 import { parseWorkspaceFreezeRefusal } from '../workspace-freeze';
@@ -230,11 +230,17 @@ export function useWorkspaceMemberManagement() {
     effectiveWorkspace.workspace.kind !== 'personal';
 
   // The invitations panel unmounts when this refusal removes the Workspace from the list.
-  // Keep the message on the Account page until the person starts another sharing action.
+  // Keep the message on the Account page until the person selects a Workspace or starts another sharing action.
   const [actionRefusal, setActionRefusal] = useState<{
     readonly message: string;
     readonly workspaceId: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (actionRefusal && selectedWorkspaceId && selectedWorkspaceId !== actionRefusal.workspaceId) {
+      setActionRefusal(null);
+    }
+  }, [actionRefusal, selectedWorkspaceId]);
 
   function refreshAccess(error: WorkspaceSharingFailure) {
     if (needsAccessCheck(error)) {
@@ -243,8 +249,8 @@ export function useWorkspaceMemberManagement() {
   }
 
   function rememberAccessRefusal(error: WorkspaceSharingFailure, workspaceId: string) {
-    if (error.message === 'Workspace access denied.') {
-      setActionRefusal({ message: error.message, workspaceId });
+    if (error.code === 'workspace_access_denied' || error.code === 'forbidden') {
+      setActionRefusal({ message: 'Workspace access denied.', workspaceId });
     }
   }
 

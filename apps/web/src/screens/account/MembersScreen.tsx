@@ -187,8 +187,7 @@ function WorkspaceMembers({
         </Card>
       </section>
       {selfLeave.leave.error ? <InlineAlert message={selfLeave.leave.error.message} /> : null}
-      {management.actionRefusal &&
-      management.actionRefusal.workspaceId !== workspace?.workspace.id ? (
+      {management.actionRefusal && !workspace ? (
         <InlineAlert message={management.actionRefusal.message} />
       ) : null}
 
