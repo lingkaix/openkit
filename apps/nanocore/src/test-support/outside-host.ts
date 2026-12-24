@@ -23,6 +23,7 @@ import {
   type Core,
   type CoreStart,
   copyRoot,
+  neverInReplies,
   ok,
   type Person,
   partOfSetup,
@@ -154,6 +155,8 @@ export class WorkerTurn {
       capability: start.capabilityToken,
       inference: start.inferenceToken,
     };
+    for (const credential of Object.values(this.#credentials))
+      neverInReplies(credential, 'a credential of a Worker');
     this.#post = post;
   }
 
@@ -531,6 +534,7 @@ export class OutsideHost {
     const client = await this.#reach();
     this.#client = client;
     const secret = (await readFile(join(this.#place.slots, 'A.token'), 'utf8')).trim();
+    neverInReplies(secret, 'the credential of the Host');
     const admitted = await this.#post(
       '/api/nanohost/transport/session/admit',
       {},

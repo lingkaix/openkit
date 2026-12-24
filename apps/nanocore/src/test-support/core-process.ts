@@ -305,6 +305,23 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
+/** What no reply may show, with a name for the message (A-SBX-73, A-PRT-122). */
+const internal = new Map<string, string>();
+
+/** Lets every later reply fail its case when it shows this value, which only Core and a Host or Worker know. */
+export function neverInReplies(value: string, what: string): void {
+  internal.set(value, what);
+}
+
+/** Refuses a reply that describes the inside of the server. Every case checks this on every reply. */
+function requireNothingInternal(reply: Reply, operation: string, dataRoot: string): void {
+  // This report tells an administrator where the data is.
+  if (operation === 'storage.layout-report') return;
+  for (const [value, what] of [[dataRoot, 'the path of the Data Root'] as const, ...internal])
+    if (reply.raw.includes(value))
+      throw new Error(`The reply ${reply.status} of ${operation} shows ${what}.`);
+}
+
 /** Reads one response completely, including its headers, because either can disclose something. */
 async function readReply(response: Response): Promise<Reply> {
   const text = Buffer.from(await response.arrayBuffer()).toString('latin1');
@@ -455,7 +472,9 @@ export async function startCore(options: CoreStart) {
   };
   const request = async (path: string, init?: RequestInit, caller?: Caller): Promise<Reply> => {
     const reply = await readReply(await send(path, init, caller));
-    requested.set(reply, path.replace('/api/app/operations/', '').replace(/\?.*/s, ''));
+    const operation = path.replace('/api/app/operations/', '').replace(/\?.*/s, '');
+    requested.set(reply, operation);
+    requireNothingInternal(reply, operation, options.dataRoot);
     return reply;
   };
   const core = {
