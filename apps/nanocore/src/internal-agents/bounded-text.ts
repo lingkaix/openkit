@@ -10,12 +10,12 @@ export function takeBounded(
 ): { readonly part: string; readonly next: number | null } {
   let bytes = 0;
   let end = start;
-  while (end < text.length) {
-    const character = String.fromCodePoint(text.codePointAt(end) as number);
+  // Node 26.13.1 can leave a loop over `String.fromCodePoint(text.codePointAt(end))` too early once
+  // its compiler optimized it, so the characters come from the iterator of the string.
+  for (const character of text.slice(start)) {
     // The JSON form counts, because a quote or a line break takes more room there.
-    const size = Buffer.byteLength(JSON.stringify(character)) - 2;
-    if (bytes + size > maxBytes) break;
-    bytes += size;
+    bytes += Buffer.byteLength(JSON.stringify(character)) - 2;
+    if (bytes > maxBytes) break;
     end += character.length;
   }
   return { part: text.slice(start, end), next: end < text.length ? end : null };
