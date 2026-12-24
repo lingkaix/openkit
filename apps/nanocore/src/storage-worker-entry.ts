@@ -25,7 +25,7 @@ import { workspaceStorageBundles } from './storage-operations/workspace.js';
  * scoped to the canonical installation `dataRoot` supplied via `workerData`.
  * Database never imports domain modules; owners never register side effects on import.
  */
-const storageOperationRegistry = createStorageOperationRegistry([
+export const storageOperationRegistry = createStorageOperationRegistry([
   ...filesStorageBundles,
   ...identityStorageBundles,
   ...policyStorageBundles,

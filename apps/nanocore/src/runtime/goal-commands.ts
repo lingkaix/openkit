@@ -11,7 +11,6 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import {
   defineOwnerStorageOperations,
-  type StorageAnswerSource,
   StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
@@ -540,14 +539,9 @@ function write<K extends GoalCommand>(operation: K) {
     answer: {
       requested: (_ctx: StorageReadContext, input: Change) => addressOf(input).goalId,
       key: (view: GoalCommandResult) => view.goal?.goalId ?? '',
-      project: (
-        tx: StorageReadTx,
-        input: Change,
-        source: StorageAnswerSource<CascadeAffectedSummary | undefined>
-      ): GoalCommandResult => {
-        const view = projectGoal(tx, current(tx, input), input.caller);
-        return isCascading && source.written ? { ...view, affected: source.written } : view;
-      },
+      ...(isCascading ? { freshWriteField: 'affected' as const } : {}),
+      project: (tx: StorageReadTx, input: Change): GoalCommandResult =>
+        projectGoal(tx, current(tx, input), input.caller),
     },
     receipt: {
       mode: 'required' as const,

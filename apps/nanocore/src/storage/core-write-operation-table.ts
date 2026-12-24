@@ -275,7 +275,7 @@ export const onlyReceiptTells = (expired: StoredIdempotencyReceipt | null): Earl
 
 /** Where a write's answer comes from. `receipt` is the stored receipt of a receipted write. */
 export interface StorageAnswerSource<TWritten = unknown> {
-  /** What the handler returned on a fresh write, or undefined on a replay. */
+  /** What the handler returned. A receipted write has none: its first and repeated answers are equal. */
   readonly written: TWritten;
   readonly receipt: StoredIdempotencyReceipt | null;
 }
@@ -292,6 +292,12 @@ export interface StorageAnswerContract<TPayload = unknown, TWritten = unknown, T
   readonly requested: (ctx: StorageReadContext, payload: TPayload) => string | null;
   /** The record that an answer names, or null when it names none, for example a refusal. */
   readonly key: (result: TResult, payload: TPayload) => string | null;
+  /**
+   * Optional single top-level field attached by the operation table ONLY on a fresh receipted write
+   * from the handler's return value (omitted on replay). Refused with an integrity fault if the
+   * projected answer already contains this field.
+   */
+  readonly freshWriteField?: string | undefined;
   /**
    * Builds the answer from stored rows after the write. Required with a receipt, where it answers the
    * first and every repeated request, and with stateful lifecycle objects.
@@ -438,6 +444,7 @@ export type AnyStorageOperationSpec =
       readonly answer: {
         readonly requested: (ctx: StorageReadContext, payload: never) => string | null;
         readonly key: (result: never, payload: never) => string | null;
+        readonly freshWriteField?: string | undefined;
         readonly project?:
           | ((tx: StorageReadTx, payload: never, source: StorageAnswerSource<never>) => unknown)
           | undefined;
@@ -611,6 +618,8 @@ export interface StorageOperationRegistry {
   readonly [REGISTRY_WRITES]: ReadonlyMap<string, RegisteredWriteEntry>;
   readonly [REGISTRY_READS]: ReadonlyMap<string, RegisteredReadEntry>;
   readonly operationNames: readonly string[];
+  /** Closed map of receipted writes that declare a fresh-write-only answer field (`op -> field`). */
+  readonly receiptedFreshWriteFields: Readonly<Record<string, string>>;
 }
 
 type SyncSpecGuard<TSpec> = TSpec extends {
@@ -724,6 +733,21 @@ export function defineOwnerStorageOperations<
       assertSyncFunction(spec.answer.key, `"${spec.op}" answer.key`);
       if (spec.answer.project || spec.receipt.mode === 'required') {
         assertSyncFunction(spec.answer.project, `"${spec.op}" answer.project`);
+      }
+      if (spec.answer.freshWriteField !== undefined) {
+        if (spec.receipt.mode !== 'required') {
+          throw new Error(
+            `Storage write "${spec.op}" may declare answer.freshWriteField only with a required receipt.`
+          );
+        }
+        if (
+          typeof spec.answer.freshWriteField !== 'string' ||
+          spec.answer.freshWriteField.trim().length === 0
+        ) {
+          throw new Error(
+            `Storage write "${spec.op}" answer.freshWriteField must be a non-empty string.`
+          );
+        }
       }
       if (spec.changesTables && (spec.families.length !== 1 || spec.families[0] !== 'app'))
         throw new Error(`Storage write "${spec.op}" may change tables of an app database only.`);
@@ -857,6 +881,7 @@ export function createStorageOperationRegistry(
   const writes = new Map<string, RegisteredWriteEntry>();
   const reads = new Map<string, RegisteredReadEntry>();
   const names: string[] = [];
+  const freshWriteFields: Record<string, string> = {};
 
   for (const bundle of bundles) {
     for (const entry of bundle[BUNDLE_ENTRIES]) {
@@ -866,6 +891,9 @@ export function createStorageOperationRegistry(
       names.push(entry.op);
       if (entry.kind === 'write') {
         writes.set(entry.op, entry);
+        if (entry.answer.freshWriteField !== undefined) {
+          freshWriteFields[entry.op] = entry.answer.freshWriteField;
+        }
       } else {
         reads.set(entry.op, entry);
       }
@@ -876,6 +904,7 @@ export function createStorageOperationRegistry(
     [REGISTRY_WRITES]: writes,
     [REGISTRY_READS]: reads,
     operationNames: Object.freeze(names),
+    receiptedFreshWriteFields: Object.freeze(freshWriteFields),
   });
 }
 
@@ -1236,12 +1265,24 @@ function buildAnswer(
   payload: unknown,
   requested: string | null,
   source: StorageAnswerSource,
-  grant: unknown
+  grant: unknown,
+  freshFieldValue?: unknown
 ): unknown {
-  const value = entry.answer.project
+  const projected = entry.answer.project
     ? entry.answer.project(readTx, payload, source)
     : source.written;
-  assertSynchronousValue(value);
+  assertSynchronousValue(projected);
+  let value = projected;
+  const freshField = entry.answer.freshWriteField;
+  if (freshField !== undefined && freshFieldValue !== undefined) {
+    if (typeof projected !== 'object' || projected === null || Array.isArray(projected)) {
+      throw new ControlStoreWorkerError('integrity', 'not-committed');
+    }
+    if (Object.hasOwn(projected, freshField)) {
+      throw new ControlStoreWorkerError('integrity', 'not-committed');
+    }
+    value = { ...(projected as Record<string, unknown>), [freshField]: freshFieldValue };
+  }
   const validated = entry.validateOutput(value, grant);
   assertSynchronousValue(validated);
   const cloned = assertStructuredCloneable(validated);
@@ -1545,8 +1586,9 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           markStorageTxAborted(tx);
           throw new ControlStoreWorkerError('constraint', 'not-committed');
         }
-        // The first answer projects from the same stored rows as a replay; `written` carries only
-        // ephemeral write-time facts (such as cascade `affected`) that are omitted on replay.
+        // The first answer comes from the same rows, through the same projection, as every later one.
+        // Only an operation that explicitly declares `answer.freshWriteField` attaches that one
+        // fresh-write-only field from the handler's return value (decision 20261225-receipted_write_first_answer_field).
         const receipt = readStoredReceipt(readTx, derived.requestKey) ?? null;
         if (!receipt) throw new ControlStoreWorkerError('integrity', 'not-committed');
         const value = buildAnswer(
@@ -1554,8 +1596,9 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           readTx,
           input,
           requested,
-          { written, receipt },
-          writeGrant
+          { written: undefined, receipt },
+          writeGrant,
+          entry.answer.freshWriteField !== undefined ? written : undefined
         );
         return {
           replayed: false,
