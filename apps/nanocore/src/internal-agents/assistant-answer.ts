@@ -81,8 +81,8 @@ export interface AssistantQuestion {
    * It is asked when the model stops, and again after the model was reminded.
    */
   readonly staleAnswer?: () => Promise<{
-    /** What the model is told, once, so that it can read again and answer anew. */
-    readonly reminder: string | null;
+    /** Makes what the model is told, once, so that it can read again. Called only when that is sent. */
+    readonly remind: (() => string) | null;
     readonly refusal: AssistantRefusal;
   } | null>;
   /** For a run of the Knowledge Manager: what it works on. The Turn keeps it. */
@@ -291,13 +291,13 @@ export async function answerWithModel(
         }
       );
     let exit = await ask(window.messages, window.limits);
-    const reminder =
+    const remind =
       exit.kind !== 'quiescent'
         ? null
         : handedIn && !handedIn.isDone()
-          ? handedIn.reminder
-          : (await staleAnswer?.())?.reminder;
-    if (reminder) {
+          ? () => handedIn.reminder
+          : (await staleAnswer?.())?.remind;
+    if (remind) {
       const answers = exit.messages
         .slice(window.messages.length)
         .flatMap((message) => (message.role === 'assistant' ? [message] : []));
@@ -305,7 +305,7 @@ export async function answerWithModel(
       const { maxModelTurns, maxToolCalls } = window.limits;
       if (answers.length < maxModelTurns && toolCalls < maxToolCalls)
         exit = await ask(
-          [...exit.messages, { role: 'user', content: [{ type: 'text', text: reminder }] }],
+          [...exit.messages, { role: 'user', content: [{ type: 'text', text: remind() }] }],
           {
             ...window.limits,
             maxModelTurns: maxModelTurns - answers.length,

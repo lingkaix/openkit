@@ -399,6 +399,18 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
     expect(await publishedWith('It was moved.')).toHaveLength(1);
   });
 
+  it('refuses the answer of a model that had the new text, and no room to be told', async () => {
+    await addPage('lantern', LANTERN);
+    const reads = Array.from({ length: 13 }, () => use('thread_history_read', { query: 'rope' }));
+    const { response, seen } = await answerWhile(
+      () => editPage('lantern', 'The violet lantern was moved.'),
+      [use('knowledge_ask', { question: QUESTION }), ...reads, { text: ANSWER }]
+    );
+    expect(response).toMatchObject(REFUSED);
+    expect(seen).toHaveLength(15);
+    expect(await publishedWith(MARKER)).toEqual([]);
+  });
+
   it('refuses the answer when the model does not read again, and names the page', async () => {
     await addPage('lantern', LANTERN);
     const { response, seen } = await answerWhile(

@@ -177,16 +177,18 @@ export function createAssistantReplies(
       staleAnswer: async () => {
         const changes = await running.stale();
         if (changes.length === 0) return null;
-        const names = changes
-          .slice(0, 10)
+        const named = changes.slice(0, 10);
+        const names = named
           .map(({ pageId }) => (pageId === OVERVIEW_PAGE_ID ? 'the overview' : `"${pageId}"`))
           .join(', ');
-        running.told();
         return {
           // A page that is gone cannot be read again.
-          reminder: changes.some(({ state }) => state === 'withdrawn')
+          remind: changes.some(({ state }) => state === 'withdrawn')
             ? null
-            : `These Knowledge pages were changed after you got them: ${names}. Ask Knowledge or Memory about them again. Then answer from what they say now.`,
+            : () => {
+                running.told(named);
+                return `These Knowledge pages were changed after you got them: ${names}. Ask Knowledge or Memory about them again. Then answer from what they say now.`;
+              },
           refusal: refused(
             'knowledge_changed',
             `Knowledge behind this answer was changed or removed while the Assistant wrote it: ${names}. Send the message again.`

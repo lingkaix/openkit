@@ -228,13 +228,19 @@ export function openGivenKnowledge(
       const ignored = new Set<string>();
       /** The revisions that the work itself published, in order. */
       const published = new Map<GivenPage['ownerKind'], string[]>();
-      /** The stale pages of the last check, and those that the work was told about. */
-      let last = new Set<string>();
-      let told = last;
+      /** The stale pages that the last check found, by their record. */
+      let last = new Map<string, PageChange>();
+      /** Those of them that the work was told about. */
+      const told = new Set<string>();
+      /** The records from before a Tool call that has not succeeded. Those after it are its own. */
+      let beforeCall: ReadonlySet<string> | null = null;
 
-      async function named(): Promise<readonly StoredKnowledgeTrace[]> {
+      /** The records of this Turn, after those of a failed call were left out. */
+      async function recorded(): Promise<readonly StoredKnowledgeTrace[]> {
         const { traces } = await getTurnKnowledge(history, place.turnId);
         if (!traces) throw new Error('A running Turn lost the list of what it was given.');
+        if (beforeCall) for (const { id } of traces) if (!beforeCall.has(id)) ignored.add(id);
+        beforeCall = null;
         return traces;
       }
       return {
@@ -242,14 +248,16 @@ export function openGivenKnowledge(
         ignore: (traceIds: readonly string[]): void => {
           for (const id of traceIds) ignored.add(id);
         },
-        /** Runs one Tool call. When its result is an error, no page behind it reached the work. */
+        /**
+         * Runs one Tool call, one at a time. When it throws or its result is an error, no page
+         * behind it reached the work.
+         */
         call: async <T extends { readonly isError?: boolean }>(
           run: () => Promise<T>
         ): Promise<T> => {
-          const before = new Set((await named()).map(({ id }) => id));
+          beforeCall = new Set((await recorded()).map(({ id }) => id));
           const result = await run();
-          if (result.isError)
-            for (const { id } of await named()) if (!before.has(id)) ignored.add(id);
+          if (!result.isError) beforeCall = null;
           return result;
         },
         /** Says that the work itself published this revision of a notebook. */
@@ -261,7 +269,7 @@ export function openGivenKnowledge(
          * them after it got them. A lost record is an error here: the answer is not published yet.
          */
         stale: async (): Promise<PageChange[]> => {
-          const records = (await named()).filter(({ id }) => !ignored.has(id));
+          const records = (await recorded()).filter(({ id }) => !ignored.has(id));
           const pages = await pagesOf(place, records);
           await readNotebooks(pages);
           const changes = new Map<string, { change: PageChange; at: number }>();
@@ -277,12 +285,13 @@ export function openGivenKnowledge(
           const stale = [...changes].filter(
             ([key, { change, at }]) => !(told.has(key) && (current.get(nameOf(change)) ?? -1) > at)
           );
-          last = new Set(stale.map(([key]) => key));
-          return eachOnce(stale.map(([, { change }]) => change));
+          last = new Map(stale.map(([key, { change }]) => [key, change]));
+          return eachOnce([...last.values()]);
         },
-        /** Says that the work was told about the stale pages of the last check. */
-        told: (): void => {
-          told = last;
+        /** Says that the work was told about these stale pages of the last check. */
+        told: (changes: readonly PageChange[]): void => {
+          const names = new Set(changes.map(nameOf));
+          for (const [key, change] of last) if (names.has(nameOf(change))) told.add(key);
         },
       };
     },
