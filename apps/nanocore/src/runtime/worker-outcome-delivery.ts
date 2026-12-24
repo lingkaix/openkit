@@ -7,6 +7,7 @@ import {
   deliverOutcomes,
   deliverWaitingOutcomes,
   onThreadSettled,
+  recoverOutcomes,
   type SettledThread,
   waitingWorker,
 } from './gate-delivery.js';
@@ -75,7 +76,18 @@ export function createWorkerOutcomeDelivery(
   return {
     /** Listens from now on, and offers what an earlier process left. */
     start: async (): Promise<void> => {
-      stopListening = onThreadSettled(dataRoot, offer);
+      const stopThreads = onThreadSettled(dataRoot, offer);
+      // What people answered during a pause of agent work goes to every agent when the pause ends.
+      const stopResumes = runtimeConfig.onAgentWorkResumed(
+        () =>
+          void recoverOutcomes(dataRoot).catch((error) =>
+            logRedactedErrorCause('worker_outcomes_not_resumed', error)
+          )
+      );
+      stopListening = () => {
+        stopThreads();
+        stopResumes();
+      };
       for (const { dbKey } of await activeWorkspaceTargets(dataRoot))
         await deliverWaitingOutcomes(dataRoot, dbKey.slice('workspace:'.length));
     },

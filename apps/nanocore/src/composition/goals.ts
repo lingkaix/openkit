@@ -1,3 +1,4 @@
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { createGoalOperationImplementations } from '../goal-operation-implementations.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { createGoalCoordinator } from '../internal-agents/goal-coordinator.js';
@@ -19,7 +20,7 @@ export function createGoalsModule(
   turns: AssistantTurns,
   admission: TurnAdmission
 ): CoreModule {
-  const { dataRoot } = services;
+  const { dataRoot, runtimeConfig } = services;
   const coordinator = createGoalCoordinator(services, gateway, turns, admission);
   let stopListening = () => {};
   // `approval.respond` has admitted the person; only the Goal decides whether the request still fits.
@@ -36,10 +37,21 @@ export function createGoalsModule(
     readers: coordinator.readers,
     commandIntentChecks: { [PLAN_APPROVAL]: approvable, [COMPLETION_ACCEPTANCE]: approvable },
     start: async () => {
-      stopListening = onThreadSettled(
+      const stopThreads = onThreadSettled(
         dataRoot,
         ({ workspaceId, threadId }) => void coordinator.changed(workspaceId, threadId)
       );
+      // The Goals that became due during a pause of agent work go on when it ends.
+      const stopResumes = runtimeConfig.onAgentWorkResumed(
+        () =>
+          void coordinator
+            .start()
+            .catch((error) => logRedactedErrorCause('goals_not_resumed', error))
+      );
+      stopListening = () => {
+        stopThreads();
+        stopResumes();
+      };
       await coordinator.start();
     },
     stop: async () => stopListening(),

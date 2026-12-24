@@ -271,6 +271,8 @@ export interface RuntimeConfigManager {
   bindWorkspaceMcpCatalogChange(
     observe: (previous: RuntimeConfigSnapshot, active: RuntimeConfigSnapshot) => void
   ): void;
+  /** Calls `listener` each time that an administrator ends the pause of agent work. Returns its removal. */
+  onAgentWorkResumed(listener: () => void): () => void;
   /** Confirms the installed identity and effect of just the saved entry. Null means no proof. */
   matchesWorkspaceMcpEntry(
     workspaceId: string,
@@ -777,6 +779,10 @@ export function createRuntimeConfigManager(
     return (await stageListenerTls())?.entry;
   }
 
+  const resumeListeners = new Set<() => void>();
+  const isPaused = ({ openKitConfig }: RuntimeConfigSnapshot) =>
+    openKitConfig.security?.pauseAgentWork === true;
+
   /** Replaces the installed snapshot in one synchronous step; every later decision reads the new one. */
   function installSnapshot(
     next: RuntimeConfigSnapshot,
@@ -790,6 +796,7 @@ export function createRuntimeConfigManager(
     installTls?.();
     current = next;
     installed(previous, next);
+    if (isPaused(previous) && !isPaused(next)) for (const resumed of resumeListeners) resumed();
   }
 
   return {
@@ -1100,6 +1107,12 @@ export function createRuntimeConfigManager(
     },
     bindWorkspaceMcpCatalogChange: (observe) => {
       onWorkspaceMcpCatalogChange = observe;
+    },
+    onAgentWorkResumed: (listener) => {
+      resumeListeners.add(listener);
+      return () => {
+        resumeListeners.delete(listener);
+      };
     },
     matchesWorkspaceMcpEntry: (workspaceId, entryId, saved) => {
       const installed = current.workspaceMcpServerCatalogs.find(

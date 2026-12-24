@@ -219,6 +219,8 @@ const STEER_SETTLE_MS = 10_000;
 /** How long the withdrawal of a credential waits for the proof that no Worker has it any more. */
 const WITHDRAWAL_PROOF_MS = 60_000;
 const WITHDRAWAL_POLL_MS = 250;
+/** How often a Turn that waits for the end of a pause of agent work looks at the configuration. */
+const PAUSE_POLL_MS = 1_000;
 
 /**
  * The end of a Turn whose Worker had a credential that was withdrawn. The Turn can end before its Host
@@ -1223,6 +1225,28 @@ export function createWorkerTurnRunner(deps: {
     return run;
   }
 
+  const isAgentWorkPaused = () =>
+    runtimeConfig.current().openKitConfig.security?.pauseAgentWork === true;
+
+  /** Keeps a Turn that has no place yet in the queue until an administrator ends the pause. */
+  async function whileAgentWorkIsPaused(signal: AbortSignal): Promise<void> {
+    while (isAgentWorkPaused()) {
+      // `delay` also returns at once when the signal ends it.
+      signal.throwIfAborted();
+      await delay(PAUSE_POLL_MS, signal);
+    }
+  }
+
+  /** Refuses the last steps to a Worker of a Turn that got its place before the pause began. */
+  function requireNoPause(): void {
+    if (isAgentWorkPaused())
+      throw new OperationError(
+        'agent_work_paused',
+        'A server administrator paused the work of agents before this Worker started. Send the request again after the pause.',
+        503
+      );
+  }
+
   /** Waits until the Host has room for one more Sandbox. Fails when the signal ends the wait. */
   async function waitForAvailableHostSlot(signal: AbortSignal): Promise<{
     readonly targetId: string;
@@ -1233,8 +1257,11 @@ export function createWorkerTurnRunner(deps: {
   }> {
     try {
       for (;;) {
+        await whileAgentWorkIsPaused(signal);
         await hosts.objectExchange.waitForSessionReady(signal);
         signal.throwIfAborted();
+        // Waiting for the Host can take long, so the pause is asked again before a place is given.
+        if (isAgentWorkPaused()) continue;
         const readiness = hosts.readCurrentReadiness();
         if (!readiness) {
           await delay(SLOT_POLL_INTERVAL_MS, signal);
@@ -1441,7 +1468,14 @@ export function createWorkerTurnRunner(deps: {
       return true;
     }
 
-    // 1. Recheck what admitted the Turn before claiming Host resources.
+    // 1. Wait for the end of a pause, then recheck what admitted the Turn before claiming Host resources.
+    const untilStopped = AbortSignal.any([shutdown, placementController.signal]);
+    try {
+      await whileAgentWorkIsPaused(untilStopped);
+    } catch (error) {
+      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
+      throw error;
+    }
     if (await closeIfRefused()) return;
 
     // 2. Resolve Agent setup and pinned/admitted Worker image environment.
@@ -1541,7 +1575,6 @@ export function createWorkerTurnRunner(deps: {
     }
 
     // 3. Wait for an available Host slot (never launches a second Worker while the slot is occupied).
-    const untilStopped = AbortSignal.any([shutdown, placementController.signal]);
     let slot: Awaited<ReturnType<typeof waitForAvailableHostSlot>>;
     try {
       slot = await waitForAvailableHostSlot(untilStopped);
@@ -2384,6 +2417,7 @@ export function createWorkerTurnRunner(deps: {
         // The place can take minutes. A Turn that is refused now has no record that its Worker got anything.
         const refusal = await whyRefused();
         if (refusal) throw new OperationError(refusal.code, refusal.message, 403);
+        requireNoPause();
 
         // Single monotonic execution + collection deadline started BEFORE turn.start handover (CR-PLACE-RELEASE-1222 / A3).
         // Bounds turn.start reply wait, final-status wait, transcript export, keepTranscript, workspace.collect, and capturePublish.
@@ -2508,6 +2542,7 @@ export function createWorkerTurnRunner(deps: {
         // The last moment before the Worker gets the message. A stop that arrives meanwhile still counts.
         const lastRefusal = await whyRefused();
         if (lastRefusal) throw new OperationError(lastRefusal.code, lastRefusal.message, 403);
+        requireNoPause();
 
         // Final pre-submission stop check right before crossing the Harness boundary (review2-n2-a98d26c4b B1).
         if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
