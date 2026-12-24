@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { recordWorkspaceAuditEvent } from './audit-events.js';
+import { recordServerAuditEvent, recordWorkspaceAuditEvent } from './audit-events.js';
 import { createAuditOperations } from './audit-operations.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
 import { openThread } from './runtime/thread-commands.js';
@@ -78,6 +78,31 @@ it('leaves the audit of a private Thread out of the list of another member', asy
   const seen = await ids(MEMBER);
   expect(seen).toContain(general.id);
   expect(seen).not.toContain(inPrivate.id);
+});
+
+it('leaves a server event of a private Thread out of the list of another member', async () => {
+  const { dataRoot, workspaceId } = fixture;
+  const event = {
+    action: 'probe.server',
+    outcome: 'succeeded' as const,
+    summary: 'Server probe.',
+    workspaceId,
+  };
+  const [hidden, open, gone] = await Promise.all([
+    recordServerAuditEvent(dataRoot, { ...event, threadId: privateThread }),
+    recordServerAuditEvent(dataRoot, event),
+    recordServerAuditEvent(dataRoot, { ...event, threadId: allocateEntityId('th') }),
+  ]);
+  const list = createAuditOperations(dataRoot)['audit.workspace-list'];
+  const ids = async (userId: string) =>
+    (await list({ workspaceId }, contextOf(userId))).auditEvents.map(({ id }) => id);
+  const owner = await ids(OWNER);
+  expect(owner).toEqual(expect.arrayContaining([hidden.id, open.id]));
+  expect(owner).not.toContain(gone.id);
+  const seen = await ids(MEMBER);
+  expect(seen).toContain(open.id);
+  expect(seen).not.toContain(hidden.id);
+  expect(seen).not.toContain(gone.id);
 });
 
 it('gives every audit event once over the pages, newest first', async () => {

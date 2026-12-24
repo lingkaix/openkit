@@ -19,7 +19,10 @@ type AuditFamily = Pick<
   'audit.workspace-list' | 'audit.server-list'
 >;
 
-/** Audit lists, newest first. The storage read leaves out events of Threads that the caller may not see. */
+/**
+ * Audit lists, newest first. The Workspace list includes the server events that name that
+ * Workspace. An event of a Thread the caller may not see, or whose Thread cannot be read, is left out.
+ */
 export function createAuditOperations(dataRoot: string): AuditFamily {
   const page = async (
     workspaceId: string | null,

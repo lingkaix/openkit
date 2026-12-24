@@ -1295,6 +1295,7 @@ export function createVaultOperationImplementations(dependencies: {
           failed: 'Workspace Vault mutation failed.',
           unknown: 'Nobody knows whether this Workspace Vault mutation was made.',
         }[outcome],
+        workspaceId,
       });
     const change = async (): Promise<VaultAdminWorkspaceReference | WorkspaceVaultGrant> => {
       if (action === 'revoke-grant') {

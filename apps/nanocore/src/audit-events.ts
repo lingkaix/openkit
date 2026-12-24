@@ -3,6 +3,7 @@ import {
   AuditAuthenticationSchema,
   type AuditEvent,
   allocateEntityId,
+  compareCodeUnits,
   type KernelAuditEvent,
   KernelAuditEventSchema,
   KernelAuditEvidenceSchema,
@@ -286,8 +287,15 @@ export interface AuditPage {
 /** Rows that one step of a page reads from the database. */
 const AUDIT_PAGE_STEP = 200;
 
-/** Reads one page. An event of a Thread that the caller may not see, or that is gone, is left out. */
-function readPage(tx: StorageReadTx, payload: AuditPagePayload): AuditPage {
+/**
+ * Reads one page. An event of a Thread that the caller may not see, or whose Thread cannot be
+ * read, is left out. `threads` is the Workspace database when the page is the server database.
+ */
+function readPage(
+  tx: StorageReadTx,
+  payload: AuditPagePayload,
+  threads: StorageReadTx = tx
+): AuditPage {
   const { workspaceId, caller, filter, limit = Number.POSITIVE_INFINITY } = payload;
   const events: KernelAuditEvent[] = [];
   const visible = new Map<string, boolean>();
@@ -295,7 +303,7 @@ function readPage(tx: StorageReadTx, payload: AuditPagePayload): AuditPage {
     let answer = visible.get(threadId);
     if (answer === undefined) {
       const row = workspaceId
-        ? readThreadRow(tx, { kind: 'workspace', workspaceId }, threadId)
+        ? readThreadRow(threads, { kind: 'workspace', workspaceId }, threadId)
         : null;
       answer = row !== null && mayReadThreadRecord(row.thread, caller);
       visible.set(threadId, answer);
@@ -322,7 +330,6 @@ function readPage(tx: StorageReadTx, payload: AuditPagePayload): AuditPage {
     );
     for (const row of rows) {
       const event = auditEventFromRow(row);
-      // Core's own database holds no Thread of a Workspace, so only a Workspace page needs the check.
       if (workspaceId && event.threadId && !mayRead(event.threadId)) continue;
       if (events.length === limit) return { events, more: true };
       events.push(event);
@@ -336,6 +343,13 @@ function readPage(tx: StorageReadTx, payload: AuditPagePayload): AuditPage {
 interface AuditPagePayload extends AuditPageRequest {
   readonly dbKey: string;
   readonly workspaceId: string | null;
+  readonly caller: StorageCaller;
+}
+
+/** A page of the server events that name one Workspace. */
+interface WorkspaceServerAuditPagePayload extends AuditPageRequest {
+  readonly dbKey: string;
+  readonly workspaceId: string;
   readonly caller: StorageCaller;
 }
 
@@ -412,6 +426,53 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
     validateOutput: (value: unknown) => value as AuditPage,
     handler: (ctx, payload: AuditPagePayload) => readPage(ctx.tx, payload),
   },
+  /** Server events of one Workspace. Membership and Threads are read from that Workspace. */
+  pageOfWorkspace: {
+    kind: 'read',
+    op: 'audit.page-of-workspace',
+    families: ['core'],
+    readsOwnerOf: ({ workspaceId }: WorkspaceServerAuditPagePayload) => ({
+      scope: 'workspace' as const,
+      workspaceId,
+    }),
+    validateInput: (value: unknown): WorkspaceServerAuditPagePayload => {
+      const payload = value as WorkspaceServerAuditPagePayload;
+      const { limit, workspaceId } = payload;
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'limit',
+          stage: 'validate',
+        });
+      if (typeof workspaceId !== 'string' || workspaceId.length === 0)
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'workspace',
+          stage: 'validate',
+        });
+      return {
+        ...payload,
+        dbKey: 'core',
+        workspaceId,
+        caller: parseStorageCaller(payload.caller),
+      };
+    },
+    bindSubject: () => 'core',
+    authorize: (ctx, { workspaceId, caller }: WorkspaceServerAuditPagePayload) =>
+      ctx.ownerTx
+        ? authorizeWorkspaceCaller({ ...ctx, workspaceTx: ctx.ownerTx }, workspaceId, caller)
+        : { allowed: false as const, refusal: 'forbidden' },
+    validateOutput: (value: unknown) => value as AuditPage,
+    handler: (ctx, payload: WorkspaceServerAuditPagePayload) => {
+      if (!ctx.ownerTx)
+        throw new StorageOperationRefusalError('forbidden', {
+          owner: 'Entry',
+          check: 'workspace',
+          stage: 'read',
+        });
+      return readPage(ctx.tx, payload, ctx.ownerTx);
+    },
+  },
 });
 
 /** Records one audit event that belongs to no other write. Await it: a refusal is a lost record. */
@@ -487,23 +548,62 @@ export async function listWorkspaceAuditEvents(
   });
 }
 
-/** Reads one page of the audit of one Workspace, or of the server when `workspaceId` is null. */
+/** Keeps the newest page of two newest-first pages. An id that is in both is kept once. */
+function mergeAuditPages(left: AuditPage, right: AuditPage, limit: number): AuditPage {
+  const seen = new Set<string>();
+  const merged = [...left.events, ...right.events]
+    .sort(
+      (one, other) =>
+        compareCodeUnits(other.createdAt ?? '', one.createdAt ?? '') ||
+        compareCodeUnits(other.id, one.id)
+    )
+    .filter((event) => {
+      if (seen.has(event.id)) return false;
+      seen.add(event.id);
+      return true;
+    });
+  const events = merged.slice(0, limit);
+  return { events, more: left.more || right.more || merged.length > events.length };
+}
+
+/**
+ * Reads one page of the audit of one Workspace, including the server events that name it, or of
+ * the server alone when `workspaceId` is null.
+ */
 export async function readAuditPage(
   dataRoot: string,
   workspaceId: string | null,
   caller: StorageCaller,
   request: AuditPageRequest
 ): Promise<AuditPage> {
-  const target =
-    workspaceId === null
-      ? coreTarget(dataRoot)
-      : await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-  return await getCoreStorageClient(dataRoot).read(target, auditStorageOperations.ops.page, {
+  const client = getCoreStorageClient(dataRoot);
+  if (workspaceId === null) {
+    const target = coreTarget(dataRoot);
+    return await client.read(target, auditStorageOperations.ops.page, {
+      ...request,
+      dbKey: target.dbKey,
+      workspaceId,
+      caller,
+    });
+  }
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  const workspace = await client.read(target, auditStorageOperations.ops.page, {
     ...request,
     dbKey: target.dbKey,
     workspaceId,
     caller,
   });
+  const server = await client.read(
+    coreTarget(dataRoot),
+    auditStorageOperations.ops.pageOfWorkspace,
+    {
+      ...request,
+      dbKey: 'core',
+      workspaceId,
+      caller,
+    }
+  );
+  return mergeAuditPages(workspace, server, request.limit ?? Number.POSITIVE_INFINITY);
 }
 
 /** Projects the frozen retained Audit core after validating its independent format marker. */
