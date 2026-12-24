@@ -29,6 +29,8 @@ export const OPENKIT_GENERATIVE_OPERATION_DEFINITIONS = composeOperationTables(
   {
     'vault.grant-request': VAULT_OPERATION_DEFINITIONS['vault.grant-request'],
     'vault.grant-request-list': VAULT_OPERATION_DEFINITIONS['vault.grant-request-list'],
+    'vault.injection-plan-list': VAULT_OPERATION_DEFINITIONS['vault.injection-plan-list'],
+    'vault.injection-receipt-list': VAULT_OPERATION_DEFINITIONS['vault.injection-receipt-list'],
   }
 );
 

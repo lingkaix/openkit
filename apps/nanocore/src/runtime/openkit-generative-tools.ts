@@ -21,9 +21,10 @@ import { availableOperations, requestOfCall, workerEntry } from './worker-operat
 import { type ToolResult, type ToolServer, UnknownToolOutcomeError } from './worker-tool-server.js';
 
 /*
- * The Tools with which a running Worker builds Light Apps, publishes pages, runs Actions and asks
- * for the use of a credential. Each Tool is one public operation, admitted for the Worker as for a
- * person: this file only says who calls, and from which Turn.
+ * The Tools with which a running Worker builds Light Apps, publishes pages, runs Actions, asks
+ * for the use of a credential, and reads which secrets were planned for its own launch. Each Tool
+ * is one public operation, admitted for the Worker as for a person: this file only says who calls,
+ * and from which Turn.
  */
 
 /** An App exports changes only, so no Action reads. The Tool is not offered, so no agent plans with it. */

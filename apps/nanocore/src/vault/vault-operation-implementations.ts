@@ -541,7 +541,11 @@ export function createVaultOperationImplementations(dependencies: {
     );
   }
 
-  /** Lists Workspace injection plans or receipts off Main for public callers; worker/coordinator narrowing awaits off-Main AEP/Goal readers. */
+  /**
+   * Lists the plans or receipts of one Workspace. A person who may administer it sees that
+   * Workspace, and the read is an Audit event. A Worker sees a receipt of its own launch, and a
+   * plan only when one of those receipts names it. A Coordinator stays unanswered.
+   */
   async function inspectBindings(
     operation: 'vault.injection-plan-list' | 'vault.injection-receipt-list',
     input: { workspaceId: string },
@@ -554,7 +558,7 @@ export function createVaultOperationImplementations(dependencies: {
         503
       );
     }
-    if (context.kind !== 'public') {
+    if (context.kind !== 'public' && context.kind !== 'worker') {
       throw new OperationError(
         'credential_binding_unavailable',
         'Worker and Coordinator Vault inspection requires off-Main package and Goal readers.',
@@ -570,14 +574,35 @@ export function createVaultOperationImplementations(dependencies: {
     const plans = (await listVaultInjectionPlansOffMain(coreDb.dataRoot)).filter((plan) =>
       grantIdSet.has(plan.grantId)
     );
-    if (operation === 'vault.injection-plan-list') {
-      return { workspaceId: input.workspaceId, items: plans };
-    }
     const planIdSet = new Set(plans.map((plan) => plan.planId));
-    const receipts = (await listVaultInjectionReceiptsOffMain(coreDb.dataRoot)).filter((receipt) =>
-      planIdSet.has(receipt.planId)
-    );
-    return { workspaceId: input.workspaceId, items: receipts };
+    const receipts = (
+      await listVaultInjectionReceiptsOffMain(
+        coreDb.dataRoot,
+        context.kind === 'worker' ? { launchId: context.lineage.launchId } : undefined
+      )
+    ).filter((receipt) => planIdSet.has(receipt.planId));
+    const namedByThisLaunch = new Set(receipts.map((receipt) => receipt.planId));
+    const items =
+      operation === 'vault.injection-plan-list'
+        ? context.kind === 'worker'
+          ? plans.filter((plan) => namedByThisLaunch.has(plan.planId))
+          : plans
+        : receipts;
+    if (context.kind === 'public') {
+      await recordVaultAuditEvent({
+        coreDb,
+        workspaceId: input.workspaceId,
+        actor: context.actorRef,
+        action: operation,
+        outcome: 'succeeded',
+        resource: `workspace:${input.workspaceId}`,
+        summary:
+          operation === 'vault.injection-plan-list'
+            ? 'A person read which secrets were planned for Workers in this Workspace.'
+            : 'A person read which secrets were delivered to Workers in this Workspace.',
+      });
+    }
+    return { workspaceId: input.workspaceId, items };
   }
 
   /**

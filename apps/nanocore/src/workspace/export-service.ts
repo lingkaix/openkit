@@ -37,6 +37,11 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import {
+  listVaultGrantsOffMain,
+  listVaultInjectionPlansOffMain,
+  listVaultInjectionReceiptsOffMain,
+} from '../vault/vault-storage.js';
 import { withWorkspacePublisherGate } from '../workspace-snapshot-service.js';
 
 const STREAM_CHUNK_BYTES = 65_536;
@@ -298,7 +303,28 @@ async function buildExport(
         return { lifecycleState: record.lifecycleState, ownerUserId: record.ownerUserId };
       })
     );
-    const writing = { ...place, workspace, createdAt: new Date().toISOString() };
+    // Plans live in the server database. Reading them inside the freeze waits on the same
+    // storage client that the freeze holds.
+    const grants = await listVaultGrantsOffMain(
+      dataRoot,
+      { ownerScope: 'workspace', workspaceId },
+      { onlyTarget: true }
+    );
+    const grantIds = new Set(grants.map((grant) => grant.grantId));
+    const vaultInjectionPlans = (await listVaultInjectionPlansOffMain(dataRoot)).filter((plan) =>
+      grantIds.has(plan.grantId)
+    );
+    const planIds = new Set(vaultInjectionPlans.map((plan) => plan.planId));
+    const vaultInjectionReceipts = (await listVaultInjectionReceiptsOffMain(dataRoot)).filter(
+      (receipt) => planIds.has(receipt.planId)
+    );
+    const writing = {
+      ...place,
+      workspace,
+      createdAt: new Date().toISOString(),
+      ...(vaultInjectionPlans.length > 0 ? { vaultInjectionPlans } : {}),
+      ...(vaultInjectionReceipts.length > 0 ? { vaultInjectionReceipts } : {}),
+    };
     const { bytes } = await fileWorkerMeasureWorkspaceExport(writing);
     const room = await reserve(bytes);
     rooms.push(room);

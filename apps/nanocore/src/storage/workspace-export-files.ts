@@ -264,6 +264,20 @@ const copyFor = (input: FileWorkerExportPlace) => {
   };
 };
 
+/**
+ * The plans and receipts rc.4 carried, and only when this Workspace has some. An empty file would
+ * change the inventory of every export that has no plan.
+ */
+async function addVaultInjection(
+  input: FileWorkerWriteExportInput,
+  files: ExportFiles
+): Promise<void> {
+  const plans = input.vaultInjectionPlans ?? [];
+  const receipts = input.vaultInjectionReceipts ?? [];
+  if (plans.length > 0) await files.lines('records/vault-injection-plans.jsonl', plans);
+  if (receipts.length > 0) await files.lines('records/vault-injection-receipts.jsonl', receipts);
+}
+
 /** Checks the copy with the owners of its records, and says how many bytes its export needs. */
 export async function measureWorkspaceExport(
   input: FileWorkerWriteExportInput
@@ -273,6 +287,7 @@ export async function measureWorkspaceExport(
   await readClosedCopy(copyFor(input), (copy) =>
     exportWorkspaceRecords(WORKSPACE_RECORDS, copy, files)
   );
+  await addVaultInjection(input, files);
   return { bytes: files.bytes + Buffer.byteLength(manifestOf(input, files)) };
 }
 
@@ -287,6 +302,7 @@ export async function writeWorkspaceExport(
     await readClosedCopy(copyFor(input), (copy) =>
       exportWorkspaceRecords(WORKSPACE_RECORDS, copy, files)
     );
+    await addVaultInjection(input, files);
     const { bytes: totalBytes } = files;
     const fileCount = files.inventory.length;
     await files.text(WORKSPACE_EXPORT_MANIFEST_FILE, manifestOf(input, files));
