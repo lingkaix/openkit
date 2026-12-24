@@ -109,6 +109,68 @@ describe('Core coverage', () => {
     expect(urls.some((url) => url.endsWith('/worker.mjs'))).toBe(false);
   });
 
+  it('waits for each process when two Cores share the coverage directory', async () => {
+    const root = temporary();
+    const directory = join(root, 'cov');
+    mkdirSync(directory);
+    const first = join(root, 'first.mjs');
+    const second = join(root, 'second.mjs');
+    writeFileSync(
+      first,
+      "import { writeSync } from 'node:fs';\nwriteSync(1, 'ready\\n');\nsetInterval(() => {}, 1000);\n"
+    );
+    writeFileSync(
+      second,
+      [
+        "import { writeSync } from 'node:fs';",
+        "writeSync(1, 'busy\\n');",
+        'const end = Date.now() + 800;',
+        'while (Date.now() < end) {}',
+        'setInterval(() => {}, 1000);',
+        '',
+      ].join('\n')
+    );
+    process.env.NODE_V8_COVERAGE = directory;
+    const env = coreProcessEnv({ dataRoot: root }, 1);
+    const start = (script: string) =>
+      spawn(process.execPath, [script], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+    const a = start(first);
+    const b = start(second);
+    const ready = (child: ReturnType<typeof spawn>, text: string) =>
+      new Promise<void>((resolve, reject) => {
+        let buf = '';
+        child.stdout?.on('data', (chunk: Buffer) => {
+          buf += String(chunk);
+          if (buf.includes(text)) resolve();
+        });
+        child.once('error', reject);
+        child.once('exit', () => reject(new Error(`${text} exited before the flush`)));
+      });
+    const ended = (child: ReturnType<typeof spawn>) =>
+      new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once('close', () => resolve());
+      });
+    try {
+      await ready(a, 'ready');
+      await ready(b, 'busy');
+      await Promise.all([
+        flushChildCoverage(a, env.NODE_V8_COVERAGE).then(() => a.kill('SIGKILL')),
+        flushChildCoverage(b, env.NODE_V8_COVERAGE).then(() => b.kill('SIGKILL')),
+      ]);
+      await Promise.all([ended(a), ended(b)]);
+    } finally {
+      if (a.exitCode === null && a.signalCode === null) a.kill('SIGKILL');
+      if (b.exitCode === null && b.signalCode === null) b.kill('SIGKILL');
+    }
+    const names = readdirSync(directory);
+    expect(names.some((name) => name.startsWith(`coverage-${a.pid}-`))).toBe(true);
+    expect(names.some((name) => name.startsWith(`coverage-${b.pid}-`))).toBe(true);
+    const urls = coverageUrls(directory);
+    expect(urls.some((url) => url.endsWith('/first.mjs'))).toBe(true);
+    expect(urls.some((url) => url.endsWith('/second.mjs'))).toBe(true);
+  });
+
   it('maps a compiled hit onto the TypeScript source and drops the excluded entry', async () => {
     const root = temporary();
     const source = join(root, 'src', 'demo.ts');

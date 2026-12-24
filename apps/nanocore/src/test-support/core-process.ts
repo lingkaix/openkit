@@ -375,16 +375,21 @@ export function coreProcessEnv(options: CoreStart, port: number): NodeJS.Process
 }
 
 /**
- * Asks a running Core to write the main isolate's coverage, then returns once that file is visible.
+ * Asks this Core to write the main isolate's coverage, then returns once that process's file is visible.
  *
- * A hard kill follows. Workers are another isolate and do not write on this signal. Two seconds with
- * no file means this process contributes nothing.
+ * Node names the file `coverage-<pid>-<time>-<n>.json`. Another process's file in the same directory
+ * does not count: `stopCores` kills every Core at once. A hard kill follows. Workers are another
+ * isolate and do not write on this signal. Two seconds with no file from this process means this
+ * process contributes nothing.
  */
 export async function flushChildCoverage(
   child: ReturnType<typeof spawn>,
   directory: string | undefined
 ): Promise<void> {
-  if (!directory || child.exitCode !== null || child.signalCode !== null) return;
+  const pid = child.pid;
+  if (!directory || pid === undefined || child.exitCode !== null || child.signalCode !== null)
+    return;
+  const own = `coverage-${pid}-`;
   let before: Set<string>;
   try {
     before = new Set(await readdir(directory));
@@ -400,7 +405,8 @@ export async function flushChildCoverage(
     } catch {
       names = [];
     }
-    if (names.some((name) => name.endsWith('.json') && !before.has(name))) return;
+    if (names.some((name) => name.startsWith(own) && name.endsWith('.json') && !before.has(name)))
+      return;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }
