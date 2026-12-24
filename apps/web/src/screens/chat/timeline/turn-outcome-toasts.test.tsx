@@ -20,6 +20,7 @@ function toastMessage(entry: (typeof toastQueue.visibleToasts)[number] | undefin
 }
 
 const WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
+const OTHER_WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e1';
 const THREAD_A = 'th_00000000-0000-70a0-9cde-4561f64881c6';
 const THREAD_B = 'th_00000000-0000-70a0-9cde-4561f64881c7';
 const TURN_1 = 'tu_00000000-0000-7da3-a7fc-80982f9b215e';
@@ -103,19 +104,17 @@ function mountToasts(
     },
     operations: {
       'workspace.list': vi.fn().mockResolvedValue({
-        items: [
-          {
-            workspace: {
-              id: WORKSPACE_ID,
-              name: 'Main',
-              kind: 'project',
-              createdAt: '2026-12-24T00:00:00.000Z',
-              updatedAt: '2026-12-24T00:00:00.000Z',
-            },
-            access: { role: 'owner', effectiveOperations: ['workspace.read', 'workspace.write'] },
-            registryRevision: 1,
+        items: [WORKSPACE_ID, OTHER_WORKSPACE_ID].map((id) => ({
+          workspace: {
+            id,
+            name: id === WORKSPACE_ID ? 'Main' : 'Other',
+            kind: 'project',
+            createdAt: '2026-12-24T00:00:00.000Z',
+            updatedAt: '2026-12-24T00:00:00.000Z',
           },
-        ],
+          access: { role: 'owner', effectiveOperations: ['workspace.read', 'workspace.write'] },
+          registryRevision: 1,
+        })),
       }),
       'attention.list': attentionList,
       'conversation.navigation': conversationNavigation,
@@ -616,15 +615,16 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     mountedC.unmount();
   });
 
-  it('gives its connection back while the tab is hidden, and tells what it missed when it is shown again', async () => {
-    const show = (visibilityState: 'visible' | 'hidden') =>
-      act(async () => {
-        Object.defineProperty(document, 'visibilityState', {
-          value: visibilityState,
-          configurable: true,
-        });
-        document.dispatchEvent(new Event('visibilitychange'));
+  const show = (visibilityState: 'visible' | 'hidden') =>
+    act(async () => {
+      Object.defineProperty(document, 'visibilityState', {
+        value: visibilityState,
+        configurable: true,
       });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+  it('gives its connection back while the tab is hidden, and tells what it missed when it is shown again', async () => {
     const before = createStreamChannel();
     const after = createStreamChannel();
     const { subscribeWorkspaceTurnOutcomes } = mountToasts(before);
@@ -656,6 +656,21 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
       })
     );
     await waitFor(() => expect(toastQueue.visibleToasts).toHaveLength(1));
+  });
+
+  it('reads another Workspace from its own start, not from the position in the one before', async () => {
+    const before = createStreamChannel();
+    const after = createStreamChannel();
+    const { subscribeWorkspaceTurnOutcomes } = mountToasts(before);
+    await waitFor(() => expect(subscribeWorkspaceTurnOutcomes).toHaveBeenCalledTimes(1));
+    await act(async () => before.push({ type: 'primed', cursor: 10 }));
+
+    subscribeWorkspaceTurnOutcomes.mockReturnValue(after.iterable);
+    await act(async () => useWorkspaceStore.setState({ currentWorkspaceId: OTHER_WORKSPACE_ID }));
+    await waitFor(() => expect(subscribeWorkspaceTurnOutcomes).toHaveBeenCalledTimes(2));
+    const next = subscribeWorkspaceTurnOutcomes.mock.calls[1]?.[0];
+    expect(next.workspaceId).toBe(OTHER_WORKSPACE_ID);
+    expect(next.since).toBeUndefined();
   });
 
   it('N8-A3: enforces one cross-tab claim per failed Turn across both attention and stream, claiming only when a tab can show it', async () => {
