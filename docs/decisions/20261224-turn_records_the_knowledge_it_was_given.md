@@ -32,9 +32,10 @@ Engineering Doctrine D-P5, D-P6 and D-P15. Core anchors A-POL-59, A-POL-122 and 
 
 ## Choice
 
-- **Record.** A search records the pages that it selects, as before. The overview of a notebook is recorded in the same retrieval trace when it is given to the Knowledge Manager for a question, or to a Worker with its message. What `thread.history.read` shows of an answer is recorded with the pages behind that answer.
+- **Record.** A search records the pages that it selects, as before. The overview of a notebook is recorded in the same retrieval trace when it is given to the Knowledge Manager for a question, or to a Worker with its message. What `thread.history.read` shows of an answer is recorded with the pages behind that answer. The Turn names each trace, so that Core notices a lost one ([own decision](20261224-turn_names_its_retrieval_traces.md)).
 - **Check.** A later run reads only the traces of the Turns that it uses again. A page holds while it is open and has the same bytes. The overview also holds while every line that it had is still in it, because each new page adds a line. A trace or a notebook that cannot be read is an error, and the run is refused.
-- **Restart.** When a page does not hold any more, Core stores one Item of the type `status` in the running Turn. From then on, every run gets only the words of the person from before that Item, and everything after it. A page that changes during a run still refuses that run.
+- **Restart.** When a page does not hold any more, Core stores one Item of the type `status` in the running Turn. From then on, every run gets only the words of the person from before that Item, and everything after it.
+- **During a run.** What the run was given itself is checked in the same way before each model call and before its answer is stored. A page that changes meanwhile refuses that run. What the run changed itself, through `knowledge.tell` or `memory.tell`, is no reason to refuse it.
 - **Stored format.** `selected[].reference.objectId` of a retrieval trace also accepts `index`, the overview. Requests, responses, pinned pages, excluded pages and Proposals still refuse it. The id of the new Item is derived from `["context-restart", turnId]`, and later runs find the restart by it.
 
 ## Premises

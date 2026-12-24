@@ -323,7 +323,7 @@ it('knowledge.schema.preview: checks pages, Sources, indexes and pending Proposa
   const ferry = pages.find(({ id }: { id: string }) => id === 'ferry');
   const sourceScope = `page/workspace/${workspaceId}/${knowledgeBaseId}`;
   const actor = { kind: 'user', id: team.owner.userId } as const;
-  const trace = await writeRetrievalTrace(core.dataRoot, {
+  const { reference: trace } = await writeRetrievalTrace(core.dataRoot, {
     traceId: allocateEntityId('krt'),
     queryContext: { serverId: 'dep_test', workspaceId, actor, threadId },
     sourceScope,

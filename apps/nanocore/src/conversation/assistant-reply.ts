@@ -1,4 +1,4 @@
-import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { type JsonOperationId, OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { Item, Thread, Turn } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
 import { authorizeWorkspace } from '../auth/operation-authorizer.js';
@@ -13,17 +13,24 @@ import {
   selectRoleModel,
 } from '../internal-agents/assistant-answer.js';
 import { createAssistantTools } from '../internal-agents/assistant-tools.js';
-import type { AssistantRun, AssistantTurns } from '../internal-agents/assistant-turn.js';
+import type {
+  AssistantRun,
+  AssistantTurns,
+  MaintenanceOutcome,
+} from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import { createHistoryReader } from '../internal-agents/history-tool.js';
 import { InternalAgentProviderError } from '../internal-agents/internal-agent-loop.js';
-import { internalContextDigest } from '../internal-agents/rolling-context.js';
+import {
+  internalContextDigest,
+  internalContextSourceUnavailable,
+} from '../internal-agents/rolling-context.js';
 import { createSkillReadTool } from '../internal-agents/skill-tool.js';
 import {
-  type GivenKnowledge,
   type GivenPage,
   openGivenKnowledge,
   recordGivenPages,
+  type TurnPlace,
 } from '../knowledge/knowledge-given.js';
 import { admitRequest, workspaceAuthority } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
@@ -117,7 +124,35 @@ export function createAssistantReplies(
           pages
         ),
     });
-    let earlier: GivenKnowledge | undefined;
+    const knowledge = openGivenKnowledge({ ...history, signal }, thread.id, actor.userId);
+    /** What these Turns were given of Knowledge, or null when some of it was withdrawn. */
+    const heldKnowledge = async (
+      places: Iterable<TurnPlace>
+    ): Promise<readonly GivenPage[] | null> => {
+      try {
+        const pages: GivenPage[] = [];
+        for (const place of places) pages.push(...(await knowledge.givenTo(place)));
+        return (await knowledge.withdrawn(pages)).size > 0 ? null : pages;
+      } catch (error) {
+        throw new InternalAgentProviderError(
+          'internal_agent_context_source_unavailable',
+          error instanceof OperationError
+            ? 'Required internal context source verification failed: assertKnowledgeRetrievalTraceReadable.'
+            : 'Required internal context source verification failed: readTurnRetrievalTraces.',
+          { cause: error }
+        );
+      }
+    };
+    const invokeAsPerson = async (id: JsonOperationId, value: unknown, callSignal: AbortSignal) => {
+      const result = await invoke(id, value, asPerson(callSignal));
+      const told = id === 'knowledge.tell' ? 'workspace' : id === 'memory.tell' ? 'user' : null;
+      if (told) {
+        const { notebookRevision, outcome } = result as MaintenanceOutcome;
+        // What this run changed itself was not withdrawn from it.
+        if (outcome === 'published') knowledge.published(told, notebookRevision);
+      }
+      return result;
+    };
     const outcome = await answerWithModel(services, gateway, run, {
       name: NAME,
       actorRef,
@@ -137,7 +172,7 @@ export function createAssistantReplies(
         turnId: turn.id,
         privateConversation: thread.visibility === 'private',
         // Each call is admitted again, and never counts as one that a person made.
-        invoke: (id, value, callSignal) => invoke(id, value, asPerson(callSignal)),
+        invoke: invokeAsPerson,
         history: reader.tool,
         handoff: work.tools,
         skill: createSkillReadTool({
@@ -160,25 +195,14 @@ export function createAssistantReplies(
             'Earlier messages that the Assistant read may not be shown here any more.',
             403
           );
+        // The answer can rest on all that this run was given until now.
+        if (!(await heldKnowledge([{ threadId: thread.id, turnId: turn.id }])))
+          throw internalContextSourceUnavailable('assertKnowledgeRetrievalSelectionReadable');
       },
-      readEvidence: async (items: readonly Item[], readSignal: AbortSignal) => {
-        earlier ??= openGivenKnowledge({ ...history, signal: readSignal }, thread.id, actor.userId);
+      readEvidence: async (items: readonly Item[]) => {
         const turns = new Map(items.map(({ threadId, turnId }) => [turnId, { threadId, turnId }]));
-        try {
-          const pages: GivenPage[] = [];
-          for (const place of turns.values()) pages.push(...(await earlier.givenTo(place)));
-          return (await earlier.withdrawn(pages)).size > 0
-            ? null
-            : internalContextDigest({ version: 2, entries: pages });
-        } catch (error) {
-          throw new InternalAgentProviderError(
-            'internal_agent_context_source_unavailable',
-            error instanceof OperationError
-              ? 'Required internal context source verification failed: assertKnowledgeRetrievalTraceReadable.'
-              : 'Required internal context source verification failed: readTurnRetrievalTraces.',
-            { cause: error }
-          );
-        }
+        const pages = await heldKnowledge(turns.values());
+        return pages && internalContextDigest({ version: 2, entries: pages });
       },
       refusalOf: (error) =>
         error instanceof OperationError && error.code === 'context_permission_denied'

@@ -29,7 +29,11 @@ import {
   readRecurringOccurrence,
 } from '../storage/recurring-records.js';
 import { StoredTaskSteerDispositionV1Schema } from '../storage/retained-work-items-v1.js';
-import { StoredCaptureCoverageV1Schema } from '../storage/retained-work-metadata-v1.js';
+import {
+  StoredCaptureCoverageV1Schema,
+  type StoredKnowledgeTrace,
+  StoredKnowledgeTraceV1Schema,
+} from '../storage/retained-work-metadata-v1.js';
 import { readSchedulerAdmissionForOccurrenceInTx } from '../storage/scheduler-storage-ops.js';
 import {
   mayReadThreadRecord,
@@ -53,6 +57,7 @@ import {
   type TurnRow,
 } from './history-records.js';
 import {
+  addKnowledgeTrace,
   cancelTurn,
   cancelTurnEffects,
   changesTurnFacts,
@@ -62,6 +67,7 @@ import {
   endTurnEffects,
   isEndedTurn,
   itemEffects,
+  namesKnowledgeTrace,
   type PlainThreadFacts,
   startTurn,
   type TurnEnding,
@@ -229,6 +235,7 @@ interface RecordTurnInput extends HistoryWriteRequest {
   readonly start: boolean;
   readonly facts: TurnFacts;
   readonly items: readonly Item[];
+  readonly knowledgeTrace?: StoredKnowledgeTrace | undefined;
 }
 
 const TURN_FACTS = [
@@ -576,6 +583,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
     effects: (ctx: StorageReadContext, input: RecordTurnInput): LifecycleEffect[] => {
       const turn = readTurnRow(ctx.tx, input.owner, input.turnId);
       if (!turn) return [];
+      const { knowledgeTrace: trace } = input;
       return [
         {
           object: 'Turn',
@@ -583,7 +591,9 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
           endsIn: [input.start ? 'Running' : turn.state],
           // Received Items may also mark the Turn's source as external.
           optional:
-            !changesTurnFacts(turn, input.facts) && !(input.start && turn.state === 'Queued'),
+            (!trace || namesKnowledgeTrace(turn, trace)) &&
+            !changesTurnFacts(turn, input.facts) &&
+            !(input.start && turn.state === 'Queued'),
         },
         ...(input.start && turn.state === 'Queued' && !turn.stored.agentScope
           ? claimEffects(ctx.tx, { ...turn.turn, ...input.facts }, ctx.generation)
@@ -595,11 +605,14 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       const input = payload as Partial<RecordTurnInput>;
       onlyFields(input.facts, TURN_FACTS);
       return {
-        ...parseWriteRequest(payload, ['turnId', 'start', 'facts', 'items']),
+        ...parseWriteRequest(payload, ['turnId', 'start', 'facts', 'items', 'knowledgeTrace']),
         turnId: text(payload, 'turnId'),
         start: input.start === true,
         facts: input.facts ?? {},
         items: parsed('items', () => (input.items ?? []).map(parseItem)),
+        knowledgeTrace: parsed('knowledgeTrace', () =>
+          StoredKnowledgeTraceV1Schema.optional().parse(input.knowledgeTrace)
+        ),
       };
     },
     authorize: (_ctx: unknown, input: RecordTurnInput) => authorizeCore(input),
@@ -613,6 +626,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         // An ended Turn is closed. Only a repeat of what it already holds is not a new write.
         const repeated =
           !input.start &&
+          (!input.knowledgeTrace || namesKnowledgeTrace(row, input.knowledgeTrace)) &&
           !changesTurnFacts(row, input.facts) &&
           input.items.every((item) => item.turnId === turn.id && isRecordedItem(ctx.tx, item));
         if (!repeated) refuseHistoryConflict('turn-ended');
@@ -620,6 +634,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       }
       updateTurnFacts(writer, turn.id, input.facts);
       if (input.start) startTurn(writer, turn.id);
+      if (input.knowledgeTrace) addKnowledgeTrace(writer, turn.id, input.knowledgeTrace);
       putItems(writer, turn.id, input.items);
     },
   },

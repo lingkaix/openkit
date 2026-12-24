@@ -7,6 +7,7 @@ import {
   DeploymentIdSchema,
   ItemIdSchema,
   RETAINED_FORMAT_VERSION,
+  RetrievalTraceIdSchema,
   ThreadIdSchema,
   TimestampSchema,
   TurnIdSchema,
@@ -26,6 +27,9 @@ const Sha256DigestV1Schema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 
 /** What a reader of a Turn must know when another Turn keeps the bytes of its `fileInputs`. */
 export const GIVEN_TURN_FILES_FEATURE = 'openkit.turn-files.given.v1';
+
+/** What a reader of a Turn must know before it takes a Turn without traces for one without Knowledge. */
+export const TURN_KNOWLEDGE_FEATURE = 'openkit.turn-knowledge.v1';
 
 export const StoredCaptureCoverageV1Schema = z
   .object({
@@ -263,6 +267,7 @@ export const StoredTurnPayloadV1Shape = {
           'openkit.work-observations.v1',
           'openkit.work-observations.truncation.v1',
           GIVEN_TURN_FILES_FEATURE,
+          TURN_KNOWLEDGE_FEATURE,
         ],
         {
           error: ({ input }) => `Unsupported required Turn feature: ${JSON.stringify(input)}.`,
@@ -293,6 +298,12 @@ export const TurnStateSchema = z.enum([
 ]);
 export type TurnState = z.infer<typeof TurnStateSchema>;
 
+/** One retrieval trace of a Turn, with the digest of the file that keeps it. */
+export const StoredKnowledgeTraceV1Schema = z
+  .object({ id: RetrievalTraceIdSchema, contentDigest: Sha256DigestV1Schema })
+  .strip();
+export type StoredKnowledgeTrace = z.infer<typeof StoredKnowledgeTraceV1Schema>;
+
 export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
   status: true,
 })
@@ -303,6 +314,12 @@ export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
     agentScope: z.object({ scopeKey: z.string().min(1), scopeThreadId: ThreadIdSchema }).optional(),
     /** The Turn that got the `fileInputs` from the person and keeps their bytes, when it is another one. */
     fileInputsTurn: z.object({ threadId: ThreadIdSchema, id: TurnIdSchema }).optional(),
+    /**
+     * The retrieval traces that hold what this Turn was given of Knowledge. Each is named here before
+     * the Turn gets anything of it, and a Turn starts with none. When the list is absent, nobody knows
+     * what the Turn was given.
+     */
+    knowledgeTraces: z.array(StoredKnowledgeTraceV1Schema).optional(),
     runOccurrenceId: z.string().min(1).optional(),
     cancel_reason: z.string().min(1).optional(),
     abort_deadline_at: TimestampSchema.optional(),
@@ -320,6 +337,20 @@ export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
         ? requiredFeatures?.includes(GIVEN_TURN_FILES_FEATURE) && fileInputs?.length
         : !requiredFeatures?.includes(GIVEN_TURN_FILES_FEATURE),
     { message: 'A Turn whose files another Turn keeps names that Turn and requires the feature.' }
+  )
+  .refine(
+    ({ knowledgeTraces, requiredFeatures }) =>
+      (requiredFeatures?.includes(TURN_KNOWLEDGE_FEATURE) ?? false) ===
+      (knowledgeTraces !== undefined),
+    {
+      message:
+        'A Turn that names its retrieval traces requires the feature, and no other Turn does.',
+    }
+  )
+  .refine(
+    ({ knowledgeTraces = [] }) =>
+      new Set(knowledgeTraces.map(({ id }) => id)).size === knowledgeTraces.length,
+    { message: 'A Turn names each retrieval trace once.' }
   );
 
 /** Only public snapshots and receipts collapse the three started states. */

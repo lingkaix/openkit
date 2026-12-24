@@ -366,11 +366,10 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
       return use('knowledge_result', answer);
     };
     const { threadId, turnId } = ok(await core.call('knowledge.ask', question, owner.session));
-    const [trace, ...others] = await filesBelow(
+    const [trace] = await filesBelow(
       placeOf(core),
       join('threads', threadId, 'turns', turnId, 'retrieval-traces')
     );
-    expect(others).toEqual([]);
     const ofWorker = (await filesBelow(placeOf(core), 'threads')).find(
       (path) => path.includes(task.turnId) && path.includes('/retrieval-traces/')
     );
@@ -382,6 +381,10 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
     await open();
     await openWorker();
     expect(lostIn(ok(await backUp(core)))).toEqual([]);
+
+    // A trace that is gone for good holds back nothing, and it is named: its Turn still counts on it.
+    await lose(core, trace!, 'missing');
+    expect(lostIn(ok(await backUp(core)))).toEqual([{ turnId, path: trace, state: 'missing' }]);
   }, 180_000);
 
   it('is refused while the Worker still works, and made once its work ended', async () => {

@@ -21,7 +21,10 @@ import {
 import { readGoal } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { THREAD_REQUIRED_FEATURES } from '../storage/retained-work-events-v1.js';
-import { GIVEN_TURN_FILES_FEATURE } from '../storage/retained-work-metadata-v1.js';
+import {
+  GIVEN_TURN_FILES_FEATURE,
+  TURN_KNOWLEDGE_FEATURE,
+} from '../storage/retained-work-metadata-v1.js';
 import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../storage/work-observation-collection.js';
 import {
   projected,
@@ -92,7 +95,11 @@ async function exportConversations(copy: WorkspaceCopy, out: WorkspaceExportWrit
       const turn = decodeTurnRow(owner, row);
       threadOf.set(row.id, row.thread_id);
       const cutoff = readObservationCutoff(turn);
-      const { fileInputsTurn, requiredFeatures } = turn.stored;
+      const { fileInputsTurn } = turn.stored;
+      // An export says what happened. It does not carry the list that a later run of Core relies on.
+      const requiredFeatures = (turn.stored.requiredFeatures ?? []).filter(
+        (feature) => feature !== TURN_KNOWLEDGE_FEATURE
+      );
       const facts = {
         ...turn.turn,
         ...(fileInputsTurn ? { fileInputsTurn, requiredFeatures } : {}),
@@ -104,7 +111,7 @@ async function exportConversations(copy: WorkspaceCopy, out: WorkspaceExportWrit
       return {
         ...facts,
         observationTruncation: cutoff.summary,
-        requiredFeatures: turn.stored.requiredFeatures ?? [],
+        requiredFeatures,
       };
     })
   );

@@ -126,6 +126,8 @@ export interface TurnRead {
   readonly captureCoverage: TurnRow['stored']['captureCoverage'] | null;
   /** The Turn that keeps the files of this one, or null when they lie beside this Turn. */
   readonly filesKeptBy: TurnRow['stored']['fileInputsTurn'] | null;
+  /** The traces of what this Turn was given of Knowledge, or null when nobody knows it. */
+  readonly knowledgeTraces: TurnRow['stored']['knowledgeTraces'] | null;
   readonly page: ItemPage;
 }
 
@@ -275,6 +277,7 @@ export const historyReadOperations = defineOwnerStorageOperations('History', {
         turn: row.turn,
         captureCoverage: row.stored.captureCoverage ?? null,
         filesKeptBy: row.stored.fileInputsTurn ?? null,
+        knowledgeTraces: row.stored.knowledgeTraces ?? null,
         page: input.withItems
           ? listTurnItems(ctx.tx, input.owner, input.turnId, 0)
           : { items: [], next: null },

@@ -10,13 +10,20 @@ import {
   RetrievalService,
   RetrievalServiceError,
 } from '../retrieval-service.js';
-import { workspaceHistory } from '../runtime/work-history.js';
+import { getTurnKnowledge, workspaceHistory } from '../runtime/work-history.js';
+import { endTurn } from '../runtime/work-history-writes.js';
 import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
 } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { retrievalTraceRelativePath, writeRetrievalTrace } from '../storage/retrieval-traces.js';
+import {
+  readTurnRetrievalTraces,
+  retrievalTraceRelativePath,
+  writeRetrievalTrace,
+} from '../storage/retrieval-traces.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { startPrivateTurn } from '../storage/test-support/running-turn.js';
 import {
   createStorageFixture,
   type StorageFixture,
@@ -42,6 +49,11 @@ beforeEach(() => {
 
 afterAll(async () => {
   await closeRetrievalServices();
+  // Core closes a database only when no other connection has it open.
+  for (const { core, workspace } of fixtures) {
+    workspace.close();
+    core.close();
+  }
   await shutdownAllCoreStorageClients();
   await shutdownFileWorker();
   for (const used of fixtures) await used.close();
@@ -97,34 +109,36 @@ function notebookOf(
   return notebook;
 }
 
-/** Someone who asks for the work of one Turn. */
-function asker(): KnowledgeAsker {
+/** Someone who asks for the work of one running Turn. */
+async function asker() {
   const { dataRoot, workspaceId } = fixture;
+  const scope = workspaceHistory(dataRoot, workspaceId, {
+    kind: 'user',
+    userId,
+    isDeploymentAdministrator: false,
+  });
+  const turn = await startPrivateTurn(scope, userId);
   return {
-    scope: workspaceHistory(dataRoot, workspaceId, {
-      kind: 'user',
-      userId,
-      isDeploymentAdministrator: false,
-    }),
+    scope,
     actor: { kind: 'user', id: userId },
     serverId: 'dep_test',
     caller: 'assistant',
-    work: { threadId: allocateEntityId('th'), turnId: allocateEntityId('tu') },
+    work: { threadId: turn.threadId, turnId: turn.id },
     toModel: true,
     assertCurrent: async () => undefined,
-  };
+  } satisfies KnowledgeAsker;
 }
 
 const indexes = () => join(workspaceRoot(), 'indexes', 'retrieval');
 
 it('answers only when it saw every page that matches', async () => {
-  const all = await retrieveKnowledge(asker(), { query: 'ferry' }, notebookOf(1000));
+  const all = await retrieveKnowledge(await asker(), { query: 'ferry' }, notebookOf(1000));
   expect(all.selected.length + all.excluded.length).toBe(1000);
-  const from = asker();
+  const from = await asker();
   await expect(retrieveKnowledge(from, { query: 'ferry' }, notebookOf(1001))).rejects.toMatchObject(
     { code: 'knowledge_retrieval_failed', status: 409 }
   );
-  expect(existsSync(join(workspaceRoot(), 'threads', from.work?.threadId ?? ''))).toBe(false);
+  expect(existsSync(join(workspaceRoot(), 'threads', from.work.threadId))).toBe(false);
 }, 60_000);
 
 /** JSON with the members of every object in order, written here so that it cannot follow the code. */
@@ -141,7 +155,7 @@ const ordered = (value: unknown): string =>
 it('keeps the digest of the request as retained records have it, and never changes a record', async () => {
   const query = 'ferry';
   const { retrievalTraceRef, ...found } = await retrieveKnowledge(
-    asker(),
+    await asker(),
     { query, types: ['KnowledgePage'], limit: 2 },
     notebookOf(3)
   );
@@ -163,9 +177,61 @@ it('keeps the digest of the request as retained records have it, and never chang
   expect(readFileSync(path, 'utf8')).toBe(stored);
 });
 
+/** What a Turn is known to have been given, and the traces that prove it. */
+async function givenTo({ scope, work }: Awaited<ReturnType<typeof asker>>) {
+  const { dataRoot, workspaceId } = fixture;
+  const { traces } = await getTurnKnowledge(scope, work.turnId);
+  if (!traces) throw new Error('A new Turn knows what it was given.');
+  return {
+    named: traces,
+    read: await readTurnRetrievalTraces(dataRoot, workspaceId, work.threadId, work.turnId, traces),
+  };
+}
+
+it('names each trace on its Turn with the digest of its file, also when many come at once', async () => {
+  const from = await asker();
+  expect(await givenTo(from)).toEqual({ named: [], read: [] });
+  const notebook = notebookOf(3);
+  const found = await Promise.all(
+    Array.from({ length: 6 }, () => retrieveKnowledge(from, { query: 'ferry' }, notebook))
+  );
+  const references = found.map(({ retrievalTraceRef }) => retrievalTraceRef!);
+  const { named, read } = await givenTo(from);
+  expect(named.map(({ id }) => id).sort()).toEqual(references.map((ref) => ref.objectId).sort());
+  for (const reference of references) {
+    const bytes = readFileSync(join(workspaceRoot(), retrievalTraceRelativePath(reference)));
+    expect(named).toContainEqual({
+      id: reference.objectId,
+      contentDigest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+    });
+  }
+  expect(read.map(({ selected }) => selected.length)).toEqual([3, 3, 3, 3, 3, 3]);
+});
+
+it('gives nothing that the Turn does not name, and a file without a name was never given', async () => {
+  const from = await asker();
+  const first = await retrieveKnowledge(from, { query: 'ferry' }, notebookOf(1));
+  const { named, read } = await givenTo(from);
+  // As when Core stops after the file is stored and before the Turn names it.
+  const { reference } = await writeRetrievalTrace(fixture.dataRoot, {
+    ...read[0]!,
+    traceId: allocateEntityId('krt'),
+  });
+  expect(existsSync(join(workspaceRoot(), retrievalTraceRelativePath(reference)))).toBe(true);
+  expect(await givenTo(from)).toEqual({ named, read });
+  expect(named.map(({ id }) => id)).toEqual([first.retrievalTraceRef?.objectId]);
+
+  // The Turn can name nothing any more, so the search gives nothing.
+  await endTurn({ ...from.scope, caller: CORE_CALLER }, from.work.turnId, { outcome: 'completed' });
+  await expect(retrieveKnowledge(from, { query: 'ferry' }, notebookOf(1))).rejects.toMatchObject({
+    code: 'conflict',
+  });
+  expect((await givenTo(from)).named).toEqual(named);
+});
+
 it('finds a page that is too long for one message to the Kernel, and leaves no copy of it', async () => {
   const long = `${'Überfahrt 🚢 im Winter.\n'.repeat(3000)}The ferry leaves at nine.`;
-  const found = await retrieveKnowledge(asker(), { query: 'ferry' }, notebookOf(2, long));
+  const found = await retrieveKnowledge(await asker(), { query: 'ferry' }, notebookOf(2, long));
   expect(found.selected).toHaveLength(2);
   const left = readdirSync(indexes(), { recursive: true, encoding: 'utf8' });
   expect(left.filter((path) => /[a-f0-9]{64}$/.test(path) && path.includes('transport'))).toEqual(
@@ -188,7 +254,7 @@ it('keeps a committed generation when the publication reply is lost', async () =
     return generation;
   };
   try {
-    const found = await retrieveKnowledge(asker(), { query: 'ferry' }, notebook);
+    const found = await retrieveKnowledge(await asker(), { query: 'ferry' }, notebook);
     expect(found.selected).toHaveLength(1);
     expect(publishes).toBe(1);
     const current = readdirSync(indexes())
@@ -203,7 +269,9 @@ it('keeps a committed generation when the publication reply is lost', async () =
 
 it('publishes the current pages when a failed publication left an earlier index', async () => {
   const first = notebookOf(1);
-  expect((await retrieveKnowledge(asker(), { query: 'ferry' }, first)).selected).toHaveLength(1);
+  expect((await retrieveKnowledge(await asker(), { query: 'ferry' }, first)).selected).toHaveLength(
+    1
+  );
   const original = RetrievalService.prototype.publish;
   let publishes = 0;
   RetrievalService.prototype.publish = async function (view, expected, signal) {
@@ -213,7 +281,7 @@ it('publishes the current pages when a failed publication left an earlier index'
   };
   try {
     const found = await retrieveKnowledge(
-      asker(),
+      await asker(),
       { query: 'ferry' },
       notebookOf(2, 'The ferry leaves at nine.', {
         knowledgeBaseId: first.knowledgeBaseId,
@@ -229,7 +297,9 @@ it('publishes the current pages when a failed publication left an earlier index'
 
 it('publishes the edited page when a failed publication left an earlier index', async () => {
   const first = notebookOf(1);
-  expect((await retrieveKnowledge(asker(), { query: 'ferry' }, first)).selected).toHaveLength(1);
+  expect((await retrieveKnowledge(await asker(), { query: 'ferry' }, first)).selected).toHaveLength(
+    1
+  );
   const original = RetrievalService.prototype.publish;
   let publishes = 0;
   RetrievalService.prototype.publish = async function (view, expected, signal) {
@@ -242,7 +312,7 @@ it('publishes the edited page when a failed publication left an earlier index', 
       knowledgeBaseId: first.knowledgeBaseId,
       revision: 'b'.repeat(40),
     });
-    const found = await retrieveKnowledge(asker(), { query: 'ferry' }, edited);
+    const found = await retrieveKnowledge(await asker(), { query: 'ferry' }, edited);
     expect(found.selected).toHaveLength(1);
     expect(found.selected[0]?.contentDigest).toBe(edited.pages.get('page-0')?.contentDigest);
     expect(publishes).toBeGreaterThan(1);
@@ -253,7 +323,7 @@ it('publishes the edited page when a failed publication left an earlier index', 
 
 it('keeps a good index when the question is cancelled during the search', async () => {
   expect(
-    (await retrieveKnowledge(asker(), { query: 'ferry' }, notebookOf(1))).selected
+    (await retrieveKnowledge(await asker(), { query: 'ferry' }, notebookOf(1))).selected
   ).toHaveLength(1);
   const current = readdirSync(indexes())
     .map((name) => join(indexes(), name, 'CURRENT'))
@@ -267,7 +337,7 @@ it('keeps a good index when the question is cancelled during the search', async 
     return original.call(this, request, signal ?? controller.signal);
   };
   try {
-    const cancelled = asker();
+    const cancelled = await asker();
     await expect(
       retrieveKnowledge(
         { ...cancelled, scope: { ...cancelled.scope, signal: controller.signal } },
@@ -284,6 +354,7 @@ it('keeps a good index when the question is cancelled during the search', async 
 
 it('waits with its index while the Workspace is frozen, as it is for a backup', async () => {
   const notebook = notebookOf(1);
+  const from = await asker();
   // A freeze closes the database, which another open connection would prevent.
   fixture.workspace.close();
   fixture.core.close();
@@ -291,7 +362,7 @@ it('waits with its index while the Workspace is frozen, as it is for a backup', 
   await getCoreStorageClient(fixture.dataRoot).withWorkspaceFreeze(
     fixture.workspaceId,
     async () => {
-      searches.push(retrieveKnowledge(asker(), { query: 'ferry' }, notebook));
+      searches.push(retrieveKnowledge(from, { query: 'ferry' }, notebook));
       await new Promise((resolve) => setTimeout(resolve, 200));
       expect(existsSync(indexes())).toBe(false);
     }
@@ -306,6 +377,6 @@ it('refuses an index that disagrees with the pages', async () => {
   const pages = new Map(notebook.pages);
   pages.get = () => first && { ...first, contentDigest: `sha256:${'0'.repeat(64)}` };
   await expect(
-    retrieveKnowledge(asker(), { query: 'ferry' }, { ...notebook, pages })
+    retrieveKnowledge(await asker(), { query: 'ferry' }, { ...notebook, pages })
   ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 });

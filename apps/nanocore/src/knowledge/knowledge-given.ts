@@ -1,13 +1,12 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { RetrieveKnowledgeRequestSchema } from '@openkit/protocol/retained';
-import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
-import { readTurnRetrievalTraces, writeRetrievalTrace } from '../storage/retrieval-traces.js';
-import { selectionFacts, type WorkspaceKnowledgeAsker } from './knowledge-retrieval.js';
+import { getTurnKnowledge, type WorkspaceHistoryScope } from '../runtime/work-history.js';
+import { readTurnRetrievalTraces } from '../storage/retrieval-traces.js';
+import { keepTrace, selectionFacts, type WorkspaceKnowledgeAsker } from './knowledge-retrieval.js';
 import { readMemoryPages } from './memory-pages.js';
 import { NotebookError } from './notebook-error.js';
 import {
   type NotebookPage,
-  NotebookPageRefused,
   type NotebookPages,
   OVERVIEW_PAGE_ID,
   readNotebookPages,
@@ -22,6 +21,9 @@ import { readServerNotebookPages } from './server-knowledge-service.js';
  * can rest on each of them, whether it names them or not. So whoever uses an earlier answer again
  * asks this record, and never the text of the answer. A maintenance run is no answer: it records only
  * its searches, on its own Turn.
+ *
+ * The files of the record can be lost, so the Turn names each of them in its database (`keepTrace`). A
+ * Turn that was given nothing names none, and a Turn whose record cannot be proven is an error.
  */
 
 /** One page that a Turn was given, with the bytes that it had then. */
@@ -64,7 +66,7 @@ export async function recordGivenPages(
     const revisions = new Set(given.map(({ revision }) => revision));
     const [{ ownerKind, revision }] = given as [GivenPage];
     const notebook = { ownerKind, pageScopeId, revision: revisions.size === 1 ? revision : null };
-    await writeRetrievalTrace(asker.scope.dataRoot, {
+    await keepTrace(asker.scope, {
       ...selectionFacts(asker, notebook, request),
       traceId: allocateEntityId('krt'),
       selected: given.map((page) => ({
@@ -102,15 +104,20 @@ export function openGivenKnowledge(
   const given = new Map<string, readonly GivenPage[]>();
   /** The notebooks as the last comparison met them. The next one reads only what changed. */
   const notebooks = new Map<GivenPage['ownerKind'], NotebookPages>();
+  /** The revisions that the work itself published, in order. */
+  const published = new Map<GivenPage['ownerKind'], string[]>();
 
   async function givenTo({ threadId, turnId }: TurnPlace): Promise<readonly GivenPage[]> {
     const known = given.get(turnId);
     if (known) return known;
+    const { isEnded, traces: named } = await getTurnKnowledge(history, turnId);
+    if (!named) throw new Error('Nobody knows what this Turn was given of Knowledge.');
     const traces = await readTurnRetrievalTraces(
       dataRoot,
       owner.workspaceId,
       threadId,
       turnId,
+      named,
       signal
     );
     const pages = traces.flatMap(({ retrievalParameters, selected }) =>
@@ -123,7 +130,7 @@ export function openGivenKnowledge(
         sourceReferences,
       }))
     );
-    given.set(turnId, pages);
+    if (isEnded) given.set(turnId, pages);
     return pages;
   }
 
@@ -134,8 +141,12 @@ export function openGivenKnowledge(
   };
 
   return {
-    /** The pages that one Turn was given. A Turn without Knowledge has none. */
+    /** The pages that one Turn was given until now. A Turn without Knowledge has none. */
     givenTo,
+    /** Says that the work itself published this revision. What it changed there was not withdrawn. */
+    published: (ownerKind: GivenPage['ownerKind'], revision: string): void => {
+      published.set(ownerKind, [...(published.get(ownerKind) ?? []), revision]);
+    },
     /** Those of these pages that were withdrawn: closed, removed, or no longer saying what they said. */
     withdrawn: async (pages: readonly GivenPage[]): Promise<ReadonlySet<GivenPage>> => {
       for (const ownerKind of new Set(pages.map((page) => page.ownerKind))) {
@@ -145,9 +156,9 @@ export function openGivenKnowledge(
       const withdrawn = new Set<GivenPage>();
       for (const page of pages) {
         const key = JSON.stringify(page);
-        const holds =
-          verdicts.get(key) ??
-          (await isCurrent(notebooks.get(page.ownerKind) as NotebookPages, page));
+        const notebook = notebooks.get(page.ownerKind) as NotebookPages;
+        const own = published.get(page.ownerKind) ?? [];
+        const holds = verdicts.get(key) ?? (await isCurrent(notebook, page, own));
         verdicts.set(key, holds);
         if (!holds) withdrawn.add(page);
       }
@@ -156,27 +167,39 @@ export function openGivenKnowledge(
   };
 }
 
-async function isCurrent(notebook: NotebookPages, page: GivenPage): Promise<boolean> {
-  const { overview, pageScopeId, pages } = notebook;
-  const now = page.id === OVERVIEW_PAGE_ID ? overview : pages.get(page.id);
+/** Whether a page is open and still says what it said, but for what these own revisions changed. */
+async function isCurrent(
+  { notebook, overview, pageScopeId, pages }: NotebookPages,
+  page: GivenPage,
+  own: readonly string[]
+): Promise<boolean> {
+  const isOverview = page.id === OVERVIEW_PAGE_ID;
+  const now = isOverview ? overview : pages.get(page.id);
   if (page.pageScopeId !== pageScopeId || !now?.isOpen || now.isSensitive) return false;
   if (now.contentDigest === page.contentDigest) return true;
-  // Each new page adds a line to the overview. That takes nothing back.
-  return page.id === OVERVIEW_PAGE_ID && (await stillSays(notebook, now, page.revision));
-}
 
-/** Whether every line that a page had at this revision is still in it. */
-async function stillSays(
-  notebook: NotebookPages,
-  { content, id }: NotebookPage,
-  revision: string
-): Promise<boolean> {
+  const path = `${page.id}.md`;
+  const textAt = async (revision: string): Promise<string | undefined> =>
+    Object.hasOwn((await notebook.inspectRevisionAsync(revision)).entries, path)
+      ? (await notebook.readRevisionAsync(revision, [path])).files[path]
+      : undefined;
+  /** Each new page adds a line to the overview. That takes nothing back. */
+  const stillSays = (text: string, before: string): boolean => {
+    if (text === before) return true;
+    const lines = new Set(text.split('\n'));
+    return isOverview && before.split('\n').every((line) => line.trim() === '' || lines.has(line));
+  };
   try {
-    const lines = new Set(content.split('\n'));
-    const before = await notebook.readPageAtCommit(id, revision);
-    return before.content.split('\n').every((line) => line.trim() === '' || lines.has(line));
+    let expected = await textAt(page.revision);
+    for (const revision of own) {
+      const { parentRevision } = await notebook.inspectRevisionAsync(revision);
+      const before = parentRevision ? await textAt(parentRevision) : undefined;
+      if (expected !== undefined && before !== undefined && stillSays(before, expected))
+        expected = await textAt(revision);
+    }
+    return expected !== undefined && stillSays(now.content, expected);
   } catch (error) {
-    if (error instanceof NotebookPageRefused || error instanceof NotebookError) return false;
+    if (error instanceof NotebookError) return false;
     throw error;
   }
 }

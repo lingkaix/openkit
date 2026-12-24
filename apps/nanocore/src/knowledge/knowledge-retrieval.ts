@@ -5,12 +5,14 @@ import {
   type ActorRef,
   allocateEntityId,
   canonicalJsonText,
+  type RetrievalTraceReference,
   RetrievalTraceReferenceSchema,
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
   type KnowledgeRetrievalResponse,
   KnowledgeRetrievalResponseSchema,
+  type KnowledgeRetrievalTrace,
   type RetrieveKnowledgeRequest,
   RetrieveKnowledgeRequestSchema,
 } from '@openkit/protocol/retained';
@@ -458,6 +460,25 @@ async function requestedNotebook(
     : readNotebookPages(scope, work?.threadId ?? null);
 }
 
+/**
+ * Stores a trace, and names it on the Turn that is given its pages next.
+ *
+ * Give the pages to a model or a Worker only after this. The Turn keeps the name in its database, so a
+ * trace that is lost later is noticed, and never reads as a Turn that was given nothing.
+ */
+export async function keepTrace(
+  scope: WorkspaceHistoryScope,
+  trace: KnowledgeRetrievalTrace
+): Promise<RetrievalTraceReference> {
+  const { contentDigest, reference } = await writeRetrievalTrace(scope.dataRoot, trace);
+  const { turnId } = trace.queryContext;
+  if (turnId)
+    await recordTurn({ ...scope, caller: CORE_CALLER }, turnId, {
+      knowledgeTrace: { id: trace.traceId, contentDigest },
+    });
+  return reference;
+}
+
 /** What every record of selected pages tells: who asked, for which work, and what of which notebook. */
 export function selectionFacts(
   {
@@ -539,7 +560,7 @@ export async function retrieveKnowledge(
   };
   const response = { ...facts, workspaceId, selected, nextCursor };
   if (!work) return KnowledgeRetrievalResponseSchema.parse(response);
-  const reference = await writeRetrievalTrace(scope.dataRoot, {
+  const reference = await keepTrace(scope, {
     ...facts,
     traceId: allocateEntityId('krt'),
     selected: selected.map(({ score: _score, ...page }) => page),

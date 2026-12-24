@@ -59,6 +59,8 @@ const say = async (threadId: string, text: string): Promise<string> =>
 const noKnowledge = () => ({
   pages: new Map<string, GivenPage[]>(),
   withdrawn: new Set<string>(),
+  /** Turns whose record cannot be read. */
+  damaged: new Set<string>(),
   recorded: [] as string[],
 });
 
@@ -110,14 +112,17 @@ function reader(
   conversation: string,
   restricted: readonly string[],
   given = noKnowledge(),
-  turnId = allocateEntityId('tu')
+  turnId: string = allocateEntityId('tu')
 ) {
   const { tool, mayStillUse } = createHistoryReader({
     turnId,
     outputThreadId: conversation,
     readAs: (use) => use(historyOf(restricted)),
     openGiven: () => ({
-      givenTo: async ({ turnId }) => given.pages.get(turnId) ?? [],
+      givenTo: async ({ turnId }) => {
+        if (given.damaged.has(turnId)) throw new Error('The record is lost.');
+        return given.pages.get(turnId) ?? [];
+      },
       withdrawn: async (pages) => new Set(pages.filter(({ id }) => given.withdrawn.has(id))),
     }),
     recordGiven: async (_query, pages) => void given.recorded.push(...pages.map(({ id }) => id)),
@@ -204,23 +209,20 @@ describe('A-POL-59: the Knowledge behind an answer of another conversation', () 
   const found = async (given: ReturnType<typeof noKnowledge>) => {
     const conversation = await addThread('private');
     const turnId = await startTurn(conversation);
-    const { read, mayStillUse } = reader(conversation, [], given, turnId);
+    const { read } = reader(conversation, [], given, turnId);
     const { items } = await read({ query: 'blue door' });
-    return { texts: items.map(({ text }: { text: string }) => text), read, mayStillUse };
+    return { texts: items.map(({ text }: { text: string }) => text), read };
   };
 
   it('shows an answer while its Knowledge holds, and records it on the running Turn once', async () => {
     const given = noKnowledge();
     const other = await addThread('workspace');
     await answered(other, given, ['lantern'], 'The blue door is open.');
-    const { mayStillUse, read, texts } = await found(given);
+    const { read, texts } = await found(given);
     expect(texts).toEqual(['The blue door is open.']);
     expect(given.recorded).toEqual(['lantern']);
     await read({ query: 'blue door' });
     expect(given.recorded).toEqual(['lantern']);
-    expect(await mayStillUse()).toBe(true);
-    given.withdrawn.add('lantern');
-    expect(await mayStillUse()).toBe(false);
   });
 
   it('shows neither an answer on withdrawn Knowledge nor a later one that can repeat it', async () => {
@@ -241,6 +243,21 @@ describe('A-POL-59: the Knowledge behind an answer of another conversation', () 
     const isAnswer = ({ type }: { type: string }) => type === 'assistant-message';
     expect(items.filter(isAnswer).map(({ text }: { text: string }) => text)).toEqual(answers);
     expect(given.recorded).toEqual([]);
+  });
+
+  it('needs only the records of the Turns that an answer can repeat', async () => {
+    const given = noKnowledge();
+    const other = await addThread('workspace');
+    const asked = await say(other, 'Is the blue door open?');
+    const first = await answered(other, given, ['lantern'], 'The blue door is open.');
+    const last = await answered(other, given, ['shelf'], 'The shelf is full.');
+    given.damaged.add([...given.pages.keys()].at(-1) as string);
+    const { read, texts } = await found(given);
+    expect(texts).toEqual(['Is the blue door open?', 'The blue door is open.']);
+    const rangeTo = async (lastItemId: string) =>
+      read({ range: { threadId: other, firstItemId: asked, lastItemId }, limit: 20 });
+    expect((await rangeTo(first)).items).toHaveLength(2);
+    expect(await rangeTo(last)).toMatchObject({ code: 'tool_unavailable' });
   });
 
   it('never shows an answer of the Knowledge Manager, whose record is on the Turn that asked', async () => {

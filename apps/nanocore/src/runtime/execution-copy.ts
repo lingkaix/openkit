@@ -13,7 +13,7 @@ import {
   RECURRING_PORTABLE_FEATURE,
   RECURRING_PORTABLE_PATHS,
 } from '../storage/recurring-portable-history.js';
-import { retrievalTraceRelativePath } from '../storage/retrieval-traces.js';
+import { retrievalTraceRelativePath, traceReference } from '../storage/retrieval-traces.js';
 import {
   listTakenContextsInTx,
   readWorkerCheckpointInTx,
@@ -31,6 +31,7 @@ import {
   readKeptExecutionStep,
   WORKSPACE_WORKER_TURN_EXECUTION_DEFINITION,
 } from './execution-journal.js';
+import { decodeTurnRow } from './history-records.js';
 import { expectWorkerFile } from './kept-worker-files.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from './runtime-evidence-v1.js';
 import { contextPathRef, readContextRemains, readKeptContext } from './worker-context-format.js';
@@ -237,6 +238,18 @@ const contexts: WorkspaceRecords = {
       const [, threadId, turnId, isPackage] = KEPT_FOR_TURN.exec(path) ?? [];
       if (!turnId || lost.has(path) || (isPackage && indexed.has(turnId))) continue;
       if (workerTurns.get(turnId) === threadId) expectWorkerFile(copy, turnId, path, 'missing');
+    }
+    // Each Turn names its traces, also a Turn of an agent inside Core.
+    for (const row of copy.rows<Parameters<typeof decodeTurnRow>[1]>('control_turns')) {
+      const { stored, turn } = decodeTurnRow(copy.owner, row);
+      const place = { workspaceId: copy.workspaceId, threadId: turn.threadId, turnId: turn.id };
+      for (const { id, contentDigest } of stored.knowledgeTraces ?? []) {
+        const path = retrievalTraceRelativePath(traceReference(place, id));
+        if (lost.has(path) || copy.unreadable.has(path)) continue;
+        const state = copy.stateOf(path, { contentDigest });
+        expectWorkerFile(copy, turn.id, path, state);
+        (state === 'whole' ? whole : lost).add(path);
+      }
     }
     for (const path of copy.filesBelow('threads')) {
       if (!RETRIEVAL_TRACE.test(path) || lost.has(path)) continue;

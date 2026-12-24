@@ -99,8 +99,8 @@ export interface HistoryReader {
   readonly tool: AgentTool;
   /**
    * Whether the person and the readers of the conversation may still see every Item that this run
-   * showed the model, and the Knowledge behind those Items still holds. Ask it before anything is
-   * published that the model wrote after it read.
+   * showed the model. Ask it before anything is published that the model wrote after it read. The
+   * Knowledge behind those Items is on the record of the running Turn.
    */
   readonly mayStillUse: (signal: AbortSignal) => Promise<boolean>;
 }
@@ -150,9 +150,10 @@ const unavailable = () =>
  */
 export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
   const { turnId, outputThreadId, readAs, openGiven, recordGiven } = scope;
-  /** Every Item whose text the model got in this run, and every page behind them. */
+  /** Every Item whose text the model got in this run. */
   const used = new Set<string>();
-  const usedPages = new Map<string, GivenPage>();
+  /** Every page behind them that the running Turn has on record. */
+  const recorded = new Set<string>();
 
   /**
    * Those of these Items that this answer may use: the person may read them, and so may everybody
@@ -167,36 +168,36 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     return new Set((await readOpenSources(history, outputThreadId, sources)).itemIds);
   }
   /**
-   * The pages that stand behind what each Turn of a conversation says, or null for a Turn whose
+   * Finds the pages that stand behind the answers of one Turn of a conversation, or null when those
    * answers are not shown. An answer can repeat what any earlier Turn was given since the last
    * restart. The Knowledge Manager records what it read on the Turn that asked it, so its own answer
    * is never shown: the notebook has what is current.
    */
-  async function pagesBehind(
+  function knowledgeBehind(
     history: WorkspaceHistoryScope,
     turns: readonly Turn[]
-  ): Promise<ReadonlyMap<string, readonly GivenPage[] | null>> {
+  ): (turnId: string) => Promise<readonly GivenPage[] | null> {
     const given = openGiven(history);
-    const own: (readonly GivenPage[] | null)[] = [];
-    for (const { id, items, threadId } of turns)
-      own.push(
-        items.some((item) => item.id === knowledgeWorkItemId(id))
-          ? null
-          : await given.givenTo({ threadId, turnId: id })
-      );
-    const withdrawn = await given.withdrawn(own.flatMap((pages) => pages ?? []));
-    let before: readonly GivenPage[] | null = [];
-    return new Map(
-      turns.map((turn, index) => {
-        const { id } = turn;
-        if (isRestart(turn)) before = [];
-        const pages = own[index];
-        if (!pages) return [id, null];
-        if (pages.some((page) => withdrawn.has(page))) before = null;
-        before = before && [...before, ...pages];
-        return [id, before];
-      })
-    );
+    const known = new Map<string, readonly GivenPage[] | null>();
+    /** The first Turn after each restart from which on no answer holds. */
+    const broken = new Map<number, number>();
+    async function find(turnId: string): Promise<readonly GivenPage[] | null> {
+      const index = turns.findIndex(({ id }) => id === turnId);
+      const turn = turns[index];
+      if (!turn || turn.items.some(({ id }) => id === knowledgeWorkItemId(turnId))) return null;
+      const start = turns.findLastIndex((earlier, at) => at <= index && isRestart(earlier));
+      if (index >= (broken.get(start) ?? turns.length)) return null;
+      const pages: GivenPage[] = [];
+      for (const { id, threadId } of turns.slice(Math.max(start, 0), index + 1))
+        pages.push(...(await given.givenTo({ threadId, turnId: id })));
+      if ((await given.withdrawn(pages)).size === 0) return pages;
+      broken.set(start, index);
+      return null;
+    }
+    return async (turnId) => {
+      if (!known.has(turnId)) known.set(turnId, await find(turnId));
+      return known.get(turnId) as readonly GivenPage[] | null;
+    };
   }
   const { $schema: _schema, ...inputSchema } = z.toJSONSchema(input, { io: 'input' });
 
@@ -223,8 +224,8 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     const { client, target, request, options } = await connectHistory(history);
     const found: ShownItem[] = [];
     const sources: Item[] = [];
-    const behind = new Map<string, readonly GivenPage[] | null>();
-    const conversations = new Set<string>();
+    const behind = new Map<string, readonly GivenPage[]>();
+    const conversations = new Map<string, ReturnType<typeof knowledgeBehind>>();
     let next: number | null = after;
     for (let pages = 0; pages < SEARCH_PAGES && next !== null && found.length < limit; pages++) {
       const page: MessagePage = await client.read(
@@ -245,12 +246,14 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
       for (const item of matching) {
         if (!open.has(item.id)) continue;
         if (!isFromPerson(item)) {
-          if (!conversations.has(item.threadId)) {
-            const turns = await readConversationTurns(history, item.threadId);
-            for (const [id, pages] of await pagesBehind(history, turns)) behind.set(id, pages);
-            conversations.add(item.threadId);
-          }
-          if (!behind.get(item.turnId)) continue;
+          const { threadId } = item;
+          const pagesOf =
+            conversations.get(threadId) ??
+            knowledgeBehind(history, await readConversationTurns(history, threadId));
+          conversations.set(threadId, pagesOf);
+          const pages = await pagesOf(item.turnId);
+          if (!pages) continue;
+          behind.set(item.turnId, pages);
         }
         const { part, next: rest } = takeBounded(textOf(item), 0, FOUND_BYTES);
         found.push(shown(item, part, rest !== null));
@@ -290,21 +293,32 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
         code: 'history_range_unavailable',
         message: 'The Thread has no such range of Items that can be shown.',
       });
-    const behind = await pagesBehind(history, turns);
-    const part = items
-      .slice(first, last + 1)
-      .filter((item) => open.has(item.id) && (isFromPerson(item) || behind.get(item.turnId)));
-    const sources = new Set(part.map((item) => item.turnId));
-    await passOnInfluence(
-      history,
-      turns.filter(({ id }) => sources.has(id))
-    );
+    const part = items.slice(first, last + 1).filter((item) => open.has(item.id));
+    const pagesOf = knowledgeBehind(history, turns);
+    const behind = new Map<string, readonly GivenPage[]>();
     const query = `${firstItemId} ${lastItemId}`;
     const shownItems: ShownItem[] = [];
     let budget = PAGE_BYTES;
     let { index, offset } = from;
+    const answer = async (next: string | null) => {
+      const sources = new Set(shownItems.map((item) => item.turnId));
+      await passOnInfluence(
+        history,
+        turns.filter(({ id }) => sources.has(id))
+      );
+      return show(shownItems, behind, query, next);
+    };
     while (index < part.length && shownItems.length < limit) {
       const item = part[index] as Item;
+      if (!isFromPerson(item)) {
+        const pages = await pagesOf(item.turnId);
+        if (!pages) {
+          index += 1;
+          offset = 0;
+          continue;
+        }
+        behind.set(item.turnId, pages);
+      }
       const taken = takeBounded(textOf(item), offset, budget);
       // Each page shows something, so that a reader always moves on.
       if (taken.part === '' && shownItems.length > 0) break;
@@ -312,19 +326,18 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
       budget -= Buffer.byteLength(JSON.stringify(taken.part));
       if (taken.next !== null) {
         offset = taken.next;
-        return show(shownItems, behind, query, encodeCursor({ index, offset }));
+        return answer(encodeCursor({ index, offset }));
       }
       index += 1;
       offset = 0;
     }
-    const more = index < part.length ? encodeCursor({ index, offset }) : null;
-    return show(shownItems, behind, query, more);
+    return answer(index < part.length ? encodeCursor({ index, offset }) : null);
   }
 
   /** Remembers what a page shows, because the answer of the run can hold it from now on. */
   const show = async (
     items: readonly ShownItem[],
-    behind: ReadonlyMap<string, readonly GivenPage[] | null>,
+    behind: ReadonlyMap<string, readonly GivenPage[]>,
     query: string,
     next: string | null
   ): Promise<AgentToolResult> => {
@@ -333,11 +346,11 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
       if (isFromPerson(item)) continue;
       for (const page of behind.get(item.turnId) ?? []) {
         const key = JSON.stringify(page);
-        if (!usedPages.has(key)) pages.set(key, page);
+        if (!recorded.has(key)) pages.set(key, page);
       }
     }
     if (pages.size > 0) await recordGiven(query, [...pages.values()]);
-    for (const [key, page] of pages) usedPages.set(key, page);
+    for (const key of pages.keys()) recorded.add(key);
     for (const { itemId } of items) used.add(itemId);
     return {
       isError: false,
@@ -390,9 +403,7 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     mayStillUse: async (signal) =>
       used.size === 0 ||
       (await readAs(
-        async (history) =>
-          (await openItems(history, [...used])).size === used.size &&
-          (await openGiven(history).withdrawn([...usedPages.values()])).size === 0,
+        async (history) => (await openItems(history, [...used])).size === used.size,
         signal
       )),
   };

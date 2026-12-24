@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readdirSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
@@ -37,12 +37,22 @@ let team: Awaited<ReturnType<typeof seedTeam>>;
 let workspaceId: string;
 let threadId: string;
 
+const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
   await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
-  core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  core = await start();
+  // The first page of the Memory writes the settings of the person.
+  await remember('tea', 'It is green.', 'Tea');
+  await core.stop();
+  const settings = join(team.dataRoot, 'users', team.owner.userId, 'config', 'user.jsonc');
+  const config = JSON.parse(readFileSync(settings, 'utf8'));
+  config.knowledgeMaintenance = { enabled: true, reviewRequiredPageIds: [] };
+  writeFileSync(settings, JSON.stringify(config));
+  core = await start();
 });
 
 beforeEach(async () => {
@@ -91,14 +101,19 @@ const writeOverview = (...lines: string[]) =>
 const use = (name: string, input: object) => ({ toolCalls: [{ name, arguments: input }] });
 const isManager = (request: ModelRequest) => toolNames(request).includes('knowledge_result');
 
+/** What the Knowledge Manager has to do, as Core gave it to its model. */
+const taskOf = (request: ModelRequest): Any =>
+  JSON.parse(
+    request.body.messages
+      .flatMap(({ content }: Any) => (typeof content === 'string' ? [content] : (content ?? [])))
+      .map((part: Any) => (typeof part === 'string' ? part : (part.text ?? '')))
+      .find((text: string) => /^\{"(question|task)"/.test(text))
+  );
+
 /** A Knowledge Manager that searches first when it has words for that, and cites what it is told. */
 function manager(request: ModelRequest, { answer = MARKER, cites, query }: Managed) {
   const result = lastToolResult(request) as Any;
-  const task = request.body.messages
-    .flatMap(({ content }: Any) => (typeof content === 'string' ? [content] : (content ?? [])))
-    .map((part: Any) => (typeof part === 'string' ? part : (part.text ?? '')))
-    .find((text: string) => text.startsWith('{"question"'));
-  const overview = JSON.parse(task).overviews[0]?.pageId;
+  const overview = taskOf(request).overviews[0]?.pageId;
   if (query && result === undefined) return use('knowledge_retrieval', { query });
   if (result?.selected)
     return use('knowledge_page_read', { pageId: result.selected[0]?.pageId ?? overview });
@@ -146,6 +161,25 @@ async function say(
 }
 const items = async (): Promise<Any[]> => ok(await call('thread.items', { threadId })).items;
 const restarts = async () => (await items()).filter(({ title }) => title === RESTART);
+
+const publishedWith = async (words: string) =>
+  (await items()).filter(({ text }) => text?.includes(words));
+
+/** Where the record of what a Turn was given lies. */
+const recordsOf = ({ threadId, turnId }: { threadId: string; turnId: string }) =>
+  join(
+    ...[team.dataRoot, 'workspaces', workspaceId, 'threads', threadId],
+    ...['turns', turnId, 'retrieval-traces']
+  );
+
+/** Writes a page of the Memory of the person. */
+async function remember(pageId: string, body: string, title = 'Violet lantern') {
+  const { session, userId } = team.owner;
+  const { notebookRevision: baseRevision } = ok(await core.call('memory.list', {}, session));
+  const content = page(title, body, { kind: 'user', userId });
+  const input = { baseRevision, pageId, content, summary: 'Remember.' };
+  ok(await core.call('memory.create', input, session));
+}
 
 /** Has the Assistant answer a question from Knowledge. */
 async function answerFrom(managed: Managed, tool = 'knowledge_ask') {
@@ -195,13 +229,10 @@ describe('A-POL-59, A-POL-123: an answer whose Knowledge was withdrawn reaches n
       return () => restrictThread(core, workspaceId, owner, { target: source, readers: [] });
     },
     'the person forgot the page of their Memory': async () => {
-      const { session, userId } = team.owner;
+      const { session } = team.owner;
       const memory = async () => ok(await core.call('memory.list', {}, session));
       const pageId = `lantern-${randomUUID()}`;
-      const content = page('Violet lantern', lantern, { kind: 'user', userId });
-      const { notebookRevision: baseRevision } = await memory();
-      const input = { baseRevision, pageId, content, summary: 'Remember.' };
-      ok(await core.call('memory.create', input, session));
+      await remember(pageId, lantern);
       await answerFrom(found, 'memory_ask');
       return async () => {
         const { notebookRevision, pages } = await memory();
@@ -242,7 +273,7 @@ describe('A-POL-59, A-POL-123: an answer whose Knowledge was withdrawn reaches n
     expect(fourth.seen).toContain('I have to look again.');
     expect(await restarts()).toHaveLength(1);
     // What was published stays where it is.
-    expect((await items()).filter(({ text }) => text?.includes(MARKER))).toHaveLength(2);
+    expect(await publishedWith(MARKER)).toHaveLength(2);
   });
 
   it('gives it back neither by its words nor by its place, and still finds what the person said', async () => {
@@ -291,6 +322,146 @@ describe('A-POL-59, A-POL-123: an answer whose Knowledge was withdrawn reaches n
   });
 });
 
+describe('A-POL-122: what a run was given itself', () => {
+  const lantern = `The violet lantern is ${MARKER}.`;
+  const found = { cites: 'found', query: 'violet lantern' } as const;
+
+  it('is checked before its answer is published', async () => {
+    await addPage('lantern', lantern);
+    provider.answer = async (request) => {
+      if (isManager(request)) return manager(request, found);
+      if (lastToolResult(request) === undefined)
+        return use('knowledge_ask', { question: QUESTION });
+      expect(request.raw).toContain(MARKER);
+      await deletePage('lantern');
+      return { text: `The place is ${MARKER}.` };
+    };
+    const target = { threadId, targetRef: 'internal-role:assistant' };
+    const during = await call('conversation.submit', { ...target, input: QUESTION });
+    expect(during.status).toBe(502);
+    expect(await publishedWith(MARKER)).toEqual([]);
+    const next = await say('And now?', 'I have to look again.');
+    ok(next.response);
+    expect(next.seen).not.toContain(MARKER);
+  });
+
+  describe('and changed itself', () => {
+    const pageId = `lantern-${randomUUID()}`;
+    const isMaintainer = (request: ModelRequest) =>
+      toolNames(request).includes('knowledge_notebook_edit');
+    /** Asks for the page, has it corrected, and then answers. */
+    async function correct(meanwhile: () => Promise<unknown>, pageId: string) {
+      const steps = [
+        use('memory_ask', { question: QUESTION }),
+        use('memory_tell', { content: 'The violet lantern hangs in the hall.' }),
+      ];
+      let done = 0;
+      let edits = 0;
+      provider.answer = async (request) => {
+        if (isManager(request)) return manager(request, found);
+        if (isMaintainer(request)) {
+          edits += 1;
+          const path = `${pageId}.md`;
+          const listed = taskOf(request).pages.find((entry: Any) => entry.path === path);
+          const replace = [{ find: MARKER, with: 'in the hall' }];
+          return [
+            use('knowledge_page_read', { pageId: listed.pageId }),
+            use('knowledge_notebook_edit', { changes: [{ path, replace }] }),
+            use('knowledge_notebook_update', { summary: 'The lantern moved.' }),
+          ][edits - 1] as Any;
+        }
+        const step = steps[done];
+        done += 1;
+        if (step) return step;
+        expect(lastToolResult(request)).toMatchObject({ outcome: 'published' });
+        await meanwhile();
+        return { text: `It is not ${MARKER} any more.` };
+      };
+      return call('conversation.submit', {
+        ...{ threadId, targetRef: 'internal-role:assistant', input: 'It hangs in the hall now.' },
+      });
+    }
+
+    it('is no reason to refuse its answer', async () => {
+      await remember(pageId, lantern);
+      await answerFrom(found, 'memory_ask');
+      ok(await correct(async () => {}, pageId));
+      expect(await publishedWith('any more')).toHaveLength(1);
+    });
+
+    it('is one when somebody changes the page once more', async () => {
+      const later = `${pageId}-later`;
+      await remember(later, lantern);
+      const { session, userId } = team.owner;
+      const refused = await correct(async () => {
+        const { notebookRevision: baseRevision } = ok(await core.call('memory.list', {}, session));
+        const content = page('Violet lantern', 'Nobody knows.', { kind: 'user', userId });
+        const input = { baseRevision, pageId: later, content, summary: 'Nobody knows.' };
+        ok(await core.call('memory.update', input, session));
+      }, later);
+      expect(refused.status).toBe(502);
+      expect(await publishedWith('any more')).toEqual([]);
+    });
+  });
+});
+
+describe('A-POL-59: the record of what a Turn was given', () => {
+  const lose: Record<string, (records: string) => () => void> = {
+    'is lost': (records) => {
+      renameSync(records, `${records}-lost`);
+      return () => renameSync(`${records}-lost`, records);
+    },
+    'says something else': (records) => {
+      const [name] = readdirSync(records);
+      const path = join(records, name as string);
+      const text = readFileSync(path, 'utf8');
+      writeFileSync(path, JSON.stringify({ ...JSON.parse(text), selected: [] }));
+      return () => writeFileSync(path, text);
+    },
+  };
+
+  it.each(Object.entries(lose))('refuses the next run when it %s', async (_name, damage) => {
+    await writeOverview(`The violet lantern is ${MARKER}.`);
+    await answerFrom({ cites: 'overview' });
+    const putBack = damage(recordsOf((await items()).at(-1)));
+    const refused = await say('Repeat it.', 'As I said.');
+    expect(refused.response.status).toBe(502);
+    expect(refused.seen).toBe('');
+    putBack();
+    const next = await say('Repeat it.', 'As I said.');
+    ok(next.response);
+    expect(next.seen).toContain(`The place is ${MARKER}.`);
+  });
+
+  it('holds in a restored Workspace, and is no part of an export', async () => {
+    await writeOverview(`The violet lantern is ${MARKER}.`);
+    await answerFrom({ cites: 'overview' });
+    const administer = (operation: string, input: object = {}) =>
+      core.call(operation, { workspaceId, ...input }, team.administrator.session);
+    const { exportId } = ok(await administer('workspace.export'));
+    const place = join(team.dataRoot, 'server', 'exports', 'workspaces', workspaceId, exportId);
+    const exported = readdirSync(place, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => readFileSync(join(entry.parentPath, entry.name), 'utf8'))
+      .join('\n');
+    expect(exported).toContain((await items())[0].turnId);
+    expect(exported).toContain(`The place is ${MARKER}.`);
+    expect(exported).not.toMatch(/knowledgeTraces|turn-knowledge/);
+
+    const backupId = `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
+    ok(await administer('workspace.backup-capture', { backupId, purpose: 'backup' }));
+    const archived = async () => (await call('workspace.archive', {})).body?.state;
+    await expect.poll(archived, { timeout: 30_000 }).toBe('archived');
+    ok(await administer('workspace.backup-restore', { backupId, acknowledgeLostSafety: true }));
+    const next = await say('Repeat it.', 'As I said.');
+    ok(next.response);
+    expect(next.seen).toContain(`The place is ${MARKER}.`);
+    const records = recordsOf((await items())[0]);
+    renameSync(records, `${records}-lost`);
+    expect((await say('Repeat it.', 'As I said.')).response.status).toBe(502);
+  });
+});
+
 describe('A-POL-123: an answer whose Knowledge still holds stays in the conversation', () => {
   const keeps = async () => {
     const next = await say('Repeat it.', 'As I said.');
@@ -317,10 +488,7 @@ describe('A-POL-123: an answer whose Knowledge still holds stays in the conversa
     await answerFrom({ cites: 'overview' });
     provider.answer = (request) => manager(request, { cites: 'overview' });
     const other = ok(await call('knowledge.ask', { question: QUESTION }));
-    const records = join(
-      ...[team.dataRoot, 'workspaces', workspaceId, 'threads', other.threadId],
-      ...['turns', other.turnId, 'retrieval-traces']
-    );
+    const records = recordsOf(other);
     for (const name of readdirSync(records)) writeFileSync(join(records, name), 'damaged');
     await keeps();
   });
