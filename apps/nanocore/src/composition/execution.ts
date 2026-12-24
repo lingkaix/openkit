@@ -118,6 +118,9 @@ export interface ExecutionCoreModule extends CoreModule {
   bindKnowledgeScan(scan: (() => void) | null): void;
 }
 
+/** When Core looks at the time limits of the Volume deletions again after a look failed. */
+const VOLUME_PURGE_RETRY_MS = 30_000;
+
 /** Execution: Automations, Scheduler queue operations, Worker environments, and Worker execution loops. */
 export function createExecutionModule(
   services: CoreServices,
@@ -321,6 +324,8 @@ export function createExecutionModule(
           !(error instanceof ControlStoreWorkerError && error.code === 'not-open')
         ) {
           logRedactedErrorCause('worker_volume_purge_expiry_sweep_error', error, {});
+          // The limits still hold, and nothing else would look at them before the next deletion.
+          armVolumePurgeExpiryTimer(new Date(Date.now() + VOLUME_PURGE_RETRY_MS).toISOString());
         }
       } finally {
         volumePurgeSweepInFlight = null;
