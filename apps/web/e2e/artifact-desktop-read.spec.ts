@@ -25,9 +25,9 @@ test('reads retained desktop Artifact versions and uses one without submitting',
   });
   try {
     const workspace = (await client.operations['workspace.list']({})).items.find(
-      ({ workspace }) => workspace.kind === 'code'
+      ({ workspace }) => workspace.id === stack.demo?.workspaceId
     )?.workspace;
-    if (!workspace) throw new Error('The isolated stack has no code Workspace.');
+    if (!workspace) throw new Error('The isolated stack has no Demo Workspace.');
     const thread = await client.operations['thread.create']({
       workspaceId: workspace.id,
       name: 'Artifact publication',

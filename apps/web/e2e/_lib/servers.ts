@@ -21,9 +21,17 @@ import { promisify, stripVTControlCharacters } from 'node:util';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import type { Page } from '@playwright/test';
+import type { Core } from '../../../nanocore/src/test-support/core-process.js';
+import {
+  admitConversations,
+  useModelProvider as applyModelProvider,
+  type ModelProvider,
+  startModelProvider,
+} from '../../../nanocore/src/test-support/model-provider-stub.js';
 import type { OutsideHost } from '../../../nanocore/src/test-support/outside-host.js';
 import { type LocalDemoSetup, setupLocalDemo } from './demo-data.js';
 import {
+  FIXTURE_ASSISTANT_ANSWER,
   seedSimulatorInferenceConfig,
   startFixtureAssistantProvider,
 } from './simulator-inference.js';
@@ -176,6 +184,7 @@ export async function startIsolatedWebStack(
   let demo: LocalDemoSetup | null = null;
   let workers: StandInWorkers | null = null;
   let assistantProvider: Awaited<ReturnType<typeof startFixtureAssistantProvider>> | undefined;
+  let administrationProvider: ModelProvider | undefined;
   const prepareWorkers = options.withWorkers === true;
   if (prepareWorkers && mode !== 'server') {
     throw new Error('A Worker Host needs a server-mode Core.');
@@ -218,10 +227,16 @@ export async function startIsolatedWebStack(
       if (options.useSimulator ?? true) {
         await seedSimulatorInferenceConfig(dataRoot, assistantProvider?.baseUrl);
       }
+      if (options.withAssistant) {
+        administrationProvider = await startModelProvider();
+        await applyModelProvider(dataRoot, administrationProvider);
+        await routeReasoningToProvider(dataRoot);
+      }
     }
   } catch (error) {
     await Promise.allSettled([
       ...(assistantProvider ? [assistantProvider.stop()] : []),
+      ...(administrationProvider ? [administrationProvider.close()] : []),
       ...[...cleanupRoots].map(([root, identity]) => removeCleanupRoot(root, identity)),
     ]);
     throw error;
@@ -335,6 +350,7 @@ export async function startIsolatedWebStack(
     await Promise.all([
       ...(workers ? [workers.stop()] : []),
       ...(assistantProvider ? [assistantProvider.stop()] : []),
+      ...(administrationProvider ? [administrationProvider.close()] : []),
       ...[...cleanupRoots].map(([root, identity]) => removeCleanupRoot(root, identity)),
     ]);
   };
@@ -370,6 +386,21 @@ export async function startIsolatedWebStack(
     }
     if (mode === 'local') {
       demo = await setupLocalDemo(coreUrl);
+    }
+    if (administrationProvider) {
+      try {
+        await admitConversations(runningCore(coreUrl, dataRoot), administrationProvider, {
+          userId: '',
+          email: '',
+          session: {},
+        });
+      } catch (error) {
+        const seen = administrationProvider.requests.map((request) => request.body?.model);
+        throw new Error(
+          `Conversation Policy admission failed after ${seen.length} model requests (${seen.join(', ') || 'none'}): ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+      administrationProvider.answer = () => ({ text: FIXTURE_ASSISTANT_ANSWER });
     }
     for (let attempt = 0; attempt < webPorts.length; attempt += 1) {
       const webPort = webPorts[attempt]!;
@@ -952,6 +983,56 @@ async function findOpenPorts(count: number): Promise<number[]> {
       )
     );
   }
+}
+
+/** Points the seeded Reasoning route at the stand-in that can script administration Tools. */
+async function routeReasoningToProvider(dataRoot: string): Promise<void> {
+  const path = join(dataRoot, 'config', 'gateway.jsonc');
+  const gateway = JSON.parse(await readFile(path, 'utf8')) as {
+    logicalModels: Array<{ id: string; routes?: unknown }>;
+  };
+  gateway.logicalModels = gateway.logicalModels.map((model) =>
+    model.id === 'reasoning'
+      ? {
+          ...model,
+          routes: [
+            {
+              id: 'reasoning-stand-in',
+              providerProfileId: 'provider_stand_in',
+              providerModel: 'stand-in-model',
+            },
+          ],
+        }
+      : model
+  );
+  await writeFile(path, JSON.stringify(gateway));
+}
+
+/** Public JSON calls of a Core that this stack already started. */
+function runningCore(coreUrl: string, dataRoot: string): Core {
+  return {
+    dataRoot,
+    call: async (operation, input = {}, caller = {}, requestId = randomUUID()) => {
+      const response = await fetch(`${coreUrl}/api/app/operations/${operation}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-openkit-request-id': requestId,
+          ...caller,
+        },
+        body: JSON.stringify(input),
+        signal: AbortSignal.timeout(60_000),
+      });
+      const raw = await response.text();
+      let body: unknown = raw;
+      try {
+        body = raw ? JSON.parse(raw) : null;
+      } catch {
+        body = raw;
+      }
+      return { status: response.status, body, raw };
+    },
+  } as Core;
 }
 
 /**

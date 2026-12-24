@@ -23,9 +23,9 @@ test('compares two retained versions and sends the selected older candidate expl
   });
   try {
     const workspace = (await client.operations['workspace.list']({})).items.find(
-      ({ workspace }) => workspace.kind === 'code'
+      ({ workspace }) => workspace.id === stack.demo?.workspaceId
     )?.workspace;
-    if (!workspace) throw new Error('The isolated stack has no code Workspace.');
+    if (!workspace) throw new Error('The isolated stack has no Demo Workspace.');
     const thread = await client.operations['thread.create']({
       workspaceId: workspace.id,
       name: 'Candidate continuation',

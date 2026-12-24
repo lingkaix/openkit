@@ -36,7 +36,7 @@ test('keeps files as local drafts and publishes exact originals only on the rece
   expect(workspaces.status).toBe(200);
   const workspace = ListAuthorizedWorkspacesResponseSchema.parse(
     await workspaces.json()
-  ).items.find(({ workspace }) => workspace.kind === 'code')?.workspace;
+  ).items.find(({ workspace }) => workspace.id === stack.demo?.workspaceId)?.workspace;
   expect(workspace).toBeTruthy();
   const workspaceId = workspace!.id;
   const artifactInventory = async () => {
