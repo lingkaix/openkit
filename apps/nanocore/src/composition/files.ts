@@ -81,7 +81,7 @@ function recoveryRow(record: WorkspaceReconciliationRecord): HumanAttentionRow {
     kind: 'blocked_turn',
     workspaceId: record.workspaceId,
     title: 'Workspace recovery needs review',
-    summary: record.requiredHumanDecision ?? 'Inspect the recovery before deciding.',
+    summary: 'A recovery is waiting. Abandon releases the retained backend and keeps the evidence.',
     severity: 'blocked',
     createdAt: record.startedAt,
     recommendedAction: 'Open the recovery, or abandon it and keep the evidence.',

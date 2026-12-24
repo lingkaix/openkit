@@ -91,11 +91,12 @@ it('shows a retained recovery, and its Thread stays open until the person abando
   expect(row).toMatchObject({
     kind: 'blocked_turn',
     title: 'Workspace recovery needs review',
-    summary: 'inspect_recovery',
+    summary: 'A recovery is waiting. Abandon releases the retained backend and keeps the evidence.',
     source: {
       type: 'workspace_recovery',
       reconciliationRecordId: recordId,
       stateAfter: 'requires-human',
+      requiredHumanDecision: 'inspect_recovery',
     },
   });
   expect(row!.actions.map((action) => action.kind).sort()).toEqual(['abort', 'open_artifact']);
