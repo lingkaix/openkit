@@ -958,7 +958,9 @@ jobs:
 
   build-nanohost-amd64:
     name: Build NanoHost natively on amd64
-    if: needs.release-preflight.result == 'success' && (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-'))
+    if: >-
+      !cancelled() && needs.release-preflight.result == 'success' && needs.nanohost-installer.result == 'success' &&
+      (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-'))
     needs:
       - release-preflight
       - nanohost-installer
@@ -1005,7 +1007,9 @@ jobs:
 
   build-nanohost-arm64:
     name: Build NanoHost natively on arm64
-    if: needs.release-preflight.result == 'success' && (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-'))
+    if: >-
+      !cancelled() && needs.release-preflight.result == 'success' && needs.nanohost-installer.result == 'success' &&
+      (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-'))
     needs:
       - release-preflight
       - nanohost-installer
@@ -1052,7 +1056,11 @@ jobs:
 
   package-release-assets:
     name: Package portable release assets
-    if: needs.release-preflight.result == 'success' && (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-'))
+    if: >-
+      !cancelled() && needs.test-image.result == 'success' && needs.release-preflight.result == 'success' &&
+      needs.l0-l2.result == 'success' && needs.nano-core-e2e.result == 'success' && needs.smoke.result == 'success' &&
+      needs.build-nanohost-amd64.result == 'success' && needs.build-nanohost-arm64.result == 'success' &&
+      (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-'))
     needs:
       - test-image
       - release-preflight
@@ -1215,7 +1223,9 @@ jobs:
 
   qualify-nanohost:
     name: Qualify NanoHost on ${{ matrix.architecture }}
-    if: needs.package-release-assets.result == 'success' && (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-'))
+    if: >-
+      !cancelled() && needs.package-release-assets.result == 'success' &&
+      (!startsWith(github.ref, 'refs/tags/') || contains(github.ref_name, '-'))
     needs: package-release-assets
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -1912,7 +1922,8 @@ jobs:
 
   smoke-app-native:
     name: Smoke App native (${{ matrix.platform }})
-    if: needs.build-app-candidate.result == 'success'
+    if: >-
+      !cancelled() && needs.build-app-candidate.result == 'success'
     needs: build-app-candidate
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -3077,3 +3088,19 @@ jobs:
           )"
           docker logout ghcr.io
           docker buildx imagetools inspect "${common}"
+
+  # A skipped job does not fail a run. Without this job a tag run that published nothing ends green.
+  release-outcome:
+    name: Fail a tag run without a verified release
+    if: >-
+      always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: verify-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require the verified publication
+        env:
+          VERIFIED: ${{ needs.verify-release.result }}
+        run: |
+          [ "${VERIFIED}" = success ] || { echo "No verified release: verify-release ended with ${VERIFIED}." >&2; exit 1; }
