@@ -52,8 +52,8 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
   }
 
   /**
-   * Waits for the backup that Core makes on its own at each start. A backup closes the connection of
-   * the Workspace database, and Core knows the file again only while the connection is open.
+   * Waits for the backup of the day, which Core makes on its own soon after a start. A backup closes
+   * the connection of the Workspace database, and Core compares the file only while it is open.
    */
   async function dailyBackupIsMade(core: Core): Promise<void> {
     const { workspaceId, administrator } = seed.team;
