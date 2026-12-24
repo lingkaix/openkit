@@ -1337,6 +1337,37 @@ export async function eventually<T>(
   }
 }
 
+/**
+ * Waits for the backup of the day, which Core makes on its own soon after a start when the day has
+ * none. The Workspace refuses changes while that backup is made. A case that starts Core close to
+ * midnight gives the UTC day from before the start.
+ */
+export async function dailyBackupIsMade(
+  core: Core,
+  { workspaceId, administrator }: { readonly workspaceId: string; readonly administrator: Person },
+  day: string = new Date().toISOString().slice(0, 10)
+): Promise<void> {
+  await eventually('the daily backup', async () => {
+    const { auditEvents } = ok(
+      await core.call('audit.server-list', { limit: 100 }, administrator.session)
+    );
+    return auditEvents.find(
+      (event: {
+        readonly action: string;
+        readonly outcome: string;
+        readonly workspaceId: string | null;
+        readonly createdAt: string;
+        readonly actor: { readonly kind: string };
+      }) =>
+        event.action === 'workspace.backup-capture' &&
+        event.outcome === 'succeeded' &&
+        event.workspaceId === workspaceId &&
+        event.actor.kind === 'system' &&
+        event.createdAt.slice(0, 10) >= day
+    );
+  });
+}
+
 /** The request by which an administrator has the Worker image of the shipped agent prepared, in a new Thread. */
 export async function preparationOfTheImage(core: Core, { session }: Person) {
   const { receivingThreadId: administrationThreadId } = ok(

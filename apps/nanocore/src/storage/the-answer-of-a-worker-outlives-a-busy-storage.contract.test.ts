@@ -7,6 +7,7 @@ import { type Core, disposeCores, ok, startCore } from '../test-support/core-pro
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
+  dailyBackupIsMade,
   endOfTask,
   eventually,
   openWorkers,
@@ -49,33 +50,6 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
       database.exec('ROLLBACK');
       database.close();
     };
-  }
-
-  /**
-   * Waits for the backup of the day, which Core makes on its own soon after a start. A backup closes
-   * the connection of the Workspace database, and Core compares the file only while it is open.
-   */
-  async function dailyBackupIsMade(core: Core): Promise<void> {
-    const { workspaceId, administrator } = seed.team;
-    await eventually('the daily backup', async () => {
-      const { auditEvents } = ok(
-        await core.call('audit.server-list', { limit: 100 }, administrator.session)
-      );
-      return auditEvents.find(
-        (event: {
-          readonly action: string;
-          readonly outcome: string;
-          readonly workspaceId: string | null;
-          readonly createdAt: string;
-          readonly actor: { readonly kind: string };
-        }) =>
-          event.action === 'workspace.backup-capture' &&
-          event.outcome === 'succeeded' &&
-          event.workspaceId === workspaceId &&
-          event.actor.kind === 'system' &&
-          event.createdAt.startsWith(new Date().toISOString().slice(0, 10))
-      );
-    });
   }
 
   const answersIn = async (core: Core, { workspaceId, threadId, turnId }: WorkerTask) =>
@@ -186,7 +160,8 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
     const { core, host } = await openWorkers(seed);
     // Not covered here: a backup while the other file is in place.
     // Core then opens that file, and refuses the original one when it is back.
-    await dailyBackupIsMade(core);
+    // A backup closes the connection of the Workspace database, and Core compares the file only while it is open.
+    await dailyBackupIsMade(core, seed.team);
     const database = databaseOf(core);
     let isReplaced = false;
     host.answer = ({ operation }) => {
