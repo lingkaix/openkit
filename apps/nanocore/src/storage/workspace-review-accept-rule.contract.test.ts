@@ -855,7 +855,7 @@ describe('Clean-room accept rule contract (cleanroom-s2-accept-1224.md)', () => 
     expect(blockedLostOnline.status).toBe(409);
     expect(blockedLostOnline.body.code).toBe('slot_collection_active');
     expect(blockedLostOnline.body.message).toBe(
-      `Core is still reconciling the stopped Sandbox for Turn ${turn2}, so its files may still arrive. Try again after reconciliation finishes, or ask an administrator.`
+      `Core is still confirming that the Sandbox of Turn ${turn2} has ended, so its files may still arrive. Try again later, or ask an administrator.`
     );
     expect(blockedLostOnline.body.message).not.toMatch(/cannot be reached|fence/i);
 

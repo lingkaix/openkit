@@ -88,7 +88,7 @@ export async function publishWorkspaceReviewFinish(
             : reason === 'sandbox_stopping'
               ? `Core is still finishing cleanup and file collection for ${subject}. Accept after it finishes; any remaining changes will be in a newer review.`
               : reason === 'sandbox_lost'
-                ? `Core is still reconciling the stopped Sandbox for ${subject}, so its files may still arrive. Try again after reconciliation finishes, or ask an administrator.`
+                ? `Core is still confirming that the Sandbox of ${subject} has ended, so its files may still arrive. Try again later, or ask an administrator.`
                 : `${capitalizedSubject} may still change or deliver files here. Accept after its files are collected; its changes will be in a newer review.`;
       throw new OperationError(
         'slot_collection_active',

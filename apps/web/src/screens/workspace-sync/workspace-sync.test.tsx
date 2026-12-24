@@ -1353,7 +1353,7 @@ describe('Workspace changes', () => {
     expect(pendingLabels[0]).toBeVisible();
     expect(pendingLabels[1]).toBeVisible();
     expect(reviews).toHaveTextContent(PRESENTATION_REVIEW.review.riskSummary);
-    expect(reviews).toHaveTextContent('1 files changed, +0 added, -0 deleted');
+    expect(reviews).toHaveTextContent('1 file changed, +0 added, -0 deleted');
     expect(within(reviews).getByText('worker failed')).toBeVisible();
     expect(within(reviews).getByText('No text diff was recorded.')).toBeVisible();
     expect(screen.getByRole('region', { name: 'Apply results' })).toHaveTextContent(/applied/i);

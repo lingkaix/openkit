@@ -20,6 +20,7 @@ import {
   type StatusTone,
 } from '../../primitives';
 import { InlineOutput, utf8ByteLength } from '../../primitives/inline-output';
+import { filesChangedLabel } from '../chat/timeline/present';
 import { useArtifact } from '../goal/data';
 import {
   isWorkspaceSyncEligible,
@@ -260,7 +261,7 @@ function WorkspaceSyncSections({
                           <ChangedPathPreview key={path.path} path={path} />
                         ))}
                         <p className="text-sm text-fg">
-                          {item.review.diffSummary.filesChanged} files changed, +
+                          {filesChangedLabel(item.review.diffSummary.filesChanged)}, +
                           {item.review.diffSummary.additions} added, -
                           {item.review.diffSummary.deletions} deleted
                         </p>
