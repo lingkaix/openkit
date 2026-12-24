@@ -241,6 +241,7 @@ describe('a request that comes again after its receipt ended', () => {
   const rename = (name: string, requestId: string) => call('workspace.update', { name }, requestId);
 
   beforeAll(async () => {
+    core = await runningCore(core);
     for (const { name, prepare, send } of CHANGES)
       sent.set(
         name,
