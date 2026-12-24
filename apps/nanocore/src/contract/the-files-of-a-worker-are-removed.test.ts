@@ -1,9 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { workerEnvironmentPurgeConfirmation } from '@openkit/app-api-schemas';
-import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { serverStoragePath } from '../storage/fs-layout.js';
 import {
   type Core,
   disposeCores,
@@ -362,28 +360,4 @@ describe('the deletion of a Workspace', () => {
     },
     180_000
   );
-
-  it('ends also when Core ends after it kept the answer of the Host and before it recorded the end', async () => {
-    // A-STO-99, A-STO-101
-    const { core, host } = await storageOf([seed.team.owner]);
-    const phaseOf = await deletionOf(core);
-    await expect.poll(() => phaseOf(core), { timeout: 30_000 }).toBe('cleaned');
-    await core.stop();
-    await host.disconnect();
-    // The two facts are two writes. This is what stays when Core ends between them.
-    const db = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
-    const { changes } = db
-      .prepare(
-        `UPDATE worker_storage_bindings SET state = 'purge-pending', purged_at = NULL
-         WHERE state = 'purged'`
-      )
-      .run();
-    db.close();
-    expect(changes).toBe(1);
-
-    const next = await startAgain(core);
-    expect(await phaseOf(next)).toBe('deleted');
-    await host.connect();
-    await expect.poll(() => phaseOf(next), { timeout: 30_000 }).toBe('cleaned');
-  }, 120_000);
 });

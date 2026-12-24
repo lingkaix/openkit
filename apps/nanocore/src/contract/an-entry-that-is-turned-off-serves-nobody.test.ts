@@ -231,10 +231,13 @@ describe('a stored switch of a group that Core cannot turn off', () => {
 });
 
 describe('a new switch', () => {
-  it.each([
-    ...NOT_OFFERED.map((group) => [group, ['policy_switch_not_offered', group, 'night-rest']]),
+  it.each<[group: string, told: string[]]>([
+    ...NOT_OFFERED.map((group): [string, string[]] => [
+      group,
+      ['policy_switch_not_offered', group, 'night-rest'],
+    ]),
     ['no-such-group', ['configuration_request_rejected']],
-  ] as const)('is refused for the group %s, which Core cannot turn off', async (group, told) => {
+  ])('is refused for the group %s, which Core cannot turn off', async (group, told) => {
     const { core } = open;
     const added = { ...switchOf(administrator.userId, group), id: 'night-rest' };
     const refusal = await refusalOf(core, (statements) => [...statements, added]);
