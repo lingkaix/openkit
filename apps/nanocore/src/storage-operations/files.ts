@@ -60,6 +60,10 @@ import {
 import type { WorkspaceDb } from '../storage/db.js';
 import { recordWorkspaceEvidenceBundle } from '../storage/evidence-bundle-records.js';
 import {
+  findPendingPlaceFileDeliveriesInTx,
+  type PendingPlaceFileDeliveryReason,
+} from '../storage/execution-turn-storage-ops.js';
+import {
   authorizeWorkspaceCaller,
   parseStorageCaller,
   type StorageCaller,
@@ -77,7 +81,6 @@ import {
 import {
   type CollectionChangeSetOrigin,
   createWorkspaceSyncVisibilityFilter,
-  findBlockingSlotCollectionInCore,
   isChangeSetSuperseded,
   isCollectionReviewSuperseded,
   listCollectionOriginsByChangeSetIds,
@@ -753,8 +756,13 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         | {
             readonly outcome: 'refused';
             readonly reviewId: string;
-            readonly code: 'review_superseded' | 'slot_collection_active' | 'base_changed';
+            readonly code:
+              | 'review_superseded'
+              | 'slot_collection_active'
+              | 'base_changed'
+              | 'recovery_required';
             readonly blockingTurnId: string | null;
+            readonly reason?: PendingPlaceFileDeliveryReason | 'unreadable' | null;
           },
     answer: {
       requested: (_ctx, input: { readonly finish: ControlWorkspaceReviewFinish }) =>
@@ -795,21 +803,6 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         if (input.finish.advanceCursor) {
           const { storageRef, workSlot, expectedAcceptedBase, nextAcceptedBase } =
             input.finish.advanceCursor;
-          const origin = existing
-            ? readCollectionByChangeSetId(ctx.tx, input.workspaceId, existing.changeSet.id)
-            : null;
-          if (
-            !origin ||
-            (existing?.review.status === 'pending' &&
-              isCollectionReviewSuperseded(ctx.tx, input.workspaceId, origin))
-          ) {
-            return {
-              outcome: 'refused' as const,
-              reviewId: input.finish.reviewId,
-              code: 'review_superseded' as const,
-              blockingTurnId: null,
-            };
-          }
           const cursor = readWorkspaceSnapshotCursor(ctx.tx, {
             workspaceId: input.workspaceId,
             storageRef,
@@ -823,7 +816,15 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
               blockingTurnId: null,
             };
           }
-          if (!sameWorkspaceSnapshot(cursor.head, nextAcceptedBase)) {
+          const origin = existing
+            ? readCollectionByChangeSetId(ctx.tx, input.workspaceId, existing.changeSet.id)
+            : null;
+          if (
+            !origin ||
+            !sameWorkspaceSnapshot(cursor.head, nextAcceptedBase) ||
+            (existing?.review.status === 'pending' &&
+              isCollectionReviewSuperseded(ctx.tx, input.workspaceId, origin))
+          ) {
             return {
               outcome: 'refused' as const,
               reviewId: input.finish.reviewId,
@@ -831,25 +832,30 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
               blockingTurnId: null,
             };
           }
-          const blocking = findBlockingSlotCollectionInCore(
-            ctx.tx,
-            ctx.coreTx,
-            ctx.nanohostTx,
-            input.workspaceId,
+          const pending = findPendingPlaceFileDeliveriesInTx(ctx.tx, ctx.coreTx, ctx.nanohostTx, {
+            workspaceId: input.workspaceId,
             storageRef,
-            workSlot
-          );
-          if (blocking) {
-            const visibleBlockingTurnId =
-              blocking.blockingTurnId &&
-              (!blocking.blockingThreadId || visibility.canReadThread(blocking.blockingThreadId))
-                ? blocking.blockingTurnId
-                : null;
+            workSlot,
+          });
+          if (pending.status === 'unreadable') {
+            return {
+              outcome: 'refused' as const,
+              reviewId: input.finish.reviewId,
+              code: 'recovery_required' as const,
+              blockingTurnId: null,
+              reason: 'unreadable' as const,
+            };
+          }
+          if (pending.status === 'waiting') {
+            const visibleBlockingTurnId = visibility.canReadThread(pending.blocker.threadId)
+              ? pending.blocker.turnId
+              : null;
             return {
               outcome: 'refused' as const,
               reviewId: input.finish.reviewId,
               code: 'slot_collection_active' as const,
               blockingTurnId: visibleBlockingTurnId,
+              reason: pending.blocker.reason,
             };
           }
           ctx.tx.run(

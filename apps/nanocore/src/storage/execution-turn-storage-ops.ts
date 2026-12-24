@@ -1081,6 +1081,338 @@ const readFilesOutcome = (
 ): UnavailableWorkerFiles | WorkspaceCollectionOutcome | null =>
   readUnavailableWorkerFiles(tx, identity) ?? readWorkspaceCollection(tx, identity);
 
+interface DerivedSandboxMember extends OpenExecutionSandboxMember {
+  readonly memberKey: string;
+  readonly hasBackend: boolean;
+  readonly participant: ParticipantRow | null;
+}
+
+/**
+ * Single Execution member derivation for one Sandbox (`cleanroom-s2-accept-1224.md` F4).
+ * Shared by `execution.sandbox.list-open`, `execution.sandbox.lifecycle` (`complete-stop`),
+ * and `findPendingPlaceFileDeliveriesInTx` so all three cannot drift.
+ */
+function deriveOpenSandboxMembersInTx(
+  coreTx: StorageReadTx,
+  nanohostTx: StorageReadTx,
+  sandbox: {
+    readonly sandboxRuntimeId: string;
+    readonly sandboxBindingRef: string;
+    readonly storageRef: string | null;
+    readonly attachmentGeneration: number | null;
+    readonly workSlotRef: string | null;
+  },
+  options?: {
+    readonly strictWorkspaceGeneration?: boolean;
+  }
+): {
+  readonly allParticipants: readonly ParticipantRow[];
+  readonly allBackends: readonly BackendSessionMemberRow[];
+  readonly members: ReadonlyMap<string, DerivedSandboxMember>;
+} {
+  const allParticipants = readAllParticipantsForSandbox(nanohostTx, sandbox.sandboxRuntimeId);
+  const allBackends = readBackendSessionsForSandbox(nanohostTx, sandbox.sandboxBindingRef);
+  const participantByAttempt = new Map(allParticipants.map((p) => [p.attemptId, p]));
+  const backendByAttempt = new Map(allBackends.map((b) => [b.attemptId, b]));
+  const backendByLaunch = new Map(allBackends.map((b) => [b.launchId, b]));
+  const members = new Map<string, DerivedSandboxMember>();
+
+  const readAttempt = (attemptId: string) =>
+    coreTx.get<{
+      readonly phase: 'open' | 'closing' | 'closed';
+      readonly disposition: 'not_accepted' | 'accepted' | 'unknown';
+    }>(
+      `SELECT phase, disposition
+       FROM scheduler_execution_attempts
+       WHERE attempt_id = ?`,
+      attemptId
+    );
+
+  for (const participant of allParticipants) {
+    const backend =
+      backendByAttempt.get(participant.attemptId) ??
+      backendByLaunch.get(participant.originalLaunchRef);
+    const attempt = readAttempt(participant.attemptId);
+    const pkgId = backend?.packageSnapshotId ?? '';
+    const memberKey = `${participant.attemptId}:${pkgId}`;
+    members.set(memberKey, {
+      memberKey,
+      hasBackend: backend !== undefined,
+      participant,
+      workspaceId: participant.workspaceId,
+      dbGeneration: participant.dbGeneration,
+      threadId: participant.threadId,
+      turnId: participant.turnId,
+      attemptId: participant.attemptId,
+      launchId: participant.originalLaunchRef,
+      packageSnapshotId: pkgId,
+      storageRef: participant.storageRef ?? sandbox.storageRef,
+      attachmentGeneration: participant.attachmentGeneration ?? sandbox.attachmentGeneration,
+      workSlotRef: participant.workSlotRef ?? sandbox.workSlotRef,
+      participantState: participant.state,
+      backendState: backend?.state ?? null,
+      workspaceHandoffState: backend?.workspaceHandoffState ?? null,
+      attemptPhase: attempt?.phase ?? null,
+      attemptDisposition: attempt?.disposition ?? null,
+      requiresCollection: mayHaveWorked(attempt, {
+        isParticipant: true,
+        backendState: backend?.state ?? null,
+      }),
+    });
+  }
+
+  for (const backend of allBackends) {
+    const memberKey = `${backend.attemptId}:${backend.packageSnapshotId}`;
+    if (members.has(memberKey)) continue;
+    const participant = participantByAttempt.get(backend.attemptId) ?? null;
+    const attempt = readAttempt(backend.attemptId);
+    const dbGeneration =
+      participant?.dbGeneration ??
+      (options?.strictWorkspaceGeneration
+        ? readWorkspaceDbGeneration(coreTx, backend.workspaceId)
+        : (coreTx.get<{ readonly generation: number }>(
+            `SELECT active_db_generation AS generation FROM workspace_registry WHERE workspace_id = ?`,
+            backend.workspaceId
+          )?.generation ?? 1));
+    members.set(memberKey, {
+      memberKey,
+      hasBackend: true,
+      participant,
+      workspaceId: backend.workspaceId,
+      dbGeneration,
+      threadId: backend.threadId,
+      turnId: backend.turnId,
+      attemptId: backend.attemptId,
+      launchId: backend.launchId,
+      packageSnapshotId: backend.packageSnapshotId,
+      storageRef: participant?.storageRef ?? sandbox.storageRef,
+      attachmentGeneration: participant?.attachmentGeneration ?? sandbox.attachmentGeneration,
+      workSlotRef: participant?.workSlotRef ?? sandbox.workSlotRef,
+      participantState: participant?.state ?? null,
+      backendState: backend.state,
+      workspaceHandoffState: backend.workspaceHandoffState,
+      attemptPhase: attempt?.phase ?? null,
+      attemptDisposition: attempt?.disposition ?? null,
+      requiresCollection: mayHaveWorked(attempt, {
+        isParticipant: participant !== null,
+        backendState: backend.state,
+      }),
+    });
+  }
+
+  return { allParticipants, allBackends, members };
+}
+
+/** Whether Core has the complete lineage required to collect files from this Sandbox member. */
+function isCollectiblePlaceMember(
+  sandbox: { readonly scopeDigest: string | null },
+  member: Pick<
+    OpenExecutionSandboxMember,
+    'storageRef' | 'attachmentGeneration' | 'workSlotRef' | 'packageSnapshotId'
+  >
+): member is OpenExecutionSandboxMember & {
+  readonly storageRef: string;
+  readonly attachmentGeneration: number;
+  readonly workSlotRef: string;
+  readonly packageSnapshotId: string;
+} {
+  return Boolean(
+    member.storageRef &&
+      member.attachmentGeneration &&
+      member.workSlotRef &&
+      sandbox.scopeDigest &&
+      member.packageSnapshotId
+  );
+}
+
+export type PendingPlaceFileDeliveryReason =
+  | 'sandbox_open'
+  | 'sandbox_lost_or_stopping'
+  | 'fenced_answer_held';
+
+export interface PendingPlaceFileDeliveryBlocker {
+  readonly turnId: string;
+  readonly threadId: string;
+  readonly reason: PendingPlaceFileDeliveryReason;
+}
+
+export type PendingPlaceFileDeliveryResult =
+  | { readonly status: 'clear' }
+  | { readonly status: 'waiting'; readonly blocker: PendingPlaceFileDeliveryBlocker }
+  | { readonly status: 'unreadable'; readonly detail: string };
+
+/**
+ * Execution-owned accept rule for a Workspace place P (`cleanroom-s2-accept-1224.md`):
+ * an accept waits exactly while some collectible member of a non-Stopped Sandbox holding P
+ * still owes its files record and can still produce it (or, on a Fenced Host, while Core
+ * still holds a Host capture answer for that member). Every read is scoped strictly to P.
+ */
+export function findPendingPlaceFileDeliveriesInTx(
+  workspaceTx: StorageReadTx,
+  coreTx: StorageReadTx | undefined,
+  nanohostTx: StorageReadTx | undefined,
+  place: {
+    readonly workspaceId: string;
+    readonly storageRef: string;
+    readonly workSlot: string;
+  }
+): PendingPlaceFileDeliveryResult {
+  if (!coreTx) {
+    return { status: 'unreadable', detail: 'core-view-unavailable' };
+  }
+  if (!nanohostTx) {
+    return { status: 'clear' };
+  }
+  try {
+    const sandboxes = nanohostTx.all<{
+      readonly sandboxRuntimeId: string;
+      readonly runtimeTargetId: string;
+      readonly sandboxBindingRef: string;
+      readonly lifecycleState: string;
+      readonly storageRef: string | null;
+      readonly attachmentGeneration: number | null;
+      readonly workSlotRef: string | null;
+      readonly scopeDigest: string | null;
+    }>(
+      `SELECT DISTINCT
+              s.sandbox_runtime_id AS sandboxRuntimeId,
+              s.runtime_target_id AS runtimeTargetId,
+              s.sandbox_binding_ref AS sandboxBindingRef,
+              s.lifecycle_state AS lifecycleState,
+              v.storage_ref AS storageRef,
+              v.attachment_generation AS attachmentGeneration,
+              COALESCE(
+                v.current_work_slot_ref,
+                (SELECT p.work_slot_ref FROM sandbox_participants p
+                 WHERE p.sandbox_incarnation = s.sandbox_runtime_id
+                   AND p.workspace_id = ?
+                   AND p.storage_ref = ?
+                 LIMIT 1)
+              ) AS workSlotRef,
+              v.scope_digest AS scopeDigest
+       FROM sandbox_runtime_records s
+       LEFT JOIN worker_storage_bindings v
+         ON v.current_sandbox_binding_ref = s.sandbox_binding_ref
+         AND v.workspace_id = ?
+         AND v.storage_ref = ?
+       WHERE s.lifecycle_state <> 'stopped'
+         AND (
+           v.storage_ref IS NOT NULL
+           OR EXISTS (
+             SELECT 1 FROM sandbox_participants p
+             WHERE p.sandbox_incarnation = s.sandbox_runtime_id
+               AND p.workspace_id = ?
+               AND p.storage_ref = ?
+           )
+         )
+       ORDER BY s.created_at ASC, s.sandbox_runtime_id ASC`,
+      place.workspaceId,
+      place.storageRef,
+      place.workspaceId,
+      place.storageRef,
+      place.workspaceId,
+      place.storageRef
+    );
+
+    for (const sandbox of sandboxes) {
+      const { members } = deriveOpenSandboxMembersInTx(coreTx, nanohostTx, sandbox);
+      let hostLifecycleState: string | undefined;
+      for (const member of members.values()) {
+        if (!member.requiresCollection) continue;
+        if (member.workspaceId !== place.workspaceId) continue;
+        if (!isCollectiblePlaceMember(sandbox, member)) continue;
+        if (member.storageRef !== place.storageRef || member.workSlotRef !== place.workSlot) {
+          continue;
+        }
+        const { collectionId } = executionCaptureKey({
+          workspaceId: member.workspaceId,
+          sandboxRuntimeId: sandbox.sandboxRuntimeId,
+          attemptId: member.attemptId,
+          launchId: member.launchId,
+          packageSnapshotId: member.packageSnapshotId,
+          storageRef: member.storageRef,
+          attachmentGeneration: member.attachmentGeneration,
+          workSlot: member.workSlotRef,
+        });
+        const outcome = readFilesOutcome(workspaceTx, {
+          workspaceId: member.workspaceId,
+          storageRef: member.storageRef,
+          scopeDigest: sandbox.scopeDigest!,
+          workSlot: member.workSlotRef,
+          attachmentGeneration: member.attachmentGeneration,
+          sandboxId: sandbox.sandboxRuntimeId,
+          collectionId,
+          launchId: member.launchId,
+          threadId: member.threadId,
+          turnId: member.turnId,
+          packageSnapshotId: member.packageSnapshotId,
+        });
+        if (outcome !== null) continue;
+
+        if (hostLifecycleState === undefined) {
+          const host = nanohostTx.get<{ readonly lifecycleState: string }>(
+            `SELECT lifecycle_state AS lifecycleState
+             FROM nanohost_runtime_targets
+             WHERE target_id = ?`,
+            sandbox.runtimeTargetId
+          );
+          if (
+            !host ||
+            (host.lifecycleState !== 'Online' &&
+              host.lifecycleState !== 'Unreachable' &&
+              host.lifecycleState !== 'Fenced')
+          ) {
+            return { status: 'unreadable', detail: 'sandbox-host-state-unreadable' };
+          }
+          hostLifecycleState = host.lifecycleState;
+        }
+
+        if (hostLifecycleState === 'Fenced') {
+          const capture = readCaptureRequest(coreTx, {
+            runtimeTargetId: sandbox.runtimeTargetId,
+            workspaceId: member.workspaceId,
+            sandboxRuntimeId: sandbox.sandboxRuntimeId,
+            attemptId: member.attemptId,
+            launchId: member.launchId,
+            packageSnapshotId: member.packageSnapshotId,
+            storageRef: member.storageRef,
+            attachmentGeneration: member.attachmentGeneration,
+            workSlot: member.workSlotRef,
+          });
+          if (capture.transfer?.lastStatus?.phase === 'succeeded') {
+            return {
+              status: 'waiting',
+              blocker: {
+                turnId: member.turnId,
+                threadId: member.threadId,
+                reason: 'fenced_answer_held',
+              },
+            };
+          }
+          continue;
+        }
+
+        const reason: PendingPlaceFileDeliveryReason =
+          sandbox.lifecycleState === 'lost' || sandbox.lifecycleState === 'closing'
+            ? 'sandbox_lost_or_stopping'
+            : 'sandbox_open';
+        return {
+          status: 'waiting',
+          blocker: {
+            turnId: member.turnId,
+            threadId: member.threadId,
+            reason,
+          },
+        };
+      }
+    }
+
+    return { status: 'clear' };
+  } catch {
+    return { status: 'unreadable', detail: 'place-sandbox-state-unreadable' };
+  }
+}
+
 function readCoreReleaseHandoffsForSandbox(
   coreTx: StorageReadTx,
   sandboxRuntimeId: string
@@ -2593,12 +2925,20 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
 
       // 1. Reconstruct the FULL frozen member + historical package set (open AND disposed participants
       //    plus every backend session whose attempt was accepted/unknown or completed handoff).
-      const allParticipants = readAllParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId);
-      const openParticipants = allParticipants.filter((p) => p.state !== 'disposed');
-      const allBackends = readBackendSessionsForSandbox(ctx.readTx, sandbox.sandboxBindingRef);
-      const backendByAttempt = new Map(allBackends.map((b) => [b.attemptId, b]));
-      const backendByLaunch = new Map(allBackends.map((b) => [b.launchId, b]));
       const attachedVolume = readAttachedVolumeForSandbox(ctx.readTx, sandbox.sandboxBindingRef);
+      const { allParticipants, members } = deriveOpenSandboxMembersInTx(
+        ctx.coreTx,
+        ctx.readTx,
+        {
+          sandboxRuntimeId: input.sandboxRuntimeId,
+          sandboxBindingRef: sandbox.sandboxBindingRef,
+          storageRef: attachedVolume?.storageRef ?? null,
+          attachmentGeneration: attachedVolume?.attachmentGeneration ?? null,
+          workSlotRef: attachedVolume?.currentWorkSlotRef ?? null,
+        },
+        { strictWorkspaceGeneration: true }
+      );
+      const openParticipants = allParticipants.filter((p) => p.state !== 'disposed');
 
       interface RequiredCleanupMember {
         readonly memberKey: string;
@@ -2613,79 +2953,47 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         readonly attachmentGeneration: number | null;
         readonly workSlot: string | null;
       }
-      const { coreTx } = ctx;
-      const readDisposition = (attemptId: string) =>
-        coreTx.get<{ readonly disposition: string }>(
-          `SELECT disposition FROM scheduler_execution_attempts WHERE attempt_id = ?`,
-          attemptId
-        );
       const requiredMembers = new Map<string, RequiredCleanupMember>();
-      for (const participant of allParticipants) {
-        const backend =
-          backendByAttempt.get(participant.attemptId) ??
-          backendByLaunch.get(participant.originalLaunchRef);
-        if (!backend) {
-          refuseExecution(
-            'recovery_required',
-            'sandbox-complete-stop-missing-backend-lineage',
-            'execute'
-          );
+      for (const member of members.values()) {
+        if (member.participant) {
+          if (!member.hasBackend) {
+            refuseExecution(
+              'recovery_required',
+              'sandbox-complete-stop-missing-backend-lineage',
+              'execute'
+            );
+          }
+          if (
+            attachedVolume &&
+            ((member.participant.storageRef !== null &&
+              member.participant.storageRef !== attachedVolume.storageRef) ||
+              (member.participant.attachmentGeneration !== null &&
+                member.participant.attachmentGeneration !== attachedVolume.attachmentGeneration) ||
+              (member.participant.workSlotRef !== null &&
+                attachedVolume.currentWorkSlotRef !== null &&
+                member.participant.workSlotRef !== attachedVolume.currentWorkSlotRef))
+          ) {
+            refuseExecution(
+              'recovery_required',
+              'sandbox-complete-stop-volume-generation-mismatch',
+              'execute'
+            );
+          }
         }
-        if (
-          attachedVolume &&
-          ((participant.storageRef !== null &&
-            participant.storageRef !== attachedVolume.storageRef) ||
-            (participant.attachmentGeneration !== null &&
-              participant.attachmentGeneration !== attachedVolume.attachmentGeneration) ||
-            (participant.workSlotRef !== null &&
-              attachedVolume.currentWorkSlotRef !== null &&
-              participant.workSlotRef !== attachedVolume.currentWorkSlotRef))
-        ) {
-          refuseExecution(
-            'recovery_required',
-            'sandbox-complete-stop-volume-generation-mismatch',
-            'execute'
-          );
-        }
-        const memberKey = `${participant.attemptId}:${backend.packageSnapshotId}`;
-        const attempt = readDisposition(participant.attemptId);
-        if (!mayHaveWorked(attempt, { isParticipant: true, backendState: backend.state })) continue;
-        requiredMembers.set(memberKey, {
-          memberKey,
-          workspaceId: participant.workspaceId,
-          dbGeneration: participant.dbGeneration,
-          threadId: participant.threadId,
-          turnId: participant.turnId,
-          attemptId: participant.attemptId,
-          launchId: participant.originalLaunchRef,
-          packageSnapshotId: backend.packageSnapshotId,
-          storageRef: participant.storageRef ?? attachedVolume?.storageRef ?? null,
-          attachmentGeneration:
-            participant.attachmentGeneration ?? attachedVolume?.attachmentGeneration ?? null,
-          workSlot: participant.workSlotRef ?? attachedVolume?.currentWorkSlotRef ?? null,
+        if (!member.requiresCollection) continue;
+        requiredMembers.set(member.memberKey, {
+          memberKey: member.memberKey,
+          workspaceId: member.workspaceId,
+          dbGeneration: member.dbGeneration,
+          threadId: member.threadId,
+          turnId: member.turnId,
+          attemptId: member.attemptId,
+          launchId: member.launchId,
+          packageSnapshotId: member.packageSnapshotId,
+          storageRef: member.storageRef,
+          attachmentGeneration: member.attachmentGeneration,
+          workSlot: member.workSlotRef,
         });
-      }
-      for (const backend of allBackends) {
-        const attempt = readDisposition(backend.attemptId);
-        if (!mayHaveWorked(attempt, { isParticipant: false, backendState: backend.state }))
-          continue;
-        const memberKey = `${backend.attemptId}:${backend.packageSnapshotId}`;
-        if (!requiredMembers.has(memberKey)) {
-          const activeGen = readWorkspaceDbGeneration(ctx.coreTx, backend.workspaceId);
-          requiredMembers.set(memberKey, {
-            memberKey,
-            workspaceId: backend.workspaceId,
-            dbGeneration: activeGen,
-            threadId: backend.threadId,
-            turnId: backend.turnId,
-            attemptId: backend.attemptId,
-            launchId: backend.launchId,
-            packageSnapshotId: backend.packageSnapshotId,
-            storageRef: attachedVolume?.storageRef ?? null,
-            attachmentGeneration: attachedVolume?.attachmentGeneration ?? null,
-            workSlot: attachedVolume?.currentWorkSlotRef ?? null,
-          });
-        }
       }
 
       // 2. Verify EVERY required member/package against its Core-verified Files handoff record.
@@ -3162,85 +3470,28 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
          ORDER BY s.created_at ASC, s.sandbox_runtime_id ASC`
       );
       return rows.map((row) => {
-        const allParticipants = readAllParticipantsForSandbox(ownerTx, row.sandboxRuntimeId);
-        const allBackends = readBackendSessionsForSandbox(ownerTx, row.sandboxBindingRef);
+        const {
+          allParticipants,
+          allBackends,
+          members: derivedMembers,
+        } = deriveOpenSandboxMembersInTx(ctx.tx, ownerTx, row);
         const latestBackend = allBackends.at(-1) ?? null;
-        const participantByAttempt = new Map(allParticipants.map((p) => [p.attemptId, p]));
-        const backendByAttempt = new Map(allBackends.map((b) => [b.attemptId, b]));
         const memberMap = new Map<string, OpenExecutionSandboxMember>();
-
-        const readAttempt = (attemptId: string) =>
-          ctx.tx.get<{
-            readonly phase: 'open' | 'closing' | 'closed';
-            readonly disposition: 'not_accepted' | 'accepted' | 'unknown';
-          }>(
-            `SELECT phase, disposition
-             FROM scheduler_execution_attempts
-             WHERE attempt_id = ?`,
-            attemptId
-          );
-
-        for (const p of allParticipants) {
-          const b = backendByAttempt.get(p.attemptId);
-          const attempt = readAttempt(p.attemptId);
-          const pkgId = b?.packageSnapshotId ?? '';
-          const key = `${p.attemptId}:${pkgId}`;
-          memberMap.set(key, {
-            workspaceId: p.workspaceId,
-            dbGeneration: p.dbGeneration,
-            threadId: p.threadId,
-            turnId: p.turnId,
-            attemptId: p.attemptId,
-            launchId: p.originalLaunchRef,
-            packageSnapshotId: pkgId,
-            storageRef: p.storageRef ?? row.storageRef,
-            attachmentGeneration: p.attachmentGeneration ?? row.attachmentGeneration,
-            workSlotRef: p.workSlotRef ?? row.workSlotRef,
-            participantState: p.state,
-            backendState: b?.state ?? null,
-            workspaceHandoffState: b?.workspaceHandoffState ?? null,
-            attemptPhase: attempt?.phase ?? null,
-            attemptDisposition: attempt?.disposition ?? null,
-            requiresCollection: mayHaveWorked(attempt, {
-              isParticipant: true,
-              backendState: b?.state ?? null,
-            }),
-          });
+        for (const [key, derived] of derivedMembers) {
+          const { memberKey: _mk, hasBackend: _hb, participant: _p, ...summary } = derived;
+          memberMap.set(key, summary);
         }
-        for (const b of allBackends) {
-          const key = `${b.attemptId}:${b.packageSnapshotId}`;
-          if (memberMap.has(key)) continue;
-          const p = participantByAttempt.get(b.attemptId);
-          const attempt = readAttempt(b.attemptId);
-          const reg = ctx.tx.get<{ readonly generation: number }>(
-            `SELECT active_db_generation AS generation FROM workspace_registry WHERE workspace_id = ?`,
-            b.workspaceId
-          );
-          const requiresCollection = mayHaveWorked(attempt, {
-            isParticipant: p !== undefined,
-            backendState: b.state,
-          });
-          memberMap.set(key, {
-            workspaceId: b.workspaceId,
-            dbGeneration: p?.dbGeneration ?? reg?.generation ?? 1,
-            threadId: b.threadId,
-            turnId: b.turnId,
-            attemptId: b.attemptId,
-            launchId: b.launchId,
-            packageSnapshotId: b.packageSnapshotId,
-            storageRef: p?.storageRef ?? row.storageRef,
-            attachmentGeneration: p?.attachmentGeneration ?? row.attachmentGeneration,
-            workSlotRef: p?.workSlotRef ?? row.workSlotRef,
-            participantState: p?.state ?? null,
-            backendState: b.state,
-            workspaceHandoffState: b.workspaceHandoffState,
-            attemptPhase: attempt?.phase ?? null,
-            attemptDisposition: attempt?.disposition ?? null,
-            requiresCollection,
-          });
-        }
-
-        const latestAttempt = latestBackend ? readAttempt(latestBackend.attemptId) : undefined;
+        const latestAttempt = latestBackend
+          ? ctx.tx.get<{
+              readonly phase: 'open' | 'closing' | 'closed';
+              readonly disposition: 'not_accepted' | 'accepted' | 'unknown';
+            }>(
+              `SELECT phase, disposition
+               FROM scheduler_execution_attempts
+               WHERE attempt_id = ?`,
+              latestBackend.attemptId
+            )
+          : undefined;
         const desired = inspectDesiredSandboxInTx(
           ctx.tx,
           row.runtimeTargetId,

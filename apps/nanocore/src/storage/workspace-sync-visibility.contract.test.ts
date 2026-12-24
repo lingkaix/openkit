@@ -9,6 +9,7 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import { openWorkers, seedWorkers, type WorkerSeed } from '../test-support/outside-host.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
+import { executionCaptureKey } from './execution-turn-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { recordWorkspaceApplyPlanInDb } from './workspace-apply-plan-records.js';
 import { recordWorkspaceApplyResult } from './workspace-apply-result-records.js';
@@ -716,52 +717,121 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
       );
     };
 
-    // Case (c1): Open collect transfer in host_desired_objects blocks accept.
-    const transferObjId = `tr_collect_${randomUUID()}`;
-    withCoreDb((coreDb) => {
-      coreDb.sqlite
-        .prepare(
-          `INSERT INTO host_desired_objects (
-             target_id, object_id, kind, want, spec_json, spec_digest, desired_revision,
-             ever_contacted, origin_epoch_id, settlement_meta_json, created_at, updated_at,
-             last_observed_epoch, last_observed_seq, last_observed_attempt, last_status_json,
-             settled_at, forgotten_at, schema_version
-           ) VALUES ('tgt_1', ?, 'transfer', 'run', ?, ?, 1, 1, NULL, NULL, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 1)`
-        )
-        .run(
-          transferObjId,
-          JSON.stringify({
-            operation: 'collect',
-            incarnationId: 'inc_1',
-            sandboxId,
-            mode: 'capture',
+    const { default: Database } = await import('better-sqlite3');
+    const { serverStoragePath } = await import('./fs-layout.js');
+    const sandboxBindingRef = `bind_${sandboxId}`;
+    const hostTargetId = 'tgt_a1_guard';
+    const seedOpenSandboxMember = (opts: {
+      attemptId: string;
+      threadId: string;
+      turnId: string;
+      launchId: string;
+      packageSnapshotId: string;
+    }) => {
+      const nhDb = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
+      try {
+        nhDb
+          .prepare(
+            `INSERT OR IGNORE INTO nanohost_runtime_targets (
+               target_id, identity_id, deployment_id, connection_generation,
+               predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id,
+               observed_at, slot_count, last_fresh_ready_at, vault_epoch_fence_json,
+               lifecycle_state, reattach_pending
+             ) VALUES (?, 'id_a1_guard', 'dep_a1', 1, 0, 1, 0, 'epoch_a1', ?, ?, 1, NULL, NULL, 'Online', 0)`
+          )
+          .run(hostTargetId, 'b'.repeat(64), now);
+        nhDb
+          .prepare(
+            `INSERT OR IGNORE INTO worker_storage_bindings (
+               storage_ref, runtime_target_id, deployment_id, workspace_id, scope_digest,
+               layout_digest, layout_family, layout_version, platform_os, platform_architecture,
+               owner_uid, owner_gid, working_directory, targets_json, revision,
+               attachment_generation, state, current_work_slot_ref, current_sandbox_binding_ref,
+               created_at, updated_at, purged_at, schema_version, writer_hold
+             ) VALUES (?, ?, 'dep_a1', ?, ?, ?, NULL, NULL, 'linux', 'x64', 1000, 1000, '/work', '[]', 1, 1, 'attached', ?, ?, ?, ?, NULL, 1, 0)`
+          )
+          .run(
             storageRef,
+            hostTargetId,
+            workspaceId,
             scopeDigest,
-            attachmentGeneration: 1,
+            scopeDigest,
             workSlot,
-            collectionId: 'col_a1_open_transfer',
-            acceptedBase: base,
-            lastCaptured: head1,
-            hasCredentialChecks: false,
-            attemptNonce: 'nonce_1',
-          }),
-          `sha256:${'1'.repeat(64)}`,
-          now,
-          now
-        );
-    });
-    const blockedByTransfer = await tryAccept();
-    expect(blockedByTransfer.status).toBe(409);
-    expect(blockedByTransfer.body.code).toBe('slot_collection_active');
+            sandboxBindingRef,
+            now,
+            now
+          );
+        nhDb
+          .prepare(
+            `INSERT OR IGNORE INTO sandbox_runtime_records (
+               sandbox_runtime_id, runtime_target_id, origin_physical_epoch,
+               sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key,
+               image_digest, environment_class, max_open_sessions, max_harnesses, max_active_turns,
+               lifecycle_state, health_state, drain_state, cleanup_state,
+               created_at, updated_at, membership_revision, whole_retirement_pinned
+             ) VALUES (?, ?, 'epoch_a1', ?, ?, 'compat_a1', 'sha256:img', 'default', 2, 2, 1, 'open', 'ready', 'accepting', 'clean', ?, ?, 1, 0)`
+          )
+          .run(sandboxId, hostTargetId, sandboxBindingRef, `int_${sandboxId}`, now, now);
+        nhDb
+          .prepare(
+            `INSERT OR REPLACE INTO sandbox_participants (
+               workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+               agent_id, thread_id, turn_id, run_occurrence_id, turn_occupied,
+               principal_id, role, sharing_group, exposure_digest, exposure_version,
+               physical_group_id, original_launch_ref, launch_spec_digest, original_placement_ref,
+               attempt_id, harness_handle_id, harness_instance_id, harness_sequence,
+               volume_id, volume_generation, storage_ref, attachment_generation, work_slot_ref,
+               state, schema_version
+             ) VALUES (?, 1, ?, ?, ?, 'worker', ?, ?, ?, 1, ?, 'worker', 'grp_a1', ?, '1', 'grp_a1', ?, ?, ?, ?, ?, 'hinst_a1', 1, ?, 1, ?, 1, ?, 'claimed', 1)`
+          )
+          .run(
+            workspaceId,
+            `sbx_${sandboxId}`,
+            sandboxId,
+            `part_${opts.attemptId}`,
+            opts.threadId,
+            opts.turnId,
+            opts.attemptId,
+            owner.userId,
+            'f'.repeat(64),
+            opts.launchId,
+            'e'.repeat(64),
+            `worker_backend_sessions:${opts.attemptId}`,
+            opts.attemptId,
+            `hnd_${opts.attemptId}`,
+            `vol_${storageRef}`,
+            storageRef,
+            workSlot
+          );
+        nhDb
+          .prepare(
+            `INSERT OR REPLACE INTO worker_backend_sessions (
+               schema_version, attempt_id, workspace_id, thread_id, turn_id, launch_id,
+               package_snapshot_id, backend_kind, deployment_id, runtime_target_id,
+               origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
+               backend_session_id, staging_directory_ref, workspace_handoff_state,
+               state, created_at, updated_at
+             ) VALUES (1, ?, ?, ?, ?, ?, ?, 'nanohost', 'dep_a1', ?, 'epoch_a1', '{}', ?, ?, '/tmp/stage', 'pending', 'running', ?, ?)`
+          )
+          .run(
+            opts.attemptId,
+            workspaceId,
+            opts.threadId,
+            opts.turnId,
+            opts.launchId,
+            opts.packageSnapshotId,
+            hostTargetId,
+            sandboxBindingRef,
+            sandboxId,
+            now,
+            now
+          );
+      } finally {
+        nhDb.close();
+      }
+    };
 
-    // Settle the collect transfer -> no longer blocks.
-    withCoreDb((coreDb) => {
-      coreDb.sqlite
-        .prepare('UPDATE host_desired_objects SET settled_at = ? WHERE object_id = ?')
-        .run(now, transferObjId);
-    });
-
-    // Case (c2): Ended or running attempt on T1 without recorded files outcome blocks accept and names turnId.
+    // Case (c2): Uncollected member on T1 in the open Sandbox blocks accept and names turnId.
     const t1Launch2 = allocateEntityId('launch');
     withCoreDb((coreDb) => {
       insertAdmissionAndAttempt(coreDb, {
@@ -775,12 +845,29 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
         choice: null,
       });
     });
+    seedOpenSandboxMember({
+      attemptId: 'att_t1_2',
+      threadId: thread1,
+      turnId: t1Turn2,
+      launchId: t1Launch2,
+      packageSnapshotId: 'pkg_a1_2',
+    });
     const blockedByT1Attempt = await tryAccept();
     expect(blockedByT1Attempt.status).toBe(409);
     expect(blockedByT1Attempt.body.code).toBe('slot_collection_active');
     expect(JSON.stringify(blockedByT1Attempt.body)).toContain(t1Turn2);
 
-    // Record files outcome (no_new_head) for t1Launch2 -> T1 attempt is now settled.
+    // Record files outcome (no_new_head) for t1Launch2 -> T1 member is now settled.
+    const { collectionId: colT1_2 } = executionCaptureKey({
+      workspaceId,
+      sandboxRuntimeId: sandboxId,
+      attemptId: 'att_t1_2',
+      launchId: t1Launch2,
+      packageSnapshotId: 'pkg_a1_2',
+      storageRef,
+      attachmentGeneration: 1,
+      workSlot,
+    });
     await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
       workspaceId,
       caller: CORE_CALLER,
@@ -788,7 +875,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
         action: 'accept',
         identity: {
           ...id1,
-          collectionId: 'col_a1_t1_2',
+          collectionId: colT1_2,
           launchId: t1Launch2,
           turnId: t1Turn2,
           packageSnapshotId: 'pkg_a1_2',
@@ -800,11 +887,19 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
       candidateBytes: null,
     });
 
-    // Case (e) (28e5fe96 Case a): Thread T2 once chose T1's storage and its first Turn's files
-    // were recorded as 'unavailable' on T1's slot. T2's second Turn runs WITHOUT a choice.
-    // Accepting on T1's slot MUST be refused and name t2Turn2.
+    // Case (e): Thread T2 joins the open Sandbox on T1's slot; its uncollected second Turn blocks accept.
     const t2Launch1 = allocateEntityId('launch');
     const t2Launch2 = allocateEntityId('launch');
+    const { collectionId: colT2_1 } = executionCaptureKey({
+      workspaceId,
+      sandboxRuntimeId: sandboxId,
+      attemptId: 'att_t2_1',
+      launchId: t2Launch1,
+      packageSnapshotId: 'pkg_a1_t2_1',
+      storageRef,
+      attachmentGeneration: 1,
+      workSlot,
+    });
     const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
     try {
       const tx = {
@@ -818,7 +913,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
         tx,
         {
           ...id1,
-          collectionId: 'col_a1_t2_1_unavail',
+          collectionId: colT2_1,
           launchId: t2Launch1,
           threadId: thread2Unavailable,
           turnId: t2Turn1,
@@ -859,12 +954,36 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
         choice: null,
       });
     });
+    seedOpenSandboxMember({
+      attemptId: 'att_t2_1',
+      threadId: thread2Unavailable,
+      turnId: t2Turn1,
+      launchId: t2Launch1,
+      packageSnapshotId: 'pkg_a1_t2_1',
+    });
+    seedOpenSandboxMember({
+      attemptId: 'att_t2_2',
+      threadId: thread2Unavailable,
+      turnId: t2Turn2,
+      launchId: t2Launch2,
+      packageSnapshotId: 'pkg_a1_t2_2',
+    });
     const blockedByT2 = await tryAccept();
     expect(blockedByT2.status).toBe(409);
     expect(blockedByT2.body.code).toBe('slot_collection_active');
     expect(JSON.stringify(blockedByT2.body)).toContain(t2Turn2);
 
     // Settle T2 Turn 2 by recording its files outcome.
+    const { collectionId: colT2_2 } = executionCaptureKey({
+      workspaceId,
+      sandboxRuntimeId: sandboxId,
+      attemptId: 'att_t2_2',
+      launchId: t2Launch2,
+      packageSnapshotId: 'pkg_a1_t2_2',
+      storageRef,
+      attachmentGeneration: 1,
+      workSlot,
+    });
     await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
       workspaceId,
       caller: CORE_CALLER,
@@ -872,7 +991,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
         action: 'accept',
         identity: {
           ...id1,
-          collectionId: 'col_a1_t2_2',
+          collectionId: colT2_2,
           launchId: t2Launch2,
           threadId: thread2Unavailable,
           turnId: t2Turn2,
@@ -885,9 +1004,8 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
       candidateBytes: null,
     });
 
-    // Case (f) (28e5fe96 Case b): Thread T3's first Turn chose T1's storage and stopped before
-    // the message (not_accepted, ZERO collection rows exist for T3). T3's second Turn runs with
-    // choice: 'fresh' (which NEVER proves it is elsewhere). Accepting on T1's slot MUST be refused!
+    // Case (f): Thread T3's not_accepted Turn 1 does not block, while its unknown-disposition Turn 2
+    // in the open Sandbox blocks until settled.
     const t3Launch2 = allocateEntityId('launch');
     withCoreDb((coreDb) => {
       insertAdmissionAndAttempt(coreDb, {
@@ -918,12 +1036,29 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
         choice: { kind: 'fresh', goalId: null, taskId: null },
       });
     });
+    seedOpenSandboxMember({
+      attemptId: 'att_t3_2',
+      threadId: thread3NotAccepted,
+      turnId: t3Turn2,
+      launchId: t3Launch2,
+      packageSnapshotId: 'pkg_a1_t3_2',
+    });
     const blockedByT3 = await tryAccept();
     expect(blockedByT3.status).toBe(409);
     expect(blockedByT3.body.code).toBe('slot_collection_active');
     expect(JSON.stringify(blockedByT3.body)).toContain(t3Turn2);
 
     // Once T3 Turn 2 records an outcome, accept succeeds cleanly!
+    const { collectionId: colT3_2 } = executionCaptureKey({
+      workspaceId,
+      sandboxRuntimeId: sandboxId,
+      attemptId: 'att_t3_2',
+      launchId: t3Launch2,
+      packageSnapshotId: 'pkg_a1_t3_2',
+      storageRef,
+      attachmentGeneration: 1,
+      workSlot,
+    });
     await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
       workspaceId,
       caller: CORE_CALLER,
@@ -931,7 +1066,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
         action: 'accept',
         identity: {
           ...id1,
-          collectionId: 'col_a1_t3_2',
+          collectionId: colT3_2,
           launchId: t3Launch2,
           threadId: thread3NotAccepted,
           turnId: t3Turn2,
@@ -1359,10 +1494,13 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
       );
     };
 
-    // N4-B3: a damaged stored worker_storage_choice_json MUST refuse with 409 slot_collection_active.
-    const coreDb1 = openCoreDb(core.dataRoot);
+    // Under the clean-room rule, scheduler_admission_entries is NOT read by the accept guard;
+    // a damaged row there never blocks an unrelated place P. Seed an uncollected member inside a
+    // Lost Sandbox on an Unreachable Host -> blocks; once Host is Fenced (no held answer) -> accepts.
+    const turn2Launch = allocateEntityId('launch');
+    const coreDb2 = openCoreDb(core.dataRoot);
     try {
-      coreDb1.sqlite
+      coreDb2.sqlite
         .prepare(
           `INSERT INTO scheduler_admission_entries (
              schema_version, backend_id, input_hash, queue_entry_id, request_id,
@@ -1380,42 +1518,27 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
           '0'.repeat(64),
           now
         );
-    } finally {
-      coreDb1.sqlite.close();
-    }
-    const blockedByDamagedChoice = await tryAccept();
-    expect(blockedByDamagedChoice.status).toBe(409);
-    expect(blockedByDamagedChoice.body.code).toBe('slot_collection_active');
-
-    // Repair the choice JSON and insert an uncollected attempt on turn2.
-    const coreDb2 = openCoreDb(core.dataRoot);
-    try {
-      coreDb2.sqlite
-        .prepare(
-          `UPDATE scheduler_admission_entries
-           SET worker_storage_choice_json = NULL
-           WHERE queue_entry_id = 'qe_corrupt_b3'`
-        )
-        .run();
       coreDb2.sqlite
         .prepare(
           `INSERT INTO scheduler_execution_attempts (
              schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
              launch_id, input_ref, binding_ref, phase, disposition, operation_id,
              deadline, terminal_cause, created_at, input_obligations_json, loopback_digests_json
-           ) VALUES (1, 'att_n4a1_2', 'qe_corrupt_b3', ?, ?, ?, ?, NULL, NULL, 'closed', 'accepted', NULL, NULL, NULL, ?, NULL, NULL)`
+           ) VALUES (1, 'att_n4a1_2', 'qe_corrupt_b3', ?, ?, ?, ?, 'pkg_n4a1_2', NULL, 'closed', 'accepted', NULL, NULL, NULL, ?, NULL, NULL)`
         )
-        .run(workspaceId, threadId, turn2, allocateEntityId('launch'), now);
+        .run(workspaceId, threadId, turn2, turn2Launch, now);
     } finally {
       coreDb2.sqlite.close();
     }
 
-    // Seed a Host and Volume in nanohost.sqlite:
-    // While Host is 'Unreachable' (temporary) and Volume is 'idle', accept MUST STILL block!
+    // Seed a Host, Volume, Lost Sandbox, and uncollected member in nanohost.sqlite:
+    // While Host is 'Unreachable' (temporary), accept MUST block!
     const { default: Database } = await import('better-sqlite3');
     const { serverStoragePath } = await import('./fs-layout.js');
     const hostTargetId = 'tgt_n4a1_host';
     const deploymentId = 'dep_n4a1';
+    const lostSandboxId = allocateEntityId('sbxi');
+    const lostBindingRef = `bind_${lostSandboxId}`;
     const nhDb1 = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
     try {
       nhDb1
@@ -1436,7 +1559,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
              owner_uid, owner_gid, working_directory, targets_json, revision,
              attachment_generation, state, current_work_slot_ref, current_sandbox_binding_ref,
              created_at, updated_at, purged_at, schema_version, writer_hold
-           ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'linux', 'x64', 1000, 1000, '/work', '[]', 1, 1, 'idle', NULL, NULL, ?, ?, NULL, 1, 0)`
+           ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, 'linux', 'x64', 1000, 1000, '/work', '[]', 1, 1, 'attached', ?, ?, ?, ?, NULL, 1, 0)`
         )
         .run(
           storageRef,
@@ -1445,6 +1568,67 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
           workspaceId,
           scopeDigest,
           scopeDigest,
+          workSlot,
+          lostBindingRef,
+          now,
+          now
+        );
+      nhDb1
+        .prepare(
+          `INSERT INTO sandbox_runtime_records (
+             sandbox_runtime_id, runtime_target_id, origin_physical_epoch,
+             sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key,
+             image_digest, environment_class, max_open_sessions, max_harnesses, max_active_turns,
+             lifecycle_state, health_state, drain_state, cleanup_state,
+             created_at, updated_at, membership_revision, whole_retirement_pinned
+           ) VALUES (?, ?, 'epoch_n4a1', ?, ?, 'compat_n4a1', 'sha256:img', 'default', 2, 2, 1, 'lost', 'unknown', 'draining', 'unknown', ?, ?, 1, 0)`
+        )
+        .run(lostSandboxId, hostTargetId, lostBindingRef, `int_${lostSandboxId}`, now, now);
+      nhDb1
+        .prepare(
+          `INSERT INTO sandbox_participants (
+             workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+             agent_id, thread_id, turn_id, run_occurrence_id, turn_occupied,
+             principal_id, role, sharing_group, exposure_digest, exposure_version,
+             physical_group_id, original_launch_ref, launch_spec_digest, original_placement_ref,
+             attempt_id, harness_handle_id, harness_instance_id, harness_sequence,
+             volume_id, volume_generation, storage_ref, attachment_generation, work_slot_ref,
+             state, schema_version
+           ) VALUES (?, 1, ?, ?, 'part_n4a1_2', 'worker', ?, ?, 'att_n4a1_2', 1, ?, 'worker', 'grp_n4a1', ?, '1', 'grp_n4a1', ?, ?, 'worker_backend_sessions:att_n4a1_2', 'att_n4a1_2', 'hnd_n4a1_2', 'hinst_n4a1', 1, ?, 1, ?, 1, ?, 'claimed', 1)`
+        )
+        .run(
+          workspaceId,
+          `sbx_${lostSandboxId}`,
+          lostSandboxId,
+          threadId,
+          turn2,
+          owner.userId,
+          'f'.repeat(64),
+          turn2Launch,
+          'e'.repeat(64),
+          `vol_${storageRef}`,
+          storageRef,
+          workSlot
+        );
+      nhDb1
+        .prepare(
+          `INSERT INTO worker_backend_sessions (
+             schema_version, attempt_id, workspace_id, thread_id, turn_id, launch_id,
+             package_snapshot_id, backend_kind, deployment_id, runtime_target_id,
+             origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
+             backend_session_id, staging_directory_ref, workspace_handoff_state,
+             state, created_at, updated_at
+           ) VALUES (1, 'att_n4a1_2', ?, ?, ?, ?, 'pkg_n4a1_2', 'nanohost', ?, ?, 'epoch_n4a1', '{}', ?, ?, '/tmp/stage', 'pending', 'running', ?, ?)`
+        )
+        .run(
+          workspaceId,
+          threadId,
+          turn2,
+          turn2Launch,
+          deploymentId,
+          hostTargetId,
+          lostBindingRef,
+          lostSandboxId,
           now,
           now
         );
@@ -1815,8 +1999,9 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
       reviewIds: [privReviewId],
     });
 
-    // Uncollected private Turn 3 on the shared slot blocks accept:
+    // Uncollected private Turn 3 in an open Sandbox on the shared slot blocks accept:
     // member gets general 409 without privTurn3; owner gets 409 naming privTurn3.
+    const privTurn3Launch = allocateEntityId('launch');
     const coreDb = openCoreDb(core.dataRoot);
     try {
       coreDb.sqlite
@@ -1843,11 +2028,98 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
              schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
              launch_id, input_ref, binding_ref, phase, disposition, operation_id,
              deadline, terminal_cause, created_at, input_obligations_json, loopback_digests_json
-           ) VALUES (1, 'att_n4b1_3', 'qe_n4b1_3', ?, ?, ?, ?, NULL, NULL, 'open', 'accepted', NULL, NULL, NULL, ?, NULL, NULL)`
+           ) VALUES (1, 'att_n4b1_3', 'qe_n4b1_3', ?, ?, ?, ?, 'pkg_n4b1_3', NULL, 'open', 'accepted', NULL, NULL, NULL, ?, NULL, NULL)`
         )
-        .run(workspaceId, privateThreadId, privTurn3, allocateEntityId('launch'), now);
+        .run(workspaceId, privateThreadId, privTurn3, privTurn3Launch, now);
     } finally {
       coreDb.sqlite.close();
+    }
+    const { default: DatabaseB1 } = await import('better-sqlite3');
+    const { serverStoragePath: storagePathB1 } = await import('./fs-layout.js');
+    const b1SandboxId = allocateEntityId('sbxi');
+    const b1BindingRef = `bind_${b1SandboxId}`;
+    const nhDbB1 = new DatabaseB1(storagePathB1(core.dataRoot, 'nanohost'));
+    try {
+      nhDbB1
+        .prepare(
+          `INSERT OR IGNORE INTO nanohost_runtime_targets (
+             target_id, identity_id, deployment_id, connection_generation,
+             predecessor_fenced, ready, fresh_empty, physical_epoch, receipt_store_id,
+             observed_at, slot_count, last_fresh_ready_at, vault_epoch_fence_json,
+             lifecycle_state, reattach_pending
+           ) VALUES ('tgt_n4b1', 'id_n4b1', 'dep_n4b1', 1, 0, 1, 0, 'epoch_n4b1', ?, ?, 1, NULL, NULL, 'Online', 0)`
+        )
+        .run('b'.repeat(64), now);
+      nhDbB1
+        .prepare(
+          `INSERT INTO worker_storage_bindings (
+             storage_ref, runtime_target_id, deployment_id, workspace_id, scope_digest,
+             layout_digest, layout_family, layout_version, platform_os, platform_architecture,
+             owner_uid, owner_gid, working_directory, targets_json, revision,
+             attachment_generation, state, current_work_slot_ref, current_sandbox_binding_ref,
+             created_at, updated_at, purged_at, schema_version, writer_hold
+           ) VALUES (?, 'tgt_n4b1', 'dep_n4b1', ?, ?, ?, NULL, NULL, 'linux', 'x64', 1000, 1000, '/work', '[]', 1, 1, 'attached', ?, ?, ?, ?, NULL, 1, 0)`
+        )
+        .run(storageRef, workspaceId, scopeDigest, scopeDigest, workSlot, b1BindingRef, now, now);
+      nhDbB1
+        .prepare(
+          `INSERT INTO sandbox_runtime_records (
+             sandbox_runtime_id, runtime_target_id, origin_physical_epoch,
+             sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key,
+             image_digest, environment_class, max_open_sessions, max_harnesses, max_active_turns,
+             lifecycle_state, health_state, drain_state, cleanup_state,
+             created_at, updated_at, membership_revision, whole_retirement_pinned
+           ) VALUES (?, 'tgt_n4b1', 'epoch_n4b1', ?, ?, 'compat_n4b1', 'sha256:img', 'default', 2, 2, 1, 'open', 'ready', 'accepting', 'clean', ?, ?, 1, 0)`
+        )
+        .run(b1SandboxId, b1BindingRef, `int_${b1SandboxId}`, now, now);
+      nhDbB1
+        .prepare(
+          `INSERT INTO sandbox_participants (
+             workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+             agent_id, thread_id, turn_id, run_occurrence_id, turn_occupied,
+             principal_id, role, sharing_group, exposure_digest, exposure_version,
+             physical_group_id, original_launch_ref, launch_spec_digest, original_placement_ref,
+             attempt_id, harness_handle_id, harness_instance_id, harness_sequence,
+             volume_id, volume_generation, storage_ref, attachment_generation, work_slot_ref,
+             state, schema_version
+           ) VALUES (?, 1, ?, ?, 'part_n4b1_3', 'worker', ?, ?, 'att_n4b1_3', 1, ?, 'worker', 'grp_n4b1', ?, '1', 'grp_n4b1', ?, ?, 'worker_backend_sessions:att_n4b1_3', 'att_n4b1_3', 'hnd_n4b1_3', 'hinst_n4b1', 1, ?, 1, ?, 1, ?, 'claimed', 1)`
+        )
+        .run(
+          workspaceId,
+          `sbx_${b1SandboxId}`,
+          b1SandboxId,
+          privateThreadId,
+          privTurn3,
+          owner.userId,
+          'f'.repeat(64),
+          privTurn3Launch,
+          'e'.repeat(64),
+          `vol_${storageRef}`,
+          storageRef,
+          workSlot
+        );
+      nhDbB1
+        .prepare(
+          `INSERT INTO worker_backend_sessions (
+             schema_version, attempt_id, workspace_id, thread_id, turn_id, launch_id,
+             package_snapshot_id, backend_kind, deployment_id, runtime_target_id,
+             origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
+             backend_session_id, staging_directory_ref, workspace_handoff_state,
+             state, created_at, updated_at
+           ) VALUES (1, 'att_n4b1_3', ?, ?, ?, ?, 'pkg_n4b1_3', 'nanohost', 'dep_n4b1', 'tgt_n4b1', 'epoch_n4b1', '{}', ?, ?, '/tmp/stage', 'pending', 'running', ?, ?)`
+        )
+        .run(
+          workspaceId,
+          privateThreadId,
+          privTurn3,
+          privTurn3Launch,
+          b1BindingRef,
+          b1SandboxId,
+          now,
+          now
+        );
+    } finally {
+      nhDbB1.close();
     }
 
     const memberAcceptReq = randomUUID();

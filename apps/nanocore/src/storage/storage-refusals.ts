@@ -500,7 +500,7 @@ export const APPROVED_STORAGE_REFUSALS = {
   // Files
   review_superseded: {
     status: 409,
-    message: 'This review was replaced by a newer change on this work slot.',
+    message: 'Newer files arrived on this place. Open the newer review; it includes these changes.',
   },
   catalog_not_found: {
     status: 404,

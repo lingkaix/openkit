@@ -56,27 +56,40 @@ export async function publishWorkspaceReviewFinish(
     { workspaceId: workspaceDb.workspaceId, caller, finish: parsed }
   );
   if (outcome.value.outcome === 'refused') {
-    const { code, blockingTurnId } = outcome.value;
+    const { code, blockingTurnId, reason } = outcome.value;
     if (code === 'review_superseded') {
       throw new OperationError(
         'review_superseded',
-        'This review was replaced by a newer change on this work slot.',
+        'Newer files arrived on this place. Open the newer review; it includes these changes.',
+        409
+      );
+    }
+    if (code === 'recovery_required') {
+      throw new OperationError(
+        'recovery_required',
+        'Core cannot read the state of the Sandbox that holds these files. An operator must repair it.',
         409
       );
     }
     if (code === 'slot_collection_active') {
+      const subject = blockingTurnId ? `Turn ${blockingTurnId}` : 'another run';
+      const capitalizedSubject = blockingTurnId ? `Turn ${blockingTurnId}` : 'Another run';
+      const message =
+        reason === 'fenced_answer_held'
+          ? `Core is still storing files that it received from ${subject}. Try again in a moment.`
+          : reason === 'sandbox_lost_or_stopping'
+            ? `The Host that holds these files cannot be reached yet, so files from ${subject} may still arrive. Accept after the Host is back or an administrator fences it.`
+            : `${capitalizedSubject} may still change or deliver files here. Accept after its files are collected; its changes will be in a newer review.`;
       throw new OperationError(
         'slot_collection_active',
-        blockingTurnId
-          ? `Cannot accept while Turn ${blockingTurnId} still has uncollected files on this work slot.`
-          : 'Cannot accept while file collection is still active on this work slot.',
+        message,
         409,
         blockingTurnId ? { details: { blockingTurnId } } : undefined
       );
     }
     throw new OperationError(
       'base_changed',
-      'Workspace snapshot accepted base changed during apply.',
+      "This place's accepted files changed after you opened this review. Open the current review.",
       409
     );
   }
