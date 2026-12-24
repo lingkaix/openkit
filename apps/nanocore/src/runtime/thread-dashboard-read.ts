@@ -103,6 +103,13 @@ function readDashboard(ctx: StorageReadContext, request: DashboardRequest): Stor
     threadId,
     shape,
     mayRead: (item) => mayReadThreadItem(history, caller, item),
+    canReadThread:
+      caller.kind === 'core'
+        ? () => true
+        : (otherThreadId) => {
+            const other = readThreadRow(tx, owner, otherThreadId)?.thread;
+            return other !== undefined && mayReadThreadRecord(other, caller);
+          },
     mayReadAudit: false,
     itemsOnTheirWay: { itemIds: [], asOf: new Date().toISOString() },
     placedItems: new Map(),

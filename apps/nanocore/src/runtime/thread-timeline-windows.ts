@@ -35,7 +35,7 @@ export interface TimelineReader extends HistoryReader {
   /** Whether the caller may see an Item. One that names another record can be hidden. */
   readonly mayRead: (item: Item) => boolean;
   /** Whether the caller may read another Thread in this Workspace (for shared-slot counts). */
-  readonly canReadThread?: ((threadId: string) => boolean) | undefined;
+  readonly canReadThread: (threadId: string) => boolean;
   readonly mayReadAudit: boolean;
   readonly itemsOnTheirWay: ItemsOnTheirWay;
   readonly shape: TimelineShape;

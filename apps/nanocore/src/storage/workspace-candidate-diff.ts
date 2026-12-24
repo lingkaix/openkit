@@ -1652,7 +1652,7 @@ export function computePreviouslyRefusedChanges(
     readonly acceptedBase: { readonly tree: string; readonly manifest: string };
   },
   currentFingerprints: ReadonlyMap<string, CandidatePathFingerprint>,
-  canReadThread?: (threadId: string) => boolean
+  canReadThread: (threadId: string) => boolean
 ): PreviouslyRefusedChanges {
   if (currentFingerprints.size === 0) return { paths: [], reviewIds: [] };
   const rows = tx.all<{
@@ -1699,8 +1699,7 @@ export function computePreviouslyRefusedChanges(
     } catch {
       earlierThreadId = null;
     }
-    const canNameReview =
-      !canReadThread || (earlierThreadId !== null && canReadThread(earlierThreadId));
+    const canNameReview = earlierThreadId !== null && canReadThread(earlierThreadId);
     const earlierFingerprints = parseWorkspaceCandidateDiff(row.candidate).pathFingerprints;
     for (const [path, currentFp] of currentFingerprints) {
       const earlierFp = earlierFingerprints.get(path);
@@ -1722,7 +1721,7 @@ export function readReviewProjectionMeta(
   workspaceId: string,
   changeSetId: string,
   reviewStatus: string,
-  canReadThread?: (threadId: string) => boolean
+  canReadThread: (threadId: string) => boolean
 ): ReviewProjectionMeta {
   const origin = readCollectionByChangeSetId(tx, workspaceId, changeSetId);
   if (!origin) return { superseded: false };
@@ -1765,7 +1764,7 @@ function computeTurnAttribution(
     readonly acceptedBase: { readonly tree: string; readonly manifest: string } | null;
     readonly fingerprints: ReadonlyMap<string, CandidatePathFingerprint>;
   },
-  canReadThread?: (threadId: string) => boolean
+  canReadThread: (threadId: string) => boolean
 ): {
   readonly turnAttribution: 'exact' | 'unavailable_prior_turn';
   readonly turnChangedPaths: TurnAttributedPath[];
@@ -1842,8 +1841,7 @@ function computeTurnAttribution(
       });
     }
   }
-  const canShowPriorReverted =
-    !canReadThread || (priorThreadId !== null && canReadThread(priorThreadId));
+  const canShowPriorReverted = priorThreadId !== null && canReadThread(priorThreadId);
   if (priorCandidateFingerprints && canShowPriorReverted) {
     for (const [path, prev] of priorCandidateFingerprints) {
       if (!current.fingerprints.has(path)) {
@@ -1867,7 +1865,7 @@ export function countTurnCollectedFilesInTx(
   workspaceId: string,
   threadId: string,
   turnId: string,
-  canReadThread?: (threadId: string) => boolean
+  canReadThread: (threadId: string) => boolean
 ): number {
   const row = tx.get<{
     readonly rowid: number;
@@ -1968,7 +1966,7 @@ export function readTurnWorkspaceChangesInDb(
   workspaceId: string,
   threadId: string,
   turnId: string,
-  canReadThread?: (threadId: string) => boolean
+  canReadThread: (threadId: string) => boolean
 ): StoredTurnWorkspaceChanges {
   const row = tx.get<{
     readonly rowid: number;
