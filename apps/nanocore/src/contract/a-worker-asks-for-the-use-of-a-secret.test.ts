@@ -2,13 +2,14 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   type Reply,
   startCore,
+  stopCores,
 } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -84,6 +85,7 @@ beforeAll(async () => {
   await core.stop();
 });
 
+afterEach(stopCores);
 afterAll(async () => {
   await disposeCores();
   await provider?.close();
@@ -174,6 +176,11 @@ function issue(core: Core, task: WorkerTask, approvalRequestId: string): Promise
   const { threadId, workspaceId } = task;
   const { session } = seed.team.administrator;
   return core.call('vault.grant-issue', { workspaceId, threadId, approvalRequestId }, session);
+}
+
+/** The refusal this change is meant to produce, so an unrelated failure cannot pass. */
+function refused(reply: Reply, status: number, code: string): void {
+  expect([reply.status, reply.body.code]).toEqual([status, code]);
 }
 
 it('gets one grant with the terms that an administrator approved, also after the Worker ended', async () => {
@@ -269,32 +276,43 @@ it.each([
     'the person of the Worker left the Workspace',
     () => forWorkspace(named.referenceId),
     removeMember,
+    [409, 'pending_request_already_decided'] as const,
+    [409, 'pending_request_already_decided'] as const,
   ],
   [
     'the secret was withdrawn',
     () => forWorkspace(named.referenceId),
     async (core: Core) => ok(await withdrawSecret(core, seed, named, 'vault.secret-revoke')),
+    [409, 'vault_reference_not_active'] as const,
+    [409, 'pending_request_not_approved'] as const,
   ],
   [
     'the tool server was changed',
     forToolServer,
     (core: Core) => bindToolServer(core, { allowedTools: ['echo', 'erase'] }),
+    [403, 'workspace_access_denied'] as const,
+    [409, 'pending_request_not_approved'] as const,
   ],
   [
     'the tool server was switched off',
     forToolServer,
     (core: Core) => bindToolServer(core, { enabled: false }),
+    [403, 'workspace_access_denied'] as const,
+    [409, 'pending_request_not_approved'] as const,
   ],
-])('gets no grant when, before the approval, %s', async (_what, terms, change) => {
-  const { core, host, task, worker, newGrants } = await openAsking();
-  const approvalRequestId = await asked(worker, terms());
-  accepted(await worker.finish());
-  await endOfTask(core, host, task, seed.team.member);
-  await change(core);
-  expect((await approve(core, task, approvalRequestId)).status).toBeGreaterThanOrEqual(400);
-  expect((await issue(core, task, approvalRequestId)).status).toBeGreaterThanOrEqual(400);
-  expect(await newGrants()).toEqual([]);
-});
+])(
+  'gets no grant when, before the approval, %s',
+  async (_what, terms, change, approval, issuing) => {
+    const { core, host, task, worker, newGrants } = await openAsking();
+    const approvalRequestId = await asked(worker, terms());
+    accepted(await worker.finish());
+    await endOfTask(core, host, task, seed.team.member);
+    await change(core);
+    refused(await approve(core, task, approvalRequestId), approval[0], approval[1]);
+    refused(await issue(core, task, approvalRequestId), issuing[0], issuing[1]);
+    expect(await newGrants()).toEqual([]);
+  }
+);
 
 it('gets no grant when the person of the Worker left between the approval and the grant', async () => {
   const { core, host, task, worker, newGrants } = await openAsking();
@@ -303,7 +321,7 @@ it('gets no grant when the person of the Worker left between the approval and th
   await endOfTask(core, host, task, seed.team.member);
   ok(await approve(core, task, approvalRequestId));
   await removeMember(core);
-  expect((await issue(core, task, approvalRequestId)).status).toBeGreaterThanOrEqual(400);
+  refused(await issue(core, task, approvalRequestId), 403, 'workspace_access_denied');
   expect(await newGrants()).toEqual([]);
 });
 
@@ -321,7 +339,7 @@ it('gets no grant when its Agent is not there any more', async () => {
   const list = async () =>
     ok(await next.call('vault.grant-list', { workspaceId }, administrator.session)).items.length;
   const before = await list();
-  expect((await approve(next, task, approvalRequestId)).status).toBe(403);
-  expect((await issue(next, task, approvalRequestId)).status).toBeGreaterThanOrEqual(400);
+  refused(await approve(next, task, approvalRequestId), 403, 'workspace_access_denied');
+  refused(await issue(next, task, approvalRequestId), 409, 'pending_request_not_approved');
   expect(await list()).toBe(before);
 });

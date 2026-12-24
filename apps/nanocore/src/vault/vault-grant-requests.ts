@@ -366,7 +366,9 @@ async function assertRequestSelectionOffMain(
     const { serverId, slot } = mcpSource;
     const supplied = environment.supply.mcpServers.find(({ id }) => id === serverId);
     const catalog = await readToolServersOffMain(dataRoot, workspaceId, CORE_CALLER);
-    if (!supplied || !catalog.servers.some(({ id }) => id === serverId)) throw denied();
+    const listed = catalog.servers.find(({ id }) => id === serverId);
+    // A disabled server is a refusal. Resolving it throws, and that throw is not a refusal.
+    if (!supplied || !listed?.enabled) throw denied();
     const current = resolveWorkspaceMcpServer({ catalog, serverId });
     if (
       !current.enabled ||
