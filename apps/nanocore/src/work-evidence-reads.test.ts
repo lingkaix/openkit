@@ -5,8 +5,8 @@ import { recordServerAuditEvent, recordWorkspaceAuditEvent } from './audit-event
 import { createAuditOperations } from './audit-operations.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
 import { openThread } from './runtime/thread-commands.js';
-import { workspaceHistory } from './runtime/work-history.js';
-import { createTurn } from './runtime/work-history-writes.js';
+import { getTurn, workspaceHistory } from './runtime/work-history.js';
+import { createTurn, endTurn } from './runtime/work-history-writes.js';
 import { CORE_CALLER } from './storage/storage-caller.js';
 import {
   createStorageFixture,
@@ -157,4 +157,21 @@ it('reads a Turn only through its own Thread', async () => {
     read(input, contextOf(MEMBER)),
   ])
     await expect(attempt).rejects.toMatchObject({ code: 'not_found' });
+});
+
+it('reads one state of a Turn that ends during the read', async () => {
+  const { dataRoot, workspaceId } = fixture;
+  const read = createTurnOperations(dataRoot, async () => {
+    const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+    await endTurn(history, turnId, {
+      outcome: 'failed',
+      error: { code: 'internal_error', message: 'Stopped.' },
+    });
+    const turn = await getTurn(history, turnId);
+    return { contextPackageDigest: null, prepared: { turn, preparation: { state: 'failed' } } };
+  })['turn.read'];
+  const input = { workspaceId, threadId: privateThread, turnId };
+  const turn = await read(input, contextOf(OWNER));
+  expect(turn).toMatchObject({ status: 'failed', preparation: { state: 'failed' } });
+  expect(turn.completedAt).not.toBeNull();
 });

@@ -21,6 +21,7 @@ import {
   isSealedTurnTerminal,
   RequestIdSchema,
   ThreadIdSchema,
+  type Turn,
   TurnIdSchema,
   UserIdSchema,
   WorkspaceIdSchema,
@@ -127,8 +128,11 @@ export interface PendingWorkerEnvironmentPreparation {
   readonly originalAuth: PreparationCredentialRef | null;
 }
 
-/** Raw observation returned by `history.worker-env.read-preparation`. */
-export type RawObservedWorkerEnvironmentPreparation =
+/**
+ * Raw observation returned by `history.worker-env.read-preparation`. `turn` is the Turn as the same
+ * transaction read it, so the two never contradict each other.
+ */
+export type RawObservedWorkerEnvironmentPreparation = { readonly turn: Turn } & (
   | {
       readonly state: 'pending';
       readonly resume: PendingWorkerEnvironmentPreparation;
@@ -144,7 +148,8 @@ export type RawObservedWorkerEnvironmentPreparation =
   | {
       readonly state: 'recovery-required';
       readonly authoredCandidate: WorkerEnvironmentCandidateRef;
-    };
+    }
+);
 
 const directorySchema = z.string().refine(isAbsolute);
 const sha256DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
@@ -1738,6 +1743,7 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         refuseWorkerEnv('not_found', 'read-preparation-owner', 'authorize');
       }
       requireAdminThread(ctx.tx, input.workspaceId, input.threadId, caller);
+      const turn = { ...turnRow.turn, items: [...source.items] } as Turn;
       const authoredRef = workerEnvCandidateRef(source.authoredArtifact);
       const resolvedId = workerEnvResolvedArtifactId(authoredRef);
       const hasResolvedArtifact = source.items.some(
@@ -1761,9 +1767,10 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
           authoredBodyJson,
         });
         if (!acceptance) {
-          return { state: 'recovery-required', authoredCandidate: authoredRef };
+          return { turn, state: 'recovery-required', authoredCandidate: authoredRef };
         }
         return {
+          turn,
           state: 'pending',
           resume: {
             workspaceId: input.workspaceId,
@@ -1799,13 +1806,13 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
             { workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot, caller },
             workerEnvCandidateRef(resolvedArtifact)
           );
-          return { state: 'resolved', requestId: source.requestId, pair };
+          return { turn, state: 'resolved', requestId: source.requestId, pair };
         }
       }
       if (turnRow.turn.status === 'failed' && turnRow.turn.error?.code !== 'recovery_required') {
-        return { state: 'failed' };
+        return { turn, state: 'failed' };
       }
-      return { state: 'recovery-required', authoredCandidate: authoredRef };
+      return { turn, state: 'recovery-required', authoredCandidate: authoredRef };
     },
   },
 

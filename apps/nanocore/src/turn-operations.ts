@@ -4,6 +4,7 @@ import type {
   OperationOutput,
   TURN_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
+import type { Turn } from '@openkit/protocol';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
 import { OperationError } from './operation-error.js';
@@ -15,7 +16,11 @@ import { projectProductTurn } from './turn-error-presentation.js';
 /** What Execution knows about a Turn that History does not store. */
 export interface TurnExecutionFacts {
   readonly contextPackageDigest: string | null;
-  readonly preparation?: OperationOutput<'turn.read'>['preparation'];
+  /** The Worker image that this Turn prepares, and the Turn itself, both from one storage read. */
+  readonly prepared?: {
+    readonly turn: Turn;
+    readonly preparation: NonNullable<OperationOutput<'turn.read'>['preparation']>;
+  };
   readonly resultStorage?: OperationOutput<'turn.read'>['resultStorage'];
 }
 
@@ -56,17 +61,19 @@ export function createTurnOperations(
   });
   return {
     'turn.read': async (input, context) => {
-      const turn = await foundRecord(getTurn(historyOf(input.workspaceId, context), input.turnId));
-      if (turn.threadId !== input.threadId)
+      const found = await foundRecord(getTurn(historyOf(input.workspaceId, context), input.turnId));
+      if (found.threadId !== input.threadId)
         throw new OperationError('not_found', `Turn not found: ${input.turnId}`, 404);
-      const { contextPackageDigest, preparation, resultStorage } = await readExecutionFacts(
+      const { contextPackageDigest, prepared, resultStorage } = await readExecutionFacts(
         input,
         context
       );
+      // The Turn can end after the first read. The one that belongs to the preparation is the answer.
+      const turn = prepared?.turn ?? found;
       return {
         ...projectProductTurn(turn),
         contextPackageDigest,
-        ...(preparation ? { preparation } : {}),
+        ...(prepared ? { preparation: prepared.preparation } : {}),
         ...(resultStorage && !turn.completedAt ? { resultStorage } : {}),
       };
     },

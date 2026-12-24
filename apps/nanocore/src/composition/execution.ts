@@ -902,7 +902,7 @@ export function createExecutionModule(
   };
 
   const readTurnFacts: ReadTurnExecutionFacts = async (input, context) => {
-    const [contextPackageDigest, preparation] = await Promise.all([
+    const [contextPackageDigest, prepared] = await Promise.all([
       readTakenContext(
         {
           ...workspaceHistory(dataRoot, input.workspaceId, context.caller),
@@ -924,7 +924,7 @@ export function createExecutionModule(
     const endedAt = turnRunner.turnExecution.endedAt(input.turnId);
     return {
       contextPackageDigest,
-      ...(preparation ? { preparation } : {}),
+      ...(prepared ? { prepared } : {}),
       ...(endedAt ? { resultStorage: { state: 'waiting' as const, endedAt } } : {}),
     };
   };

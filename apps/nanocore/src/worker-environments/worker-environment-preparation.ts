@@ -22,7 +22,7 @@ import {
   AuthoredAgentConfigSchema,
   AuthoredAgentRuntimeSchema,
 } from '@openkit/config-schema';
-import { compareCodeUnits } from '@openkit/protocol';
+import { compareCodeUnits, type Turn } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { HostImageObjectSpec, HostObjectStatus } from '@openkit/worker-protocol';
 import { type ParseError, parse } from 'jsonc-parser';
@@ -249,11 +249,13 @@ export interface WorkerEnvironmentPreparation {
     context: WorkerEnvironmentPreparationContext,
     request: Extract<PrepareWorkerEnvironmentRequest, { mode: 'prepare' }>
   ): Promise<WorkerEnvironmentAccepted>;
-  /** Read the exact preparation result in an authorized administration Turn. */
+  /** Read the exact preparation result in an authorized administration Turn, with that Turn as the same read saw it. */
   observe(
     context: WorkerEnvironmentPreparationContext,
     input: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string }
-  ): Promise<WorkerEnvironmentPreparationView | undefined>;
+  ): Promise<
+    { readonly turn: Turn; readonly preparation: WorkerEnvironmentPreparationView } | undefined
+  >;
   /** Recovers a previously accepted candidate without acquiring or building an image. */
   recover(
     context: WorkerEnvironmentPreparationContext,
@@ -752,25 +754,32 @@ export function createWorkerEnvironmentPreparation(
         throw error;
       }
       if (!observed) return undefined;
+      const { turn } = observed;
       if (observed.state === 'pending') {
         if (!continuations.has(input.turnId)) {
           continueInBackground(observed.resume, true);
         }
-        return { state: 'pending' };
+        return { turn, preparation: { state: 'pending' } };
       }
       if (observed.state === 'resolved') {
         const pair = parseStoredCandidatePair(observed.pair);
         return {
-          state: 'resolved',
-          result: buildPreparationResponse(observed.requestId, pair),
+          turn,
+          preparation: {
+            state: 'resolved',
+            result: buildPreparationResponse(observed.requestId, pair),
+          },
         };
       }
       if (observed.state === 'failed') {
-        return { state: 'failed' };
+        return { turn, preparation: { state: 'failed' } };
       }
       return {
-        state: 'recovery-required',
-        authoredCandidate: observed.authoredCandidate,
+        turn,
+        preparation: {
+          state: 'recovery-required',
+          authoredCandidate: observed.authoredCandidate,
+        },
       };
     },
 

@@ -30,7 +30,7 @@ import {
 } from '../runtime/nanohost-effect-identity.js';
 import { createNanoHostObjectExchange } from '../runtime/nanohost-object-exchange.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-runtime-target-records.js';
-import { listThreadTurns, workspaceHistory } from '../runtime/work-history.js';
+import { getTurn, listThreadTurns, workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
 import {
   createWorkerEnvironmentRuntimeEffects,
@@ -590,14 +590,27 @@ describe('Unit 3C Worker environment review2-n2-6713d7a9d repairs', () => {
         { actor, caller },
         { ...accepted, threadId: adminThreadId }
       );
-      if (view?.state === 'resolved') break;
+      // A preparation has a result exactly when its Turn, as the same answer shows it, is over.
+      expect(view?.turn.completedAt === null).toBe(view?.preparation.state === 'pending');
+      if (view?.preparation.state === 'resolved') break;
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     const finalView = await preparation.observe(
       { actor, caller },
       { ...accepted, threadId: adminThreadId }
     );
-    expect(finalView?.state).toBe('resolved');
+    expect(finalView).toMatchObject({
+      preparation: { state: 'resolved' },
+      turn: { id: accepted.turnId, status: 'completed' },
+    });
+    expect(finalView?.turn.items).toEqual(
+      (
+        await getTurn(
+          workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller),
+          accepted.turnId
+        )
+      ).items
+    );
     expect(admitCalls).toBe(1);
     expect(inspectImage).toHaveBeenCalledTimes(1);
 
