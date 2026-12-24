@@ -26,7 +26,6 @@ export function useCascadePreview(request: CascadePreviewRequest | null, enabled
       request?.threadId ?? '',
       request?.goalId ?? '',
       request?.cardId ?? '',
-      request?.turnId ?? '',
     ] as const,
     enabled: Boolean(enabled && canCall && request?.workspaceId),
     retry: false,

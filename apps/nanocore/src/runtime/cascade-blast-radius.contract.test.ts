@@ -3,8 +3,6 @@ import { randomUUID } from 'node:crypto';
 import { OPERATION_METADATA } from '@openkit/protocol/operations';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { permitsEntry } from '../auth/operation-authorizer.js';
-import type { AdmittedOperationContext } from '../operation-contract.js';
-import { OperationError } from '../operation-error-core.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { disposeCores, ok } from '../test-support/core-process.js';
 import { dispatchFor, openGoal, patient, planFirst } from '../test-support/goal-work.js';
@@ -19,7 +17,6 @@ import {
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
-import { assertCascadeConfirmation, computeCascadeConfirmationDigest } from './work-lineage.js';
 
 describe('entryClasses cascade caller & confirmation rules (B4 + A3)', () => {
   it('admits cascade confirmation only for signed-in humans and blocks model callers from workspace archive/delete', () => {
@@ -112,149 +109,6 @@ describe('entryClasses cascade caller & confirmation rules (B4 + A3)', () => {
       })
     ).toBe(true);
   });
-
-  it('fails closed when modelRole is missing, allows Coordinator goal.card.cancel on its own Goal, and refuses foreign Goals and other agents (A3 + SUP-CASCADE-AGENT-RULE-1224)', () => {
-    const runningAffected = {
-      goals: [],
-      cards: [{ cardId: 'card_1', goalId: 'goal_own', description: 'Run work', running: true }],
-      tasks: [
-        {
-          taskId: 'thr_task_1',
-          threadId: 'thr_task_1',
-          cardId: 'card_1',
-          name: 'Task 1',
-          running: true,
-        },
-      ],
-      threads: [{ threadId: 'thr_task_1', name: 'Task 1', status: 'active', running: true }],
-      turns: [
-        {
-          turnId: 'trn_1',
-          threadId: 'thr_task_1',
-          status: 'running',
-          agentId: 'worker_1',
-          running: true,
-        },
-      ],
-      workers: [
-        {
-          workerId: 'worker_1',
-          threadId: 'thr_task_1',
-          turnId: 'trn_1',
-          role: 'worker' as const,
-          running: true,
-        },
-      ],
-      pendingRequests: [],
-      totalAffectedCount: 5,
-      runningCount: 1,
-      hasRunningDescendants: true,
-    };
-    const digest = computeCascadeConfirmationDigest('goal.card.cancel', runningAffected);
-    const idleAffected = {
-      goals: [],
-      cards: [],
-      tasks: [],
-      threads: [],
-      turns: [],
-      workers: [],
-      pendingRequests: [],
-      totalAffectedCount: 0,
-      runningCount: 0,
-      hasRunningDescendants: false,
-    };
-    const idleDigest = computeCascadeConfirmationDigest('goal.card.cancel', idleAffected);
-
-    // Missing modelRole MUST fail closed (403), never falling back to context.kind/delivery to count as a person.
-    const missingRoleContext = {
-      kind: 'public',
-      delivery: 'human',
-      actor: { kind: 'session', userId: 'usr_1', roles: [] },
-      actorRef: { kind: 'user', id: 'usr_1' },
-      caller: { kind: 'user', userId: 'usr_1', isDeploymentAdministrator: false },
-      scope: { kind: 'workspace', workspaceId: 'ws_1' },
-    } as unknown as AdmittedOperationContext;
-
-    expect(() =>
-      assertCascadeConfirmation({
-        action: 'goal.card.cancel',
-        affected: runningAffected,
-        confirmationDigest: digest,
-        confirmCascadeDigest: digest,
-        context: missingRoleContext,
-        targetGoalId: 'goal_own',
-      })
-    ).toThrowError(expect.objectContaining({ status: 403 }));
-
-    expect(() =>
-      assertCascadeConfirmation({
-        action: 'goal.card.cancel',
-        affected: idleAffected,
-        confirmationDigest: idleDigest,
-        context: missingRoleContext,
-        targetGoalId: 'goal_own',
-      })
-    ).toThrowError(expect.objectContaining({ status: 403 }));
-
-    // Goal Coordinator stopping cards & running Tasks of its OWN Goal succeeds without confirmation.
-    const ownCoordinatorContext = {
-      kind: 'coordinator',
-      delivery: 'model',
-      modelRole: 'coordinator',
-      workspaceId: 'ws_1',
-      threadId: 'thr_goal_own',
-      goalId: 'goal_own',
-      turnId: 'trn_coord_1',
-      requestId: 'req_coord_1',
-      actor: { kind: 'local', userId: 'usr_1', roles: [] },
-      actorRef: { kind: 'user', id: 'usr_1' },
-      caller: { kind: 'user', userId: 'usr_1', isDeploymentAdministrator: false },
-      scope: { kind: 'workspace', workspaceId: 'ws_1' },
-    } as unknown as AdmittedOperationContext;
-
-    expect(() =>
-      assertCascadeConfirmation({
-        action: 'goal.card.cancel',
-        affected: runningAffected,
-        confirmationDigest: digest,
-        context: ownCoordinatorContext,
-        targetGoalId: 'goal_own',
-      })
-    ).not.toThrow();
-
-    // Coordinator targeting a FOREIGN Goal is refused with 409 cascade_confirmation_required.
-    let foreignError: unknown;
-    try {
-      assertCascadeConfirmation({
-        action: 'goal.card.cancel',
-        affected: runningAffected,
-        confirmationDigest: digest,
-        context: ownCoordinatorContext,
-        targetGoalId: 'goal_foreign',
-      });
-    } catch (error) {
-      foreignError = error;
-    }
-    expect(foreignError).toBeInstanceOf(OperationError);
-    expect(foreignError).toMatchObject({ status: 409, code: 'cascade_confirmation_required' });
-
-    // Personal Assistant / remote MCP (modelRole: 'other') is refused even with matching digest.
-    const assistantContext = {
-      ...missingRoleContext,
-      delivery: 'model',
-      modelRole: 'other',
-    } as unknown as AdmittedOperationContext;
-    expect(() =>
-      assertCascadeConfirmation({
-        action: 'goal.card.cancel',
-        affected: runningAffected,
-        confirmationDigest: digest,
-        confirmCascadeDigest: digest,
-        context: assistantContext,
-        targetGoalId: 'goal_own',
-      })
-    ).toThrowError(expect.objectContaining({ status: 409, code: 'cascade_confirmation_required' }));
-  });
 });
 
 describe('#978 Cascade blast-radius contract', () => {
@@ -324,7 +178,6 @@ describe('#978 Cascade blast-radius contract', () => {
       workspaceId,
       action: 'thread.archive',
       confirmationRequired: false,
-      agentBlockedByDefault: false,
       affected: {
         hasRunningDescendants: false,
         runningCount: 0,
@@ -338,19 +191,13 @@ describe('#978 Cascade blast-radius contract', () => {
       },
     });
 
-    // Turn interrupt preview names the running Turn, Worker, and pending request.
-    // Because an open pending request would be closed too, confirmationRequired is true (N4).
-    const turnPreview = ok(
-      await core.call(
-        'work.cascade-preview',
-        { workspaceId, action: 'turn.interrupt', threadId: task.threadId, turnId: task.turnId },
-        owner.session
-      )
+    // Stop (turn.interrupt) ends only its own Turn and has no cascade preview action.
+    const stopPreviewRefused = await core.call(
+      'work.cascade-preview',
+      { workspaceId, action: 'turn.interrupt', threadId: task.threadId, turnId: task.turnId },
+      owner.session
     );
-    expect(turnPreview.confirmationRequired).toBe(true);
-    expect(turnPreview.affected.turns).toHaveLength(1);
-    expect(turnPreview.affected.workers).toHaveLength(1);
-    expect(turnPreview.affected.pendingRequests).toHaveLength(1);
+    expect(stopPreviewRefused.status).toBe(400);
 
     // Workspace archive preview includes the running work and NEVER leaks member's private thread.
     // Because member's private thread is idle (no stopping Turn, Worker, Task, card, Goal, or
@@ -858,11 +705,11 @@ describe('#978 Cascade blast-radius contract', () => {
     }
   }, 120_000);
 
-  it('enforces stale-digest refusal in-tx for workspace.archive (A4) and goal.cancel (N3), keeps non-cascading Stop confirmation-free (N4), and hides private running work while counting only visible items (A5)', async () => {
+  it('enforces stale-digest refusal in-tx for workspace.archive (A4) and goal.cancel (N3), and hides private running work while counting only visible items (A5)', async () => {
     const { core, host } = await openWorkers(seed);
     const { workspaceId, owner, member } = seed.team;
 
-    // 1. Non-cascading turn.interrupt (running Turn with NO pending requests) sets confirmationRequired: false (N4).
+    // 1. Start a visible running Worker Turn and capture the Workspace archive digest while ONLY it runs.
     let releaseFirst: (() => void) | null = null;
     const holdFirst = new Promise<void>((resolve) => {
       releaseFirst = resolve;
@@ -874,22 +721,6 @@ describe('#978 Cascade blast-radius contract', () => {
     };
     const plainTask = await startTask(core, workspaceId, owner);
     await workerTurn(host, plainTask);
-
-    const plainStopPreview = ok(
-      await core.call(
-        'work.cascade-preview',
-        {
-          workspaceId,
-          action: 'turn.interrupt',
-          threadId: plainTask.threadId,
-          turnId: plainTask.turnId,
-        },
-        owner.session
-      )
-    );
-    expect(plainStopPreview.confirmationRequired).toBe(false);
-    expect(plainStopPreview.affected.turns).toHaveLength(1);
-    expect(plainStopPreview.affected.pendingRequests).toEqual([]);
 
     // Capture the Workspace archive digest while ONLY `plainTask` is running.
     const wsPreviewBefore = ok(

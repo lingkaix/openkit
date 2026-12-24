@@ -1,12 +1,11 @@
 import { ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
-/** Cascading stop, cancel, archive, or delete operations whose blast radius can be previewed. */
+/** Cascading cancel, archive, or delete operations whose blast radius can be previewed. */
 export const CascadeActionSchema = z.enum([
   'goal.cancel',
   'goal.card.cancel',
   'thread.archive',
-  'turn.interrupt',
   'workspace.archive',
   'workspace.delete',
 ]);
@@ -110,7 +109,6 @@ export const CascadePreviewRequestSchema = z
     threadId: ThreadIdSchema.optional(),
     goalId: z.string().min(1).max(160).optional(),
     cardId: z.string().min(1).max(160).optional(),
-    turnId: TurnIdSchema.optional(),
   })
   .strict();
 
@@ -125,7 +123,6 @@ export const CascadePreviewResponseSchema = z
     affected: CascadeAffectedSummarySchema,
     confirmationRequired: z.boolean(),
     confirmationDigest: CascadeConfirmationDigestSchema,
-    agentBlockedByDefault: z.boolean(),
   })
   .strict();
 

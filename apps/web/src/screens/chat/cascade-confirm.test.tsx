@@ -20,7 +20,6 @@ const RUNNING_PREVIEW: CascadePreviewResponse = {
   action: 'goal.cancel',
   confirmationRequired: true,
   confirmationDigest: RUNNING_DIGEST,
-  agentBlockedByDefault: true,
   affected: {
     goals: [
       {
@@ -119,7 +118,6 @@ describe('CascadeImpactList (#978)', () => {
             ...RUNNING_PREVIEW,
             action: 'workspace.delete',
             confirmationRequired: true,
-            agentBlockedByDefault: false,
             affected: {
               goals: [],
               cards: [],
@@ -324,7 +322,6 @@ describe('CascadeImpactList (#978)', () => {
             action: 'workspace.archive',
             confirmationRequired: true,
             confirmationDigest: RUNNING_DIGEST,
-            agentBlockedByDefault: true,
             affected: {
               goals: [],
               cards: [],
@@ -352,48 +349,14 @@ describe('CascadeImpactList (#978)', () => {
     expect(screen.queryByText(/0 running/i)).not.toBeInTheDocument();
   });
 
-  it('stops a non-cascading Turn immediately with no confirmation modal (N4)', async () => {
+  it('stops a running Turn immediately with no cascade preview call and no modal', async () => {
     const { ThreadScreen } = await import('./ThreadScreen');
     const turnInterrupt = vi.fn().mockResolvedValue({
       id: TURN_ID,
       threadId: THREAD_ID,
       status: 'interrupted',
     });
-    const cascadePreview = vi.fn().mockResolvedValue({
-      workspaceId: WORKSPACE_ID,
-      action: 'turn.interrupt',
-      confirmationRequired: false,
-      confirmationDigest: RUNNING_DIGEST,
-      agentBlockedByDefault: true,
-      affected: {
-        goals: [],
-        cards: [],
-        tasks: [],
-        threads: [],
-        turns: [
-          {
-            turnId: TURN_ID,
-            threadId: THREAD_ID,
-            status: 'running',
-            agentId: 'codex-default',
-            running: true,
-          },
-        ],
-        workers: [
-          {
-            workerId: 'codex-default',
-            threadId: THREAD_ID,
-            turnId: TURN_ID,
-            role: 'worker',
-            running: true,
-          },
-        ],
-        pendingRequests: [],
-        totalAffectedCount: 2,
-        runningCount: 1,
-        hasRunningDescendants: true,
-      },
-    });
+    const cascadePreview = vi.fn();
     const client = {
       core: {
         health: vi.fn().mockResolvedValue({ status: 'ok' }),
@@ -488,7 +451,6 @@ describe('CascadeImpactList (#978)', () => {
 
     const user = userEvent.setup();
     const stopButton = await screen.findByRole('button', { name: 'Stop run' });
-    await waitFor(() => expect(cascadePreview).toHaveBeenCalled());
     await user.click(stopButton);
 
     await waitFor(() => {
@@ -500,6 +462,7 @@ describe('CascadeImpactList (#978)', () => {
         })
       );
     });
+    expect(cascadePreview).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 });

@@ -300,7 +300,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const interrupt = useInterruptTurn();
   const supportsCascadePreview = hasCascadePreviewSupport(client);
   const [archiveConfirmOpen, setArchiveConfirmOpen] = useState(false);
-  const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
   const renameState = useMutationState({
     filters: { exact: true, mutationKey: chatKeys.renameMutation },
     select: (mutation) => ({
@@ -387,12 +386,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const archivePreview = useCascadePreview(
     workspaceId ? { workspaceId, action: 'thread.archive', threadId } : null,
     archiveConfirmOpen
-  );
-  const stopPreview = useCascadePreview(
-    workspaceId && activeTurn
-      ? { workspaceId, action: 'turn.interrupt', threadId, turnId: activeTurn.id }
-      : null,
-    Boolean(activeTurn && workspaceId)
   );
   const failedTurn = latestTurn?.status === 'failed' ? latestTurn : undefined;
   const failedTurnMessage =
@@ -585,10 +578,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                       interruptState?.status === 'pending' ? 'stop-wait' : 'stop-consequence'
                     }
                     onPress={() => {
-                      if (supportsCascadePreview && stopPreview.data?.confirmationRequired) {
-                        setStopConfirmOpen(true);
-                        return;
-                      }
                       interrupt.mutate({
                         workspaceId: workspaceId ?? '',
                         threadId,
@@ -942,13 +931,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                             engaged: Boolean(activeTurn),
                             onStop: () => {
                               if (!activeTurn) return;
-                              if (
-                                supportsCascadePreview &&
-                                stopPreview.data?.confirmationRequired
-                              ) {
-                                setStopConfirmOpen(true);
-                                return;
-                              }
                               interrupt.mutate({
                                 workspaceId: workspaceId ?? '',
                                 threadId,
@@ -967,70 +949,36 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
         <div ref={panelHost} className="contents" />
       </div>
       {supportsCascadePreview ? (
-        <>
-          <Modal isOpen={archiveConfirmOpen} onOpenChange={setArchiveConfirmOpen}>
-            <Dialog title="Archive thread">
-              <p>Archive this conversation? Waiting requests in it will close.</p>
-              <CascadeImpactList
-                action="thread.archive"
-                preview={archivePreview.data}
-                isLoading={archivePreview.isLoading}
-                isError={archivePreview.isError}
-                onRetry={() => void archivePreview.refetch()}
-              />
-              <DialogFooter>
-                <Button slot="close" variant="secondary">
-                  Keep open
-                </Button>
-                <Button
-                  variant="negative"
-                  isDisabled={!workspaceId || archiveState?.status === 'pending'}
-                  onPress={() => {
-                    archive.mutate({
-                      workspaceId: workspaceId ?? '',
-                      threadId,
-                    });
-                    setArchiveConfirmOpen(false);
-                  }}
-                >
-                  Confirm archive
-                </Button>
-              </DialogFooter>
-            </Dialog>
-          </Modal>
-          <Modal isOpen={stopConfirmOpen} onOpenChange={setStopConfirmOpen}>
-            <Dialog title="Stop run">
-              <p>{timelineCopy.stopConsequence}</p>
-              <CascadeImpactList
-                action="turn.interrupt"
-                preview={stopPreview.data}
-                isLoading={stopPreview.isLoading}
-                isError={stopPreview.isError}
-                onRetry={() => void stopPreview.refetch()}
-              />
-              <DialogFooter>
-                <Button slot="close" variant="secondary">
-                  Keep running
-                </Button>
-                <Button
-                  variant="negative"
-                  isDisabled={!workspaceId || !activeTurn || interruptState?.status === 'pending'}
-                  onPress={() => {
-                    if (!activeTurn) return;
-                    interrupt.mutate({
-                      workspaceId: workspaceId ?? '',
-                      threadId,
-                      turnId: activeTurn.id,
-                    });
-                    setStopConfirmOpen(false);
-                  }}
-                >
-                  Confirm stop
-                </Button>
-              </DialogFooter>
-            </Dialog>
-          </Modal>
-        </>
+        <Modal isOpen={archiveConfirmOpen} onOpenChange={setArchiveConfirmOpen}>
+          <Dialog title="Archive thread">
+            <p>Archive this conversation? Waiting requests in it will close.</p>
+            <CascadeImpactList
+              action="thread.archive"
+              preview={archivePreview.data}
+              isLoading={archivePreview.isLoading}
+              isError={archivePreview.isError}
+              onRetry={() => void archivePreview.refetch()}
+            />
+            <DialogFooter>
+              <Button slot="close" variant="secondary">
+                Keep open
+              </Button>
+              <Button
+                variant="negative"
+                isDisabled={!workspaceId || archiveState?.status === 'pending'}
+                onPress={() => {
+                  archive.mutate({
+                    workspaceId: workspaceId ?? '',
+                    threadId,
+                  });
+                  setArchiveConfirmOpen(false);
+                }}
+              >
+                Confirm archive
+              </Button>
+            </DialogFooter>
+          </Dialog>
+        </Modal>
       ) : null}
     </>
   );

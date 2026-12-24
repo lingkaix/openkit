@@ -13,8 +13,6 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import type { AdmittedOperationContext } from '../operation-contract.js';
-import { OperationError } from '../operation-error-core.js';
 import { ContentBodySchema, readInlineContentBody } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -45,7 +43,7 @@ import { endGoalRequestsEffects } from './goal-decisions.js';
 import { visibleGoal } from './goal-owner.js';
 import { stopCardEffects, stopGoalEffects } from './goal-stop.js';
 import { listThreadRows, readThreadRow, readTurnRow, type ThreadRow } from './history-records.js';
-import { cancelTurnEffects, isEndedTurn } from './history-turns.js';
+import { isEndedTurn } from './history-turns.js';
 import { readThreadArchiveCloseout } from './thread-command-operations.js';
 import { archiveWorkEffects } from './workspace-drain.js';
 
@@ -53,7 +51,6 @@ const LocalCascadeActionSchema = z.enum([
   'goal.cancel',
   'goal.card.cancel',
   'thread.archive',
-  'turn.interrupt',
   'workspace.archive',
   'workspace.delete',
 ]);
@@ -65,7 +62,6 @@ const LocalCascadePreviewRequestSchema = z
     threadId: ThreadIdSchema.optional(),
     goalId: z.string().min(1).max(160).optional(),
     cardId: z.string().min(1).max(160).optional(),
-    turnId: TurnIdSchema.optional(),
   })
   .strict();
 
@@ -158,7 +154,6 @@ const LocalCascadePreviewResponseSchema = z
     affected: LocalCascadeAffectedSummarySchema,
     confirmationRequired: z.boolean(),
     confirmationDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    agentBlockedByDefault: z.boolean(),
   })
   .strict();
 
@@ -207,7 +202,6 @@ export interface UnfilteredCascadePlan {
   readonly cardGoalThreadById: ReadonlyMap<string, string>;
   readonly confirmationRequired: boolean;
   readonly confirmationDigest: string;
-  readonly agentBlockedByDefault: boolean;
 }
 
 function findGoalUnfiltered(
@@ -237,7 +231,6 @@ function findGoalUnfiltered(
  * - `goal.cancel`: `endGoalRequestsEffects` + `stopGoalEffects`
  * - `goal.card.cancel`: `stopCardEffects`
  * - `thread.archive`: `readThreadArchiveCloseout` (pending requests closed by `planCloseout` only)
- * - `turn.interrupt`: `cancelTurnEffects` (no confirmation unless interrupting cascades beyond the Turn)
  * - `workspace.archive` / `workspace.delete`: `archiveWorkEffects`
  */
 export function planUnfilteredCascadeInTx(
@@ -469,17 +462,6 @@ export function planUnfilteredCascadeInTx(
       }
       break;
     }
-    case 'turn.interrupt': {
-      if (input.threadId && input.turnId) {
-        const turnRow = readTurnRow(tx, owner, input.turnId);
-        if (turnRow && turnRow.turn.threadId === input.threadId && !isEndedTurn(turnRow.state)) {
-          collectEffects(cancelTurnEffects(reader, input.turnId, 'interrupted'), {
-            includeThreads: false,
-          });
-        }
-      }
-      break;
-    }
     case 'workspace.archive':
     case 'workspace.delete': {
       const includeArchived = input.action === 'workspace.delete';
@@ -566,14 +548,6 @@ export function planUnfilteredCascadeInTx(
       ? true
       : input.action === 'thread.archive'
         ? false
-        : input.action === 'turn.interrupt'
-          ? pendingRequests.length > 0 || tasks.length > 0 || goals.length > 0
-          : hasRunningDescendants;
-  const agentBlockedByDefault =
-    input.action === 'workspace.archive' || input.action === 'workspace.delete'
-      ? true
-      : input.action === 'thread.archive'
-        ? false
         : hasRunningDescendants;
 
   return {
@@ -582,7 +556,6 @@ export function planUnfilteredCascadeInTx(
     cardGoalThreadById,
     confirmationRequired,
     confirmationDigest,
-    agentBlockedByDefault,
   };
 }
 
@@ -690,7 +663,6 @@ export function projectCascadeForCaller(
     affected,
     confirmationRequired: plan.confirmationRequired,
     confirmationDigest: plan.confirmationDigest,
-    agentBlockedByDefault: plan.agentBlockedByDefault,
   };
 }
 
@@ -718,7 +690,6 @@ export function planAndProjectCascadeInTx(
         affected: empty,
         confirmationRequired: false,
         confirmationDigest: computeCascadeConfirmationDigest(input.action, empty),
-        agentBlockedByDefault: false,
       };
     }
   } else if (input.action === 'thread.archive') {
@@ -727,29 +698,10 @@ export function planAndProjectCascadeInTx(
     if (!root || !mayReadThreadRecord(root.thread, caller)) {
       throw new StorageOperationRefusalError('not_found');
     }
-  } else if (input.action === 'turn.interrupt') {
-    if (!input.threadId || !input.turnId) throw new StorageOperationRefusalError('not_found');
-    const thread = readThreadRow(tx, owner, input.threadId);
-    if (!thread || !mayReadThreadRecord(thread.thread, caller)) {
-      throw new StorageOperationRefusalError('not_found');
-    }
-    const turnRow = readTurnRow(tx, owner, input.turnId);
-    if (!turnRow || turnRow.turn.threadId !== input.threadId) {
-      throw new StorageOperationRefusalError('not_found');
-    }
   }
 
   const plan = planUnfilteredCascadeInTx(tx, input);
   return projectCascadeForCaller(tx, input.workspaceId, plan, caller);
-}
-
-/** Compatibility helper returning the projected `affected` summary from the single planner. */
-export function readCascadeAffectedInTx(
-  tx: StorageReadTx,
-  input: CascadePreviewRequest,
-  caller: StorageCaller
-): CascadeAffectedSummary {
-  return planAndProjectCascadeInTx(tx, input, caller).affected;
 }
 
 const TurnOutcomeNotificationLocalSchema = z
@@ -1119,75 +1071,4 @@ export function formatCascadeConfirmationRefusal(input: {
     message,
     details: { action, affected, confirmationDigest },
   };
-}
-
-export function buildCascadeConfirmationError(input: {
-  readonly action: 'goal.cancel' | 'goal.card.cancel' | 'workspace.archive';
-  readonly affected: CascadeAffectedSummary;
-  readonly confirmationDigest: string;
-  readonly isModelCaller: boolean;
-  readonly cause?: unknown;
-}): OperationError {
-  const { message, details } = formatCascadeConfirmationRefusal(input);
-  return new OperationError('cascade_confirmation_required', message, 409, {
-    details,
-    ...(input.cause !== undefined ? { cause: input.cause } : {}),
-  });
-}
-
-/**
- * Enforces the #978 running-work confirmation rule using the single admission owner (`modelRole`
- * from `modelRoleOf` and `human` in `entryClasses`):
- * - Goal Coordinator cancelling cards/Tasks of its own Goal proceeds without confirmation.
- * - Every other model caller is refused when running work would be stopped, directing the person to OpenKit Web.
- * - Non-model callers (session/local confirmed by `entryClasses` `human`; Tokens cannot supply a digest)
- *   must match the live `confirmationDigest` when running work would be stopped.
- */
-export function assertCascadeConfirmation(input: {
-  readonly action: 'goal.cancel' | 'goal.card.cancel' | 'workspace.archive';
-  readonly affected: CascadeAffectedSummary;
-  readonly confirmationDigest: string;
-  readonly confirmCascadeDigest?: string | undefined;
-  readonly context: AdmittedOperationContext;
-  readonly targetGoalId?: string | undefined;
-}): void {
-  const { action, affected, confirmationDigest, confirmCascadeDigest, context, targetGoalId } =
-    input;
-  const modelRole = context.modelRole;
-  if (modelRole === undefined) {
-    throw new OperationError(
-      'forbidden',
-      'Missing admission modelRole; cannot verify cascade caller authority.',
-      403
-    );
-  }
-  if (!affected.hasRunningDescendants) return;
-
-  if (
-    action === 'goal.card.cancel' &&
-    modelRole === 'coordinator' &&
-    context.kind === 'coordinator' &&
-    targetGoalId !== undefined &&
-    context.goalId === targetGoalId
-  ) {
-    return;
-  }
-
-  if (modelRole !== null) {
-    throw buildCascadeConfirmationError({
-      action,
-      affected,
-      confirmationDigest,
-      isModelCaller: true,
-    });
-  }
-
-  if (confirmCascadeDigest !== confirmationDigest) {
-    throw buildCascadeConfirmationError({
-      action,
-      affected,
-      confirmationDigest,
-      isModelCaller: false,
-    });
-  }
 }
