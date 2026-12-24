@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
-import { createHash } from 'node:crypto';
 import { compareCodeUnits, deriveEntityId, readRetainedV1 } from '@openkit/protocol';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   StagedWorkspaceReviewSchema,
   type WorkspaceChangedPath,
@@ -36,10 +36,7 @@ const MODE_DELTA_HEADER = Buffer.from('openkit-full-mode-delta\n');
 const TEXT_PATCH_BYTE_LIMIT = 1024 * 1024;
 
 function deterministicId(prefix: string, parts: readonly string[]): string {
-  const hash = createHash('sha256')
-    .update(JSON.stringify([prefix, ...parts]))
-    .digest('hex');
-  return `${prefix}_${hash.slice(0, 24)}`;
+  return `${prefix}_${sha256CanonicalJson([prefix, ...parts]).slice(0, 24)}`;
 }
 
 export interface ParsedCandidateDiff {
@@ -346,7 +343,7 @@ export function parseWorkspaceCandidateDiff(candidate: Buffer): ParsedCandidateD
 }
 
 function buildPatchPayload(patchBytes: Buffer): WorkspaceSyncReviewPatchPayload {
-  const digest = `sha256:${createHash('sha256').update(patchBytes).digest('hex')}`;
+  const digest = `sha256:${sha256Hex(patchBytes)}`;
   if (isUtf8(patchBytes)) {
     return WorkspaceSyncReviewPatchPayloadSchema.parse({
       mediaType: 'text/x-diff',
@@ -495,7 +492,7 @@ export function stageCapturedCandidateInDb(
       : null,
     bundle: {
       ref: `collection://${identity.collectionId}`,
-      digest: `sha256:${createHash('sha256').update(candidate).digest('hex')}`,
+      digest: `sha256:${sha256Hex(candidate)}`,
       bytes: candidate.length,
     },
     artifactIds: isGit ? [] : [artifactId],

@@ -632,14 +632,14 @@ function RunEntryBody({
         >
           {timelineCopy.inspectRun}
         </ActionButton>
-        {factsScope && entry.stats.filesChanged > 0 ? (
+        {factsScope && entry.stats.fileCount > 0 ? (
           <ActionButton
             isQuiet
             size="sm"
             aria-expanded={changesOpen}
             onPress={() => setChangesOpen((open) => !open)}
           >
-            {fillCopy(timelineCopy.filesChanged, { count: entry.stats.filesChanged })}
+            {fillCopy(timelineCopy.filesChanged, { count: entry.stats.fileCount })}
           </ActionButton>
         ) : null}
       </div>
