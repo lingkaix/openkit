@@ -105,7 +105,6 @@ it('goes on as before with a Turn from before the list', async () => {
   const all = { items: [{ text: QUESTION }, { text: ANSWER }] };
   expect(next.results).toMatchObject([all, all]);
   expect((await items()).map(({ type }) => type)).not.toContain('status');
-  await core.stop();
 });
 
 it('goes on, and says it, when a Turn lost its list', async () => {
@@ -124,5 +123,4 @@ it('goes on, and says it, when a Turn lost its list', async () => {
   const report = ok(await core.call('workspace.backup-capture', input, administrator.session));
   const path = `threads/${threadId}/turns/${turnId}/retrieval-traces`;
   expect(report.capture.coverage.lostWorkerFiles).toEqual([{ turnId, path, state: 'missing' }]);
-  await core.stop();
 });
