@@ -737,6 +737,7 @@ test('one catalog covers the checked App API and public Core projection', async 
     'app-api:knowledge.package.import',
     'core-projection:meta',
     'core-projection:subscribeTurnEvents',
+    'core-projection:subscribeWorkspaceTurnOutcomes',
   ]);
   assert.equal(new Set(operationCatalog.map((entry) => entry.id)).size, operationCatalog.length);
   assert.ok(!operationCatalog.some((entry) => entry.id === 'knowledge.claim-promote'));
