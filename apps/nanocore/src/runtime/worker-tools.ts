@@ -53,6 +53,7 @@ import {
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
 import { evaluateGoalTaskAccess } from '../policy/workspace-access.js';
+import { requireRouteOn } from '../route-exposure.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -220,6 +221,7 @@ export function createWorkerTools(
     environment: AgentEnvironmentPackage,
     operation: ToolOperation = 'tool.use'
   ): Promise<PolicyWorker> {
+    await requireRouteOn(admission, 'POST /capabilities/mcp/:serverId');
     const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
     const record = await ports.readWorkerAdmission({
       workspaceId,
@@ -252,6 +254,7 @@ export function createWorkerTools(
     userId: string,
     operation: ToolOperation = 'tool.use'
   ): Promise<PolicyWorker> {
+    await requireRouteOn(admission, 'POST /capabilities/mcp/:serverId');
     const { workspaceId } = environment.scope;
     return callingWorker(environment, userId, (options) =>
       withWorkerWorkspaceMembership(

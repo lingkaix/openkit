@@ -1981,7 +1981,7 @@ function gatewayProviderFailureMessage(code: string): string {
  */
 export function registerWorkerInferenceRoutes({
   app,
-  exposureAvailable,
+  isOn,
   providerCredentialConfigured,
   coreDb,
   llmGatewayDispatcher,
@@ -2016,15 +2016,16 @@ export function registerWorkerInferenceRoutes({
   readonly runtimeConfig: () => RuntimeConfigSnapshot;
   /** Worker token and durable lease authority. */
   readonly workerControlGateway: WorkerControlGateway;
-  readonly exposureAvailable?: () => boolean;
+  /** Whether the administrators leave this group of entries on. */
+  readonly isOn: () => Promise<boolean>;
   /** Existing native stop owner; missing coverage blocks Worker inference before Provider access. */
   readonly onRawOutputStop?: (
     scope: { workspaceId: string; threadId: string; turnId: string },
     reason: 'budget_exhausted' | 'error'
   ) => Promise<void>;
 }): void {
-  const assertExposureAvailable = () => {
-    if (exposureAvailable && !exposureAvailable())
+  const assertExposureAvailable = async () => {
+    if (!(await isOn()))
       throw new WorkerInferenceRouteError(
         'worker_inference_unavailable',
         'Worker inference resource is unavailable.',
@@ -2069,7 +2070,7 @@ export function registerWorkerInferenceRoutes({
       const environmentPackage = await authenticate();
       c.req.raw.signal.throwIfAborted();
 
-      assertExposureAvailable();
+      await assertExposureAvailable();
       rejectWorkerInferenceAuthorityHeaders(c.req.raw.headers);
       const json = await parseWorkerInferenceJsonRequest(c.req.raw);
       const input =
@@ -2158,7 +2159,7 @@ export function registerWorkerInferenceRoutes({
             503
           );
         }
-        assertExposureAvailable();
+        await assertExposureAvailable();
       };
       await assertAuthority();
       let admittedRoute: LogicalModelSupply | null = null;
@@ -3420,7 +3421,7 @@ export async function dispatchLogicalModel<T>(input: {
  */
 export function registerLlmGatewayRoutes({
   app,
-  exposureAvailable,
+  isOn,
   providerCredentialConfigured,
   coreDb,
   serverWork,
@@ -3432,8 +3433,8 @@ export function registerLlmGatewayRoutes({
   readonly app: Hono<{ Variables: AuthVariables }>;
   readonly coreDb?: AuthorityDataRoot;
   readonly serverWork?: ServerWorkCommandBinding;
-  /** Fresh shared resource restriction; this does not replace the Gateway's caller authority. */
-  readonly exposureAvailable?: () => boolean;
+  /** Whether the administrators leave this group of entries on. */
+  readonly isOn: () => Promise<boolean>;
   readonly llmGatewayDispatcher: LLMGatewayProviderDispatcher;
   readonly providerSubscriptionAccountManager?: ProviderSubscriptionAccountManager;
   /** Live API-key presence without Vault material resolution. */
@@ -3442,12 +3443,12 @@ export function registerLlmGatewayRoutes({
   readonly runtimeConfig: () => RuntimeConfigSnapshot;
 }): void {
   /**
-   * Checks whether the Gateway is enabled by runtime config.
+   * Checks whether the runtime config and the administrators leave the Gateway on.
    *
    * @returns True when Gateway routes are enabled.
    */
-  function isGatewayEnabled(): boolean {
-    return runtimeConfig().gatewayConfig.enabled && (exposureAvailable?.() ?? true);
+  async function isGatewayEnabled(): Promise<boolean> {
+    return runtimeConfig().gatewayConfig.enabled && (await isOn());
   }
 
   /** Remote Gateway calls are new execution even when no Workspace metadata is supplied. */
@@ -3469,7 +3470,7 @@ export function registerLlmGatewayRoutes({
   ): Promise<void> {
     assertAgentWorkAvailable();
     if (
-      !isGatewayEnabled() ||
+      !(await isGatewayEnabled()) ||
       (await publicGatewayAuthorityDenied({
         actor,
         requestActor: context.get('actor'),
@@ -3542,7 +3543,7 @@ export function registerLlmGatewayRoutes({
   }
 
   app.get('/v1/models', async (c) => {
-    if (!isGatewayEnabled()) {
+    if (!(await isGatewayEnabled())) {
       return c.json(
         {
           error: {
@@ -3616,7 +3617,7 @@ export function registerLlmGatewayRoutes({
         );
       }
 
-      if (!isGatewayEnabled()) {
+      if (!(await isGatewayEnabled())) {
         const metadata = (input as { metadata?: unknown }).metadata;
         const producer = coreDb && !readPublicLlmGatewayLineage(metadata) ? serverWork : undefined;
         return await withServerGatewayResponseProducer(producer, async () => {
@@ -3864,7 +3865,7 @@ export function registerLlmGatewayRoutes({
         );
       }
 
-      if (!isGatewayEnabled()) {
+      if (!(await isGatewayEnabled())) {
         const metadata = (input as { metadata?: unknown }).metadata;
         const producer = coreDb && !readPublicLlmGatewayLineage(metadata) ? serverWork : undefined;
         return await withServerGatewayResponseProducer(producer, async () => {

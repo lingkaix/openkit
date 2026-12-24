@@ -5,6 +5,7 @@ import { registerDiscordInteractionRoutes } from '../discord-interaction-routes.
 import { createDelivery } from '../notifications/delivery.js';
 import { OperationError } from '../operation-error.js';
 import { resolveEnvSecretRef } from '../providers/registry.js';
+import { requireRouteOn } from '../route-exposure.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -47,6 +48,8 @@ export function createChannelsModule(services: CoreServices): CoreModule {
           return active().config;
         },
         services: () => ({ discord: active().discord, recoverAttention: delivery.wake }),
+        requireOn: () =>
+          requireRouteOn(services.admission, 'POST /api/channels/discord/interactions'),
       }),
     operations: {
       'notification.list': (input, { caller }) => delivery.list(input, caller),

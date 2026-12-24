@@ -116,6 +116,35 @@ async function rule(core: Core, effect: 'require_approval' | 'prohibit'): Promis
     },
     lifetime: { anchor },
   };
+  await writePolicy(core, statement);
+}
+
+/** An administrator turns off everything that Workers reach through the Tools of Core. */
+function turnWorkerToolsOff(core: Core): Promise<void> {
+  const { administrator } = seed.team;
+  const server = { owner: { kind: 'server' }, kind: 'server', id: 'server' };
+  const group = { owner: server.owner, kind: 'route-group-switch', id: 'worker-mcp' };
+  return writePolicy(core, {
+    id: 'worker-tools-off',
+    kind: 'permission',
+    state: 'active',
+    effect: 'prohibit',
+    grant: { kind: 'ordinary' },
+    author: { kind: 'human', id: administrator.userId },
+    authority: { kind: 'human', userId: administrator.userId },
+    authoredAt: '2026-12-22T00:00:00.000Z',
+    scope: {
+      subjects: [{ kind: 'human', id: administrator.userId }],
+      actions: ['workspace.configure'],
+      resources: [{ kind: 'container', container: group }],
+    },
+    lifetime: { anchor: server },
+  });
+}
+
+/** Adds one statement to the Policy of a running server, with the steps of an administrator. */
+async function writePolicy(core: Core, statement: object): Promise<void> {
+  const { administrator } = seed.team;
   const proposal = await eventually('the end of a backup that Core takes by itself', () =>
     proposePolicy(core, provider, administrator, (document) => ({
       ...document,
@@ -249,6 +278,14 @@ describe.each(TOOLS)('a Tool call that %s and needs approval', (_what, tool) => 
     const { owner } = seed.team;
     const { core, task, seen, approvalRequestId } = await waitingCall(tool, owner);
     await rule(core, 'prohibit');
+    await decide(core, task, approvalRequestId, owner, 'granted');
+    expect(await seen()).toEqual([]);
+  });
+
+  it('does not run when an administrator turned the Tools of Workers off before the decision', async () => {
+    const { owner } = seed.team;
+    const { core, task, seen, approvalRequestId } = await waitingCall(tool, owner);
+    await turnWorkerToolsOff(core);
     await decide(core, task, approvalRequestId, owner, 'granted');
     expect(await seen()).toEqual([]);
   });

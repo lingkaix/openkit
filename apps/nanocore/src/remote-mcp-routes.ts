@@ -1,9 +1,5 @@
 import { type CallToolResult, Server } from '@modelcontextprotocol/server';
-import {
-  NON_API_EXPOSURE_DEFINITIONS,
-  type OperationInput,
-  type OperationOutput,
-} from '@openkit/app-api-schemas';
+import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
 import { RequestIdSchema } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
@@ -18,7 +14,6 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
 import { bindRequestId } from './operation-json-routes.js';
-import { PolicyInterception } from './policy/interception.js';
 import { type RemoteMcpRequestRecord, recordRemoteMcpRequest } from './remote-mcp-audit.js';
 import { REMOTE_MCP_GUIDE, REMOTE_MCP_INSTRUCTIONS } from './remote-mcp-guide.js';
 import {
@@ -41,6 +36,7 @@ import {
   toolsFor,
 } from './remote-mcp-tools.js';
 import { createWorkContext, usableSkill } from './remote-mcp-work-context.js';
+import { requireRouteOn, requireRouteStillOn } from './route-exposure.js';
 
 /** How many Workspaces one search for Skills reads at the same time. */
 const CATALOGS_AT_ONCE = 4;
@@ -62,25 +58,15 @@ const RECORD_UNKNOWN = {
  * admission decides again. The answers go to a model, so Core refuses what only a person may decide.
  */
 export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): void {
-  const { admission, callable, invoke, readiness, releaseIdentity, runtimeConfig } = services;
+  const { admission, callable, invoke, readiness, releaseIdentity } = services;
   const workContext = createWorkContext(services);
-
-  const exposure = () => ({
-    coreDb: admission,
-    policy: runtimeConfig.current().openKitConfig.policy?.mediation,
-    exposure: NON_API_EXPOSURE_DEFINITIONS['ALL /mcp'].exposure,
-  });
-  const requireExposure = (isAvailable: boolean) => {
-    if (!isAvailable)
-      throw new OperationError('route_group_unavailable', 'MCP resource is unavailable.', 403);
-  };
 
   app.post('/mcp', async (c) => {
     const actor = c.get('actor');
     const record = (facts: RemoteMcpRequestRecord) =>
       recordRemoteMcpRequest(admission, actor, facts);
     try {
-      requireExposure(await PolicyInterception.isExposureAvailableOffMain(exposure()));
+      await requireRouteOn(admission, 'POST /mcp');
     } catch (error) {
       const refusal = projectOperationError(error);
       await record({
@@ -128,7 +114,7 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
       ingress: 'remote-mcp',
       signal,
       // It runs with the authority facts of the call, so a switch that turns off counts at once.
-      recheckEntry: () => requireExposure(PolicyInterception.isExposureAvailable(exposure())),
+      recheckEntry: () => requireRouteStillOn(admission, 'POST /mcp'),
     }) as const satisfies OperationInvocationContext;
   type ModelEntry = ReturnType<typeof entryOf>;
   type ToolCall = { name: string; arguments?: Record<string, unknown> | undefined };

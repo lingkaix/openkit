@@ -13,6 +13,7 @@ import { createAppOpenApiDocument } from './openapi.js';
 import { projectOperationError } from './operation-error.js';
 import { registerOperationJsonRoutes } from './operation-json-routes.js';
 import { recordRemoteMcpRequest } from './remote-mcp-audit.js';
+import { requireServedRoutes } from './route-exposure.js';
 import { createHttpTelemetryMiddleware } from './telemetry.js';
 
 const CONTENT_SECURITY_POLICY = "script-src 'self'; object-src 'none'; base-uri 'self'";
@@ -105,6 +106,7 @@ export function createApp(input: {
     fileBodies: composition.fileBodies,
     trackMutating: composition.trackMutating,
   });
+  requireServedRoutes(app.routes, betterAuth ? [] : ['ALL /api/auth/*']);
   return app;
 }
 

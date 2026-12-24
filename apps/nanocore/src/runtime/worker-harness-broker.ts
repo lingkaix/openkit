@@ -34,6 +34,7 @@ import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { registerWorkerInferenceRoutes } from '../llm/gateway-routes.js';
 import { OperationError } from '../operation-error.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
+import { isRouteOn } from '../route-exposure.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   acceptWorkerControlRecordOffMain,
@@ -414,6 +415,7 @@ export function createWorkerHarnessBroker(deps: {
   registerWorkerInferenceRoutes({
     app: inferenceApp,
     coreDb: { dataRoot: deps.dataRoot },
+    isOn: () => isRouteOn(deps, 'POST /inference/v1/responses'),
     llmGatewayDispatcher: deps.gateway.dispatcher,
     providerCredentialConfigured: deps.gateway.providerCredentialConfigured,
     providerSubscriptionAccountManager: deps.gateway.providerSubscriptionAccountManager,

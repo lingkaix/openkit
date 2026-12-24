@@ -13,7 +13,8 @@ export function registerDiscordInteractionRoutes(input: {
   readonly app: Hono<{ Variables: AuthVariables }>;
   readonly config: NonNullable<OpenKitConfig['channels']>['discord'];
   readonly services: () => ChannelServices | undefined;
-  readonly exposureAvailable?: () => boolean;
+  /** Refuses while the administrators keep this entry off. */
+  readonly requireOn: () => Promise<void>;
 }): void {
   input.app.post(
     '/api/channels/discord/interactions',
@@ -54,8 +55,7 @@ export function registerDiscordInteractionRoutes(input: {
           applicationId: config.applicationId,
           publicKey: config.publicKey,
         });
-        if (input.exposureAvailable && !input.exposureAvailable())
-          throw new OperationError('route_group_unavailable', 'Resource is unavailable.', 403);
+        await input.requireOn();
         const work = discord.handleVerified(verified).then((reply) => {
           queueMicrotask(async () => {
             try {

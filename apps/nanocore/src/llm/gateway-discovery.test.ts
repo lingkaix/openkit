@@ -58,6 +58,7 @@ function fixture(primary: PrimarySupply, backup: boolean, autoFailover?: boolean
   const app = new Hono<{ Variables: AuthVariables }>();
   registerLlmGatewayRoutes({
     app,
+    isOn: async () => true,
     providerCredentialConfigured,
     resolveGatewayProvider,
     llmGatewayDispatcher: {} as LLMGatewayProviderDispatcher,

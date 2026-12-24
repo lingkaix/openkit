@@ -5707,284 +5707,135 @@ export type ApiOperationId = {
     : K;
 }[RegisteredOperationId];
 
-/** Source-only non-API exposure descriptors; metadata never adds an operation or transport binding. */
+/**
+ * Who answers for each served route that is not an operation, and the group with which an administrator
+ * turns it off. Core starts only when this is exactly what it serves, and each switch is checked where
+ * its route does its work.
+ */
 export const NON_API_EXPOSURE_METADATA = deepFreeze({
-  'GET /v1/models': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'llm',
-      group: 'llm-gateway',
-    },
-  },
-  'POST /v1/chat/completions': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'llm',
-      group: 'llm-gateway',
-    },
-  },
-  'POST /v1/responses': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'llm',
-      group: 'llm-gateway',
-    },
-  },
+  // The middleware that every request passes.
   'ALL /*': {
-    exposure: {
-      kind: 'independent',
-      owner: 'app',
-    },
+    exposure: { kind: 'independent', owner: 'app' },
   },
   'ALL /api/*': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
+    exposure: { kind: 'independent', owner: 'auth' },
   },
   'ALL /v1/*': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
+    exposure: { kind: 'independent', owner: 'auth' },
   },
-  'ALL /v1/chat/completions': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
-  },
-  'ALL /v1/responses': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
-  },
-  'ALL /api/workspaces/:workspaceId/threads/:threadId/events': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
-  },
-  'ALL /api/app/workspaces/:workspaceId/exports/:exportId/archive': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
-  },
-  'GET /api/workspaces/:workspaceId/threads/:threadId/events': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'thread',
-      group: 'thread',
-    },
-  },
-  'ALL /mcp': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'mcp',
-      group: 'mcp',
-    },
-  },
-  'ALL /api/auth/*': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
-  },
-  'POST /api/nanohost/transport/session/admit': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
-  },
-  'ALL /api/nanohost/transport/session/readiness': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
-  },
-  'GET /api/meta': {
-    exposure: {
-      kind: 'independent',
-      owner: 'app',
-    },
-  },
+  // What everyone may ask, and the sign-in without which nobody could turn an entry on again.
   'GET /health': {
-    exposure: {
-      kind: 'independent',
-      owner: 'app',
-    },
+    exposure: { kind: 'independent', owner: 'app' },
   },
   'GET /api/health': {
-    exposure: {
-      kind: 'independent',
-      owner: 'app',
-    },
+    exposure: { kind: 'independent', owner: 'app' },
   },
-  'GET /api/diagnostics': {
-    exposure: {
-      kind: 'independent',
-      owner: 'diagnostics',
-    },
+  'GET /api/meta': {
+    exposure: { kind: 'independent', owner: 'app' },
   },
   'GET /api/openapi.json': {
-    exposure: {
-      kind: 'independent',
-      owner: 'app',
-    },
+    exposure: { kind: 'independent', owner: 'app' },
+  },
+  'ALL /api/auth/*': {
+    exposure: { kind: 'independent', owner: 'auth' },
+  },
+  // The model gateway, for people and for Workers.
+  'GET /v1/models': {
+    exposure: { kind: 'switchable', owner: 'llm', group: 'llm-gateway' },
+  },
+  'POST /v1/chat/completions': {
+    exposure: { kind: 'switchable', owner: 'llm', group: 'llm-gateway' },
+  },
+  'POST /v1/responses': {
+    exposure: { kind: 'switchable', owner: 'llm', group: 'llm-gateway' },
+  },
+  'POST /inference/v1/chat/completions': {
+    exposure: { kind: 'switchable', owner: 'llm', group: 'llm-gateway' },
+  },
+  'POST /inference/v1/responses': {
+    exposure: { kind: 'switchable', owner: 'llm', group: 'llm-gateway' },
+  },
+  'GET /api/workspaces/:workspaceId/threads/:threadId/events': {
+    exposure: { kind: 'switchable', owner: 'thread', group: 'thread' },
+  },
+  // The agents that people connect. Every other method of the entry is refused by itself.
+  'POST /mcp': {
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
+  },
+  'ALL /mcp': {
+    exposure: { kind: 'independent', owner: 'mcp' },
   },
   'POST /api/channels/discord/interactions': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'discord',
-      group: 'discord',
-    },
+    exposure: { kind: 'switchable', owner: 'discord', group: 'discord' },
   },
-  'ALL /api/worker-control/*': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
+  // The Tools of a Worker.
+  'POST /capabilities/mcp/:serverId': {
+    exposure: { kind: 'switchable', owner: 'mcp', group: 'worker-mcp' },
   },
-  'ALL /api/worker-control/credential-helper': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
+  // The private connection with a Host and its Workers. Core stops, settles and recovers work through
+  // it, so nothing may turn it off.
+  'POST /worker-control/harness/poll': {
+    exposure: { kind: 'independent', owner: 'worker' },
   },
-  'POST /api/worker-control/credential-helper': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'worker',
-      group: 'worker-control',
-    },
+  'POST /worker-control/harness/result': {
+    exposure: { kind: 'independent', owner: 'worker' },
   },
-  'POST /api/worker-control/heartbeat': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'worker',
-      group: 'worker-control',
-    },
+  'POST /worker-control/harness/login': {
+    exposure: { kind: 'independent', owner: 'worker' },
   },
-  'POST /api/worker-control/artifacts': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'worker',
-      group: 'worker-control',
-    },
+  'POST /worker-control/credential-helper': {
+    exposure: { kind: 'independent', owner: 'worker' },
   },
-  'POST /api/worker-control/events/append': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'worker',
-      group: 'worker-control',
-    },
+  'POST /worker-control/heartbeat': {
+    exposure: { kind: 'independent', owner: 'worker' },
   },
-  'POST /api/worker-control/final-status': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'worker',
-      group: 'worker-control',
-    },
+  'POST /worker-control/events/append': {
+    exposure: { kind: 'independent', owner: 'worker' },
   },
-  'POST /api/worker-control/supply-refresh-ack': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'worker',
-      group: 'worker-control',
-    },
+  'POST /worker-control/artifacts': {
+    exposure: { kind: 'independent', owner: 'worker' },
   },
-  'POST /api/worker-control/capability-summary': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'worker',
-      group: 'worker-control',
-    },
+  'POST /worker-control/capability-summaries': {
+    exposure: { kind: 'independent', owner: 'worker' },
   },
-  'ALL /api/worker-inference/*': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
+  'POST /worker-control/supply-refresh-ack': {
+    exposure: { kind: 'independent', owner: 'worker' },
   },
-  'POST /api/worker-inference/v1/chat/completions': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'llm',
-      group: 'llm-gateway',
-    },
+  'POST /worker-control/final-status': {
+    exposure: { kind: 'independent', owner: 'worker' },
   },
-  'POST /api/worker-inference/v1/responses': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'llm',
-      group: 'llm-gateway',
-    },
+  'POST /api/nanohost/transport/session/admit': {
+    exposure: { kind: 'independent', owner: 'auth' },
   },
-  'ALL /api/worker-capabilities/*': {
-    exposure: {
-      kind: 'independent',
-      owner: 'auth',
-    },
+  'ALL /api/nanohost/transport/session/readiness': {
+    exposure: { kind: 'independent', owner: 'auth' },
   },
-  'POST /api/worker-capabilities/mcp/_list-servers': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'mcp',
-      group: 'worker-mcp',
-    },
+  'ALL /api/nanohost/transport/objects/exchange': {
+    exposure: { kind: 'independent', owner: 'nanohost' },
   },
-  'POST /api/worker-capabilities/mcp/:serverId': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'mcp',
-      group: 'worker-mcp',
-    },
+  'ALL /api/nanohost/transport/objects/bytes/build-input': {
+    exposure: { kind: 'independent', owner: 'nanohost' },
   },
-  'POST /api/nanohost/transport/objects/exchange': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'nanohost',
-      group: 'nanohost',
-    },
+  'ALL /api/nanohost/transport/objects/bytes/import': {
+    exposure: { kind: 'independent', owner: 'nanohost' },
   },
-  'POST /api/nanohost/transport/objects/bytes/build-input': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'nanohost',
-      group: 'nanohost',
-    },
+  'ALL /api/nanohost/transport/objects/bytes/export': {
+    exposure: { kind: 'independent', owner: 'nanohost' },
   },
-  'POST /api/nanohost/transport/objects/bytes/import': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'nanohost',
-      group: 'nanohost',
-    },
+  'ALL /api/nanohost/transport/objects/bytes/collect-checks': {
+    exposure: { kind: 'independent', owner: 'nanohost' },
   },
-  'POST /api/nanohost/transport/objects/bytes/export': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'nanohost',
-      group: 'nanohost',
-    },
-  },
-  'POST /api/nanohost/transport/objects/bytes/collect-checks': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'nanohost',
-      group: 'nanohost',
-    },
-  },
-  'POST /api/nanohost/transport/objects/bytes/collect': {
-    exposure: {
-      kind: 'switchable',
-      owner: 'nanohost',
-      group: 'nanohost',
-    },
+  'ALL /api/nanohost/transport/objects/bytes/collect': {
+    exposure: { kind: 'independent', owner: 'nanohost' },
   },
 } as const satisfies Readonly<Record<string, { readonly exposure: OperationExposure }>>);
+
+/** A served route that is not an operation and that an administrator can turn off. */
+export type SwitchableRoute = {
+  [K in keyof typeof NON_API_EXPOSURE_METADATA]: (typeof NON_API_EXPOSURE_METADATA)[K]['exposure']['kind'] extends 'switchable'
+    ? K
+    : never;
+}[keyof typeof NON_API_EXPOSURE_METADATA];
 
 /** Canonical Vault operation identifiers in declaration order. */
 export const VAULT_OPERATION_IDS = Object.freeze([

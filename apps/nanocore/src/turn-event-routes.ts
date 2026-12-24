@@ -12,6 +12,7 @@ import { previewUtf8 } from './bounded-read-text.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import { admitRequest, type OperationAdmissionOwner } from './operation-admission.js';
 import { projectOperationError } from './operation-error.js';
+import { requireRouteOn } from './route-exposure.js';
 import type { RetainedTurnEvent } from './runtime/history-records.js';
 import {
   getItem,
@@ -66,7 +67,10 @@ export function registerTurnEventRoutes(input: {
         owner,
         actor,
         { workspaceId, threadId, policyOperation: 'thread.read', mutating: false },
-        use
+        async (caller) => {
+          await requireRouteOn(owner, 'GET /api/workspaces/:workspaceId/threads/:threadId/events');
+          return use(caller);
+        }
       );
 
     // Watch before the first read, so that no event falls between the past and the live ones.

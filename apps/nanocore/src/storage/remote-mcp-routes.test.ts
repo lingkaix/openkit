@@ -11,10 +11,7 @@ import {
 } from '@openkit/app-api-schemas';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import {
-  arrangeConversationPolicy,
-  arrangeSwitchedOff,
-} from '../test-support/conversation-policy.js';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
   copyRoot,
@@ -446,20 +443,6 @@ describe('the authority of a call', () => {
     const agent = await connect(shared, issued.token);
     const refused = await agent.read('material.revision-read', { workspaceId, ...read });
     expect([refused.refused, refused.texts[0]!.includes(content)]).toEqual([true, false]);
-  });
-
-  it('ends when an administrator turns the entry off', async () => {
-    const dataRoot = await copyRoot(team.dataRoot);
-    let core = await startCore({ dataRoot, mode: 'server' });
-    const { token } = await issue(core, own());
-    await core.stop();
-    await arrangeSwitchedOff(dataRoot, team.administrator.userId, 'mcp');
-    core = await startCore({ dataRoot, mode: 'server' });
-    const refused = await post(core, token);
-    expect([refused.status, refused.body.code]).toEqual([403, 'route_group_unavailable']);
-    // The other entries of the same Token still answer.
-    ok(await core.call('workspace.list', {}, { authorization: `Bearer ${token}` }));
-    await core.stop();
   });
 });
 

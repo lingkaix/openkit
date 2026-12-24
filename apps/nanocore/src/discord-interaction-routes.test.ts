@@ -34,7 +34,12 @@ function fixture(handle = vi.fn(async () => ({ type: 1 as const }))) {
     discord: { handleVerified: handle },
     recoverAttention,
   } as unknown as ChannelServices;
-  registerDiscordInteractionRoutes({ app, config, services: () => services });
+  registerDiscordInteractionRoutes({
+    app,
+    config,
+    services: () => services,
+    requireOn: async () => {},
+  });
   // The signed entry must complete before ordinary App authentication is considered.
   app.use('/api/*', (c) => c.json({ error: 'ordinary-auth-required' }, 401));
   return { app, handle, recoverAttention };
@@ -151,6 +156,7 @@ describe('signed Discord HTTP entry', () => {
       app: unavailable,
       config,
       services: () => undefined,
+      requireOn: async () => {},
     });
     const missing = await unavailable.request('/api/channels/discord/interactions', {
       method: 'POST',

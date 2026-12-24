@@ -49,6 +49,7 @@ import {
   createProviderCredentialConfigured,
   createVaultProviderCredentialResolver,
 } from '../providers/vault-credential-resolver.js';
+import { isRouteOn } from '../route-exposure.js';
 import {
   createDefaultWorkerMcpGateway,
   type WorkerMcpGateway,
@@ -391,6 +392,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       registerLlmGatewayRoutes({
         app,
         coreDb: { dataRoot },
+        isOn: () => isRouteOn(services.admission, 'POST /v1/responses'),
         serverWork: { dataRoot },
         providerCredentialConfigured,
         llmGatewayDispatcher: dispatcher,

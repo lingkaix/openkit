@@ -215,14 +215,7 @@ export class PolicyInterception {
       | { readonly kind: 'independent'; readonly owner: string }
       | undefined;
   }): boolean {
-    const exposure = input.exposure;
-    if (!exposure?.owner.trim()) throw new Error('Operation exposure owner is unavailable.');
-    if (exposure.kind === 'independent') return true;
-    if (exposure.kind !== 'switchable' || !exposure.group.trim())
-      throw new Error('Operation exposure group is unavailable.');
-    const document = validatePolicyDocument(input.policy ?? EMPTY_POLICY_DOCUMENT);
-    const { policy } = compilePolicyGraph({ exposure: { group: exposure.group, document } });
-    if (!policy.prohibitions?.length) return true;
+    if (PolicyInterception.isExposureOpen(input)) return true;
     // A control's author identifies its native admission, not the evaluated caller.
     // Losing that author's current authority never restores shared availability.
     if (!input.coreDb) {
@@ -232,8 +225,28 @@ export class PolicyInterception {
         503
       );
     }
-    readAdmittedPolicyDocument(input.coreDb, document);
+    readAdmittedPolicyDocument(
+      input.coreDb,
+      validatePolicyDocument(input.policy ?? EMPTY_POLICY_DOCUMENT)
+    );
     return false;
+  }
+
+  /** Whether the configured Policy has no control for this group, which needs no stored decision. */
+  private static isExposureOpen({
+    exposure,
+    policy: configured,
+  }: Pick<
+    Parameters<typeof PolicyInterception.isExposureAvailable>[0],
+    'exposure' | 'policy'
+  >): boolean {
+    if (!exposure?.owner.trim()) throw new Error('Operation exposure owner is unavailable.');
+    if (exposure.kind === 'independent') return true;
+    if (exposure.kind !== 'switchable' || !exposure.group.trim())
+      throw new Error('Operation exposure group is unavailable.');
+    const document = validatePolicyDocument(configured ?? EMPTY_POLICY_DOCUMENT);
+    const { policy } = compilePolicyGraph({ exposure: { group: exposure.group, document } });
+    return !policy.prohibitions?.length;
   }
 
   /** Async off-Main convenience wrapper for `isExposureAvailable` outside an active authority snapshot. */
@@ -245,6 +258,7 @@ export class PolicyInterception {
       | { readonly kind: 'independent'; readonly owner: string }
       | undefined;
   }): Promise<boolean> {
+    if (PolicyInterception.isExposureOpen(input)) return true;
     if (!input.coreDb) return PolicyInterception.isExposureAvailable(input);
     return withAdmittedPolicySnapshot(input.coreDb.dataRoot, () =>
       PolicyInterception.isExposureAvailable(input)

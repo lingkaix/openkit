@@ -244,6 +244,15 @@ export class WorkerTurn {
     );
   }
 
+  /** Asks a model the same through the other wire that a Worker can use. */
+  inferResponse(question: string, model = 'smart'): Promise<HostReply> {
+    return this.#post(
+      '/inference/v1/responses',
+      { model, stream: true, input: question },
+      { authorization: `Bearer ${this.#credentials.inference}` }
+    );
+  }
+
   /** The bytes of one file that the Worker leaves in its Sandbox. */
   transcript(path: string): Buffer {
     const lines = path.endsWith('events.jsonl')
