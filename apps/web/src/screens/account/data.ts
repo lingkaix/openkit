@@ -449,8 +449,7 @@ export function useWorkspaceMemberManagement() {
     },
     onSuccess: ({ workspace }) => settleOwnership(workspace),
     onMutate: () => setActionRefusal(null),
-    onError: (error, variables) => {
-      rememberAccessRefusal(error, variables.workspaceId);
+    onError: (error) => {
       refreshAccess(error);
       if (error.code === 'unknown')
         void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });

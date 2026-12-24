@@ -2966,12 +2966,19 @@ describe('selected-Workspace member management', () => {
   );
 
   it('shows a refused ownership transfer once', async () => {
-    const transferWorkspaceOwnership = vi.fn().mockRejectedValue(
-      new ApiCallError(403, 'Workspace access denied.', {
+    let accessEnded = false;
+    const transferWorkspaceOwnership = vi.fn().mockImplementation(async () => {
+      accessEnded = true;
+      throw new ApiCallError(403, 'Workspace access denied.', {
         code: 'workspace_access_denied',
-      })
+      });
+    });
+    const { client, listAuthorizedWorkspaces } = makeSharingClient({
+      methods: { transferWorkspaceOwnership },
+    });
+    listAuthorizedWorkspaces.mockImplementation(async () =>
+      accessEnded ? { items: [] } : OWNER_WORKSPACES
     );
-    const { client } = makeSharingClient({ methods: { transferWorkspaceOwnership } });
     useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' });
     renderApp('/settings/account', client);
 
@@ -2986,6 +2993,7 @@ describe('selected-Workspace member management', () => {
     await user.click(within(confirmation).getByRole('button', { name: /^confirm$/i }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Workspace access denied.');
+    expect(await screen.findByText(/No Workspace selected/)).toBeInTheDocument();
     expect(screen.getAllByRole('alert')).toHaveLength(1);
     expect(transferWorkspaceOwnership).toHaveBeenCalledTimes(1);
   });
