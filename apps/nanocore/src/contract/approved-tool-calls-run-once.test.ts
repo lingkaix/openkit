@@ -388,10 +388,14 @@ describe('a Tool call that reaches a tool server of the team and needs approval'
         });
     });
     const decision = decide(later, task, approvalRequestId, administrator, 'granted');
-    await connects;
-    await removeMember(later, workspaceId, owner, member);
-    beforeConnection = undefined;
-    letAnswer();
+    try {
+      await connects;
+      await removeMember(later, workspaceId, owner, member);
+    } finally {
+      // The tool server also serves the cases after this one.
+      beforeConnection = undefined;
+      letAnswer();
+    }
     expect((await decision).status).toBe(200);
     expect(await seen(later)).toEqual([]);
   });
