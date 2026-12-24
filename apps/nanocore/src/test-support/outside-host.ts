@@ -1634,15 +1634,17 @@ export async function askingTask(
   return { task, requestId };
 }
 
-/** A person schedules work in a shared Thread, once at the given moment and then every day. */
+/** A person schedules work in a new shared Thread or an existing one, at the given moment and then every day. */
 export async function scheduleWork(
   core: Core,
   workspaceId: string,
   { session }: Person,
-  scheduledAt: string
+  scheduledAt: string,
+  existingThreadId?: string
 ) {
   const place = { workspaceId, name: 'Scheduled work', visibility: 'workspace' };
-  const { id: threadId } = ok(await core.call('thread.create', place, session));
+  const threadId: string =
+    existingThreadId ?? ok(await core.call('thread.create', place, session)).id;
   const terms = { name: 'Daily knot', prompt: 'Check the work.', intervalSeconds: 86_400 };
   const definition = { workspaceId, threadId, ...terms, agentId: WORKER_AGENT };
   const { id: automationId, revision } = ok(

@@ -5,9 +5,11 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import {
   endOfTask,
   eventually,
+  firstRun,
   type OutsideHost,
   openWorkers,
   readTask,
+  scheduleWork,
   seedWorkers,
   startTask,
   type WorkerSeed,
@@ -125,6 +127,36 @@ describe('a Task whose Host does not come back', () => {
     expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
     expect(await readTask(core, task, owner)).toEqual(turn);
   }, 300_000);
+
+  it('ends a scheduled run in its Thread before the proof, and the runs after the proof work', async () => {
+    // A-FLT-39, A-FLT-54
+    const { workspaceId, owner } = seed.team;
+    const { core, host, task, waiting } = await lostWork();
+    const soon = () => new Date(Date.now() + 1000).toISOString();
+    const held = await scheduleWork(core, workspaceId, owner, soon(), task.threadId);
+    const free = await scheduleWork(core, workspaceId, owner, soon());
+    const { automationId } = held;
+    await eventually('the end of the scheduled run', async () => {
+      const { items } = ok(await core.call('automation.history', { automationId }, owner.session));
+      return items[0]?.record.state === 'recovery_required' ? true : undefined;
+    });
+    // A run in another Thread waits for the Host, as the Task of a person does.
+    const later = await firstRun(core, workspaceId, owner, free);
+    expect((await readTask(core, later, owner)).completedAt).toBeNull();
+
+    // The next run is due as soon as the Host is there again.
+    const { items } = ok(await core.call('automation.list', {}, owner.session));
+    const { revision } = items.find(({ id }: { id: string }) => id === automationId);
+    await host.restart();
+    const change = { automationId, expectedRevision: revision, scheduledAt: soon() };
+    ok(await core.call('automation.update', change, owner.session));
+    const next = await firstRun(core, workspaceId, owner, held);
+    for (const run of [waiting, later, next])
+      expect(await endOfTask(core, host, run, owner)).toMatchObject({ status: 'completed' });
+    const ran = host.turns.map(({ lineage }) => lineage.turnId);
+    expect(ran.sort()).toEqual([task, waiting, later, next].map(({ turnId }) => turnId).sort());
+    expect(host.failure).toBeUndefined();
+  }, 240_000);
 
   it('is unfinished also when the same process connects at the moment in which Core gives it up', async () => {
     // A-FLT-39, A-FLT-41, A-FLT-54
