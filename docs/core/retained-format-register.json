@@ -150,7 +150,7 @@
       "class": "canonical operational state",
       "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(core); key-specific values without a common version",
       "readerBoundary": "Shared marker check before JSON decode; C/auth/bootstrap-token.ts and C/auth/access-token-store.ts use key-specific readers; no complete shared JSON core schema",
-      "fixtureSources": "C/auth/bootstrap-token.test.ts",
+      "fixtureSources": "C/storage/bootstrap-token.test.ts",
       "gapOrLimit": "Provider and Gateway authored inputs are file-owned, not server_settings families."
     },
     {
@@ -500,7 +500,7 @@
       "class": "retained decisions and first-decision authority",
       "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(workspace) current baseline; Artifact version/content digest",
       "readerBoundary": "Shared marker check before JSON decode; C/artifact-review-storage-operations.ts checks creation/result coherence, exact Material revision/digest/UTF-16 range basis and choice attribution; authority values stay closed",
-      "fixtureSources": "C/artifact-reviews.test.ts",
+      "fixtureSources": "C/storage/artifact-reviews.test.ts",
       "gapOrLimit": "No qualified release-pair fixture; Review decisions retain the first-decision lifecycle in pre-reset work resource interaction owner."
     },
     {
@@ -560,7 +560,7 @@
       "class": "canonical operational/evidence graph",
       "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(workspace); revision/tree/manifest digests",
       "readerBoundary": "Shared marker check before JSON decode; C/runtime/workspace-sync-records.ts and C/storage/workspace-apply-result-records.ts have descriptive retained readers and closed lineage/effect semantics. C/runtime/workspace-snapshot-chain.ts reads each row of `workspace_snapshot_collections` together with the Audit event that committed with it; without that event the row proves nothing. The outcome is candidate, empty or no_new_head for collected files, or unavailable with recordedAt and one cause: sandbox_ended_before_collection, credential_in_files, check_values_unavailable, host_could_not_read or files_not_stored; the reader of collected files refuses an unavailable row",
-      "fixtureSources": "C/runtime/workspace-apply-results.test.ts; C/storage/workspace-capture-receipt.test.ts; C/runtime/worker-files-release.contract.test.ts",
+      "fixtureSources": "C/storage/workspace-apply-results.test.ts; C/storage/workspace-capture-receipt.test.ts; C/runtime/worker-files-release.contract.test.ts",
       "gapOrLimit": "Attachment/cursor evidence is not an imported live grant; no release pair is qualified."
     },
     {

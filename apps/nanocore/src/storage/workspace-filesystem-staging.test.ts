@@ -11,15 +11,14 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
-
-import { openWorkspaceDb } from '../storage/db.js';
-import { applyScopedMigrations } from '../storage/migrate.js';
-import type { FilesystemSnapshotManifest } from './filesystem-workspace-sync.js';
+import type { FilesystemSnapshotManifest } from '../runtime/filesystem-workspace-sync.js';
 import {
   getFilesystemWorkspaceStagingRoot,
   type RecordFilesystemWorkspaceStagingRootInput,
   recordFilesystemWorkspaceStagingRoot,
-} from './workspace-filesystem-staging.js';
+} from '../runtime/workspace-filesystem-staging.js';
+import { openWorkspaceDb } from './db.js';
+import { applyScopedMigrations } from './migrate.js';
 
 describe('filesystem workspace staging roots', () => {
   it('stores v1 canonical root identities and rejects replay after a root is replaced', () => {

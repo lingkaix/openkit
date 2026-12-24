@@ -16,7 +16,6 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ReasoningEffort } from '@openkit/protocol';
@@ -42,6 +41,12 @@ import {
   type RuntimeObservation,
   RuntimeSemanticCapture,
 } from '../runtime-capture.js';
+import {
+  arrangeDurableOpenCodeSession,
+  openCodeDurableSessionState,
+  readOpenCodeExecutionClaim,
+  readOpenCodeInbox,
+} from '../test-support/opencode-native-session.js';
 import {
   type SyntheticCapability,
   startSyntheticCapability,
@@ -3600,7 +3605,7 @@ describe('OpenCode resident adapter', () => {
     ).rejects.toThrow(/rejected the selected route/);
     expect(session.childState()).toBe('running');
     expect(await session.nativeHandle()).toEqual({ state: 'pending' });
-    expect(sessionRowState(layout.stateRoot, 'sess-not-written')).toBe('absent');
+    expect(openCodeDurableSessionState(layout.stateRoot, 'sess-not-written')).toBe('absent');
   }, 120_000);
 
   it.each(['stdin', 'SIGTERM'] as const)(
@@ -3644,32 +3649,22 @@ describe('OpenCode resident adapter', () => {
       await nativeTestBound(exited, 20_000, 'First OpenCode process did not exit.');
       await nativeTestBound(settled, 20_000, 'Original adapter Turn did not settle.');
 
-      const db = new DatabaseSync(join(layout.stateRoot, 'xdg', 'opencode', 'opencode.db'), {
-        readOnly: true,
-      });
-      try {
-        const claim = () =>
-          db
-            .prepare('SELECT time_suspended, resume_attempts FROM session_v2 WHERE id = ?')
-            .get(sessionId);
-        const original = claim();
-        expect(original).toMatchObject({ time_suspended: expect.any(Number), resume_attempts: 0 });
-        const beforeReopen = inference.requests.length;
-        const reopening = adapter
-          .openSession(openInput(makeRootsFor(layout.stateRoot), creds, handle.reference))
-          .then((successor) => {
-            sessions.push(successor);
-            return successor;
-          });
-        await expect(reopening).rejects.toMatchObject({
-          retainedSessionWork: 'suspended',
+      const claim = () => readOpenCodeExecutionClaim(layout.stateRoot, sessionId);
+      const original = claim();
+      expect(original).toMatchObject({ time_suspended: expect.any(Number), resume_attempts: 0 });
+      const beforeReopen = inference.requests.length;
+      const reopening = adapter
+        .openSession(openInput(makeRootsFor(layout.stateRoot), creds, handle.reference))
+        .then((successor) => {
+          sessions.push(successor);
+          return successor;
         });
-        expect(children).toHaveLength(1);
-        expect(claim()).toEqual(original);
-        expect(inference.requests).toHaveLength(beforeReopen);
-      } finally {
-        db.close();
-      }
+      await expect(reopening).rejects.toMatchObject({
+        retainedSessionWork: 'suspended',
+      });
+      expect(children).toHaveLength(1);
+      expect(claim()).toEqual(original);
+      expect(inference.requests).toHaveLength(beforeReopen);
     },
     120_000
   );
@@ -3704,31 +3699,18 @@ describe('OpenCode resident adapter', () => {
         resume: false,
       });
       await session.close();
-      const db = new DatabaseSync(
-        join(layout.stateRoot, 'xdg', 'opencode', filename ?? 'opencode.db'),
-        { readOnly: true }
-      );
-      try {
-        const inbox = () =>
-          db
-            .prepare(
-              'SELECT v.time_suspended, i.id, i.delivery FROM session_v2 v JOIN session_inbox i ON i.session_id = v.id WHERE v.id = ?'
-            )
-            .all(sessionId);
-        const original = inbox();
-        expect(original).toEqual([{ time_suspended: null, id: queued.id, delivery: 'queue' }]);
-        rmSync(launched.pidFile);
-        await expect(
-          adapter.openSession(
-            openInput(makeRootsFor(layout.stateRoot), creds, handle.reference, filename)
-          )
-        ).rejects.toMatchObject({ retainedSessionWork: 'queued' });
-        expect(existsSync(launched.pidFile)).toBe(false);
-        expect(inbox()).toEqual(original);
-        expect(inference.requests).toHaveLength(0);
-      } finally {
-        db.close();
-      }
+      const inbox = () => readOpenCodeInbox(layout.stateRoot, sessionId, filename);
+      const original = inbox();
+      expect(original).toEqual([{ time_suspended: null, id: queued.id, delivery: 'queue' }]);
+      rmSync(launched.pidFile);
+      await expect(
+        adapter.openSession(
+          openInput(makeRootsFor(layout.stateRoot), creds, handle.reference, filename)
+        )
+      ).rejects.toMatchObject({ retainedSessionWork: 'queued' });
+      expect(existsSync(launched.pidFile)).toBe(false);
+      expect(inbox()).toEqual(original);
+      expect(inference.requests).toHaveLength(0);
     },
     120_000
   );
@@ -3749,7 +3731,7 @@ describe('OpenCode resident adapter', () => {
       if (opened.state !== 'ready') return;
       const reference = Buffer.from(opened.reference);
       const sessionId = reference.toString('utf8').slice('v1:'.length);
-      expect(sessionRowState(layout.stateRoot, sessionId, filename)).toBe('present');
+      expect(openCodeDurableSessionState(layout.stateRoot, sessionId, filename)).toBe('present');
 
       await expect(
         session.startTurn(turnInput(layout, creds, 'direct-user', 'direct-model', directRoute()))
@@ -5220,30 +5202,6 @@ function stubbornChild(signals: string[]): ChildProcess {
   return child as unknown as ChildProcess;
 }
 
-function sessionRowState(
-  stateRoot: string,
-  sessionId: string,
-  databaseFilename = 'opencode.db'
-): 'absent' | 'present' | 'unreadable' {
-  const dbPath = join(stateRoot, 'xdg', 'opencode', databaseFilename);
-  if (!existsSync(dbPath)) return 'unreadable';
-  try {
-    const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1_000 });
-    try {
-      const table = db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_v2'")
-        .get();
-      if (!table) return 'unreadable';
-      const row = db.prepare('SELECT id FROM session_v2 WHERE id = ?').get(sessionId);
-      return row?.id === sessionId ? 'present' : 'absent';
-    } finally {
-      db.close();
-    }
-  } catch {
-    return 'unreadable';
-  }
-}
-
 function absentRowModule() {
   return {
     OpenCode: {
@@ -5972,16 +5930,7 @@ describe('W4 round-eight refused setup cleanup', () => {
               kill = native.kill.bind(native);
               native.kill = () => false;
               // Seed only the existing read-only handle-admission predicate, not native durability proof.
-              const data = join(String(options.env.XDG_DATA_HOME), 'opencode');
-              mkdirSync(data, { recursive: true });
-              const db = new DatabaseSync(join(data, 'opencode.db'));
-              try {
-                db.exec(
-                  "CREATE TABLE session_v2 (id TEXT PRIMARY KEY); INSERT INTO session_v2 VALUES ('sess-1');"
-                );
-              } finally {
-                db.close();
-              }
+              arrangeDurableOpenCodeSession(String(options.env.XDG_DATA_HOME), 'sess-1');
               return native;
             }
             native = spawn(binary, [...args], { ...options, stdio: ['pipe', 'pipe', 'pipe'] });

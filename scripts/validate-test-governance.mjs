@@ -11,38 +11,13 @@ import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import ts from 'typescript6';
 
-// Pre-3b files, including the accepted87f6f8892 frozen Workspace journal test, retain setup.
-// This fixed path set is not regenerated when new tests add storage coupling.
-const STORAGE_TEST_GRANDFATHERED_PATHS = new Set([
-  'apps/nanocore/e2e/openkit-cli.spec.ts',
-  'apps/nanocore/e2e/server-boot.spec.ts',
-  // Export-half administrator seed moved unchanged from grandfathered workspace-portability.spec.ts.
-  'apps/nanocore/e2e/workspace-archive-download.spec.ts',
-  'apps/nanocore/e2e/workspace-scope-admission.spec.ts',
-  'apps/nanocore/src/artifact-reviews.test.ts',
-  'apps/nanocore/src/auth/admin-recovery.test.ts',
-  'apps/nanocore/src/auth/better-auth.test.ts',
-  'apps/nanocore/src/auth/bootstrap-token.test.ts',
-  'apps/nanocore/src/auth/identity.test.ts',
-  'apps/nanocore/src/auth/user-lifecycle.test.ts',
-  'apps/nanocore/src/docker/app-persistence-smoke.test.ts',
-  // Existing Mode assertions moved unchanged to isolated files; no new storage-coupled cases.
-  'apps/nanocore/src/policy/goal-task-classification.test.ts',
-  'apps/nanocore/src/runtime/workspace-apply-results.test.ts',
-  'apps/nanocore/src/runtime/workspace-filesystem-staging.test.ts',
-  'apps/web/e2e/_lib/servers.spec.ts',
-  'apps/web/e2e/generative-native.spec.ts',
-  'packages/worker-shim/src/adapters/opencode.test.ts',
-]);
 const STORAGE_OWNER_TEST_ROOTS = ['apps/nanocore/src/storage/', 'packages/storage/'];
 const STORAGE_TEST_SUPPORT = 'apps/nanocore/src/storage/test-support/';
 // Test files outside the storage owner that still arrange rows through its test support. Names only
 // leave this set; docs/decisions/20261224-one_storage_rule_for_tests_and_their_support.md owns the gap.
 const STORAGE_TEST_SUPPORT_IMPORTERS = new Set([
-  'apps/nanocore/src/artifact-reviews.test.ts',
   'apps/nanocore/src/attention.test.ts',
   'apps/nanocore/src/conversation/navigation.test.ts',
-  'apps/nanocore/src/docker/app-persistence-smoke.test.ts',
   'apps/nanocore/src/evaluation/evaluation-storage.test.ts',
   'apps/nanocore/src/internal-agents/history-tool.test.ts',
   'apps/nanocore/src/knowledge/knowledge-retrieval.test.ts',
@@ -142,13 +117,12 @@ export function validateTestGovernance(root) {
     const osBindings = nodeOsBindings(source);
     const relativePath = relative(resolvedRoot, path).split('\\').join('/');
     const storageOwner = STORAGE_OWNER_TEST_ROOTS.some((prefix) => relativePath.startsWith(prefix));
-    const grandfathered = STORAGE_TEST_GRANDFATHERED_PATHS.has(relativePath);
     if (!storageOwner && !STORAGE_TEST_SUPPORT_IMPORTERS.has(relativePath))
       errors.push(...storageTestSupportImports(path, relativePath, source));
     visit(source, (node) => {
       const access = testStorageAccess(node);
       if (!access) return;
-      if (!storageOwner && !grandfathered) {
+      if (!storageOwner) {
         errors.push(finding(path, source, node, access.message));
       }
     });

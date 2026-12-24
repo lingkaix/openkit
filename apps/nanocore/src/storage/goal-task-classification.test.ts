@@ -11,19 +11,19 @@ import {
 import { policyDigest } from '@openkit/protocol/digest';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { openCoreDb, openWorkspaceDb } from '../storage/db.js';
-import { applyMigrations, applyScopedMigrations } from '../storage/migrate.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { testEntityId } from '../test-support/entity-ids.js';
-import { withHumanMcpApproval } from '../test-support/mcp-tool-policy.js';
-import { PolicyInterception } from './interception.js';
+import { PolicyInterception } from '../policy/interception.js';
 import {
   listWorkspacePermissionDecisionsOffMain,
   readPolicyStatementUseCountOffMain,
-} from './permission-decisions.js';
-import { type PolicyProposal, selectHumanToolConditions } from './statements.js';
-import { evaluateGoalTaskAccess, type GoalTaskAccessInput } from './workspace-access.js';
+} from '../policy/permission-decisions.js';
+import { type PolicyProposal, selectHumanToolConditions } from '../policy/statements.js';
+import { evaluateGoalTaskAccess, type GoalTaskAccessInput } from '../policy/workspace-access.js';
+import { testEntityId } from '../test-support/entity-ids.js';
+import { withHumanMcpApproval } from '../test-support/mcp-tool-policy.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openCoreDb, openWorkspaceDb } from './db.js';
+import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import { CORE_CALLER } from './storage-caller.js';
 
 const workspaceId = testEntityId('ws', 'goal-classification');
 const humanId = testEntityId('usr', 'goal-classification');

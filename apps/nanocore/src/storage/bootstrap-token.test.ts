@@ -3,16 +3,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RetainedRecordVersionError } from '@openkit/protocol';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { openCoreDb } from '../storage/db.js';
-import { applyMigrations } from '../storage/migrate.js';
-import { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
-import { ensureServerBootstrapTokenForStartup } from './bootstrap-ensure.js';
-import { readBootstrapSettingInTx } from './bootstrap-ensure-native.js';
+import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
+import { ensureServerBootstrapTokenForStartup } from '../auth/bootstrap-ensure.js';
+import { readBootstrapSettingInTx } from '../auth/bootstrap-ensure-native.js';
 import {
   consumeServerBootstrapToken,
   writeServerBootstrapTokenEmission,
-} from './bootstrap-token.js';
+} from '../auth/bootstrap-token.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openCoreDb } from './db.js';
+import { applyMigrations } from './migrate.js';
 
 describe('server bootstrap token', () => {
   it('announces completed one-time delivery without material or location and keeps the file header truthful', async () => {

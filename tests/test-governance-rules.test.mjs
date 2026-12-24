@@ -178,7 +178,6 @@ test('validateTestGovernance ratchets new SQL and internal SQLite access outside
   const rawSql = "db.prepare('INSERT INTO threads (id) VALUES (?)').run('thread-1');";
   const handle = 'const handle = fixture.workspaceDb.sqlite;';
   // Test Strategy: Test Authority And Lifecycle requires setup through owners.
-  // The accepted pre-3b brief grandfathers existing files, not new test paths.
   const table = [
     { id: 'raw-sql', source: rawSql },
     { id: 'sqlite-handle', source: handle },
@@ -222,12 +221,6 @@ client.prepare('request UPDATE status');
       allowed: true,
       source: `const example = ${JSON.stringify(rawSql)};\n// ${handle}`,
     },
-    {
-      id: 'grandfathered-file',
-      allowed: true,
-      path: 'apps/nanocore/src/artifact-reviews.test.ts',
-      source: `${rawSql}\n${handle}`,
-    },
   ];
   const roots = [];
 
@@ -245,7 +238,7 @@ client.prepare('request UPDATE status');
     assert.deepEqual(
       Object.fromEntries(observed),
       Object.fromEntries(table.map((row) => [row.id, row.allowed ? [] : true])),
-      'new SQL and SQLite handle use must be refused; owner and existing files remain admitted'
+      'new SQL and SQLite handle use must be refused; owner files remain admitted'
     );
   } finally {
     for (const root of roots) rmSync(root, { force: true, recursive: true });
@@ -304,6 +297,13 @@ test('validateTestGovernance refuses a new use of the test support of the storag
     { path: `${nanocore}/contract/public.test.ts`, source: uses('..'), refused: false },
     // A known gap that is named in the check.
     { path: `${nanocore}/attention.test.ts`, source: uses('./storage'), refused: false },
+    // The moved raw-row files no longer have importer exceptions at their old paths.
+    { path: `${nanocore}/artifact-reviews.test.ts`, source: uses('./storage'), refused: true },
+    {
+      path: `${nanocore}/docker/app-persistence-smoke.test.ts`,
+      source: uses('../storage'),
+      refused: true,
+    },
   ];
   const root = writeFixtureRepo(
     Object.fromEntries(table.map(({ path, source }) => [path, source]))
@@ -368,8 +368,8 @@ test('scanNanoCoreRawSqlWrites counts literal writes and ignores reads, schema, 
   }
 });
 
-test('validateTestGovernance counts raw-SQL writes only in non-owner NanoCore test files', async () => {
-  const { validateTestGovernance } = await loadGovernance();
+test('scanNanoCoreRawSqlWrites counts raw-SQL writes only in non-owner NanoCore test files', async () => {
+  const { scanNanoCoreRawSqlWrites } = await loadGovernance();
   const write = "db.prepare('INSERT INTO threads (id) VALUES (?)').run('thread-1');";
   const root = writeFixtureRepo({
     'apps/nanocore/src/storage/ratchet-owner.test.ts': write,
@@ -378,7 +378,7 @@ test('validateTestGovernance counts raw-SQL writes only in non-owner NanoCore te
   });
 
   try {
-    assert.deepEqual(validateTestGovernance(root), []);
+    assert.equal(scanNanoCoreRawSqlWrites(root), 0);
   } finally {
     rmSync(root, { force: true, recursive: true });
   }

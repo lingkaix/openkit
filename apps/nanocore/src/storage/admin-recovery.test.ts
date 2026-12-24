@@ -13,15 +13,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
-
+import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
+import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
+import { createAuthMiddleware } from '../auth/middleware.js';
+import { disableCanonicalUserInTx } from '../auth/user-lifecycle.js';
 import { acquireDataRootLock, DataRootLockError, dataRootLockPath } from '../bootstrap/lock.js';
-import type { StorageWriteTx } from '../storage/core-write-operation-table.js';
-import { openCoreDb } from '../storage/db.js';
-import { applyMigrations } from '../storage/migrate.js';
-import { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
-import { runOpenKitOperatorCli } from './admin-recovery.js';
-import { createAuthMiddleware } from './middleware.js';
-import { disableCanonicalUserInTx } from './user-lifecycle.js';
+import type { StorageWriteTx } from './core-write-operation-table.js';
+import { openCoreDb } from './db.js';
+import { applyMigrations } from './migrate.js';
 
 const NOW = new Date('2026-09-02T00:00:00.000Z');
 const EXPIRES_AT = '2026-09-02T12:00:00.000Z';

@@ -3,17 +3,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
-import type { StorageWriteTx } from '../storage/core-write-operation-table.js';
-import { type CoreDb, openCoreDb } from '../storage/db.js';
-import { applyMigrations } from '../storage/migrate.js';
-import { createOpenKitAccessTokenSecret, hashOpenKitAccessTokenSecret } from './access-token.js';
-import { isCanonicalUserActive } from './canonical-user-records.js';
+import {
+  createOpenKitAccessTokenSecret,
+  hashOpenKitAccessTokenSecret,
+} from '../auth/access-token.js';
+import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import {
   insertOpenKitAccessTokenRecordInTx,
   revokeOpenKitAccessTokenRecordInTx,
   rotateOpenKitAccessTokenRecordInTx,
-} from './identity-tx.js';
-import { disableCanonicalUserInTx } from './user-lifecycle.js';
+} from '../auth/identity-tx.js';
+import { disableCanonicalUserInTx } from '../auth/user-lifecycle.js';
+import type { StorageWriteTx } from './core-write-operation-table.js';
+import { type CoreDb, openCoreDb } from './db.js';
+import { applyMigrations } from './migrate.js';
 
 function txAdapter(coreDb: CoreDb): StorageWriteTx {
   return {

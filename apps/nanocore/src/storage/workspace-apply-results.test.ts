@@ -4,14 +4,14 @@ import { join } from 'node:path';
 import { GetWorkspaceApplyResultResponseSchema } from '@openkit/app-api-schemas';
 import { describe, expect, it, onTestFinished } from 'vitest';
 
-import { openWorkspaceDb } from '../storage/db.js';
-import { applyScopedMigrations } from '../storage/migrate.js';
+import { openWorkspaceDb } from './db.js';
+import { applyScopedMigrations } from './migrate.js';
 import {
   getWorkspaceApplyResult,
   listExportableWorkspaceApplyResults,
   type RecordWorkspaceApplyResultInput,
   recordWorkspaceApplyResult,
-} from '../storage/workspace-apply-result-records.js';
+} from './workspace-apply-result-records.js';
 
 describe('workspace apply results', () => {
   it('writes v1 and normalizes retained verification additions without changing replay bytes', () => {

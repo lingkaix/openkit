@@ -5,18 +5,17 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 
 import { describe, expect, it, vi } from 'vitest';
-
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { openCoreDb } from '../storage/db.js';
-import { applyMigrations } from '../storage/migrate.js';
-import { verifyOpenKitAccessTokenRecord } from './access-token-verification.js';
-import { createBetterAuth, resolveBetterAuthSecret } from './better-auth.js';
-import { ensureServerBootstrapTokenForStartup } from './bootstrap-ensure.js';
+import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
+import { createBetterAuth, resolveBetterAuthSecret } from '../auth/better-auth.js';
+import { ensureServerBootstrapTokenForStartup } from '../auth/bootstrap-ensure.js';
 import {
   consumeServerBootstrapToken,
   writeServerBootstrapTokenEmission,
-} from './bootstrap-token.js';
-import { applyAccessTokenLifecycleOffMain } from './identity-storage.js';
+} from '../auth/bootstrap-token.js';
+import { applyAccessTokenLifecycleOffMain } from '../auth/identity-storage.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openCoreDb } from './db.js';
+import { applyMigrations } from './migrate.js';
 
 describe('createBetterAuth', () => {
   it.each([

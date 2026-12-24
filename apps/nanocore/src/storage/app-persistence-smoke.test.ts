@@ -7,9 +7,9 @@ import { fileURLToPath } from 'node:url';
 
 import { OpenKitConfigSchema } from '@openkit/config-schema';
 import { describe, expect, it } from 'vitest';
-import { openCoreDb } from '../storage/db.js';
-import { applyMigrations } from '../storage/migrate.js';
-import { ensureLocalUser } from '../storage/test-support/local-user.js';
+import { openCoreDb } from './db.js';
+import { applyMigrations } from './migrate.js';
+import { ensureLocalUser } from './test-support/local-user.js';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const smokeScript = join(repoRoot, 'scripts', 'docker', 'app-persistence-smoke.sh');
