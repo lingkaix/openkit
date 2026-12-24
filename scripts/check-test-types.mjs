@@ -18,20 +18,24 @@ const { values: options } = parseArgs({
   options: {
     root: { type: 'string', default: join(import.meta.dirname, '..') },
     baseline: { type: 'string', default: join(import.meta.dirname, 'test-types-baseline.json') },
+    compiler: { type: 'string', default: join(import.meta.dirname, '../node_modules/.bin/tsc') },
     update: { type: 'boolean', default: false },
     create: { type: 'boolean', default: false },
   },
 });
 const root = resolve(options.root);
-const tsc = join(import.meta.dirname, '../node_modules/.bin/tsc');
 
 /**
  * Compiles one package. A compile that did not come to an end proves nothing, so it throws: a signal,
- * an exit without any error in a source file, or an error of the configuration itself.
+ * an exit status that does not fit the errors found, or an error of the configuration itself.
  */
 async function typeErrors(directory) {
   const cwd = join(root, directory);
-  const child = spawn(tsc, ['-p', 'tsconfig.test.json', '--noEmit', '--pretty', 'false'], { cwd });
+  const child = spawn(
+    options.compiler,
+    ['-p', 'tsconfig.test.json', '--noEmit', '--pretty', 'false'],
+    { cwd }
+  );
   let output = '';
   for (const stream of [child.stdout, child.stderr]) {
     stream.setEncoding('utf8').on('data', (text) => {
@@ -49,7 +53,8 @@ async function typeErrors(directory) {
     signal ??
     output.match(/^error TS\d+: .*$/m)?.[0] ??
     errors.find(({ file }) => file.endsWith('.json'))?.message ??
-    (status !== 0 && errors.length === 0 ? `exit ${status} without an error in a file` : null);
+    // A finished compile exits with 1 when it found errors, and with 0 when it found none.
+    (status === (errors.length > 0 ? 1 : 0) ? null : `exit ${status} with ${errors.length} errors`);
   if (broken) throw new Error(`${directory}: the compile did not complete: ${broken}`);
   // Errors in the files of another package belong to that package.
   return errors.filter(({ file }) => file.startsWith(cwd + sep));

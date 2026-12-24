@@ -37,7 +37,7 @@ Engineering Doctrine D-P6, D-P11 and D-P13; `AGENTS.md` DM-1, Q-2, Q-7, P-30 and
 
 1. The rules fail on real misses. Commit `b63f21ca9` (2026-12-23) added a second writing file to `capability_calls` and `usage_records`, and `a10198b08` (2026-12-24) added another to `server_settings`; no check saw them. For test types the miss is the one in `20261221-test_file_typecheck.md`: tests called a deleted function for weeks.
 2. The compile of the NanoCore tests needs 7 GB and about 20 s now. It needed about 12 GB when it was kept out of `check:repo`.
-3. The check does not see a table name that is computed at run time. Five statements have one.
+3. The check does not see a table name that is computed at run time. Five statements have one. It also does not see `REPLACE INTO` or SQL in lower case, which NanoCore does not use today.
 4. `server_settings` holds one fact for each key, so its count is of files, not of writers of one fact.
 
 ## Effects
@@ -46,4 +46,4 @@ Engineering Doctrine D-P6, D-P11 and D-P13; `AGENTS.md` DM-1, Q-2, Q-7, P-30 and
 
 ## Reasoning
 
-A baseline keeps known faults in place, which is its price. Without one, the rule waits for the last repair and sees nothing until then. Counting by table and by error code keeps that price small: a repair in one place gives no room in another.
+A baseline keeps known faults in place, which is its price. Without one, the rule waits for the last repair and sees nothing until then. Counting by table and by error code keeps that price small, but not zero. Inside one table, or inside one package and error code, a repair makes room for a new fault of the same kind. The room stays until `--update` lowers the count, because a lower count passes.

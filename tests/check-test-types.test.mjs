@@ -11,7 +11,11 @@ const unbound = 'export const a: number = missing;\n';
 const mismatch = "export const b: number = 'text';\n";
 
 /** Runs the check on one package with one test file, with the known errors of that package. */
-function check(text, baseline = {}, { options = [], config = { include: ['*.ts'] } } = {}) {
+function check(
+  text,
+  baseline = {},
+  { options = [], config = { include: ['*.ts'] }, compiler } = {}
+) {
   const root = mkdtempSync(join(tmpdir(), 'check-test-types-'));
   try {
     const directory = join(root, 'packages/one');
@@ -24,6 +28,10 @@ function check(text, baseline = {}, { options = [], config = { include: ['*.ts']
     const list = join(root, 'baseline.json');
     writeFileSync(list, JSON.stringify(baseline));
     const args = [script, '--root', root, '--baseline', list, ...options];
+    if (compiler) {
+      writeFileSync(join(root, 'compiler'), compiler, { mode: 0o755 });
+      args.push('--compiler', join(root, 'compiler'));
+    }
     const { status, stderr } = spawnSync(process.execPath, args, { encoding: 'utf8' });
     return { status, stderr, baseline: JSON.parse(readFileSync(list, 'utf8')) };
   } finally {
@@ -61,5 +69,17 @@ test('a compile that checks nothing fails, whatever is known', () => {
     const result = check(unbound, { 'packages/one': { TS18002: 1, TS18003: 1 } }, { config });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /the compile did not complete/);
+  }
+});
+
+test('a compiler that dies after its first errors fails, and lowers no count', () => {
+  const known = { 'packages/one': { TS2304: 2 } };
+  const line = "one.test.ts(1,25): error TS2304: Cannot find name 'missing'.";
+  for (const status of [0, 2, 137]) {
+    const compiler = `#!/bin/sh\necho "${line}"\nexit ${status}\n`;
+    const result = check(unbound, known, { options: ['--update'], compiler });
+    assert.equal(result.status, 1, `exit ${status}`);
+    assert.match(result.stderr, /the compile did not complete/);
+    assert.deepEqual(result.baseline, known);
   }
 });
