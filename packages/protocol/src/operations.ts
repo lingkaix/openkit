@@ -2050,6 +2050,21 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'thread',
     },
   },
+  'work.cascade-preview': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
+    policyOperation: 'workspace.read',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'thread',
+      group: 'thread',
+    },
+  },
   'thread.create': {
     binding: 'json',
     scope: {

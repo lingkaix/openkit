@@ -22,6 +22,7 @@ import {
   StatusLight,
   TextField,
 } from '../../primitives';
+import { CascadeImpactList, useCascadePreview } from '../chat/CascadeImpactList';
 import { WorkspaceRepositoryCard } from '../workspace/WorkspaceRepositoryCard';
 import { parseWorkspaceFreezeRefusal, WorkspaceFreezeRefusalPanel } from '../workspace-freeze';
 import {
@@ -285,6 +286,10 @@ function DeleteWorkspaceDialog({
   const [typedName, setTypedName] = useState('');
   const submitInFlight = useRef(false);
   const refreshWorkspaceDiscovery = useRefreshWorkspaceDiscovery();
+  const deletePreview = useCascadePreview(
+    { workspaceId: workspace.id, action: 'workspace.delete' },
+    open
+  );
   const errorForWorkspace =
     deleteWorkspace.isError && deleteWorkspace.variables?.workspaceId === workspace.id
       ? deleteWorkspace.error
@@ -358,6 +363,13 @@ function DeleteWorkspaceDialog({
         <p>
           Delete {workspace.name}? This removes the Workspace for every member and cannot be undone.
         </p>
+        <CascadeImpactList
+          action="workspace.delete"
+          preview={deletePreview.data}
+          isLoading={deletePreview.isLoading}
+          isError={deletePreview.isError}
+          onRetry={() => void deletePreview.refetch()}
+        />
         <TextField
           label="Type the Workspace name"
           value={typedName}

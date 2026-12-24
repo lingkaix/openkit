@@ -11,6 +11,11 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import {
+  CascadeAffectedSummarySchema,
+  CascadePreviewRequestSchema,
+  CascadePreviewResponseSchema,
+} from './cascade.js';
 import { ThreadDashboardResponseSchema } from './dashboard.js';
 import type { OperationDefinition } from './operation-contract.js';
 import { ProductThreadSchema } from './thread-projection.js';
@@ -105,13 +110,32 @@ export const THREAD_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Archive one visible Thread and close out its pending requests.',
-    inputSchema: ArchiveThreadRequestSchema,
-    outputSchema: ProductThreadSchema,
+    inputSchema: ArchiveThreadRequestSchema.extend({
+      confirmRunningCascade: z.boolean().optional(),
+    }).strict(),
+    outputSchema: ProductThreadSchema.safeExtend({
+      affected: CascadeAffectedSummarySchema.optional(),
+    }),
     credentials: publicCredentials,
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'addressed-thread', threadField: 'threadId', missing: 'not-found' },
     policyOperation: 'workspace.write',
     mutating: true,
+  },
+  'work.cascade-preview': {
+    stability: 'release-coupled',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    description:
+      'Preview every caller-visible object affected by a cascading stop, cancel, archive, or delete.',
+    inputSchema: CascadePreviewRequestSchema,
+    outputSchema: CascadePreviewResponseSchema,
+    credentials: [...publicCredentials, 'coordinator', 'worker-package'] as const,
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'workspace.read',
+    mutating: false,
   },
   'thread.create': {
     stability: 'settled',

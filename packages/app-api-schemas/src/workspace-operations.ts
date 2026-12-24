@@ -6,6 +6,7 @@ import {
   WorkspaceResourcesResponseSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { CascadeAffectedSummarySchema } from './cascade.js';
 import { WorkspaceDashboardResponseSchema } from './dashboard.js';
 import type { OperationDefinition } from './operation-contract.js';
 import {
@@ -90,9 +91,14 @@ export const WORKSPACE_OPERATION_DEFINITIONS = {
     outputSchema: lifecycleCommand.outputSchema.extend({
       deletionPending: z.boolean().optional(),
       remainingBackupIds: RemainingBackupIdsSchema,
+      affected: CascadeAffectedSummarySchema.optional(),
     }),
     description: 'Close Workspace admission and drain it. Optionally delete it after archive.',
-    inputSchema: z.strictObject({ ...workspaceSelector, deleteAfter: z.boolean().optional() }),
+    inputSchema: z.strictObject({
+      ...workspaceSelector,
+      deleteAfter: z.boolean().optional(),
+      confirmRunningCascade: z.boolean().optional(),
+    }),
   },
   'workspace.unarchive': {
     ...lifecycleCommand,

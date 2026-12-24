@@ -10,9 +10,12 @@ import {
   Button,
   Composer,
   type ComposerDraft,
+  Dialog,
+  DialogFooter,
   EmptyState,
   Icon,
   InlineAlert,
+  Modal,
   Skeleton,
   StatusLight,
   submitCurrentComposerDraft,
@@ -22,6 +25,11 @@ import {
 import { useSteerController } from '../../primitives/steer-context';
 import { useArtifacts, useArtifactVersion } from '../artifacts/data';
 import { PartOfGoal } from '../goal/PartOfGoal';
+import {
+  CascadeImpactList,
+  hasCascadePreviewSupport,
+  useCascadePreview,
+} from './CascadeImpactList';
 import {
   chatKeys,
   threadPath,
@@ -290,6 +298,9 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const rename = useRenameThread();
   const archive = useArchiveThread();
   const interrupt = useInterruptTurn();
+  const supportsCascadePreview = hasCascadePreviewSupport(client);
+  const [archiveConfirmOpen, setArchiveConfirmOpen] = useState(false);
+  const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
   const renameState = useMutationState({
     filters: { exact: true, mutationKey: chatKeys.renameMutation },
     select: (mutation) => ({
@@ -373,6 +384,16 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const latestTurn = dashboard.data?.turns.at(-1);
   /** Header chip and banner stay on the latest Turn, including when it has no Items. */
   // Product projection that differs from sealed terminals: the failed header chip is failed-only.
+  const archivePreview = useCascadePreview(
+    workspaceId ? { workspaceId, action: 'thread.archive', threadId } : null,
+    archiveConfirmOpen
+  );
+  const stopPreview = useCascadePreview(
+    workspaceId && activeTurn
+      ? { workspaceId, action: 'turn.interrupt', threadId, turnId: activeTurn.id }
+      : null,
+    stopConfirmOpen
+  );
   const failedTurn = latestTurn?.status === 'failed' ? latestTurn : undefined;
   const failedTurnMessage =
     failedTurn?.error?.message ?? (failedTurn ? timelineCopy.runFailed : null);
@@ -512,7 +533,13 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   archiveState?.status === 'pending' ||
                   thread.data?.status === 'archived'
                 }
-                onPress={() => archive.mutate({ workspaceId: workspaceId ?? '', threadId })}
+                onPress={() => {
+                  if (supportsCascadePreview) {
+                    setArchiveConfirmOpen(true);
+                    return;
+                  }
+                  archive.mutate({ workspaceId: workspaceId ?? '', threadId });
+                }}
               >
                 <Icon name="archive" size="lg" />
               </ActionButton>
@@ -557,13 +584,17 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     aria-describedby={
                       interruptState?.status === 'pending' ? 'stop-wait' : 'stop-consequence'
                     }
-                    onPress={() =>
+                    onPress={() => {
+                      if (supportsCascadePreview) {
+                        setStopConfirmOpen(true);
+                        return;
+                      }
                       interrupt.mutate({
                         workspaceId: workspaceId ?? '',
                         threadId,
                         turnId: activeTurn.id,
-                      })
-                    }
+                      });
+                    }}
                   >
                     {timelineCopy.stopRun}
                   </Button>
@@ -911,6 +942,10 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                             engaged: Boolean(activeTurn),
                             onStop: () => {
                               if (!activeTurn) return;
+                              if (supportsCascadePreview) {
+                                setStopConfirmOpen(true);
+                                return;
+                              }
                               interrupt.mutate({
                                 workspaceId: workspaceId ?? '',
                                 threadId,
@@ -928,6 +963,75 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
         </div>
         <div ref={panelHost} className="contents" />
       </div>
+      {supportsCascadePreview ? (
+        <>
+          <Modal isOpen={archiveConfirmOpen} onOpenChange={setArchiveConfirmOpen}>
+            <Dialog title="Archive thread">
+              <p>Archive this conversation? Waiting requests in it will close.</p>
+              <CascadeImpactList
+                action="thread.archive"
+                preview={archivePreview.data}
+                isLoading={archivePreview.isLoading}
+                isError={archivePreview.isError}
+                onRetry={() => void archivePreview.refetch()}
+              />
+              <DialogFooter>
+                <Button slot="close" variant="secondary">
+                  Keep open
+                </Button>
+                <Button
+                  variant="negative"
+                  isDisabled={!workspaceId || archiveState?.status === 'pending'}
+                  onPress={() => {
+                    archive.mutate({
+                      workspaceId: workspaceId ?? '',
+                      threadId,
+                      ...(archivePreview.data?.affected.hasRunningDescendants
+                        ? { confirmRunningCascade: true }
+                        : {}),
+                    });
+                    setArchiveConfirmOpen(false);
+                  }}
+                >
+                  Confirm archive
+                </Button>
+              </DialogFooter>
+            </Dialog>
+          </Modal>
+          <Modal isOpen={stopConfirmOpen} onOpenChange={setStopConfirmOpen}>
+            <Dialog title="Stop run">
+              <p>{timelineCopy.stopConsequence}</p>
+              <CascadeImpactList
+                action="turn.interrupt"
+                preview={stopPreview.data}
+                isLoading={stopPreview.isLoading}
+                isError={stopPreview.isError}
+                onRetry={() => void stopPreview.refetch()}
+              />
+              <DialogFooter>
+                <Button slot="close" variant="secondary">
+                  Keep running
+                </Button>
+                <Button
+                  variant="negative"
+                  isDisabled={!workspaceId || !activeTurn || interruptState?.status === 'pending'}
+                  onPress={() => {
+                    if (!activeTurn) return;
+                    interrupt.mutate({
+                      workspaceId: workspaceId ?? '',
+                      threadId,
+                      turnId: activeTurn.id,
+                    });
+                    setStopConfirmOpen(false);
+                  }}
+                >
+                  Confirm stop
+                </Button>
+              </DialogFooter>
+            </Dialog>
+          </Modal>
+        </>
+      ) : null}
     </>
   );
 }

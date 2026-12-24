@@ -7,7 +7,7 @@ import {
 } from '@openkit/protocol/retained';
 import { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { useConnection } from '../../app/core-client';
+import { useConnection, useOptionalCoreClient } from '../../app/core-client';
 import { useSurfaceParams } from '../../app/route-params';
 import {
   ActionButton,
@@ -21,6 +21,11 @@ import {
   TextField,
 } from '../../primitives';
 import { capInlineOutput, utf8ByteLength } from '../../primitives/inline-output';
+import {
+  CascadeImpactList,
+  hasCascadePreviewSupport,
+  useCascadePreview,
+} from '../chat/CascadeImpactList';
 import { threadPath, threadRouteState } from '../chat/data';
 import { ThreadStream } from '../chat/ThreadStream';
 import { runStatusLabel, timelineCopy } from '../chat/timeline/copy';
@@ -83,7 +88,20 @@ function CardEditor({
   const [description, setDescription] = useState(card.description);
   const [priority, setPriority] = useState(String(card.priority));
   const [reason, setReason] = useState('');
+  const [cancelOpen, setCancelOpen] = useState(false);
   const scope = { workspaceId: goal.workspaceId, threadId: goal.threadId, goalId: goal.goalId };
+  const client = useOptionalCoreClient();
+  const supportsPreview = hasCascadePreviewSupport(client);
+  const cardPreview = useCascadePreview(
+    {
+      workspaceId: scope.workspaceId,
+      action: 'goal.card.cancel',
+      threadId: scope.threadId,
+      goalId: scope.goalId,
+      cardId: card.cardId,
+    },
+    cancelOpen
+  );
   const label = cardLabel(card);
   const linked = tasks.filter((task) => task.cardId === card.cardId);
   return (
@@ -148,20 +166,74 @@ function CardEditor({
             onChange={setReason}
             isDisabled={disabled}
           />
-          <Button
-            variant="negative"
-            fillStyle="outline"
-            aria-describedby={CANCEL_CARD_CONSEQUENCE}
-            isDisabled={disabled || !reason.trim()}
-            onPress={() =>
-              command.mutate({
-                operation: 'goal.card.cancel',
-                input: { ...scope, cardId: card.cardId, expectedRevision: card.revision, reason },
-              })
-            }
-          >
-            Cancel card
-          </Button>
+          {supportsPreview ? (
+            <Modal
+              isOpen={cancelOpen}
+              onOpenChange={setCancelOpen}
+              trigger={
+                <Button
+                  variant="negative"
+                  fillStyle="outline"
+                  aria-describedby={CANCEL_CARD_CONSEQUENCE}
+                  isDisabled={disabled || !reason.trim()}
+                >
+                  Cancel card
+                </Button>
+              }
+            >
+              <Dialog title="Cancel card">
+                <p>{timelineCopy.cancelCardConsequence}</p>
+                <CascadeImpactList
+                  action="goal.card.cancel"
+                  preview={cardPreview.data}
+                  isLoading={cardPreview.isLoading}
+                  isError={cardPreview.isError}
+                  onRetry={() => void cardPreview.refetch()}
+                />
+                <DialogFooter>
+                  <Button slot="close" variant="secondary">
+                    Keep card
+                  </Button>
+                  <Button
+                    variant="negative"
+                    isDisabled={disabled || !reason.trim()}
+                    onPress={() => {
+                      command.mutate({
+                        operation: 'goal.card.cancel',
+                        input: {
+                          ...scope,
+                          cardId: card.cardId,
+                          expectedRevision: card.revision,
+                          reason,
+                          ...(cardPreview.data?.affected.hasRunningDescendants
+                            ? { confirmRunningCascade: true }
+                            : {}),
+                        },
+                      });
+                      setCancelOpen(false);
+                    }}
+                  >
+                    Confirm cancel card
+                  </Button>
+                </DialogFooter>
+              </Dialog>
+            </Modal>
+          ) : (
+            <Button
+              variant="negative"
+              fillStyle="outline"
+              aria-describedby={CANCEL_CARD_CONSEQUENCE}
+              isDisabled={disabled || !reason.trim()}
+              onPress={() =>
+                command.mutate({
+                  operation: 'goal.card.cancel',
+                  input: { ...scope, cardId: card.cardId, expectedRevision: card.revision, reason },
+                })
+              }
+            >
+              Cancel card
+            </Button>
+          )}
         </>
       )}
     </li>
@@ -181,8 +253,20 @@ export function GoalScreen() {
   const [intent, setIntent] = useState('');
   const [description, setDescription] = useState('');
   const [reason, setReason] = useState('');
+  const [cancelGoalOpen, setCancelGoalOpen] = useState(false);
   const [inspect, setInspect] = useState(false);
   const sheets = useTimelineSheets();
+  const goalCancelPreview = useCascadePreview(
+    workspaceId && view.data?.goal
+      ? {
+          workspaceId,
+          action: 'goal.cancel',
+          threadId: view.data.goal.threadId,
+          goalId: view.data.goal.goalId,
+        }
+      : null,
+    cancelGoalOpen
+  );
   const cardAnchor = searchParams.get('card');
   useEffect(() => {
     if (!cardAnchor || !view.data?.cards.some((card) => card.cardId === cardAnchor)) return;
@@ -507,6 +591,8 @@ export function GoalScreen() {
               isDisabled={disabled}
             />
             <Modal
+              isOpen={cancelGoalOpen}
+              onOpenChange={setCancelGoalOpen}
               trigger={
                 <Button
                   variant="negative"
@@ -520,6 +606,13 @@ export function GoalScreen() {
             >
               <Dialog title="Cancel Goal">
                 <p>{timelineCopy.cancelGoalConsequence}</p>
+                <CascadeImpactList
+                  action="goal.cancel"
+                  preview={goalCancelPreview.data}
+                  isLoading={goalCancelPreview.isLoading}
+                  isError={goalCancelPreview.isError}
+                  onRetry={() => void goalCancelPreview.refetch()}
+                />
                 <DialogFooter>
                   <Button slot="close" variant="secondary">
                     {timelineCopy.keepGoal}
@@ -528,12 +621,20 @@ export function GoalScreen() {
                     variant="negative"
                     aria-describedby={CANCEL_CONSEQUENCE}
                     isDisabled={disabled || !reason.trim()}
-                    onPress={() =>
+                    onPress={() => {
                       command.mutate({
                         operation: 'goal.cancel',
-                        input: { ...scope, expectedRevision: goal.changeRevision, reason },
-                      })
-                    }
+                        input: {
+                          ...scope,
+                          expectedRevision: goal.changeRevision,
+                          reason,
+                          ...(goalCancelPreview.data?.affected.hasRunningDescendants
+                            ? { confirmRunningCascade: true }
+                            : {}),
+                        },
+                      });
+                      setCancelGoalOpen(false);
+                    }}
                   >
                     {timelineCopy.confirmCancel}
                   </Button>

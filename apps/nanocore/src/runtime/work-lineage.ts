@@ -1,0 +1,664 @@
+import type {
+  CascadeAction,
+  CascadeAffectedSummary,
+  CascadePreviewRequest,
+  CascadePreviewResponse,
+} from '@openkit/app-api-schemas';
+import { ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { z } from 'zod';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  defineOwnerStorageOperations,
+  StorageOperationRefusalError,
+  type StorageReadContext,
+  type StorageReadTx,
+} from '../storage/core-write-operation-table.js';
+import { type GoalRow, readAgent, readGoal } from '../storage/lifecycle-bindings-agents.js';
+import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
+import {
+  authorizeWorkspaceCaller,
+  mayReadThreadRecord,
+  parseStorageCaller,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { rowToGateRecord } from './gate.js';
+import { SELECT_GATE_COLUMNS } from './gate-records.js';
+import { openGoalIds, readCard, readCards, readTaskLinks } from './goal-cards.js';
+import { visibleGoal } from './goal-owner.js';
+import {
+  listThreadFamilyRows,
+  listThreadRows,
+  listUnfinishedTurnRows,
+  readThreadRow,
+  readTurnRow,
+  type ThreadRow,
+} from './history-records.js';
+
+const LocalCascadeActionSchema = z.enum([
+  'goal.cancel',
+  'goal.card.cancel',
+  'thread.archive',
+  'turn.interrupt',
+  'workspace.archive',
+  'workspace.delete',
+]);
+
+const LocalCascadePreviewRequestSchema = z
+  .object({
+    workspaceId: WorkspaceIdSchema,
+    action: LocalCascadeActionSchema,
+    threadId: ThreadIdSchema.optional(),
+    goalId: z.string().min(1).max(160).optional(),
+    cardId: z.string().min(1).max(160).optional(),
+    turnId: TurnIdSchema.optional(),
+  })
+  .strict();
+
+const LocalCascadeAffectedSummarySchema = z
+  .object({
+    goals: z.array(
+      z
+        .object({
+          goalId: z.string().min(1),
+          threadId: ThreadIdSchema,
+          intent: z.string(),
+          running: z.boolean(),
+        })
+        .strict()
+    ),
+    cards: z.array(
+      z
+        .object({
+          cardId: z.string().min(1),
+          goalId: z.string().min(1),
+          description: z.string(),
+          running: z.boolean(),
+        })
+        .strict()
+    ),
+    tasks: z.array(
+      z
+        .object({
+          taskId: z.string().min(1),
+          threadId: ThreadIdSchema,
+          cardId: z.string().min(1).nullable(),
+          name: z.string(),
+          running: z.boolean(),
+        })
+        .strict()
+    ),
+    threads: z.array(
+      z
+        .object({
+          threadId: ThreadIdSchema,
+          name: z.string(),
+          status: z.string().min(1),
+          running: z.boolean(),
+        })
+        .strict()
+    ),
+    turns: z.array(
+      z
+        .object({
+          turnId: TurnIdSchema,
+          threadId: ThreadIdSchema,
+          status: z.string().min(1),
+          agentId: z.string().min(1).nullable(),
+          running: z.boolean(),
+        })
+        .strict()
+    ),
+    workers: z.array(
+      z
+        .object({
+          workerId: z.string().min(1),
+          threadId: ThreadIdSchema,
+          turnId: TurnIdSchema.nullable(),
+          role: z.enum(['coordinator', 'worker']),
+          running: z.boolean(),
+        })
+        .strict()
+    ),
+    pendingRequests: z.array(
+      z
+        .object({
+          requestId: z.string().min(1),
+          threadId: ThreadIdSchema,
+          kind: z.string().min(1),
+          label: z.string(),
+        })
+        .strict()
+    ),
+    totalAffectedCount: z.number().int().nonnegative(),
+    runningCount: z.number().int().nonnegative(),
+    hasRunningDescendants: z.boolean(),
+  })
+  .strict();
+
+const LocalCascadePreviewResponseSchema = z
+  .object({
+    workspaceId: WorkspaceIdSchema,
+    action: LocalCascadeActionSchema,
+    affected: LocalCascadeAffectedSummarySchema,
+    confirmationRequired: z.boolean(),
+    agentBlockedByDefault: z.boolean(),
+  })
+  .strict();
+
+const CascadePreviewOpInputSchema = LocalCascadePreviewRequestSchema.extend({
+  caller: z.unknown().transform(parseStorageCaller),
+}).strict();
+
+type CascadePreviewOpInput = z.output<typeof CascadePreviewOpInputSchema>;
+
+function isActiveTurnStatus(status: string): boolean {
+  return status === 'pending' || status === 'running';
+}
+
+function threadDisplayName(row: ThreadRow): string {
+  const name = row.thread.name?.trim();
+  if (name) return name;
+  const preview = row.thread.preview?.trim();
+  if (preview) return preview.slice(0, 80);
+  return 'Untitled conversation';
+}
+
+function gateLabel(gate: ReturnType<typeof rowToGateRecord>): string {
+  const op = gate.governedIntent?.operation;
+  if (typeof op === 'string' && op.length > 0) return op;
+  return gate.kind === 'approval' ? 'Approval request' : 'Question';
+}
+
+function readCoordinatorAgent(tx: StorageReadTx, row: GoalRow) {
+  const { workspaceId, threadId, goalId } = row.goal;
+  const scopes = tx.get<{ value: string }>(
+    'SELECT agent_scopes_json AS value FROM control_threads WHERE id=? AND workspace_id=?',
+    threadId,
+    workspaceId
+  )?.value;
+  for (const scopeKey of Object.keys(JSON.parse(scopes ?? '{}') as object)) {
+    const agent = readAgent(tx, { threadId, scopeKey });
+    if (agent?.fact.scope_kind === 'goal' && agent.fact.scope_ref === goalId) {
+      return agent;
+    }
+  }
+  return null;
+}
+
+function emptyAffected(): CascadeAffectedSummary {
+  return {
+    goals: [],
+    cards: [],
+    tasks: [],
+    threads: [],
+    turns: [],
+    workers: [],
+    pendingRequests: [],
+    totalAffectedCount: 0,
+    runningCount: 0,
+    hasRunningDescendants: false,
+  };
+}
+
+/**
+ * Computes the exact caller-visible blast radius of one cascading stop, cancel, archive, or delete.
+ * Private Threads unreadable by the caller are excluded so nothing is leaked across visibility boundaries.
+ */
+export function readCascadeAffectedInTx(
+  tx: StorageReadTx,
+  input: CascadePreviewRequest,
+  caller: StorageCaller
+): CascadeAffectedSummary {
+  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+
+  const goalsById = new Map<
+    string,
+    { goalId: string; threadId: string; intent: string; running: boolean }
+  >();
+  const cardsById = new Map<
+    string,
+    { cardId: string; goalId: string; description: string; running: boolean }
+  >();
+  const tasksByThreadId = new Map<
+    string,
+    { taskId: string; threadId: string; cardId: string | null; name: string; running: boolean }
+  >();
+  const threadsById = new Map<
+    string,
+    { threadId: string; name: string; status: string; running: boolean }
+  >();
+  const turnsById = new Map<
+    string,
+    { turnId: string; threadId: string; status: string; agentId: string | null; running: boolean }
+  >();
+  const workersByKey = new Map<
+    string,
+    {
+      workerId: string;
+      threadId: string;
+      turnId: string | null;
+      role: 'coordinator' | 'worker';
+      running: boolean;
+    }
+  >();
+  const requestsById = new Map<
+    string,
+    { requestId: string; threadId: string; kind: string; label: string }
+  >();
+
+  const unfinishedTurns = listUnfinishedTurnRows(tx, owner);
+  const unfinishedByThread = new Map<string, typeof unfinishedTurns>();
+  for (const row of unfinishedTurns) {
+    const list = unfinishedByThread.get(row.turn.threadId) ?? [];
+    list.push(row);
+    unfinishedByThread.set(row.turn.threadId, list);
+  }
+
+  const collectThreadExecution = (threadIds: ReadonlySet<string>) => {
+    for (const threadId of threadIds) {
+      const active = unfinishedByThread.get(threadId) ?? [];
+      for (const turnRow of active) {
+        const running = isActiveTurnStatus(turnRow.turn.status);
+        turnsById.set(turnRow.turn.id, {
+          turnId: turnRow.turn.id,
+          threadId,
+          status: turnRow.turn.status,
+          agentId: turnRow.turn.agentId ?? null,
+          running,
+        });
+        if (turnRow.turn.agentId && running) {
+          workersByKey.set(`worker:${turnRow.turn.id}`, {
+            workerId: turnRow.turn.agentId,
+            threadId,
+            turnId: turnRow.turn.id,
+            role: 'worker',
+            running: true,
+          });
+        }
+      }
+      const pendingGates = tx
+        .all<StoredGateRow>(
+          `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE workspace_id = ? AND thread_id = ? AND state = 'pending' ORDER BY created_at, request_id`,
+          input.workspaceId,
+          threadId
+        )
+        .map(rowToGateRecord);
+      for (const gate of pendingGates) {
+        requestsById.set(gate.requestId, {
+          requestId: gate.requestId,
+          threadId,
+          kind: gate.kind,
+          label: gateLabel(gate),
+        });
+      }
+    }
+  };
+
+  const addVisibleThreadFamily = (
+    seedThreadIds: readonly string[],
+    includeArchived: boolean
+  ): Set<string> => {
+    const included = new Set<string>();
+    if (seedThreadIds.length === 0) return included;
+    const family = listThreadFamilyRows(tx, owner, seedThreadIds);
+    for (const row of family) {
+      if (!mayReadThreadRecord(row.thread, caller)) continue;
+      if (!includeArchived && row.thread.status === 'archived') continue;
+      const active = (unfinishedByThread.get(row.thread.id) ?? []).some((t) =>
+        isActiveTurnStatus(t.turn.status)
+      );
+      threadsById.set(row.thread.id, {
+        threadId: row.thread.id,
+        name: threadDisplayName(row),
+        status: row.thread.status,
+        running: active,
+      });
+      included.add(row.thread.id);
+    }
+    return included;
+  };
+
+  const addGoalCascade = (goalRow: GoalRow, cardIdFilter: string | null) => {
+    const { goal } = goalRow;
+    if (goal.disposition !== null) return;
+    const seedThreads: string[] = [];
+
+    if (!cardIdFilter) {
+      seedThreads.push(goal.threadId);
+      const coordinator = readCoordinatorAgent(tx, goalRow);
+      const coordinatorTurnId =
+        typeof coordinator?.fact.turnId === 'string' ? coordinator.fact.turnId : null;
+      if (coordinatorTurnId) {
+        workersByKey.set(`coordinator:${goal.goalId}`, {
+          workerId: `coordinator:${goal.goalId}`,
+          threadId: goal.threadId,
+          turnId: coordinatorTurnId,
+          role: 'coordinator',
+          running: true,
+        });
+      }
+    }
+
+    const cards = cardIdFilter
+      ? [readCard(tx, goal.goalId, cardIdFilter).record]
+      : readCards(tx, goal.goalId);
+    const activeCards = cards.filter((card) => !card.cancelled);
+    const links = readTaskLinks(tx, goal.goalId).filter(
+      (link) => !cardIdFilter || link.cardId === cardIdFilter
+    );
+
+    const taskThreadIds = new Set<string>();
+    for (const link of links) {
+      const taskThread = readThreadRow(tx, owner, link.threadId);
+      if (!taskThread || !mayReadThreadRecord(taskThread.thread, caller)) continue;
+      seedThreads.push(taskThread.thread.id);
+      taskThreadIds.add(taskThread.thread.id);
+    }
+
+    const includedThreads = addVisibleThreadFamily(seedThreads, false);
+    collectThreadExecution(includedThreads);
+
+    const cardRunning = new Set<string>();
+    for (const link of links) {
+      if (!taskThreadIds.has(link.threadId)) continue;
+      const taskThread = readThreadRow(tx, owner, link.threadId);
+      if (!taskThread) continue;
+      const running = (unfinishedByThread.get(link.threadId) ?? []).some((t) =>
+        isActiveTurnStatus(t.turn.status)
+      );
+      if (running) cardRunning.add(link.cardId);
+      tasksByThreadId.set(link.threadId, {
+        taskId: link.threadId,
+        threadId: link.threadId,
+        cardId: link.cardId,
+        name: threadDisplayName(taskThread),
+        running,
+      });
+    }
+
+    for (const card of activeCards) {
+      cardsById.set(card.cardId, {
+        cardId: card.cardId,
+        goalId: goal.goalId,
+        description: card.description,
+        running: cardRunning.has(card.cardId),
+      });
+    }
+
+    if (!cardIdFilter) {
+      const goalRunning =
+        workersByKey.has(`coordinator:${goal.goalId}`) ||
+        [...includedThreads].some((tid) =>
+          (unfinishedByThread.get(tid) ?? []).some((t) => isActiveTurnStatus(t.turn.status))
+        );
+      goalsById.set(goal.goalId, {
+        goalId: goal.goalId,
+        threadId: goal.threadId,
+        intent: goal.intent,
+        running: goalRunning,
+      });
+    }
+  };
+
+  switch (input.action) {
+    case 'goal.cancel': {
+      if (!input.threadId) throw new StorageOperationRefusalError('not_found');
+      const goalRow = visibleGoal(
+        tx,
+        { workspaceId: input.workspaceId, threadId: input.threadId, goalId: input.goalId },
+        caller
+      );
+      if (!goalRow) return emptyAffected();
+      addGoalCascade(goalRow, null);
+      break;
+    }
+    case 'goal.card.cancel': {
+      if (!input.threadId || !input.cardId) throw new StorageOperationRefusalError('not_found');
+      const goalRow = visibleGoal(
+        tx,
+        { workspaceId: input.workspaceId, threadId: input.threadId, goalId: input.goalId },
+        caller
+      );
+      if (!goalRow) return emptyAffected();
+      addGoalCascade(goalRow, input.cardId);
+      break;
+    }
+    case 'thread.archive': {
+      if (!input.threadId) throw new StorageOperationRefusalError('not_found');
+      const root = readThreadRow(tx, owner, input.threadId);
+      if (!root || !mayReadThreadRecord(root.thread, caller)) {
+        throw new StorageOperationRefusalError('not_found');
+      }
+      const familyThreads = addVisibleThreadFamily([input.threadId], false);
+      collectThreadExecution(familyThreads);
+      // If archiving a Goal's own Thread, include that Goal's open work too.
+      for (const goalId of openGoalIds(tx, input.threadId)) {
+        const goalRow = readGoal(tx, { workspaceId: input.workspaceId, goalId });
+        if (goalRow && goalRow.goal.threadId === input.threadId) {
+          addGoalCascade(goalRow, null);
+        }
+      }
+      break;
+    }
+    case 'turn.interrupt': {
+      if (!input.threadId || !input.turnId) throw new StorageOperationRefusalError('not_found');
+      const thread = readThreadRow(tx, owner, input.threadId);
+      if (!thread || !mayReadThreadRecord(thread.thread, caller)) {
+        throw new StorageOperationRefusalError('not_found');
+      }
+      const turnRow = readTurnRow(tx, owner, input.turnId);
+      if (!turnRow || turnRow.turn.threadId !== input.threadId) {
+        throw new StorageOperationRefusalError('not_found');
+      }
+      const running = isActiveTurnStatus(turnRow.turn.status);
+      if (running) {
+        turnsById.set(turnRow.turn.id, {
+          turnId: turnRow.turn.id,
+          threadId: input.threadId,
+          status: turnRow.turn.status,
+          agentId: turnRow.turn.agentId ?? null,
+          running: true,
+        });
+        if (turnRow.turn.agentId) {
+          workersByKey.set(`worker:${turnRow.turn.id}`, {
+            workerId: turnRow.turn.agentId,
+            threadId: input.threadId,
+            turnId: turnRow.turn.id,
+            role: 'worker',
+            running: true,
+          });
+        }
+      }
+      const turnGates = tx
+        .all<StoredGateRow>(
+          `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE workspace_id = ? AND thread_id = ? AND state = 'pending' AND (raising_turn_id = ? OR delivery_turn_id = ?) ORDER BY created_at, request_id`,
+          input.workspaceId,
+          input.threadId,
+          input.turnId,
+          input.turnId
+        )
+        .map(rowToGateRecord);
+      for (const gate of turnGates) {
+        requestsById.set(gate.requestId, {
+          requestId: gate.requestId,
+          threadId: input.threadId,
+          kind: gate.kind,
+          label: gateLabel(gate),
+        });
+      }
+      break;
+    }
+    case 'workspace.archive':
+    case 'workspace.delete': {
+      const includeArchived = input.action === 'workspace.delete';
+      const allThreads = listThreadRows(tx, owner, '', 10_000);
+      const visibleIds = new Set<string>();
+      for (const row of allThreads) {
+        if (!mayReadThreadRecord(row.thread, caller)) continue;
+        if (!includeArchived && row.thread.status === 'archived') continue;
+        const active = (unfinishedByThread.get(row.thread.id) ?? []).some((t) =>
+          isActiveTurnStatus(t.turn.status)
+        );
+        threadsById.set(row.thread.id, {
+          threadId: row.thread.id,
+          name: threadDisplayName(row),
+          status: row.thread.status,
+          running: active,
+        });
+        visibleIds.add(row.thread.id);
+      }
+      collectThreadExecution(visibleIds);
+      for (const goalId of openGoalIds(tx, null)) {
+        const goalRow = readGoal(tx, { workspaceId: input.workspaceId, goalId });
+        if (!goalRow) continue;
+        const goalThread = readThreadRow(tx, owner, goalRow.goal.threadId);
+        if (!goalThread || !mayReadThreadRecord(goalThread.thread, caller)) continue;
+        addGoalCascade(goalRow, null);
+      }
+      break;
+    }
+  }
+
+  const goals = [...goalsById.values()];
+  const cards = [...cardsById.values()];
+  const tasks = [...tasksByThreadId.values()];
+  const threads = [...threadsById.values()];
+  const turns = [...turnsById.values()];
+  const workers = [...workersByKey.values()];
+  const pendingRequests = [...requestsById.values()];
+
+  const runningTurnIds = new Set(turns.filter((t) => t.running).map((t) => t.turnId));
+  const extraRunningWorkers = workers.filter(
+    (w) => w.running && (!w.turnId || !runningTurnIds.has(w.turnId))
+  ).length;
+  const runningCount = runningTurnIds.size + extraRunningWorkers;
+  const hasRunningDescendants = runningCount > 0;
+  const totalAffectedCount =
+    goals.length +
+    cards.length +
+    tasks.length +
+    threads.length +
+    turns.length +
+    workers.length +
+    pendingRequests.length;
+
+  return {
+    goals,
+    cards,
+    tasks,
+    threads,
+    turns,
+    workers,
+    pendingRequests,
+    totalAffectedCount,
+    runningCount,
+    hasRunningDescendants,
+  };
+}
+
+/** Storage operations owned by History for live cascade blast-radius previews. */
+export const workLineageOperations = defineOwnerStorageOperations('History', {
+  previewCascade: {
+    kind: 'read',
+    op: 'history.work.cascade-preview',
+    families: ['workspace'],
+    bindSubject: (input: CascadePreviewOpInput) => `workspace:${input.workspaceId}`,
+    validateInput: (payload: unknown) => CascadePreviewOpInputSchema.parse(payload),
+    validateOutput: (value: unknown) => LocalCascadePreviewResponseSchema.parse(value),
+    authorize: (ctx: StorageReadContext, input: CascadePreviewOpInput) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    handler: (ctx: StorageReadContext, input: CascadePreviewOpInput) => {
+      const { caller, ...request } = input;
+      const affected = readCascadeAffectedInTx(ctx.tx, request, caller);
+      return {
+        workspaceId: input.workspaceId,
+        action: input.action,
+        affected,
+        confirmationRequired:
+          affected.hasRunningDescendants ||
+          input.action === 'workspace.delete' ||
+          input.action === 'turn.interrupt',
+        agentBlockedByDefault: affected.hasRunningDescendants,
+      };
+    },
+  },
+});
+
+/** Runs a live blast-radius preview against the Workspace database off-Main. */
+export async function previewCascadeImpact(
+  dataRoot: string,
+  input: CascadePreviewRequest,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<CascadePreviewResponse> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, {
+    access: 'read',
+    signal,
+  });
+  return getCoreStorageClient(dataRoot).read(
+    target,
+    workLineageOperations.ops.previewCascade,
+    { ...input, caller },
+    { signal }
+  );
+}
+
+/** Caller metadata used to distinguish human callers from agent/model/remote-MCP callers. */
+export interface CascadeCallerMeta {
+  readonly kind: 'public' | 'coordinator' | 'worker';
+  readonly delivery?: 'human' | 'model' | undefined;
+  readonly ingress?: 'remote-mcp' | undefined;
+  readonly actorKind: string;
+}
+
+/** True when a cascading command is invoked by an agent, Coordinator, Worker, or remote MCP client. */
+export function isAgentCascadeCaller(caller: CascadeCallerMeta): boolean {
+  return (
+    caller.kind === 'coordinator' ||
+    caller.kind === 'worker' ||
+    caller.delivery === 'model' ||
+    caller.ingress === 'remote-mcp' ||
+    caller.actorKind === 'agent'
+  );
+}
+
+export type CascadeGuardDecision =
+  | { readonly allowed: true }
+  | {
+      readonly allowed: false;
+      readonly code: 'cascade_blocked_for_agent' | 'cascade_confirmation_required';
+      readonly message: string;
+      readonly affected: CascadeAffectedSummary;
+    };
+
+/**
+ * Enforces the #978 cascade running-descendant guard:
+ * - Agent callers are refused by default whenever running descendants would be stopped.
+ * - Human callers must pass explicit `confirmRunningCascade: true` when running descendants exist.
+ */
+export function classifyCascadeGuard(
+  action: CascadeAction,
+  affected: CascadeAffectedSummary,
+  caller: CascadeCallerMeta,
+  confirmRunningCascade?: boolean
+): CascadeGuardDecision {
+  if (!affected.hasRunningDescendants) return { allowed: true };
+  if (isAgentCascadeCaller(caller)) {
+    return {
+      allowed: false,
+      code: 'cascade_blocked_for_agent',
+      message: `Refused ${action}: ${affected.runningCount} running descendant(s) would be stopped. Agent callers cannot cascade over running work by default.`,
+      affected,
+    };
+  }
+  if (confirmRunningCascade !== true) {
+    return {
+      allowed: false,
+      code: 'cascade_confirmation_required',
+      message: `Confirmation required before ${action}: ${affected.runningCount} running descendant(s) would be stopped.`,
+      affected,
+    };
+  }
+  return { allowed: true };
+}

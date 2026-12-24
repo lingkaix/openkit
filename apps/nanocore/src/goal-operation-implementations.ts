@@ -10,6 +10,7 @@ import {
 import { OperationError } from './operation-error.js';
 import { type Change, goalOperations } from './runtime/goal-commands.js';
 import { COMPLETION_ACCEPTANCE, PLAN_APPROVAL } from './runtime/goal-decisions.js';
+import { classifyCascadeGuard, previewCascadeImpact } from './runtime/work-lineage.js';
 import { getCoreStorageClient } from './storage/core-write-entry.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 
@@ -129,8 +130,39 @@ export function createGoalOperationImplementations(
       command(context, { ...input, operation: 'goal.card.create' }),
     'goal.card.edit': (input, context) =>
       command(context, { ...input, operation: 'goal.card.edit' }),
-    'goal.card.cancel': (input, context) =>
-      command(context, { ...input, operation: 'goal.card.cancel' }),
+    'goal.card.cancel': async (input, context) => {
+      const { confirmRunningCascade, ...rest } = input;
+      const preview = await previewCascadeImpact(
+        dataRoot,
+        {
+          workspaceId: rest.workspaceId,
+          action: 'goal.card.cancel',
+          threadId: rest.threadId,
+          goalId: rest.goalId,
+          cardId: rest.cardId,
+        },
+        context.caller,
+        context.signal
+      );
+      const decision = classifyCascadeGuard(
+        'goal.card.cancel',
+        preview.affected,
+        {
+          kind: context.kind,
+          delivery: context.delivery,
+          ingress: context.ingress,
+          actorKind: context.actorRef.kind,
+        },
+        confirmRunningCascade
+      );
+      if (!decision.allowed) {
+        throw new OperationError(decision.code, decision.message, 409, {
+          details: { action: 'goal.card.cancel', affected: decision.affected },
+        });
+      }
+      const viewResult = await command(context, { ...rest, operation: 'goal.card.cancel' });
+      return { ...viewResult, affected: preview.affected };
+    },
     'goal.plan.propose': (input, context) =>
       command(context, { ...input, operation: 'goal.plan.propose' }),
     'goal.plan.approve': (input, context) => decide(context, PLAN_APPROVAL, input),
@@ -146,7 +178,38 @@ export function createGoalOperationImplementations(
         );
       return decide(context, COMPLETION_ACCEPTANCE, { ...address, pendingRequestId, decision });
     },
-    'goal.cancel': (input, context) => command(context, { ...input, operation: 'goal.cancel' }),
+    'goal.cancel': async (input, context) => {
+      const { confirmRunningCascade, ...rest } = input;
+      const preview = await previewCascadeImpact(
+        dataRoot,
+        {
+          workspaceId: rest.workspaceId,
+          action: 'goal.cancel',
+          threadId: rest.threadId,
+          goalId: rest.goalId,
+        },
+        context.caller,
+        context.signal
+      );
+      const decision = classifyCascadeGuard(
+        'goal.cancel',
+        preview.affected,
+        {
+          kind: context.kind,
+          delivery: context.delivery,
+          ingress: context.ingress,
+          actorKind: context.actorRef.kind,
+        },
+        confirmRunningCascade
+      );
+      if (!decision.allowed) {
+        throw new OperationError(decision.code, decision.message, 409, {
+          details: { action: 'goal.cancel', affected: decision.affected },
+        });
+      }
+      const viewResult = await command(context, { ...rest, operation: 'goal.cancel' });
+      return { ...viewResult, affected: preview.affected };
+    },
     'goal.read': (input, context) => view(context, input),
   } satisfies Partial<FamilyImplementations<typeof GOAL_OPERATION_DEFINITIONS>>;
 }

@@ -218,6 +218,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'task.start', disposition: { kind: 'roadmap', issue: 954 } },
   { key: 'task.steer', disposition: { kind: 'live', surface: 'thread' } },
   { key: 'thread.archive', disposition: { kind: 'live', surface: 'thread' } },
+  { key: 'work.cascade-preview', disposition: { kind: 'live', surface: 'thread' } },
   { key: 'thread.create', disposition: { kind: 'live', surface: 'thread' } },
   { key: 'thread.dashboard', disposition: { kind: 'live', surface: 'thread' } },
   { key: 'thread.item-body', disposition: { kind: 'live', surface: 'thread' } },

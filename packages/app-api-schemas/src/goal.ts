@@ -14,6 +14,7 @@ import {
   GoalViewSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
+import { CascadeAffectedSummarySchema } from './cascade.js';
 import type { OperationDefinition } from './operation-contract.js';
 
 /** Shared Goal identities and compare-and-set revisions. */
@@ -171,9 +172,18 @@ export const GOAL_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
+    outputSchema: GoalViewSchema.extend({
+      affected: CascadeAffectedSummarySchema.optional(),
+    }),
     description: 'Cancel a card and ask its linked Task owner to interrupt running work.',
     inputSchema: z
-      .object({ ...command, cardId: id, expectedRevision: revision, reason: text })
+      .object({
+        ...command,
+        cardId: id,
+        expectedRevision: revision,
+        reason: text,
+        confirmRunningCascade: z.boolean().optional(),
+      })
       .strict(),
   },
   'goal.plan.propose': {
@@ -210,9 +220,19 @@ export const GOAL_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
+    outputSchema: GoalViewSchema.extend({
+      affected: CascadeAffectedSummarySchema.optional(),
+    }),
     credentials: publicCredentials.filter((credential) => credential !== 'coordinator'),
     description: 'Cancel a Goal and invalidate all its open Plan and completion requests.',
-    inputSchema: z.object({ ...command, expectedRevision: revision, reason: text }).strict(),
+    inputSchema: z
+      .object({
+        ...command,
+        expectedRevision: revision,
+        reason: text,
+        confirmRunningCascade: z.boolean().optional(),
+      })
+      .strict(),
   },
   'goal.completion.accept': {
     stability: 'settled',
