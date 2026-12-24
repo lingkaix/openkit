@@ -69,7 +69,6 @@ Decision records are not indexed. Owners link them; list `docs/decisions/` to se
 
 ## User Manuals
 
-- `docs/manual/nanocore-data-root-config.en.md` — Accepted — The maintained NanoCore configuration reference is packaged in the operations Skill.
 - `skills/openkit-ops/references/getting-started.en.md` — Accepted — This procedure requires an authorized host, a supported container runtime for App-image deployment, persistent storage and a selected release or source…
 - `skills/openkit-ops/references/nanocore-data-root-config.en.md` — Accepted — This manual describes the authored JSONC configuration loaded by NanoCore from `OPENKITDATAROOT`.
 - `skills/openkit-ops/references/nanocore-deployment-modes.en.md` — Accepted — This manual explains the two supported NanoCore product modes and their shared NanoHost worker-runtime boundary.

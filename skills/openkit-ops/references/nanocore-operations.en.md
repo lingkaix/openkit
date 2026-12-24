@@ -522,7 +522,7 @@ A fresh installation has no Server notebook. The first of these operations creat
 
 A run publishes its edit only when `knowledgeMaintenance` in `server.jsonc` is enabled, the edit removes no page, and it changes no page that this setting reserves for review. Otherwise the outcome is `review-required`. Read the exact candidate with `knowledge.server.proposal.read` and follow every preview cursor, then decide it with `knowledge.server.proposal.decide`. A model cannot decide it. A candidate for an earlier revision cannot be accepted; ask for a new run.
 
-Every administrator reads the Thread of these runs. For that reason only a person can ask for one. An Assistant or a Worker that asks gets `shared_conversation_required`.
+Every administrator reads the Thread of these runs. For that reason only a person, or the daily schedule in `knowledgeMaintenance` of `server.jsonc`, can start one. An Assistant or a Worker that asks gets `shared_conversation_required`.
 
 A search with `knowledge.retrieval` and `"sourceScope": "server"` reads the Server notebook. The caller must administer the Server; Workspace membership is not sufficient. Server Knowledge never comes into Workspace work by itself, and it is not part of a Workspace export. `knowledge.ask` answers from the Workspace notebook and names an existing Server notebook as a source that it did not use.
 
