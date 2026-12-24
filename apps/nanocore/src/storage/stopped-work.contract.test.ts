@@ -116,10 +116,13 @@ it('frees a Thread from lost work by one decision of an administrator, and keeps
   await interrupted(core, task);
   await host.connect();
 
-  const nextId = randomUUID();
   const next = { workspaceId, threadId: task.threadId, input: 'Go on.' };
-  const startNext = () => core.call('task.start', next, owner.session, nextId);
-  expect(await startNext()).toMatchObject({ status: 409, body: { code: 'recovery_required' } });
+  const startNext = (requestId: string) => core.call('task.start', next, owner.session, requestId);
+  const refusedId = randomUUID();
+  expect(await startNext(refusedId)).toMatchObject({
+    status: 409,
+    body: { code: 'recovery_required' },
+  });
 
   const [{ target, abandonment }] = (await cleanupView(core)).of('execution-attempt');
   const { expectedRevision, scopes, remainingScopeRefs } = abandonment;
@@ -159,10 +162,11 @@ it('frees a Thread from lost work by one decision of an administrator, and keeps
     body: { code: 'revision_conflict' },
   });
 
-  // The outcome stays unknown, and the Thread takes the request that it refused before.
+  // The outcome stays unknown, and the Thread takes work again. The refused request starts nothing later.
   expect(await readTask(core, task, owner)).toEqual(before);
   host.worker = completeTurn;
-  const started = ok(await startNext());
+  expect(ok(await startNext(refusedId)).turn.status).toBe('failed');
+  const started = ok(await startNext(randomUUID()));
   const { of } = await cleanupView(core);
   expect(of('execution-attempt').filter((item) => item.target.turnId === task.turnId)).toEqual([]);
   // The decision frees no place on the Host.

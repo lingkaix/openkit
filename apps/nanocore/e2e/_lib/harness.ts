@@ -225,6 +225,9 @@ export async function startNanoCoreHarness(
   try {
     await waitForHealth(baseUrl, child, output);
   } catch (error) {
+    const portWasTaken = output
+      .stderr()
+      .includes(`EADDRINUSE: address already in use 127.0.0.1:${port}`);
     // Failed-start tests retain caller-owned evidence but must never leak a writer.
     activeHarnessProcesses.delete(active);
     try {
@@ -233,6 +236,7 @@ export async function startNanoCoreHarness(
       if (!options.dataRoot) await removeDataRoot(dataRoot);
       activeHarnessProcesses.delete(active);
     }
+    if (portWasTaken && options.port === undefined) return startNanoCoreHarness(options);
     throw error;
   }
 
@@ -639,6 +643,12 @@ async function waitForHealth(
       throw new Error(
         `NanoCore exited before health check passed: ${process.exitCode}\nstdout:\n${output.stdout()}\nstderr:\n${output.stderr()}`
       );
+    }
+
+    // Another test can have taken the port meanwhile. Its Core answers too, and can end at any time.
+    if (!output.stdout().includes(new URL(baseUrl).host)) {
+      await sleep(50);
+      continue;
     }
 
     try {
