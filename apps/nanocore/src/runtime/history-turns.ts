@@ -43,7 +43,11 @@ import {
   type TurnRow,
 } from './history-records.js';
 import { closeTurnObservations } from './turn-observation-writes.js';
-import { recordTranscriptCheck, type WorkerTranscriptCheck } from './worker-transcript-evidence.js';
+import {
+  recordTranscriptCheck,
+  recordWorkerRunEvidence,
+  type WorkerTranscriptCheck,
+} from './worker-transcript-evidence.js';
 
 /** Facts of a live Turn that its owner may still change. Lifecycle state is not one of them. */
 export type TurnFacts = Partial<
@@ -78,6 +82,8 @@ export interface TurnEnding {
   readonly items?: readonly Item[] | undefined;
   /** What Core got of the transcript of the Worker, and what it found. */
   readonly transcript?: WorkerTranscriptCheck | undefined;
+  /** Present only when the Host proved that the Sandbox of this Turn is gone. */
+  readonly sandboxReleased?: boolean | undefined;
 }
 
 export function isEndedTurn(state: TurnState): boolean {
@@ -434,6 +440,12 @@ export function endTurn(
     { key: turnEndKey(turnId), digest: digestEnding(ending) }
   );
   if (ending.transcript) recordTranscriptCheck(writer, turnId, ending.transcript);
+  recordWorkerRunEvidence(writer, turnId, {
+    packageSnapshotId: ending.transcript?.packageSnapshotId ?? null,
+    launchId: ending.transcript?.launchId ?? null,
+    sandboxReleased: ending.sandboxReleased === true,
+    outcome,
+  });
   releaseAgent(writer, before);
   publishTurnEnd(writer, turnId);
 }

@@ -4,6 +4,7 @@ import { LaunchIdSchema, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from 
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { publishImmutableFile, readVerifiedFile } from '../storage/content-body.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
@@ -11,19 +12,22 @@ import {
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
+  type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
 import {
   type EvidenceBundleRow,
   evidenceBundleFromRow,
   recordEvidenceBundleInTx,
 } from '../storage/evidence-bundle-records.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type AgentEnvironmentPackageSnapshotReadRecord,
   admittedPolicyDigest,
 } from './aep-snapshot-worker-ops.js';
 import { type HistoryWriter, refuseHistoryConflict } from './history-events.js';
-import { historyIntegrityError, readTurnRow } from './history-records.js';
+import { historyIntegrityError, readTurnRow, type TurnRow } from './history-records.js';
 import { type RuntimeEvidence, recordRuntimeEvidenceInTx } from './runtime-evidence-v1.js';
+import type { WorkspaceHistoryScope } from './work-history.js';
 
 /** What Core knows about one file that a Worker writes about its Turn, before it looks at its records. */
 export const TranscriptFileSchema = z.strictObject({
@@ -78,6 +82,16 @@ const KeepInputSchema = z.strictObject({
     .min(1),
 });
 type KeepInput = z.output<typeof KeepInputSchema>;
+
+const TeardownInputSchema = z.strictObject({
+  caller: z.strictObject({ kind: z.literal('core') }),
+  workspaceId: WorkspaceIdSchema,
+  threadId: ThreadIdSchema,
+  turnId: TurnIdSchema,
+  launchId: LaunchIdSchema.nullable(),
+  packageSnapshotId: z.string().min(1).nullable(),
+});
+type TeardownInput = z.output<typeof TeardownInputSchema>;
 
 // One package starts one Worker for one Turn, so it names the records of its transcript.
 const recordId = (prefix: 'evb' | 'rte', packageSnapshotId: string) =>
@@ -144,6 +158,54 @@ export const workerTranscriptOperations = defineOwnerStorageOperations('History'
         requiredFeatures: ['evidence.bundle.v1', 'worker.runtime-provenance.v1'],
         createdAt: ctx.now,
       });
+      return null;
+    },
+  },
+  teardown: {
+    kind: 'write',
+    op: 'history.worker-run.teardown',
+    families: ['workspace'],
+    whileArchiving: true,
+    validateInput: (payload: unknown): TeardownInput => {
+      const { success, data } = TeardownInputSchema.safeParse(payload);
+      if (success) return data;
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'History',
+        check: 'worker-run',
+        stage: 'validate',
+      });
+    },
+    bindSubject: ({ workspaceId }: TeardownInput) => `workspace:${workspaceId}`,
+    authorize: (_ctx: StorageReadContext, { caller }: TeardownInput) => ({
+      allowed: true as const,
+      grant: caller,
+    }),
+    validateOutput: (value: unknown) => value as null,
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' as const },
+    handler: (ctx: StorageWriteContext, input: TeardownInput): null => {
+      const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+      const row = readTurnRow(ctx.tx, owner, input.turnId);
+      // Release already happened. A missing Turn has nothing to attach, so it does not fail the release.
+      if (!row) return null;
+      if (row.turn.threadId !== input.threadId) refuseHistoryConflict('run-evidence');
+      recordWorkerRunEvidence(
+        {
+          tx: ctx.tx,
+          owner,
+          contentRoot: null,
+          now: ctx.now,
+          requestId: null,
+          generation: ctx.generation,
+        },
+        input.turnId,
+        {
+          packageSnapshotId: input.packageSnapshotId,
+          launchId: input.launchId,
+          sandboxReleased: true,
+          outcome: endedOutcome(row),
+        }
+      );
       return null;
     },
   },
@@ -318,4 +380,310 @@ function coverageOf({ name, state, reason }: ReturnType<typeof describeFiles>[nu
     unknown: 'not known',
   }[state];
   return `${name}: ${what} (${reason ?? 'not_stored'}).`;
+}
+
+/** How the Turn ended, as far as a checkpoint record may say. A live Turn has no ending. */
+type RunOutcome = 'completed' | 'failed' | 'cancelled' | 'interrupted';
+
+/** Facts the ending already has. Nothing here is read back from a Sandbox. */
+export interface WorkerRunEvidence {
+  readonly packageSnapshotId: string | null;
+  readonly launchId: string | null;
+  /** True only after the Host proved that an admitted Sandbox is gone. */
+  readonly sandboxReleased: boolean;
+  /** Null while the Turn has not ended. The checkpoint is not written then. */
+  readonly outcome: RunOutcome | null;
+}
+
+interface CheckpointFacts {
+  readonly checkpoint_id: string;
+  readonly goal_id: string | null;
+  readonly task_id: string | null;
+  readonly request_input_hash: string;
+  readonly worker_session_id: string | null;
+  readonly context_digest: string | null;
+  readonly stop_reason: string | null;
+}
+
+const TAKEN_CONTEXT = /^ctxpkg_sha256_[a-f0-9]{64}$/;
+
+const runRecordId = (prefix: 'evb' | 'rte', kind: string, key: string) =>
+  `${prefix}_${sha256Hex(`${kind}:${key}`).slice(0, 24)}`;
+
+const contentDigest = (text: string) => `sha256:${sha256Hex(text)}`;
+
+function named(value: string | null): string | null {
+  return value !== null && value.length > 0 ? value : null;
+}
+
+function launchIdOf(sessionId: string | null, fallback: string | null): string | null {
+  if (sessionId !== null && LaunchIdSchema.safeParse(sessionId).success) return sessionId;
+  if (fallback !== null && LaunchIdSchema.safeParse(fallback).success) return fallback;
+  return null;
+}
+
+function endedOutcome(row: TurnRow): RunOutcome | null {
+  if (row.state === 'Completed') return 'completed';
+  if (row.state === 'Failed') return 'failed';
+  if (row.state !== 'Cancelled') return null;
+  return row.stored.terminalReason === 'interrupted' ? 'interrupted' : 'cancelled';
+}
+
+function evidenceOutcome(outcome: RunOutcome): RuntimeEvidence['outcome'] {
+  switch (outcome) {
+    case 'completed':
+      return 'succeeded';
+    case 'failed':
+      return 'failed';
+    case 'cancelled':
+      return 'cancelled';
+    case 'interrupted':
+      return 'unknown';
+  }
+}
+
+function runtimeListed(tx: StorageReadTx, id: string): boolean {
+  return (
+    tx.get<{ readonly id: string }>(
+      'SELECT runtime_evidence_id AS id FROM runtime_evidence WHERE runtime_evidence_id = ?',
+      id
+    ) !== undefined
+  );
+}
+
+function bundleCreatedAt(tx: StorageReadTx, id: string): string | null {
+  return (
+    tx.get<{ readonly created_at: string }>(
+      'SELECT created_at FROM evidence_bundles WHERE evidence_bundle_id = ?',
+      id
+    )?.created_at ?? null
+  );
+}
+
+/**
+ * Lists what a Worker Turn already stored: the checkpoint, what was placed in the Sandbox, and the
+ * teardown when that release is proved. A repeat keeps the first record. A missing fact is absent.
+ */
+export function recordWorkerRunEvidence(
+  writer: HistoryWriter,
+  turnId: string,
+  input: WorkerRunEvidence
+): void {
+  if (writer.owner.kind !== 'workspace') return;
+  const turn = readTurnRow(writer.tx, writer.owner, turnId)?.turn;
+  if (!turn) return;
+  const { workspaceId } = writer.owner;
+  const checkpoint = writer.tx.get<CheckpointFacts>(
+    `SELECT checkpoint_id, goal_id, task_id, request_input_hash, worker_session_id,
+            context_digest, stop_reason
+       FROM worker_turn_checkpoints
+      WHERE workspace_id = ? AND turn_id = ?`,
+    workspaceId,
+    turnId
+  );
+  const goalId = named(checkpoint?.goal_id ?? null);
+  const taskId = named(checkpoint?.task_id ?? null);
+  const launchId = launchIdOf(checkpoint?.worker_session_id ?? null, input.launchId);
+  const taken =
+    checkpoint?.context_digest && TAKEN_CONTEXT.test(checkpoint.context_digest)
+      ? checkpoint.context_digest
+      : null;
+  const packageId = input.packageSnapshotId;
+  const placed =
+    packageId !== null &&
+    writer.tx.get<{ readonly placed: number }>(
+      `SELECT 1 AS placed FROM workspace_materialization_records
+        WHERE workspace_id = ? AND package_snapshot_id = ?
+        LIMIT 1`,
+      workspaceId,
+      packageId
+    ) !== undefined;
+  const shared = {
+    workspaceId,
+    threadId: turn.threadId,
+    turnId,
+    goalId,
+    taskId,
+    launchId,
+    tx: writer.tx,
+    now: writer.now,
+  };
+  if (checkpoint && input.outcome !== null) {
+    const digest = contentDigest(
+      `${checkpoint.checkpoint_id}\n${checkpoint.request_input_hash}\n${taken ?? ''}`
+    );
+    listRunFact(shared, {
+      kind: 'worker-checkpoint',
+      key: turnId,
+      phase: 'checkpoint',
+      summary: 'The checkpoint of this Worker Turn.',
+      sandboxSummary: null,
+      controlSummary: null,
+      outcome: evidenceOutcome(input.outcome),
+      stopReason: named(checkpoint.stop_reason),
+      contentDigests: [digest],
+    });
+  }
+  if (taken !== null) {
+    const summary = 'The Context Package this Worker started with.';
+    listRunFact(shared, {
+      kind: 'worker-sandbox-input',
+      key: packageId ?? turnId,
+      phase: 'sandbox-create',
+      summary,
+      sandboxSummary: summary,
+      controlSummary: null,
+      outcome: 'succeeded',
+      stopReason: null,
+      contentDigests: [taken],
+    });
+  } else if (packageId !== null && placed) {
+    const summary =
+      'An input was placed in the Sandbox. Nothing shows that the Worker started with it.';
+    listRunFact(shared, {
+      kind: 'worker-sandbox-input',
+      key: packageId,
+      phase: 'sandbox-create',
+      summary,
+      sandboxSummary: summary,
+      controlSummary: null,
+      outcome: 'succeeded',
+      stopReason: null,
+      contentDigests: [contentDigest(`placed:${packageId}`)],
+    });
+  }
+  if (input.sandboxReleased) {
+    const key = packageId ?? turnId;
+    listRunFact(shared, {
+      kind: 'worker-teardown',
+      key,
+      phase: 'teardown',
+      summary: 'The Host proved that this Sandbox is gone.',
+      sandboxSummary: null,
+      controlSummary: 'The Host proved that this Sandbox is gone.',
+      outcome: 'succeeded',
+      stopReason: null,
+      contentDigests: [contentDigest(`teardown:${key}`)],
+    });
+  }
+}
+
+interface RunFact {
+  readonly kind: 'worker-sandbox-input' | 'worker-checkpoint' | 'worker-teardown';
+  readonly key: string;
+  readonly phase: RuntimeEvidence['phase'];
+  readonly summary: string;
+  readonly sandboxSummary: string | null;
+  readonly controlSummary: string | null;
+  readonly outcome: RuntimeEvidence['outcome'];
+  readonly stopReason: string | null;
+  readonly contentDigests: readonly string[];
+}
+
+function listRunFact(
+  scope: {
+    readonly tx: StorageWriteTx;
+    readonly now: string;
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly goalId: string | null;
+    readonly taskId: string | null;
+    readonly launchId: string | null;
+  },
+  fact: RunFact
+): void {
+  const runtimeId = runRecordId('rte', fact.kind, fact.key);
+  if (runtimeListed(scope.tx, runtimeId)) return;
+  const bundleId = runRecordId('evb', fact.kind, fact.key);
+  const createdAt = bundleCreatedAt(scope.tx, bundleId) ?? scope.now;
+  const digests = [...fact.contentDigests];
+  recordEvidenceBundleInTx(scope.tx, {
+    id: bundleId,
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+    goalId: scope.goalId,
+    turnId: scope.turnId,
+    launchId: scope.launchId,
+    backendType: 'nanohost',
+    sourceKind: fact.kind,
+    summary: fact.summary,
+    rawEvidenceRefs: [],
+    redactedEvidenceRefs: [],
+    contentDigests: digests,
+    retentionClass: 'turn-evidence',
+    sensitivityClass: 'product-safe',
+    importStatus: 'collected',
+    requiredFeatures: ['evidence.bundle.v1'],
+    createdAt,
+  });
+  recordRuntimeEvidenceInTx(scope.tx, {
+    id: runtimeId,
+    workspaceId: scope.workspaceId,
+    threadId: scope.threadId,
+    turnId: scope.turnId,
+    goalId: scope.goalId,
+    taskId: scope.taskId,
+    launchId: scope.launchId,
+    backendType: 'nanohost',
+    backendVersion: null,
+    placement: 'unknown',
+    phase: fact.phase,
+    summary: fact.summary,
+    policyDigest: null,
+    workerImage: null,
+    sandboxSummary: fact.sandboxSummary,
+    capabilitySummary: null,
+    uploadManifest: [],
+    downloadManifest: [],
+    transcriptSummary: null,
+    workspaceChangeSummary: null,
+    controlSummary: fact.controlSummary,
+    outcome: fact.outcome,
+    exitCode: null,
+    signal: null,
+    stopReason: fact.stopReason,
+    errorCode: null,
+    errorMessage: null,
+    redactedStdoutSummary: null,
+    redactedStderrSummary: null,
+    evidenceBundleIds: [bundleId],
+    contentDigests: digests,
+    requiredFeatures: ['runtime.evidence.v1'],
+    createdAt,
+    startedAt: null,
+    completedAt: createdAt,
+    collectedAt: createdAt,
+  });
+}
+
+/**
+ * Records a teardown that was proved after the Turn had already ended.
+ *
+ * The release itself is unchanged. A failure here does not put the Sandbox back.
+ */
+export async function recordProvedSandboxTeardown(
+  scope: WorkspaceHistoryScope,
+  input: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly launchId: string | null;
+    readonly packageSnapshotId: string | null;
+  }
+): Promise<void> {
+  const { dataRoot, owner, signal } = scope;
+  const target = await workspaceTarget(dataRoot, owner.workspaceId, { access: 'write', signal });
+  await getCoreStorageClient(dataRoot).write(
+    target,
+    workerTranscriptOperations.ops.teardown,
+    {
+      caller: { kind: 'core' },
+      workspaceId: owner.workspaceId,
+      threadId: input.threadId,
+      turnId: input.turnId,
+      launchId: input.launchId,
+      packageSnapshotId: input.packageSnapshotId,
+    },
+    signal ? { signal } : undefined
+  );
 }

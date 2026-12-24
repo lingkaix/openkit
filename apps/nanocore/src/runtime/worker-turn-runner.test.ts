@@ -178,7 +178,10 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     const evidenceOf = async (turnId: string) =>
       ok(
         await core.call('evidence.bundle-list', { workspaceId }, owner.session)
-      ).evidenceBundles.filter((bundle: { turnId: string }) => bundle.turnId === turnId);
+      ).evidenceBundles.filter(
+        (bundle: { turnId: string; sourceKind: string }) =>
+          bundle.turnId === turnId && bundle.sourceKind === 'worker-transcript'
+      );
     const digest = createHash('sha256').update('{broken json\n').digest('hex');
     expect(await evidenceOf(corrupt.turnId)).toMatchObject([
       {
@@ -211,12 +214,14 @@ describe('WorkerTurnRunner end-to-end execution', () => {
       await core.call('evidence.runtime-list', { workspaceId }, owner.session)
     );
     expect(
-      runtimeEvidence.map((record: Record<string, unknown>) => [
-        record.turnId,
-        record.phase,
-        record.outcome,
-        record.errorCode,
-      ])
+      runtimeEvidence
+        .filter((record: { phase: string }) => record.phase === 'transcript-collection')
+        .map((record: Record<string, unknown>) => [
+          record.turnId,
+          record.phase,
+          record.outcome,
+          record.errorCode,
+        ])
     ).toEqual([
       [corrupt.turnId, 'transcript-collection', 'failed', 'worker_transcript_invalid'],
       [partial.turnId, 'transcript-collection', 'succeeded', null],

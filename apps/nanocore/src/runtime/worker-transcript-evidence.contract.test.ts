@@ -44,8 +44,12 @@ describe('evidence of a Worker transcript', () => {
       ok(await core.call(operation, { workspaceId }, owner.session))[list].filter(
         (record: { readonly turnId: string }) => record.turnId === turnId
       );
-    const bundles = await read('evidence.bundle-list', 'evidenceBundles');
-    const records = await read('evidence.runtime-list', 'runtimeEvidence');
+    const bundles = (await read('evidence.bundle-list', 'evidenceBundles')).filter(
+      (bundle: { readonly sourceKind: string }) => bundle.sourceKind === 'worker-transcript'
+    );
+    const records = (await read('evidence.runtime-list', 'runtimeEvidence')).filter(
+      (record: { readonly phase: string }) => record.phase === 'transcript-collection'
+    );
     expect(records).toHaveLength(1);
     return { bundles, record: records[0] };
   }

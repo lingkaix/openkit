@@ -169,7 +169,10 @@ import {
   transferTranscript,
   uncollectedTranscript,
 } from './worker-transcript-collection.js';
-import type { WorkerTranscriptCheck } from './worker-transcript-evidence.js';
+import {
+  recordProvedSandboxTeardown,
+  type WorkerTranscriptCheck,
+} from './worker-transcript-evidence.js';
 import {
   recordConversation,
   selectWorkerPlace,
@@ -1139,6 +1142,28 @@ export function createWorkerTurnRunner(deps: {
       signal
     );
 
+    if (
+      sandbox.workspaceId &&
+      sandbox.threadId &&
+      sandbox.turnId &&
+      (stopProof.kind === 'exact-stop' || stopProof.kind === 'epoch-replacement')
+    ) {
+      await recordProvedSandboxTeardown(
+        workspaceHistory(dataRoot, sandbox.workspaceId, CORE_CALLER),
+        {
+          threadId: sandbox.threadId,
+          turnId: sandbox.turnId,
+          launchId: sandbox.launchId,
+          packageSnapshotId: sandbox.packageSnapshotId,
+        }
+      ).catch((error) => {
+        logRedactedErrorCause('worker_teardown_unrecorded', error, {
+          workspaceId: sandbox.workspaceId,
+          turnId: sandbox.turnId,
+        });
+      });
+    }
+
     // 4. Settle the backend sessions and close the attempts. A failure here must not look like success.
     const settledAttempts = new Set<string>();
     for (const member of sandbox.members) {
@@ -1981,6 +2006,8 @@ export function createWorkerTurnRunner(deps: {
     let finalError: NonNullable<TurnEnding['error']> | null = null;
     let finalItems: readonly Item[] = [];
     let transcriptCheck: WorkerTranscriptCheck | undefined;
+    /** Set only after an admitted Sandbox is proved gone by an exact stop. */
+    let sandboxReleased = false;
     const transcriptIdentity = {
       launchId,
       packageSnapshotId,
@@ -3163,6 +3190,7 @@ export function createWorkerTurnRunner(deps: {
           },
           shutdown
         );
+        if (sandboxCreateAdmitted && stopProof?.kind === 'exact-stop') sandboxReleased = true;
         if (backendSessionState === 'cleanup-pending') {
           await mutateWorkerBackendSessionOffMain(dataRoot, {
             kind: 'transition',
@@ -3252,6 +3280,7 @@ export function createWorkerTurnRunner(deps: {
         ...(finalError ? { error: finalError } : {}),
         ...(finalItems.length > 0 ? { items: finalItems } : {}),
         ...(transcriptCheck ? { transcript: transcriptCheck } : {}),
+        ...(sandboxReleased ? { sandboxReleased: true } : {}),
         requestId: start.requestId,
       });
     }

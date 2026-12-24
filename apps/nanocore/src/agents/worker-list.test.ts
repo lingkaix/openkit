@@ -64,7 +64,13 @@ it('worker.list shows the Workers that exist now, to the people who may see thei
   await endOfTask(core, host, task, owner);
   const after = ok(await list(owner)).items as { readonly turnOccupied: boolean }[];
   expect(after.filter(({ turnOccupied }) => turnOccupied)).toEqual([]);
-  expect(await evidence()).toMatchObject([
-    { turnId: task.turnId, phase: 'transcript-collection', outcome: 'succeeded' },
-  ]);
+  expect(await evidence()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        turnId: task.turnId,
+        phase: 'transcript-collection',
+        outcome: 'succeeded',
+      }),
+    ])
+  );
 });
