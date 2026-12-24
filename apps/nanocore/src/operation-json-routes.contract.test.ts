@@ -1,16 +1,7 @@
 // openkit-test-platform: posix
 import { ApiErrorSchema } from '@openkit/protocol';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import {
-  disposeCores,
-  fixtureRoot,
-  ok,
-  seedTeam,
-  startCore,
-  stopCaseCores,
-} from './test-support/core-process.js';
-
-afterEach(stopCaseCores);
+import { afterAll, describe, expect, it } from 'vitest';
+import { disposeCores, fixtureRoot, ok, seedTeam, startCore } from './test-support/core-process.js';
 
 afterAll(disposeCores);
 

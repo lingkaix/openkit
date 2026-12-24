@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -10,11 +10,8 @@ import {
   runningCore,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { page } from '../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 const KEPT = { id: 'kept', text: 'Memory wagtail' };
 const FORGOTTEN = { id: 'forgotten', text: 'Memory dunnock' };

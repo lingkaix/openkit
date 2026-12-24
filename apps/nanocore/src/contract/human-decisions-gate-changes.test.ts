@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Caller,
   type Core,
@@ -12,11 +12,8 @@ import {
   runningCore,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { type Raised, raiseRestriction } from '../test-support/governed-change.js';
-
-afterEach(stopCaseCores);
 
 let core: Core;
 

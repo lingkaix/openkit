@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -11,7 +11,6 @@ import {
   runningCore,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import {
   admitConversations,
@@ -20,8 +19,6 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { contentDigest, importFile } from '../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 /** One accepted change: how it is requested, and how many times its content exists afterwards. */
 interface Change {

@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -9,7 +9,6 @@ import {
   runningCore,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { patient, recordOf, toolNames } from '../test-support/goals.js';
 import { restrictThread } from '../test-support/governed-change.js';
@@ -22,8 +21,6 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 /*
  * What a person gets who addresses the Knowledge Manager, or the Coordinator of a Goal, in the

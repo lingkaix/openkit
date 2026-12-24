@@ -4,7 +4,7 @@ import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
@@ -12,7 +12,6 @@ import {
   ok,
   type Person,
   removeMember,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -26,8 +25,6 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { page } from '../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 /*
  * A Worker reads, searches and sees the sources that its work brought, through the published Tools

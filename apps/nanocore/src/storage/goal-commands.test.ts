@@ -4,17 +4,9 @@ import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterAll, afterEach, expect, it } from 'vitest';
-import {
-  disposeCores,
-  ok,
-  seedTeam,
-  startCore,
-  stopCaseCores,
-} from '../test-support/core-process.js';
+import { afterAll, expect, it } from 'vitest';
+import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { workspaceGenerationPath } from './fs-layout.js';
-
-afterEach(stopCaseCores);
 
 afterAll(disposeCores);
 

@@ -1,14 +1,8 @@
 // openkit-test-platform: posix
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
-import {
-  type Core,
-  disposeCores,
-  ok,
-  type Reply,
-  stopCaseCores,
-} from '../test-support/core-process.js';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { type Core, disposeCores, ok, type Reply } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   completeTurn,
@@ -28,8 +22,6 @@ import {
   withdrawSecret,
   workerWithSecretAtWork,
 } from '../test-support/worker-secret.js';
-
-afterEach(stopCaseCores);
 
 /*
  * Nobody can take a value back from a Worker that has it, so its withdrawal stops the Worker. The answer

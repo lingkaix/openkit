@@ -11,12 +11,9 @@ import {
   runningCore,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import { DiscordSender, type Forgery } from '../test-support/discord-sender.js';
 import { type Raised, raiseRestriction } from '../test-support/governed-change.js';
-
-afterEach(stopCaseCores);
 
 const discord = new DiscordSender();
 let core: Core;

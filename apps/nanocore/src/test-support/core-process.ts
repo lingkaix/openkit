@@ -118,30 +118,56 @@ async function releaseHelpers(scope: object): Promise<string[]> {
   return stuck;
 }
 
-/** Stops what this case or this file left running, and names a Core that outlived its case. */
+/** True once the process has closed. `stop` resolves only after that close. */
+async function processEnded(core: Core): Promise<boolean> {
+  let ended = false;
+  void core.exited.then(() => {
+    ended = true;
+  });
+  await Promise.resolve();
+  return ended;
+}
+
+/**
+ * The helper that started these Cores ends them here.
+ * A case stays green when its Core was still up: this stop is the whole rule.
+ * The case fails only when the process is still up after that stop.
+ */
 async function endStartedBy(scope: object): Promise<void> {
   const cores = coresOf(scope);
+  const stopped = await Promise.all(
+    cores.map(async (core) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finished = await Promise.race([
+        core.stop().then(
+          () => true,
+          () => false
+        ),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), 20_000);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      return finished && (await processEnded(core));
+    })
+  );
+  const survived = stopped.filter((ended) => !ended).length;
   const stuck = await releaseHelpers(scope);
-  if (cores.length === 0 && stuck.length === 0) return;
-  await Promise.all(cores.map((core) => core.stop()));
+  if (survived === 0 && stuck.length === 0) return;
   const lines: string[] = [];
-  if (cores.length > 0) {
-    if (scope === fileScope)
-      lines.push(
-        `A Core started outside a case was still running when its file ended (${cores.length}).`
-      );
-    else {
-      const count = cores.length > 1 ? ` (${cores.length})` : '';
-      lines.push(
-        `A Core started by "${caseLabel(scope)}" was still running when that case ended.${count}`
-      );
-    }
+  if (survived > 0) {
+    const count = survived > 1 ? ` (${survived})` : '';
+    lines.push(
+      scope === fileScope
+        ? `A Core started outside a case did not end after it was stopped${count}.`
+        : `A Core started by "${caseLabel(scope)}" did not end after it was stopped${count}.`
+    );
   }
   for (const label of stuck)
     lines.push(
       scope === fileScope
-        ? `A ${label} started outside a case was still running when its file ended.`
-        : `A ${label} started by "${caseLabel(scope)}" was still running when that case ended.`
+        ? `A ${label} started outside a case did not end after it was stopped.`
+        : `A ${label} started by "${caseLabel(scope)}" did not end after it was stopped.`
     );
   throw new Error(lines.join('\n'));
 }
@@ -167,13 +193,6 @@ export function endsWhenItsCaseEnds(
   stop: () => Promise<void>
 ): void {
   helpers.push({ label, scope: scopeNow(), alive, stop });
-}
-
-/** Ends every Core that the current case started. A Core that a hook started stays until its file ends. */
-export async function stopCaseCores(): Promise<void> {
-  const scope = scopeNow();
-  if (scope === fileScope) return;
-  await Promise.all(coresOf(scope).map((core) => core.kill()));
 }
 
 /**

@@ -1,13 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import {
-  type Core,
-  disposeCores,
-  ok,
-  removeMember,
-  stopCaseCores,
-} from '../test-support/core-process.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { type Core, disposeCores, ok, removeMember } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -22,8 +16,6 @@ import {
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
-
-afterEach(stopCaseCores);
 
 const REPORT = '# The report of the Worker\n';
 

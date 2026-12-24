@@ -11,7 +11,6 @@ import {
   disposeCores,
   ok,
   startCore,
-  stopCaseCores,
 } from '../test-support/core-process.js';
 import {
   lastToolResult,
@@ -30,8 +29,6 @@ import {
 } from '../test-support/outside-host.js';
 import { type ContentRead, importFile, writeKnowledge } from '../test-support/workspace-content.js';
 import { workspaceGenerationPath } from './fs-layout.js';
-
-afterEach(stopCaseCores);
 
 /** A new identity for a backup. */
 const newBackupId = () => `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;

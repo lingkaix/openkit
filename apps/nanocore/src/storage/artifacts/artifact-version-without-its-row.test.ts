@@ -3,18 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { cp, readdir, readFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterAll, afterEach, expect, it } from 'vitest';
+import { afterAll, expect, it } from 'vitest';
 import {
   copyRoot,
   disposeCores,
   ok,
   seedTeam,
   startCore,
-  stopCaseCores,
 } from '../../test-support/core-process.js';
 import { contentDigest } from '../../test-support/workspace-content.js';
-
-afterEach(stopCaseCores);
 
 afterAll(disposeCores);
 

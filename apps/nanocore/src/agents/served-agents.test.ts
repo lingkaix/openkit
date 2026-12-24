@@ -1,15 +1,7 @@
 // openkit-test-platform: posix
 import { allocateEntityId } from '@openkit/protocol';
-import { afterAll, afterEach, expect, it } from 'vitest';
-import {
-  disposeCores,
-  ok,
-  seedTeam,
-  startCore,
-  stopCaseCores,
-} from '../test-support/core-process.js';
-
-afterEach(stopCaseCores);
+import { afterAll, expect, it } from 'vitest';
+import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 
 afterAll(disposeCores);
 

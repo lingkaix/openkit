@@ -4,14 +4,13 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { deriveEntityId } from '@openkit/protocol';
 import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   type Person,
   startCore,
-  stopCaseCores,
   stopCores,
 } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
@@ -35,8 +34,6 @@ import {
 } from '../test-support/outside-host.js';
 import { openOperator, registerTool } from '../test-support/stored-credentials.js';
 import { restrictTool } from '../test-support/worker-tools.js';
-
-afterEach(stopCaseCores);
 
 /*
  * What a Worker can do with a tool server that an administrator registered for the team.
