@@ -443,6 +443,8 @@ export class OutsideHost {
   reads = true;
   /** Whether the Host answers after it wrote a secret file. Otherwise it writes only a part, and says nothing. */
   provesSecretFiles = true;
+  /** How many secret files the Host got without a proof that they stay protected. */
+  unprovedSecretFiles = 0;
   /** Whether the Harness of a Sandbox asks Core for its next command. */
   harnessAsks = true;
   /** The first thing that Core refused, or the loss of the connection; both end the work of the Host. */
@@ -945,6 +947,7 @@ export class OutsideHost {
     const { path } = binding.target;
     const value = bytes.toString('utf8');
     if (!this.provesSecretFiles) {
+      this.unprovedSecretFiles += 1;
       secretFiles.set(path, value.slice(0, 4));
       return 'no answer';
     }

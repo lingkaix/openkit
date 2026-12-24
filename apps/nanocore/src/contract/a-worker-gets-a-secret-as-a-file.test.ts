@@ -139,7 +139,7 @@ describe('a stored secret that a Worker needs as a file', () => {
     const { workspaceId, owner } = seed.team;
     host.provesSecretFiles = false;
     const task = await startTask(core, workspaceId, owner);
-    await expect.poll(async () => (await plansOf(core)).length, PATIENCE).toBe(1);
+    await expect.poll(() => host.unprovedSecretFiles, PATIENCE).toBe(1);
     ok(await withdrawSecret(core, seed, secret, 'vault.grant-revoke'));
     expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');
     expect(await countOpenSandboxes(core, seed)).toBe(0);
