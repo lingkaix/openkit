@@ -18,7 +18,7 @@ supersedes: none
 ## Options
 
 - Add the tags of v0.2.0 to the check. Rejected. A candidate of v0.2.0 has no earlier publication to compare with, and the tag workflow already refuses what the rest of the check would refuse.
-- A new small script for the facts that the workflow does not know. Rejected. Two facts are left, a person reads both in one look, and the authorization is no fact that a script can observe.
+- A new small script for the facts that the workflow does not know. Rejected. Three facts are left, a person reads them in one look, and the authorization is no fact that a script can observe.
 - Delete the prerelease part and say what the person checks. Chosen.
 
 ## Criteria
@@ -27,7 +27,7 @@ Engineering Doctrine D-P5, D-P6, D-P11 and D-P13.
 
 ## Choice
 
-The tag workflow refuses a commit that is not in main, a missing or failed candidate run, a missing or stale list of security findings, and a version that exists with other bytes. A person checks by hand that no open issue blocks the release and that the publication is authorized for this exact tag.
+The tag workflow refuses a commit that is not in main, a missing or failed candidate run, a missing or stale list of security findings, and a version that exists with other bytes. A person checks by hand that no open issue blocks the release, that the publication is authorized for this exact tag, and that no GitHub Release exists for this tag.
 
 The two scripts serve the direct stable path only and refuse every other tag. Their comparison with an earlier publication, the grants for 0.1.x prereleases and the second way to bind the issue review are deleted. `release-prepare.mjs` no longer compares with an earlier publication.
 
