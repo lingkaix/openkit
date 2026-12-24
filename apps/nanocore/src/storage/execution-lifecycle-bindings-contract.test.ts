@@ -3807,7 +3807,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         ).run(sbxId);
         nh.prepare(
           `UPDATE worker_backend_sessions
-           SET state = 'cleaned', physical_cleaned_at = '2026-12-22T08:01:30.000Z', worker_recovery_json = NULL
+           SET state = 'cleaned', physical_cleaned_at = '2026-12-22T08:01:30.000Z'
            WHERE attempt_id = ?`
         ).run(attId);
       };
@@ -3888,7 +3888,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           memberCaller
         )
       ).toEqual([]);
-      // Live/adopted open attempt refuses 409 worker_recovery_stale (NOT reconnect-pending!).
+      // Live/adopted open attempt refuses 409 worker_recovery_stale.
       await expect(
         retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
           caller: memberCaller,
@@ -3912,37 +3912,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         })
       ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-      // Explicit awaiting-reconnect window refuses 409 worker_reconnect_pending and emits no list row.
       await cancelTurn(historyScope, interruptedTurnId, { outcome: 'interrupted' });
-      nh.prepare(
-        `UPDATE worker_backend_sessions
-         SET worker_recovery_json = ?
-         WHERE attempt_id = 'att_rec_int'`
-      ).run(
-        JSON.stringify({
-          version: 1,
-          recoveryState: 'awaiting-reconnect',
-          recoveryDeadline: '2026-12-22T08:10:00.000Z',
-        })
-      );
-      expect(
-        await listWorkspaceWorkerRecoveryOffMain(
-          fixture.dataRoot,
-          fixture.workspaceId,
-          memberCaller
-        )
-      ).toEqual([]);
-      await expect(
-        retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
-          caller: memberCaller,
-          workspaceId: fixture.workspaceId,
-          threadId: sharedThreadId,
-          turnId: interruptedTurnId,
-          requestId: 'req_int_retry_reconnect',
-          timestamp: '2026-12-22T08:02:02.000Z',
-        })
-      ).rejects.toMatchObject({ code: 'worker_reconnect_pending', status: 409 });
-
       // Closed Core attempt WITHOUT NanoHost backend closeout still refuses 409 recovery_required and omits row.
       fixture.core
         .prepare(

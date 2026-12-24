@@ -359,10 +359,6 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Worker checkpoint conflicts with its terminal state.',
   },
-  worker_reconnect_pending: {
-    status: 409,
-    message: 'The original worker still owns an active reconnect window.',
-  },
   worker_recovery_stale: {
     status: 409,
     message: 'The original worker attempt is no longer eligible for retry.',

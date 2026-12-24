@@ -199,7 +199,7 @@ export const WorkerRecoveryCloseoutProofSchema = z.discriminatedUnion('status', 
     physicalCleanedAt: z.string().min(1),
   }),
   z.strictObject({
-    status: z.enum(['reconnect-pending', 'stale', 'recovery-required']),
+    status: z.enum(['stale', 'recovery-required']),
     attemptId: z.string().min(1).optional(),
   }),
 ]);
@@ -211,27 +211,6 @@ const CONFIRMED_INTERRUPTION_CAUSES = new Set([
   'interrupted',
   'cancelled',
 ]);
-
-function readBackendRecoveryState(workerRecoveryJson: string | null): {
-  readonly state: string | null;
-  readonly deadline: string | null;
-  readonly malformed: boolean;
-} {
-  if (workerRecoveryJson === null) {
-    return { state: null, deadline: null, malformed: false };
-  }
-  try {
-    const parsed = JSON.parse(workerRecoveryJson) as {
-      readonly recoveryState?: unknown;
-      readonly recoveryDeadline?: unknown;
-    };
-    const state = typeof parsed.recoveryState === 'string' ? parsed.recoveryState : null;
-    const deadline = typeof parsed.recoveryDeadline === 'string' ? parsed.recoveryDeadline : null;
-    return { state, deadline, malformed: false };
-  } catch {
-    return { state: null, deadline: null, malformed: true };
-  }
-}
 
 /** Ordered execution attempt row used by the single shared effective-attempt selector. */
 export interface StoredExecutionAttemptSelectionRow {
@@ -311,7 +290,6 @@ function evaluateWorkerRecoveryCloseoutInTx(
     readonly workspaceId: string;
     readonly threadId: string;
     readonly turnId: string;
-    readonly now: string;
   }
 ): WorkerRecoveryCloseoutProof {
   const { nonBusyAttempts } = selectEffectiveAttemptForTurnInTx(coreTx, input);
@@ -347,37 +325,16 @@ function evaluateWorkerRecoveryCloseoutInTx(
     readonly workspace_handoff_state: string;
     readonly state: string;
     readonly physical_cleaned_at: string | null;
-    readonly worker_recovery_json: string | null;
   }>(
     `SELECT workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
             backend_session_id, sandbox_binding_ref, workspace_handoff_state,
-            state, physical_cleaned_at, worker_recovery_json
+            state, physical_cleaned_at
      FROM worker_backend_sessions
      WHERE attempt_id = ?`,
     attempt.attemptId
   );
-  const recovery = readBackendRecoveryState(backend?.worker_recovery_json ?? null);
-  if (recovery.malformed) {
-    return { status: 'recovery-required', attemptId: attempt.attemptId };
-  }
-  const awaitingReconnect =
-    recovery.state === 'awaiting-reconnect' &&
-    (recovery.deadline === null || recovery.deadline > input.now);
-
   if (attempt.phase === 'open') {
-    if (awaitingReconnect) {
-      return { status: 'reconnect-pending', attemptId: attempt.attemptId };
-    }
-    if (recovery.state === 'needs-evidence') {
-      return { status: 'recovery-required', attemptId: attempt.attemptId };
-    }
     return { status: 'stale', attemptId: attempt.attemptId };
-  }
-  if (attempt.phase === 'closing') {
-    if (awaitingReconnect) {
-      return { status: 'reconnect-pending', attemptId: attempt.attemptId };
-    }
-    return { status: 'recovery-required', attemptId: attempt.attemptId };
   }
   if (attempt.phase !== 'closed') {
     return { status: 'recovery-required', attemptId: attempt.attemptId };
@@ -399,8 +356,7 @@ function evaluateWorkerRecoveryCloseoutInTx(
     !backend.sandbox_binding_ref ||
     backend.state !== 'cleaned' ||
     !backend.physical_cleaned_at ||
-    backend.workspace_handoff_state !== 'complete' ||
-    recovery.state !== null
+    backend.workspace_handoff_state !== 'complete'
   ) {
     return { status: 'recovery-required', attemptId: attempt.attemptId };
   }
@@ -462,7 +418,7 @@ export class BackendSessionRefusal extends Error {
 }
 
 /** Raw SQLite row shape for `worker_backend_sessions`. */
-export interface WorkerBackendSessionRow {
+interface WorkerBackendSessionRow {
   readonly schemaVersion: unknown;
   readonly attempt_id: string;
   readonly workspace_id: string;
@@ -501,7 +457,7 @@ const ALLOWED_TRANSITIONS: Readonly<
 };
 
 /** Returns the canonical `worker_backend_sessions` SELECT projection. */
-export function workerBackendSessionSelectSql(): string {
+function workerBackendSessionSelectSql(): string {
   return `SELECT schema_version AS schemaVersion, attempt_id, workspace_id, thread_id, turn_id, launch_id,
                  package_snapshot_id, backend_kind, deployment_id, backend_version,
                  backend_session_id, runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
@@ -554,9 +510,7 @@ function parseBackendLineage(value: string): ControlBackendSessionResult['backen
 }
 
 /** Maps a raw `worker_backend_sessions` SQLite row to the canonical public projection. */
-export function mapWorkerBackendSessionRow(
-  row: WorkerBackendSessionRow
-): ControlBackendSessionResult {
+function mapWorkerBackendSessionRow(row: WorkerBackendSessionRow): ControlBackendSessionResult {
   return readRetainedV1(row, () => {
     const backendSessionId = nanoHostIncarnationIdFromBackendSessionId(row.backend_session_id);
     const originPhysicalEpoch = requireStoredNanoHostPhysicalEpoch(row.origin_physical_epoch);
@@ -1141,7 +1095,6 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
     ): {
       readonly workspaceId: string;
       readonly candidates: readonly { readonly threadId: string; readonly turnId: string }[];
-      readonly now: string;
     } => {
       const parsed = z
         .strictObject({
@@ -1152,7 +1105,6 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
               turnId: z.string().min(1),
             })
           ),
-          now: z.string().min(1),
         })
         .safeParse(payload);
       if (!parsed.success) {
@@ -1176,7 +1128,6 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
       p: {
         readonly workspaceId: string;
         readonly candidates: readonly { readonly threadId: string; readonly turnId: string }[];
-        readonly now: string;
       }
     ): Record<string, WorkerRecoveryCloseoutProof> => {
       const results: Record<string, WorkerRecoveryCloseoutProof> = {};
@@ -1187,7 +1138,6 @@ export const workerBackendSessionStorageOperations = defineOwnerStorageOperation
               workspaceId: p.workspaceId,
               threadId: candidate.threadId,
               turnId: candidate.turnId,
-              now: p.now,
             })
           : { status: 'recovery-required' };
       }
@@ -1334,17 +1284,16 @@ export async function readWorkerRecoveryCloseoutOffMain(
   input: {
     readonly workspaceId: string;
     readonly candidates: readonly { readonly threadId: string; readonly turnId: string }[];
-    readonly now?: string | undefined;
   },
   options?: { readonly signal?: AbortSignal | undefined }
 ): Promise<Readonly<Record<string, WorkerRecoveryCloseoutProof>>> {
-  const { workspaceId, candidates, now = new Date().toISOString() } = input;
+  const { workspaceId, candidates } = input;
   if (candidates.length === 0) return {};
   return withNanoHostStore(() =>
     getCoreStorageClient(dataRoot).read(
       coreTarget(dataRoot),
       workerBackendSessionStorageOps.readRecoveryCloseout,
-      { workspaceId, candidates, now },
+      { workspaceId, candidates },
       options
     )
   );

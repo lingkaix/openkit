@@ -1,10 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
 import type { AppUpdateStatusResponse } from '@openkit/app-api-schemas';
-import { allocateEntityId, canonicalJsonText } from '@openkit/protocol';
-import Database from 'better-sqlite3';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { createAppUpdateOperationImplementations } from '../app-update/app-update-operations.js';
 import { observeAppUpdatePreflight } from '../app-update/app-update-storage.js';
@@ -18,10 +15,7 @@ import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { commandInputHash } from './control-store-input.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { serverStoragePath } from './fs-layout.js';
-import { applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
@@ -551,7 +545,7 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
     expect(idle.counts.inFlightCommands).toBe(0);
   });
 
-  it('counts open turns, queued admissions, and attempts off-Main, excludes owner-valid needs-evidence NanoHost holds, and refuses contradictory lineage or restoring Workspaces (A2)', async () => {
+  it('counts every open Turn, queued admission and unfinished attempt, and refuses while a Workspace is restored (A2)', async () => {
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([adminId]);
     fixtures.push(fixture);
@@ -561,294 +555,116 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
       )
       .run(adminId, `${adminId}@example.test`);
 
-    // Seed NanoHost store with one owner-valid closing needs-evidence attempt.
-    const nhPath = serverStoragePath(fixture.dataRoot, 'nanohost');
-    mkdirSync(dirname(nhPath), { recursive: true });
-    const nhDb = new Database(nhPath);
-    nhDb.pragma('journal_mode = WAL');
-    applyServerOwnerJournal(nhDb, 'nanohost', () => new Database(':memory:'));
-    nhDb.pragma('foreign_keys = OFF');
-
-    const heldThreadId = allocateEntityId('th');
+    const closingThreadId = allocateEntityId('th');
     const runningThreadId = allocateEntityId('th');
     const pendingThreadId = allocateEntityId('th');
-    const heldTurnId = allocateEntityId('tu');
+    const closingTurnId = allocateEntityId('tu');
     const runningTurnId = allocateEntityId('tu');
     const pendingTurnId = allocateEntityId('tu');
-    const heldAttemptId = allocateEntityId('attempt');
+    const closingAttemptId = allocateEntityId('attempt');
     const openAttemptId = allocateEntityId('attempt');
-    const heldQueueId = `q_${randomUUID()}`;
+    const closingQueueId = `q_${randomUUID()}`;
     const openQueueId = `q_${randomUUID()}`;
     const queuedEntryId = `q_${randomUUID()}`;
-    const heldLaunchId = `lnch_${randomUUID()}`;
-    const heldPackageId = `aep_${randomUUID()}`;
-    const heldBindingRef = `sbxbind_${randomUUID()}`;
-    const heldDeadline = '2026-12-22T01:00:00.000Z';
-    const heldOperationId = commandInputHash({
-      attemptId: heldAttemptId,
-      inputRef: heldPackageId,
-      operation: 'submit',
-    });
-    const heldBackendSessionId = allocateEntityId('sbxi');
-    const heldEpoch = 'hepoch_019b1111-1111-7111-8111-111111111111';
-    const validRecoveryJson = canonicalJsonText({
-      heartbeatDeadline: '2026-12-22T00:05:00.000Z',
-      heartbeatTimeoutMs: 30_000,
-      lastAcceptedHeartbeatAt: TIME,
-      lastWorkerSequence: 2,
-      recoveryDeadline: null,
-      recoveryState: 'needs-evidence',
-      sessionCompatibilityKey: 'compat-1',
-      startupDeadline: '2026-12-22T00:02:00.000Z',
-      version: 1,
-      workerProcessKeyHash: null,
-    });
-    const validRouteBindingJson = canonicalJsonText({
-      capability: '3'.repeat(64),
-      control: '1'.repeat(64),
-      deadline: heldDeadline,
-      generation: '1',
-      harnessInstanceId: 'hinst_1',
-      harnessOperationId: '4'.repeat(64),
-      harnessSequence: 0,
-      inference: '2'.repeat(64),
-      operationId: heldOperationId,
-      version: 1,
-    });
 
-    try {
-      fixture.workspace
-        .prepare(
-          `INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json, admission_order, thread_read_order)
+    fixture.workspace
+      .prepare(
+        `INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json, admission_order, thread_read_order)
            VALUES (?, ?, ?, 1, 1, '{}', ?, ?)`
-        )
-        .run(heldTurnId, heldThreadId, 'Running', 1, 1);
-      fixture.workspace
-        .prepare(
-          `INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json, admission_order, thread_read_order)
+      )
+      .run(closingTurnId, closingThreadId, 'Running', 1, 1);
+    fixture.workspace
+      .prepare(
+        `INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json, admission_order, thread_read_order)
            VALUES (?, ?, ?, 1, 1, '{}', ?, ?)`
-        )
-        .run(runningTurnId, runningThreadId, 'Waiting', 2, 1);
-      fixture.workspace
-        .prepare(
-          `INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json, admission_order, thread_read_order)
+      )
+      .run(runningTurnId, runningThreadId, 'Waiting', 2, 1);
+    fixture.workspace
+      .prepare(
+        `INSERT INTO control_turns (id, thread_id, status, schema_version, revision, record_json, admission_order, thread_read_order)
            VALUES (?, ?, ?, 1, 1, '{}', ?, ?)`
-        )
-        .run(pendingTurnId, pendingThreadId, 'Queued', 3, 1);
+      )
+      .run(pendingTurnId, pendingThreadId, 'Queued', 3, 1);
 
-      const insertAdmission = fixture.core.prepare(
-        `INSERT INTO scheduler_admission_entries
+    const insertAdmission = fixture.core.prepare(
+      `INSERT INTO scheduler_admission_entries
            (schema_version, backend_id, input_hash, queue_entry_id, trigger_actor_json, workspace_roots_json, workspace_id, thread_id, turn_id, input_id, input_digest, requested_agent_id, enqueued_at, status)
          VALUES (1, ?, '${'a'.repeat(64)}', ?, '{}', '[]', ?, ?, ?, 'in1', '${'b'.repeat(64)}', 'agent_1', ?, ?)`
-      );
-      insertAdmission.run(
-        'nanohost',
-        heldQueueId,
-        fixture.workspaceId,
-        heldThreadId,
-        heldTurnId,
-        TIME,
-        'admitted'
-      );
-      insertAdmission.run(
-        'nanohost',
-        openQueueId,
-        fixture.workspaceId,
-        runningThreadId,
-        runningTurnId,
-        TIME,
-        'admitted'
-      );
-      insertAdmission.run(
-        'nanohost',
-        queuedEntryId,
-        fixture.workspaceId,
-        pendingThreadId,
-        pendingTurnId,
-        TIME,
-        'queued'
-      );
+    );
+    insertAdmission.run(
+      'nanohost',
+      closingQueueId,
+      fixture.workspaceId,
+      closingThreadId,
+      closingTurnId,
+      TIME,
+      'admitted'
+    );
+    insertAdmission.run(
+      'nanohost',
+      openQueueId,
+      fixture.workspaceId,
+      runningThreadId,
+      runningTurnId,
+      TIME,
+      'admitted'
+    );
+    insertAdmission.run(
+      'nanohost',
+      queuedEntryId,
+      fixture.workspaceId,
+      pendingThreadId,
+      pendingTurnId,
+      TIME,
+      'queued'
+    );
 
-      fixture.core
-        .prepare(
-          `INSERT INTO scheduler_execution_attempts
-             (schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, launch_id, input_ref, binding_ref, operation_id, deadline, phase, disposition, created_at)
-           VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'closing', 'accepted', ?)`
-        )
-        .run(
-          heldAttemptId,
-          heldQueueId,
-          fixture.workspaceId,
-          heldThreadId,
-          heldTurnId,
-          heldLaunchId,
-          heldPackageId,
-          heldBindingRef,
-          heldOperationId,
-          heldDeadline,
-          TIME
-        );
-      fixture.core
-        .prepare(
-          `INSERT INTO scheduler_execution_attempts
-             (schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, phase, disposition, created_at)
-           VALUES (1, ?, ?, ?, ?, ?, 'open', 'accepted', ?)`
-        )
-        .run(openAttemptId, openQueueId, fixture.workspaceId, runningThreadId, runningTurnId, TIME);
+    const insertAttempt = fixture.core.prepare(
+      `INSERT INTO scheduler_execution_attempts
+           (schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, phase, disposition, created_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?, 'accepted', ?)`
+    );
+    insertAttempt.run(
+      closingAttemptId,
+      closingQueueId,
+      fixture.workspaceId,
+      closingThreadId,
+      closingTurnId,
+      'closing',
+      TIME
+    );
+    insertAttempt.run(
+      openAttemptId,
+      openQueueId,
+      fixture.workspaceId,
+      runningThreadId,
+      runningTurnId,
+      'open',
+      TIME
+    );
 
-      // Seed the Core completed kernel grant step that owns the submitted NanoHost lease.
-      const validSpanJson = JSON.stringify({
-        startTimeUnixNano: '1000',
-        endTimeUnixNano: '2000',
-      });
-      fixture.core
-        .prepare(
-          `INSERT INTO control_executions
-             (id, schema_version, owner_json, work_id, definition_version, input_fingerprint, phase, revision, exclusion_refs_json, span_json)
-           VALUES (?, 1, '{"kind":"server"}', ?, 'core-scheduler-execution/v1', '${'a'.repeat(64)}', 'closing', 1, '[]', ?)`
-        )
-        .run(heldAttemptId, heldTurnId, validSpanJson);
-      fixture.core
-        .prepare(
-          `INSERT INTO control_execution_steps
-             (execution_id, step_id, schema_version, ordinal, state, invocation_id, control_json, invocation_json, span_json)
-           VALUES (?, 'submit', 1, 1, 'completed', ?, ?, ?, ?)`
-        )
-        .run(
-          heldAttemptId,
-          heldOperationId,
-          JSON.stringify({
-            definitionVersion: 'core-scheduler-execution/v1',
-            kind: 'deliver-start',
-            workId: heldTurnId,
-            invocationId: heldOperationId,
-            actor: { kind: 'system', id: 'scheduler' },
-            inputRefs: [],
-            outputRefs: [],
-            authorityRefs: [],
-            physicalFenceRefs: [],
-            retryPermitted: false,
-            deadlineUnixNano: null,
-            target: null,
-          }),
-          JSON.stringify({
-            parent: null,
-            clock: {
-              processWitness: 'proc-1',
-              admittedUnixNano: '1000',
-              admittedMonotonicNano: '1000',
-            },
-            carriage: {
-              kernelGrant: {
-                version: 1,
-                submission: true,
-                requestDigest: `sha256:${'e'.repeat(64)}`,
-                grant: {
-                  attemptId: heldAttemptId,
-                  backendId: 'nanohost',
-                  bindingRef: heldBindingRef,
-                  deadline: heldDeadline,
-                  execution: { owner: { kind: 'server' }, executionId: heldAttemptId },
-                  generation: '1',
-                  inputRef: heldPackageId,
-                  operationId: heldOperationId,
-                  turnId: heldTurnId,
-                },
-              },
-            },
-          }),
-          validSpanJson
-        );
+    const busy = await observeAppUpdatePreflight({
+      dataRoot: fixture.dataRoot,
+      inFlightCommands: () => 0,
+    });
+    expect(busy.state).toBe('busy');
+    expect(busy.workspaceCount).toBe(1);
+    expect(busy.counts).toEqual({
+      runningTurns: 2,
+      pendingTurns: 1,
+      queuedAdmissions: 1,
+      openAttempts: 1,
+      closingAttempts: 1,
+      inFlightCommands: 0,
+    });
 
-      nhDb
-        .prepare(
-          `INSERT INTO worker_backend_sessions
-             (schema_version, attempt_id, workspace_id, thread_id, turn_id, launch_id, package_snapshot_id, backend_kind, deployment_id, runtime_target_id, origin_physical_epoch, backend_lineage_json, sandbox_binding_ref, backend_session_id, staging_directory_ref, workspace_handoff_state, state, worker_recovery_json, worker_route_binding_json, created_at, updated_at)
-           VALUES (1, ?, ?, ?, ?, ?, ?, 'nanohost', 'dep1', 'tgt1', ?, ?, ?, ?, 'stage1', 'pending', 'cleanup-pending', ?, ?, ?, ?)`
-        )
-        .run(
-          heldAttemptId,
-          fixture.workspaceId,
-          heldThreadId,
-          heldTurnId,
-          heldLaunchId,
-          heldPackageId,
-          heldEpoch,
-          JSON.stringify({ imageRef: 'ghcr.io/openkit/worker:v1' }),
-          heldBindingRef,
-          heldBackendSessionId,
-          validRecoveryJson,
-          validRouteBindingJson,
-          TIME,
-          TIME
-        );
-
-      const busy = await observeAppUpdatePreflight({
-        dataRoot: fixture.dataRoot,
-        inFlightCommands: () => 0,
-      });
-      expect(busy.state).toBe('busy');
-      expect(busy.workspaceCount).toBe(1);
-      // Owner-valid heldTurnId + heldAttemptId are excluded; runningTurnId, pendingTurnId, queuedEntryId, openAttemptId remain counted.
-      expect(busy.counts).toEqual({
-        runningTurns: 1,
-        pendingTurns: 1,
-        queuedAdmissions: 1,
-        openAttempts: 1,
-        closingAttempts: 0,
-        inFlightCommands: 0,
-      });
-
-      // A2 negative 1: conflicting NanoHost row naming another Turn must refuse 503 app_update_unavailable
-      // rather than suppressing live work.
-      const otherTurnId = allocateEntityId('tu');
-      nhDb
-        .prepare(`UPDATE worker_backend_sessions SET turn_id = ? WHERE attempt_id = ?`)
-        .run(otherTurnId, heldAttemptId);
-      await expect(
-        observeAppUpdatePreflight({ dataRoot: fixture.dataRoot, inFlightCommands: () => 0 })
-      ).rejects.toMatchObject({ code: 'app_update_unavailable', status: 503 });
-
-      // Restore turn_id; A2 negative 2: a two-field recovery fragment must also refuse 503.
-      nhDb
-        .prepare(
-          `UPDATE worker_backend_sessions SET turn_id = ?, worker_recovery_json = ? WHERE attempt_id = ?`
-        )
-        .run(
-          heldTurnId,
-          JSON.stringify({ version: 1, recoveryState: 'needs-evidence' }),
-          heldAttemptId
-        );
-      await expect(
-        observeAppUpdatePreflight({ dataRoot: fixture.dataRoot, inFlightCommands: () => 0 })
-      ).rejects.toMatchObject({ code: 'app_update_unavailable', status: 503 });
-
-      // Restore valid recovery JSON; B1 negative: a contradicting admission row for an open attempt
-      // must refuse 503 rather than dropping the attempt from the census.
-      nhDb
-        .prepare(`UPDATE worker_backend_sessions SET worker_recovery_json = ? WHERE attempt_id = ?`)
-        .run(validRecoveryJson, heldAttemptId);
-      fixture.core
-        .prepare(`UPDATE scheduler_admission_entries SET thread_id = ? WHERE queue_entry_id = ?`)
-        .run(allocateEntityId('th'), openQueueId);
-      await expect(
-        observeAppUpdatePreflight({ dataRoot: fixture.dataRoot, inFlightCommands: () => 0 })
-      ).rejects.toMatchObject({ code: 'app_update_unavailable', status: 503 });
-
-      // Restore valid admission thread_id, then verify restoring Workspace still fails closed (503).
-      fixture.core
-        .prepare(`UPDATE scheduler_admission_entries SET thread_id = ? WHERE queue_entry_id = ?`)
-        .run(runningThreadId, openQueueId);
-      fixture.core
-        .prepare(
-          `UPDATE workspace_registry SET lifecycle_state = 'restoring', active_db_generation = NULL WHERE workspace_id = ?`
-        )
-        .run(fixture.workspaceId);
-      await expect(
-        observeAppUpdatePreflight({ dataRoot: fixture.dataRoot, inFlightCommands: () => 0 })
-      ).rejects.toMatchObject({ code: 'app_update_unavailable', status: 503 });
-    } finally {
-      nhDb.close();
-    }
+    fixture.core
+      .prepare(
+        `UPDATE workspace_registry SET lifecycle_state = 'restoring', active_db_generation = NULL WHERE workspace_id = ?`
+      )
+      .run(fixture.workspaceId);
+    await expect(
+      observeAppUpdatePreflight({ dataRoot: fixture.dataRoot, inFlightCommands: () => 0 })
+    ).rejects.toMatchObject({ code: 'app_update_unavailable', status: 503 });
   });
 });

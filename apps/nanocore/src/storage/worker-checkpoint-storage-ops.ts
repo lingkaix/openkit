@@ -626,7 +626,6 @@ function authorizeLiveWorkspaceCaller(
 type InterruptedWorkerRetryEligibility =
   | 'eligible'
   | 'inspect-only'
-  | 'reconnect-pending'
   | 'stale'
   | 'recovery-required';
 
@@ -639,7 +638,7 @@ type InterruptedWorkerRetryEligibility =
  * - Durably `interrupted` Turn whose outcome is not `worker_outcome_unknown`
  * - Single closed, accepted non-busy execution attempt with confirmed interruption cause
  * - Verified NanoHost backend/sandbox/participant/volume closeout when provided
- * - Distinguishes live/adopted attempts (`stale`) from awaiting-reconnect (`reconnect-pending`)
+ * - A live or adopted attempt is `stale`
  */
 function evaluateInterruptedWorkerRetryInTx(
   tx: StorageReadTx,
@@ -691,21 +690,12 @@ function evaluateInterruptedWorkerRetryInTx(
     return 'recovery-required';
   }
 
-  // Live or adopted attempt is stale; only an explicit awaiting-reconnect window is reconnect-pending.
+  // A live or adopted attempt is stale.
   if (attempt.phase === 'open') {
-    if (backendCloseout?.status === 'reconnect-pending') {
-      return 'reconnect-pending';
-    }
     if (backendCloseout?.status === 'recovery-required') {
       return 'recovery-required';
     }
     return 'stale';
-  }
-  if (attempt.phase === 'closing') {
-    if (backendCloseout?.status === 'reconnect-pending') {
-      return 'reconnect-pending';
-    }
-    return 'recovery-required';
   }
   if (attempt.phase !== 'closed') {
     return 'recovery-required';
@@ -723,7 +713,6 @@ function evaluateInterruptedWorkerRetryInTx(
     return 'recovery-required';
   }
   if (backendCloseout !== undefined) {
-    if (backendCloseout.status === 'reconnect-pending') return 'reconnect-pending';
     if (backendCloseout.status === 'stale') return 'stale';
     if (
       backendCloseout.status !== 'closed-clean' ||
@@ -1486,13 +1475,6 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
         turnRow,
         p.backendCloseout
       );
-      if (eligibility === 'reconnect-pending') {
-        throw new StorageOperationRefusalError('worker_reconnect_pending', {
-          owner: 'Execution',
-          check: 'retry-reconnect-pending',
-          stage: 'execute',
-        });
-      }
       if (eligibility === 'stale') {
         throw new StorageOperationRefusalError('worker_recovery_stale', {
           owner: 'Execution',
@@ -1750,7 +1732,6 @@ export async function retryInterruptedWorkerCheckpointOffMain(
     {
       workspaceId: input.workspaceId,
       candidates: [{ threadId: input.threadId, turnId: input.turnId }],
-      now: input.timestamp,
     },
     signal ? { signal } : undefined
   );
