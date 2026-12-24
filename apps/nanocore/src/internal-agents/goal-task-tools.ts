@@ -207,6 +207,7 @@ export function createGoalTaskTools(
       description:
         'Give one bounded Task for a card to a Worker, under the active Plan. Name the revisions of the card and of the intent that you read. Leave out threadId for a new Task, or give the threadId of a Task of the same card to send its Worker the next message. The answer comes when the Task is accepted, not when it is finished; you start again when the Worker has stopped.',
       inputSchema,
+      input: DispatchInputSchema,
       async execute(value, { signal, toolOccurrence }) {
         signal.throwIfAborted();
         const parsed = DispatchInputSchema.safeParse(value);

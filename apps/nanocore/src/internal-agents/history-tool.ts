@@ -357,6 +357,7 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     description:
       'Read earlier messages of the conversations in this Workspace that the person may read now. Give query to find messages with these words, or range to read the original Items of the part that a context summary covers, in order. knowledge beside an answer names the pages behind it that were changed or withdrawn since, or says that its sources cannot be checked; ask Knowledge or Memory for what is current. A result with next has more: call again with the same input and cursor set to next.',
     inputSchema,
+    input,
     async execute(value, { signal }) {
       signal.throwIfAborted();
       const parsed = input.safeParse(value);

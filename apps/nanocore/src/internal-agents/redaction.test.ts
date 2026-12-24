@@ -1,5 +1,6 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import {
   type AgentTool,
   type InternalAgentProviderRequest,
@@ -222,6 +223,7 @@ describe('structured credential redaction', () => {
       name: 'environment.status',
       description: 'Read a synthetic status.',
       inputSchema: { type: 'object', additionalProperties: false },
+      input: z.strictObject({}),
       execute,
     };
     const requests: InternalAgentProviderRequest[] = [];

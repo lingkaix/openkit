@@ -1,33 +1,8 @@
 import { createHash } from 'node:crypto';
 import { isRecord } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { z } from 'zod';
 import { redactInternalAgentText } from './redaction.js';
-
-/**
- * AJV stays for a Tool whose schema comes from outside and has no Zod owner.
- * Internal Tools already own their input with Zod, so the loop does not compile a second validator.
- */
-const schemaValidator = new Ajv2020({ allErrors: false, strict: false });
-const compiledToolSchemas = new Map<string, ReturnType<typeof schemaValidator.compile>>();
-
-function compileToolSchema(schema: JsonSchema) {
-  const key = JSON.stringify(schema);
-  const known = compiledToolSchemas.get(key);
-  if (known) return known;
-  const compiled = schemaValidator.compile(schema);
-  compiledToolSchemas.set(key, compiled);
-  return compiled;
-}
-
-function toolArgumentCheck(tool: AgentTool): (value: unknown) => boolean {
-  if (tool.input) {
-    const schema = tool.input;
-    return (value) => schema.safeParse(value).success;
-  }
-  return compileToolSchema(tool.inputSchema);
-}
 
 /** JSON Schema supplied to a model-visible internal Tool. */
 export type JsonSchema = Record<string, unknown>;
@@ -85,8 +60,8 @@ export interface AgentTool<TInput = unknown> {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: JsonSchema;
-  /** Zod owner of the same input. When it is present, the loop does not compile the JSON Schema. */
-  readonly input?: z.ZodType;
+  /** Zod owner of the same input. The loop checks the arguments with it. */
+  readonly input: z.ZodType;
   execute(input: TInput, context: ToolExecutionContext): Promise<AgentToolResult>;
 }
 
@@ -176,10 +151,8 @@ export async function runInternalAgentLoop(
   callProvider: InternalAgentProviderCall
 ): Promise<InternalAgentLoopExit> {
   const messages = Array.isArray(input.messages) ? [...input.messages] : [];
-  let validators: ReadonlyMap<string, (value: unknown) => boolean>;
   try {
     assertInput(input);
-    validators = new Map(input.tools.map((tool) => [tool.name, toolArgumentCheck(tool)]));
   } catch {
     return { kind: 'failed', messages, code: 'internal_agent_input_invalid' };
   }
@@ -297,12 +270,11 @@ export async function runInternalAgentLoop(
         const cancelledBeforeTool = exitForCancellation();
         if (cancelledBeforeTool) return cancelledBeforeTool;
         const tool = tools.get(call.name);
-        const validate = validators.get(call.name);
-        if (!tool || !validate) {
+        if (!tool) {
           messages.push(toolError(call.callId, 'The requested Tool is unavailable.'));
           continue;
         }
-        if (!validate(call.arguments)) {
+        if (!tool.input.safeParse(call.arguments).success) {
           messages.push(
             toolError(call.callId, 'The Tool arguments do not match the required schema.')
           );

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import {
@@ -11,6 +12,7 @@ const prepareTool: AgentTool = {
   name: 'worker-environment.prepare',
   description: 'Prepare.',
   inputSchema: { type: 'object' },
+  input: z.object({}),
   execute: async () => ({ content: [] }),
 };
 

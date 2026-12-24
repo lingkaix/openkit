@@ -45,6 +45,7 @@ export function createHandoffTools(
       name,
       description,
       inputSchema,
+      input: input[name],
       async execute(value, { signal }) {
         signal.throwIfAborted();
         if (proposal || checking)

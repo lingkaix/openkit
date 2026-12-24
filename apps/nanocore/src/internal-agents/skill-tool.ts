@@ -187,6 +187,7 @@ export function createSkillReadTool(scope: SkillToolScope): AgentTool {
     description:
       'Read a Skill that this Workspace selected for the Assistant. Without skillId, list the selected Skills. With skillId and no path, list the files of its exact version. With path, read that text file; a result with next has more: call again with cursor set to next.',
     inputSchema,
+    input,
     async execute(value, { signal }) {
       signal.throwIfAborted();
       const parsed = input.safeParse(value);

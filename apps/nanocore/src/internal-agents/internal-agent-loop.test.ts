@@ -81,6 +81,7 @@ describe('internal Agent loop', () => {
       name: 'environment.status',
       description: 'Read admitted native state.',
       inputSchema: { type: 'object', additionalProperties: false },
+      input: z.strictObject({}),
       execute,
     };
     const call = vi
@@ -123,6 +124,7 @@ describe('internal Agent loop', () => {
           name: 'environment.status',
           description: 'Read admitted native state.',
           inputSchema: { type: 'object', properties: { query: { type: 'string' } } },
+          input: z.object({ query: z.string().optional() }),
           execute: async () => {
             const error = Object.assign(
               new TypeError('exception-body-canary token=secret-canary'),
@@ -207,6 +209,7 @@ describe('internal Agent loop', () => {
         name: 'environment.status',
         description: 'Read admitted native state.',
         inputSchema: { type: 'object' },
+        input: z.object({}),
         execute: async () => {
           throw new TypeError('Synthetic Tool failure.');
         },
@@ -255,6 +258,7 @@ describe('internal Agent loop', () => {
       name: 'native.test',
       description: 'Read native state.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      input: z.strictObject({}),
       execute: async (_value, context) => {
         accepted.push({
           callId: context.callId,
@@ -302,6 +306,7 @@ describe('internal Agent loop', () => {
           properties: { id: { type: 'string' } },
           required: ['id'],
         },
+        input: z.strictObject({ id: z.string() }),
         execute: async (value) => {
           executionOrder.push((value as { id: string }).id);
           return { content: [{ type: 'text', text: `ready:${(value as { id: string }).id}` }] };
@@ -369,6 +374,7 @@ describe('internal Agent loop', () => {
         properties: { image: { type: 'string' } },
         required: ['image'],
       },
+      input: z.strictObject({ image: z.string() }),
       execute,
     };
     const invalid = await runInternalAgentLoop(
@@ -422,6 +428,7 @@ describe('internal Agent loop', () => {
         properties: { image: { type: 'string' } },
         required: ['image'],
       },
+      input: z.strictObject({ image: z.string() }),
       execute,
     };
     const refuse = () =>
@@ -448,7 +455,7 @@ describe('internal Agent loop', () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
-  it('refuses a bad argument with the Zod owner and does not compile the JSON Schema', async () => {
+  it('refuses a bad argument with the Zod owner of the Tool', async () => {
     const execute = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'unsafe' }] }));
     const tool: AgentTool = {
       name: 'environment.prepare',
@@ -485,6 +492,7 @@ describe('internal Agent loop', () => {
       name: 'environment.status',
       description: 'Read status.',
       inputSchema: { type: 'object' },
+      input: z.object({}),
       execute,
     };
     const result = await runInternalAgentLoop(
@@ -513,6 +521,7 @@ describe('internal Agent loop', () => {
       name: 'environment.status',
       description: 'Read status.',
       inputSchema: { type: 'object' },
+      input: z.object({}),
       execute: () => toolPromise,
     };
     const result = await runInternalAgentLoop(
@@ -561,6 +570,7 @@ describe('internal Agent loop', () => {
       name: 'environment.status',
       description: 'Read status.',
       inputSchema: { type: 'object' },
+      input: z.object({}),
       execute: async () => {
         queueMicrotask(() => queueMicrotask(() => controller.abort()));
         return { content: [{ type: 'text', text: 'Too late.' }] };
@@ -665,6 +675,7 @@ describe('internal Agent loop', () => {
       name: 'environment.status',
       description: 'Read status.',
       inputSchema: { type: 'object' },
+      input: z.object({}),
       execute: async () => ({
         content: [{ type: 'text', text: 'authorization: Bearer secret-value token=abc123' }],
         details: { private: 'must stay server-side' },
@@ -708,6 +719,7 @@ describe('internal Agent assembled context', () => {
       name: 'source.read',
       description: 'Read an admitted source.',
       inputSchema: { type: 'object', additionalProperties: false },
+      input: z.strictObject({}),
       execute,
     };
     const messages: readonly AgentMessage[] = Object.freeze([
@@ -751,6 +763,7 @@ describe('internal Agent assembled context', () => {
       name: 'source.read',
       description: 'Read an admitted source.',
       inputSchema: { type: 'object', additionalProperties: false },
+      input: z.strictObject({}),
     };
     const earlierProvider = vi
       .fn()
