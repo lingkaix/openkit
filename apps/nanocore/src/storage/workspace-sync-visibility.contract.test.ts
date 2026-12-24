@@ -1621,4 +1621,255 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     );
     expect(acceptedWhenPurged.review.status).toBe('accepted');
   }, 120_000);
+
+  it('omits private Thread turn ids, review ids, and reverted paths from another member sharing a slot (N4-B1)', async () => {
+    const { core } = await openWorkers(seed);
+    const { workspaceId, owner, member } = seed.team;
+    const now = new Date().toISOString();
+
+    const privateThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Private shared-slot thread', visibility: 'private' },
+        owner.session
+      )
+    ).id as string;
+    const openThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Open shared-slot thread', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+
+    const appendTurn = async (threadId: string, text: string) => {
+      const reqId = randomUUID();
+      return ok(
+        await core.call(
+          'thread.message-append',
+          { workspaceId, threadId, text, requestId: reqId },
+          owner.session,
+          reqId
+        )
+      ).turnId as string;
+    };
+    const privTurn1 = await appendTurn(privateThreadId, 'Private turn 1');
+    const openTurn2 = await appendTurn(openThreadId, 'Open turn 2');
+    const privTurn3 = await appendTurn(privateThreadId, 'Private turn 3 uncollected');
+
+    const storageRef = allocateEntityId('wst');
+    const scopeDigest = `sha256:${'2'.repeat(64)}`;
+    const workSlot = 'slot-shared-n4b1';
+    const sandboxId = allocateEntityId('sbxi');
+    const base = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
+    const h1 = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
+    const h2 = { tree: '5'.repeat(40), manifest: '6'.repeat(40) };
+
+    const client = getCoreStorageClient(core.dataRoot);
+    const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
+    const id1 = {
+      workspaceId,
+      storageRef,
+      scopeDigest,
+      workSlot,
+      attachmentGeneration: 1,
+      sandboxId,
+      collectionId: 'col_n4b1_priv1',
+      launchId: allocateEntityId('launch'),
+      threadId: privateThreadId,
+      turnId: privTurn1,
+      packageSnapshotId: 'pkg_n4b1_1',
+    };
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: { action: 'initialize', identity: id1 },
+    });
+    await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: {
+        action: 'accept',
+        identity: id1,
+        head: base,
+        expectedTree: base.tree,
+        acceptedCommit: null,
+      },
+    });
+    const diffSecret =
+      'diff --git a/private/secret.txt b/private/secret.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n--- /dev/null\n+++ b/private/secret.txt\n@@ -0,0 +1 @@\n+secret\n';
+    const diffShared =
+      'diff --git a/shared.txt b/shared.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n--- /dev/null\n+++ b/shared.txt\n@@ -0,0 +1 @@\n+shared\n';
+    const diffOpen =
+      'diff --git a/open.txt b/open.txt\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..cccccccccccccccccccccccccccccccccccccccc\n--- /dev/null\n+++ b/open.txt\n@@ -0,0 +1 @@\n+open\n';
+
+    const buf1 = Buffer.from(`${diffSecret}${diffShared}`);
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: id1,
+        source: null,
+        result: {
+          outcome: 'candidate',
+          previousHead: base,
+          head: h1,
+          acceptedBase: base,
+          unstable: false,
+          sha256: `sha256:${createHash('sha256').update(buf1).digest('hex')}`,
+          byteLength: buf1.byteLength,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: buf1,
+    });
+    const privReviewId = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: privateThreadId, turnId: privTurn1 },
+        owner.session
+      )
+    ).review.reviewId as string;
+
+    // Owner rejects private Turn 1's review.
+    const rejReq = randomUUID();
+    ok(
+      await core.call(
+        'sync.review-decide',
+        { workspaceId, reviewId: privReviewId, decision: 'rejected', requestId: rejReq },
+        owner.session,
+        rejReq
+      )
+    );
+
+    // Open Turn 2 on the same slot adds open.txt, keeps shared.txt, and drops private/secret.txt.
+    const buf2 = Buffer.from(`${diffShared}${diffOpen}`);
+    await client.write(target, filesSyncStorageOperations.ops.capturePublish, {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: {
+        action: 'accept',
+        identity: {
+          ...id1,
+          collectionId: 'col_n4b1_open2',
+          launchId: allocateEntityId('launch'),
+          threadId: openThreadId,
+          turnId: openTurn2,
+          packageSnapshotId: 'pkg_n4b1_2',
+        },
+        source: null,
+        result: {
+          outcome: 'candidate',
+          previousHead: h1,
+          head: h2,
+          acceptedBase: base,
+          unstable: false,
+          sha256: `sha256:${createHash('sha256').update(buf2).digest('hex')}`,
+          byteLength: buf2.byteLength,
+        },
+        idleAnchor: null,
+      },
+      candidateBytes: buf2,
+    });
+
+    // Member reads Open Turn 2: MUST NOT see privReviewId or private/secret.txt!
+    const memberChanges = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: openThreadId, turnId: openTurn2 },
+        member.session
+      )
+    );
+    expect(memberChanges.turnChangedPaths.map((p: { path: string }) => p.path)).toEqual([
+      'open.txt',
+    ]);
+    expect(memberChanges.review.previouslyRefused).toEqual({
+      paths: ['shared.txt'],
+      reviewIds: [],
+    });
+
+    const openReviewId = memberChanges.review.reviewId as string;
+    const memberReviewRead = ok(
+      await core.call('sync.review-read', { workspaceId, reviewId: openReviewId }, member.session)
+    );
+    expect(memberReviewRead.previouslyRefused).toEqual({
+      paths: ['shared.txt'],
+      reviewIds: [],
+    });
+
+    // Owner (who CAN read privateThreadId) sees both the reverted private path and privReviewId.
+    const ownerChanges = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: openThreadId, turnId: openTurn2 },
+        owner.session
+      )
+    );
+    expect(ownerChanges.turnChangedPaths.map((p: { path: string }) => p.path)).toEqual([
+      'open.txt',
+      'private/secret.txt',
+    ]);
+    expect(ownerChanges.review.previouslyRefused).toEqual({
+      paths: ['shared.txt'],
+      reviewIds: [privReviewId],
+    });
+
+    // Uncollected private Turn 3 on the shared slot blocks accept:
+    // member gets general 409 without privTurn3; owner gets 409 naming privTurn3.
+    const coreDb = openCoreDb(core.dataRoot);
+    try {
+      coreDb.sqlite
+        .prepare(
+          `INSERT INTO scheduler_admission_entries (
+             schema_version, backend_id, input_hash, queue_entry_id, request_id,
+             trigger_actor_json, server_admin_token_id, credential_ref_json,
+             workspace_cwd, workspace_roots_json, workspace_id, thread_id, turn_id,
+             input_id, input_digest, worker_storage_choice_json, requested_agent_id,
+             profile_ref, model_id, reasoning_effort, enqueued_at, status, denial_reason
+           ) VALUES (1, 'nanohost', 'hash_n4b1_3', 'qe_n4b1_3', NULL, ?, NULL, NULL, NULL, '[]', ?, ?, ?, 'in_1', ?, NULL, 'worker', NULL, NULL, NULL, ?, 'admitted', NULL)`
+        )
+        .run(
+          JSON.stringify({ kind: 'user', id: owner.userId }),
+          workspaceId,
+          privateThreadId,
+          privTurn3,
+          '0'.repeat(64),
+          now
+        );
+      coreDb.sqlite
+        .prepare(
+          `INSERT INTO scheduler_execution_attempts (
+             schema_version, attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
+             launch_id, input_ref, binding_ref, phase, disposition, operation_id,
+             deadline, terminal_cause, created_at, input_obligations_json, loopback_digests_json
+           ) VALUES (1, 'att_n4b1_3', 'qe_n4b1_3', ?, ?, ?, ?, NULL, NULL, 'open', 'accepted', NULL, NULL, NULL, ?, NULL, NULL)`
+        )
+        .run(workspaceId, privateThreadId, privTurn3, allocateEntityId('launch'), now);
+    } finally {
+      coreDb.sqlite.close();
+    }
+
+    const memberAcceptReq = randomUUID();
+    const memberBlocked = await core.call(
+      'sync.review-decide',
+      { workspaceId, reviewId: openReviewId, decision: 'accepted', requestId: memberAcceptReq },
+      member.session,
+      memberAcceptReq
+    );
+    expect(memberBlocked.status).toBe(409);
+    expect(memberBlocked.body.code).toBe('slot_collection_active');
+    expect(JSON.stringify(memberBlocked.body)).not.toContain(privTurn3);
+
+    const ownerAcceptReq = randomUUID();
+    const ownerBlocked = await core.call(
+      'sync.review-decide',
+      { workspaceId, reviewId: openReviewId, decision: 'accepted', requestId: ownerAcceptReq },
+      owner.session,
+      ownerAcceptReq
+    );
+    expect(ownerBlocked.status).toBe(409);
+    expect(ownerBlocked.body.code).toBe('slot_collection_active');
+    expect(JSON.stringify(ownerBlocked.body)).toContain(privTurn3);
+  }, 120_000);
 });

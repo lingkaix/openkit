@@ -1651,15 +1651,18 @@ export function computePreviouslyRefusedChanges(
     readonly workSlot: string;
     readonly acceptedBase: { readonly tree: string; readonly manifest: string };
   },
-  currentFingerprints: ReadonlyMap<string, CandidatePathFingerprint>
+  currentFingerprints: ReadonlyMap<string, CandidatePathFingerprint>,
+  canReadThread?: (threadId: string) => boolean
 ): PreviouslyRefusedChanges {
   if (currentFingerprints.size === 0) return { paths: [], reviewIds: [] };
   const rows = tx.all<{
+    readonly schemaVersion: unknown;
     readonly review_id: string;
+    readonly identity_json: string;
     readonly result_json: string;
     readonly candidate: Buffer | null;
   }>(
-    `SELECT r.review_id, c.result_json, c.candidate
+    `SELECT c.schema_version AS schemaVersion, r.review_id, c.identity_json, c.result_json, c.candidate
      FROM workspace_snapshot_collections c
      JOIN staged_workspace_reviews r
        ON r.workspace_id = c.workspace_id AND r.change_set_id = c.change_set_id
@@ -1688,12 +1691,22 @@ export function computePreviouslyRefusedChanges(
     if (!baseParsed.success || !sameWorkspaceSnapshot(baseParsed.data, slot.acceptedBase)) {
       continue;
     }
+    let earlierThreadId: string | null = null;
+    try {
+      earlierThreadId = readRetainedV1(row, () =>
+        WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.identity_json))
+      ).threadId;
+    } catch {
+      earlierThreadId = null;
+    }
+    const canNameReview =
+      !canReadThread || (earlierThreadId !== null && canReadThread(earlierThreadId));
     const earlierFingerprints = parseWorkspaceCandidateDiff(row.candidate).pathFingerprints;
     for (const [path, currentFp] of currentFingerprints) {
       const earlierFp = earlierFingerprints.get(path);
       if (earlierFp && samePathPostImage(currentFp, earlierFp)) {
         matchedPaths.add(path);
-        matchedReviewIds.add(row.review_id);
+        if (canNameReview) matchedReviewIds.add(row.review_id);
       }
     }
   }
@@ -1707,11 +1720,14 @@ export function computePreviouslyRefusedChanges(
 export function readReviewProjectionMeta(
   tx: StorageReadTx,
   workspaceId: string,
-  changeSetId: string
+  changeSetId: string,
+  reviewStatus: string,
+  canReadThread?: (threadId: string) => boolean
 ): ReviewProjectionMeta {
   const origin = readCollectionByChangeSetId(tx, workspaceId, changeSetId);
   if (!origin) return { superseded: false };
-  const superseded = isCollectionReviewSuperseded(tx, workspaceId, origin);
+  const superseded =
+    reviewStatus === 'pending' && isCollectionReviewSuperseded(tx, workspaceId, origin);
   const comparisonScope: 'since_last_accepted' | 'since_work_start' =
     origin.acceptedCommit !== null ? 'since_work_start' : 'since_last_accepted';
   const row = tx.get<{ readonly candidate: Buffer | null }>(
@@ -1726,7 +1742,8 @@ export function readReviewProjectionMeta(
           tx,
           workspaceId,
           origin,
-          parseWorkspaceCandidateDiff(row.candidate).pathFingerprints
+          parseWorkspaceCandidateDiff(row.candidate).pathFingerprints,
+          canReadThread
         )
       : { paths: [], reviewIds: [] };
   return { superseded, comparisonScope, previouslyRefused };
@@ -1747,7 +1764,8 @@ function computeTurnAttribution(
     readonly outcome: string;
     readonly acceptedBase: { readonly tree: string; readonly manifest: string } | null;
     readonly fingerprints: ReadonlyMap<string, CandidatePathFingerprint>;
-  }
+  },
+  canReadThread?: (threadId: string) => boolean
 ): {
   readonly turnAttribution: 'exact' | 'unavailable_prior_turn';
   readonly turnChangedPaths: TurnAttributedPath[];
@@ -1756,10 +1774,12 @@ function computeTurnAttribution(
     return { turnAttribution: 'exact', turnChangedPaths: [] };
   }
   const priorRows = tx.all<{
+    readonly schemaVersion: unknown;
+    readonly identity_json: string;
     readonly result_json: string;
     readonly candidate: Buffer | null;
   }>(
-    `SELECT result_json, candidate
+    `SELECT schema_version AS schemaVersion, identity_json, result_json, candidate
      FROM workspace_snapshot_collections
      WHERE workspace_id = ?
        AND storage_ref = ?
@@ -1773,6 +1793,7 @@ function computeTurnAttribution(
   );
 
   let priorCandidateFingerprints: ReadonlyMap<string, CandidatePathFingerprint> | null = null;
+  let priorThreadId: string | null = null;
   for (const prior of priorRows) {
     let parsed: Record<string, unknown>;
     try {
@@ -1794,6 +1815,13 @@ function computeTurnAttribution(
         prior.candidate
       ) {
         priorCandidateFingerprints = parseWorkspaceCandidateDiff(prior.candidate).pathFingerprints;
+        try {
+          priorThreadId = readRetainedV1(prior, () =>
+            WorkspaceCollectionIdentitySchema.parse(JSON.parse(prior.identity_json))
+          ).threadId;
+        } catch {
+          priorThreadId = null;
+        }
       }
       // If an accept moved acceptedBase in between (or prior was 'empty'), the preceding state
       // relative to current.acceptedBase is empty (priorCandidateFingerprints stays null).
@@ -1814,7 +1842,9 @@ function computeTurnAttribution(
       });
     }
   }
-  if (priorCandidateFingerprints) {
+  const canShowPriorReverted =
+    !canReadThread || (priorThreadId !== null && canReadThread(priorThreadId));
+  if (priorCandidateFingerprints && canShowPriorReverted) {
     for (const [path, prev] of priorCandidateFingerprints) {
       if (!current.fingerprints.has(path)) {
         attributed.push({
@@ -1829,6 +1859,76 @@ function computeTurnAttribution(
   }
   attributed.sort((left, right) => compareCodeUnits(left.path, right.path));
   return { turnAttribution: 'exact', turnChangedPaths: attributed };
+}
+
+/** Counts files attributed to one Turn for timeline run statistics (N2 + N4-B2). */
+export function countTurnCollectedFilesInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  turnId: string,
+  canReadThread?: (threadId: string) => boolean
+): number {
+  const row = tx.get<{
+    readonly rowid: number;
+    readonly storage_ref: string;
+    readonly work_slot: string;
+    readonly result_json: string;
+    readonly candidate: Buffer | null;
+  }>(
+    `SELECT rowid, storage_ref, work_slot, result_json, candidate
+     FROM workspace_snapshot_collections
+     WHERE workspace_id = ?
+       AND json_extract(identity_json, '$.threadId') = ?
+       AND json_extract(identity_json, '$.turnId') = ?
+     ORDER BY rowid DESC LIMIT 1`,
+    workspaceId,
+    threadId,
+    turnId
+  );
+  if (!row) return 0;
+  let result: Record<string, unknown>;
+  try {
+    result = JSON.parse(row.result_json) as Record<string, unknown>;
+  } catch {
+    return 0;
+  }
+  const outcome = String(result.outcome ?? '');
+  const parsedBase = SnapshotPairSchema.safeParse(result.acceptedBase);
+  const acceptedBase = parsedBase.success ? parsedBase.data : null;
+  if (outcome === 'empty') {
+    return computeTurnAttribution(
+      tx,
+      workspaceId,
+      {
+        rowid: row.rowid,
+        storageRef: row.storage_ref,
+        workSlot: row.work_slot,
+        outcome: 'empty',
+        acceptedBase,
+        fingerprints: new Map(),
+      },
+      canReadThread
+    ).turnChangedPaths.length;
+  }
+  if (outcome !== 'candidate' || !row.candidate) return 0;
+  const parsed = parseWorkspaceCandidateDiff(row.candidate);
+  const attribution = computeTurnAttribution(
+    tx,
+    workspaceId,
+    {
+      rowid: row.rowid,
+      storageRef: row.storage_ref,
+      workSlot: row.work_slot,
+      outcome: 'candidate',
+      acceptedBase,
+      fingerprints: parsed.pathFingerprints,
+    },
+    canReadThread
+  );
+  return attribution.turnAttribution === 'exact'
+    ? attribution.turnChangedPaths.length
+    : parsed.changedPaths.length;
 }
 
 export interface StoredTurnWorkspaceChanges {
@@ -1867,7 +1967,8 @@ export function readTurnWorkspaceChangesInDb(
   tx: StorageReadTx,
   workspaceId: string,
   threadId: string,
-  turnId: string
+  turnId: string,
+  canReadThread?: (threadId: string) => boolean
 ): StoredTurnWorkspaceChanges {
   const row = tx.get<{
     readonly rowid: number;
@@ -1943,14 +2044,19 @@ export function readTurnWorkspaceChangesInDb(
   const acceptedBase = parsedAcceptedBase.success ? parsedAcceptedBase.data : null;
 
   if (outcome === 'empty') {
-    const attribution = computeTurnAttribution(tx, workspaceId, {
-      rowid: row.rowid,
-      storageRef: row.storage_ref,
-      workSlot: row.work_slot,
-      outcome: 'empty',
-      acceptedBase,
-      fingerprints: new Map(),
-    });
+    const attribution = computeTurnAttribution(
+      tx,
+      workspaceId,
+      {
+        rowid: row.rowid,
+        storageRef: row.storage_ref,
+        workSlot: row.work_slot,
+        outcome: 'empty',
+        acceptedBase,
+        fingerprints: new Map(),
+      },
+      canReadThread
+    );
     return {
       workspaceId,
       threadId,
@@ -1989,14 +2095,19 @@ export function readTurnWorkspaceChangesInDb(
   }
 
   const parsed = parseWorkspaceCandidateDiff(row.candidate);
-  const attribution = computeTurnAttribution(tx, workspaceId, {
-    rowid: row.rowid,
-    storageRef: row.storage_ref,
-    workSlot: row.work_slot,
-    outcome: 'candidate',
-    acceptedBase,
-    fingerprints: parsed.pathFingerprints,
-  });
+  const attribution = computeTurnAttribution(
+    tx,
+    workspaceId,
+    {
+      rowid: row.rowid,
+      storageRef: row.storage_ref,
+      workSlot: row.work_slot,
+      outcome: 'candidate',
+      acceptedBase,
+      fingerprints: parsed.pathFingerprints,
+    },
+    canReadThread
+  );
   const previouslyRefused =
     sourceKind === 'non_git' && acceptedBase
       ? computePreviouslyRefusedChanges(
@@ -2008,7 +2119,8 @@ export function readTurnWorkspaceChangesInDb(
             workSlot: row.work_slot,
             acceptedBase,
           },
-          parsed.pathFingerprints
+          parsed.pathFingerprints,
+          canReadThread
         )
       : { paths: [], reviewIds: [] };
 
@@ -2039,7 +2151,9 @@ export function readTurnWorkspaceChangesInDb(
       if (reviewItem) {
         patchPayload = reviewItem.patchPayload;
         diffSummary = reviewItem.review.diffSummary;
-        const superseded = isChangeSetSuperseded(tx, workspaceId, reviewItem.changeSet.id);
+        const superseded =
+          reviewItem.review.status === 'pending' &&
+          isChangeSetSuperseded(tx, workspaceId, reviewItem.changeSet.id);
         reviewSummary = {
           reviewId: reviewItem.review.id,
           changeSetId: reviewItem.changeSet.id,

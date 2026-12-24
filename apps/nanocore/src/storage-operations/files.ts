@@ -687,7 +687,11 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             stage: 'execute',
           });
         }
-        if (existing && isChangeSetSuperseded(ctx.tx, input.workspaceId, existing.changeSet.id)) {
+        if (
+          existing &&
+          existing.review.status === 'pending' &&
+          isChangeSetSuperseded(ctx.tx, input.workspaceId, existing.changeSet.id)
+        ) {
           throw new StorageOperationRefusalError('review_superseded', {
             owner: 'Files',
             check: 'review-superseded',
@@ -773,13 +777,14 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       try {
         const db = writeTxAsWorkspaceDb(input.workspaceId, ctx.tx);
         const existing = getWorkspaceSyncReview(db, input.workspaceId, input.finish.reviewId);
+        const visibility = createWorkspaceSyncVisibilityFilter(
+          ctx.tx,
+          input.workspaceId,
+          input.caller
+        );
         if (
           existing &&
-          !createWorkspaceSyncVisibilityFilter(
-            ctx.tx,
-            input.workspaceId,
-            input.caller
-          ).canReadReview(existing.review.id, existing.changeSet.id, existing.artifactId)
+          !visibility.canReadReview(existing.review.id, existing.changeSet.id, existing.artifactId)
         ) {
           throw new StorageOperationRefusalError('not_found', {
             owner: 'Files',
@@ -793,7 +798,11 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
           const origin = existing
             ? readCollectionByChangeSetId(ctx.tx, input.workspaceId, existing.changeSet.id)
             : null;
-          if (!origin || isCollectionReviewSuperseded(ctx.tx, input.workspaceId, origin)) {
+          if (
+            !origin ||
+            (existing?.review.status === 'pending' &&
+              isCollectionReviewSuperseded(ctx.tx, input.workspaceId, origin))
+          ) {
             return {
               outcome: 'refused' as const,
               reviewId: input.finish.reviewId,
@@ -831,11 +840,16 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             workSlot
           );
           if (blocking) {
+            const visibleBlockingTurnId =
+              blocking.blockingTurnId &&
+              (!blocking.blockingThreadId || visibility.canReadThread(blocking.blockingThreadId))
+                ? blocking.blockingTurnId
+                : null;
             return {
               outcome: 'refused' as const,
               reviewId: input.finish.reviewId,
               code: 'slot_collection_active' as const,
-              blockingTurnId: blocking.blockingTurnId,
+              blockingTurnId: visibleBlockingTurnId,
             };
           }
           ctx.tx.run(
@@ -1072,7 +1086,10 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             const reviews = listWorkspaceSyncReviews(db, input.workspaceId).filter(
               (item) =>
                 visibility.canReadReview(item.review.id, item.changeSet.id, item.artifactId) &&
-                !isChangeSetSuperseded(ctx.tx, input.workspaceId, item.changeSet.id)
+                !(
+                  item.review.status === 'pending' &&
+                  isChangeSetSuperseded(ctx.tx, input.workspaceId, item.changeSet.id)
+                )
             );
             const conflictingArtifactIds = ctx.tx
               .all<{ readonly artifact_id: string }>(
@@ -1101,7 +1118,13 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             }
             return {
               ...item,
-              ...readReviewProjectionMeta(ctx.tx, input.workspaceId, item.changeSet.id),
+              ...readReviewProjectionMeta(
+                ctx.tx,
+                input.workspaceId,
+                item.changeSet.id,
+                item.review.status,
+                visibility.canReadThread
+              ),
             };
           }
           case 'review-decision-context': {
@@ -1150,7 +1173,8 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
               ctx.tx,
               input.workspaceId,
               input.query.threadId,
-              input.query.turnId
+              input.query.turnId,
+              visibility.canReadThread
             );
           case 'input-snapshots':
             return listWorkspaceInputSnapshots(ctx.tx, input.workspaceId).filter((snapshot) =>

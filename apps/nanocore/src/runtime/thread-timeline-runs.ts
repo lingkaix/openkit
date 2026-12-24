@@ -2,6 +2,7 @@ import type { TimelineItem, TimelineRunEntry } from '@openkit/app-api-schemas';
 import type { ItemType } from '@openkit/protocol';
 import { readTurnInterruptAudit } from '../audit-events.js';
 import { boundedJsonText } from '../bounded-read-text.js';
+import { countTurnCollectedFilesInTx } from '../storage/workspace-candidate-diff.js';
 import { isThreadItemSourceType } from '../thread-item-body.js';
 import {
   projectTurnErrorPresentation,
@@ -154,22 +155,15 @@ function presentError(
   };
 }
 
-/** Counts collected Worker file changes for one Turn from its linked change set, if any. */
+/** Counts collected Worker file changes attributed to one Turn (N2 + N4-B2). */
 function collectedFilesChangedCount(reader: TimelineReader, turnId: string): number {
-  const row = reader.tx.get<{ readonly count: number | null }>(
-    `SELECT json_array_length(cs.payload_json, '$.changedPaths') AS count
-     FROM workspace_snapshot_collections c
-     JOIN workspace_change_sets cs
-       ON cs.workspace_id = c.workspace_id AND cs.change_set_id = c.change_set_id
-     WHERE c.workspace_id = ?
-       AND json_extract(c.identity_json, '$.threadId') = ?
-       AND json_extract(c.identity_json, '$.turnId') = ?
-     ORDER BY c.rowid DESC LIMIT 1`,
+  return countTurnCollectedFilesInTx(
+    reader.tx,
     reader.owner.workspaceId,
     reader.threadId,
-    turnId
+    turnId,
+    reader.canReadThread
   );
-  return typeof row?.count === 'number' && row.count > 0 ? row.count : 0;
 }
 
 /** Counts Items. A type that names another record is left out, and the numbers then say so. */

@@ -226,7 +226,15 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     expect(afterAccept.review).toMatchObject({
       reviewId,
       status: 'accepted',
+      superseded: false,
       canDecide: false,
+    });
+    const acceptedRead = ok(
+      await core.call('sync.review-read', { workspaceId, reviewId }, owner.session)
+    );
+    expect(acceptedRead).toMatchObject({
+      superseded: false,
+      review: { status: 'accepted' },
     });
 
     // 5. A second Turn on the same Thread receives the updated accepted base and creates a second review.
@@ -237,6 +245,21 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     const task2 = await startTask(core, workspaceId, owner, task1.threadId);
     expect((await endOfTask(core, host, task2, owner)).status).toBe('completed');
     await released(core, seed);
+
+    // N4-A2: An accepted review stays accepted (never superseded) even after later Turns.
+    const afterTask2 = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: task1.threadId, turnId: task1.turnId },
+        owner.session
+      )
+    );
+    expect(afterTask2.review).toMatchObject({
+      reviewId,
+      status: 'accepted',
+      superseded: false,
+      canDecide: false,
+    });
 
     const turn2Changes = ok(
       await core.call(
@@ -1157,6 +1180,24 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
 
     // Turn 2: adds b.txt while refused a.txt remains in Sandbox.
     await publishCandidate(mkId('col_b2_2', t2), h1, h2, base, `${diffA}${diffB}`);
+    // N4-A2: rejected R1 keeps status 'rejected' and superseded: false even after Turn 2 arrives.
+    const tc1AfterT2 = ok(
+      await core.call('sync.turn-changes', { workspaceId, threadId, turnId: t1 }, owner.session)
+    );
+    expect(tc1AfterT2.review).toMatchObject({
+      reviewId: r1Id,
+      status: 'rejected',
+      superseded: false,
+      canDecide: false,
+    });
+    const r1ReadAfterT2 = ok(
+      await core.call('sync.review-read', { workspaceId, reviewId: r1Id }, owner.session)
+    );
+    expect(r1ReadAfterT2).toMatchObject({
+      superseded: false,
+      review: { status: 'rejected' },
+    });
+
     const tc2 = ok(
       await core.call('sync.turn-changes', { workspaceId, threadId, turnId: t2 }, owner.session)
     );
@@ -1165,6 +1206,13 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     expect(tc2.turnChangedPaths.map((p: { path: string }) => p.path)).toEqual(['b.txt']);
     expect(tc2.changedPaths.map((p: { path: string }) => p.path)).toEqual(['a.txt', 'b.txt']);
     expect(tc2.review.previouslyRefused).toEqual({ paths: ['a.txt'], reviewIds: [r1Id] });
+
+    // N4-B2: timeline collectedFilesChanged counts THIS Turn's attributed files (1 for b.txt, not 2).
+    const timelineAfterT2 = ok(
+      await core.call('thread.timeline', { workspaceId, threadId }, owner.session)
+    );
+    const run2 = timelineAfterT2.runs.find((r: { id: string }) => r.id === t2);
+    expect(run2?.statistics.collectedFilesChanged).toBe(1);
 
     const r2Id = tc2.review.reviewId as string;
     const r2Read = ok(
@@ -1215,6 +1263,12 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
       expect.objectContaining({ path: 'b.txt', status: 'reverted' }),
     ]);
     expect(tc4.review).toBeNull();
+    // N4-B2: an empty-revert Turn still counts the 1 file it reverted in timeline collectedFilesChanged.
+    const timelineAfterT4 = ok(
+      await core.call('thread.timeline', { workspaceId, threadId }, owner.session)
+    );
+    const run4 = timelineAfterT4.runs.find((r: { id: string }) => r.id === t4);
+    expect(run4?.statistics.collectedFilesChanged).toBe(1);
 
     // Turn 5: adds c.txt -> accept moves acceptedBase to h5 -> Turn 6 adds d.txt (post-accept comparison).
     await publishCandidate(mkId('col_b2_5', t5), base, h5, base, diffC);

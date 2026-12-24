@@ -105,6 +105,10 @@ function openThread(
     mayRead: (item) =>
       (item.type !== 'artifact-reference' || facts.mayReadArtifacts) &&
       mayReadThreadItem(history, caller, item),
+    canReadThread: (otherThreadId) => {
+      const other = readThreadRow(ctx.tx, owner, otherThreadId)?.thread;
+      return other !== undefined && mayReadThreadRecord(other, caller);
+    },
     mayReadAudit: facts.mayReadAudit,
     itemsOnTheirWay: facts.itemsOnTheirWay,
     shape,

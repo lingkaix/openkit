@@ -18,7 +18,7 @@ function reviewStatusTone(status: string): StatusTone {
       return 'negative';
     case 'pending':
     case 'needs_refinement':
-      return 'warning';
+      return 'notice';
     default:
       return 'neutral';
   }
@@ -168,6 +168,7 @@ function TurnChangesPanelConnected({
 
   const busy = decide.isPending || query.isFetching || disconnected;
   const review = data.review;
+  const isSuperseded = review?.status === 'pending' && Boolean(review.superseded);
   const patchText = decodePatchText(data.patchPayload);
   const scopeLabel = comparisonScopeCopy(data.comparisonScope);
   const turnPaths = data.turnChangedPaths ?? [];
@@ -178,9 +179,10 @@ function TurnChangesPanelConnected({
     cumulativePaths.length > 0 &&
     (turnPaths.length !== cumulativePaths.length ||
       turnPaths.some((entry, idx) => entry.path !== cumulativePaths[idx]?.path));
-  const filesChanged =
+  const reviewFilesCount =
     data.diffSummary?.filesChanged ??
     (cumulativePaths.length > 0 ? cumulativePaths.length : turnPaths.length);
+  const turnFilesCount = data.turnAttribution === 'exact' ? turnPaths.length : reviewFilesCount;
   const additions = data.diffSummary?.additions ?? 0;
   const deletions = data.diffSummary?.deletions ?? 0;
 
@@ -194,17 +196,27 @@ function TurnChangesPanelConnected({
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h3 className="text-xs font-bold text-fg">Changed files</h3>
           <Badge tone="neutral">
-            {filesChanged} {filesChanged === 1 ? 'file' : 'files'}
+            {showSeparateCumulative
+              ? `${turnFilesCount} ${turnFilesCount === 1 ? 'file' : 'files'} in this run`
+              : data.turnAttribution === 'unavailable_prior_turn'
+                ? `${reviewFilesCount} ${reviewFilesCount === 1 ? 'file' : 'files'} in review`
+                : `${turnFilesCount} ${turnFilesCount === 1 ? 'file' : 'files'}`}
           </Badge>
+          {showSeparateCumulative ? (
+            <Badge tone="neutral">{reviewFilesCount} total in review</Badge>
+          ) : null}
           {additions > 0 || deletions > 0 ? (
             <span className="font-mono text-xs text-fg-muted">
               +{additions} -{deletions}
+              {showSeparateCumulative || data.turnAttribution === 'unavailable_prior_turn'
+                ? ' in review'
+                : ''}
             </span>
           ) : null}
         </div>
         {data.sourceKind === 'git' ? (
           <Badge tone="neutral">Git · read-only</Badge>
-        ) : review?.superseded ? (
+        ) : isSuperseded ? (
           <Badge tone="neutral">Replaced by a later change</Badge>
         ) : review ? (
           <StatusLight tone={reviewStatusTone(review.status)}>
@@ -226,7 +238,7 @@ function TurnChangesPanelConnected({
         <p className="text-xs text-fg-muted">
           Git changes are read-only here. Publish them through a pull request.
         </p>
-      ) : review?.superseded ? (
+      ) : isSuperseded ? (
         <p className="text-xs text-fg-muted">
           Replaced by a later change on this workspace slot. Decide on the latest review instead.
         </p>
@@ -352,7 +364,7 @@ function TurnChangesPanelConnected({
 
       {data.sourceKind === 'non_git' && review ? (
         <div className="flex min-w-0 flex-wrap items-center gap-2 pt-1">
-          {review.status === 'pending' && !review.superseded && review.canDecide ? (
+          {review.status === 'pending' && !isSuperseded && review.canDecide ? (
             <>
               <Button
                 size="sm"

@@ -183,11 +183,46 @@ describe('TurnChangesPanel (#1114)', () => {
 
     const first = renderPanel(makeClient({ turnChanges }));
     expect(await screen.findByText('Changed in this run')).toBeInTheDocument();
+    expect(screen.getByText('1 file in this run')).toBeInTheDocument();
+    expect(screen.getByText('2 total in review')).toBeInTheDocument();
     expect(screen.getByText('All unaccepted changes in this review')).toBeInTheDocument();
     expect(screen.getByTestId('previously-refused-notice')).toHaveTextContent(
       'Includes previously refused change(s): a.txt. Accepting this review accepts the full diff shown.'
     );
     first.unmount();
+
+    // N4-A2: An accepted or rejected review MUST keep its decision label and NEVER show "Replaced by a later change".
+    const acceptedMock = vi.fn().mockResolvedValueOnce({
+      workspaceId: WORKSPACE_ID,
+      threadId: THREAD_ID,
+      turnId: TURN_ID,
+      status: 'changed',
+      sourceKind: 'non_git',
+      comparisonScope: 'since_last_accepted',
+      turnAttribution: 'exact',
+      unavailableCause: null,
+      collectionId: 'col_fs_accepted',
+      turnChangedPaths: [{ path: 'a.txt', status: 'added', binary: false }],
+      changedPaths: [{ path: 'a.txt', status: 'added', binary: false }],
+      diffSummary: { filesChanged: 1, additions: 1, deletions: 0 },
+      patchPayload: null,
+      review: {
+        reviewId: 'wsr_fs_acc',
+        changeSetId: 'wcs_fs_acc',
+        artifactId: ARTIFACT_ID,
+        status: 'accepted',
+        superseded: false,
+        canDecide: false,
+        previouslyRefused: { paths: [], reviewIds: [] },
+        updatedAt: '2026-12-24T00:00:00.000Z',
+      },
+    });
+    const acceptedView = renderPanel(makeClient({ turnChanges: acceptedMock }));
+    expect(
+      await screen.findByText(/Accepted — these changes are now the baseline/)
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Replaced by a later change')).not.toBeInTheDocument();
+    acceptedView.unmount();
 
     const supersededMock = vi.fn().mockResolvedValueOnce({
       workspaceId: WORKSPACE_ID,
