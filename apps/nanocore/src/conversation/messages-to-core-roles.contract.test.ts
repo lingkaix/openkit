@@ -243,6 +243,16 @@ it('A-FLT-60: a message to a Goal becomes its intent, once for one request', asy
   });
   expect(await read()).toMatchObject({ intent, intentRevision: before.intentRevision + 1 });
 
+  // Somebody changes the intent again. A repeat still tells only what happened to its message.
+  const later = 'Publish it in Danish';
+  const { intentRevision } = await read();
+  const revision = { threadId, goalId, expectedRevision: intentRevision, intent: later };
+  ok(await call('goal.intent.revise', revision));
+  expect(await say(message, requestId)).toMatchObject({ status: 202, body: reply.body });
+  expect(reply.body.explanation).toBe('The Goal took this message as its intent.');
+  expect(await read()).toMatchObject({ intent: later });
+  await settled();
+
   // A Goal that has ended takes no message. What it took before keeps its result.
   const { changeRevision: expectedRevision } = await read();
   ok(await call('goal.cancel', { threadId, goalId, expectedRevision, reason: 'No guide' }));
@@ -272,6 +282,33 @@ it('conversation.targets: a Goal is a target in its own Thread only, and not whi
   });
   provider.settle('complete');
   await settled();
+});
+
+it('conversation.targets: nobody is available in a Thread that takes no message', async () => {
+  const targetsOf = async (threadId: string) =>
+    ok(await call('conversation.targets', { threadId })).targets;
+  const refusedAs = async (threadId: string, code: string) => {
+    for (const { targetRef, availability, unavailableReason } of await targetsOf(threadId)) {
+      expect({ targetRef, availability }).toEqual({ targetRef, availability: 'unavailable' });
+      expect(unavailableReason).toMatch(/^This Thread /);
+    }
+    expect(await say({ threadId, targetRef: KNOWLEDGE_MANAGER, input: QUESTION })).toMatchObject({
+      status: 409,
+      body: { code },
+    });
+  };
+  const threadId = await openThread('private');
+  const { receivingThreadId } = ok(
+    await say({ threadId, targetRef: KNOWLEDGE_MANAGER, input: QUESTION })
+  );
+  await refusedAs(receivingThreadId, 'thread_entry_path_mismatch');
+
+  ok(await call('thread.archive', { threadId }));
+  await refusedAs(threadId, 'target_unavailable');
+  ok(await call('thread.update', { threadId, status: 'active' }));
+  expect(await targetIn(threadId, 'knowledge-manager')).toMatchObject({
+    availability: 'available',
+  });
 });
 
 it('conversation.submit: a Goal refuses a message that it cannot take as it is, before anything is stored', async () => {

@@ -32,7 +32,7 @@ import {
   historyDbKey,
   parseHistoryRequest,
 } from './history-operations.js';
-import { readThreadRow, readTurnRow, type TurnMetadata } from './history-records.js';
+import { readThreadRow, readTurnRow, type TurnMetadata, type TurnRow } from './history-records.js';
 import { createThread, createTurn, startTurn } from './history-turns.js';
 import { refuse, visibleThread } from './thread-command-operations.js';
 
@@ -61,6 +61,8 @@ interface KnowledgeWorkRequest extends HistoryRequest {
 export interface StartKnowledgeWorkInput extends KnowledgeWorkRequest {
   readonly threadId: string;
   readonly turnId: string;
+  /** Whether the question is the message of the Turn that asks, so that its files belong to it too. */
+  readonly givesFiles: boolean;
 }
 
 /** Who reads a Thread. */
@@ -173,7 +175,11 @@ const requestOf = z.looseObject({
   captureCoverage: StoredCaptureCoverageV1Schema,
   ingress: z.literal('remote-mcp').optional(),
 });
-const inputOf = requestOf.extend({ threadId: ThreadIdSchema, turnId: TurnIdSchema });
+const inputOf = requestOf.extend({
+  threadId: ThreadIdSchema,
+  turnId: TurnIdSchema,
+  givesFiles: z.boolean(),
+});
 const maintenanceOf = requestOf.extend({
   command: z.enum(
     Object.keys(maintenanceCommands) as [MaintenanceCommand, ...MaintenanceCommand[]]
@@ -245,10 +251,12 @@ function begin(
     readonly externallyInfluenced: boolean;
     /** The work that asked. */
     readonly causationId: string | null;
+    /** The Turn whose message, and so whose files, this work gets. */
+    readonly givenBy?: TurnRow | null;
   }
 ): void {
   const { owner, contentRoot, actor, name, request, captureCoverage } = input;
-  const { threadId, turnId, audience, externallyInfluenced, causationId } = place;
+  const { threadId, turnId, audience, externallyInfluenced, causationId, givenBy } = place;
   const writer = { tx, now, owner, contentRoot, requestId: null, generation };
   const preview = request.slice(0, 120);
   if (!readThreadRow(tx, owner, threadId))
@@ -281,6 +289,7 @@ function begin(
       error: null,
       configVersion: null,
       externallyInfluenced,
+      ...(givenBy?.turn.fileInputs ? { fileInputs: givenBy.turn.fileInputs } : {}),
       startedAt: now,
       completedAt: null,
       durationMs: null,
@@ -288,6 +297,15 @@ function begin(
     preview,
     start: false,
     captureCoverage,
+    // One Turn keeps the bytes, so the record always names that one.
+    ...(givenBy?.turn.fileInputs
+      ? {
+          fileInputsTurn: givenBy.stored.fileInputsTurn ?? {
+            threadId: givenBy.turn.threadId,
+            id: givenBy.turn.id,
+          },
+        }
+      : {}),
   });
   // This Item goes first: it is what tells that Core runs this Turn.
   const item: Item = {
@@ -334,11 +352,13 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
     },
     handler: (ctx: StorageWriteContext, input: StartKnowledgeWorkInput) => {
       const { externallyInfluenced, ...audience } = inherited(ctx.tx, input);
+      const { asking, givesFiles, owner } = input;
       begin(ctx, input, {
         ...input,
         audience,
         externallyInfluenced,
         causationId: askingId(input),
+        givenBy: givesFiles && asking?.turnId ? readTurnRow(ctx.tx, owner, asking.turnId) : null,
       });
     },
   },

@@ -290,6 +290,8 @@ export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
   lifecycleState: z.never().optional(),
   launchId: z.never().optional(),
   agentScope: z.object({ scopeKey: z.string().min(1), scopeThreadId: ThreadIdSchema }).optional(),
+  /** The Turn that got the `fileInputs` from the person and keeps their bytes, when it is another one. */
+  fileInputsTurn: z.object({ threadId: ThreadIdSchema, id: TurnIdSchema }).optional(),
   runOccurrenceId: z.string().min(1).optional(),
   cancel_reason: z.string().min(1).optional(),
   abort_deadline_at: TimestampSchema.optional(),

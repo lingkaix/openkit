@@ -113,6 +113,7 @@ export function decodeTurnRow(owner: ContentOwner, row: StoredTurnColumns): Turn
       lifecycleState: _state,
       launchId: _launch,
       agentScope: _scope,
+      fileInputsTurn: _files,
       runOccurrenceId: _run,
       cancel_reason: _cancel,
       abort_deadline_at: _deadline,

@@ -18,15 +18,16 @@ import type { WorkspaceHistoryScope } from './work-history.js';
 /*
  * The files that a person sends with a message. The Turn that gets the message names them in its
  * `fileInputs`, and their bytes lie beside it in the files of the Workspace, each at its place in that
- * list. A file name is only what people call it, and never a path.
+ * list. A file name is only what people call it, and never a path. A Turn to which a message was passed
+ * on names the same files, and its record says which Turn keeps the one copy of their bytes.
  */
 
 const directoryOf = (threadId: string, turnId: string) =>
   `threads/${threadId}/turns/${turnId}/inputs`;
 
-/** Where one file of a Turn lies in the files of its Workspace. */
-export const turnFilePath = (turn: Pick<Turn, 'id' | 'threadId'>, ordinal: number): string =>
-  `${directoryOf(turn.threadId, turn.id)}/${ordinal}/payload`;
+/** Where one file lies in the files of its Workspace, from the Turn that keeps it. */
+export const turnFilePath = (keeper: Pick<Turn, 'id' | 'threadId'>, ordinal: number): string =>
+  `${directoryOf(keeper.threadId, keeper.id)}/${ordinal}/payload`;
 
 /**
  * Gives an upload to the Turn that a write creates. Call it last in that write.

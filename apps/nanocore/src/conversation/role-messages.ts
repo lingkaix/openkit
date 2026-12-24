@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { OPERATION_DEFINITIONS, type SubmitConversationResponse } from '@openkit/app-api-schemas';
 import type { Turn } from '@openkit/protocol';
 import type { CoreServices } from '../composition/core-module.js';
@@ -133,7 +134,7 @@ export function createRoleMessages(services: CoreServices, turns: AssistantTurns
                 actor,
                 signal,
                 ...(ingress ? { ingress } : {}),
-                queryContext: { threadId: thread.id, turnId: turn.id },
+                queryContext: { threadId: thread.id, turnId: turn.id, givesFiles: true },
               }
             );
             return {
@@ -152,7 +153,11 @@ export function createRoleMessages(services: CoreServices, turns: AssistantTurns
               ? await getTurn(history, line.causationId)
               : null;
           const item = answer && assistantResultItem(answer);
-          if (!item || answer.status !== 'completed')
+          if (
+            !item ||
+            answer.status !== 'completed' ||
+            !isDeepStrictEqual(answer.fileInputs ?? [], request.fileInputs ?? [])
+          )
             throw new OperationError(
               'recovery_required',
               'The answer to this message is missing. Inspect its Thread before a new request.',
@@ -215,7 +220,7 @@ export function createRoleMessages(services: CoreServices, turns: AssistantTurns
             return {
               kind: 'passed-on',
               title: 'Goal intent revised',
-              text: 'The Coordinator will consider the current intent.',
+              text: 'This message became the intent of the Goal.',
               causationId: goal.goalId,
             };
           },
@@ -223,7 +228,8 @@ export function createRoleMessages(services: CoreServices, turns: AssistantTurns
         required,
         async (turn) => ({
           outcome: 'accepted',
-          explanation: 'The Goal has this intent now. Its Coordinator will consider it.',
+          // A repeat says the same, also when the Goal has another intent by then or is closed.
+          explanation: 'The Goal took this message as its intent.',
           turn,
           item: requireResult(turn),
           handoff: null,

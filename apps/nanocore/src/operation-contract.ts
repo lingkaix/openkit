@@ -18,7 +18,12 @@ export interface OperationRequestFacts {
   /** Trusted transport currentness repeated around admission waits; never operation JSON. */
   readonly recheckEntry?: () => void | Promise<void>;
   /** Existing querying lineage supplied by internal assembly, never an operation payload. */
-  readonly queryContext?: { readonly threadId: string; readonly turnId?: string };
+  readonly queryContext?: {
+    readonly threadId: string;
+    readonly turnId?: string;
+    /** Set when the call passes on the message of this Turn, whose files then go with it. */
+    readonly givesFiles?: true;
+  };
 
   /** Server-validated public request identity supplied only by the trusted HTTP entry. */
   readonly publicRequestId?: string;

@@ -213,6 +213,7 @@ export function createKnowledgeQuestionOperations(
         name: asked.name,
         request: question,
         asking: direct.work,
+        givesFiles: context.queryContext?.givesFiles === true,
         ingress: context.ingress,
         captureCoverage: captureCoverageOf(runtimeConfig.current(), workspaceId),
       },

@@ -31,6 +31,8 @@ const THREAD_WORKER = 'running-worker';
 const NO_MODEL = 'No admitted logical model is configured.';
 const NO_WORKER = 'This server cannot run a Worker now.';
 const BUSY_THREAD = 'This Thread is busy. Wait for the end of its Turn.';
+const ARCHIVED_THREAD = 'This Thread is archived. Make it active again, or write in another one.';
+const THREAD_OF_CORE = 'This Thread shows work of Core. Write in a conversation.';
 
 /** Whether a reference names the Worker of a Thread. Every other Worker target starts a new Task. */
 export const isThreadWorker = (targetRef: string): boolean =>
@@ -252,10 +254,25 @@ export function listConversationTargets(
     providerSubscriptionAccountManager,
     providerCredentialConfigured
   );
+  // Whoever gets a message, the Thread in which the person writes keeps it.
+  const closed =
+    place && place.thread.entryPath !== 'conversation'
+      ? THREAD_OF_CORE
+      : place && place.thread.status !== 'active'
+        ? ARCHIVED_THREAD
+        : null;
+  const targets = [
+    assistantTarget,
+    knowledgeManager,
+    ...coordinator,
+    ...ownWorker,
+    ...workers,
+    newTask,
+  ];
   return {
     workspaceId,
     threadId,
-    targets: [assistantTarget, knowledgeManager, ...coordinator, ...ownWorker, ...workers, newTask],
+    targets: closed ? targets.map((target) => ({ ...target, ...availability(closed) })) : targets,
     defaultTargetRef: assistant ? ASSISTANT_TARGET_REF : NEW_TASK_TARGET_REF,
     ...(transcription.configured ? { transcription: transcriptionSupply(transcription) } : {}),
   };

@@ -124,6 +124,8 @@ export function createTurn(
     readonly preview: string;
     readonly start: boolean;
     readonly captureCoverage: TurnRow['stored']['captureCoverage'] | null;
+    /** The Turn that keeps the files of this one. By default they lie beside this Turn. */
+    readonly fileInputsTurn?: TurnRow['stored']['fileInputsTurn'];
   }
 ): TurnRow {
   const { tx, owner, now } = writer;
@@ -147,6 +149,7 @@ export function createTurn(
           ...input.turn,
           schemaVersion: 1,
           ...(input.captureCoverage ? { captureCoverage: input.captureCoverage } : {}),
+          ...(input.fileInputsTurn ? { fileInputsTurn: input.fileInputsTurn } : {}),
         },
       },
     }),

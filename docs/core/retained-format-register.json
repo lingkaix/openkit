@@ -645,11 +645,11 @@
     },
     {
       "family": "Files of a message",
-      "predecessorLocation": "Workspace files: `W/threads/<threadId>/turns/<turnId>/inputs/<ordinal>/payload`; `fileInputs` in the record of the Turn",
+      "predecessorLocation": "Workspace files: `W/threads/<threadId>/turns/<turnId>/inputs/<ordinal>/payload`; `fileInputs` and `fileInputsTurn` in the record of the Turn",
       "predecessorOwner": "C/runtime/turn-files.ts; C/storage/retained-work-metadata-v1.ts",
       "class": "canonical original bytes that a person sent with a message",
       "versionMarkerOrIdentity": "The record of the Turn, with its schemaVersion 1; size and SHA-256 digest of each file; the place in the list is the ordinal",
-      "readerBoundary": "`fileInputs` of a Turn is the only list of its files. A name is what people call a file, and never a path. Files below `inputs` of a Turn that the history does not know belong to a message that was not accepted; Core removes them when it starts and before a copy of the Workspace. Other files that a Turn does not name show a damaged record: they stay, and no reader takes them for files of the message. C/runtime/turn-files.ts verifies size and digest before a reader gets the first byte. A backup or an export needs each file with its bytes. Absence of `fileInputs` means a message without files.",
+      "readerBoundary": "`fileInputs` of a Turn is the only list of its files. A name is what people call a file, and never a path. Files below `inputs` of a Turn that the history does not know belong to a message that was not accepted; Core removes them when it starts and before a copy of the Workspace. Other files that a Turn does not name show a damaged record: they stay, and no reader takes them for files of the message. C/runtime/turn-files.ts verifies size and digest before a reader gets the first byte. A backup or an export needs each file with its bytes. Absence of `fileInputs` means a message without files. A Turn that got the message of another Turn, as a question to the Knowledge Manager does, names the same files, and `fileInputsTurn` in its record names the Turn that keeps their bytes; that Turn keeps them itself and names no other. Absence of `fileInputsTurn` means that the bytes lie beside the Turn. A copy of the Workspace refuses a reference to a Turn that is not there or that has other files.",
       "fixtureSources": "C/conversation/files-with-a-message.contract.test.ts",
       "gapOrLimit": "The place and the shape are those of v0.2.0-rc.4; no message of rc.4 was read in a test."
     },

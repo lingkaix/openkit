@@ -14,7 +14,11 @@ import {
   startCore,
   stopCores,
 } from '../test-support/core-process.js';
-import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  lastToolResult,
+  type ModelProvider,
+  startModelProvider,
+} from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
   eventually,
@@ -429,6 +433,61 @@ describe('a transfer that is not complete and exact', () => {
     expect(await unfinishedUploads(next)).toEqual([]);
     expect(await filesWith(next, 'osprey')).toEqual([]);
     expect(await inThread(next, threadId).items()).toEqual([]);
+  });
+});
+
+describe('the Knowledge Manager', () => {
+  it('gets the files with the question, and Core keeps their bytes once', async () => {
+    const { core } = await openWorkers(seed);
+    const { threadId, call, ask, send, items } = await writer(core);
+    // More text than a question has room for.
+    const files = [
+      textFile('one.txt', `Only heron knows. ${'x'.repeat(80_000)}`),
+      textFile('two.txt', 'And bittern.'),
+    ];
+    const before = provider.answer;
+    provider.answer = (request) =>
+      request.raw.includes('knowledge_result')
+        ? {
+            toolCalls: [
+              lastToolResult(request) === undefined
+                ? { name: 'knowledge_retrieval', arguments: { query: 'heron' } }
+                : {
+                    name: 'knowledge_result',
+                    arguments: { answer: 'No page.', citationIds: [], uncertainty: 'All of it.' },
+                  },
+            ],
+          }
+        : { text: 'I have read it.' };
+    const requestId = randomUUID();
+    const message = { targetRef: 'internal-role:knowledge-manager', input: 'Who knows?' };
+    try {
+      const answered = ok(await send(message, files, requestId));
+      const fileInputs = inventory(files);
+      expect(answered).toMatchObject({ outcome: 'answered', turn: { fileInputs } });
+      const read = async (thread: string, turnId: string) =>
+        ok(await call('turn.read', { threadId: thread, turnId }));
+      const { receivingThreadId, turn } = answered;
+      expect((await read(receivingThreadId, turn.id)).fileInputs).toEqual(fileInputs);
+      const [{ turnId }] = await items();
+      expect((await read(threadId, turnId)).fileInputs).toEqual(fileInputs);
+
+      expect(await filesWith(core, 'And bittern.')).toHaveLength(1);
+      const [exported, sealed] = await copies(core);
+      expect(ok(exported!)).toMatchObject({ exportId: expect.any(String) });
+      expect(ok(sealed!).disposition).toBe('sealed');
+
+      const asked = provider.requests.length;
+      expect(ok(await ask(message, files, requestId))).toEqual(answered);
+      await rm(placeOf(core.dataRoot, threadId, turnId, 1));
+      expect(await ask(message, files, requestId)).toMatchObject({
+        status: 503,
+        body: { code: 'recovery_required' },
+      });
+      expect(provider.requests).toHaveLength(asked);
+    } finally {
+      provider.answer = before;
+    }
   });
 });
 
