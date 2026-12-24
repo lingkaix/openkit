@@ -4,9 +4,11 @@ import { type Core, disposeCores, ok, stopCores } from '../test-support/core-pro
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
+  holdAnswer,
   type OutsideHost,
   openBeforeTheHost,
   openWorkers,
+  readTask,
   seedWorkers,
   startTask,
   type WorkerSeed,
@@ -101,6 +103,43 @@ describe('the credentials of a person include their work', () => {
           item.kind === 'worker-run' && item.turnId === task.turnId
       )
     ).toBeUndefined();
+  });
+
+  it('a cancelled Worker run is closing, and revoking it asks nothing more of it', async () => {
+    const { workspaceId, member } = seed.team;
+    const { core, host } = await openConnected();
+    const held = holdAnswer(host, 'session.open');
+    try {
+      const task = await startTask(core, workspaceId, member);
+      await held.asked;
+
+      ok(await core.call('turn.interrupt', { ...task }, member.session));
+      expect((await readTask(core, task, member)).status).toBe('cancelled');
+
+      const items = ok(await core.call('credential.list', {}, member.session)).items;
+      const run = items.find(
+        (item: { readonly kind: string; readonly turnId?: string }) =>
+          item.kind === 'worker-run' && item.turnId === task.turnId
+      );
+      expect(run).toMatchObject({ kind: 'worker-run', turnId: task.turnId, status: 'closing' });
+
+      const interruptsBefore = host.commands.filter(
+        ({ operation }) => operation === 'turn.interrupt'
+      ).length;
+      const reply = ok(
+        await core.call(
+          'credential.revoke',
+          { kind: 'worker-run', id: task.turnId },
+          member.session
+        )
+      );
+      expect(reply.status).toBe('ending');
+      expect(host.commands.filter(({ operation }) => operation === 'turn.interrupt')).toHaveLength(
+        interruptsBefore
+      );
+    } finally {
+      held.letGo();
+    }
   });
 
   it('the credential list of an administrator names the NanoHost transport Tokens', async () => {

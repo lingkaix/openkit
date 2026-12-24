@@ -5,7 +5,13 @@ import type {
   InboundCredentialRecord,
   OpenKitAccessTokenRecord as PublicOpenKitAccessTokenRecord,
 } from '@openkit/app-api-schemas';
-import { type ActorRef, allocateEntityId, responsibleUserIdForActor } from '@openkit/protocol';
+import {
+  type ActorRef,
+  allocateEntityId,
+  isSealedTurnTerminal,
+  responsibleUserIdForActor,
+  type TurnStatus,
+} from '@openkit/protocol';
 import type { CoreMode } from '../config/mode.js';
 import {
   type AdmittedOperationContext,
@@ -107,7 +113,7 @@ export interface WorkerRunTurnPort {
   getTurnById?(run: {
     readonly workspaceId: string;
     readonly turnId: string;
-  }): Promise<{ readonly status: string } | null>;
+  }): Promise<{ readonly status: TurnStatus } | null>;
 }
 
 /** Existing owners supplied by App assembly. */
@@ -267,10 +273,7 @@ export function createCommunicationCredentialOperationImplementations(
           threadId: run.threadId,
           turnId: run.turnId,
           launchId: run.launchId,
-          status:
-            turn && ['completed', 'failed', 'interrupted'].includes(turn.status)
-              ? 'closing'
-              : 'open',
+          status: turn && isSealedTurnTerminal(turn.status) ? 'closing' : 'open',
           issuedAt: run.registeredAt,
           expiresAt: null,
         });
@@ -362,10 +365,7 @@ export function createCommunicationCredentialOperationImplementations(
             workspaceId: run.workspaceId,
             turnId: run.turnId,
           });
-          if (
-            existingTurn &&
-            ['completed', 'failed', 'interrupted'].includes(existingTurn.status)
-          ) {
+          if (existingTurn && isSealedTurnTerminal(existingTurn.status)) {
             return { status: 'ending' as const };
           }
           await owners.interruptWorkerTurn(

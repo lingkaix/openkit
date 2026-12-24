@@ -7,6 +7,7 @@ import {
   completeTurn,
   endOfTask,
   eventually,
+  holdAnswer,
   type OutsideHost,
   openWorkers,
   readTask,
@@ -246,23 +247,6 @@ describe('the end that a person sees of a Worker Turn', () => {
     }
   );
 });
-
-/** Holds the answer of the Harness to this command until the case lets it go. */
-function holdAnswer(host: OutsideHost, operation: string) {
-  let letGo = () => {};
-  const mayAnswer = new Promise<void>((resolve) => {
-    letGo = resolve;
-  });
-  const asked = new Promise<void>((resolve) => {
-    host.answer = async (command) => {
-      if (command.operation !== operation) return undefined;
-      resolve();
-      await mayAnswer;
-      return undefined;
-    };
-  });
-  return { asked, letGo: () => letGo() };
-}
 
 /** What the Audit says about the files of one Turn. */
 async function filesOf(core: Core, turnId: string) {

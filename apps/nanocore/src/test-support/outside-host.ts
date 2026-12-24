@@ -1286,6 +1286,23 @@ export class OutsideHost {
   }
 }
 
+/** Holds the answer of the Harness to this command until the case lets it go. */
+export function holdAnswer(host: OutsideHost, operation: string) {
+  let letGo = () => {};
+  const mayAnswer = new Promise<void>((resolve) => {
+    letGo = resolve;
+  });
+  const asked = new Promise<void>((resolve) => {
+    host.answer = async (command) => {
+      if (command.operation !== operation) return undefined;
+      resolve();
+      await mayAnswer;
+      return undefined;
+    };
+  });
+  return { asked, letGo: () => letGo() };
+}
+
 /** What the Host accepts as the credentials to look for, as its command parser does. */
 const CollectChecksSchema = z.object({
   runtimeEnv: z
