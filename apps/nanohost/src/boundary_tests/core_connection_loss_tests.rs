@@ -86,13 +86,19 @@ fn on_a_wide_stack<F: Future<Output = ()>>(case: impl FnOnce() -> F + Send + 'st
 /// A Worker without work always has one unanswered poll, so each Core update meets this state.
 #[test]
 fn an_idle_worker_keeps_its_sandbox_and_gets_its_answer_from_the_next_core() {
-    on_a_wide_stack(|| lose_the_connection_under_an_idle_worker(0));
+    on_a_wide_stack(|| lose_the_connection_under_an_idle_worker(0, || unreachable!()));
 }
 
-/// After a stall, Core still counts the closed connection as open, and gives the next one no work yet.
+/// Core refuses a new connection while the earlier one still works there.
 #[test]
 fn an_idle_worker_keeps_its_sandbox_while_core_still_holds_the_lost_connection() {
-    on_a_wide_stack(|| lose_the_connection_under_an_idle_worker(2));
+    on_a_wide_stack(|| lose_the_connection_under_an_idle_worker(2, || Reply::Status(409)));
+}
+
+/// Core gives a Host up after 60 seconds, so the Host cannot wait long for one answer.
+#[test]
+fn an_idle_worker_keeps_its_sandbox_when_core_leaves_the_new_connection_without_an_answer() {
+    on_a_wide_stack(|| lose_the_connection_under_an_idle_worker(1, || Reply::Pending));
 }
 
 /// An answer for another Host or another deployment is no question of time.
@@ -102,7 +108,10 @@ async fn the_host_ends_when_core_takes_it_for_another_host() {
         let root = FixtureRoot::new("another-host");
         let (coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
         let peer = CorePeer::start_admitting(
-            move |_, answer| answer[field] = "another".into(),
+            move |_, mut answer| {
+                answer[field] = "another".into();
+                Reply::Json(answer)
+            },
             |seen, _| panic!("the Host must not work for this Core: {seen:?}"),
         )
         .await;
@@ -118,8 +127,8 @@ async fn the_host_ends_when_core_takes_it_for_another_host() {
     }
 }
 
-/// Core refuses work to this many connections after the lost one.
-async fn lose_the_connection_under_an_idle_worker(refused: usize) {
+/// Core does not admit this many connections after the lost one.
+async fn lose_the_connection_under_an_idle_worker(refused: usize, refusal: fn() -> Reply) {
     const POLL: &str = "/worker-control/harness/poll";
     const READINESS: &str = "/api/nanohost/transport/session/readiness";
 
@@ -133,10 +142,11 @@ async fn lose_the_connection_under_an_idle_worker(refused: usize) {
     let epoch = coordinator.physical_epoch().to_owned();
     let wanted = id.clone();
     let back = refused + 1;
-    let admission = move |connection: usize, answer: &mut Value| {
+    let admission = move |connection: usize, answer: Value| {
         if (1..back).contains(&connection) {
-            answer["role"] = "candidate".into();
-            answer["mayCarryWork"] = false.into();
+            refusal()
+        } else {
+            Reply::Json(answer)
         }
     };
     let mut peer = CorePeer::start_admitting(admission, move |seen, earlier| {
@@ -178,7 +188,7 @@ async fn lose_the_connection_under_an_idle_worker(refused: usize) {
     tokio::select! {
         biased;
         ended = host => panic!("the Host ended: {}", ended.unwrap_err()),
-        answered = tokio::time::timeout(Duration::from_secs(30), answered) => assert!(
+        answered = tokio::time::timeout(Duration::from_secs(50), answered) => assert!(
             answered.is_ok(),
             "the next Core must see the Sandbox and answer its Worker: {:?}",
             peer.seen().last(),

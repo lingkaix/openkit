@@ -2515,13 +2515,14 @@ async fn run_sessions(
                 return Err(terminal_connect("credential selection task dropped").into());
             }
         };
-        let (io, startup_deadline) = loop {
-            // Outage retries preserve a healthy Epoch; each successor attempt gets one budget.
-            let startup_deadline = initial_startup_deadline
-                .unwrap_or_else(|| {
-                    SystemClock::tokio_now() + EpochCoordinator::STARTUP_READINESS_HARD_LIMIT
-                });
-            if initial_startup_deadline.is_some() && SystemClock::tokio_now() >= startup_deadline
+        // The first start has one limit for all its steps. Later, a healthy Epoch waits through an outage,
+        // and each step has to end while Core still waits for this Host, also over a network that is silent.
+        let step_deadline = move |startup: Option<tokio::time::Instant>| {
+            startup.unwrap_or_else(|| SystemClock::tokio_now() + session::CORE_ANSWER_LIMIT)
+        };
+        let io = loop {
+            let connect_deadline = step_deadline(initial_startup_deadline);
+            if initial_startup_deadline.is_some() && SystemClock::tokio_now() >= connect_deadline
             {
                 coordinator.invalidate_startup();
                 pending_local.drain_for_terminal(&mut session_loop).await;
@@ -2529,10 +2530,6 @@ async fn run_sessions(
             }
             let connect_url = session_inputs.rendezvous_url.clone();
             let connect_transport = session_inputs.transport.clone();
-            // A new link has to come while Core still waits for this Host, also over a network that is silent.
-            let connect_deadline = initial_startup_deadline.unwrap_or_else(|| {
-                SystemClock::tokio_now() + session::CORE_ANSWER_LIMIT
-            });
             let (conn_tx, mut conn_rx) = tokio::sync::oneshot::channel();
             let _connect_task = SessionTaskGuard::from_handle(
                 crate::exec_core::AttemptRuntime::spawn_epoch_standing_task("session.connect", async move {
@@ -2584,7 +2581,7 @@ async fn run_sessions(
                 }
             };
             match connected {
-                Ok(io) => break (io, startup_deadline),
+                Ok(io) => break io,
                 Err("nanohost NanoCore rendezvous timed out")
                     if initial_startup_deadline.is_some() =>
                 {
@@ -2608,7 +2605,7 @@ async fn run_sessions(
                     let retry_deadline =
                         SystemClock::tokio_now() + OUTER_SESSION_RECONNECT_DELAY;
                     let retry_deadline = if initial_startup_deadline.is_some() {
-                        retry_deadline.min(startup_deadline)
+                        retry_deadline.min(connect_deadline)
                     } else {
                         retry_deadline
                     };
@@ -2799,6 +2796,7 @@ async fn run_sessions(
                     );
                     let outer_handle = attempt.outer_handle();
                     run_guard.set_active(Arc::new(move || outer_handle.end_and_abort_all()));
+                    let answer_deadline = step_deadline(initial_startup_deadline);
                     let mut hs_rx = attempt.spawn_handshake(hs_mf, move |attempt_ctx| {
                         Box::pin(async move {
                             session::EstablishedOuterSession::establish(
@@ -2811,7 +2809,7 @@ async fn run_sessions(
                                     attempt_ctx,
                                     hs_epoch.as_str(),
                                     hs_store_id.as_str(),
-                                    startup_deadline,
+                                    answer_deadline,
                                     hs_insp,
                                     move || {
                                         let Some(started) = readiness_fence else {

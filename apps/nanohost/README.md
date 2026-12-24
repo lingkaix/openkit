@@ -13,7 +13,7 @@ Token slot selection opens each declared secret and companion without following 
 
 The live installer writes payload bytes through each claimed temporary inode before setting its final mode. Caught failure and signal cleanup can therefore identify the invocation's files through publication. Staging retains its separate private-directory identity.
 
-An ordinary admission refusal or lost allocation reply re-enters the existing reconnect path with fresh physical HTTP/2 IO. It never repeats allocation on the spent connection. Credential rejection and a typed transport revision mismatch keep their existing terminal classification. The native admission and fresh-IO tests cover this distinction.
+An ordinary admission refusal or lost allocation reply re-enters the existing reconnect path with fresh physical HTTP/2 IO. It never repeats allocation on the spent connection. Credential rejection and a typed transport revision mismatch keep their existing terminal classification. Core refuses a connection beside one of this Host that works, with `nanohost_transport_host_connected`; that refusal also only makes this process connect again. The native admission and fresh-IO tests cover this distinction.
 
 ## Internal roles
 
@@ -170,7 +170,7 @@ An unreadable Volume association cannot prove writer detach. A qualified physica
 
 ## Commands
 
-The native TLS transport offers only `h2` with both trust sources. Fresh roots, connection startup, TLS/HTTP2 admission, and the complete readiness acknowledgement share the Epoch owner's 120-second deadline, capped by any remaining rebuild deadline. A ready session has no startup timer. Each successor connection attempt gets one deadline, while an outage preserves the already admitted healthy Epoch.
+The native TLS transport offers only `h2` with both trust sources. Fresh roots, connection startup, TLS/HTTP2 admission, and the complete readiness acknowledgement share the Epoch owner's 120-second deadline, capped by any remaining rebuild deadline. A ready session has no startup timer. Each step of a later connection (the connection itself, then admission with readiness) has 20 seconds, because Core gives a silent Host up after 60, while an outage preserves the already admitted healthy Epoch.
 
 The transport completes the TLS handshake before it returns a stream to H2. Certificate rejection returns the fixed `nanohost NanoCore TLS certificate verification failed` cause. The initial session stops at that cause instead of retrying physical closes until startup expires. The configured CA must issue a separate server leaf; presenting the CA itself as that leaf fails verification. Later connection attempts preserve the existing healthy Epoch and reconnect rules.
 

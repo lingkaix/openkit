@@ -2870,15 +2870,15 @@ where
                         }
                         bytes.extend_from_slice(&chunk);
                     }
-                    if complete
-                        && serde_json::from_slice::<serde_json::Value>(&bytes)
-                            .ok()
-                            .is_some_and(|error| {
-                                error.get("code").and_then(serde_json::Value::as_str)
-                                    == Some("nanohost_protocol_mismatch")
-                            })
-                    {
-                        reason = "nanohost_protocol_mismatch";
+                    let error = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .filter(|_| complete);
+                    match error.as_ref().and_then(|error| error["code"].as_str()) {
+                        Some("nanohost_protocol_mismatch") => reason = "nanohost_protocol_mismatch",
+                        Some("nanohost_transport_host_connected") => {
+                            reason = "another connection of this NanoHost works with NanoCore";
+                        }
+                        _ => {}
                     }
                 }
                 // A consumed physical admission cannot be repeated on this connection. Only
@@ -2998,6 +2998,7 @@ where
                     == Some(true);
             if response_identity != Some(context.identity_id.as_str())
                 || response_deployment != Some(context.deployment_id.as_str())
+                || !authoritative
             {
                 return Err(OuterSessionFailure::terminal(
                     OuterSessionStage::Admission,
@@ -3006,16 +3007,6 @@ where
                     "outer-session admission binding invalid",
                 )
                 .with_reconnect_after(Some(connection_generation)));
-            }
-            // Core still counts the connection before this one as open, which passes with time.
-            if !authoritative {
-                return Err(OuterSessionFailure::reconnect(
-                    OuterSessionStage::Admission,
-                    OuterSessionOperation::None,
-                    Some(StatusCode::OK.as_u16()),
-                    "outer-session admission waits for the earlier connection",
-                    Some(connection_generation),
-                ));
             }
             exchange_generation.store(connection_generation, Ordering::Release);
 

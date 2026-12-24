@@ -317,8 +317,8 @@ pub(crate) enum Reply {
 }
 
 type Script = Box<dyn FnMut(&Seen, &[Seen]) -> Reply + Send>;
-/// Changes Core's ordinary answer to the admission of one connection.
-type Admission = Arc<dyn Fn(usize, &mut Value) + Send + Sync>;
+/// Core's reply to the admission of one connection. It gets the ordinary answer.
+type Admission = Arc<dyn Fn(usize, Value) -> Reply + Send + Sync>;
 
 /// Accepts every connection the Host opens, answers admission and readiness, and asks the
 /// script for every other answer.
@@ -346,7 +346,7 @@ impl CorePeer {
 
     /// Lets the test change what Core answers to each new connection.
     pub(crate) async fn start_admitting(
-        admission: impl Fn(usize, &mut Value) + Send + Sync + 'static,
+        admission: impl Fn(usize, Value) -> Reply + Send + Sync + 'static,
         mut script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
     ) -> Self {
         Self::listen(0, false, Arc::new(admission), move |request, prior| {
@@ -379,7 +379,13 @@ impl CorePeer {
         previous_generation: usize,
         script: impl FnMut(&Seen, &[Seen]) -> Reply + Send + 'static,
     ) -> Self {
-        Self::listen(previous_generation, false, Arc::new(|_, _| {}), script).await
+        Self::listen(
+            previous_generation,
+            false,
+            Arc::new(|_, answer| Reply::Json(answer)),
+            script,
+        )
+        .await
     }
 
     async fn listen(
@@ -495,15 +501,14 @@ async fn serve_connection(
                         body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
                     };
                     let reply = if path == ADMIT {
-                        let mut answer = json!({
+                        let answer = json!({
                             "connectionGeneration": generation,
                             "deploymentId": "deployment-main",
                             "identityId": "integration_nanohost_main",
                             "mayCarryWork": true,
                             "role": "authoritative"
                         });
-                        admission(index, &mut answer);
-                        Reply::Json(answer)
+                        admission(index, answer)
                     } else {
                         let previous = log.lock().unwrap().clone();
                         let mut script = script.lock().unwrap();
