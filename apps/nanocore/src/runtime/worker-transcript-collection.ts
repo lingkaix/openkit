@@ -7,7 +7,7 @@ import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { fileWorkerReadWorkerTranscript } from '../storage/file-worker-client.js';
-import { untilStored } from '../storage/until-stored.js';
+import { refusalOf, untilStored } from '../storage/until-stored.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type TranscriptFile,
@@ -174,10 +174,12 @@ export async function keepTranscript(
     // The copies that arrived are the only ones once the Sandbox ends.
     if (kept.length > 0)
       await untilStored(
-        async () =>
+        async (timeLeft) =>
           getCoreStorageClient(dataRoot).write(
             // A Workspace that is archiving still lets its running Turns end, and the storage worker decides that.
-            await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
+            await workspaceTarget(dataRoot, workspaceId, {
+              ...{ access: 'read', signal, timeoutMs: timeLeft() },
+            }),
             workerTranscriptOperations.ops.keep,
             {
               caller: { kind: 'core' },
@@ -188,10 +190,10 @@ export async function keepTranscript(
               verified: problem === null,
               files: kept,
             },
-            { signal }
+            { signal, timeoutMs: timeLeft() }
           ),
-        signal,
-        deadlineFromTimeoutMs(KEEP_MS)
+        (error) => refusalOf(error) === 'passing',
+        { signal, deadline: deadlineFromTimeoutMs(KEEP_MS) }
       );
   } catch (error) {
     if (signal.aborted) throw error;

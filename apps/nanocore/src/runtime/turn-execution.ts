@@ -38,6 +38,14 @@ export const TOO_MANY_WAIT = {
   status: 409,
 };
 
+/** The results of ended Turns that only this process has, because the storage did not take them yet. */
+export interface WaitingResults {
+  /** How many the storage can take later. */
+  readonly waiting: number;
+  /** The Workspaces whose database file is not the one that the storage opened. Waiting does not help. */
+  readonly refusedIn: readonly string[];
+}
+
 /**
  * How Turn admission hands a Turn to the owner of Worker execution.
  *

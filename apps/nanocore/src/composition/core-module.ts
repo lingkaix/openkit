@@ -15,6 +15,7 @@ import type { OperationImplementations } from '../operation-contract.js';
 import type { EntryPort } from '../operation-invocation.js';
 import type { FileBodyHandler } from '../operation-json-routes.js';
 import type { CommandIntentCheck, CommandIntentChecks } from '../pending-request-operations.js';
+import type { WaitingResults } from '../runtime/turn-execution.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 
@@ -70,8 +71,8 @@ export interface LiveFacts
   > {
   /** Tells whether every configured model can answer now. */
   readonly modelsAvailable?: (() => boolean) | undefined;
-  /** Counts the Turns that are over and whose result the storage did not take yet. */
-  readonly waitingTurnResults?: (() => number) | undefined;
+  /** The Turns that are over and whose result the storage did not take yet. */
+  readonly waitingTurnResults?: (() => WaitingResults) | undefined;
 }
 
 /** The HTTP application that receives the routes. Authentication already runs before them. */

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import type { BootReadinessSnapshot } from '@openkit/app-api-schemas';
 import { OperationError } from '../operation-error-core.js';
+import type { WaitingResults } from '../runtime/turn-execution.js';
 
 /** Closed safe storage refusal category exposed to authorized readiness/routes without raw errors. */
 export type ScopeFailureCategory =
@@ -252,18 +253,31 @@ export function computeBootReadinessSnapshot(input: BootReadinessInput): BootRea
 /** The storage does not work as it should while it refuses the result of a Turn that is over. */
 function withWaitingResults(
   storage: BootReadinessSnapshot['subsystems']['storage'],
-  waiting: number
+  { waiting, refusedIn }: WaitingResults
 ): BootReadinessSnapshot['subsystems']['storage'] {
-  if (waiting === 0) return storage;
+  if (waiting === 0 && refusedIn.length === 0) return storage;
   return {
     state: storage.state === 'failed' ? 'failed' : 'degraded',
     reasons: [
       ...storage.reasons,
-      {
-        code: 'storage.turn_results_waiting',
-        message: `The storage does not take the result of ${waiting} finished Turn(s). OpenKit tries again until it does. Check the free space and the write access of the data directory.`,
-        blocks: ['turn.result'],
-      },
+      ...(waiting > 0
+        ? [
+            {
+              code: 'storage.turn_results_waiting',
+              message: `The storage does not take the result of ${waiting} finished Turn(s) now. OpenKit tries again until it does. Check the free space and the write access of the data directory.`,
+              blocks: ['turn.result'],
+            },
+          ]
+        : []),
+      ...(refusedIn.length > 0
+        ? [
+            {
+              code: 'storage.turn_results_refused',
+              message: `The storage refuses the result of finished Turns, because the database file of Workspace ${refusedIn.join(', ')} is gone or is not the file that OpenKit opened. Only this process still has the result. Put the original file back before OpenKit stops.`,
+              blocks: ['turn.result'],
+            },
+          ]
+        : []),
     ],
   };
 }
@@ -278,8 +292,8 @@ export function computeCurrentReadiness(input: {
   readonly snapshot: BootReadinessSnapshot;
   readonly vaultHealth: 'available' | 'locked' | 'unavailable';
   readonly llmGatewayAvailable: boolean;
-  /** How many Turns are over while the storage does not take their result. */
-  readonly waitingTurnResults?: number;
+  /** The Turns that are over while the storage does not take their result. */
+  readonly waitingTurnResults?: WaitingResults | undefined;
   readonly dataRoot: string;
   /** Active peer leaf expiry for the secure dedicated NanoHost listener, or null when plaintext/absent. */
   readonly nanoHostListenerCertificateNotAfter?: string | null;
@@ -290,7 +304,10 @@ export function computeCurrentReadiness(input: {
     bootId: input.snapshot.bootId,
     subsystems: {
       ...input.snapshot.subsystems,
-      storage: withWaitingResults(input.snapshot.subsystems.storage, input.waitingTurnResults ?? 0),
+      storage: withWaitingResults(
+        input.snapshot.subsystems.storage,
+        input.waitingTurnResults ?? { waiting: 0, refusedIn: [] }
+      ),
       vault:
         input.vaultHealth === 'available'
           ? readySubsystem()

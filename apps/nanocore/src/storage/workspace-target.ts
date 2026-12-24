@@ -124,13 +124,14 @@ export async function workspaceTarget(
   options: {
     readonly access?: 'read' | 'write' | undefined;
     readonly signal?: AbortSignal | undefined;
+    readonly timeoutMs?: number | undefined;
   } = {}
 ): Promise<StorageDbTarget<'workspace'>> {
   const selection = await getCoreStorageClient(dataRoot).read(
     coreTarget(dataRoot),
     workspaceTargetOperations.ops.selection,
     { workspaceId },
-    { signal: options.signal }
+    { signal: options.signal, timeoutMs: options.timeoutMs }
   );
   if (!selection || selection.lifecycleState === 'deleted') {
     throw new OperationError(

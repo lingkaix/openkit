@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { copyFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -34,11 +35,14 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
     await provider?.close();
   });
 
+  function databaseOf(core: Core): string {
+    const { workspaceId } = seed.team;
+    return workspaceGenerationPath(join(core.dataRoot, 'workspaces', workspaceId), workspaceId, 1);
+  }
+
   /** Takes the only write lock of the Workspace database until the returned call gives it back. */
   function occupy(core: Core): () => void {
-    const { workspaceId } = seed.team;
-    const root = join(core.dataRoot, 'workspaces', workspaceId);
-    const database = new Database(workspaceGenerationPath(root, workspaceId, 1));
+    const database = new Database(databaseOf(core));
     database.pragma('busy_timeout = 5000');
     database.exec('BEGIN IMMEDIATE');
     return () => {
@@ -147,6 +151,114 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
     const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
     expect(await readTask(again, task, owner)).toMatchObject({ status: 'completed', error: null });
     expect(await answersIn(again, task)).toEqual(['The answer.']);
+    await again.stop();
+  });
+
+  it('says that the storage refuses the result while its database is another file, and stores it when the file is back', async () => {
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const database = databaseOf(core);
+    let isReplaced = false;
+    host.answer = ({ operation }) => {
+      if (operation === 'session.close' && !isReplaced) {
+        renameSync(database, `${database}.away`);
+        copyFileSync(`${database}.away`, database);
+        isReplaced = true;
+      }
+      return undefined;
+    };
+    host.worker = async (turn) => {
+      await turn.start();
+      turn.say('The answer.');
+      accepted(await turn.finish());
+    };
+    const task = await startTask(core, workspaceId, owner);
+    const refused = await eventually(
+      'the result that the storage refuses',
+      async () => {
+        const { boot } = ok(await core.call('diagnostics.app', {}, administrator.session));
+        const { storage } = boot.subsystems;
+        return storage.reasons.length > 0 ? storage : undefined;
+      },
+      host
+    );
+    expect(refused).toMatchObject({
+      state: 'degraded',
+      reasons: [
+        {
+          code: 'storage.turn_results_refused',
+          message: expect.stringContaining(workspaceId),
+        },
+      ],
+    });
+    renameSync(`${database}.away`, database);
+    const ended = await endOfTask(core, host, task, owner);
+    expect(ended).toMatchObject({ status: 'completed', error: null });
+    expect(await answersIn(core, task)).toEqual(['The answer.']);
+    await host.disconnect();
+    await core.stop();
+  });
+
+  it.each(['events.jsonl', 'items.jsonl'])(
+    'keeps the answer when Core stops while the Host still sends the %s of a finished Worker',
+    async (file) => {
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed);
+      const deliver = host.exported;
+      const asked = new Promise<void>((resolve) => {
+        host.exported = async (path, turn) => {
+          const bytes = await deliver(path, turn);
+          if (path.endsWith(file)) {
+            resolve();
+            await new Promise((sent) => setTimeout(sent, 300));
+          }
+          return bytes;
+        };
+      });
+      host.worker = async (turn) => {
+        await turn.start();
+        turn.say('The answer.');
+        accepted(await turn.finish());
+      };
+      const task = await startTask(core, workspaceId, owner);
+      await asked;
+      await core.stop();
+      await host.disconnect();
+      const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+      expect(await answersIn(again, task)).toEqual(['The answer.']);
+      expect(await readTask(again, task, owner)).toMatchObject({
+        status: 'completed',
+        error: null,
+      });
+      await again.stop();
+    }
+  );
+
+  it('does not wait at a stop of Core for a Host that sends nothing more', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const asked = new Promise<void>((resolve) => {
+      host.exported = async () => {
+        resolve();
+        return new Promise<null>(() => {});
+      };
+    });
+    host.worker = async (turn) => {
+      await turn.start();
+      turn.say('The answer.');
+      accepted(await turn.finish());
+    };
+    const task = await startTask(core, workspaceId, owner);
+    await asked;
+    const begin = Date.now();
+    await core.stop();
+    // The stop ends by itself. The container runtime ends Core after 10 s.
+    expect(Date.now() - begin).toBeLessThan(9_000);
+    const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    expect(await readTask(again, task, owner)).toMatchObject({
+      status: 'interrupted',
+      error: { code: 'worker_outcome_unknown' },
+    });
     await again.stop();
   });
 

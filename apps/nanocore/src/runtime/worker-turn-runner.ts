@@ -64,7 +64,7 @@ import {
   WAITING_TURN_LIMIT,
 } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { canStoreLater, untilStored } from '../storage/until-stored.js';
+import { refusalOf, type StorageRefusal, untilStored } from '../storage/until-stored.js';
 import { mutateWorkerBackendSessionOffMain } from '../storage/worker-backend-session-storage-ops.js';
 import {
   beginWorkerCheckpointOffMain,
@@ -113,6 +113,7 @@ import {
   TOO_MANY_WAIT,
   type TurnExecution,
   type TurnStart,
+  type WaitingResults,
 } from './turn-execution.js';
 import { concludeInstruction, holdInstruction } from './turn-steer-obligations.js';
 import type { SteerResult } from './turn-steer-operations.js';
@@ -229,8 +230,10 @@ const WITHDRAWAL_PROOF_MS = 60_000;
 const WITHDRAWAL_POLL_MS = 250;
 /** How long Core waits until the Host proves the new version of a secret file. */
 const SECRET_FILE_ANSWER_MS = 20_000;
-/** How long a stop of Core waits for a storage that does not take the ending of a Turn. */
+/** How long a stop of Core waits until the last endings of Turns are stored. */
 const LAST_ENDINGS_MS = 6_000;
+/** The part of it in which a Host can still deliver what a Worker left that reported its end. */
+const LAST_RESULTS_MS = 4_000;
 /** How often a Turn that waits for the end of a pause of agent work looks at the configuration. */
 const PAUSE_POLL_MS = 1_000;
 
@@ -341,6 +344,8 @@ interface ActiveWorkerRun {
   readonly withdrawStart: AbortController;
   /** The Harness confirmed the start. An interrupt means something only after that. */
   isStarted: boolean;
+  /** Whether the Worker is done and Core collects what it left. */
+  readonly hasReported: () => boolean;
   interruptSent: boolean;
   interruptedByStop: boolean;
   /** Whether the Worker can take instructions: not yet, now, or no more. */
@@ -358,11 +363,18 @@ interface ActiveWorkerRun {
   readonly done: Promise<void>;
 }
 
+/** The ending of a Turn that the storage did not take yet. */
+interface WaitingEnding {
+  readonly workspaceId: string;
+  readonly since: string;
+  refusal: StorageRefusal;
+  stored: Promise<void>;
+}
+
 /** Public Execution runtime controls wired into `composition/execution.ts`. */
 export interface WorkerTurnRunner {
   readonly turnExecution: TurnExecution;
-  /** How many Turns are over while the storage does not take their result. */
-  readonly waitingResults: () => number;
+  readonly waitingResults: () => WaitingResults;
   beginAutomationTurn(input: {
     readonly workspaceId: string;
     readonly threadId: string;
@@ -504,12 +516,11 @@ export function createWorkerTurnRunner(deps: {
   const activeRuns = new Map<string, ActiveWorkerRun>();
   const interruptRequested = new Set<string>();
   /** The Turns that are over while the storage does not take their ending: since when, and the attempts. */
-  const waitingEndings = new Map<
-    string,
-    { readonly since: string; readonly stored: Promise<void> }
-  >();
+  const waitingEndings = new Map<string, WaitingEnding>();
   /** Ends the attempts when a stop of Core cannot wait longer for the storage. */
   const endingsOver = new AbortController();
+  /** Ends the collection of what the last Workers left, when a stop of Core cannot wait longer for it. */
+  const resultsOver = new AbortController();
   let reconcileAllInFlight: Promise<void> | null = null;
   let reconcileTimer: ReturnType<typeof setTimeout> | undefined;
   let reconcileRetryDelayMs = RECONCILE_RETRY_MS;
@@ -976,12 +987,25 @@ export function createWorkerTurnRunner(deps: {
     try {
       await store();
     } catch (error) {
-      if (!canStoreLater(error)) return giveUp(error);
-      logRedactedErrorCause('worker_turn_end_waits', error, { workspaceId, turnId });
-      const stored = untilStored(store, endingsOver.signal)
+      const refusal = refusalOf(error);
+      if (!refusal) return giveUp(error);
+      logRedactedErrorCause('worker_turn_end_waits', error, { workspaceId, turnId, refusal });
+      const since = ending.completedAt ?? new Date().toISOString();
+      const waiting: WaitingEnding = { workspaceId, since, refusal, stored: Promise.resolve() };
+      // Also an ending that needs a repair of the storage stays here, because nobody else has it.
+      const mayRepeat = (failure: unknown): boolean => {
+        const next = refusalOf(failure);
+        if (next && next !== waiting.refusal)
+          logRedactedErrorCause('worker_turn_end_waits', failure, {
+            ...{ workspaceId, turnId, refusal: next },
+          });
+        waiting.refusal = next ?? waiting.refusal;
+        return next !== null;
+      };
+      waiting.stored = untilStored(store, mayRepeat, { signal: endingsOver.signal })
         .catch(giveUp)
         .finally(() => waitingEndings.delete(turnId));
-      waitingEndings.set(turnId, { since: ending.completedAt ?? new Date().toISOString(), stored });
+      waitingEndings.set(turnId, waiting);
     }
   }
 
@@ -2072,7 +2096,23 @@ export function createWorkerTurnRunner(deps: {
     let isHostReplaced = false;
     let cleanupNeedsReconcile = false;
     let runWaitController: AbortController | null = null;
-    let onShutdownRun: (() => void) | null = null;
+    let endRunWithCore: (() => void) | null = null;
+    /** Whether the Worker is done. Then only its Sandbox and this process have what it said. */
+    const hasReported = () =>
+      finalStatusAccepted || broker.readFinalStatus(packageSnapshotId) !== null;
+    /** Ends the waits of a controller when Core stops. After the report of the Worker they get more time. */
+    const endWithCore = (controller: AbortController): (() => void) => {
+      const end = () => controller.abort();
+      const endUnlessReported = () => {
+        if (!hasReported()) end();
+      };
+      shutdown.addEventListener('abort', endUnlessReported, { once: true });
+      resultsOver.signal.addEventListener('abort', end, { once: true });
+      return () => {
+        shutdown.removeEventListener('abort', endUnlessReported);
+        resultsOver.signal.removeEventListener('abort', end);
+      };
+    };
     let runTimer: ReturnType<typeof setTimeout> | undefined;
     let interruptTimer: ReturnType<typeof setTimeout> | undefined;
     let finalOutcome: 'completed' | 'failed' | 'interrupted' = 'failed';
@@ -2096,7 +2136,7 @@ export function createWorkerTurnRunner(deps: {
     /** Keeps the proof of the native conversation, once the Worker gave one. */
     const keepConversation = async (digest: string | null) => {
       if (digest === null || isConversationKept) return;
-      await recordConversation(dataRoot, { harnessHandleId, launchId, digest }, shutdown);
+      await recordConversation(dataRoot, { harnessHandleId, launchId, digest }, resultsOver.signal);
       isConversationKept = true;
     };
 
@@ -2217,8 +2257,7 @@ export function createWorkerTurnRunner(deps: {
 
       // Single placement & launch allowance covering sandbox.create through turn.start (A3).
       const placementDeadlineAt = Date.now() + STARTUP_BUDGET_MS;
-      const onShutdownPlacement = () => placementController.abort();
-      shutdown.addEventListener('abort', onShutdownPlacement, { once: true });
+      const endPlacementWithCore = endWithCore(placementController);
       const placementTimer = setTimeout(() => {
         timedOutByBudget = true;
         placementController.abort();
@@ -2447,6 +2486,7 @@ export function createWorkerTurnRunner(deps: {
           turnStartSubmitted: false,
           withdrawStart: new AbortController(),
           isStarted: false,
+          hasReported,
           interruptSent: false,
           interruptedByStop: interruptRequested.has(turnId) || credentialEnd() !== undefined,
           instructions: 'starting',
@@ -2622,8 +2662,7 @@ export function createWorkerTurnRunner(deps: {
         executionDeadlineAt = Date.now() + EXECUTION_ATTEMPT_BUDGET_MS;
         const deadline = new Date(executionDeadlineAt).toISOString();
         runWaitController = new AbortController();
-        onShutdownRun = () => runWaitController?.abort();
-        shutdown.addEventListener('abort', onShutdownRun, { once: true });
+        endRunWithCore = endWithCore(runWaitController);
         runTimer = scheduleMonotonicTimer(() => {
           timedOutByBudget = true;
           runWaitController?.abort();
@@ -2827,7 +2866,7 @@ export function createWorkerTurnRunner(deps: {
           .catch((error) => logRedactedErrorCause('worker_material_unsettled', error));
       } finally {
         clearTimeout(placementTimer);
-        shutdown.removeEventListener('abort', onShutdownPlacement);
+        endPlacementWithCore();
       }
 
       // 13. Carry the SAME remaining execution allowance across final-status wait, transcript export, and capture (A3).
@@ -2885,7 +2924,7 @@ export function createWorkerTurnRunner(deps: {
             attemptId,
             terminalCause: finalStatus.stopReason,
           },
-          shutdown
+          resultsOver.signal
         ).catch(() => {});
 
         // 14. Export Worker transcript files and collect Workspace changes within the SAME remaining allowance (A3).
@@ -2954,10 +2993,8 @@ export function createWorkerTurnRunner(deps: {
         runTimer = undefined;
         cancelMonotonicTimer(interruptTimer);
         interruptTimer = undefined;
-        if (onShutdownRun) {
-          shutdown.removeEventListener('abort', onShutdownRun);
-          onShutdownRun = null;
-        }
+        endRunWithCore?.();
+        endRunWithCore = null;
       }
 
       // Some Agents write their conversation only while they work, so the Harness proves it now.
@@ -2968,7 +3005,7 @@ export function createWorkerTurnRunner(deps: {
             sandboxBindingRef,
             'session.inspect',
             { launchId, harnessHandleId },
-            AbortSignal.any([shutdown, AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS)])
+            AbortSignal.any([resultsOver.signal, AbortSignal.timeout(SESSION_CLOSE_TIMEOUT_MS)])
           );
           const { nativeHandleDigest, nativeHandleState } = HarnessSuccessBodySchemas[
             'session.inspect'
@@ -3165,10 +3202,8 @@ export function createWorkerTurnRunner(deps: {
       runTimer = undefined;
       cancelMonotonicTimer(interruptTimer);
       interruptTimer = undefined;
-      if (onShutdownRun) {
-        shutdown.removeEventListener('abort', onShutdownRun);
-        onShutdownRun = null;
-      }
+      endRunWithCore?.();
+      endRunWithCore = null;
       broker.unregisterWorkerSession(packageSnapshotId);
     }
 
@@ -3809,7 +3844,14 @@ export function createWorkerTurnRunner(deps: {
 
   return {
     turnExecution,
-    waitingResults: () => waitingEndings.size,
+    waitingResults: () => {
+      const endings = [...waitingEndings.values()];
+      const refused = endings.filter(({ refusal }) => refusal === 'database');
+      return {
+        waiting: endings.length - refused.length,
+        refusedIn: [...new Set(refused.map(({ workspaceId }) => workspaceId))],
+      };
+    },
     beginAutomationTurn,
 
     secretsOf: (turnId) => activeRuns.get(turnId)?.secrets ?? [],
@@ -4154,16 +4196,22 @@ export function createWorkerTurnRunner(deps: {
       clearReconcileRetry();
       wakeWaiter?.();
       wakeWaiter = null;
+      const deadline = deadlineFromTimeoutMs(LAST_ENDINGS_MS);
       for (const run of activeRuns.values()) {
+        if (run.hasReported()) continue;
         broker.unregisterWorkerSession(run.snapshotId);
         broker.unregisterHarness(run.sandboxBindingRef);
       }
       if (reconcileAllInFlight) {
         await Promise.race([reconcileAllInFlight, delay(2_000)]);
       }
-      const ends = [...threadHolds].map(({ end }) => end);
-      const deadline = deadlineFromTimeoutMs(LAST_ENDINGS_MS);
-      await Promise.race([Promise.all([pumpPromise, ...ends]), delay(2_000)]);
+      const ended = Promise.all([pumpPromise, ...[...threadHolds].map(({ end }) => end)]);
+      await Promise.race([
+        ended,
+        delay(Math.max(0, remainingTimeMs(deadline) - (LAST_ENDINGS_MS - LAST_RESULTS_MS))),
+      ]);
+      resultsOver.abort();
+      await Promise.race([ended, delay(remainingTimeMs(deadline))]);
       const endings = [...waitingEndings.values()].map(({ stored }) => stored);
       await Promise.race([Promise.all(endings), delay(remainingTimeMs(deadline))]);
       endingsOver.abort();

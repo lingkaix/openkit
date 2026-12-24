@@ -262,7 +262,7 @@ function compose(): CoreComposition {
           snapshot: readiness,
           vaultHealth: vault.backend().health().state,
           llmGatewayAvailable: facts.modelsAvailable?.() ?? false,
-          waitingTurnResults: facts.waitingTurnResults?.() ?? 0,
+          waitingTurnResults: facts.waitingTurnResults?.(),
           dataRoot,
           nanoHostListenerCertificateNotAfter: listeners?.nanoHostCertificateNotAfter() ?? null,
         }),
@@ -349,15 +349,22 @@ function shutdown(signal: NodeJS.Signals): void {
   stopping.abort();
   shutdownCompletion = closeWithDeadline({
     deadlineMs: SHUTDOWN_DEADLINE_MS,
-    close: (closed) => {
+    close: (done) => {
       void (async () => {
-        const listenersClosed = listeners?.close();
-        // The result is awaited below; until then a rejection has no other handler.
-        listenersClosed?.catch(() => undefined);
-        for (const module of [...(composition?.modules ?? [])].reverse())
+        const closed: (Promise<void> | undefined)[] = [];
+        const close = (listener: Promise<void> | undefined): void => {
+          closed.push(listener);
+          // The result is awaited below; until then a rejection has no other handler.
+          listener?.catch(() => undefined);
+        };
+        close(listeners?.closeApp());
+        for (const module of [...(composition?.modules ?? [])].reverse()) {
+          // Execution stopped before this. Until then a Host delivers what a finished Worker said.
+          if (module.owner === 'Hosts') close(listeners?.closeNanoHost());
           await step(`${module.owner}.stop`, () => module.stop?.());
+        }
         listeners?.disconnect();
-        await step('listeners.close', () => listenersClosed);
+        await step('listeners.close', () => Promise.all(closed));
         await step('telemetry.stop', shutdownTelemetry);
         vault.lock();
         completed.push('vault.lock');
@@ -376,7 +383,7 @@ function shutdown(signal: NodeJS.Signals): void {
         await step('storage.close', () => shutdownCoreStorageClient(dataRoot, { drain: true }));
         // After a failed step only the end of the process may release the data root.
         if (!failed) lock?.release();
-        closed();
+        done();
       })();
     },
     onClosed: () => process.exit(failed ? 1 : 0),
