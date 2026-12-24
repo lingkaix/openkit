@@ -886,12 +886,23 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       requested: (_ctx, input: { readonly reconciliationRecordId: string }) =>
         input.reconciliationRecordId,
       key: (result: WorkspaceReconciliationRecord) => result.id,
-      project: (tx, input: { readonly workspaceId: string }, { receipt }) => {
+      project: (
+        tx,
+        input: { readonly workspaceId: string; readonly caller: StorageCaller },
+        { receipt }
+      ) => {
         const storedReceipt = receipt as StoredIdempotencyReceipt;
         const record = listWorkspaceReconciliationRecords(tx, input.workspaceId).find(
           (candidate) => candidate.id === storedReceipt.responseId
         );
-        if (!record) {
+        if (
+          !record ||
+          !createWorkspaceSyncVisibilityFilter(
+            tx,
+            input.workspaceId,
+            input.caller
+          ).canReadReconciliation(record)
+        ) {
           throw new StorageOperationRefusalError('not_found', {
             owner: 'Files',
             check: 'recovery-replay',
@@ -936,9 +947,27 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
         readonly reconciliationRecordId: string;
         readonly decision: WorkspaceRecoveryDecision;
         readonly decidedAt: string;
+        readonly caller: StorageCaller;
       }
     ): void => {
       try {
+        const record = listWorkspaceReconciliationRecords(ctx.tx, input.workspaceId).find(
+          (candidate) => candidate.id === input.reconciliationRecordId
+        );
+        if (
+          !record ||
+          !createWorkspaceSyncVisibilityFilter(
+            ctx.tx,
+            input.workspaceId,
+            input.caller
+          ).canReadReconciliation(record)
+        ) {
+          throw new StorageOperationRefusalError('not_found', {
+            owner: 'Files',
+            check: 'recovery-visibility',
+            stage: 'execute',
+          });
+        }
         resolveWorkspaceReconciliationRecord({
           tx: ctx.tx,
           workspaceId: input.workspaceId,
@@ -1105,7 +1134,9 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
               visibility.canReadMaterialization(record.id, record.readinessEvidence)
             );
           case 'backend-handles':
-            return listBackendWorkspaceHandles(ctx.tx, input.workspaceId);
+            return listBackendWorkspaceHandles(ctx.tx, input.workspaceId).filter((handle) =>
+              visibility.canReadBackendHandle(handle)
+            );
           case 'output-manifests':
             return listWorkerOutputManifests(ctx.tx, input.workspaceId).filter((manifest) =>
               visibility.canReadOutputManifest(manifest)
@@ -1144,9 +1175,13 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
               visibility.canReadReview(plan.reviewId, plan.changeSetId)
             );
           case 'reconciliations':
-            return listWorkspaceReconciliationRecords(ctx.tx, input.workspaceId);
+            return listWorkspaceReconciliationRecords(ctx.tx, input.workspaceId).filter((record) =>
+              visibility.canReadReconciliation(record)
+            );
           case 'quarantines':
-            return listWorkspaceQuarantineRecords(ctx.tx, input.workspaceId);
+            return listWorkspaceQuarantineRecords(ctx.tx, input.workspaceId).filter((record) =>
+              visibility.canReadQuarantine(record)
+            );
         }
       } catch (error: unknown) {
         return mapFilesError(error, 'read');
