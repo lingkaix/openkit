@@ -1,0 +1,151 @@
+// openkit-test-platform: posix
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { type Core, disposeCores } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  accepted,
+  endOfTask,
+  eventually,
+  type OutsideHost,
+  openWorkers,
+  readTask,
+  seedWorkers,
+  startTask,
+  type WorkerSeed,
+  workerTurn,
+} from '../test-support/outside-host.js';
+
+/*
+ * Two processes can hold the credential of one Host: somebody starts it twice, or copies the machine.
+ * Core works with one of them at a time (A-FLT-22, A-FLT-24). A newer connection closes the one before,
+ * because that is also how a Host comes back after a dead network link. So the process that works has to
+ * connect again, and it keeps its work. The other one gets no work, and a process that lost its place does
+ * not get it back while it still has its old Sandboxes.
+ */
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+});
+
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const refused = /Core did not (accept|admit) the Host/;
+
+/** Starts a Task on one process of the Host, and waits until a person sees that its Worker works. */
+async function workingTask(core: Core, host: OutsideHost, threadId?: string) {
+  const { workspaceId, owner } = seed.team;
+  const ordinary = host.worker;
+  host.worker = (turn) => turn.start();
+  const task = await startTask(core, workspaceId, owner, threadId);
+  const worker = await workerTurn(host, task);
+  await eventually('the first report', async () =>
+    (await readTask(core, task, owner)).status === 'running' ? true : undefined
+  );
+  host.worker = ordinary;
+  return { task, worker };
+}
+
+/** Another process tries to be the Host. The one that works then connects again, as a real Host does. */
+async function isRefusedBeside(host: OutsideHost, other: OutsideHost) {
+  await expect(other.connect()).rejects.toThrow(refused);
+  await pause(1000);
+  if (!host.failure) return;
+  await host.disconnect();
+  await host.connect();
+}
+
+/** Tries it for longer than Core waits for a silent Host. */
+async function isRefusedAgainAndAgain(host: OutsideHost, other: OutsideHost) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await isRefusedBeside(host, other);
+    await pause(14_000);
+  }
+}
+
+describe('a Host that connects again before Core sees that its earlier connection is closed', () => {
+  it.each([1, 3])(
+    'keeps its running Worker after %i refused connections',
+    async (times) => {
+      // A-FLT-39
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed);
+      const { task, worker } = await workingTask(core, host);
+      for (let refusal = 0; refusal < times; refusal += 1) {
+        await expect(host.secondConnection().connect()).rejects.toThrow(refused);
+        await pause(1000); // Core stores the end of the refused connection first.
+      }
+
+      // Now the earlier connection is closed too. The Host is there within the time that it has.
+      await host.disconnect();
+      await expect
+        .poll(() => host.connect().then(() => 'accepted', String), {
+          timeout: 20_000,
+          interval: 500,
+        })
+        .toBe('accepted');
+      worker.say('The work is done.');
+      accepted(await worker.finish());
+      expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+      const next = await startTask(core, workspaceId, owner, task.threadId);
+      expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+    },
+    120_000
+  );
+});
+
+describe('a second process with the credential of the Host', () => {
+  it('gets no work while the first one works, and does not end the work of it', async () => {
+    // A-FLT-22, A-FLT-24
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { task, worker } = await workingTask(core, host);
+    const second = host.another();
+
+    await isRefusedAgainAndAgain(host, second);
+    worker.say('The work is done.');
+    accepted(await worker.finish());
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+
+    const next = await startTask(core, workspaceId, owner, task.threadId);
+    expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+    expect(second.turns).toHaveLength(0);
+  }, 240_000);
+
+  it('takes the place of the first one when that is gone, and keeps it when the first one is back', async () => {
+    // A-FLT-22, A-FLT-24, A-FLT-41
+    const { workspaceId, owner } = seed.team;
+    const { core, host: first } = await openWorkers(seed);
+    const { task: lost } = await workingTask(core, first);
+    await first.disconnect();
+    const second = first.another();
+    await second.connect();
+    const end = await endOfTask(core, second, lost, owner);
+    expect(end).toMatchObject({
+      status: 'interrupted',
+      error: { code: 'worker_outcome_unknown' },
+    });
+
+    // The first process still has its Sandbox. It gets no place next to the second one, nor in its absence.
+    const { task, worker } = await workingTask(core, second, lost.threadId);
+    await isRefusedAgainAndAgain(second, first);
+    await second.disconnect();
+    await expect(first.connect()).rejects.toThrow(refused);
+    await second.connect();
+
+    worker.say('The work is done.');
+    accepted(await worker.finish());
+    expect((await endOfTask(core, second, task, owner)).status).toBe('completed');
+    const next = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, second, next, owner)).status).toBe('completed');
+    expect(await readTask(core, lost, owner)).toEqual(end);
+    expect(first.turns).toHaveLength(1);
+  }, 240_000);
+});

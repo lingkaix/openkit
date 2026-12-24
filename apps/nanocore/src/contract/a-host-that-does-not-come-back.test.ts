@@ -61,37 +61,79 @@ const unfinished = {
 };
 
 describe('a Task whose Host does not come back', () => {
-  it.each([
-    ['the same process of the Host', (host: OutsideHost) => host.connect()],
-    ['a new process of the Host', (host: OutsideHost) => host.restart()],
-  ])(
-    'is unfinished after the time for the Host, and stays so when %s connects later',
-    async (_, connectAgain) => {
-      // A-FLT-39, A-FLT-41, A-FLT-54, A-FLT-59
-      const { workspaceId, owner } = seed.team;
-      const { core, host } = await openWorkers(seed);
-      const { task, worker } = await workingTask(core, host);
-      const waiting = await startTask(core, workspaceId, owner);
-      await host.disconnect();
+  /** Loses the Host for good while one Task works and another one waits, and gives what a person then has. */
+  async function lostWork() {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { task, worker } = await workingTask(core, host);
+    const waiting = await startTask(core, workspaceId, owner);
+    await host.disconnect();
 
-      // A short loss decides nothing.
-      await pause(30_000);
-      expect((await readTask(core, task, owner)).completedAt).toBeNull();
-      await pause(20_000);
-      const turn = await endOfTask(core, host, task, owner);
-      expect(turn).toMatchObject(unfinished);
-      expect(await isGivenUp(core)).toBe(true);
-      expect((await readTask(core, waiting, owner)).completedAt).toBeNull();
+    // A short loss decides nothing.
+    await pause(30_000);
+    expect((await readTask(core, task, owner)).completedAt).toBeNull();
+    await pause(20_000);
+    const turn = await endOfTask(core, host, task, owner);
+    expect(turn).toMatchObject(unfinished);
+    expect(await isGivenUp(core)).toBe(true);
+    expect((await readTask(core, waiting, owner)).completedAt).toBeNull();
+    return { core, host, task, worker, turn, waiting };
+  }
 
-      await connectAgain(host);
-      worker.say('The work is done.');
-      await worker.finish().catch(() => {});
-      expect((await endOfTask(core, host, waiting, owner)).status).toBe('completed');
-      expect(await readTask(core, task, owner)).toEqual(turn);
-      expect(host.turns).toHaveLength(2);
-    },
-    240_000
-  );
+  it('is unfinished after the time for the Host, and stays so when a new process of the Host connects later', async () => {
+    // A-FLT-39, A-FLT-41, A-FLT-54, A-FLT-59
+    const { owner } = seed.team;
+    const { core, host, task, worker, turn, waiting } = await lostWork();
+    await host.restart();
+    worker.say('The work is done.');
+    await worker.finish().catch(() => {});
+    expect((await endOfTask(core, host, waiting, owner)).status).toBe('completed');
+    expect(await readTask(core, task, owner)).toEqual(turn);
+    expect(host.turns).toHaveLength(2);
+  }, 240_000);
+
+  it('gives its place to nobody before the same process of the Host proved the end of its Worker', async () => {
+    // A-FLT-39, A-FLT-41, A-FLT-54
+    const { workspaceId, owner } = seed.team;
+    const { core, host, task, worker, turn, waiting } = await lostWork();
+    host.stops = false;
+    await host.connect();
+    worker.say('The work is done.');
+    expect((await worker.finish()).status).toBeGreaterThanOrEqual(400);
+    const next = await startTask(core, workspaceId, owner, task.threadId);
+
+    // Nobody works in the place of the lost Worker, and nobody takes over its files.
+    await pause(10_000);
+    expect(host.failure).toBeUndefined();
+    expect(host.turns).toHaveLength(1);
+    for (const open of [waiting, next])
+      expect((await readTask(core, open, owner)).completedAt).toBeNull();
+
+    host.stops = true;
+    for (const open of [waiting, next])
+      expect((await endOfTask(core, host, open, owner)).status).toBe('completed');
+    expect(await readTask(core, task, owner)).toEqual(turn);
+    expect(host.turns).toHaveLength(3);
+  }, 240_000);
+
+  it('is unfinished also when the same process connects at the moment in which Core gives it up', async () => {
+    // A-FLT-39, A-FLT-41, A-FLT-54
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { task, worker } = await workingTask(core, host);
+    await host.disconnect();
+    await pause(55_000);
+    await expect.poll(() => isGivenUp(core), { timeout: 30_000, interval: 10 }).toBe(true);
+    await host.connect();
+
+    const turn = await endOfTask(core, host, task, owner);
+    expect(turn).toMatchObject(unfinished);
+    worker.say('The work is done.');
+    await worker.finish().catch(() => {});
+    const later = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, host, later, owner)).status).toBe('completed');
+    expect(await readTask(core, task, owner)).toEqual(turn);
+  }, 240_000);
 
   it.each([
     ['an orderly stop', (core: Core) => core.stop()],

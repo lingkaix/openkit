@@ -458,6 +458,8 @@ export class OutsideHost {
   readonly #inventory = new Map<string, HostObjectStatus>();
   readonly #sandboxes = new Map<string, Sandbox>();
   readonly #volumes = new Map<string, Volume>();
+  /** The attachment that a storage had when this Host removed it. Its name is never used again. */
+  readonly #purged = new Map<string, number>();
   readonly #answered = new Set<string>();
   /** The Sandboxes that this process of the Host never began to make. */
   readonly #waiting = new Set<string>();
@@ -498,6 +500,19 @@ export class OutsideHost {
         targets: new Map(targets),
         attached: attached && { ...attached },
       });
+    for (const [storageRef, generation] of like.#purged) this.#purged.set(storageRef, generation);
+  }
+
+  /** One more connection of the same process, which connects again before Core sees that the earlier one is closed. */
+  secondConnection(): OutsideHost {
+    return new OutsideHost(this.#place, this);
+  }
+
+  /** Another process with the credential and the state directory of this Host, as when somebody starts it twice. */
+  another(): OutsideHost {
+    const other = new OutsideHost(this.#place, this);
+    other.#endProcess();
+    return other;
   }
 
   /** Connects to Core, reports ready and works until the case disconnects it. */
@@ -569,6 +584,12 @@ export class OutsideHost {
   /** Starts the process of the Host again after a crash. Its Sandboxes ended, and its volumes stay. */
   async restart(): Promise<void> {
     await this.disconnect();
+    this.#endProcess();
+    await this.connect();
+  }
+
+  /** Forgets what only the process of the Host knew. The next one has its own Epoch. */
+  #endProcess(): void {
     this.#epoch = allocateEntityId('hepoch');
     this.#hasImage = false;
     this.#applied = 0;
@@ -577,7 +598,6 @@ export class OutsideHost {
     this.#inventory.clear();
     this.#answered.clear();
     this.#waiting.clear();
-    await this.connect();
   }
 
   async #work(): Promise<void> {
@@ -849,6 +869,11 @@ export class OutsideHost {
     } as HostObjectStatus);
   }
 
+  /** How many storages with files of Workers this Host has. */
+  get storages(): number {
+    return this.#volumes.size;
+  }
+
   /** Loses every storage, as a Host does whose disk was replaced. */
   loseStorage(): void {
     this.#volumes.clear();
@@ -858,11 +883,18 @@ export class OutsideHost {
   #storage({ operation, storageRef, attachmentGeneration }: any): Json {
     const volume = this.#volumes.get(storageRef);
     const attached = volume?.attached;
-    const isAsked = attached?.attachmentGeneration === attachmentGeneration;
     if (operation === 'purge') {
-      const purged = isAsked && attached?.by === null && this.#volumes.delete(storageRef);
-      return { storageRef, state: purged ? 'purged' : 'unknown' };
+      // Core also counts a Sandbox that was never made here, so its number can be later than the one here.
+      const isLate = (generation = Infinity) => generation <= attachmentGeneration;
+      if (attached && (attached.by !== null || !isLate(attached.attachmentGeneration)))
+        return { storageRef, state: 'retained' };
+      if (attached) {
+        this.#purged.set(storageRef, attached.attachmentGeneration);
+        this.#volumes.delete(storageRef);
+      }
+      return { storageRef, state: isLate(this.#purged.get(storageRef)) ? 'purged' : 'unknown' };
     }
+    const isAsked = attached?.attachmentGeneration === attachmentGeneration;
     return {
       storageRef,
       state: !attached
