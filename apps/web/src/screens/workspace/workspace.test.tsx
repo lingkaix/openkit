@@ -2304,10 +2304,10 @@ describe('Needs you (board 07)', () => {
     const respondApproval = vi
       .fn()
       .mockRejectedValue(new ApiCallError(409, 'stale-private-denial', { code: 'stale' }));
-    const listHumanAttention = vi
-      .fn()
-      .mockResolvedValueOnce({ items: [APPROVAL_ROW] })
-      .mockResolvedValue({ items: [] });
+    // The request is gone once the decision was refused, however often the list was read before.
+    const listHumanAttention = vi.fn(async () => ({
+      items: respondApproval.mock.calls.length === 0 ? [APPROVAL_ROW] : [],
+    }));
     renderApp(
       '/needs-you',
       makeClient({
@@ -2320,11 +2320,12 @@ describe('Needs you (board 07)', () => {
       await screen.findByText('Scout asks to sign in to the vendor portal')
     ).toBeInTheDocument();
     await inspectApproval();
+    const readsBefore = listHumanAttention.mock.calls.length;
     await user.click(await screen.findByRole('button', { name: 'Deny' }));
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(/no longer current/i);
     expect(alert).not.toHaveTextContent('stale-private-denial');
-    await waitFor(() => expect(listHumanAttention.mock.calls.length).toBeGreaterThan(1));
+    await waitFor(() => expect(listHumanAttention.mock.calls.length).toBeGreaterThan(readsBefore));
     await user.click(within(alert).getByRole('button', { name: 'Try again' }));
     expect(respondApproval).toHaveBeenCalledTimes(1);
   });
