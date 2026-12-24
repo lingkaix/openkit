@@ -1,8 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { appendFile, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join, relative } from 'node:path';
+import { appendFile, cp, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, relative } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -185,6 +185,26 @@ describe('a backup of the whole deployment', () => {
       expect(retry.code, retry.output).toBe(0);
     }
   });
+
+  it.each(['changed', 'missing'])(
+    'is not called intact by the running server when one of its files is %s',
+    async (how) => {
+      // A-FLT-58
+      const core = await start(await copyRoot(made.dataRoot));
+      const backupId = basename(made.backupRoot);
+      const backupRoot = join(`${core.dataRoot}.backups`, backupId);
+      await cp(made.backupRoot, backupRoot, { recursive: true, preserveTimestamps: true });
+      ok(await call(core, 'backup.verify', { backupId }));
+      for (const path of await contentFiles(backupRoot)) {
+        const file = join(backupRoot, path);
+        const original = await readFile(file);
+        await (how === 'changed' ? appendFile(file, 'x') : unlink(file));
+        const reply = await call(core, 'backup.verify', { backupId });
+        expect(reply.status, `${path}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
+        await writeFile(file, original);
+      }
+    }
+  );
 
   it('is not made of a deployment with a damaged database, and the refusal names what is damaged', async () => {
     // A-STO-34, A-STO-30
