@@ -4,6 +4,7 @@ import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Context, Hono } from 'hono';
 import { asApiError, asInvalidRequestError } from '../api-errors.js';
+import { OperationError } from '../operation-error.js';
 import type {
   AllocateNanoHostRuntimeTargetConnectionGenerationInput,
   NanoHostRuntimeTargetRecord,
@@ -23,7 +24,6 @@ import {
   formatCloseOccurrenceKey,
   freezeTransportAdmission,
 } from '../storage/nanohost-transport-utils.js';
-import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import type { StorageResult } from '../storage/storage-owner.js';
 import type { AuthVariables } from './middleware.js';
 import { completeAdmittedTransportAllocation } from './nanohost-place.js';
@@ -342,7 +342,7 @@ export async function admitNativeNanoHostTransportConnection(
       return mapTransportAdmissionProjection(error.outcome, projection);
     }
     // The stored record of the Host refuses this connection. Its storage works, so waiting changes nothing.
-    if (error instanceof StorageOperationRefusalError) {
+    if (error instanceof OperationError && error.code === 'runtime_target_refused') {
       logRedactedErrorCause('nanohost_admission_refused_by_its_record', error, {});
       return { ok: false, reason: 'rejected' };
     }
