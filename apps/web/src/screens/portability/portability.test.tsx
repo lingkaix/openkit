@@ -5,13 +5,13 @@ import {
   WorkspaceExportResponseSchema,
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, type WorkspaceKindSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { isSurfaceLive } from '../../app/flags';
 import { AppRoutes } from '../../app/routes';
@@ -19,7 +19,7 @@ import { surfaceById } from '../../app/surfaces';
 import { chatKeys } from '../chat/data';
 import { settingsKeys } from '../settings/data';
 import { useWorkspaceStore } from '../workspace-store';
-import { encodeVaultMaterial, workspaceExportArchiveHref } from './data';
+import { encodeVaultMaterial, isPortabilityProjectKind, workspaceExportArchiveHref } from './data';
 
 /** Serializes one export JSON file the way NanoCore `writeJson` writes it. */
 function serializeExportJson(value: unknown): string {
@@ -1533,6 +1533,18 @@ describe('Portability', () => {
     ]);
     expect(client.operations['workspace.export']).not.toHaveBeenCalled();
     assertNoLeakedInternals(queryClient);
+  });
+
+  it('does not treat an unrecognized Workspace kind as portable', () => {
+    const unrecognizedKind = 'unrecognized-test-kind' as unknown as Parameters<
+      typeof isPortabilityProjectKind
+    >[0];
+    expect(isPortabilityProjectKind(unrecognizedKind)).toBe(false);
+  });
+
+  it('types portability admission with the closed Workspace kind', () => {
+    type WorkspaceKind = (typeof WorkspaceKindSchema.options)[number];
+    expectTypeOf(isPortabilityProjectKind).parameter(0).toEqualTypeOf<WorkspaceKind>();
   });
 
   it('encodes 131072-byte vault material without RangeError and round-trips exact bytes', () => {

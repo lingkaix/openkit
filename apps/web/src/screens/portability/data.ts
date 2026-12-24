@@ -1,4 +1,5 @@
 import { ApiCallError } from '@openkit/core-client';
+import type { WorkspaceKindSchema } from '@openkit/protocol';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useRef } from 'react';
 import { useCoreClient } from '../../app/core-client';
@@ -46,14 +47,26 @@ export function portabilityVaultStatusLabel(status: string): string {
   return status.charAt(0).toUpperCase() + status.slice(1);
 }
 
+type WorkspaceKind = (typeof WorkspaceKindSchema.options)[number];
+
+const PORTABILITY_ADMISSION_BY_WORKSPACE_KIND = {
+  code: true,
+  content: true,
+  'personal-ops': true,
+  research: true,
+  operations: true,
+  general: true,
+  personal: true,
+} as const satisfies Record<WorkspaceKind, boolean>;
+
 /**
  * Returns whether selected-Workspace export and rebind apply to this Workspace kind.
  *
- * @param kind Workspace kind from discovery.
- * @returns True when an ordinary Workspace kind is available.
+ * @param kind Closed Workspace kind from discovery.
+ * @returns True when this kind is admitted for export and rebind.
  */
-export function isPortabilityProjectKind(kind: string | undefined): boolean {
-  return Boolean(kind);
+export function isPortabilityProjectKind(kind: WorkspaceKind): boolean {
+  return PORTABILITY_ADMISSION_BY_WORKSPACE_KIND[kind] === true;
 }
 
 /**
