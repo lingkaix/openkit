@@ -94,7 +94,7 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
             ? {
                 approvalEffect:
                   gate.state !== 'pending' || (await mayApprove(context, gate))
-                    ? await approvalEffect(dataRoot, gate)
+                    ? await approvalEffect(dataRoot, gate, viewerUserId)
                     : {
                         status: 'unavailable' as const,
                         reason: 'This request cannot be approved now.',

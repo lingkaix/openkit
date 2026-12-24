@@ -28,7 +28,7 @@ Product Vision: personal Memory belongs to the person. Engineering Doctrine D-P4
 ## Choice
 
 - The stored intent of `memory.forget` names the page, the notebook revision and the digest. It does not hold the page text.
-- The person still sees the exact page before they confirm, read from their own notebook under their present right.
+- The person still sees the exact page before they confirm. The pending preview reads that page from their own notebook under their present right. The text is not stored with the request, and a completed view does not show it.
 - Confirm checks that the current page still has that digest, and refuses when it changed.
 - An approval that still holds the old shape, with the page text, is refused. No compatibility path is built.
 
@@ -36,13 +36,13 @@ Product Vision: personal Memory belongs to the person. Engineering Doctrine D-P4
 
 1. The digest of the page bytes is enough to know that the page is still the one that was shown, together with the page identity and the notebook revision.
 2. The Workspace export already leaves out `pending_requests`. The Workspace store, a backup of that store, and a move of that Workspace still carry `pending_requests.governed_intent_json`.
-3. The one deployed instance that still holds an open approval of the old shape needs a one-off conversion of those records. The records that hold the text today are the `governed_intent_json` of those approvals in the Workspace store, and any backup or copy of that store.
+3. The one deployed instance needs a one-off conversion of every retained forget intent of the old shape, including finished requests and copies. The records that hold the text today are the `governed_intent_json` of those requests in the Workspace store, and any backup or copy of that store. A finished request keeps its identity and its completed answer. The conversion does not need the deleted page.
 
 ## Effects
 
 - `apps/nanocore/src/knowledge/user-memory-service.ts`: the stored intent of `memory.forget` no longer has `content`.
 - `apps/nanocore/src/contract/memory-forget-leaves-no-copy.test.ts` owns the behavior.
-- An open approval of the old shape fails closed until the one-off conversion.
+- A retained forget intent of the old shape, open or finished, fails closed until the one-off conversion.
 
 ## Reasoning
 

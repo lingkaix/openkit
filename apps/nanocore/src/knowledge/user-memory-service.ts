@@ -800,6 +800,27 @@ function isProtectedMemoryPage(
   return maintenance?.reviewRequiredPageIds?.includes(pageId) === true;
 }
 
+/**
+ * Reads the page a pending forget will remove, from the notebook that owns it. The text is not
+ * stored with the request. A missing page, another revision, or another digest returns nothing.
+ */
+export async function readMemoryForgetShownPage(
+  dataRoot: string,
+  intent: Pick<MemoryForgetIntent, 'ownerScope' | 'pageId' | 'notebookRevision' | 'digest'>
+): Promise<string | null> {
+  const caller: StorageCaller = {
+    kind: 'user',
+    userId: intent.ownerScope.userId,
+    isDeploymentAdministrator: false,
+  };
+  const loaded = await loadExistingUserMemoryAsync(dataRoot, intent.ownerScope.userId, caller);
+  if (!loaded || loaded.notebookRevision !== intent.notebookRevision) return null;
+  const files = await loaded.notebook.readContentAsync(loaded.notebookRevision);
+  const content = files[`${intent.pageId}.md`];
+  if (content === undefined || sha256Digest(content) !== intent.digest) return null;
+  return content;
+}
+
 function parseMemoryForgetIntent(record: GateRecord): MemoryForgetIntent {
   const parsed = MemoryForgetIntentSchema.safeParse(record.governedIntent);
   if (

@@ -24,7 +24,7 @@ import {
 } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { shutdownFileWorker } from './file-worker-client.js';
-import { userDbPath, userMemoryRoot } from './fs-layout.js';
+import { userDbPath, userMemoryRoot, workspaceDbPath } from './fs-layout.js';
 import {
   addUserDatabase,
   createStorageFixture,
@@ -985,5 +985,65 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       runtimeConfig: createRuntimeConfigManager({ dataRoot }),
     });
     await assertTruthWithoutReviewFile(reopenedOps);
+  });
+
+  it('refuses a retained forget intent that still holds the page text', async () => {
+    const aliceId = allocateEntityId('usr');
+    const fixture = createStorageFixture([aliceId]);
+    fixtures.push(fixture);
+    addUserDatabase(fixture, aliceId);
+    const { dataRoot } = fixture;
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
+    const aliceCtx = makeUserContext(aliceId);
+    const created = await ops['memory.create'](
+      {
+        requestId: randomUUID(),
+        baseRevision: null,
+        pageId: 'style',
+        content: makeUserMemoryPage(aliceId, 'Style', 'Prefer concise notes.'),
+        summary: 'Remember the style',
+      },
+      aliceCtx
+    );
+    const page = (await ops['memory.read']({ pageId: 'style' }, aliceCtx)).page!;
+    const requestId = randomUUID();
+    const prepared = await ops['memory.forget.prepare'](
+      {
+        requestId,
+        workspaceId: fixture.workspaceId,
+        pageId: 'style',
+        notebookRevision: page.notebookRevision,
+        digest: page.digest,
+      },
+      aliceCtx
+    );
+    const db = new Database(workspaceDbPath(dataRoot, fixture.workspaceId));
+    try {
+      const row = db
+        .prepare('SELECT governed_intent_json FROM pending_requests WHERE request_id = ?')
+        .get(prepared.pendingRequestId) as { governed_intent_json: string };
+      const intent = JSON.parse(row.governed_intent_json) as Record<string, unknown>;
+      intent.content = page.content;
+      db.prepare('UPDATE pending_requests SET governed_intent_json = ? WHERE request_id = ?').run(
+        JSON.stringify(intent),
+        prepared.pendingRequestId
+      );
+    } finally {
+      db.close();
+    }
+    await expect(
+      ops['memory.forget.prepare'](
+        {
+          requestId,
+          workspaceId: fixture.workspaceId,
+          pageId: 'style',
+          notebookRevision: page.notebookRevision,
+          digest: page.digest,
+        },
+        aliceCtx
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    expect(created.changedPageIds).toEqual(['style']);
   });
 });

@@ -95,6 +95,15 @@ it('A-POL-59: a forget request and its confirmation leave the page text out of t
   expect(await copiesOf(personalId, MARKER)).toEqual([]);
 
   const { pendingRequestId, threadId, turnId } = asked;
+  const waiting = ok(
+    await core.call('thread.dashboard', { workspaceId: personalId, threadId }, team.owner.session)
+  );
+  const preview = waiting.pendingRequests.find(
+    ({ requestId }: { requestId: string }) => requestId === pendingRequestId
+  );
+  expect(preview.canRespond).toBe(true);
+  expect(preview.approvalEffect.status).toBe('available');
+  expect(preview.approvalEffect.detail).toContain(MARKER);
   ok(
     await core.call(
       'approval.respond',
@@ -118,6 +127,10 @@ it('A-POL-59: a forget request and its confirmation leave the page text out of t
   );
 
   expect(await copiesOf(personalId, MARKER)).toEqual([]);
+  const finished = ok(
+    await core.call('thread.dashboard', { workspaceId: personalId, threadId }, team.owner.session)
+  );
+  expect(JSON.stringify(finished)).not.toContain(MARKER);
 });
 
 it('A-POL-59: confirm refuses when the page is no longer the one that was shown', async () => {
@@ -155,7 +168,7 @@ it('A-POL-59: confirm refuses when the page is no longer the one that was shown'
     })
   );
   const { pendingRequestId, threadId, turnId } = asked;
-  await core.call(
+  const grant = await core.call(
     'approval.respond',
     {
       workspaceId: personalId,
@@ -166,12 +179,74 @@ it('A-POL-59: confirm refuses when the page is no longer the one that was shown'
     },
     team.owner.session
   );
+  expect(grant.status).toBe(409);
+  expect(grant.body).toMatchObject({ code: 'approval_preview_unavailable' });
   const refused = await core.call(
     'memory.forget',
     { workspaceId: personalId, threadId, pendingRequestId },
     team.owner.session,
     requestId
   );
-  expect(refused.status).toBeGreaterThanOrEqual(400);
+  expect(refused.status).toBe(409);
+  expect(refused.body).toMatchObject({ code: 'approval_required' });
   expect(ok(await call('memory.read', { pageId: 'compass' })).page.content).toContain('east');
+});
+
+it('A-POL-59: a page that changes after the grant is refused when the forget runs', async () => {
+  ok(
+    await call('memory.create', {
+      baseRevision: ok(await call('memory.list', {})).notebookRevision,
+      pageId: 'beacon',
+      summary: 'Remember the beacon',
+      content: page('Beacon', 'The beacon is lit.', {
+        kind: 'user',
+        userId: team.owner.userId,
+      }),
+    })
+  );
+  const { pages, notebookRevision } = ok(await call('memory.list', {}));
+  const { digest } = pages.find(({ id }: { id: string }) => id === 'beacon');
+  const requestId = randomUUID();
+  const asked = ok(
+    await core.call(
+      'memory.forget.prepare',
+      { workspaceId: personalId, pageId: 'beacon', notebookRevision, digest },
+      team.owner.session,
+      requestId
+    )
+  );
+  const { pendingRequestId, threadId, turnId } = asked;
+  ok(
+    await core.call(
+      'approval.respond',
+      {
+        workspaceId: personalId,
+        threadId,
+        turnId,
+        approvalRequestId: pendingRequestId,
+        decision: 'granted',
+      },
+      team.owner.session
+    )
+  );
+  ok(
+    await call('memory.update', {
+      baseRevision: ok(await call('memory.list', {})).notebookRevision,
+      pageId: 'beacon',
+      summary: 'Change the beacon',
+      content: page('Beacon', 'The beacon is dark.', {
+        kind: 'user',
+        userId: team.owner.userId,
+      }),
+    })
+  );
+  const refused = await core.call(
+    'memory.forget',
+    { workspaceId: personalId, threadId, pendingRequestId },
+    team.owner.session,
+    requestId
+  );
+  expect(refused.status).toBe(409);
+  expect(refused.body).toMatchObject({ code: 'grant_conflict' });
+  expect(ok(await call('memory.read', { pageId: 'beacon' })).page.content).toContain('dark');
 });
