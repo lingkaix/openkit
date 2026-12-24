@@ -299,6 +299,41 @@ function ownDecisions() {
         receipt: { mode: 'none' },
         handler: () => 'decided',
       },
+      decideWithOwner: {
+        kind: 'write',
+        op: 'probe.decide-with-owner',
+        families: ['core'],
+        whileFrozen: () => fixture.workspaceId,
+        readsOwnerOf: (input: { readonly ownerWorkspaceId?: string | undefined }) => ({
+          scope: 'workspace',
+          workspaceId: input.ownerWorkspaceId ?? fixture.workspaceId,
+        }),
+        validateInput: (payload: unknown) =>
+          payload as {
+            readonly ownerWorkspaceId?: string | undefined;
+            readonly mode?: 'read' | 'refuse' | 'mutate-owner' | 'commit-core' | undefined;
+          },
+        bindSubject: () => 'core',
+        authorize: () => ({ allowed: true, grant: null }),
+        validateOutput: (value: unknown) => value as { readonly revision: number | null },
+        answer: ANSWERS_NO_RECORD,
+        receipt: { mode: 'none' },
+        handler: ({ tx, ownerTx }, input) => {
+          if (input.mode === 'mutate-owner') {
+            ownerTx?.get('UPDATE control_workspaces SET revision = revision + 1 RETURNING 1');
+          }
+          const revision =
+            ownerTx?.get<{ revision: number }>('SELECT revision FROM control_workspaces')
+              ?.revision ?? null;
+          if (input.mode === 'refuse') {
+            throw new Error('refused-after-read');
+          }
+          if (input.mode === 'commit-core') {
+            tx.run(`UPDATE users SET display_name = 'committed-in-freeze'`);
+          }
+          return { revision };
+        },
+      },
     }),
   ]);
   const ports: MessagePort[] = [];
@@ -311,6 +346,7 @@ function ownDecisions() {
   const token = { kind: 'read', op: 'probe.owner-read', owner: 'Workspace', families: ['core'] };
   return {
     reader,
+    registry,
     lose: () => {
       ports.at(-1)!.close();
       ports.at(-1)!.emit('exit');
@@ -321,6 +357,17 @@ function ownDecisions() {
         coreTarget(fixture.dataRoot),
         { ...token, kind: 'write', op: 'probe.decide' } as never,
         null as never
+      ),
+    decideWithOwner: (
+      input: {
+        readonly ownerWorkspaceId?: string | undefined;
+        readonly mode?: 'read' | 'refuse' | 'mutate-owner' | 'commit-core' | undefined;
+      } = {}
+    ) =>
+      reader.write(
+        coreTarget(fixture.dataRoot),
+        { ...token, kind: 'write', op: 'probe.decide-with-owner' } as never,
+        input as never
       ),
   };
 }
@@ -363,6 +410,126 @@ it('lets a Core operation that decides about a frozen Workspace run only while i
   await expect(failed).rejects.toMatchObject({ commit: 'not-committed' });
   for (const decision of await decisions)
     expect(decision).toMatchObject({ status: 'rejected', reason: { code: 'precondition' } });
+  fixture.core.close();
+  await reader.shutdown();
+});
+
+it('Correction A4: lets a whileFrozen Core write read ONLY that exact held Workspace clean and refuses mutations, other Workspaces, and closing state', async () => {
+  const { reader, registry, read: readOwner, decideWithOwner } = ownDecisions();
+  const wsPath = workspace().dbPath;
+
+  let ordinaryRead: Promise<unknown> | undefined;
+  let crossRead: Promise<unknown> | undefined;
+  await reader.withWorkspaceFreeze(fixture.workspaceId, async () => {
+    // 1. A Core write with whileFrozen === readsOwnerOf reads the held Workspace and leaves NO -wal/-shm.
+    const seen = await decideWithOwner({ mode: 'read' });
+    expect(seen.value.revision).toBeGreaterThan(0);
+    expect(existsSync(`${wsPath}-wal`)).toBe(false);
+    expect(existsSync(`${wsPath}-shm`)).toBe(false);
+
+    // 2. The held Workspace view is strictly read-only, and leaves NO -wal/-shm after refusal/error.
+    await expect(decideWithOwner({ mode: 'mutate-owner' })).rejects.toMatchObject({
+      commit: 'not-committed',
+    });
+    expect(existsSync(`${wsPath}-wal`)).toBe(false);
+    expect(existsSync(`${wsPath}-shm`)).toBe(false);
+
+    await expect(decideWithOwner({ mode: 'refuse' })).rejects.toMatchObject({
+      commit: 'not-committed',
+    });
+    expect(existsSync(`${wsPath}-wal`)).toBe(false);
+    expect(existsSync(`${wsPath}-shm`)).toBe(false);
+
+    // 3. A Core read WITHOUT whileFrozen is STILL refused/held while frozen.
+    ordinaryRead = readOwner();
+    expect(await stillWaits(ordinaryRead)).toBe(true);
+
+    // 4. A whileFrozen write naming a DIFFERENT held Workspace in readsOwnerOf is still refused with 'frozen'.
+    const secondWsId = 'ws_00000000-0000-7000-8000-000000000099';
+    await reader.withWorkspaceFreeze(secondWsId, async () => {
+      crossRead = decideWithOwner({ ownerWorkspaceId: secondWsId });
+      expect(await stillWaits(crossRead)).toBe(true);
+    });
+    expect(await crossRead).toMatchObject({ value: { revision: null } });
+  });
+  expect(await ordinaryRead).toBe(true);
+  await reader.closeDb(`workspace:${fixture.workspaceId}`);
+  expect(existsSync(`${wsPath}-wal`)).toBe(false);
+
+  // 5. While the freeze is in state 'closing' (not yet 'held'), the worker refuses before opening.
+  const closingChannel = new MessageChannel();
+  wireStorageWorker(closingChannel.port2, registry, { dataRoot: fixture.dataRoot });
+  const sendDirect = (msg: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolve) => {
+      closingChannel.port1.once('message', resolve);
+      closingChannel.port1.postMessage(msg);
+    });
+  try {
+    const closeReply = await sendDirect({
+      id: 1,
+      kind: 'freeze',
+      workspaceId: fixture.workspaceId,
+      step: 'close',
+    });
+    expect(closeReply.ok).toBe(true);
+    const duringClosing = await sendDirect({
+      id: 2,
+      kind: 'write',
+      ...coreTarget(fixture.dataRoot),
+      op: 'probe.decide-with-owner',
+      payload: { mode: 'read' },
+    });
+    expect(duringClosing).toMatchObject({
+      ok: false,
+      error: { code: 'precondition', commit: 'not-committed' },
+    });
+    expect(existsSync(`${wsPath}-wal`)).toBe(false);
+  } finally {
+    closingChannel.port1.close();
+    await new Promise((resolve) => closingChannel.port2.once('close', resolve));
+  }
+
+  fixture.core.close();
+  await reader.shutdown();
+});
+
+it('Correction A4: yields undefined ownerTx when the held Workspace has no active generation', async () => {
+  const { reader, decideWithOwner } = ownDecisions();
+  fixture.core
+    .prepare('UPDATE workspace_registry SET active_db_generation = NULL WHERE workspace_id = ?')
+    .run(fixture.workspaceId);
+  await reader.withWorkspaceFreeze(fixture.workspaceId, async () => {
+    expect(await decideWithOwner({ mode: 'read' })).toMatchObject({ value: { revision: null } });
+  });
+  fixture.core.close();
+  await reader.shutdown();
+});
+
+it('Correction A4: never reports not-committed if clean close of the held Workspace fails after Core committed', async () => {
+  const { reader, decideWithOwner } = ownDecisions();
+  const wsPath = workspace().dbPath;
+  fixture.core
+    .prepare(`INSERT INTO users (id, display_name, email) VALUES (?, 'Ada', 'ada@example.com')`)
+    .run(MEMBER);
+  await reader.withWorkspaceFreeze(fixture.workspaceId, async () => {
+    const pinnedReader = new Database(wsPath);
+    pinnedReader.pragma('journal_mode = WAL');
+    pinnedReader.exec('BEGIN');
+    pinnedReader.prepare('SELECT revision FROM control_workspaces').get();
+    try {
+      await expect(decideWithOwner({ mode: 'commit-core' })).rejects.toMatchObject({
+        commit: 'unknown',
+      });
+    } finally {
+      pinnedReader.exec('ROLLBACK');
+      pinnedReader.close();
+    }
+  });
+  const afterName = fixture.core
+    .prepare('SELECT display_name FROM users WHERE id = ?')
+    .pluck()
+    .get(MEMBER) as string;
+  expect(afterName).toBe('committed-in-freeze');
   fixture.core.close();
   await reader.shutdown();
 });
