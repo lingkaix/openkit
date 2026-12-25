@@ -4,7 +4,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { parseWorkspaceCandidateDiff } from '../storage/workspace-candidate-diff.js';
+import { parseWorkspaceCandidateDiff } from '../storage/workspace-candidate-parser.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { disposeCores, ok } from '../test-support/core-process.js';
