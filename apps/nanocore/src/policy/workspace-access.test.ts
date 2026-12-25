@@ -1,6 +1,11 @@
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
+import {
+  PRODUCT_OPERATION_ACCESS_RIGHTS,
+  ProductOperationSchema,
+  parseWorkspacePolicyDocument,
+} from '@openkit/config-schema';
 import * as policyKernel from '@openkit/policy-kernel';
+import { allocateEntityId } from '@openkit/protocol';
 import type { ApiOperationId } from '@openkit/protocol/operations';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -8,6 +13,7 @@ import {
   entryClasses,
   UNRESTRICTED_MUTATING_OPERATIONS,
 } from './default-policy.js';
+import { validatePolicyDocument } from './statements.js';
 import { evaluatePolicyKernel } from './workspace-access.js';
 
 const EXPECTED_PRODUCT_OPERATION_ACCESS_RIGHTS = {
@@ -36,7 +42,9 @@ const EXPECTED_PRODUCT_OPERATION_ACCESS_RIGHTS = {
   'turn.run': 'ar:turn-run',
   'vault.admin': 'ar:vault-admin',
   'vault.delegate-refresh': 'ar:vault-delegate-refresh',
+  'vault.read': 'ar:vault-read',
   'vault.use': 'ar:vault-use',
+  'vault.withdraw': 'ar:vault-withdraw',
   'workspace.configure': 'ar:workspace-configure',
   'workspace.export': 'ar:workspace-export',
   'workspace.leave': 'ar:workspace-leave',
@@ -71,7 +79,9 @@ describe('Workspace current-fact Policy projection', () => {
           'deployment.recover',
           'invitation.respond',
           'administration.configuration.apply',
+          'vault.admin',
           'vault.delegate-refresh',
+          'vault.withdraw',
           'workspace.export',
         ].includes(value)
     )) {
@@ -91,7 +101,9 @@ describe('Workspace current-fact Policy projection', () => {
     'deployment.recover',
     'invitation.respond',
     'administration.configuration.apply',
+    'vault.admin',
     'vault.delegate-refresh',
+    'vault.withdraw',
     'workspace.export',
     'repo.push',
     'unknown.operation',
@@ -196,6 +208,259 @@ describe('Workspace current-fact Policy projection', () => {
       expect(integration(named('owner'), true)).toBe('deny');
       expect(integration(named('owner', 'issuer'), false)).toBe('allow');
     });
+  });
+
+  it('grants vault.withdraw to the Workspace owner and an administrator, keeps vault.admin administrator-only, and propagates vault.admin prohibitions one-way to vault.withdraw', () => {
+    const ownerTarget = { ...target, membership: 'owner' as const };
+    const adminFacts = { ...facts, userId: 'admin-user', administrator: true };
+    const nonMemberTarget = { ...target, membership: null };
+
+    // Plain member has neither vault.admin nor vault.withdraw.
+    expect(
+      evaluatePolicyKernel({ facts, target, operation: 'vault.admin', mutating: true }).effect
+    ).toBe('deny');
+    expect(
+      evaluatePolicyKernel({ facts, target, operation: 'vault.withdraw', mutating: true }).effect
+    ).toBe('deny');
+
+    // Workspace owner has vault.withdraw only, not vault.admin.
+    expect(
+      evaluatePolicyKernel({
+        facts,
+        target: ownerTarget,
+        operation: 'vault.withdraw',
+        mutating: true,
+      }).effect
+    ).toBe('allow');
+    expect(
+      evaluatePolicyKernel({ facts, target: ownerTarget, operation: 'vault.admin', mutating: true })
+        .effect
+    ).toBe('deny');
+
+    // Deployment administrator has both, even without Workspace membership.
+    expect(
+      evaluatePolicyKernel({
+        facts: adminFacts,
+        target: nonMemberTarget,
+        operation: 'vault.admin',
+        mutating: true,
+      }).effect
+    ).toBe('allow');
+    expect(
+      evaluatePolicyKernel({
+        facts: adminFacts,
+        target: nonMemberTarget,
+        operation: 'vault.withdraw',
+        mutating: true,
+      }).effect
+    ).toBe('allow');
+
+    // A Server Policy prohibiting only vault.admin also prohibits vault.withdraw.
+    const server = { owner: { kind: 'server' as const }, kind: 'server' as const, id: 'server' };
+    const prohibit = (
+      id: string,
+      userId: string,
+      actions: ('vault.admin' | 'vault.withdraw' | 'vault.read')[]
+    ) => ({
+      document: {
+        schemaVersion: 1 as const,
+        statements: [
+          {
+            id,
+            kind: 'permission' as const,
+            state: 'active' as const,
+            effect: 'prohibit' as const,
+            grant: { kind: 'ordinary' as const },
+            author: { kind: 'human' as const, id: 'admin-author' },
+            authority: { kind: 'human' as const, userId: 'admin-author' },
+            authoredAt: '2026-12-25T00:00:00.000Z',
+            scope: {
+              subjects: [{ kind: 'human' as const, id: userId }],
+              actions,
+              resources: [{ kind: 'container' as const, container: server }],
+            },
+            lifetime: { anchor: server },
+          },
+        ],
+      },
+      now: Date.parse('2026-12-25T12:00:00.000Z'),
+    });
+
+    const ownerProhibited = evaluatePolicyKernel({
+      facts,
+      target: ownerTarget,
+      operation: 'vault.withdraw',
+      mutating: true,
+      serverPolicy: prohibit('deny-owner-vault-admin', facts.userId, ['vault.admin']),
+    });
+    expect(ownerProhibited.effect).toBe('deny');
+    expect(ownerProhibited.reasons).toEqual([
+      { code: 'restriction', prohibitionId: 'server-prohibit:deny-owner-vault-admin' },
+    ]);
+    expect(ownerProhibited.trace.matchedProhibitions).toEqual([
+      'server-prohibit:deny-owner-vault-admin',
+    ]);
+
+    const adminProhibited = evaluatePolicyKernel({
+      facts: adminFacts,
+      target: nonMemberTarget,
+      operation: 'vault.withdraw',
+      mutating: true,
+      serverPolicy: prohibit('deny-admin-vault-admin', adminFacts.userId, ['vault.admin']),
+    });
+    expect(adminProhibited.effect).toBe('deny');
+    expect(adminProhibited.reasons).toEqual([
+      { code: 'restriction', prohibitionId: 'server-prohibit:deny-admin-vault-admin' },
+    ]);
+    expect(adminProhibited.trace.matchedProhibitions).toEqual([
+      'server-prohibit:deny-admin-vault-admin',
+    ]);
+
+    // An unknown right in a stored Policy rule still fails closed, while vault.withdraw and vault.read are accepted.
+    expect(ProductOperationSchema.safeParse('vault.unknown').success).toBe(false);
+    expect(ProductOperationSchema.safeParse('vault.withdraw').success).toBe(true);
+    expect(ProductOperationSchema.safeParse('vault.read').success).toBe(true);
+    const validAuthorId = allocateEntityId('usr');
+    const validSubjectId = allocateEntityId('usr');
+    const validWorkspaceId = allocateEntityId('ws');
+    const workspaceContainer = {
+      owner: { kind: 'workspace' as const, workspaceId: validWorkspaceId },
+      kind: 'workspace' as const,
+      id: validWorkspaceId,
+    };
+    const makeServerStatement = (actions: string[]) => ({
+      id: 'stored-right-check',
+      kind: 'permission' as const,
+      state: 'active' as const,
+      effect: 'prohibit' as const,
+      grant: { kind: 'ordinary' as const },
+      author: { kind: 'human' as const, id: validAuthorId },
+      authority: { kind: 'human' as const, userId: validAuthorId },
+      authoredAt: '2026-12-25T00:00:00.000Z',
+      scope: {
+        subjects: [{ kind: 'human' as const, id: validSubjectId }],
+        actions,
+        resources: [{ kind: 'container' as const, container: server }],
+      },
+      lifetime: { anchor: server },
+    });
+    const makeWorkspaceStatement = (actions: string[]) => ({
+      ...makeServerStatement(actions),
+      scope: {
+        subjects: [{ kind: 'human' as const, id: validSubjectId }],
+        actions,
+        resources: [{ kind: 'container' as const, container: workspaceContainer }],
+      },
+      lifetime: { anchor: workspaceContainer },
+    });
+    // Positive controls: valid vault.withdraw and vault.read statements are accepted by validatePolicyDocument.
+    for (const right of ['vault.withdraw', 'vault.read'] as const) {
+      expect(() =>
+        validatePolicyDocument({
+          schemaVersion: 1,
+          statements: [makeServerStatement([right])],
+        })
+      ).not.toThrow();
+    }
+    // Negative control: unknown right in a stored Policy statement fails closed on both Server and Workspace validators.
+    expect(() =>
+      validatePolicyDocument({
+        schemaVersion: 1,
+        statements: [makeServerStatement(['vault.unknown'])],
+      })
+    ).toThrow(/unknown|operation|action|valid/i);
+    expect(() =>
+      parseWorkspacePolicyDocument(validWorkspaceId, {
+        schemaVersion: 1,
+        statements: [makeWorkspaceStatement(['vault.unknown'])],
+      })
+    ).toThrow(/Unsupported Workspace Policy scope/i);
+
+    // A stored prohibition naming only vault.admin also refuses vault.read and cites that rule, while the reverse does not hold.
+    const memberReadProhibited = evaluatePolicyKernel({
+      facts,
+      target,
+      operation: 'vault.read',
+      mutating: false,
+      serverPolicy: prohibit('deny-member-vault-admin', facts.userId, ['vault.admin']),
+    });
+    expect(memberReadProhibited.effect).toBe('deny');
+    expect(memberReadProhibited.reasons).toEqual([
+      { code: 'restriction', prohibitionId: 'server-prohibit:deny-member-vault-admin' },
+    ]);
+    expect(memberReadProhibited.trace.matchedProhibitions).toEqual([
+      'server-prohibit:deny-member-vault-admin',
+    ]);
+    const denyAdminRead = prohibit('deny-admin-vault-read', adminFacts.userId, ['vault.read']);
+    expect(
+      evaluatePolicyKernel({
+        facts: adminFacts,
+        target: nonMemberTarget,
+        operation: 'vault.read',
+        mutating: false,
+        serverPolicy: denyAdminRead,
+      }).effect
+    ).toBe('deny');
+    for (const keptRight of ['vault.admin', 'vault.withdraw'] as const) {
+      expect(
+        evaluatePolicyKernel({
+          facts: adminFacts,
+          target: nonMemberTarget,
+          operation: keptRight,
+          mutating: true,
+          serverPolicy: denyAdminRead,
+        }).effect
+      ).toBe('allow');
+    }
+
+    // Pending deletion keeps workspace.read open for eligible owners/admins while denying vault.read and vault.admin.
+    const pendingDeletionTarget = {
+      ...ownerTarget,
+      deletionAccess: { eligible: true, owner: true, pending: true },
+    };
+    for (const callerFacts of [facts, adminFacts]) {
+      expect(
+        evaluatePolicyKernel({
+          facts: callerFacts,
+          target: pendingDeletionTarget,
+          operation: 'workspace.read',
+          mutating: false,
+        }).effect
+      ).toBe('allow');
+      for (const deniedRight of ['vault.read', 'vault.admin', 'vault.withdraw'] as const) {
+        expect(
+          evaluatePolicyKernel({
+            facts: callerFacts,
+            target: pendingDeletionTarget,
+            operation: deniedRight,
+            mutating: false,
+          }).effect
+        ).toBe('deny');
+      }
+    }
+
+    // The reverse does not hold: prohibiting only vault.withdraw leaves vault.admin allowed.
+    const denyAdminWithdraw = prohibit('deny-admin-vault-withdraw', adminFacts.userId, [
+      'vault.withdraw',
+    ]);
+    expect(
+      evaluatePolicyKernel({
+        facts: adminFacts,
+        target: nonMemberTarget,
+        operation: 'vault.withdraw',
+        mutating: true,
+        serverPolicy: denyAdminWithdraw,
+      }).effect
+    ).toBe('deny');
+    expect(
+      evaluatePolicyKernel({
+        facts: adminFacts,
+        target: nonMemberTarget,
+        operation: 'vault.admin',
+        mutating: true,
+        serverPolicy: denyAdminWithdraw,
+      }).effect
+    ).toBe('allow');
   });
 
   it('treats membership and current administrator as alternatives without an owner privilege tier', () => {

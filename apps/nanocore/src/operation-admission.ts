@@ -860,12 +860,26 @@ async function admitCoordinatorWorkspace(
   return entry.workspaceId;
 }
 
+/**
+ * Workspace admission right for one operation. `vault.grant-issue` keeps `vault.admin` as its
+ * stored Policy and interception action while admitting active Workspace members on `vault.read`
+ * so a Login owner can consent to their own Login; `vault-grant-requests.ts` enforces `vault.admin`
+ * for Workspace and Server secrets, and `vault.admin` restrictions imply `vault.read`.
+ */
+function admissionPolicyOperation(
+  id: OperationId | null,
+  definition: OperationDefinition
+): OperationDefinition['policyOperation'] {
+  return id === 'vault.grant-issue' ? 'vault.read' : definition.policyOperation;
+}
+
 async function admitWorkspace(
   owner: OperationAdmissionOwner,
   call: AdmissionCall
 ): Promise<ScopeAdmission> {
   const { id, definition, input, entry } = call;
   const { dataRoot } = owner;
+  const admissionOp = admissionPolicyOperation(id, definition);
   let lineage = call.target.lineage;
   let workspaceId = call.target.workspaceId;
   if (
@@ -899,7 +913,7 @@ async function admitWorkspace(
         owner,
         entry.actor,
         { kind: 'workspace', workspaceId, deletionAccess: true },
-        definition.policyOperation,
+        admissionOp,
         definition.mutating
       ).effect !== 'allow')
   )
@@ -919,14 +933,7 @@ async function admitWorkspace(
 
   const worker = permission?.worker ?? null;
   const requireThread = async (threadId: string): Promise<void> => {
-    await requireThreadAccess(
-      owner,
-      entry,
-      workspaceId,
-      threadId,
-      definition.policyOperation,
-      worker
-    );
+    await requireThreadAccess(owner, entry, workspaceId, threadId, admissionOp, worker);
   };
   if (
     definition.scope.kind === 'opaque-child-workspace' &&
@@ -1025,7 +1032,7 @@ async function permitWorkspace(
       ? { worker: null }
       : null;
   };
-  const { policyOperation } = definition;
+  const policyOperation = admissionPolicyOperation(id, definition);
   let permission: WorkspacePermission | null = null;
   let policyUnavailableError: OperationError | null = null;
   try {
@@ -1357,6 +1364,7 @@ export async function callableOperations(
             }
           );
         default: {
+          const admissionOp = admissionPolicyOperation(id, definition);
           const within = needsActiveWorkspace(id, definition) ? active : visible;
           const selfProtective = SELF_PROTECTIVE_OPERATIONS.has(id);
           const extraKind =
@@ -1366,13 +1374,7 @@ export async function callableOperations(
                 ? 'model-turn'
                 : 'plain';
           return await once(
-            JSON.stringify([
-              policyOperation,
-              mutating,
-              within === active,
-              selfProtective,
-              extraKind,
-            ]),
+            JSON.stringify([admissionOp, mutating, within === active, selfProtective, extraKind]),
             async () => {
               for (const workspaceId of within)
                 if (await permitWorkspace(owner, definition, entry, workspaceId)) return true;

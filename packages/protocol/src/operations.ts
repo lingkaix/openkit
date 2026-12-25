@@ -27,7 +27,9 @@ export type OperationPolicy =
   | 'turn.run'
   | 'vault.admin'
   | 'vault.delegate-refresh'
+  | 'vault.read'
   | 'vault.use'
+  | 'vault.withdraw'
   | 'workspace.configure'
   | 'workspace.export'
   | 'workspace.leave'
@@ -938,7 +940,7 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: true,
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.withdraw',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
@@ -1005,7 +1007,7 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: true,
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.withdraw',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
@@ -1035,7 +1037,7 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: false,
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.read',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
@@ -1050,7 +1052,7 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: false,
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.read',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
@@ -1065,7 +1067,7 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: false,
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.read',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
@@ -1088,7 +1090,7 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: false,
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.read',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',

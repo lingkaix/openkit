@@ -573,3 +573,81 @@ it('inherits only restrictive gates and Tool conditions from verified issuer pri
     })
   ).toEqual([]);
 });
+
+it('keeps stored vault.admin bindings valid and selectable for grant issuance and Vault list bindings', () => {
+  const workspaceContainer = {
+    owner: { kind: 'workspace' as const, workspaceId },
+    kind: 'workspace' as const,
+    id: workspaceId,
+  };
+  const vaultAdminScope = {
+    subjects: [principal],
+    actions: ['vault.admin'],
+    resources: [{ kind: 'container' as const, container: workspaceContainer }],
+  };
+  for (const operation of [
+    'vault.grant-issue',
+    'vault.injection-plan-list',
+    'vault.injection-receipt-list',
+  ] as const) {
+    const storedBinding: PolicyBindingV1 = {
+      ...binding,
+      id: `stored-${operation}`,
+      operation,
+      failure: 'error',
+      scope: vaultAdminScope,
+      inputDisclosure: vaultAdminScope,
+      lifetime: { anchor: workspaceContainer },
+    };
+    const validated = validatePolicyDocument({ schemaVersion: 1, statements: [storedBinding] });
+    expect(validated.statements).toEqual([storedBinding]);
+    expect(
+      selectPolicyBindings({
+        document: validated,
+        proposal: {
+          ...proposal,
+          operation,
+          resource: { kind: 'container', container: workspaceContainer },
+          capabilityCallId: null,
+          subject: { ...proposal.subject, process: null, credentialKind: 'session' },
+        },
+        stage: 'decide',
+        now: Date.parse('2026-10-18T01:00:00Z'),
+        authorCurrent: () => true,
+        anchorCurrent: () => true,
+      })
+    ).toEqual([storedBinding]);
+  }
+  // New bindings on Vault list operations may also name vault.read directly, whereas vault.grant-issue stays on vault.admin.
+  const vaultReadScope = { ...vaultAdminScope, actions: ['vault.read'] };
+  for (const operation of ['vault.injection-plan-list', 'vault.injection-receipt-list'] as const) {
+    const readBinding: PolicyBindingV1 = {
+      ...binding,
+      id: `read-${operation}`,
+      operation,
+      failure: 'error',
+      scope: vaultReadScope,
+      inputDisclosure: vaultReadScope,
+      lifetime: { anchor: workspaceContainer },
+    };
+    expect(
+      validatePolicyDocument({ schemaVersion: 1, statements: [readBinding] }).statements
+    ).toEqual([readBinding]);
+  }
+  expect(() =>
+    validatePolicyDocument({
+      schemaVersion: 1,
+      statements: [
+        {
+          ...binding,
+          id: 'wrong-grant-issue-action',
+          operation: 'vault.grant-issue',
+          failure: 'error',
+          scope: vaultReadScope,
+          inputDisclosure: vaultReadScope,
+          lifetime: { anchor: workspaceContainer },
+        },
+      ],
+    })
+  ).toThrow(/registered action/);
+});

@@ -404,7 +404,7 @@ Secret material never belongs in JSONC. Vault references, grants, injection plan
 
 ### Review And Narrow A Workspace Grant
 
-Use a currently authorized deployment administrator for secret and grant administration. A Workspace member Token alone cannot administer secrets. Read the exact operation schema before a change, then review the current non-secret inventory:
+A deployment administrator creates, rotates, grants, and narrows Workspace secrets (`vault.secret-create`, `vault.secret-rotate`, `vault.grant-create`, `vault.grant-narrow`, `vault.reference-rebind`). The Workspace owner can also withdraw the secrets and grants of the Workspace (`vault.secret-revoke`, `vault.grant-revoke`), but not with an ordinary Token. Read the exact operation schema before a change, then review the current non-secret inventory:
 
 ```bash
 scripts/openkit ops describe vault.grant-create

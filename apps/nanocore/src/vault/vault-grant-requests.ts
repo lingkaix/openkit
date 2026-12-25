@@ -347,7 +347,7 @@ async function assertRequestSelectionOffMain(
     if (terms.ownerScope === 'server') administrator(owner, origin.actor as Actor);
     else if (
       !authorizeWorkspace(owner, origin.actor as Actor, workspaceId, {
-        policyOperation: 'vault.admin',
+        policyOperation: 'vault.read',
         mutating: false,
       })
     )
@@ -413,9 +413,16 @@ function reviewerAuthorityWithReference(
       'allow'
     )
       throw denied('Personal Login consent is unavailable.');
-  } else {
-    administrator(owner, actor);
+    if (
+      !authorizeWorkspace(owner, actor, record.workspaceId, {
+        policyOperation: 'vault.read',
+        mutating: true,
+      })
+    )
+      throw denied('Workspace access denied.');
+    return;
   }
+  if (intent.terms.ownerScope === 'server') administrator(owner, actor);
   if (
     !authorizeWorkspace(owner, actor, record.workspaceId, {
       policyOperation: 'vault.admin',

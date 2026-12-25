@@ -52,12 +52,34 @@ describe('User owner grant withdrawal contract', () => {
     ).toBe(false);
   });
 
-  it('keeps current Workspace grant administration and Server MCP admission scopes', () => {
-    for (const id of ['vault.grant-create', 'vault.grant-narrow', 'vault.grant-revoke'] as const)
+  it('keeps current Workspace grant administration, withdrawal, inspection, and Server MCP admission scopes', () => {
+    for (const id of ['vault.grant-create', 'vault.grant-narrow'] as const)
       expect(OPERATION_DEFINITIONS[id]).toMatchObject({
         scope: { kind: 'body-workspace', field: 'workspaceId' },
         target: { kind: 'workspace' },
         policyOperation: 'vault.admin',
+      });
+    expect(OPERATION_DEFINITIONS['vault.grant-issue']).toMatchObject({
+      scope: { kind: 'body-workspace', field: 'workspaceId' },
+      target: { kind: 'addressed-thread', threadField: 'threadId', missing: 'not-found' },
+      policyOperation: 'vault.admin',
+    });
+    for (const id of ['vault.secret-revoke', 'vault.grant-revoke'] as const)
+      expect(OPERATION_DEFINITIONS[id]).toMatchObject({
+        scope: { kind: 'body-workspace', field: 'workspaceId' },
+        target: { kind: 'workspace' },
+        policyOperation: 'vault.withdraw',
+      });
+    for (const id of [
+      'vault.reference-list',
+      'vault.grant-list',
+      'vault.injection-plan-list',
+      'vault.injection-receipt-list',
+    ] as const)
+      expect(OPERATION_DEFINITIONS[id]).toMatchObject({
+        scope: { kind: 'body-workspace', field: 'workspaceId' },
+        target: { kind: 'workspace' },
+        policyOperation: 'vault.read',
       });
     expect(OPERATION_DEFINITIONS['vault.server-mcp-grant-revoke'].scope).toEqual({
       kind: 'server',

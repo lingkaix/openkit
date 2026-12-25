@@ -4,8 +4,12 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
+import { allocateEntityId } from '@openkit/protocol';
 import { applyEdits, modify } from 'jsonc-parser';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { shutdownFileWorker } from '../storage/file-worker-client.js';
+import { arrangeMissingCheck } from '../test-support/conversation-policy.js';
 import {
   type Core,
   copyRoot,
@@ -38,6 +42,8 @@ import {
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 
 const REPORT = '# Report from Worker\n';
 
@@ -1254,5 +1260,474 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     );
     expect(interruptOther.status, interruptOther.raw).toBe(503);
     expect(interruptOther.body.code).toBe('policy_admission_unavailable');
+  });
+
+  it('applies a Server Policy restriction naming vault.admin to withdrawal while keeping a vault.withdraw restriction narrower than vault.admin', async () => {
+    // A-POL-36, A-POL-39, A-IDN-21
+    const core = await openDeployment();
+    const { workspaceId, administrator, owner } = seed.team;
+    // Give owner a server-admin Token so restricting administrator leaves another unrestricted administrator.
+    await issueToken(core, administrator, owner, { scope: 'server-admin' });
+
+    const secretForOwner = ok(
+      await core.call(
+        'vault.secret-create',
+        { workspaceId, secretKind: 'api-key', material: `secret-${randomUUID()}` },
+        administrator.session
+      )
+    );
+    const grantForOwner = ok(
+      await core.call(
+        'vault.grant-create',
+        { workspaceId, referenceId: secretForOwner.referenceId, injectionPath: 'gateway-only' },
+        administrator.session
+      )
+    );
+    const secretForAdmin = ok(
+      await core.call(
+        'vault.secret-create',
+        { workspaceId, secretKind: 'api-key', material: `secret-${randomUUID()}` },
+        administrator.session
+      )
+    );
+    const grantForAdmin = ok(
+      await core.call(
+        'vault.grant-create',
+        { workspaceId, referenceId: secretForAdmin.referenceId, injectionPath: 'gateway-only' },
+        administrator.session
+      )
+    );
+
+    // Pre-existing Policy written with only vault.admin refuses Workspace withdrawal (vault.withdraw) too.
+    const denyOwnerVaultAdmin = serverUserProhibition(
+      'restrict-owner-vault-admin',
+      administrator.userId,
+      owner.userId,
+      ['vault.admin']
+    );
+    const proposal1 = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, denyOwnerVaultAdmin],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal1, administrator.session));
+
+    expect(
+      (
+        await core.call(
+          'vault.grant-revoke',
+          { workspaceId, grantId: grantForOwner.grantId },
+          owner.session
+        )
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await core.call(
+          'vault.secret-revoke',
+          { workspaceId, referenceId: secretForOwner.referenceId },
+          owner.session
+        )
+      ).status
+    ).toBe(403);
+
+    // The stored Server Policy rule stays unchanged on disk (names only vault.admin, no rewrite).
+    const storedServerConfig = JSON.parse(
+      await readFile(join(core.dataRoot, 'config', 'server.jsonc'), 'utf8')
+    ) as {
+      policy?: {
+        mediation?: {
+          statements?: { id: string; scope?: { actions?: string[] } }[];
+        };
+      };
+    };
+    const storedRule = storedServerConfig.policy?.mediation?.statements?.find(
+      (entry) => entry.id === denyOwnerVaultAdmin.id
+    );
+    expect(storedRule?.scope?.actions).toEqual(['vault.admin']);
+
+    // Removing the vault.admin restriction restores owner withdrawal.
+    const proposal2 = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: document.statements.filter(
+        (entry: { id: string }) => entry.id !== denyOwnerVaultAdmin.id
+      ),
+    }));
+    ok(await core.call('administration.configuration-apply', proposal2, administrator.session));
+    const ownerWithdrew = ok(
+      await core.call(
+        'vault.grant-revoke',
+        { workspaceId, grantId: grantForOwner.grantId },
+        owner.session
+      )
+    );
+    expect(ownerWithdrew.status).toBe('revoked');
+
+    // Prohibiting only vault.withdraw refuses withdrawal for administrator but leaves vault.admin open.
+    const denyAdminWithdraw = serverUserProhibition(
+      'restrict-admin-vault-withdraw',
+      owner.userId,
+      administrator.userId,
+      ['vault.withdraw']
+    );
+    const proposal3 = await proposePolicy(core, provider, owner, (document) => ({
+      ...document,
+      statements: [...document.statements, denyAdminWithdraw],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal3, owner.session));
+
+    expect(
+      (
+        await core.call(
+          'vault.grant-revoke',
+          { workspaceId, grantId: grantForAdmin.grantId },
+          administrator.session
+        )
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await core.call(
+          'vault.secret-revoke',
+          { workspaceId, referenceId: secretForAdmin.referenceId },
+          administrator.session
+        )
+      ).status
+    ).toBe(403);
+
+    const createdWhileWithdrawRestricted = ok(
+      await core.call(
+        'vault.secret-create',
+        { workspaceId, secretKind: 'api-key', material: `secret-${randomUUID()}` },
+        administrator.session
+      )
+    );
+    expect(createdWhileWithdrawRestricted.status).toBe('active');
+  });
+
+  it('keeps a stored active gate on vault.grant-issue under vault.admin while the rest of the deployment serves', async () => {
+    // A-POL-36, A-VLT-8
+    const dataRoot = await copyRoot(seed.team.dataRoot);
+    let core = await startCore({ dataRoot, mode: 'server' });
+    const { workspaceId, administrator, owner } = seed.team;
+
+    const secret = ok(
+      await core.call(
+        'vault.secret-create',
+        { workspaceId, secretKind: 'git-login', material: `secret-${randomUUID()}` },
+        administrator.session
+      )
+    );
+    const { id: threadId } = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Grant gate thread', visibility: 'workspace' },
+        owner.session
+      )
+    );
+    const requestId = randomUUID();
+    const { approvalRequestId, raisingTurnId: turnId } = ok(
+      await core.call(
+        'vault.grant-request',
+        {
+          workspaceId,
+          threadId,
+          requestId,
+          terms: {
+            referenceId: secret.referenceId,
+            ownerScope: 'workspace',
+            lifetime: 'workspace',
+            injectionPath: 'runtime-token',
+          },
+        },
+        owner.session,
+        requestId
+      )
+    );
+    ok(
+      await core.call(
+        'approval.respond',
+        { workspaceId, threadId, turnId, approvalRequestId, decision: 'granted' },
+        administrator.session,
+        randomUUID()
+      )
+    );
+
+    await core.stop();
+    await arrangeMissingCheck(dataRoot, administrator.userId, {
+      workspaceId,
+      operation: 'vault.grant-issue',
+      right: 'vault.admin',
+    });
+    core = await startCore({ dataRoot, mode: 'server' });
+
+    // The stored Policy validates and the rest of the deployment continues serving.
+    expect((await core.call('workspace.list', {}, owner.session)).status).toBe(200);
+    expect((await core.call('thread.list', { workspaceId }, administrator.session)).status).toBe(
+      200
+    );
+
+    // The stored active gate on vault.grant-issue still refuses issuance and creates no grant.
+    const issued = await core.call(
+      'vault.grant-issue',
+      { workspaceId, threadId, approvalRequestId },
+      administrator.session
+    );
+    expect(issued.status, issued.raw).toBe(403);
+    expect(
+      ok(await core.call('vault.grant-list', { workspaceId }, administrator.session)).items
+    ).toEqual([]);
+  });
+
+  it('enforces a stored vault.admin restriction on Server and on Workspace across Vault lists, grant requests, and grant issuance while keeping personal Login consent for unrestricted members', async () => {
+    // A-POL-36, A-POL-39, A-VLT-8
+    const dataRoot = await copyRoot(seed.team.dataRoot);
+    const { workspaceId, administrator, owner, member } = seed.team;
+
+    // Seed a personal Codex Login owned by member on the stopped Data Root.
+    const serverCfg = JSON.parse(
+      await readFile(join(dataRoot, 'config', 'server.jsonc'), 'utf8')
+    ) as {
+      vault?: { encryptedFile?: { keyFilePath?: string } };
+    };
+    const keyFilePath = serverCfg.vault?.encryptedFile?.keyFilePath;
+    expect(keyFilePath).toBeTruthy();
+    const masterKey = await readFile(keyFilePath!);
+    const vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
+    await vault.unlock({ masterKey });
+    const loginRefId = allocateEntityId('vault');
+    await vault.backend().store(
+      {
+        referenceId: loginRefId,
+        material: JSON.stringify({ tokens: { access_token: 'fixture-login-token' } }),
+        metadata: { ownerScope: 'user', userId: member.userId },
+      },
+      async () => {
+        const created = await createVaultReferenceOffMain(dataRoot, {
+          referenceId: loginRefId,
+          ownerScope: 'user',
+          userId: member.userId,
+          displayName: 'Member Codex Login',
+          secretKind: 'codex-auth-json',
+          backendKind: 'encrypted-file',
+          backendLocator: `encrypted-file://user/${member.userId}/vault/${loginRefId}`,
+          login: { provider: 'codex', accountId: 'acct-member', quarantined: false },
+        });
+        return created.reference;
+      }
+    );
+    await shutdownCoreStorageClient(dataRoot);
+    await shutdownFileWorker();
+
+    const core = await startCore({ dataRoot, mode: 'server' });
+    const secret = ok(
+      await core.call(
+        'vault.secret-create',
+        { workspaceId, secretKind: 'git-login', material: `secret-${randomUUID()}` },
+        administrator.session
+      )
+    );
+    const openThread = async (name: string) =>
+      ok(
+        await core.call(
+          'thread.create',
+          { workspaceId, name, visibility: 'workspace' },
+          member.session
+        )
+      ).id as string;
+
+    const lists = [
+      'vault.reference-list',
+      'vault.grant-list',
+      'vault.injection-plan-list',
+      'vault.injection-receipt-list',
+    ] as const;
+
+    // Unrestricted plain member reads all four lists and consents to their own personal Login.
+    for (const op of lists) {
+      expect((await core.call(op, { workspaceId }, member.session)).status, op).toBe(200);
+    }
+    const consentThread = await openThread('Member login consent');
+    const consentRequestId = randomUUID();
+    const consentReq = ok(
+      await core.call(
+        'vault.grant-request',
+        {
+          workspaceId,
+          threadId: consentThread,
+          requestId: consentRequestId,
+          terms: {
+            referenceId: loginRefId,
+            ownerScope: 'workspace',
+            lifetime: 'workspace',
+            injectionPath: 'runtime-token',
+          },
+        },
+        member.session,
+        consentRequestId
+      )
+    );
+    ok(
+      await core.call(
+        'approval.respond',
+        {
+          workspaceId,
+          threadId: consentThread,
+          turnId: consentReq.raisingTurnId,
+          approvalRequestId: consentReq.approvalRequestId,
+          decision: 'granted',
+        },
+        member.session,
+        randomUUID()
+      )
+    );
+    const issuedConsent = ok(
+      await core.call(
+        'vault.grant-issue',
+        {
+          workspaceId,
+          threadId: consentThread,
+          approvalRequestId: consentReq.approvalRequestId,
+        },
+        member.session
+      )
+    );
+    expect(issuedConsent.grantId).toBeTruthy();
+
+    // Prepare approved personal Login requests to test grant-issue under Server and Workspace vault.admin restrictions.
+    const prepareApprovedLoginRequest = async (name: string) => {
+      const threadId = await openThread(name);
+      const requestId = randomUUID();
+      const requested = ok(
+        await core.call(
+          'vault.grant-request',
+          {
+            workspaceId,
+            threadId,
+            requestId,
+            terms: {
+              referenceId: loginRefId,
+              ownerScope: 'workspace',
+              lifetime: 'workspace',
+              injectionPath: 'runtime-token',
+            },
+          },
+          member.session,
+          requestId
+        )
+      );
+      ok(
+        await core.call(
+          'approval.respond',
+          {
+            workspaceId,
+            threadId,
+            turnId: requested.raisingTurnId,
+            approvalRequestId: requested.approvalRequestId,
+            decision: 'granted',
+          },
+          member.session,
+          randomUUID()
+        )
+      );
+      return { threadId, approvalRequestId: requested.approvalRequestId as string };
+    };
+    const approvedServerScope = await prepareApprovedLoginRequest('Approved for Server check');
+    const approvedWorkspaceScope = await prepareApprovedLoginRequest(
+      'Approved for Workspace check'
+    );
+    const requestThread = await openThread('Request check thread');
+
+    const assertRestricted = async (
+      label: string,
+      approved: { readonly threadId: string; readonly approvalRequestId: string }
+    ) => {
+      for (const op of lists) {
+        const reply = await core.call(op, { workspaceId }, member.session);
+        expect(reply.status, `${label} ${op}: ${reply.raw}`).toBe(403);
+      }
+      const reqWorkspaceSecret = await core.call(
+        'vault.grant-request',
+        {
+          workspaceId,
+          threadId: requestThread,
+          requestId: randomUUID(),
+          terms: {
+            referenceId: secret.referenceId,
+            ownerScope: 'workspace',
+            lifetime: 'workspace',
+            injectionPath: 'runtime-token',
+          },
+        },
+        member.session,
+        randomUUID()
+      );
+      expect(reqWorkspaceSecret.status, `${label} grant-request workspace`).toBe(403);
+      const reqLogin = await core.call(
+        'vault.grant-request',
+        {
+          workspaceId,
+          threadId: requestThread,
+          requestId: randomUUID(),
+          terms: {
+            referenceId: loginRefId,
+            ownerScope: 'workspace',
+            lifetime: 'workspace',
+            injectionPath: 'runtime-token',
+          },
+        },
+        member.session,
+        randomUUID()
+      );
+      expect(reqLogin.status, `${label} grant-request login`).toBe(403);
+      const issueLogin = await core.call(
+        'vault.grant-issue',
+        {
+          workspaceId,
+          threadId: approved.threadId,
+          approvalRequestId: approved.approvalRequestId,
+        },
+        member.session
+      );
+      expect(issueLogin.status, `${label} grant-issue login`).toBe(403);
+      // Another unrestricted member still reads all four lists.
+      for (const op of lists) {
+        const reply = await core.call(op, { workspaceId }, owner.session);
+        expect(reply.status, `${label} owner ${op}: ${reply.raw}`).toBe(200);
+      }
+    };
+
+    // 1. Server-scoped prohibition naming only vault.admin.
+    const denyServer = serverUserProhibition(
+      'restrict-member-vault-admin-server',
+      administrator.userId,
+      member.userId,
+      ['vault.admin']
+    );
+    const applyServer = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, denyServer],
+    }));
+    ok(await core.call('administration.configuration-apply', applyServer, administrator.session));
+    await assertRestricted('server-vault-admin', approvedServerScope);
+
+    // 2. Workspace-scoped prohibition naming only vault.admin.
+    const denyWorkspace = serverUserProhibition(
+      'restrict-member-vault-admin-workspace',
+      administrator.userId,
+      member.userId,
+      ['vault.admin'],
+      { owner: { kind: 'workspace', workspaceId }, kind: 'workspace', id: workspaceId }
+    );
+    const applyWorkspace = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [
+        ...document.statements.filter((entry: { id: string }) => entry.id !== denyServer.id),
+        denyWorkspace,
+      ],
+    }));
+    ok(
+      await core.call('administration.configuration-apply', applyWorkspace, administrator.session)
+    );
+    await assertRestricted('workspace-vault-admin', approvedWorkspaceScope);
   });
 });

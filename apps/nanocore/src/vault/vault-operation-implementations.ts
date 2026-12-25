@@ -22,7 +22,7 @@ import {
 import { policyDigest } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
-import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
+import type { Actor } from '../auth/identity.js';
 import {
   type AuthorityDataRoot,
   evaluateOwnedUserOperation,
@@ -1231,8 +1231,6 @@ export function createVaultOperationImplementations(dependencies: {
     c: AdmittedOperationContext,
     action: 'create' | 'rotate' | 'revoke' | 'grant' | 'revoke-grant'
   ): Promise<MutationResult> {
-    if (!isDeploymentAdminActor(publicOperationActor(c)))
-      return vaultFailure('Vault administration is forbidden.', 'deployment_admin_required', 403);
     if (!coreDb || !vaultUnlockState)
       return vaultFailure('Vault storage is unavailable.', 'vault_storage_unavailable', 503);
     const workspaceId = input.workspaceId;
@@ -1803,8 +1801,6 @@ export function createVaultOperationImplementations(dependencies: {
       );
     },
     'vault.reference-rebind': async (input, c) => {
-      if (!isDeploymentAdminActor(publicOperationActor(c)))
-        return vaultFailure('Vault administration is forbidden.', 'deployment_admin_required', 403);
       const unlockState = vaultUnlockState;
 
       if (!unlockState) {
@@ -2018,8 +2014,6 @@ export function createVaultOperationImplementations(dependencies: {
       >,
     'vault.grant-narrow': async (input, c) => {
       const actor = publicOperationActor(c);
-      if (!isDeploymentAdminActor(actor))
-        return vaultFailure('Vault administration is forbidden.', 'deployment_admin_required', 403);
       if (!coreDb || !vaultUnlockState)
         return vaultFailure('Vault storage is unavailable.', 'vault_storage_unavailable', 503);
       const source = await findVaultGrantOffMain(coreDb.dataRoot, input.grantId);

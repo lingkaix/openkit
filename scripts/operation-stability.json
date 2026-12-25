@@ -1358,7 +1358,7 @@
     "vault.grant-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:3c4db555ae4f58dfdcd1f526b92cfc61523cf2d4017c6039d5166f69143a4e0d"
+      "digest": "sha256:84bf221ba4236a25e7829fdf706dc8c4400040c5c8f718b19c9aa8329d8a256a"
     },
     "vault.grant-narrow": {
       "stability": "settled",
@@ -1378,7 +1378,7 @@
     "vault.grant-revoke": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:5692d050f1de72ecb66e09513a691718def5e467511c2f054034451d588d7f27"
+      "digest": "sha256:12d3e9e01b5e8d76325cecc0affd714709a8a80d27821d9b78f3628ecaa4e1ed"
     },
     "vault.grant-withdraw": {
       "stability": "release-coupled",

@@ -1,4 +1,7 @@
-import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
+import {
+  expandRestrictedOperations,
+  PRODUCT_OPERATION_ACCESS_RIGHTS,
+} from '@openkit/config-schema';
 import {
   compareCodeUnits,
   type PolicyAgentPrincipalV1,
@@ -709,7 +712,11 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
       throw new Error(
         'Active binding requires one Workspace transaction owner and a current Workspace or Turn anchor.'
       );
-    if (statement.scope.actions.some((action) => action !== policyOperation))
+    if (
+      statement.scope.actions.some(
+        (action) => !expandRestrictedOperations([action]).includes(policyOperation)
+      )
+    )
       throw new Error('Policy binding requires its registered action.');
     if (!policyScopeContains(statement.scope, statement.inputDisclosure))
       throw new Error('Participant input disclosure exceeds its admitted binding scope.');
@@ -923,7 +930,9 @@ export function policyScopeIncludesProposal(
             (issuer) => policyDigest(principal) === policyDigest(issuer)
           ))
     ) &&
-    scope.actions.includes(policyOperationDefinition(proposal.operation).policyOperation) &&
+    expandRestrictedOperations(scope.actions).includes(
+      policyOperationDefinition(proposal.operation).policyOperation
+    ) &&
     (proposal.workspaceId === null
       ? policyResourceUser(proposal.resource) !== null
       : policyResourceWorkspace(proposal.resource) === proposal.workspaceId) &&

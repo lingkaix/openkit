@@ -27,7 +27,9 @@ export const PRODUCT_OPERATION_ACCESS_RIGHTS = {
   'turn.run': 'ar:turn-run',
   'vault.admin': 'ar:vault-admin',
   'vault.delegate-refresh': 'ar:vault-delegate-refresh',
+  'vault.read': 'ar:vault-read',
   'vault.use': 'ar:vault-use',
+  'vault.withdraw': 'ar:vault-withdraw',
   'workspace.configure': 'ar:workspace-configure',
   'workspace.export': 'ar:workspace-export',
   'workspace.leave': 'ar:workspace-leave',
@@ -38,6 +40,33 @@ export const PRODUCT_OPERATION_ACCESS_RIGHTS = {
 
 /** Product operation registered by the V1 authorization vocabulary. */
 export type ProductOperation = keyof typeof PRODUCT_OPERATION_ACCESS_RIGHTS;
+
+/**
+ * One-way restriction implications: prohibiting a key right also prohibits every listed right.
+ * Stored Policy bindings follow this table too: a binding whose scope names a key right also
+ * covers the listed rights (`validatePolicyDocument`, `policyScopeIncludesProposal`).
+ * The reverse does not hold, and permissions never expand along this table.
+ */
+export const RESTRICTED_OPERATION_IMPLICATIONS: Readonly<
+  Partial<Record<ProductOperation, readonly ProductOperation[]>>
+> = {
+  'vault.admin': ['vault.withdraw', 'vault.read'],
+};
+
+/** Expands a restricted operation list with any implied narrower rights (deduplicated). */
+export function expandRestrictedOperations(operations: readonly string[]): string[] {
+  const expanded = new Set<string>();
+  for (const operation of operations) {
+    expanded.add(operation);
+    if (Object.hasOwn(RESTRICTED_OPERATION_IMPLICATIONS, operation)) {
+      for (const implied of RESTRICTED_OPERATION_IMPLICATIONS[operation as ProductOperation] ??
+        []) {
+        expanded.add(implied);
+      }
+    }
+  }
+  return [...expanded];
+}
 
 /** Registered operations accepted in authored resource Policy; unknown rights fail closed. */
 export const ProductOperationSchema = z.enum(

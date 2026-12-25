@@ -37,7 +37,7 @@ export const WORKSPACE_MEMBER_OPERATIONS = [
   'tool.grant',
   'tool.use',
   'turn.run',
-  'vault.admin',
+  'vault.read',
   'vault.use',
   'workspace.configure',
   'workspace.leave',

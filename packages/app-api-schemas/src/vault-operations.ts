@@ -427,7 +427,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.withdraw',
     mutating: true,
   },
   'vault.grant-create': {
@@ -500,7 +500,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.withdraw',
     mutating: true,
   },
   'vault.reference-rebind': {
@@ -532,7 +532,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.read',
     mutating: false,
   },
   'vault.grant-list': {
@@ -546,7 +546,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.read',
     mutating: false,
   },
   'vault.injection-plan-list': {
@@ -567,7 +567,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
     ],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.read',
     mutating: false,
     insertionPoints: {
       crossings: ['admission', 'disclosure'],
@@ -596,7 +596,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
     ],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.read',
     mutating: false,
     insertionPoints: {
       crossings: ['admission', 'disclosure'],

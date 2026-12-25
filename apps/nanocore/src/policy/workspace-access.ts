@@ -1,4 +1,5 @@
 import {
+  expandRestrictedOperations,
   PRODUCT_OPERATION_ACCESS_RIGHTS,
   type ProductOperation,
   parseWorkspacePolicyDocument,
@@ -595,7 +596,7 @@ export function compilePolicyGraph(
             ? [
                 {
                   subject: workspacePolicyRecipient(statement)!,
-                  operations: statement.scope.actions,
+                  operations: expandRestrictedOperations(statement.scope.actions),
                 },
               ]
             : []
@@ -1001,6 +1002,9 @@ export function compilePolicyGraph(
         } else if (current.active && current.workspaceId) {
           if (current.membership)
             bind(member, WORKSPACE_MEMBER_OPERATIONS, 'assoc:workspace-active-member');
+          // A-IDN-21: Workspace ownership grants withdrawal of Workspace secrets and grants only.
+          if (current.membership === 'owner')
+            bind(member, ['vault.withdraw'], 'assoc:workspace-owner-withdraw');
           // #604: an administrator-authored Workspace allowance extends exactly this member.
           if (current.membership && primary.delegatedRefresh?.allows(facts.userId))
             bind(member, ['vault.delegate-refresh'], 'assoc:workspace-delegated-refresh');
@@ -1372,7 +1376,7 @@ export function compilePolicyGraph(
           id: statement.id,
           kind: selectedProcess ? 'process' : 'user',
           subject: selectedProcess ? processId! : user,
-          accessRights: statement.scope.actions.map(right),
+          accessRights: expandRestrictedOperations(statement.scope.actions).map(right),
           range: {
             type: 'disjunctive',
             include: statement.scope.resources.map(resourceAttribute),
@@ -1397,7 +1401,7 @@ export function compilePolicyGraph(
         id: `server-prohibit:${statement.id}`,
         kind: 'user',
         subject: user,
-        accessRights: statement.scope.actions.map(right),
+        accessRights: expandRestrictedOperations(statement.scope.actions).map(right),
         range: {
           type: 'disjunctive',
           include: statement.scope.resources.map(resourceAttribute),
