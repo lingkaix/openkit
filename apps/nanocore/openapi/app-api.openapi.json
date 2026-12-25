@@ -14435,7 +14435,7 @@
         "tags": [
           "action"
         ],
-        "summary": "Run one pinned read without side effects.",
+        "summary": "Reserved for pinned read-only Actions; this release has no read-only Action implementation.",
         "security": [
           {
             "bearerAuth": []
@@ -14456,7 +14456,7 @@
         },
         "responses": {
           "200": {
-            "description": "Run one pinned read without side effects.",
+            "description": "Reserved for pinned read-only Actions; this release has no read-only Action implementation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -194075,5 +194075,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:a4e0f2b46d22ceb487f554ef2cc8cb39789ec9e5c2ce2d5c08ffbf2f0a495395"
+  "x-openkit-source-digest": "sha256:42fcf0c57493e879178c7fdbfcd81d8a27e426537aea34fce0973e519f270087"
 }

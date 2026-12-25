@@ -13,14 +13,21 @@ import {
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   ArtifactMediaTypeSchema,
+  MAX_ARTIFACT_FILE_BYTES,
   MaterialIdSchema,
   RequestIdSchema,
   UserInputQuestionSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { SOURCE_PREVIEW_LIMITS, SOURCE_READ_LIMITS } from '../context/bounded-source-view.js';
 import { OperationError } from '../operation-error-core.js';
 import { formatToolInputError, modelToolInputSchema } from '../tool-input.js';
 import { OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
+
+const MAX_WORK_SOURCE_SEARCH_LIMIT = 20;
+
+const formatWholeNumber = (value: number): string =>
+  String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 
 /** Reserved built-in Worker MCP server supplied to every worker AgentSession. */
 
@@ -87,7 +94,7 @@ export const WorkSearchSourceArgsSchema = z
     path: z.string().min(1).max(4096),
     mode: z.enum(['lexical', 'exact', 'regex']).default('lexical'),
     query: z.string().min(1).max(4096),
-    limit: z.number().int().min(1).max(20).default(10),
+    limit: z.number().int().min(1).max(MAX_WORK_SOURCE_SEARCH_LIMIT).default(10),
   })
   .strip();
 
@@ -173,14 +180,12 @@ export const OPENKIT_WORK_TOOL_DEFINITIONS = [
   },
   {
     name: 'work.source.read',
-    description:
-      'Preview or read one selected source or Knowledge page from this Turn Context Package. Use its exact sourceFiles or knowledgeSelections packagePath as path. Current source access is checked for each call. A Knowledge page is read at the selected commit while that page still exists, is open, is not marked sensitive, and what it cites is still readable. A page that was deleted or closed since is refused. Preview is at most 2048 UTF-8 bytes or 50 lines; read is at most 51200 bytes or 2000 lines, also bounded by the complete result envelope. Continue with mode read and the returned cursor. EOF describes the named representation only; PDF coverage may be incomplete. No host path or unselected source is accepted.',
+    description: `Preview or read one selected source or Knowledge page from this Turn Context Package. Use its exact sourceFiles or knowledgeSelections packagePath as path. Current source access is checked for each call. A Knowledge page is read at the selected commit while that page still exists, is open, is not marked sensitive, and what it cites is still readable. A page that was deleted or closed since is refused. Preview is at most ${SOURCE_PREVIEW_LIMITS.bytes} UTF-8 bytes or ${SOURCE_PREVIEW_LIMITS.lines} lines; read is at most ${SOURCE_READ_LIMITS.bytes} bytes or ${SOURCE_READ_LIMITS.lines} lines, also bounded by the complete result envelope. Continue with mode read and the returned cursor. EOF describes the named representation only; PDF coverage may be incomplete. No host path or unselected source is accepted.`,
     inputSchema: modelToolInputSchema(WorkReadSourceArgsSchema),
   },
   {
     name: 'work.source.search',
-    description:
-      'Search the text layer of one PDF selected by its exact source inventory packagePath. Use lexical, exact or line-bounded regex mode. At most 20 bounded snippets return original identity, representation digest, processor and page coordinates. Partial text-layer coverage cannot prove absence in images or unprocessed pages. No unselected source or host path is accepted.',
+    description: `Search the text layer of one PDF selected by its exact source inventory packagePath. Use lexical, exact or line-bounded regex mode. At most ${MAX_WORK_SOURCE_SEARCH_LIMIT} bounded snippets return original identity, representation digest, processor and page coordinates. Partial text-layer coverage cannot prove absence in images or unprocessed pages. No unselected source or host path is accepted.`,
     inputSchema: modelToolInputSchema(WorkSearchSourceArgsSchema),
   },
   {
@@ -191,8 +196,7 @@ export const OPENKIT_WORK_TOOL_DEFINITIONS = [
   },
   {
     name: 'work.artifact.submit',
-    description:
-      'Submit one finished file from an eligible output root. Before writing, choose one of the exact eligible roots appended to this Tool description and write the file inside it. Finish writing first. Success returns the durable Artifact id; correction or a new file version uses a new requestId. Any file media type and exact binary bytes are admitted up to 1,000,000,000 bytes per file. Material proposals separately require their supported UTF-8 text format.',
+    description: `Submit one finished file from an eligible output root. Before writing, choose one of the exact eligible roots appended to this Tool description and write the file inside it. Finish writing first. Success returns the durable Artifact id; correction or a new file version uses a new requestId. Any file media type and exact binary bytes are admitted up to ${formatWholeNumber(MAX_ARTIFACT_FILE_BYTES)} bytes per file. Material proposals separately require their supported UTF-8 text format.`,
     inputSchema: modelToolInputSchema(WorkSubmitArtifactArgsSchema),
   },
 ] as const;

@@ -108,7 +108,7 @@ export function createArtifactOperations(
       if (facts.byteLength > INLINE_ARTIFACT_MAX_BYTES)
         throw new OperationError(
           'file_too_large',
-          'This file does not fit into an answer. Download it in the Web App.',
+          'This file does not fit into an answer. Download it in the Web App or with artifact.download.',
           413
         );
       const parts: Buffer[] = [];

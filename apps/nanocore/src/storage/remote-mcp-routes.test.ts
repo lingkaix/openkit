@@ -38,6 +38,7 @@ import {
 import { contentDigest, page } from '../test-support/workspace-content.js';
 import { importSkill, skillOperator } from '../test-support/workspace-skills.js';
 import { coreDbPath } from './fs-layout.js';
+import { APPROVED_STORAGE_REFUSALS } from './storage-refusals.js';
 
 /*
  * A person connects an agent of their own to `/mcp` with a Token. Every case runs a real Core and the
@@ -175,29 +176,54 @@ describe('an outside agent of a person', () => {
     }
   });
 
-  it('reads in the guide only operations that it can use, by the Tool that the guide names', async () => {
-    const agent = await connect(shared, (await issue(shared, own())).token);
+  it('reads in the guide only operations that it can use, by the Tool that the guide names (catches MG1)', async () => {
+    // Fault caught: MG1 — openkit_guide referencing a typoed, hyphen-family, unwired, or
+    // wrong-wire-name operation, an unserved /api/... path, or a multi-underscore Tool that the
+    // /mcp server does not offer.
+    const { token } = await issue(shared, own());
+    const agent = await connect(shared, token);
     const guide = (await agent.use('openkit_guide')).texts[0]!;
     const { tools } = await agent.client.listTools();
     const native = new Set(tools.map(({ name }) => name));
-    const families = new Set(Object.keys(definitions).map((id) => id.split('.')[0]));
-    const named = [...guide.matchAll(/\b([a-z]+)\.[a-z]+(?:[.-][a-z]+)*/g)]
-      .filter(([, family]) => families.has(family!))
-      .map(([id]) => id);
+    const nonOperationDotted = new Set(['SKILL.md', 'openapi.json']);
+    const named = [
+      ...guide.matchAll(/\b([A-Za-z][A-Za-z0-9-]*)\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\b/g),
+    ]
+      .map(([id]) => id)
+      .filter((id) => !nonOperationDotted.has(id));
     expect(named).toEqual(
       expect.arrayContaining(['conversation.submit', 'goal.create', 'goal.read', 'goal.cancel'])
     );
     expect(guide).toMatch(/person does .* in OpenKit/);
     expect(guide).toMatch(/accepts your bearer Token/);
     expect(guide).toContain('/api/openapi.json');
-    for (const id of named) {
+    for (const id of new Set(named)) {
       expect(definitions[id], id).toBeDefined();
       expect(operationMcpEligible(definitions[id]!), id).toBe(true);
       expect(native.has(operationToolName(id)), id).toBe(false);
+      // Proves the operation is wired and visible to this caller on the real /mcp seam.
+      const described = await agent.use('openkit_describe', { operation: id });
+      expect(described.refused, `${id} must be describable over /mcp`).toBe(false);
     }
-    for (const [name] of guide.matchAll(/\b[a-z]+_[a-z-]+\b/g))
-      if (!['approval_required', 'recovery_required'].includes(name))
-        expect([...native]).toContain(name);
+    const knownErrorCodes = new Set([
+      ...Object.keys(APPROVED_STORAGE_REFUSALS),
+      'approval_required',
+    ]);
+    for (const [name] of guide.matchAll(/\b[a-z][a-z-]*(?:_[a-z][a-z-]*)+\b/g)) {
+      if (knownErrorCodes.has(name)) continue;
+      expect(
+        [...native],
+        `${name} is neither a known error code nor an offered /mcp Tool`
+      ).toContain(name);
+    }
+    for (const [route] of guide.matchAll(/\/api\/[A-Za-z0-9/_-]+(?:\.[A-Za-z0-9_-]+)*/g)) {
+      const reply = await shared.request(
+        route,
+        { method: 'GET' },
+        { authorization: `Bearer ${token}` }
+      );
+      expect(reply.status, `route ${route} named in openkit_guide must be served`).toBe(200);
+    }
   });
 
   it('works on a Goal as the guide says, and leaves its decisions to the person', async () => {

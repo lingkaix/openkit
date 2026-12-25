@@ -1,3 +1,7 @@
+import { INLINE_ARTIFACT_MAX_BYTES } from '@openkit/app-api-schemas';
+
+const INLINE_ARTIFACT_MAX_MIB = INLINE_ARTIFACT_MAX_BYTES / (1024 * 1024);
+
 /** The first words that a client shows its agent when it connects. */
 export const REMOTE_MCP_INSTRUCTIONS = 'Search OpenKit Skills before acting.';
 
@@ -30,7 +34,7 @@ Find the Thread with thread_list or app.search, then read it with thread_read an
 Do not start a Task for work that you did yourself. Leave a record of it that another member can read and check:
 
 - A message says what you did and where the result is. Open a Thread with thread.create and visibility "workspace", or use the one that the work belongs to, and send the text with thread.message-append through openkit_call. No Agent reads it as an order and nobody answers it. A Thread where work runs does not take a message; wait for the end of that Turn.
-- A file of up to 1 MiB goes into the Workspace with artifact.import-inline: its bytes as base64, its exact byteLength and its contentDigest ("sha256:" and the SHA-256 in hex). Read it back with artifact.file-read and compare the digest.
+- A file of up to ${INLINE_ARTIFACT_MAX_MIB} MiB goes into the Workspace with artifact.import-inline: its bytes as base64, its exact byteLength and its contentDigest ("sha256:" and the SHA-256 in hex). Read it back with artifact.file-read and compare the digest.
 - A text that people go on editing is a Material. Create it with material_create, then save its text with material.revision-save through openkit_call. Read the revision back with material.revision-read and compare it. A Material without a revision holds nothing yet.
 - A fact for the Knowledge of a Workspace goes to knowledge.tell, with its source. Ask with knowledge.ask.
 

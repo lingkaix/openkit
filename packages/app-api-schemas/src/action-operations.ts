@@ -76,7 +76,8 @@ export const ACTION_OPERATION_DEFINITIONS = {
   'action.read': {
     ...read,
     policyOperation: 'action.read',
-    description: 'Run one pinned read without side effects.',
+    description:
+      'Reserved for pinned read-only Actions; this release has no read-only Action implementation.',
     inputSchema: invocation,
     outputSchema: z.strictObject({ result: z.json() }),
   },
