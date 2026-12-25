@@ -53,8 +53,8 @@ async function typeErrors(directory) {
     signal ??
     output.match(/^error TS\d+: .*$/m)?.[0] ??
     errors.find(({ file }) => file.endsWith('.json'))?.message ??
-    // A finished compile exits with 1 when it found errors, and with 0 when it found none.
-    (status === (errors.length > 0 ? 1 : 0) ? null : `exit ${status} with ${errors.length} errors`);
+    // A finished TypeScript 7.1+ --noEmit compile exits with 2 when it found errors, and 0 when it found none.
+    (status === (errors.length > 0 ? 2 : 0) ? null : `exit ${status} with ${errors.length} errors`);
   if (broken) throw new Error(`${directory}: the compile did not complete: ${broken}`);
   // Errors in the files of another package belong to that package.
   return errors.filter(({ file }) => file.startsWith(cwd + sep));

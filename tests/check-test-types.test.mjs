@@ -75,7 +75,7 @@ test('a compile that checks nothing fails, whatever is known', () => {
 test('a compiler that dies after its first errors fails, and lowers no count', () => {
   const known = { 'packages/one': { TS2304: 2 } };
   const line = "one.test.ts(1,25): error TS2304: Cannot find name 'missing'.";
-  for (const status of [0, 2, 137]) {
+  for (const status of [0, 1, 137]) {
     const compiler = `#!/bin/sh\necho "${line}"\nexit ${status}\n`;
     const result = check(unbound, known, { options: ['--update'], compiler });
     assert.equal(result.status, 1, `exit ${status}`);

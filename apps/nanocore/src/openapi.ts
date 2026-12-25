@@ -83,8 +83,10 @@ interface AppOpenApiDocument {
 
 const JSON_CONTENT_TYPE = 'application/json';
 const APP_API_VERSION = '0.1.0';
+/** Authenticated operations accept a bearer token or a session cookie. */
+const AUTHENTICATED_SECURITY: JsonValue[] = [{ bearerAuth: [] }, { sessionCookie: [] }];
 /** Deployment-admin operations accept a presented server-admin bearer or a derived-admin session cookie. */
-const DEPLOYMENT_ADMIN_SECURITY = [{ bearerAuth: [] }, { sessionCookie: [] }];
+const DEPLOYMENT_ADMIN_SECURITY: JsonValue[] = [{ bearerAuth: [] }, { sessionCookie: [] }];
 const WORKSPACE_ID_PARAMETER = {
   name: 'workspaceId',
   in: 'path',
@@ -133,7 +135,7 @@ function appJsonOperation<const OperationId extends string>(input: {
       : {}),
     tags: [input.tag],
     summary: input.summary,
-    security: input.security ?? [{ bearerAuth: [] }, { sessionCookie: [] }],
+    security: input.security ?? AUTHENTICATED_SECURITY,
     ...(input.parameters ? { parameters: input.parameters } : {}),
     ...(input.requestSchema
       ? {
@@ -365,7 +367,15 @@ function operationPaths() {
 function knowledgePackageOperation<
   const Id extends 'knowledge.package.export' | 'knowledge.package.import',
 >(id: Id) {
-  return {
+  const successContent: Record<string, JsonValue> =
+    id === 'knowledge.package.export'
+      ? { 'application/x-tar': { schema: { type: 'string', format: 'binary' } } }
+      : {
+          'application/json': {
+            schema: toJsonSchema(OPERATION_DEFINITIONS[id].outputSchema),
+          },
+        };
+  const operation: { operationId: Id; [key: string]: JsonValue } = {
     operationId: id,
     'x-openkit-stability': OPERATION_DEFINITIONS[id].stability,
     tags: ['knowledge'],
@@ -380,34 +390,26 @@ function knowledgePackageOperation<
       },
       ...(id === 'knowledge.package.import' ? [REQUEST_ID_HEADER] : []),
     ],
-    ...(id === 'knowledge.package.import'
-      ? {
-          requestBody: {
-            required: true,
-            content: {
-              'application/x-tar': { schema: { type: 'string', format: 'binary' } },
-            },
-          },
-        }
-      : {}),
-    responses: {
-      '200': {
-        description: 'Knowledge package transfer completed.',
-        content:
-          id === 'knowledge.package.export'
-            ? { 'application/x-tar': { schema: { type: 'string', format: 'binary' } } }
-            : {
-                'application/json': {
-                  schema: toJsonSchema(OPERATION_DEFINITIONS[id].outputSchema),
-                },
-              },
+  };
+  if (id === 'knowledge.package.import') {
+    operation.requestBody = {
+      required: true,
+      content: {
+        'application/x-tar': { schema: { type: 'string', format: 'binary' } },
       },
-      default: {
-        description: 'Protocol error envelope.',
-        content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
-      },
+    };
+  }
+  operation.responses = {
+    '200': {
+      description: 'Knowledge package transfer completed.',
+      content: successContent,
+    },
+    default: {
+      description: 'Protocol error envelope.',
+      content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
     },
   };
+  return operation;
 }
 
 /**
@@ -429,7 +431,7 @@ function appApiPaths() {
         operationId: 'artifact.version-file-commit',
         tags: ['artifact'],
         summary: OPERATION_DEFINITIONS['artifact.version-file-commit'].description,
-        security: [{ bearerAuth: [] }, { sessionCookie: [] }],
+        security: AUTHENTICATED_SECURITY,
         parameters: [
           {
             ...REQUEST_ID_HEADER,
@@ -480,7 +482,7 @@ function appApiPaths() {
         operationId: 'artifact.import',
         tags: ['artifact'],
         summary: OPERATION_DEFINITIONS['artifact.import'].description,
-        security: [{ bearerAuth: [] }, { sessionCookie: [] }],
+        security: AUTHENTICATED_SECURITY,
         parameters: [
           {
             ...REQUEST_ID_HEADER,
@@ -557,7 +559,7 @@ function appApiPaths() {
         operationId: 'artifact.download',
         tags: ['artifact'],
         summary: OPERATION_DEFINITIONS['artifact.download'].description,
-        security: [{ bearerAuth: [] }, { sessionCookie: [] }],
+        security: AUTHENTICATED_SECURITY,
         parameters: Object.entries(
           OPERATION_DEFINITIONS['artifact.download'].inputSchema.shape
         ).map(([name, schema]) => ({
@@ -588,7 +590,7 @@ function appApiPaths() {
         operationId: 'workspace.archive-download',
         tags: ['storage'],
         summary: OPERATION_DEFINITIONS['workspace.archive-download'].description,
-        security: [{ bearerAuth: [] }, { sessionCookie: [] }],
+        security: AUTHENTICATED_SECURITY,
         parameters: [WORKSPACE_ID_PARAMETER, WORKSPACE_EXPORT_ID_PARAMETER],
         responses: {
           '200': {
