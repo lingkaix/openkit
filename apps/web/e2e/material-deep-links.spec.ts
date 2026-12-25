@@ -4,8 +4,9 @@ import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js'
 
 let stack: IsolatedWebStack | null = null;
 
-test.afterEach(async () => {
-  await stack?.stop();
+test.afterEach(async ({ page }) => {
+  // A stop of Core cuts a call that a route still has open, and that fails the case.
+  await page.unrouteAll({ behavior: 'wait' }).finally(() => stack?.stop());
   stack = null;
 });
 

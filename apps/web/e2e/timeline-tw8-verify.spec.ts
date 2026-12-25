@@ -119,6 +119,7 @@ test('R2 an audit back-link brings its historical run into view and moves keyboa
       )
       .toBe(true);
   } finally {
-    await stack.stop();
+    // A stop of Core cuts a call that a route still has open, and that fails the case.
+    await page.unrouteAll({ behavior: 'wait' }).finally(() => stack.stop());
   }
 });

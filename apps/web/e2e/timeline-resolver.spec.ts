@@ -460,6 +460,7 @@ test('resolves an exact output, hides a private source, and toasts within the ca
 
     expect(runtimeErrors).toEqual([]);
   } finally {
-    await stack.stop();
+    // A stop of Core cuts a call that a route still has open, and that fails the case.
+    await page.unrouteAll({ behavior: 'wait' }).finally(() => stack.stop());
   }
 });

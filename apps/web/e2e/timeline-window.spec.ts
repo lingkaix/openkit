@@ -617,6 +617,7 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
       }
     }
   } finally {
-    await stack.stop();
+    // A stop of Core cuts a call that a route still has open, and that fails the case.
+    await page.unrouteAll({ behavior: 'wait' }).finally(() => stack.stop());
   }
 });
