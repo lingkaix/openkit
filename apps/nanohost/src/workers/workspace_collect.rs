@@ -61,6 +61,12 @@ const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_IGNORE_BYTES: usize = 1024 * 1024;
 const MAX_HEAD_BYTES: usize = 4096;
 const REF_PROTECTION: &str = "refs/openkit/protection";
+const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_MANIFEST_OID: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+
+fn is_empty_directory(pair: &SnapshotPair) -> bool {
+    pair.tree == EMPTY_TREE_OID && pair.manifest == EMPTY_MANIFEST_OID
+}
 
 /// Runs `workspace.collect` directly from immutable worker inputs and `RevocableView` provider secrets
 /// without `CollectPlan` or `ExecutionContext` (D2, D5, D8).
@@ -1155,11 +1161,54 @@ impl WorkspaceCollector {
         self.scan_with_ignore(false)
     }
 
+    /// Writes and syncs the two objects of the empty directory when a command names it after the store pruned them.
+    fn ensure_empty_pair(&mut self, pair: &SnapshotPair) -> Result<(), ScanFault> {
+        if !is_empty_directory(pair) {
+            return Ok(());
+        }
+        let objects = self.git.dir.join("objects");
+        let tree_dir = objects.join(&EMPTY_TREE_OID[..2]);
+        let tree_path = tree_dir.join(&EMPTY_TREE_OID[2..]);
+        let manifest_dir = objects.join(&EMPTY_MANIFEST_OID[..2]);
+        let manifest_path = manifest_dir.join(&EMPTY_MANIFEST_OID[2..]);
+        let mut wrote = false;
+        match fs::symlink_metadata(&tree_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if self.mktree(b"")? != EMPTY_TREE_OID {
+                    return Err(ScanFault::Failed);
+                }
+                sync_publication_file(&File::open(&tree_path)?, "object-file")?;
+                sync_publication_dir(&tree_dir, "object-directory")?;
+                wrote = true;
+            }
+            Err(_) => return Err(ScanFault::Failed),
+        }
+        match fs::symlink_metadata(&manifest_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if self.hash_bytes(b"")? != EMPTY_MANIFEST_OID {
+                    return Err(ScanFault::Failed);
+                }
+                sync_publication_file(&File::open(&manifest_path)?, "object-file")?;
+                sync_publication_dir(&manifest_dir, "object-directory")?;
+                wrote = true;
+            }
+            Err(_) => return Err(ScanFault::Failed),
+        }
+        if wrote {
+            fsync_dir(&objects)?;
+        }
+        Ok(())
+    }
+
     /// Core's verified pair is the retention selection. A missing accepted pair wins over every other snapshot fault.
     fn prepare(&mut self, command: &CollectCommand) -> Result<(), ScanFault> {
         self.cursor_tree.clear();
+        self.ensure_empty_pair(&command.accepted_base)?;
         self.verify_named(&command.accepted_base, true)?;
         if command.previous_head != command.accepted_base {
+            self.ensure_empty_pair(&command.previous_head)?;
             self.verify_named(&command.previous_head, false)?;
         }
         let pending = self
@@ -5137,6 +5186,128 @@ mod tests {
         );
         assert_eq!(collector.state.as_ref().unwrap().head, head);
         assert!(collector.state.as_ref().unwrap().unacknowledged.is_none());
+    }
+
+    /// A restored Workspace names the base of its backup after the Host pruned it; Core falls back to the empty directory.
+    #[test]
+    fn h1_files_are_collected_after_a_restore_named_an_earlier_base() {
+        let fixture = Fixture::new();
+        write_file(&fixture.worktree().join("a"), b"0\n", 0o644);
+        write_file(&fixture.worktree().join("kept"), b"KEEP\n", 0o644);
+        let mut collector = fixture.open();
+        let backup = collector.retain_worktree_as_base();
+
+        write_file(&fixture.worktree().join("a"), b"1\n", 0o644);
+        let accepted = candidate(&collector.collect(&command_for(&backup, &backup)))
+            .head
+            .clone();
+        write_file(&fixture.worktree().join("a"), b"2\n", 0o644);
+        let _ = candidate(&collector.collect(&command_for(&accepted, &accepted)));
+        assert!(!collector.object_exists(&backup.tree));
+
+        drop(collector);
+        let mut collector = fixture.open();
+        assert_outcome(
+            &collector.collect(&command_for(&backup, &backup)),
+            &format!(
+                r#"{{"requestId":"{}","outcome":"recovery_required","cause":"accepted_base_unknown"}}"#,
+                "ab".repeat(32)
+            ),
+        );
+
+        let empty = SnapshotPair {
+            tree: EMPTY_TREE_OID.to_string(),
+            manifest: EMPTY_MANIFEST_OID.to_string(),
+        };
+        drop(collector);
+        let mut collector = fixture.open();
+        let mut reset_cmd = command_for(&empty, &empty);
+        reset_cmd.request_id = "cd".repeat(32);
+        reset_cmd.collection_id = "collect.reset".into();
+        let delivery = collector.collect(&reset_cmd);
+        let answer = candidate(&delivery);
+        assert_eq!(answer.accepted_base, empty);
+        assert_eq!(answer.previous_head, empty);
+        let body = rendered(&delivery);
+        assert!(body.contains("+2\n"), "{body}");
+        assert!(body.contains("+KEEP\n"), "{body}");
+        let head = answer.head.clone();
+
+        drop(collector);
+        let mut collector = fixture.open();
+        assert!(collector.object_exists(&empty.manifest));
+        assert!(collector.object_exists(&head.tree));
+        assert_outcome(
+            &collector.collect(&command_for(&empty, &head)),
+            &format!(
+                r#"{{"requestId":"{}","outcome":"no_new_head","unstable":false}}"#,
+                "ab".repeat(32)
+            ),
+        );
+
+        drop(collector);
+        let mut collector = fixture.open();
+        write_file(&fixture.worktree().join("a"), b"3\n", 0o644);
+        let mut later_cmd = command_for(&head, &head);
+        later_cmd.request_id = "ef".repeat(32);
+        later_cmd.collection_id = "collect.later".into();
+        let later = collector.collect(&later_cmd);
+        let later_answer = candidate(&later);
+        assert_eq!(later_answer.accepted_base, head);
+        let later_body = rendered(&later);
+        assert!(later_body.contains("-2\n"), "{later_body}");
+        assert!(later_body.contains("+3\n"), "{later_body}");
+        assert!(!later_body.contains("KEEP"), "{later_body}");
+    }
+
+    #[test]
+    fn h1_empty_directory_base_handles_emptied_worktree_and_keeps_corrupt_objects_closed() {
+        let empty = SnapshotPair {
+            tree: EMPTY_TREE_OID.to_string(),
+            manifest: EMPTY_MANIFEST_OID.to_string(),
+        };
+        let fixture = Fixture::new();
+        write_file(&fixture.worktree().join("a"), b"1\n", 0o644);
+        let mut collector = fixture.open();
+        let _ = collector.retain_worktree_as_base();
+        fs::remove_file(fixture.worktree().join("a")).unwrap();
+
+        drop(collector);
+        let mut collector = fixture.open();
+        assert!(!collector.object_exists(&empty.manifest));
+        assert_outcome(
+            &collector.collect(&command_for(&empty, &empty)),
+            &format!(
+                r#"{{"requestId":"{}","outcome":"no_new_head","unstable":false}}"#,
+                "ab".repeat(32)
+            ),
+        );
+        assert_eq!(collector.state.as_ref().unwrap().accepted, empty);
+        assert_eq!(collector.state.as_ref().unwrap().head, empty);
+
+        drop(collector);
+        let mut collector = fixture.open();
+        write_file(&fixture.worktree().join("b"), b"NEW\n", 0o644);
+        let mut next = command_for(&empty, &empty);
+        next.request_id = "cd".repeat(32);
+        next.collection_id = "collect.after-empty".into();
+        let delivery = collector.collect(&next);
+        assert!(rendered(&delivery).contains("+NEW\n"));
+
+        // Corrupt on-disk empty manifest must still fail closed rather than be silently replaced.
+        let corrupt = Fixture::new();
+        fs::create_dir_all(corrupt.worktree()).unwrap();
+        let mut collector = corrupt.open();
+        let fanout = collector.git.dir.join("objects").join(&EMPTY_MANIFEST_OID[..2]);
+        fs::create_dir_all(&fanout).unwrap();
+        fs::write(fanout.join(&EMPTY_MANIFEST_OID[2..]), b"corrupt-object").unwrap();
+        assert_outcome(
+            &collector.collect(&command_for(&empty, &empty)),
+            &format!(
+                r#"{{"requestId":"{}","outcome":"recovery_required","cause":"accepted_base_unknown"}}"#,
+                "ab".repeat(32)
+            ),
+        );
     }
 
     #[test]
