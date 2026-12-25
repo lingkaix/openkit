@@ -9,7 +9,12 @@ import type { AttentionSource } from '../attention.js';
 import { authorizeWorkspace } from '../auth/operation-authorizer.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
-import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
+import {
+  type AssistantTurns,
+  assistantMessageItem,
+  isTurnRunning,
+  TURN_CONTINUES_EXPLANATION,
+} from '../internal-agents/assistant-turn.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -114,8 +119,17 @@ export function createConversationOperations(
     };
     // A repeat gets the first result, also when the same message would be refused by now.
     const required = () => requireTarget(targetsOf(workspaceId, context, place), request);
-    if (request.targetRef === KNOWLEDGE_MANAGER_TARGET_REF)
-      return roles.checkQuestion(message, required);
+    if (request.targetRef === KNOWLEDGE_MANAGER_TARGET_REF) {
+      const checked = await roles.checkQuestion(message, required);
+      return {
+        isRepeat: checked.isRepeat,
+        send: async (files) => {
+          const response = await checked.send(files);
+          if (response.outcome === 'accepted') context.observeSuccessStatus?.(202);
+          return response;
+        },
+      };
+    }
     if (isGoalCoordinator(request.targetRef)) {
       context.observeSuccessStatus?.(202);
       return roles.checkIntent(message, place.goal, required);
@@ -129,8 +143,9 @@ export function createConversationOperations(
       isRepeat,
       send: async (files) => {
         const response = answered(await reply(files), workspaceId, request.targetRef);
-        // The work that the Assistant proposes has not started.
-        if (response.outcome === 'clarification-needed') context.observeSuccessStatus?.(202);
+        // Work that is still running, or a proposal that awaits confirmation, has not ended.
+        if (response.outcome === 'accepted' || response.outcome === 'clarification-needed')
+          context.observeSuccessStatus?.(202);
         return response;
       },
     };
@@ -204,6 +219,21 @@ function requireTarget(
  * asks the person to confirm work, which has not started then.
  */
 function answered(turn: Turn, workspaceId: string, targetRef: string): SubmitConversationResponse {
+  if (isTurnRunning(turn)) {
+    return {
+      outcome: 'accepted',
+      explanation: TURN_CONTINUES_EXPLANATION,
+      turn,
+      item: assistantMessageItem(turn),
+      handoff: null,
+      originatingWorkspaceId: workspaceId,
+      originatingThreadId: turn.threadId,
+      receivingWorkspaceId: workspaceId,
+      receivingThreadId: turn.threadId,
+      targetRef,
+      logicalModelId: turn.internalExecution?.logicalModelId ?? null,
+    };
+  }
   const item = requireResult(turn);
   return {
     ...(item.type === 'user-input-request'

@@ -18799,6 +18799,16 @@
               }
             }
           },
+          "202": {
+            "description": "Submit a bounded private administration conversation Turn.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/administration.conversation-submit.output"
+                }
+              }
+            }
+          },
           "default": {
             "description": "Protocol error envelope.",
             "content": {
@@ -194065,5 +194075,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:8711d4dc8d2acb48249af4700ac2c5f3d7c064b1ce40a2252178ca3703a5a335"
+  "x-openkit-source-digest": "sha256:a4e0f2b46d22ceb487f554ef2cc8cb39789ec9e5c2ce2d5c08ffbf2f0a495395"
 }

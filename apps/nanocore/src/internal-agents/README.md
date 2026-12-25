@@ -28,6 +28,8 @@ This directory owns the deterministic Workflow Coordinator, Internal Role Execut
 
 ## What a person or an operator can rely on
 
+Core-answered conversation submissions (`assistant-turn.ts`) wait up to 50 seconds (`BOUNDED_TURN_WAIT_MS`, set below the MCP client SDK's 60-second `DEFAULT_REQUEST_TIMEOUT_MSEC` and common proxy limits) for a running Turn to finish before answering `202` with `outcome: 'accepted'` and the live running Turn. The Turn continues independently without the caller, and callers read its final result through `turn.read` or the Thread history reads.
+
 Knowledge Manager defaults to a 300-second run and editor deadline, with existing explicitly authored profile limits unchanged. Its own deadline retains `knowledge_manager_timeout` on the failed Turn; caller cancellation remains separate. The timeout adds no retry or alternate Provider path.
 
 Rolling context reports unavailable required source evidence as `internal_agent_context_source_unavailable`, separately from physical capacity. Internal diagnostics name only the fixed native check; Turn errors keep a safe summary. Empty retrieval traces keep current owner, audience, KB and identity admission and carry no selected-page byte dependency; their age grants no exception. Source failure stops the affected Provider dispatch. What became of the Knowledge behind earlier answers, and a record of it that is lost, is no failure: the model is told beside the message.

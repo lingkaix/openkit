@@ -26,7 +26,10 @@ import {
   type AssistantOutcome,
   type AssistantRun,
   type AssistantTurns,
+  assistantMessageItem,
   assistantResultItem,
+  isTurnRunning,
+  TURN_CONTINUES_EXPLANATION,
 } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import type { AgentMessage } from '../internal-agents/internal-agent-loop.js';
@@ -275,6 +278,21 @@ async function requireOwnThread(
 
 /** Builds the response from the stored Turn, so that a repeat gives the same one. */
 function response(turn: Turn, workspaceId: string): SubmitAdministrationConversationResponse {
+  if (isTurnRunning(turn)) {
+    return SubmitAdministrationConversationResponseSchema.parse({
+      outcome: 'accepted',
+      explanation: TURN_CONTINUES_EXPLANATION,
+      turn,
+      item: assistantMessageItem(turn),
+      handoff: null,
+      originatingWorkspaceId: workspaceId,
+      originatingThreadId: turn.threadId,
+      receivingWorkspaceId: workspaceId,
+      receivingThreadId: turn.threadId,
+      targetRef: TARGET_REF,
+      logicalModelId: turn.internalExecution?.logicalModelId ?? null,
+    });
+  }
   const item = assistantResultItem(turn);
   const answered = turn.status === 'completed';
   return SubmitAdministrationConversationResponseSchema.parse({

@@ -25,13 +25,15 @@ export function createAssistantModule(
         const { scope, caller, actorRef } = context;
         if (scope.kind !== 'workspace') throw new Error('Administration needs a Workspace.');
         // The connection of the caller does not limit the run, so its signal is not passed on.
-        return await administration({
+        const reply = await administration({
           request,
           history: workspaceHistory(services.dataRoot, scope.workspaceId, caller),
           actor: publicOperationActor(context),
           actorRef,
           authentication: context.authentication ?? null,
         });
+        if (reply.outcome === 'accepted') context.observeSuccessStatus?.(202);
+        return reply;
       },
     },
     recover: turns.recover,

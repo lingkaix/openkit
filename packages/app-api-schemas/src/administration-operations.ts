@@ -27,6 +27,7 @@ export const ADMINISTRATION_ENTRY_OPERATION_DEFINITIONS = {
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
+    successStatuses: [200, 202],
     description: 'Submit a bounded private administration conversation Turn.',
     inputSchema: SubmitAdministrationConversationRequestSchema,
     outputSchema: SubmitAdministrationConversationResponseSchema,

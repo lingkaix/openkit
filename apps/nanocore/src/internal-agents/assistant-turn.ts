@@ -14,6 +14,7 @@ import {
 } from '../runtime/conversation-turns.js';
 import {
   conversationAnswerId,
+  conversationMessageId,
   GOAL_COORDINATOR_AGENT_ID,
   KNOWLEDGE_MANAGER_AGENT_ID,
   SERVER_STOPPED,
@@ -83,6 +84,30 @@ export interface AssistantRole {
 interface Stop {
   readonly controller: AbortController;
   as: 'interrupted' | 'cancelled';
+}
+
+/**
+ * How long a submission waits for a running Core-answered Turn before acknowledging it with 202.
+ *
+ * Set below `@modelcontextprotocol/client`'s `DEFAULT_REQUEST_TIMEOUT_MSEC` (60 000 ms) and common
+ * 60-second proxy limits so callers receive the live Turn identity instead of a dropped connection.
+ */
+export const BOUNDED_TURN_WAIT_MS = 50_000;
+
+/** Text Core returns on a 202 Accepted response while a Core-answered Turn continues to run. */
+export const TURN_CONTINUES_EXPLANATION =
+  'The work continues. The answer, or the reason why there is none, will appear in this conversation.';
+
+/** Whether a Turn has not yet reached a terminal state. */
+export function isTurnRunning({ status }: TurnMetadata): boolean {
+  return status === 'pending' || status === 'running';
+}
+
+/** The initiating person's message Item stored when a Core-answered Turn was admitted. */
+export function assistantMessageItem(turn: Turn): Item {
+  const item = turn.items.find((candidate) => candidate.id === conversationMessageId(turn.id));
+  if (!item) throw new Error('An accepted Turn has the message that started it.');
+  return item;
 }
 
 /** The Item that ended an Assistant Turn. A question to the person comes before the answer beside it. */
@@ -294,10 +319,32 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
     return true;
   }
 
+  /**
+   * Waits up to `BOUNDED_TURN_WAIT_MS` for a Turn running in this process to end.
+   *
+   * Returns `true` when no run of this Turn remains in this process (it ended or was never running
+   * here), and `false` when it is still running after the wait. The run continues without the caller.
+   */
+  async function waitBounded(turnId: string): Promise<boolean> {
+    const live = runs.get(turnId);
+    if (!live) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const elapsed = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), BOUNDED_TURN_WAIT_MS);
+      timer.unref();
+    });
+    try {
+      return (await Promise.race([live.ended.then(() => 'ended' as const), elapsed])) === 'ended';
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   return {
     start,
     /**
-     * Accepts a message, waits for its answer, and returns the ended Turn as the person sees it.
+     * Accepts a message, waits up to `BOUNDED_TURN_WAIT_MS` for its answer, and returns the Turn as
+     * the person sees it — terminal when it finished in time, or still running when the wait elapsed.
      *
      * A repeat of the same request waits for the same Turn and never asks a model again.
      *
@@ -316,16 +363,26 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       stored?.();
       const turnId = conversationTurnId(message);
       // A failure to end the Turn shows in the stored Turn, which is read next.
-      await runs.get(turnId)?.ended;
-      const result = await getTurn(history, turnId);
-      if (!isEnded(result))
+      const settled = await waitBounded(turnId);
+      let result = await getTurn(history, turnId);
+      if (isTurnRunning(result)) {
+        if (!settled && runs.has(turnId)) return result;
+        // Re-read once if the run exited while `getTurn` was in flight, so a Turn that just ended
+        // is never mistaken for an orphaned one.
+        if (!settled) {
+          result = await getTurn(history, turnId);
+          if (!isTurnRunning(result)) return result;
+        }
         throw new OperationError(
           'recovery_required',
           'The Turn of this message did not end. Inspect it before a new request.',
           409
         );
+      }
       return result;
     },
+    /** Waits up to `BOUNDED_TURN_WAIT_MS` for a Turn running in this process to end. */
+    waitBounded,
     /** Waits for the end of a Turn that runs here. Returns at once for any other Turn. */
     ended: async (turnId: string): Promise<void> => runs.get(turnId)?.ended,
     /** Whether a Turn runs here and can be stopped. */
@@ -381,6 +438,6 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
   };
 }
 
-function isEnded({ status }: TurnMetadata): boolean {
-  return status !== 'pending' && status !== 'running';
+function isEnded(turn: TurnMetadata): boolean {
+  return !isTurnRunning(turn);
 }
