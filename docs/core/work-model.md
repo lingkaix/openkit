@@ -163,7 +163,7 @@ intent or objective
   -> continue, refine, retry, handoff, pause, block, accept, or close
 ```
 
-Agent Workflow keeps the `Workspace -> Thread -> Turn -> Item[]` backbone, which [Core Concepts](core-concepts.md#work-backbone) owns.
+Agent Workflow keeps the `Workspace -> Thread -> Turn -> Item[]` backbone, which is A-CON-5 in [Core Concepts](core-concepts.md#work-backbone).
 
 - Core MUST remain the source of truth for workflow mechanisms, the state of a workflow mode, gates, decisions, checkpoints, artifacts, evidence, and terminal workflow decisions. A Worker agent MUST NOT be treated as the canonical owner of workflow state because it executed a step. (`A-WRK-3`; tier 1; enforced by: review)
 
