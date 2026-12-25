@@ -43,11 +43,13 @@ Communication defines the capability plane used to carry calls.
 
 Agent supply declares requested capability categories and setup requirements.
 
-The gateway is the target implementation projection for agent capabilities that require mediation. A worker environment MUST advertise capability routes explicitly; an environment whose capability plane is disabled has no implicit capability access.
+The gateway is the target implementation projection for agent capabilities that require mediation.
+
+- A worker environment MUST advertise its capability routes explicitly. A disabled capability plane MUST expose no routes and MUST fail closed; access is never inferred from worker supply, network reachability, or control connectivity. (`A-MED-1`; tier 1; enforced by: review)
 
 The gateway owns routing, transformer pipeline selection, credential injection contract, gateway audit metadata, usage metering, rate-limit hooks, budget checks, and upstream error normalization for gateway-mediated calls.
 
-Gateway interception MUST use the common NanoCore mediation contract: providers may observe, advise, gate or transform, with Policy authority required for gate/transform and a final current Policy check before effects. Safe input/output version references and durable invocation evidence reuse existing owners; no provider gains credentials or runtime authority from installation. Unavailable timeout and circuit outcomes remain truthful rather than fabricated permission decisions.
+- Gateway interception MUST use the common mediation contract of this document. A provider of interception MUST NOT gain credentials or runtime authority from its installation. Versions of input and output and the evidence of an invocation stay with their existing owners. (`A-MED-2`; tier 1; enforced by: review)
 
 ## Operation
 
@@ -55,27 +57,40 @@ Built-in worker MCP Tools and internal-role Tools are derived from the one seman
 
 ## Enforcement Points
 
-A mediation point is an operation at a stage on a Core-controlled effect or content crossing. Core MUST hold proposed effects or crossing content until the required decision permits release. Its identity MUST be `<operation>@<stage>`. The stages are `propose`, `decide`, `commit`, and `completed`. Core MUST extend the existing operation registry to non-API operations rather than create a separate point registry.
+A mediation point is an operation at a stage on a Core-controlled effect or content crossing. The stages are `propose`, `decide`, `commit`, and `completed`.
 
-The access dimensions are subject, operation, and object. The subject follows [Policy Subject](policy.md#subject); the principal, actual actor and on-behalf-of identity MUST remain distinct roles and be truthfully attributed when an agent acts for a User. Core MUST NOT invent an identity when the presented credential identifies only the User. Stage, insertion mode, and participant with its acting authority complete the dimensions. Crossing type, effect class, sensitivity, and static risk are attributes, not substitutes for those dimensions. Advice may attach dynamic risk to one exact proposal; an assessment MUST NOT grant authority.
+- Core MUST hold a proposed effect or crossing content until the required decision permits its release. (`A-MED-3`; tier 1; enforced by: `apps/nanocore/src/contract/approved-tool-calls-run-once.test.ts` case "waits for the responsible person, and then runs once with exactly what the Worker asked for", review)
+- The identity of a mediation point MUST be `<operation>@<stage>`. Core MUST extend the existing operation registry to non-API operations and MUST NOT create a separate registry of points. (`A-MED-4`; tier 2; enforced by: review)
+
+The access dimensions are subject, operation, and object. The subject follows [Policy Subject](policy.md#subject). Stage, insertion mode, and participant with its acting authority complete the dimensions. Crossing type, effect class, sensitivity, and static risk are attributes, not substitutes for those dimensions. Advice may attach dynamic risk to one exact proposal. The truthful attribution of the principal, the actual actor and the on-behalf-of identity is A-POL-6 and A-POL-11 in [Policy](policy.md).
 
 The built-in crossing attributes are `admission`, `disclosure`, `dispatch`, `ingress`, `mutation`, `administration`, and `decision`. An interaction can cross several points. A tool dispatch, its returning result, and disclosure of that result require separate checks at their actual boundaries. Calls inside a wrapper retain their own dispatch checks.
 
-Gate and transform participation MUST have explicit Policy authority. Core MUST order pre-decision work as transform, advise, gate, then the mandatory final Policy Kernel evaluation. Transform retains original and replacement through their existing content owners. Advice supplies proposal attributes. Gate results combine with the mapped Kernel result under [Decision's closed precedence](policy.md#decision). A point with no bindings uses its existing permission check. The Kernel MUST remain pure and synchronous, with only low-level allow or deny results.
+Transform retains original and replacement through their existing content owners. Advice supplies proposal attributes. Gate results combine with the mapped Kernel result under [Decision's closed precedence](policy.md#decision). A point with no bindings uses its existing permission check. A gate participant can reach its model through a Gateway decision request category. That a model-based participant produces no authorization, and that an unresolved required gate releases nothing, is A-SEC-3 in [Security](security.md#invariants).
 
-A gate participant MAY reach its model through a Gateway decision request category. The result MUST only restrict the final Policy result; it MUST NOT create authority or satisfy a human decision. An unresolved required gate MUST block or escalate ([Security](security.md)).
+Only a final combined `allow` permits the commit stage. Commit obligations include the owner's write or send and Core-only credential injection. Completed-stage observation cannot grant or undo the effect; returned content enters its own ingress point.
 
-Only a final combined `allow` permits the commit stage. Commit obligations include the owner's write or send and Core-only credential injection. Injection MUST bind to the approved target, account, and action after the final allow. Participants MUST NOT receive secrets. Completed-stage observation cannot grant or undo the effect; returned content enters its own ingress point.
+Boot admission and centralized Workspace access resolution accept no participant bindings. Participant invocation and a participant's investigative calls use Kernel-only checks without bindings. These exclusions bound mediation depth to one level. The owning human's root decision is not itself mediated by participants.
 
-Each operation MUST declare permitted modes and provider kinds. Boot admission and centralized Workspace access resolution accept no participant bindings. Participant invocation and a participant's investigative calls use Kernel-only checks without bindings. These exclusions bound mediation depth to one level. The owning human's root decision is not itself mediated by participants.
+- Participation as a gate or as a transform MUST have explicit Policy authority. Core MUST order the work before a decision as transform, advise, gate, and then the mandatory final evaluation by the Policy Kernel. (`A-MED-5`; tier 1; enforced by: review)
+- The Policy Kernel MUST remain pure and synchronous, and its low-level results MUST be only allow or deny. (`A-MED-6`; tier 2; enforced by: review)
+- The result of a gate participant MUST only restrict the final Policy result. It MUST NOT create authority or satisfy a human decision. (`A-MED-7`; tier 1; enforced by: review)
+- Credential injection MUST bind to the approved target, account, and action after the final allow. Participants MUST NOT receive secrets. (`A-MED-8`; tier 1; enforced by: `apps/nanocore/src/contract/tool-servers-serve-only-their-workers.test.ts` case "gets its secret with the call, and the Worker never gets it", review)
+- Each operation MUST declare the participation modes and the provider kinds that it permits. (`A-MED-9`; tier 2; enforced by: review)
 
 Participant bindings are Policy statements administered under [Policy Statements And Administration](policy.md#policy-statements-and-administration), with lifetimes governed by [Delegated Goal Domain And Statement Lifetime](policy.md#delegated-goal-domain-and-statement-lifetime).
 
-Timeout, malformed result, unavailability, and an open participant circuit MUST remain explicit failures. The binding selects human escalation by default, continuation only for non-decisive work, or error. Continuation contributes neutral `not_applicable`; it MUST NOT manufacture allow or deny. Retries MUST stay within one bounded deadline. An unresolved required gate MUST NOT release the effect.
+The binding selects human escalation by default, continuation only for non-decisive work, or error. Continuation contributes neutral `not_applicable`.
+
+- A timeout, a malformed result, unavailability, and an open participant circuit MUST remain explicit failures. Continuation MUST NOT manufacture allow or deny. Retries MUST stay within one bounded deadline. (`A-MED-10`; tier 1; enforced by: review)
 
 ### Mediation Acceptance
 
-An unauthorized transform, participant disclosure, Policy widening, or credential injection MUST be refused before release. Changed proposals, revisions, or participant bindings MUST invalidate prior assessments and approvals. Immutable historical decisions remain evidence, not current grants. Observe and advise MUST never become authorizing results. Deferred post-success Policy reactions do not authorize a present effect.
+Immutable historical decisions remain evidence, not current grants. Deferred post-success Policy reactions do not authorize a present effect.
+
+- An unauthorized transform, participant disclosure, Policy widening, or credential injection MUST be refused before release. (`A-MED-11`; tier 1; enforced by: review)
+- A changed proposal, revision, or participant binding MUST invalidate earlier assessments and approvals. (`A-MED-12`; tier 1; enforced by: `apps/nanocore/src/runtime/team-tools.contract.test.ts` case "holds a Tool whose definition changed until an administrator accepts exactly that definition", review)
+- The results of observing and advising MUST NOT become authorization. (`A-MED-13`; tier 1; enforced by: review)
 
 The same policy decision may be enforced at multiple layers. Sandbox enforcement is still valuable even when permission policy already denies an action. Inside its Sandbox a worker has full permission; approval and audit apply to Gateway-mediated interaction with external systems at the Sandbox boundary and the Gateway, not to in-Sandbox tools or configuration, and native runtime permission prompts are not part of the permission model. Storage and network containment still apply at the Sandbox boundary. External routing follows [Sandbox](sandbox.md). [Routing](#routing) below owns the managed-supply route and REST exception; each crossing still requires its current Policy decision. Admission of that class does not exempt an action from policy-required approval or audit.
 
@@ -95,20 +110,10 @@ Mediation responsibilities may include:
 - forward audit metadata
 - surface upstream failures as standard errors
 
-Mediation non-responsibilities:
+A capability mediation responsibility is not a worker-control owner and not a worker agent. The two are separate also when one transport or process carries both. [Communication](communication.md#capability-mediation-boundary) owns the transport binding of this boundary.
 
-- choosing models
-- deciding provider fallback
-- owning rate limits
-- deciding which tools are visible
-- deciding which capabilities exist or remain available
-- persisting sensitive responses
-- owning product, workflow, or approval state
-- deciding permission policy
-- owning credentials, metering, or usage attribution
-- implementing business logic
-
-A capability mediation responsibility is not a worker-control owner and not a worker agent. The same outer transport binding or process MAY also carry a separately authenticated worker-control plane, but the capability mediation responsibility MUST NOT inspect, authorize, synthesize, retry, or reinterpret worker-control messages. Co-location and shared carriage MUST NOT change which participant owns a decision. [Communication](communication.md#capability-mediation-boundary) owns the transport binding of this boundary.
+- A capability mediation component MUST NOT choose models; decide provider fallback; own rate limits; decide which tools are visible or which capabilities exist or remain available; persist sensitive responses; own product, workflow, or approval state; decide permission policy; own credentials, metering, or usage attribution; or implement business logic. (`A-MED-14`; tier 1; enforced by: review)
+- A capability mediation component MUST NOT own, inspect, authorize, synthesize, retry, or reinterpret worker-control traffic. The same outer transport or process MAY carry a separately authenticated control plane, and this MUST NOT change which participant owns a decision. (`A-MED-15`; tier 1; enforced by: review)
 
 ## Capability Call
 
@@ -128,17 +133,17 @@ interrupted
 unknown
 ```
 
-An implementation MAY use private non-terminal state while a call is active, but every completed call MUST project exactly one of these terminal statuses.
+- Every completed call MUST project exactly one of these terminal statuses. An implementation MAY use private non-terminal state while a call is active. (`A-MED-16`; tier 1; enforced by: `apps/nanocore/src/storage/usage-ledger.contract.test.ts` case "refuses conflicting attribution replays and enforces terminal finish CAS and restart recovery", review)
 
-`interrupted` means execution is known to have stopped without a complete capability result. It does not prove whether an external effect happened. `unknown` means that, after a crash or loss of proof, the external effect result itself cannot be established. An `unknown` call MUST NOT be replayed automatically; only external inspection or reconciliation may establish what happened, and any later attempt is a fresh authorized request. Neither status may be collapsed into successful completion or used to settle an uncertain external effect.
+`interrupted` means execution is known to have stopped without a complete capability result. It does not prove whether an external effect happened. `unknown` means that, after a crash or loss of proof, the external effect result itself cannot be established. Only external inspection or reconciliation may establish what happened, and any later attempt is a fresh authorized request.
+
+- An `unknown` call MUST NOT be replayed automatically. Neither `interrupted` nor `unknown` MAY be turned into successful completion or used to settle an uncertain external effect. (`A-MED-17`; tier 1; enforced by: `apps/nanocore/src/contract/approved-tool-calls-run-once.test.ts` case "is never sent again when the process ends while the tool server works on it", `apps/nanocore/src/runtime/team-tools.contract.test.ts` case "A-FLT-60: a repeat of a call whose end is unknown does not reach the server again", review)
 
 ## Relationship To Items
 
 Capability call records are not a substitute for the item log.
 
-Product-visible capability calls MUST produce or be referenced by item-backed events, usually through a `tool-call`, `command-execution`, `artifact-event`, `knowledge-injection`, or status item.
-
-Infrastructure capability calls MAY be recorded only as capability call, usage, and audit records.
+- A product-visible capability call MUST produce item-backed events or be referenced by them, usually through a `tool-call`, `command-execution`, `artifact-event`, `knowledge-injection`, or status item. An infrastructure call MAY be recorded only as capability call, usage, and audit records. (`A-MED-18`; tier 2; enforced by: `apps/nanocore/src/runtime/team-tools.contract.test.ts` case "shows each call of the server once in the Thread, with how it ended", review)
 
 This rule keeps user-visible history in the item log while allowing high-volume infrastructure calls to remain out of the conversation transcript.
 
@@ -148,7 +153,7 @@ The gateway provides stable local or protocol-level endpoints for LLM, MCP, tool
 
 The MCP Gateway contacts catalog servers over Streamable HTTP only. It never starts a stdio child, including for administrator discovery or a previously prepared call. Retained grants and history confer no authority to redirect a binding to a replacement endpoint.
 
-Capability projection is independent from worker control. A direct worker-control connection MUST NOT imply that any capability route exists, and a capability gateway MUST NOT become a control relay.
+Capability projection is independent from worker control.
 
 ## Routing
 
@@ -164,9 +169,14 @@ NanoCore-managed supply and the upward interface remain Gateway-mediated; separa
 
 `Model Route` is the ordered list of route members that can serve one Logical Model. Each member names exactly one Provider Profile and one provider-native model.
 
-The Gateway owns member selection, retry, and failover for a Logical Model. The capability mediation component in a worker environment does not own them. A Provider, an adapter, a runtime, or a worker MUST NOT add a second fallback path for NanoCore-managed inference. Where a route enables failover, the Gateway MAY move to another eligible member only before it releases output of the attempt to the caller ([Fault Tolerance](fault-tolerance.md#rules-by-fault-source)). The Logical Model and its contract stay fixed for the owning internal-role run or worker Turn. A different member MUST satisfy that fixed contract.
+The Gateway owns member selection, retry, and failover for a Logical Model. The capability mediation component in a worker environment does not own them. The Logical Model and its contract stay fixed for the owning internal-role run or worker Turn.
 
-Member availability is a current projection. Core computes it again for discovery, for each call, and after restart. A member whose supply is absent is unavailable. That state is not a configuration error, and it does not rewrite the route. A Logical Model with no available member stays a valid reference, and a request for it fails with a typed unavailable result. Core MUST NOT select a different Logical Model in its place.
+- The Gateway MUST be the only owner of member selection, retry, and failover for a Logical Model. A Provider, an adapter, a runtime, or a worker MUST NOT add a second fallback path for inference that Core manages. (`A-MED-19`; tier 2; enforced by: review)
+- Where a route enables failover, the Gateway MAY move to another eligible member only before it releases output of the attempt to the caller ([Fault Tolerance](fault-tolerance.md#rules-by-fault-source)). The other member MUST satisfy the same fixed contract. (`A-MED-20`; tier 1; enforced by: `apps/nanocore/src/llm/gateway-execution.test.ts` cases "does not repeat an already committed attempt" and "does not retry or fail over an uncertain transport loss, preserving its kind", review)
+
+Member availability is a current projection. Core computes it again for discovery, for each call, and after restart. A member whose supply is absent is unavailable. That state is not a configuration error, and it does not rewrite the route. A Logical Model with no available member stays a valid reference, and a request for it fails with a typed unavailable result.
+
+- Core MUST NOT replace an unavailable Logical Model with a different one. (`A-MED-21`; tier 1; enforced by: review)
 
 The `CapabilityCall` of the logical invocation retains the route lineage: each member that was unavailable at selection and each attempt. Product discovery shows the Logical Model only. Provider Profile, provider-native model, account, and member identity stay out of product discovery.
 
@@ -174,31 +184,42 @@ The `CapabilityCall` of the logical invocation retains the route lineage: each m
 
 Every internal-role Tool has one governed canonical semantic ID and the same mechanically derived model name wherever it is supplied. The operation-identity owner defines grammar, projection, length and collision checks. A Tool that projects an operation uses that operation's actual ID. Internal roles expose capabilities for their accepted product responsibilities; they do not acquire a general Worker harness by importing an installed MCP server's Tool catalog.
 
-The following canonical verbs have these meanings; this is not an exhaustive list of accepted operation IDs: `search` returns bounded candidates; `read` resolves one exact target or source; `create` creates a schema-defined resource; `update` changes an exact resource under its owner's preconditions; `delete` requests the owner's explicitly defined removal or retirement; `start` requests an explicit mode handoff; `propose` submits a candidate for authoritative acceptance; `dispatch` requests execution admission; `respond` answers one exact owned request; `cancel` requests termination through the owning control contract; `request` creates an owned attention request; and `report` submits a state claim to its owner. Broad verbs such as `manage`, `execute`, `act`, `mutate`, and `send_message` MUST NOT conceal target, effect, delivery, or authority. A transaction operation may use `dispatch` only for a closed owner-defined typed transaction, never arbitrary commands or executable code.
+The following canonical verbs have these meanings; this is not an exhaustive list of accepted operation IDs: `search` returns bounded candidates; `read` resolves one exact target or source; `create` creates a schema-defined resource; `update` changes an exact resource under its owner's preconditions; `delete` requests the owner's explicitly defined removal or retirement; `start` requests an explicit mode handoff; `propose` submits a candidate for authoritative acceptance; `dispatch` requests execution admission; `respond` answers one exact owned request; `cancel` requests termination through the owning control contract; `request` creates an owned attention request; and `report` submits a state claim to its owner. A transaction operation may use `dispatch` only for a closed owner-defined typed transaction, never arbitrary commands or executable code.
 
-Internal capability implementations MUST preserve the admitted Core contract for schema, effect, scope, and required confirmation. Implementation selection MUST NOT widen internal-role eligibility.
+- Broad verbs such as `manage`, `execute`, `act`, `mutate`, and `send_message` MUST NOT conceal target, effect, delivery, or authority. (`A-MED-22`; tier 1; enforced by: review)
+- An internal capability implementation MUST preserve the admitted Core contract for schema, effect, scope, and required confirmation. The selection of an implementation MUST NOT widen the eligibility of an internal role. (`A-MED-23`; tier 1; enforced by: review)
 
 A namespace is an organizational and semantic boundary, not a capability hierarchy. Admission of one exact ID grants neither sibling IDs, a wildcard prefix, other resources in the domain, nor authority over any concrete target.
 
-One canonical Tool ID MUST retain one semantic contract wherever it is reused. An incompatible target, output, authority, or effect requires a different resource or verb path; schema and implementation revisions remain separate evidence and MUST NOT be encoded as version suffixes in the ID.
+- One canonical Tool ID MUST keep one semantic contract wherever it is reused. An incompatible target, output, authority, or effect requires a different resource or verb path. Revisions of the schema and of the implementation are separate evidence and MUST NOT be encoded as version suffixes in the ID. (`A-MED-24`; tier 2; enforced by: review)
+- Tool projection MUST preserve the canonical semantic identity and the exact implementation evidence. A provider-facing name MUST NOT grant identity or authority. (`A-MED-25`; tier 1; enforced by: review)
 
-Tool projection MUST preserve canonical semantic identity and exact implementation evidence. Provider-facing names grant no identity or authority.
+Trusted server code binds every internal-role Tool to the authenticated actor and exact role, scope, audience, budget, confirmation, credential, and delegation context required by existing owners.
 
-Trusted server code binds every internal-role Tool to the authenticated actor and exact role, scope, audience, budget, confirmation, credential, and delegation context required by existing owners. The model may provide only schema-admitted operation arguments and MUST NOT supply or widen those bound authority facts.
+- The model MAY provide only operation arguments that the schema admits. It MUST NOT supply or widen the bound authority facts. (`A-MED-26`; tier 1; enforced by: `apps/nanocore/src/internal-agents/assistant-tools.test.ts` case "refuses a Workspace that the model names itself", review)
+- Every concrete call MUST be authorized again against current Core state by its command or resource owner. (`A-MED-27`; tier 1; enforced by: `apps/nanocore/src/contract/approved-tool-calls-run-once.test.ts` cases "does not run when an administrator prohibited the Tool before the decision" and "does not run when the person of the Worker left the Workspace before the decision", `apps/nanocore/src/contract/tool-servers-serve-only-their-workers.test.ts` case "serves no Worker of a person whom Policy takes it away from, and still serves the others", review)
 
-Every concrete call MUST be reauthorized against current Core state by its command or resource owner. Tool presence means permission for the model to request an operation, not proof that the request is authorized, within budget, current, audience-safe, successfully applied, or settled.
+Tool presence means permission for the model to request an operation, not proof that the request is authorized, within budget, current, audience-safe, successfully applied, or settled.
 
-Read Tools MUST return only audience-safe observations with required provenance and freshness. Consequential Tools MUST invoke the exact command or reviewed MCP adapter admitted by their Core capability owner and return that owner's authoritative outcome, including unknown external effects where applicable. After generation, the final publisher MUST recheck the exact destination and audience as defense in depth before durable or shared publication.
+- A read Tool MUST return only observations that are safe for the audience, with the required provenance and freshness. (`A-MED-28`; tier 1; enforced by: review)
+- A consequential Tool MUST invoke the exact command or reviewed MCP adapter that its Core capability owner admitted, and it MUST return that owner's authoritative outcome, also when an external effect is unknown. (`A-MED-29`; tier 1; enforced by: review)
+
+The check of the destination immediately before publication is A-POL-117 in [Policy](policy.md).
 
 The complete visible Tool set is selected in deterministic order from the server-resolved entry path and its authored resource selection, never by inspecting the current message. Every operation follows the owning entry's fixed Core order, regardless of whether its implementation is local or MCP-backed. Membership and order remain fixed while the run is active, and a different entry path carries its own fixed exact set. Workspace-selected resources do not become user-specific Tool membership; current actor checks remain at each call.
 
-Absence is reserved for unreachability, not rarity. A Tool MAY remain present when its worst case is contained by read-only, proposal-only, or approval-gated execution; when current state refuses a present Tool, the owning Core contract returns a typed bounded reason as the Tool result so the model can explain the boundary and an admitted remedy.
+Absence is reserved for unreachability, not rarity. When current state refuses a present Tool, the owning Core contract returns a typed bounded reason as the Tool result so the model can explain the boundary and an admitted remedy.
 
-A request for a Tool belonging to another entry path MUST produce a proposal for a new Thread on that path rather than a false capability refusal or silent admission. Approval and Thread creation remain with their existing owners; this rule only fixes capability routing.
+- A Tool MAY remain present when its worst case is contained by read-only, proposal-only, or approval-gated execution. (`A-MED-30`; tier 2; enforced by: review)
+- A request for a Tool of another entry path MUST produce a proposal for a new Thread on that path. It MUST NOT produce a false refusal or a silent admission. (`A-MED-31`; tier 1; enforced by: review)
+
+Approval and Thread creation remain with their existing owners; this rule only fixes capability routing.
 
 Tool admission is created when trusted entry-path resolution selects the exact ordered set, remains immutable during the active run, and terminates with that run. Only a new bounded run resolves current admission again; a later provider round trip in the same run cannot change membership. Restart reconstructs the set from the current entry path and authority owners; there is no durable Tool-set snapshot or authorization cache.
 
-Missing factories and alias collisions fail closed before provider projection. Stale, denied, conflicted, unavailable, unknown, or recovery-required calls return the owning typed result when safe, and dependency failure MUST NOT widen admission, expose restricted-resource existence, or infer success.
+Missing factories and alias collisions fail closed before provider projection. Stale, denied, conflicted, unavailable, unknown, or recovery-required calls return the owning typed result when safe.
+
+- The failure of a dependency MUST NOT widen admission, expose the existence of a restricted resource, or infer success. (`A-MED-32`; tier 1; enforced by: review)
 
 The capability boundary explicitly rejects wildcard grants, namespace-derived authority, model or user Tool registration, a broad permanent model-visible catalog, opaque universal environment Tools, per-message Tool selection, decode-time masking or provider Tool-choice controls as permission boundaries, provider aliases as authority, Tool presence as authorization, raw internal failures in model context, and durable Tool-set authority.
 
@@ -212,13 +233,21 @@ Transformer decisions should be auditable without leaking secret values or sensi
 
 The gateway is the enforcement point for capability rate limits, usage budgets, provider quotas and cost controls. Where such a control does not exist, the contract of its owner says so.
 
-`Budget` is an authored limit on measured consumption inside one attributable scope, such as one capability route or one Turn. A Budget names its scope, its unit, and its limit. It uses the units and the attribution that [Evidence](evidence.md#usage-and-metering) owns. Core MUST NOT evaluate a Budget in one unit against a measurement in another unit.
+`Budget` is an authored limit on measured consumption inside one attributable scope, such as one capability route or one Turn. A Budget names its scope, its unit, and its limit. It uses the units and the attribution that [Evidence](evidence.md#usage-and-metering) owns.
 
-Core is the only authority for a Budget. An executor, an external platform, an adapter, or a worker MUST NOT set, raise, or reset a Budget ([Architecture](architecture.md#compute-and-harness-neutrality)). Enforcement is a Policy projection at the mediation boundary. [Policy](policy.md) owns that authority.
+- A Budget MUST have one scope, one unit, and one limit that Core owns. Core MUST NOT evaluate a Budget in one unit against a measurement in another unit. (`A-MED-33`; tier 1; enforced by: review)
+- Core MUST be the only authority for a Budget. An executor, an external platform, an adapter, or a worker MUST NOT set, raise, or reset one ([Architecture](architecture.md#compute-and-harness-neutrality)). (`A-MED-34`; tier 1; enforced by: review)
 
-Each Budget's owning contract states the unit, the scope, the measuring producer, the enforcement point, the missing-measurement behavior, and the restart durability. A missing measurement is neither zero use nor exhaustion. The owning contract states whether new consumption is refused while its measurement is missing. The raw model output bound of a Turn refuses further inference. The owning contract states whether the measurement survives restart. A process-local counter is allowed. Core MUST NOT present a non-durable measurement as a durable limit.
+Enforcement is a Policy projection at the mediation boundary. [Policy](policy.md) owns that authority.
 
-An exhausted Budget does not change accepted results. More work needs a new decision through [Human Attention](work-model.md#human-attention). A choice of scope, priority, or a permitted model is an Elicitation Gate. A decision that authorizes more spending is an Approval Gate. Core MUST NOT offer a generic override. A retry after exhaustion is a new authorized request.
+Each Budget's owning contract states the unit, the scope, the measuring producer, the enforcement point, the missing-measurement behavior, and the restart durability. The owning contract states whether new consumption is refused while its measurement is missing. The raw model output bound of a Turn refuses further inference. The owning contract states whether the measurement survives restart. A process-local counter is allowed.
+
+- A missing or unknown measurement MUST NOT produce a claim of exhaustion or a reading of zero. (`A-MED-35`; tier 1; enforced by: review)
+- Core MUST NOT present a measurement that does not survive a restart as a durable limit. (`A-MED-36`; tier 1; enforced by: review)
+
+An exhausted Budget does not change accepted results. More work needs a new decision through [Human Attention](work-model.md#human-attention). A choice of scope, priority, or a permitted model is an Elicitation Gate. A decision that authorizes more spending is an Approval Gate. A retry after exhaustion is a new authorized request.
+
+- Core MUST NOT offer a generic override of an exhausted Budget. (`A-MED-37`; tier 1; enforced by: review)
 
 ### Governed Repair Calls
 
@@ -238,15 +267,10 @@ Only the repair role may use this kernel evidence path. A denial makes zero prov
 
 ## Invariants
 
-- Mediation MUST NOT be conflated with server capability flags or agent supply declarations.
-- Capability mediation responsibilities MUST NOT own, inspect, authorize, synthesize, retry, or reinterpret worker-control traffic; choose models; decide provider fallback; own rate limits; decide tool visibility or capability availability; persist sensitive responses; own credentials, metering, or usage attribution; decide permission policy; own product or workflow state; or implement business logic. A shared outer transport or process may carry the separately authenticated control plane without transferring those responsibilities.
-- Gateway-mediated calls SHOULD preserve workspace, thread, turn, item, agent, Worker launch, capability-call, request, usage, vault-reference, transformer, and error context where practical.
-- Secret values MUST NOT appear in prompts, item payloads, context packages, audit records, usage records, or normal workspace files through the capability path.
-- Product-visible capability calls MUST produce or be referenced by item-backed events.
-- A disabled capability plane MUST expose no routes and MUST fail closed rather than infer access from worker supply, network reachability, or control connectivity.
-- The Gateway MUST be the only owner of member selection, retry, and failover for a Logical Model. Failover MUST NOT occur after the Gateway releases output of the attempt to the caller, and Core MUST NOT replace an unavailable Logical Model with a different one.
-- A Budget MUST have one scope, one unit, and one Core-owned limit. A missing or unknown measurement MUST NOT produce an exhaustion claim or a zero reading. An executor MUST NOT set, raise, or reset a Budget.
-- Non-gateway runtime, sandbox, storage, and workspace-sync measurement MUST follow the [Evidence](evidence.md#usage-and-metering) boundary and MUST NOT be represented as an agent-capability-mediated call unless it is one.
+- Mediation MUST NOT be confused with the capability flags of a server or with declarations of agent supply. (`A-MED-38`; tier 2; enforced by: review)
+- Gateway-mediated calls SHOULD keep the Workspace, Thread, Turn, Item, Agent, Worker launch, capability call, request, usage, Vault reference, transformer, and error context where practical. (`A-MED-39`; tier 2; enforced by: review)
+- Secret values MUST NOT appear in prompts, Item payloads, context packages, audit records, usage records, or normal Workspace files through the capability path. (`A-MED-40`; tier 1; enforced by: `apps/nanocore/src/contract/tool-servers-serve-only-their-workers.test.ts` case "gets its secret with the call, and the Worker never gets it", `apps/nanocore/src/contract/stored-secrets.test.ts` case "never appears in a reply, in the process output or in a file of the Data Root", review)
+- Runtime, sandbox, storage, and workspace-sync measurement that does not come from the Gateway MUST follow the [Evidence](evidence.md#usage-and-metering) boundary. It MUST NOT be represented as an agent-capability-mediated call unless it is one. (`A-MED-41`; tier 1; enforced by: review)
 
 ## Agent Capability vs Feature Discovery
 
