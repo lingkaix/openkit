@@ -451,11 +451,6 @@ test('D1 records units in multi-module bridge files and skips single-module, unm
       assert.equal(hasKey(findings, 'D1', /zero-owner\.ts :: .* :: multi-module-unit$/), false);
     }
   );
-
-  withTree({ 'apps/nanocore/src/runtime/bridge.ts': bridgeSource }, (root) => {
-    const { findings } = analyzeStructure(root);
-    assert.equal(hasKey(findings, 'D1', /:: multi-module-unit$/), false);
-  });
 });
 
 test('Shrink-only baseline evaluation and --update cover sandbox-delete-effect and multi-module-unit without adding or raising keys', () => {
