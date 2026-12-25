@@ -16,7 +16,7 @@ const knowledgeBaseId = 'kb_0190f4c8-0000-7000-8000-000000000001';
 const traceId = 'krt_0190f4c8-0000-7000-8000-000000000001';
 
 describe('scope-qualified reference contract', () => {
-  it.each([
+  it.each<[string, Record<string, unknown>]>([
     [`page/server/${knowledgeBaseId}`, { family: 'page', kind: 'server', knowledgeBaseId }],
     [
       `page/user/usr_00000000-0000-7ed7-bc55-952204fd7048/${knowledgeBaseId}`,
@@ -46,7 +46,7 @@ describe('scope-qualified reference contract', () => {
       },
     ],
     ...['tu_00000000-0000-72cd-966c-00128857206d', 'tu_00000000-0000-7100-995b-2b7a9aa25220'].map(
-      (turnId) => [
+      (turnId): [string, Record<string, unknown>] => [
         `retrieval-trace/turn/ws_00000000-0000-7075-8a5a-74c8c6e85b6e/th_00000000-0000-7d53-83f1-7e7cac9ae169/${turnId}`,
         {
           family: 'retrieval-trace',
@@ -57,7 +57,7 @@ describe('scope-qualified reference contract', () => {
         },
       ]
     ),
-  ] as const)('parses the exact owner and identity of %s', (scopeId, expected) => {
+  ])('parses the exact owner and identity of %s', (scopeId, expected) => {
     expect(parseReferenceScope(scopeId)).toEqual(expected);
     expect(ReferenceScopeIdSchema.parse(scopeId)).toBe(scopeId);
   });

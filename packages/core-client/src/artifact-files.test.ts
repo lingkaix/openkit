@@ -396,7 +396,7 @@ describe('Artifact binary client bindings', () => {
     const client = createCoreClient({
       baseUrl: 'http://127.0.0.1',
       fetch: (_input, init) =>
-        new Promise((_resolve, reject) => {
+        new Promise<Response>((_resolve, reject) => {
           observedSignal = init?.signal ?? undefined;
           observedSignal?.addEventListener(
             'abort',

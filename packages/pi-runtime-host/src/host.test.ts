@@ -239,8 +239,11 @@ function probeLines(path: string): string[] {
 }
 
 /** Rewrites the session id in the header of the file a ready handle names. */
-async function tamperHeader(nativeHandle: { state: string }): Promise<void> {
-  const { path } = JSON.parse((nativeHandle as { handle: string }).handle) as { path: string };
+async function tamperHeader(nativeHandle: { state: string; handle?: string }): Promise<void> {
+  if (typeof nativeHandle.handle !== 'string') {
+    throw new Error(`Expected ready native handle, got ${nativeHandle.state}`);
+  }
+  const { path } = JSON.parse(nativeHandle.handle) as { path: string };
   const [header, ...rest] = (await readFile(path, 'utf8')).split('\n');
   await writeFile(
     path,
@@ -812,9 +815,8 @@ describe('Pi runtime host', () => {
       ).toMatchObject({ error: { code: 'invalid_state' }, ok: false });
       const closed = await host.request({ op: 'close' });
       expect(closed).toMatchObject({ ok: true, result: { state: 'closed' } });
-      expect(
-        (closed as { result: { nativeHandle: { state: string } } }).result.nativeHandle
-      ).toEqual({ state: 'unknown' });
+      if (!closed.ok) throw new Error('Expected close response ok');
+      expect(closed.result.nativeHandle).toEqual({ state: 'unknown' });
       expect(await sessionFileExists(f.directories.stateRoot)).toBe(true);
       expect(await host.exited).toBe(0);
       expect(f.inference.requests).toHaveLength(1);
@@ -841,9 +843,8 @@ describe('Pi runtime host', () => {
       expect(settled.nativeHandle).toEqual({ state: 'unknown' });
       const closed = await host.request({ op: 'close' });
       expect(closed).toMatchObject({ ok: true, result: { state: 'closed' } });
-      expect(
-        (closed as { result: { nativeHandle: { state: string } } }).result.nativeHandle
-      ).toEqual({ state: 'unknown' });
+      if (!closed.ok) throw new Error('Expected close response ok');
+      expect(closed.result.nativeHandle).toEqual({ state: 'unknown' });
       expect(await host.exited).toBe(0);
     },
     TIMEOUT

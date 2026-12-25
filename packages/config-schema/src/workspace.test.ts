@@ -438,7 +438,12 @@ describe('workspace root materialization', () => {
       },
     });
 
-    expect(roots[0]?.sourcePath).toBe(realpathSync(join(workspaceRoot, 'artifacts')));
+    const outputRoot = roots[0];
+    expect(outputRoot?.sourceKind).toBe('host-dir');
+    if (outputRoot?.sourceKind !== 'host-dir') {
+      throw new Error('Expected host-dir workspace root');
+    }
+    expect(outputRoot.sourcePath).toBe(realpathSync(join(workspaceRoot, 'artifacts')));
   });
 
   it('rejects symlink escapes during materialization', () => {

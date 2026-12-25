@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 
-import Ajv2020 from 'ajv/dist/2020.js';
+import { Ajv2020, type AnySchemaObject } from 'ajv/dist/2020.js';
 import { describe, expect, it } from 'vitest';
 
 import { AuditEventSchema, CapabilityCallSchema, PROTOCOL_VERSION } from './index.js';
@@ -27,8 +27,8 @@ const turnSchemaUrl = new URL('../generated/json-schema/turn.schema.json', impor
 /**
  * Loads one checked-in generated JSON Schema for parity tests.
  */
-function loadJsonSchema(schemaUrl: URL): unknown {
-  return JSON.parse(readFileSync(schemaUrl, 'utf8'));
+function loadJsonSchema(schemaUrl: URL): AnySchemaObject {
+  return JSON.parse(readFileSync(schemaUrl, 'utf8')) as AnySchemaObject;
 }
 
 /**

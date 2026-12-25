@@ -214,6 +214,10 @@ describe('Worker environment App API schemas', () => {
       target: { agentId: 'codex', kind: 'agent' },
     });
 
+    expect(prepared.mode).toBe('prepare');
+    if (prepared.mode !== 'prepare') {
+      throw new Error(`Expected prepare request, got ${prepared.mode}`);
+    }
     expect(prepared.declaration).toMatchObject({ kind: 'reference', ref: DIGEST });
     expect(prepared.replaceNow).toBeNull();
     expect(
@@ -306,7 +310,7 @@ describe('Worker environment App API schemas', () => {
       },
       resolvedCandidate: {
         artifactId: 'ar_00000000-0000-7fd1-9bc1-cf5509dbe80c',
-        artifactVersion: 1,
+        artifactVersion: 1 as const,
         contentDigest: DIGEST,
       },
       target: { agentId: 'codex', kind: 'agent' as const },
@@ -452,7 +456,7 @@ describe('Worker environment App API schemas', () => {
   it('keeps config-only activation separate from immediate resident replacement', () => {
     const resolvedCandidate = {
       artifactId: 'ar_00000000-0000-72df-9cf7-492d39c4097e',
-      artifactVersion: 1,
+      artifactVersion: 1 as const,
       contentDigest: DIGEST,
     };
     const exact = {

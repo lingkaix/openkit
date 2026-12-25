@@ -109,7 +109,7 @@ describe('owned identifier admission boundaries', () => {
   it('retains the separate receiving Thread parent and refuses wrong-kind ownership', () => {
     const thread = {
       id: `th_${uuid7}`,
-      owner: { kind: 'workspace', workspaceId: `ws_${uuid7}` },
+      owner: { kind: 'workspace' as const, workspaceId: `ws_${uuid7}` },
       parentThreadId: `th_${uuid5}`,
       name: 'Receiving work',
       preview: 'Handoff',

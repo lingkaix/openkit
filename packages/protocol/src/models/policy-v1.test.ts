@@ -327,7 +327,12 @@ describe('retained Policy version-one contracts', () => {
       binaries: ['/usr/bin/git'],
       validFrom: '2026-10-19T00:00:00.000Z',
     };
-    expect(PolicyGrantV1Schema.parse({ ...baseGrant, host: '[::1]' }).host).toBe('[::1]');
+    const parsedGrant = PolicyGrantV1Schema.parse({ ...baseGrant, host: '[::1]' });
+    expect(parsedGrant.kind).toBe('worker-git-read-maintenance');
+    if (parsedGrant.kind !== 'worker-git-read-maintenance') {
+      throw new Error(`Expected worker-git-read-maintenance grant, got ${parsedGrant.kind}`);
+    }
+    expect(parsedGrant.host).toBe('[::1]');
     for (const badHost of [
       '',
       'GIT.example.test',

@@ -400,6 +400,10 @@ describe('protocol hardening boundary', () => {
     });
 
     expect(textDelta.deltaKind).toBe('text-delta');
+    expect(requestDelta.deltaKind).toBe('request-started');
+    if (requestDelta.deltaKind !== 'request-started') {
+      throw new Error(`Expected request-started delta, got ${requestDelta.deltaKind}`);
+    }
     expect(requestDelta.requestRefId).toBe('req_tool_1');
   });
 

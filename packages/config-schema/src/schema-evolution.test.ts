@@ -14,7 +14,7 @@ import {
  *
  * @returns Record envelope fixture with one unknown optional field.
  */
-function envelopeFixture(): unknown {
+function envelopeFixture(): Record<string, unknown> {
   return {
     schemaVersion: 1,
     recordType: 'workspace',

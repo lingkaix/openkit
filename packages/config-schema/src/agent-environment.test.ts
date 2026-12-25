@@ -26,7 +26,7 @@ import {
  *
  * @returns Agent environment package fixture.
  */
-function openshellPackageFixture(): unknown {
+function openshellPackageFixture() {
   return {
     schemaVersion: 1,
     packageId: 'aepkg_demo',

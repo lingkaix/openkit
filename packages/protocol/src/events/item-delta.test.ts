@@ -279,13 +279,14 @@ describe('item delta validation', () => {
 
     expect(() =>
       validateItemDelta(
+        // Intentionally invalid cross-variant delta to exercise runtime refusal.
         {
           type: 'item-delta',
           itemId: artifactItem.id,
           itemType: 'artifact-reference',
           deltaKind: 'text-delta',
           delta: 'invalid artifact text',
-        },
+        } as unknown as Parameters<typeof validateItemDelta>[0],
         artifactItem
       )
     ).toThrow(/text-delta is not valid for artifact-reference items/);

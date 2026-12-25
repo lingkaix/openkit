@@ -63,7 +63,7 @@ describe('retained Knowledge mount declarations', () => {
     ).toHaveProperty(owner.mountPath, knowledgeMounts);
   });
 
-  it.each([
+  it.each<[string, unknown]>([
     ['empty mount array', []],
     ['no default mount', [{ ...managed, default: false }, additional]],
     ['two default mounts', [managed, { ...additional, default: true }]],
@@ -78,7 +78,7 @@ describe('retained Knowledge mount declarations', () => {
       [managed, { ...additional, knowledgeBaseId: otherKnowledgeBaseId }],
     ],
     ['nonarray declarations', managed],
-    ...['name', 'backend', 'root', 'default', 'knowledgeBaseId'].map((field) => [
+    ...['name', 'backend', 'root', 'default', 'knowledgeBaseId'].map((field): [string, unknown] => [
       `missing ${field}`,
       [Object.fromEntries(Object.entries(managed).filter(([key]) => key !== field))],
     ]),

@@ -82,7 +82,7 @@ describe('openkit-tree-v1', () => {
           kind: 0 as const,
           path: `d${index}`,
         })),
-        { maxEntries: 1_024 }
+        { maxBytes: 16 * 1024 * 1024, maxEntries: 1_024 }
       )
     ).toThrow(/1,024/);
   });

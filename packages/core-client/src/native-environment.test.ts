@@ -60,7 +60,7 @@ describe('native environment configuration client', () => {
   });
 
   it('uses canonical runtime environment operations and exact typed CAS input', async () => {
-    const fetch = vi.fn(
+    const fetch = vi.fn<typeof globalThis.fetch>(
       async () =>
         new Response(JSON.stringify(view), { headers: { 'content-type': 'application/json' } })
     );

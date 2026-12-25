@@ -38,12 +38,12 @@ describe('Worker environment App API client', () => {
     const requests: Array<{ body: Record<string, unknown>; path: string }> = [];
     const authoredCandidate = {
       artifactId: 'ar_00000000-0000-765f-9e4b-f410cda62de6',
-      artifactVersion: 1,
+      artifactVersion: 1 as const,
       contentDigest: DIGEST,
     };
     const resolvedCandidate = {
       artifactId: 'ar_00000000-0000-7fd1-9bc1-cf5509dbe80c',
-      artifactVersion: 1,
+      artifactVersion: 1 as const,
       contentDigest: DIGEST,
     };
     const configuration = {

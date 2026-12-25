@@ -2,6 +2,7 @@ import { allocateEntityId, PROTOCOL_VERSION } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import {
   type EventSourceLike,
+  type SseEventEnvelope,
   subscribeTurnEvents,
   subscribeWorkspaceTurnOutcomes,
   type TurnOutcomeStreamEvent,
@@ -311,7 +312,7 @@ it('delivers a bounded Item preview and exact body selector without fetching the
         { headers: { 'content-type': 'text/event-stream' } }
       )
   );
-  const received = [];
+  const received: SseEventEnvelope[] = [];
   for await (const event of subscribeTurnEvents({
     baseUrl: 'https://core.test',
     workspaceId,
