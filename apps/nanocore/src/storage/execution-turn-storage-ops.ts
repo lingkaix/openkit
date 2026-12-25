@@ -8,6 +8,7 @@ import {
   NanoHostPhysicalEpochSchema,
   ReasoningEffortSchema,
   readRetainedV1,
+  responsibleUserIdForActor,
   ThreadIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
@@ -491,25 +492,118 @@ const FindAdmissionForWorkerInputSchema = z.strictObject({
 });
 type FindAdmissionForWorkerInput = z.output<typeof FindAdmissionForWorkerInputSchema>;
 
+/** Closed reason vocabulary for a durable Sandbox drain commit (`sbx-drain:<sbx>`). */
+export const SandboxDrainReasonSchema = z.enum([
+  'member-stop-unproved',
+  'sharing-parity-broken',
+  'credential-withdrawn',
+]);
+export type SandboxDrainReason = z.output<typeof SandboxDrainReasonSchema>;
+
+/** Closed reason vocabulary for a durable Sandbox token-fence commit (`sbx-fence:<sbx>`). */
+export const SandboxTokenFenceReasonSchema = z.enum([
+  'sharing-parity-broken',
+  'credential-withdrawn',
+]);
+export type SandboxTokenFenceReason = z.output<typeof SandboxTokenFenceReasonSchema>;
+
 const SandboxDrainAdmittedParticipantSchema = z.strictObject({
   participantId: z.string().min(1),
   attemptId: z.string().min(1),
   turnId: TurnIdSchema,
-  deadlineAt: z.iso.datetime(),
+  deadlineAt: z.iso.datetime().nullable(),
 });
 
-/** Closed v1 payload stored in `lifecycle_original_commits.intent_json` for `sbx-drain:<sbx>`. */
-export const SandboxDrainIntentV1Schema = z.strictObject({
+const SandboxDrainMissingDeadlineDecisionSchema = z.strictObject({
+  fallbackAt: z.iso.datetime(),
+  reason: z.literal('participant-deadline-unrecorded'),
+});
+
+/**
+ * Closed v1 payload stored in `lifecycle_original_commits.intent_json` for `sbx-drain:<sbx>`.
+ * Cutoff is computed on read via `deriveSandboxDrainCutoffAt` from `admittedParticipants` (plus
+ * `missingDeadlineDecision.fallbackAt` when any admitted participant lacked a recorded deadline).
+ */
+export const SandboxDrainIntentV1Schema = z
+  .strictObject({
+    schemaVersion: z.literal(1),
+    workspaceId: WorkspaceIdSchema,
+    dbGeneration: z.number().int().positive(),
+    sandboxIncarnation: z.string().min(1),
+    reason: SandboxDrainReasonSchema,
+    drainedAt: z.iso.datetime(),
+    triggerParticipantId: z.string().min(1).nullable(),
+    admittedParticipants: z.array(SandboxDrainAdmittedParticipantSchema),
+    missingDeadlineDecision: SandboxDrainMissingDeadlineDecisionSchema.optional(),
+  })
+  .superRefine((value, context) => {
+    const hasMissingDeadline = value.admittedParticipants.some(
+      (entry) => entry.deadlineAt === null
+    );
+    if (hasMissingDeadline && !value.missingDeadlineDecision) {
+      context.addIssue({
+        code: 'custom',
+        message:
+          'missingDeadlineDecision is required when any admitted participant lacks a deadline.',
+      });
+    }
+    if (!hasMissingDeadline && value.missingDeadlineDecision) {
+      context.addIssue({
+        code: 'custom',
+        message:
+          'missingDeadlineDecision must be omitted when every admitted participant has a deadline.',
+      });
+    }
+  });
+export type SandboxDrainIntentV1 = z.output<typeof SandboxDrainIntentV1Schema>;
+
+/**
+ * Closed v1 payload stored in `lifecycle_original_commits.intent_json` for `sbx-fence:<sbx>`.
+ * Once written, every Worker token of the Sandbox stays refused until the whole-Sandbox stop is
+ * proved, including after a sibling closes leaving one Worker and across Core restarts.
+ */
+export const SandboxTokenFenceIntentV1Schema = z.strictObject({
   schemaVersion: z.literal(1),
   workspaceId: WorkspaceIdSchema,
   dbGeneration: z.number().int().positive(),
   sandboxIncarnation: z.string().min(1),
-  reason: z.string().min(1),
-  triggerParticipantId: z.string().min(1).nullable(),
-  admittedParticipants: z.array(SandboxDrainAdmittedParticipantSchema),
-  cutoffAt: z.iso.datetime(),
+  reason: SandboxTokenFenceReasonSchema,
+  fencedAt: z.iso.datetime(),
 });
-export type SandboxDrainIntentV1 = z.output<typeof SandboxDrainIntentV1Schema>;
+export type SandboxTokenFenceIntentV1 = z.output<typeof SandboxTokenFenceIntentV1Schema>;
+
+/**
+ * Computes the Draining cutoff timestamp from the stored admitted set (DM-1: cutoff is never
+ * stored as a second copy beside the deadlines). Returns `drainedAt` when no sibling remains.
+ */
+export function deriveSandboxDrainCutoffAt(intent: SandboxDrainIntentV1): string {
+  const candidates: string[] = [];
+  for (const member of intent.admittedParticipants) {
+    if (member.deadlineAt !== null) candidates.push(member.deadlineAt);
+  }
+  if (intent.missingDeadlineDecision) {
+    candidates.push(intent.missingDeadlineDecision.fallbackAt);
+  }
+  if (candidates.length === 0) return intent.drainedAt;
+  let latest = candidates[0]!;
+  for (const candidate of candidates.slice(1)) {
+    if (Date.parse(candidate) > Date.parse(latest)) latest = candidate;
+  }
+  return latest;
+}
+
+/** Whether durable Sandbox state fences every Worker token until stop proof. */
+export function isSandboxTokenFencedByDrain(
+  drainIntent: SandboxDrainIntentV1 | null,
+  tokenFence: SandboxTokenFenceIntentV1 | null = null
+): boolean {
+  if (tokenFence !== null) return true;
+  return (
+    drainIntent !== null &&
+    (drainIntent.reason === 'sharing-parity-broken' ||
+      drainIntent.reason === 'credential-withdrawn')
+  );
+}
 
 /** Closed v1 payload stored in `lifecycle_original_commits.intent_json` for `sp-j1:...`. */
 export const ParticipantCloseIntentV1Schema = z.strictObject({
@@ -551,6 +645,21 @@ export function parseSandboxDrainIntent(rawJson: string): SandboxDrainIntentV1 {
   const parsed = SandboxDrainIntentV1Schema.safeParse(decoded);
   if (!parsed.success) {
     refuseExecution('recovery_required', 'sandbox-drain-intent-schema', 'load');
+  }
+  return parsed.data;
+}
+
+/** Strict closed parser for `sbx-fence:<sbx>` `intent_json`; refuses corrupt or unknown versions. */
+export function parseSandboxTokenFenceIntent(rawJson: string): SandboxTokenFenceIntentV1 {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(rawJson);
+  } catch {
+    refuseExecution('recovery_required', 'sandbox-token-fence-intent-json', 'load');
+  }
+  const parsed = SandboxTokenFenceIntentV1Schema.safeParse(decoded);
+  if (!parsed.success) {
+    refuseExecution('recovery_required', 'sandbox-token-fence-intent-schema', 'load');
   }
   return parsed.data;
 }
@@ -622,6 +731,235 @@ function readSandboxDrainIntentInTx(
   return parsed;
 }
 
+function readSandboxTokenFenceInTx(
+  nanohostTx: StorageReadTx,
+  sandboxRuntimeId: string
+): SandboxTokenFenceIntentV1 | null {
+  const row = nanohostTx.get<{ readonly intentJson: string }>(
+    `SELECT intent_json AS intentJson
+     FROM lifecycle_original_commits
+     WHERE original_key = ?
+       AND owner_module = 'Execution'
+       AND object_name = 'Sandbox'`,
+    `sbx-fence:${sandboxRuntimeId}`
+  );
+  if (!row) return null;
+  const parsed = parseSandboxTokenFenceIntent(row.intentJson);
+  if (parsed.sandboxIncarnation !== sandboxRuntimeId) {
+    refuseExecution('recovery_required', 'sandbox-token-fence-intent-mismatch', 'load');
+  }
+  return parsed;
+}
+
+interface CoreSharingCredential {
+  readonly responsibleUserId: string;
+  readonly kind: 'token' | 'session';
+  readonly tokenId: string | null;
+  readonly serverAdminTokenId: string | null;
+}
+
+/**
+ * Verifies live Core authority and exact credential parity for a joining Worker and every open
+ * resident inside the serialized `join-participant` transaction (`readsCore: true`).
+ * Closes the TOCTOU window for Core-stored credentials, users, and tokens without a second lock.
+ */
+function assertCoreSharingAuthorityInTx(
+  coreTx: StorageReadTx | undefined,
+  now: string,
+  joiner: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly attemptId: string;
+  },
+  openResidents: readonly {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly attemptId: string;
+  }[]
+): void {
+  if (!coreTx) {
+    refuseExecution('recovery_required', 'sandbox-join-core-view-unavailable', 'load');
+  }
+  const nowMs = Date.parse(now);
+  if (!Number.isFinite(nowMs)) {
+    refuseExecution('recovery_required', 'sandbox-join-clock-invalid', 'execute');
+  }
+
+  const resolveActiveAdminToken = (tokenId: string, ownerUserId: string): boolean => {
+    const token = coreTx.get<{
+      readonly ownerUserId: string;
+      readonly scope: string;
+      readonly status: string;
+      readonly expiresAt: string;
+      readonly revokedAt: string | null;
+      readonly runSubjectJson: string | null;
+    }>(
+      `SELECT owner_user_id AS ownerUserId,
+              scope,
+              status,
+              expires_at AS expiresAt,
+              revoked_at AS revokedAt,
+              run_subject_json AS runSubjectJson
+       FROM openkit_access_tokens
+       WHERE token_id = ?`,
+      tokenId
+    );
+    if (!token) return false;
+    const expiresMs = Date.parse(token.expiresAt);
+    return (
+      token.ownerUserId === ownerUserId &&
+      token.scope === 'server-admin' &&
+      token.status === 'active' &&
+      token.revokedAt === null &&
+      token.runSubjectJson === null &&
+      Number.isFinite(expiresMs) &&
+      expiresMs > nowMs
+    );
+  };
+
+  const readCredential = (member: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly attemptId: string;
+  }): CoreSharingCredential => {
+    const row = coreTx.get<{
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly triggerActorJson: string;
+      readonly serverAdminTokenId: string | null;
+      readonly credentialRefJson: string | null;
+    }>(
+      `SELECT a.workspace_id AS workspaceId,
+              a.thread_id AS threadId,
+              a.turn_id AS turnId,
+              e.trigger_actor_json AS triggerActorJson,
+              e.server_admin_token_id AS serverAdminTokenId,
+              e.credential_ref_json AS credentialRefJson
+       FROM scheduler_execution_attempts a
+       JOIN scheduler_admission_entries e
+         ON e.queue_entry_id = a.queue_entry_id
+        AND e.workspace_id = a.workspace_id
+        AND e.thread_id = a.thread_id
+        AND e.turn_id = a.turn_id
+       WHERE a.attempt_id = ?`,
+      member.attemptId
+    );
+    if (
+      !row ||
+      row.workspaceId !== member.workspaceId ||
+      row.threadId !== member.threadId ||
+      row.turnId !== member.turnId
+    ) {
+      refuseExecution('worker_storage_fenced', 'sandbox-join-core-authority-mismatch', 'execute');
+    }
+    let actor: ActorRef;
+    try {
+      actor = ActorRefSchema.parse(JSON.parse(row.triggerActorJson));
+    } catch {
+      refuseExecution('worker_storage_fenced', 'sandbox-join-core-authority-mismatch', 'execute');
+    }
+    const responsibleUserId = responsibleUserIdForActor(actor);
+    if (!responsibleUserId) {
+      refuseExecution('worker_storage_fenced', 'sandbox-join-core-authority-mismatch', 'execute');
+    }
+    const user = coreTx.get<{
+      readonly status: string;
+      readonly disabledAt: string | null;
+    }>(`SELECT status, disabled_at AS disabledAt FROM users WHERE id = ?`, responsibleUserId);
+    if (!user || user.status !== 'active' || user.disabledAt !== null) {
+      refuseExecution('worker_storage_fenced', 'sandbox-join-core-authority-mismatch', 'execute');
+    }
+    let credentialRef: z.output<typeof SchedulerCredentialRefSchema> | null = null;
+    if (row.credentialRefJson !== null) {
+      try {
+        credentialRef = SchedulerCredentialRefSchema.parse(JSON.parse(row.credentialRefJson));
+      } catch {
+        refuseExecution('worker_storage_fenced', 'sandbox-join-core-authority-mismatch', 'execute');
+      }
+    }
+    if (credentialRef?.kind === 'token') {
+      const token = coreTx.get<{
+        readonly ownerUserId: string;
+        readonly status: string;
+        readonly expiresAt: string;
+        readonly revokedAt: string | null;
+        readonly runSubjectJson: string | null;
+      }>(
+        `SELECT owner_user_id AS ownerUserId,
+                status,
+                expires_at AS expiresAt,
+                revoked_at AS revokedAt,
+                run_subject_json AS runSubjectJson
+         FROM openkit_access_tokens
+         WHERE token_id = ?`,
+        credentialRef.id
+      );
+      const expiresMs = token ? Date.parse(token.expiresAt) : Number.NaN;
+      if (
+        !token ||
+        token.ownerUserId !== responsibleUserId ||
+        token.status !== 'active' ||
+        token.revokedAt !== null ||
+        token.runSubjectJson !== null ||
+        !Number.isFinite(expiresMs) ||
+        expiresMs <= nowMs
+      ) {
+        refuseExecution('worker_storage_fenced', 'sandbox-join-core-authority-mismatch', 'execute');
+      }
+      return {
+        responsibleUserId,
+        kind: 'token',
+        tokenId: credentialRef.id,
+        serverAdminTokenId: null,
+      };
+    }
+    if (actor.kind !== 'user') {
+      refuseExecution('worker_storage_fenced', 'sandbox-join-core-authority-mismatch', 'execute');
+    }
+    if (credentialRef?.kind === 'session') {
+      const session = coreTx.get<{
+        readonly userId: string;
+        readonly expiresAt: number;
+      }>(
+        `SELECT user_id AS userId, expires_at AS expiresAt FROM session WHERE id = ?`,
+        credentialRef.id
+      );
+      if (!session || session.userId !== responsibleUserId || session.expiresAt <= nowMs) {
+        refuseExecution('worker_storage_fenced', 'sandbox-join-core-authority-mismatch', 'execute');
+      }
+    }
+    if (
+      row.serverAdminTokenId !== null &&
+      !resolveActiveAdminToken(row.serverAdminTokenId, responsibleUserId)
+    ) {
+      refuseExecution('worker_storage_fenced', 'sandbox-join-core-authority-mismatch', 'execute');
+    }
+    return {
+      responsibleUserId,
+      kind: 'session',
+      tokenId: null,
+      serverAdminTokenId: row.serverAdminTokenId,
+    };
+  };
+
+  const joinerCred = readCredential(joiner);
+  for (const resident of openResidents) {
+    const residentCred = readCredential(resident);
+    if (
+      residentCred.responsibleUserId !== joinerCred.responsibleUserId ||
+      residentCred.kind !== joinerCred.kind ||
+      residentCred.tokenId !== joinerCred.tokenId ||
+      residentCred.serverAdminTokenId !== joinerCred.serverAdminTokenId
+    ) {
+      refuseExecution('worker_storage_fenced', 'sandbox-join-core-authority-mismatch', 'execute');
+    }
+  }
+}
+
 const SandboxLifecycleInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     caller: z.unknown().transform(parseStorageCaller),
@@ -654,6 +992,7 @@ const SandboxLifecycleInputSchema = z.discriminatedUnion('kind', [
     harnessHandleId: z.string().min(1),
     participantId: z.string().min(1),
     expectedMembershipRevision: z.number().int().nonnegative().optional(),
+    expectedCompatibilityKey: z.string().min(1).optional(),
     sharingGroup: z.string().min(1).optional(),
     exposureDigest: z.string().min(1).optional(),
     exposureVersion: z.string().min(1).optional(),
@@ -706,10 +1045,12 @@ const SandboxLifecycleInputSchema = z.discriminatedUnion('kind', [
     kind: z.literal('begin-drain'),
     sandboxRuntimeId: z.string().min(1),
     workspaceId: WorkspaceIdSchema,
-    reason: z.string().min(1),
+    reason: SandboxDrainReasonSchema.default('member-stop-unproved'),
     triggerParticipantId: z.string().min(1).nullable().optional(),
-    /** Original Turn deadlines keyed by participantId for every currently Claimed sibling. */
-    admittedDeadlines: z.record(z.string().min(1), z.iso.datetime()),
+    /** Original Turn deadlines keyed by participantId for every currently Claimed sibling (null if unrecorded). */
+    admittedDeadlines: z.record(z.string().min(1), z.iso.datetime().nullable()),
+    /** Bounded fallback cutoff recorded with its reason when any admitted sibling lacks a stored deadline. */
+    missingDeadlineFallbackAt: z.iso.datetime().optional(),
   }),
   z.strictObject({
     caller: z.unknown().transform(parseStorageCaller),
@@ -751,6 +1092,26 @@ const SandboxLifecycleInputSchema = z.discriminatedUnion('kind', [
 ]);
 type SandboxLifecycleInput = z.output<typeof SandboxLifecycleInputSchema>;
 
+/** Projected participant row exposed on `OpenExecutionSandboxSummary` for sharing admission and peer tools. */
+export interface SandboxParticipantSummary {
+  readonly participantId: string;
+  readonly state: 'claimed' | 'closing' | 'disposed';
+  readonly workspaceId: string;
+  readonly dbGeneration: number;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly attemptId: string;
+  readonly launchId: string;
+  readonly agentId: string;
+  readonly principalId: string;
+  readonly sharingGroup: string;
+  readonly exposureDigest: string;
+  readonly exposureVersion: string;
+  readonly workSlotRef: string | null;
+  readonly harnessInstanceId: string;
+  readonly harnessHandleId: string;
+}
+
 /** Summary of one non-Stopped Sandbox record in `nanohost.sqlite`. */
 export interface OpenExecutionSandboxSummary {
   readonly sandboxRuntimeId: string;
@@ -758,11 +1119,21 @@ export interface OpenExecutionSandboxSummary {
   readonly originPhysicalEpoch: string;
   readonly sandboxBindingRef: string;
   readonly sandboxIntegrationBindingRef: string;
+  readonly sandboxCompatibilityKey: string;
+  readonly membershipRevision: number;
+  readonly maxActiveTurns: number;
   readonly imageDigest: string;
   readonly lifecycleState: string;
   readonly drainState: 'accepting' | 'draining';
   readonly wholeRetirementPinned: boolean;
   readonly drainIntent: SandboxDrainIntentV1 | null;
+  readonly drainCutoffAt: string | null;
+  /** Durable token fence from `sbx-fence:<sbx>` or `sbx-drain:<sbx>.reason`; never clears until stop proof. */
+  readonly tokenFenced: boolean;
+  readonly tokenFence: SandboxTokenFenceIntentV1 | null;
+  /** Every launch ever admitted to this incarnation (`claimed`, `closing`, and `disposed`). */
+  readonly historicalLaunchIds: readonly string[];
+  readonly participants: readonly SandboxParticipantSummary[];
   /**
    * Set when the Host is fenced, so that nothing on it can run or answer again: the store of the Host, and
    * whether the outcome is in the Core store, which the end of the Sandbox needs as its proof.
@@ -1673,7 +2044,7 @@ function isCollectiblePlaceMember(
 ): member is OpenExecutionSandboxMember & {
   readonly storageRef: string;
   readonly attachmentGeneration: number;
-  readonly workSlotRef: string;
+  readonly workSlotRef: string | null;
   readonly packageSnapshotId: string;
 } {
   return Boolean(
@@ -3011,7 +3382,22 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         return effects;
       }
       if (input.kind === 'begin-drain') {
-        if (sandbox.lifecycleState !== 'open' || sandbox.drainState === 'draining') {
+        const needsTokenFence =
+          input.reason === 'sharing-parity-broken' || input.reason === 'credential-withdrawn';
+        if (sandbox.lifecycleState === 'stopped') {
+          return [
+            {
+              object: 'Sandbox',
+              subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+              endsIn: ['Stopped'],
+              optional: true,
+            },
+          ];
+        }
+        if (
+          sandbox.lifecycleState !== 'open' ||
+          (sandbox.drainState === 'draining' && !needsTokenFence)
+        ) {
           return [
             {
               object: 'Sandbox',
@@ -3025,7 +3411,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           {
             object: 'Sandbox',
             subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
-            endsIn: ['Ready', 'InUse'],
+            endsIn: ['Ready', 'InUse', 'Stopping', 'Lost'],
+            optional: sandbox.drainState === 'draining',
           },
         ];
       }
@@ -3189,6 +3576,16 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         ) {
           refuseExecution('revision_conflict', 'sandbox-join-membership-revision', 'execute');
         }
+        if (
+          input.expectedCompatibilityKey !== undefined &&
+          sandbox.sandboxCompatibilityKey !== input.expectedCompatibilityKey
+        ) {
+          refuseExecution(
+            'worker_storage_fenced',
+            'sandbox-join-compatibility-mismatch',
+            'execute'
+          );
+        }
         const dbGeneration = readWorkspaceDbGeneration(ctx.coreTx, input.workspaceId);
         const allParticipants = readAllParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId);
         const openParticipants = allParticipants.filter((p) => p.state !== 'disposed');
@@ -3213,6 +3610,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             allParticipants.some((p) => p.exposureVersion !== 's8-v1'))
         ) {
           refuseExecution('worker_storage_fenced', 'sandbox-join-legacy-incompatible', 'execute');
+        }
+        if (openParticipants.length > 0) {
+          assertCoreSharingAuthorityInTx(ctx.coreTx, ctx.now, input, openParticipants);
         }
         const key: SandboxParticipantSubjectKey = {
           workspaceId: input.workspaceId,
@@ -3645,66 +4045,120 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       }
 
       if (input.kind === 'begin-drain') {
-        if (sandbox.lifecycleState !== 'open') return;
-        if (sandbox.drainState === 'draining') {
-          // Monotonic: verify existing drain commit and never extend deadlines or modify admitted set.
-          readSandboxDrainIntentInTx(ctx.readTx, input.sandboxRuntimeId, true);
-          return;
-        }
+        if (sandbox.lifecycleState === 'stopped') return;
         const dbGeneration = readWorkspaceDbGeneration(ctx.coreTx, input.workspaceId);
-        const claimed = readOpenParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId).filter(
-          (row) => row.state === 'claimed'
-        );
-        const admittedParticipants = claimed.map((row) => {
-          const deadlineAt = input.admittedDeadlines[row.participantId];
-          if (!deadlineAt) {
-            refuseExecution(
-              'invalid_request',
-              'sandbox-drain-missing-sibling-deadline',
-              'validate'
+        const needsTokenFence =
+          input.reason === 'sharing-parity-broken' || input.reason === 'credential-withdrawn';
+        let wroteDrainIntent = false;
+        let existingDrain: SandboxDrainIntentV1 | null = null;
+        if (sandbox.lifecycleState === 'open') {
+          if (sandbox.drainState === 'draining') {
+            // Monotonic: verify existing drain commit and never extend deadlines or modify admitted set.
+            existingDrain = readSandboxDrainIntentInTx(ctx.readTx, input.sandboxRuntimeId, true);
+          } else {
+            const claimed = readOpenParticipantsForSandbox(
+              ctx.readTx,
+              input.sandboxRuntimeId
+            ).filter((row) => row.state === 'claimed');
+            const admittedParticipants = claimed.map((row) => {
+              if (!(row.participantId in input.admittedDeadlines)) {
+                refuseExecution(
+                  'invalid_request',
+                  'sandbox-drain-missing-sibling-deadline',
+                  'validate'
+                );
+              }
+              return {
+                participantId: row.participantId,
+                attemptId: row.attemptId,
+                turnId: row.turnId,
+                deadlineAt: input.admittedDeadlines[row.participantId] ?? null,
+              };
+            });
+            const hasMissingDeadline = admittedParticipants.some(
+              (entry) => entry.deadlineAt === null
             );
-          }
-          return {
-            participantId: row.participantId,
-            attemptId: row.attemptId,
-            turnId: row.turnId,
-            deadlineAt,
-          };
-        });
-        let cutoffAt = ctx.now;
-        for (const member of admittedParticipants) {
-          if (Date.parse(member.deadlineAt) > Date.parse(cutoffAt)) {
-            cutoffAt = member.deadlineAt;
+            if (hasMissingDeadline && !input.missingDeadlineFallbackAt) {
+              refuseExecution(
+                'invalid_request',
+                'sandbox-drain-missing-deadline-fallback-required',
+                'validate'
+              );
+            }
+            const drainIntent: SandboxDrainIntentV1 = SandboxDrainIntentV1Schema.parse({
+              schemaVersion: 1,
+              workspaceId: input.workspaceId,
+              dbGeneration,
+              sandboxIncarnation: input.sandboxRuntimeId,
+              reason: input.reason,
+              drainedAt: ctx.now,
+              triggerParticipantId: input.triggerParticipantId ?? null,
+              admittedParticipants,
+              ...(hasMissingDeadline
+                ? {
+                    missingDeadlineDecision: {
+                      fallbackAt: input.missingDeadlineFallbackAt!,
+                      reason: 'participant-deadline-unrecorded' as const,
+                    },
+                  }
+                : {}),
+            });
+            runObjectFactWrite(ctx.tx, {
+              kind: 'fact',
+              object: 'Sandbox',
+              ownerModule: 'Execution',
+              subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+              expectedVersion: sandbox.membershipRevision,
+              originalKey: `sbx-drain:${input.sandboxRuntimeId}`,
+              intent: () => drainIntent,
+              committedAt: ctx.now,
+              decide: () => ({
+                authorized: true,
+                patch: {
+                  drainState: 'draining' as const,
+                  wholeRetirementPinned: 1 as const,
+                  updatedAt: ctx.now,
+                },
+              }),
+            });
+            wroteDrainIntent = true;
           }
         }
-        const drainIntent: SandboxDrainIntentV1 = {
-          schemaVersion: 1,
-          workspaceId: input.workspaceId,
-          dbGeneration,
-          sandboxIncarnation: input.sandboxRuntimeId,
-          reason: input.reason,
-          triggerParticipantId: input.triggerParticipantId ?? null,
-          admittedParticipants,
-          cutoffAt,
-        };
-        runObjectFactWrite(ctx.tx, {
-          kind: 'fact',
-          object: 'Sandbox',
-          ownerModule: 'Execution',
-          subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
-          expectedVersion: sandbox.membershipRevision,
-          originalKey: `sbx-drain:${input.sandboxRuntimeId}`,
-          intent: () => drainIntent,
-          committedAt: ctx.now,
-          decide: () => ({
-            authorized: true,
-            patch: {
-              drainState: 'draining',
-              wholeRetirementPinned: 1,
-              updatedAt: ctx.now,
-            },
-          }),
-        });
+        // When escalating an already-draining (member-stop-unproved) or closing Sandbox on parity
+        // loss or credential withdrawal, commit an immutable `sbx-fence:` record without mutating
+        // `sbx-drain:`. When `sbx-drain:` itself was just committed with that reason, it already
+        // carries the durable token fence without issuing a second fact write on `Sandbox`.
+        if (needsTokenFence && !wroteDrainIntent) {
+          const existingFence = readSandboxTokenFenceInTx(ctx.readTx, input.sandboxRuntimeId);
+          if (!existingFence && !isSandboxTokenFencedByDrain(existingDrain)) {
+            const fenceIntent: SandboxTokenFenceIntentV1 = {
+              schemaVersion: 1,
+              workspaceId: input.workspaceId,
+              dbGeneration,
+              sandboxIncarnation: input.sandboxRuntimeId,
+              reason: input.reason as SandboxTokenFenceReason,
+              fencedAt: ctx.now,
+            };
+            runObjectFactWrite(ctx.tx, {
+              kind: 'fact',
+              object: 'Sandbox',
+              ownerModule: 'Execution',
+              subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+              expectedVersion: sandbox.membershipRevision,
+              originalKey: `sbx-fence:${input.sandboxRuntimeId}`,
+              intent: () => fenceIntent,
+              committedAt: ctx.now,
+              decide: () => ({
+                authorized: true,
+                patch: {
+                  drainState: 'draining' as const,
+                  wholeRetirementPinned: 1 as const,
+                  updatedAt: ctx.now,
+                },
+              }),
+            });
+          }
+        }
         return;
       }
 
@@ -4448,6 +4902,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         readonly originPhysicalEpoch: string;
         readonly sandboxBindingRef: string;
         readonly sandboxIntegrationBindingRef: string;
+        readonly sandboxCompatibilityKey: string;
+        readonly membershipRevision: number;
+        readonly maxActiveTurns: number;
         readonly imageDigest: string;
         readonly lifecycleState: string;
         readonly drainState: 'accepting' | 'draining';
@@ -4470,6 +4927,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                 s.origin_physical_epoch AS originPhysicalEpoch,
                 s.sandbox_binding_ref AS sandboxBindingRef,
                 s.sandbox_integration_binding_ref AS sandboxIntegrationBindingRef,
+                s.sandbox_compatibility_key AS sandboxCompatibilityKey,
+                s.membership_revision AS membershipRevision,
+                s.max_active_turns AS maxActiveTurns,
                 s.image_digest AS imageDigest,
                 s.lifecycle_state AS lifecycleState,
                 s.drain_state AS drainState,
@@ -4483,9 +4943,14 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                 v.revision AS storageRevision,
                 v.attachment_generation AS attachmentGeneration,
                 COALESCE(
-                  v.current_work_slot_ref,
                   (SELECT p.work_slot_ref FROM sandbox_participants p
-                   WHERE p.sandbox_incarnation = s.sandbox_runtime_id LIMIT 1)
+                   WHERE p.sandbox_incarnation = s.sandbox_runtime_id
+                     AND p.state <> 'disposed'
+                   ORDER BY p.participant_id DESC LIMIT 1),
+                  (SELECT p.work_slot_ref FROM sandbox_participants p
+                   WHERE p.sandbox_incarnation = s.sandbox_runtime_id
+                   ORDER BY p.participant_id DESC LIMIT 1),
+                  v.current_work_slot_ref
                 ) AS workSlotRef,
                 v.scope_digest AS scopeDigest,
                 (SELECT COUNT(*) FROM sandbox_participants p
@@ -4505,11 +4970,36 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           row.sandboxRuntimeId,
           row.lifecycleState === 'open' && row.drainState === 'draining'
         );
+        const tokenFence = readSandboxTokenFenceInTx(ownerTx, row.sandboxRuntimeId);
         const {
           allParticipants,
           allBackends,
           members: derivedMembers,
         } = deriveOpenSandboxMembersInTx(ctx.tx, ownerTx, row);
+        const historicalLaunchIds = [
+          ...new Set([
+            ...allParticipants.map((p) => p.originalLaunchRef),
+            ...allBackends.map((b) => b.launchId),
+          ]),
+        ];
+        const participants: SandboxParticipantSummary[] = allParticipants.map((p) => ({
+          participantId: p.participantId,
+          state: p.state,
+          workspaceId: p.workspaceId,
+          dbGeneration: p.dbGeneration,
+          threadId: p.threadId,
+          turnId: p.turnId,
+          attemptId: p.attemptId,
+          launchId: p.originalLaunchRef,
+          agentId: p.agentId,
+          principalId: p.principalId,
+          sharingGroup: p.sharingGroup,
+          exposureDigest: p.exposureDigest,
+          exposureVersion: p.exposureVersion,
+          workSlotRef: p.workSlotRef,
+          harnessInstanceId: p.harnessInstanceId,
+          harnessHandleId: p.harnessHandleId,
+        }));
         const latestBackend = allBackends.at(-1) ?? null;
         const memberMap = new Map<string, OpenExecutionSandboxMember>();
         for (const [key, derived] of derivedMembers) {
@@ -4548,6 +5038,11 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           ...row,
           wholeRetirementPinned: wholeRetirementPinned === 1,
           drainIntent,
+          drainCutoffAt: drainIntent ? deriveSandboxDrainCutoffAt(drainIntent) : null,
+          tokenFenced: isSandboxTokenFencedByDrain(drainIntent, tokenFence),
+          tokenFence,
+          historicalLaunchIds,
+          participants,
           hostFence: isHostFenced
             ? { receiptStoreId, isRecorded: isHostFenceRecorded(ctx.tx, row.runtimeTargetId) }
             : null,
@@ -4569,6 +5064,53 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           members: [...memberMap.values()],
         };
       });
+    },
+  },
+
+  readSandboxTokenFence: {
+    kind: 'read',
+    op: 'execution.sandbox.read-token-fence',
+    families: ['nanohost'],
+    validateInput: (
+      payload: unknown
+    ): { readonly caller: StorageCaller; readonly sandboxRuntimeId: string } =>
+      parseInput(
+        z.strictObject({
+          caller: z.unknown().transform(parseStorageCaller),
+          sandboxRuntimeId: z.string().min(1),
+        }),
+        payload,
+        'execution.sandbox.read-token-fence'
+      ),
+    bindSubject: () => 'nanohost',
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly fenced: boolean;
+        readonly lifecycleState: string | null;
+        readonly tokenFence: SandboxTokenFenceIntentV1 | null;
+        readonly drainIntent: SandboxDrainIntentV1 | null;
+      },
+    handler: (ctx, input: { readonly sandboxRuntimeId: string }) => {
+      const sandbox = readSandboxRow(ctx.tx, input.sandboxRuntimeId);
+      if (!sandbox) {
+        return { fenced: true, lifecycleState: null, tokenFence: null, drainIntent: null };
+      }
+      if (sandbox.lifecycleState === 'stopped') {
+        return { fenced: true, lifecycleState: 'stopped', tokenFence: null, drainIntent: null };
+      }
+      const drainIntent = readSandboxDrainIntentInTx(
+        ctx.tx,
+        input.sandboxRuntimeId,
+        sandbox.lifecycleState === 'open' && sandbox.drainState === 'draining'
+      );
+      const tokenFence = readSandboxTokenFenceInTx(ctx.tx, input.sandboxRuntimeId);
+      return {
+        fenced: isSandboxTokenFencedByDrain(drainIntent, tokenFence),
+        lifecycleState: sandbox.lifecycleState,
+        tokenFence,
+        drainIntent,
+      };
     },
   },
 
@@ -4984,6 +5526,9 @@ export async function mutateExecutionSandboxLifecycleOffMain(
   input:
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'sandbox-ready' }>, 'caller'>
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'join-participant' }>, 'caller'>
+    | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'close-participant' }>, 'caller'>
+    | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'dispose-participant' }>, 'caller'>
+    | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'begin-drain' }>, 'caller'>
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'begin-stop' }>, 'caller'>
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'mark-lost' }>, 'caller'>
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'complete-stop' }>, 'caller'>,
@@ -5004,6 +5549,27 @@ export async function mutateExecutionSandboxLifecycleOffMain(
     { signal }
   );
   return value;
+}
+
+/** Reads durable token-fence state for one Sandbox (`sbx-fence:` / `sbx-drain:`), surviving restarts. */
+export async function readSandboxTokenFenceOffMain(
+  dataRoot: string,
+  sandboxRuntimeId: string,
+  signal?: AbortSignal
+): Promise<{
+  readonly fenced: boolean;
+  readonly lifecycleState: string | null;
+  readonly tokenFence: SandboxTokenFenceIntentV1 | null;
+  readonly drainIntent: SandboxDrainIntentV1 | null;
+}> {
+  return withNanoHostStore(() =>
+    getCoreStorageClient(dataRoot).read(
+      nanohostTarget(dataRoot),
+      ops.readSandboxTokenFence,
+      { caller: CORE_CALLER, sandboxRuntimeId },
+      { signal }
+    )
+  );
 }
 
 /** Lists all Sandboxes that are not stopped. A lost or held NanoHost store is refused. */

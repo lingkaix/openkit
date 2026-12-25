@@ -35,7 +35,7 @@
     },
     {
       "id": "PM4",
-      "statement": "The Host daemon and its processes, descendants, shared secret mounts, Volume and pending mutations can survive the Host worker or link. Physical evidence for an individual session requires a trusted Host-attributed process group, complete descendant/writer census and a durable ingress fence. Without that evidence only a qualified whole-incarnation stop can discharge its claim."
+      "statement": "The Host daemon and its processes, descendants, shared secret mounts, Volume and pending mutations can survive the Host worker or link. Physical evidence for an individual participant session is the exit report of the Shim's per-Worker subreaper proving single-PID termination of the Worker and every adopted descendant, combined with revocation of the participant's ingress credentials. When that reaper report is absent, incomplete, or unverifiable (for example if a Worker terminates its own subreaper), only a qualified whole-incarnation Sandbox stop proved by the Host can discharge its claim; the Host maintains no separate per-Worker process census, markers, or cgroup."
     },
     {
       "id": "PM5",

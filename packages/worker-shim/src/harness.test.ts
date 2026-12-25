@@ -3443,7 +3443,7 @@ describe('Worker Harness loop', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['throw', 'invalid-result', 'http-400'] as const)(
+  it.each(['throw', 'invalid-result', 'http-400', 'http-413'] as const)(
     'isolates a single-Harness %s fault without ending siblings and lets Harness B finish two more commands',
     async (faultMode) => {
       const controller = new AbortController();
@@ -3492,6 +3492,9 @@ describe('Worker Harness loop', () => {
             const posted = JSON.parse(init.body) as HarnessResultEnvelope;
             results.push(posted);
             if (posted.harnessInstanceId === 'harness-a') {
+              if (faultMode === 'http-413' && posted.disposition !== 'unknown') {
+                return { ok: false, status: 413, text: async () => '' };
+              }
               aHandled = true;
               if (faultMode === 'http-400') {
                 return { ok: false, status: 400, text: async () => '' };
@@ -3549,12 +3552,28 @@ describe('Worker Harness loop', () => {
         ['harness-b', 1],
       ]);
       // On local fault (throw/invalid-result), Core received an explicit unknown answer for A;
-      // on http-400, A's posted result was refused and held. In all modes, B finished both commands.
+      // on http-400, A's posted result was refused and held; on http-413, A followed up with a
+      // small explicit unknown fallback so Core always learns which Harness failed.
+      let bStartIndex = 1;
       if (faultMode === 'http-400') {
         expect(results[0]).toMatchObject({
           harnessInstanceId: 'harness-a',
           sequence: 0,
           disposition: 'succeeded',
+        });
+      } else if (faultMode === 'http-413') {
+        bStartIndex = 2;
+        expect(results[0]).toMatchObject({
+          harnessInstanceId: 'harness-a',
+          sequence: 0,
+          disposition: 'succeeded',
+        });
+        expect(results[1]).toMatchObject({
+          harnessInstanceId: 'harness-a',
+          operationId: faultA.operationId,
+          sequence: 0,
+          disposition: 'unknown',
+          body: { reasonCode: 'outcome_unknown' },
         });
       } else {
         expect(results[0]).toMatchObject({
@@ -3565,7 +3584,7 @@ describe('Worker Harness loop', () => {
           body: { reasonCode: 'outcome_unknown' },
         });
       }
-      expect(results.slice(1)).toEqual([
+      expect(results.slice(bStartIndex)).toEqual([
         {
           body: { activeTurns: 0, openSessions: 0, state: 'draining' },
           disposition: 'succeeded',

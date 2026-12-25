@@ -1809,6 +1809,33 @@ export async function runWorkerHarness(
           JSON.stringify(settled!),
           loopSignal
         );
+        if (resultResponse.status === 413 && !localFault) {
+          // Core could not parse which Harness sent an oversized result; send the small unknown
+          // fallback so the caller gets a definite answer naming this Harness instead of waiting
+          // for its timeout, then hold only this Harness while sibling Harnesses continue.
+          owner.resultRefused = true;
+          const fallbackResponse = await requestWithOutageBudget(
+            integration,
+            HARNESS_RESULT_PATH,
+            JSON.stringify(result(command, 'unknown', { reasonCode: 'outcome_unknown' })),
+            loopSignal
+          );
+          if (
+            fallbackResponse.status === 409 ||
+            fallbackResponse.status === 400 ||
+            fallbackResponse.status === 413
+          ) {
+            holdHarness(owner);
+            return;
+          }
+          if (fallbackResponse.status !== 204 || (await fallbackResponse.text()) !== '') {
+            throw new Error(
+              `Harness fallback unknown result was not accepted with an empty 204 (HTTP ${fallbackResponse.status}).`
+            );
+          }
+          holdHarness(owner);
+          return;
+        }
         if (
           resultResponse.status === 409 ||
           resultResponse.status === 400 ||

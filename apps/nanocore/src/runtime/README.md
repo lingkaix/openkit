@@ -78,6 +78,8 @@ Run `src/runtime/worker-context.contract.test.ts` after a change here.
 
 ## Boundaries
 
+- `sandbox-sharing-admission.ts` owns live shared-Sandbox admission and call-time sharing parity: same person, exact same credential (same Token or same User + admin Token session; sessions and Tokens never share), same live reach across tools, models, network, directories, Policy, and Vault grants, bidirectional own-Thread read and write access, durable token fencing (`sbx-fence:` / `sbx-drain:`) after parity loss or credential withdrawal, and a single `resolveTurnSharingSubject` swap point for `gh-908`.
+
 - `../scheduler-records.ts` owns checked admission, exact replay and FIFO selection. `../storage/execution-turn-storage-ops.ts` owns current execution-attempt transitions and terminal facts; neither reads NanoHost proof.
 
 - A Sandbox, Harness or AgentSession binding that exists only on disk, from an earlier process, is never adopted into memory; a lookup that finds one refuses instead of restoring it or creating a second runtime.
