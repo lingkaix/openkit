@@ -148,7 +148,8 @@ function readHostFacts(tx: StorageReadTx, hostId: string): HostFenceFacts | null
 
 // --- The request and its outcome ---------------------------------------------------------------------
 
-const EndedSchema = z.strictObject({
+/** How much of each kind the decision ends. */
+const CountsSchema = z.strictObject({
   turns: z.number().int().nonnegative(),
   sandboxes: z.number().int().nonnegative(),
   threadStorages: z.number().int().nonnegative(),
@@ -165,18 +166,20 @@ const FenceRequestInputSchema = z.strictObject({
   hostId: z.string().min(1),
   expectedRevision: z.number().int().positive(),
   /** What Main saw for the revision that the person read. Null only to find an earlier request. */
-  seen: z.strictObject({ hostRevision: z.string().min(1), ended: EndedSchema }).nullable(),
+  seen: z.strictObject({ hostRevision: z.string().min(1), ends: CountsSchema }).nullable(),
 });
 export type FenceRequestInput = z.output<typeof FenceRequestInputSchema>;
 
 /** What the Audit event of a request keeps. It answers each repeat, because the live rows go on. */
 const FenceRequestRecordSchema = z.object({
+  schemaVersion: z.literal(1),
   hostId: z.string().min(1),
   /** The digest of everything that the request decides. */
   requested: z.string().min(1),
   /** What the store of the Host said. The decision needs the same. */
   hostRevision: z.string().min(1),
-  ended: EndedSchema.loose(),
+  /** What the decision would end. Only its outcome says whether it ended. */
+  ends: CountsSchema.strip(),
 });
 type FenceRequestRecord = z.output<typeof FenceRequestRecordSchema>;
 
@@ -184,7 +187,7 @@ type FenceRequestRecord = z.output<typeof FenceRequestRecordSchema>;
 export interface FenceRequest {
   readonly auditEventId: string;
   readonly hostId: string;
-  readonly ended: z.output<typeof EndedSchema>;
+  readonly ends: z.output<typeof CountsSchema>;
   readonly outcome: {
     readonly auditEventId: string;
     readonly state: 'succeeded' | 'failed';
@@ -208,14 +211,16 @@ const requestedBy = (input: FenceRequestInput) => sha256CanonicalJson(decisionOf
 
 interface RequestRow {
   readonly auditEventId: string;
+  readonly version: number;
+  readonly resource: string | null;
   readonly actor: string | null;
   readonly authentication: string | null;
   readonly requestId: string | null;
   readonly summary: string;
 }
 
-const REQUEST_COLUMNS = `audit_event_id AS auditEventId, actor_json AS actor,
-  authentication_json AS authentication, request_id AS requestId, summary`;
+const REQUEST_COLUMNS = `audit_event_id AS auditEventId, schema_version AS version, resource,
+  actor_json AS actor, authentication_json AS authentication, request_id AS requestId, summary`;
 
 const readRequestRow = (tx: StorageReadTx, auditEventId: string): RequestRow | undefined =>
   tx.get<RequestRow>(
@@ -224,22 +229,59 @@ const readRequestRow = (tx: StorageReadTx, auditEventId: string): RequestRow | u
     FENCE_REQUEST_ACTION
   );
 
-function recordOf({ summary }: RequestRow): FenceRequestRecord {
-  const damaged = () => refuse('recovery_required', 'host-fence.record', 'load');
+/** What a request says, and who sent it. */
+function recordOf({ version, resource, summary, ...row }: RequestRow) {
   try {
-    const parsed = FenceRequestRecordSchema.safeParse(JSON.parse(summary));
-    return parsed.success ? parsed.data : damaged();
+    const record = FenceRequestRecordSchema.parse(JSON.parse(summary));
+    if (version === 1 && resource === hostResource(record.hostId))
+      return {
+        ...record,
+        actor: ActorRefSchema.parse(JSON.parse(row.actor ?? 'null')),
+        authentication:
+          row.authentication === null
+            ? null
+            : AuditAuthenticationSchema.parse(JSON.parse(row.authentication)),
+      };
   } catch {
-    return damaged();
+    // Below, together with a row that another release wrote or that names two Hosts.
   }
+  return refuse('recovery_required', 'host-fence.record', 'load');
 }
 
-const readOutcome = (tx: StorageReadTx, requestEventId: string): FenceRequest['outcome'] =>
-  tx.get<NonNullable<FenceRequest['outcome']>>(
-    `SELECT audit_event_id AS auditEventId, outcome AS state, error_code AS code, occurred_at AS at
+const OutcomeSchema = z.discriminatedUnion('state', [
+  z.object({ state: z.literal('succeeded'), code: z.null() }),
+  z.object({ state: z.literal('failed'), code: z.string().min(1) }),
+]);
+
+function readOutcome(
+  tx: StorageReadTx,
+  { auditEventId: requestEventId, resource }: RequestRow
+): FenceRequest['outcome'] {
+  const auditEventId = outcomeAuditId(requestEventId);
+  const row = tx.get<{
+    readonly version: number;
+    readonly action: string;
+    readonly resource: string | null;
+    readonly state: string;
+    readonly code: string | null;
+    readonly at: string;
+  }>(
+    `SELECT schema_version AS version, action, resource, outcome AS state, error_code AS code,
+            occurred_at AS at
      FROM audit_events WHERE audit_event_id = ?`,
-    outcomeAuditId(requestEventId)
-  ) ?? null;
+    auditEventId
+  );
+  if (!row) return null;
+  const outcome = OutcomeSchema.safeParse(row);
+  if (
+    !outcome.success ||
+    row.version !== 1 ||
+    row.action !== FENCE_OUTCOME_ACTION ||
+    row.resource !== resource
+  )
+    return refuse('recovery_required', 'host-fence.outcome', 'load');
+  return { auditEventId, ...outcome.data, at: row.at };
+}
 
 /** The requests without an outcome, of one Host or of all of them. A Host has at most one. */
 const openRequests = (tx: StorageReadTx, hostId: string | null): RequestRow[] =>
@@ -252,7 +294,7 @@ const openRequests = (tx: StorageReadTx, hostId: string | null): RequestRow[] =>
       hostId,
       hostId === null ? null : hostResource(hostId)
     )
-    .filter(({ auditEventId }) => readOutcome(tx, auditEventId) === null);
+    .filter((request) => readOutcome(tx, request) === null);
 
 /** Writes the outcome of a request in the name of the person who sent it. */
 function appendOutcome(
@@ -261,23 +303,21 @@ function appendOutcome(
   notDoneBecause: string | null,
   now: string
 ): void {
-  const { hostId, ended } = recordOf(request);
+  const { hostId, actor, authentication } = recordOf(request);
   appendAuditEvent(
     tx,
     prepareAuditEvent({
       auditEventId: outcomeAuditId(request.auditEventId),
       requestId: request.requestId,
-      actor: ActorRefSchema.parse(JSON.parse(request.actor ?? 'null')),
-      ...(request.authentication
-        ? { authentication: AuditAuthenticationSchema.parse(JSON.parse(request.authentication)) }
-        : {}),
+      actor,
+      ...(authentication ? { authentication } : {}),
       category: 'system',
       action: FENCE_OUTCOME_ACTION,
       resource: hostResource(hostId),
       outcome: notDoneBecause === null ? 'succeeded' : 'failed',
       errorCode: notDoneBecause,
       severity: 'warning',
-      summary: JSON.stringify({ hostId, request: request.auditEventId, ended }),
+      summary: JSON.stringify({ hostId, request: request.auditEventId }),
       now: new Date(now),
     })
   );
@@ -300,6 +340,8 @@ const SettleInputSchema = z.strictObject({
   hostId: z.string().min(1).nullable(),
   /** Why nothing can come of an open request any more. Null while its decision may still run. */
   notDoneBecause: z.string().min(1).nullable(),
+  /** The one request that this reason is about. Without it, the reason holds for each open request. */
+  requestEventId: z.string().min(1).optional(),
 });
 type SettleInput = z.output<typeof SettleInputSchema>;
 
@@ -378,10 +420,10 @@ export const hostFenceStorageOperations = defineOwnerStorageOperations('Hosts', 
         const row =
           readRequestRow(tx, auditEventId) ??
           refuse('recovery_required', 'host-fence.audit', 'load');
-        const { hostId, requested, ended } = recordOf(row);
+        const { hostId, requested, ends } = recordOf(row);
         if (requested !== requestedBy(input))
           refuse('recovery_required', 'host-fence.request', 'load');
-        return { auditEventId, hostId, ended, outcome: readOutcome(tx, auditEventId) };
+        return { auditEventId, hostId, ends, outcome: readOutcome(tx, row) };
       },
     },
     receipt: {
@@ -422,10 +464,11 @@ export const hostFenceStorageOperations = defineOwnerStorageOperations('Hosts', 
       for (const earlier of openRequests(ctx.readTx, hostId))
         appendOutcome(ctx.tx, earlier, 'nanohost_fence_superseded', ctx.now);
       const record: FenceRequestRecord = {
+        schemaVersion: 1,
         hostId,
         requested: requestedBy(input),
         hostRevision: seen.hostRevision,
-        ended: seen.ended,
+        ends: seen.ends,
       };
       appendAuditEvent(
         ctx.tx,
@@ -495,14 +538,21 @@ export const hostFenceStorageOperations = defineOwnerStorageOperations('Hosts', 
     validateOutput: (value: unknown) => value as null,
     answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, { hostId, notDoneBecause }: SettleInput): null => {
+    handler: (
+      ctx: StorageWriteContext,
+      { hostId, notDoneBecause, requestEventId }: SettleInput
+    ): null => {
       for (const request of openRequests(ctx.readTx, hostId)) {
         const host = ctx.ownerTx?.get<{ readonly state: HostLifecycleState }>(
           'SELECT lifecycle_state AS state FROM nanohost_runtime_targets WHERE target_id = ?',
           recordOf(request).hostId
         );
         if (host?.state === 'Fenced') appendOutcome(ctx.tx, request, null, ctx.now);
-        else if (notDoneBecause !== null) appendOutcome(ctx.tx, request, notDoneBecause, ctx.now);
+        else if (
+          notDoneBecause !== null &&
+          (requestEventId ?? request.auditEventId) === request.auditEventId
+        )
+          appendOutcome(ctx.tx, request, notDoneBecause, ctx.now);
       }
       return null;
     },

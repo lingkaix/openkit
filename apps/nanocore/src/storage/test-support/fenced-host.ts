@@ -28,8 +28,13 @@ export async function requestHostFence(
     outcome: 'unknown',
     severity: 'warning',
     summary: JSON.stringify({
-      ...{ hostId, requested: 'a request of this test', hostRevision: host.hostRevision },
-      ended: {
+      ...{
+        schemaVersion: 1,
+        hostId,
+        requested: 'a request of this test',
+        hostRevision: host.hostRevision,
+      },
+      ends: {
         turns: 0,
         sandboxes: 0,
         threadStorages: 0,

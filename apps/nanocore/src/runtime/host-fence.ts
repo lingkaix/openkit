@@ -278,7 +278,7 @@ export function createHostFenceOperations(deps: {
     const { turns, sandboxes, threadStorages, storagesInRemoval, transportTokens } = answer.ends;
     const seen = {
       hostRevision: host.hostRevision,
-      ended: {
+      ends: {
         turns: turns.count,
         sandboxes: sandboxes.count,
         threadStorages: threadStorages.count,
@@ -302,7 +302,9 @@ export function createHostFenceOperations(deps: {
         });
       } catch (error) {
         if (error instanceof OperationError)
-          await settleHostFencesOffMain(dataRoot, { hostId, notDoneBecause: error.code });
+          await settleHostFencesOffMain(dataRoot, {
+            ...{ hostId, notDoneBecause: error.code, requestEventId: request.auditEventId },
+          });
         // Nobody knows whether it is done. The Host works no more in this process, and the same request,
         // or the next start, finds out.
         else if (!(error instanceof ControlStoreWorkerError) || error.commit !== 'not-committed')
@@ -341,7 +343,7 @@ export function createHostFenceOperations(deps: {
         const earlier = await client().findReplay(coreTarget(dataRoot), ops.request, input);
         const known = earlier?.value ?? (await openRequest(input));
         const request = known.outcome ? known : await decide(input, known);
-        const { outcome, ended } = request;
+        const { outcome, ends } = request;
         if (outcome?.state !== 'succeeded')
           throw new OperationError(
             outcome?.code ?? 'recovery_required',
@@ -358,7 +360,7 @@ export function createHostFenceOperations(deps: {
           );
         });
         const { auditEventId, at } = outcome;
-        return { hostId, state: 'fenced' as const, fencedAt: at, auditEventId, ended };
+        return { hostId, state: 'fenced' as const, fencedAt: at, auditEventId, ended: ends };
       });
     },
   };

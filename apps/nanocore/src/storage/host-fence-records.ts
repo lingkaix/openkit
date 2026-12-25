@@ -1,4 +1,4 @@
-import type { StorageReadTx } from './core-write-operation-table.js';
+import { StorageOperationRefusalError, type StorageReadTx } from './core-write-operation-table.js';
 
 /*
  * The Audit events of the decision that a Host never comes back.
@@ -18,11 +18,16 @@ export const hostResource = (hostId: string): string => `nanohost:${hostId}`;
 
 /** Whether the Core store has the outcome that this Host is fenced. Nobody can take that back. */
 export function isHostFenceRecorded(coreTx: StorageReadTx, hostId: string): boolean {
-  return (
-    coreTx.get(
-      `SELECT 1 FROM audit_events WHERE action = ? AND resource = ? AND outcome = 'succeeded' LIMIT 1`,
-      FENCE_OUTCOME_ACTION,
-      hostResource(hostId)
-    ) !== undefined
+  const outcomes = coreTx.all<{ readonly version: number; readonly isFenced: 0 | 1 }>(
+    `SELECT schema_version AS version, outcome = 'succeeded' AND error_code IS NULL AS isFenced
+     FROM audit_events WHERE action = ? AND resource = ?`,
+    FENCE_OUTCOME_ACTION,
+    hostResource(hostId)
   );
+  // A record of another version could say that the Host is fenced, so it does not count as "not fenced".
+  if (outcomes.some(({ version }) => version !== 1))
+    throw new StorageOperationRefusalError('recovery_required', {
+      ...{ owner: 'Hosts', check: 'host-fence.outcome', stage: 'load' },
+    });
+  return outcomes.some(({ isFenced }) => isFenced === 1);
 }

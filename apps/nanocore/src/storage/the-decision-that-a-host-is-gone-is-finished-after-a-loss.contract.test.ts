@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { cp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { createHostFenceOperations } from '../runtime/host-fence.js';
@@ -87,7 +88,7 @@ async function decide(core: Core, requestId?: string) {
   return { view, send, reply: await send() };
 }
 
-/** Every request of the decision and every outcome, the oldest first. */
+/** Every request of the decision and every outcome, the oldest first, with the name that it gives its counts. */
 async function records(core: Core) {
   const { auditEvents } = ok(
     await core.call('audit.server-list', { limit: 200 }, seed.team.administrator.session)
@@ -96,16 +97,24 @@ async function records(core: Core) {
     readonly action: string;
     readonly outcome: string;
     readonly errorCode: string | null;
+    readonly summary: string;
     readonly actor: { readonly id: string };
   }
   return (auditEvents as Event[])
     .filter(({ action }) => action.startsWith('nanohost.fence'))
-    .map(({ action, outcome, errorCode, actor }) => [action, outcome, errorCode, actor.id])
+    .map(({ action, outcome, errorCode, summary, actor }) => {
+      const counts = Object.keys(JSON.parse(summary)).filter((name) => /^end(s|ed)$/.test(name));
+      return [action, outcome, errorCode, counts.join() || 'no counts', actor.id];
+    })
     .reverse();
 }
-const requested = ({ userId }: Person) => ['nanohost.fence-request', 'unknown', null, userId];
-const fenced = ({ userId }: Person) => ['nanohost.fence', 'succeeded', null, userId];
-const notDone = ({ userId }: Person, why: string) => ['nanohost.fence', 'failed', why, userId];
+const requested = ({ userId }: Person) => [
+  ...['nanohost.fence-request', 'unknown', null, 'ends', userId],
+];
+const fenced = ({ userId }: Person) => ['nanohost.fence', 'succeeded', null, 'no counts', userId];
+const notDone = ({ userId }: Person, why: string) => [
+  ...['nanohost.fence', 'failed', why, 'no counts', userId],
+];
 
 it('finishes a decision once when Core ended before it wrote the outcome', async () => {
   const { owner } = seed.team;
@@ -189,6 +198,28 @@ it('carries out the same request when the store of the Host refused it, and clos
   change(places, 'DROP TRIGGER refuse_fence');
   const done = ok(await send());
   expect(ok(await send())).toEqual(done);
+
+  // A later release can add a count to the record. It does not reach the answer of this one.
+  const rewrite = (path: string, value: string) =>
+    change(
+      coreDbPath(core.dataRoot),
+      `UPDATE audit_events SET summary = json_set(summary, '${path}', ${value})
+       WHERE action = 'nanohost.fence-request'`
+    );
+  rewrite('$.ends.later', '3');
+  expect(ok(await send())).toEqual(done);
+  // It can also give the record another meaning, and says so with the version.
+  rewrite('$.schemaVersion', '2');
+  expect((await send()).body).toMatchObject({ code: 'recovery_required' });
+  rewrite('$.schemaVersion', '1');
+  const actor = (json: string) =>
+    change(
+      coreDbPath(core.dataRoot),
+      `UPDATE audit_events SET actor_json = ${json} WHERE action = 'nanohost.fence-request'`
+    );
+  actor(`'{"kind":'`);
+  expect((await send()).body).toMatchObject({ code: 'recovery_required' });
+  actor(`json_object('kind', 'user', 'id', '${administrator.userId}')`);
   expect(sorted(await records(core))).toEqual(sorted([...superseded, fenced(administrator)]));
 }, 240_000);
 
@@ -225,8 +256,8 @@ it('stores the files that the Host sent before it was lost, also when their stor
   expect(await files.timesTaken(core, seed)).toBe(1);
 }, 180_000);
 
-it('records why nothing came of a request when the Host calls before the decision', async () => {
-  const { administrator } = seed.team;
+it('records why nothing came of a request when the Host calls before the decision, and leaves the request of another person open', async () => {
+  const { owner, administrator } = seed.team;
   const { core: before, host } = await openWorkers(seed);
   await crash({ core: before, host });
   const { dataRoot } = before;
@@ -236,6 +267,15 @@ it('records why nothing came of a request when the Host calls before the decisio
     database.close();
     return found.length;
   };
+  /** Another person sends the same request at that moment. */
+  const alsoAsks = () =>
+    change(
+      coreDbPath(dataRoot),
+      `CREATE TEMP TABLE other AS SELECT * FROM audit_events WHERE action = 'nanohost.fence-request';
+       UPDATE other SET audit_event_id = '${allocateEntityId('aud')}', request_id = '${randomUUID()}',
+         actor_json = json_object('kind', 'user', 'id', '${owner.userId}');
+       INSERT INTO audit_events SELECT * FROM other;`
+    );
   // The Host calls as soon as the request is stored. No test can hit that moment from outside.
   const operations = createHostFenceOperations({
     ...{ dataRoot, mode: 'server', releaseSandboxes() {} },
@@ -243,7 +283,11 @@ it('records why nothing came of a request when the Host calls before the decisio
       configured: undefined,
       sessionAuthority: { authoritativeConnection: () => undefined, fenceAuthoritative() {} },
       calls: {
-        of: () => ({ lastAt: null, isRecent: count('nanohost.fence-request') > 0 }),
+        of: () => {
+          const requests = count('nanohost.fence-request');
+          if (requests === 1) alsoAsks();
+          return { lastAt: null, isRecent: requests > 0 };
+        },
         hasListened: () => true,
       },
     } as never,
@@ -265,8 +309,15 @@ it('records why nothing came of a request when the Host calls before the decisio
   });
   await shutdownAllCoreStorageClients();
   const core = await start(before);
-  expect(await records(core)).toEqual([
-    requested(administrator),
-    notDone(administrator, 'nanohost_not_silent'),
-  ]);
+  // Only the start of Core ended the request of the other person.
+  const told = await records(core);
+  expect(told).toHaveLength(4);
+  expect(told).toEqual(
+    expect.arrayContaining([
+      requested(administrator),
+      notDone(administrator, 'nanohost_not_silent'),
+      requested(owner),
+      notDone(owner, 'nanohost_fence_interrupted'),
+    ])
+  );
 });
