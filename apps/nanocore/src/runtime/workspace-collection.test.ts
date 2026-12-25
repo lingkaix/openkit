@@ -14,6 +14,7 @@ import {
   type SandboxCaptureStateResult,
 } from '../storage/execution-turn-storage-ops.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { EMPTY_DIRECTORY } from './workspace-collect-wire.js';
 import { createWorkerFiles } from './workspace-collection.js';
 
 vi.mock('../storage/execution-turn-storage-ops.js', async (importOriginal) => {
@@ -50,6 +51,7 @@ const WORKER: CollectedWorker = {
   workSlot: 'th_11111111-1111-7111-8111-111111111111',
   attachmentGeneration: 1,
   sandboxRuntimeId: 'sbxi_11111111-1111-7111-8111-111111111111',
+  sandboxBindingRef: 'sbb_11111111-1111-7111-8111-111111111111',
   launchId: 'launch_11111111-1111-7111-8111-111111111111',
   threadId: 'th_11111111-1111-7111-8111-111111111111',
   turnId: 'tu_11111111-1111-7111-8111-111111111111',
@@ -57,7 +59,9 @@ const WORKER: CollectedWorker = {
   attemptId: 'att_11111111-1111-7111-8111-111111111111',
 };
 
-const EMPTY_PAIR = { kind: 'empty' as const };
+const EMPTY_PAIR = EMPTY_DIRECTORY;
+const HEAD_PAIR = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
+const HANDOFF_STUB = {} as Awaited<ReturnType<typeof recordSandboxReleaseHandoffOffMain>>;
 
 function makeState(options: {
   readonly workspaceLifecycleState: string | null;
@@ -90,11 +94,7 @@ function makeState(options: {
                     stagingPath,
                     byteLength: 10,
                     sha256: `sha256:${sha256Hex('0123456789')}`,
-                    head: {
-                      kind: 'snapshot',
-                      snapshotId: 'snap_1',
-                      treeDigest: `sha256:${'b'.repeat(64)}`,
-                    },
+                    head: HEAD_PAIR,
                     previousHead: EMPTY_PAIR,
                     acceptedBase: EMPTY_PAIR,
                     unstable: false,
@@ -115,7 +115,7 @@ function makeState(options: {
           NonNullable<SandboxCaptureStateResult['capture']>['request']['transfer']
         >);
   return {
-    cursor: { acceptedBase: EMPTY_PAIR, head: EMPTY_PAIR },
+    cursor: { acceptedBase: EMPTY_PAIR, head: EMPTY_PAIR, acceptedCommit: null },
     workspaceLifecycleState,
     uncollected: [],
     capture: {
@@ -154,7 +154,7 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
       generation: 1,
     });
     vi.mocked(recordUnavailableFilesOffMain).mockResolvedValue(undefined);
-    vi.mocked(recordSandboxReleaseHandoffOffMain).mockResolvedValue(undefined);
+    vi.mocked(recordSandboxReleaseHandoffOffMain).mockResolvedValue(HANDOFF_STUB);
 
     const files = createWorkerFiles('/tmp/data-root', 60_000);
     const signal = new AbortController().signal;
@@ -213,7 +213,7 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
         write: vi.fn().mockRejectedValueOnce(publishError),
       } as unknown as ReturnType<typeof getCoreStorageClient>);
       vi.mocked(recordUnavailableFilesOffMain).mockResolvedValue(undefined);
-      vi.mocked(recordSandboxReleaseHandoffOffMain).mockResolvedValue(undefined);
+      vi.mocked(recordSandboxReleaseHandoffOffMain).mockResolvedValue(HANDOFF_STUB);
 
       const files = createWorkerFiles('/tmp/data-root', 60_000);
       const result = await files.settle(WORKER, {
@@ -240,7 +240,7 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
     });
     vi.mocked(readSandboxCaptureStateOffMain).mockResolvedValue(archivingInFlight);
     vi.mocked(recordUnavailableFilesOffMain).mockResolvedValue(undefined);
-    vi.mocked(recordSandboxReleaseHandoffOffMain).mockResolvedValue(undefined);
+    vi.mocked(recordSandboxReleaseHandoffOffMain).mockResolvedValue(HANDOFF_STUB);
 
     const files = createWorkerFiles('/tmp/data-root', 60_000);
     const result = await files.settle(WORKER, {

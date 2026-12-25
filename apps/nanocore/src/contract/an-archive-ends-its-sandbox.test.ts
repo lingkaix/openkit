@@ -1,7 +1,13 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, stopCores } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  type Person,
+  stopCores,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   CANCELLED,
@@ -61,7 +67,7 @@ afterAll(async () => {
 async function workspaceStatusOf(
   core: Core,
   workspaceId: string,
-  session: string
+  session: Person['session']
 ): Promise<string | undefined> {
   const { items } = ok(await core.call('workspace.list', {}, session));
   const found = (
@@ -76,7 +82,7 @@ async function workspaceStatusOf(
 async function confirmArchiveStart(
   core: Core,
   workspaceId: string,
-  session: string
+  session: Person['session']
 ): Promise<{
   readonly requestId: string;
   readonly status: number;
@@ -101,7 +107,7 @@ async function confirmArchiveStart(
 async function waitArchivedAndReleased(
   core: Core,
   workspaceId: string,
-  session: string,
+  session: Person['session'],
   limitMs = ARCHIVE_FINISH_LIMIT_MS
 ): Promise<void> {
   const deadline = Date.now() + limitMs;
