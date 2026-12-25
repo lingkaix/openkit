@@ -7,9 +7,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
+  configuredCorePorts,
   disposeCores,
   endsWhenItsCaseEnds,
   fixtureRoot,
+  freePort,
   startCore,
 } from './core-process.js';
 
@@ -463,6 +465,60 @@ it('keeps the shared OutsideHost connected and serving the next case', async () 
       expect(sharedOutput).toContain(
         'ok 2 - shared-outside-host.test.ts > keeps the shared OutsideHost connected and serving the next case'
       );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips configured Core ports and holds colliding reservations until a distinct port is found', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'openkit-core-ports-'));
+    try {
+      expect(await configuredCorePorts(dir)).toEqual(new Set());
+      await mkdir(join(dir, 'config'), { recursive: true });
+      await writeFile(
+        join(dir, 'config', 'server.jsonc'),
+        `{
+          // JSONC comment should still parse cleanly
+          "server": { "bind": { "host": "127.0.0.1", "port": 41234 } },
+          "nanohost": {
+            "bind": { "host": "127.0.0.1", "port": 41235 },
+            "rendezvousUrl": "http://127.0.0.1:41236"
+          }
+        }`
+      );
+      const excluded = await configuredCorePorts(dir);
+      expect(excluded).toEqual(new Set([41234, 41235, 41236]));
+
+      const events: string[] = [];
+      const sequence = [41235, 41234, 41237];
+      let cursor = 0;
+      const picked = await freePort(excluded, async () => {
+        const port = sequence[cursor++]!;
+        events.push(`open:${port}`);
+        return {
+          port,
+          close: async () => {
+            events.push(`close:${port}`);
+          },
+        };
+      });
+      expect(picked).toBe(41237);
+      // Excluded ports stay held until the distinct port is reserved, then all reservations close.
+      expect(events.slice(0, 3)).toEqual(['open:41235', 'open:41234', 'open:41237']);
+      expect(events.slice(3)).toEqual(
+        expect.arrayContaining(['close:41237', 'close:41235', 'close:41234'])
+      );
+      expect(events).toHaveLength(6);
+
+      // Fail closed if every probe collides with the excluded set.
+      await expect(
+        freePort(new Set([41235]), async () => ({ port: 41235, close: async () => {} }))
+      ).rejects.toThrow('outside the excluded set');
+
+      // Real loopback probe also skips an excluded port.
+      const realExcluded = await freePort();
+      const realDistinct = await freePort(new Set([realExcluded]));
+      expect(realDistinct).not.toBe(realExcluded);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

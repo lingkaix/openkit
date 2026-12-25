@@ -12,11 +12,12 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { parse as parseJsonc } from 'jsonc-parser';
 import { reportEnvironment, reportOfProcess, testBuildDirectory } from './coverage-reports.js';
 
 /** Vitest is present for NanoCore cases. Browser e2e loads this helper without the Vitest runner. */
@@ -374,16 +375,79 @@ async function compiledCoreWithDrizzle(identified: boolean, drizzleDir?: string)
   return app;
 }
 
-async function freePort(): Promise<number> {
-  const reservation = createServer();
+interface PortReservation {
+  readonly port: number;
+  close(): Promise<void>;
+}
+
+async function reserveLoopbackPort(): Promise<PortReservation> {
+  const reservation: Server = createServer();
   await new Promise<void>((resolve, reject) => {
     reservation.once('error', reject);
     reservation.listen(0, '127.0.0.1', resolve);
   });
   const address = reservation.address();
-  await new Promise<void>((resolve) => reservation.close(() => resolve()));
-  if (!address || typeof address === 'string') throw new Error('No loopback port is available.');
-  return address.port;
+  const close = () => new Promise<void>((resolve) => reservation.close(() => resolve()));
+  if (!address || typeof address === 'string') {
+    await close();
+    throw new Error('No loopback port is available.');
+  }
+  return { port: address.port, close };
+}
+
+/**
+ * Reserves one unused loopback TCP port, skipping any port in `exclude`.
+ *
+ * Excluded collisions are held open until a distinct port is obtained so the OS cannot hand out
+ * the same port on consecutive probes.
+ */
+export async function freePort(
+  exclude: ReadonlySet<number> = new Set(),
+  reserve: () => Promise<PortReservation> = reserveLoopbackPort
+): Promise<number> {
+  const held: PortReservation[] = [];
+  try {
+    for (let attempt = 0; attempt < 64; attempt += 1) {
+      const reservation = await reserve();
+      if (!exclude.has(reservation.port)) {
+        await reservation.close();
+        return reservation.port;
+      }
+      held.push(reservation);
+    }
+    throw new Error('Could not find a loopback port outside the excluded set.');
+  } finally {
+    await Promise.all(held.map((reservation) => reservation.close()));
+  }
+}
+
+/** Reads every TCP port already named in a Data Root's `config/server.jsonc`, if readable. */
+export async function configuredCorePorts(dataRoot: string): Promise<Set<number>> {
+  const ports = new Set<number>();
+  let text: string;
+  try {
+    text = await readFile(join(dataRoot, 'config', 'server.jsonc'), 'utf8');
+  } catch {
+    return ports;
+  }
+  const parsed = parseJsonc(text) as {
+    server?: { bind?: { port?: unknown } };
+    nanohost?: { bind?: { port?: unknown }; rendezvousUrl?: unknown };
+  } | null;
+  for (const candidate of [parsed?.server?.bind?.port, parsed?.nanohost?.bind?.port]) {
+    if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) {
+      ports.add(candidate);
+    }
+  }
+  if (typeof parsed?.nanohost?.rendezvousUrl === 'string') {
+    try {
+      const urlPort = Number(new URL(parsed.nanohost.rendezvousUrl).port);
+      if (Number.isInteger(urlPort) && urlPort > 0) ports.add(urlPort);
+    } catch {
+      // Malformed rendezvousUrl is left for Core's own boot validation.
+    }
+  }
+  return ports;
 }
 
 /** What no answer may show, with a name for the message (A-SBX-73, A-PRT-122). */
@@ -488,7 +552,7 @@ export function coreProcessEnv(
  * The build is the one that the Vitest setup compiles once for each run. A start that does not become healthy rejects with the process output.
  */
 export async function startCore(options: CoreStart) {
-  const port = await freePort();
+  const port = await freePort(await configuredCorePorts(options.dataRoot));
   const baseUrl = `http://127.0.0.1:${port}`;
   const app = await compiledCoreWithDrizzle(options.identified ?? false, options.drizzleDir);
   const entry = join(app, 'dist', 'index.js');

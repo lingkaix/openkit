@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
@@ -10,7 +9,11 @@ import type {
   Person,
   Reply,
 } from '../../../nanocore/src/test-support/core-process.js';
-import { ok } from '../../../nanocore/src/test-support/core-process.js';
+import {
+  configuredCorePorts,
+  freePort,
+  ok,
+} from '../../../nanocore/src/test-support/core-process.js';
 import { createMcpHttpStub } from '../../../nanocore/src/test-support/mcp-http-stub.js';
 import {
   useModelProvider as applyModelProvider,
@@ -43,14 +46,6 @@ export interface StandInWorkers {
   stop(): Promise<void>;
 }
 
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as { port: number };
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
-
 /** Starts the stand-in model that Worker Turns call. */
 export function startStandInModel(): Promise<ModelProvider> {
   return startModelProvider(() => ({ text: 'The work is done.' }));
@@ -81,7 +76,7 @@ export async function seedStandInModel(dataRoot: string, provider: ModelProvider
 export async function configureStandInHost(
   dataRoot: string
 ): Promise<{ readonly port: number; readonly slots: string }> {
-  const port = await freePort();
+  const port = await freePort(await configuredCorePorts(dataRoot));
   const slots = join(dirname(dataRoot), `host-credentials-${randomUUID()}`);
   await mkdir(slots, { recursive: true });
   const { deploymentId } = JSON.parse(

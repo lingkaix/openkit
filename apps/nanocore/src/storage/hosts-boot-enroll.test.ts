@@ -11,14 +11,15 @@ import {
 } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { type ClientHttp2Session, connect } from 'node:http2';
-import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { HostDesiredSetSchema } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
+  configuredCorePorts,
   disposeCores,
+  freePort,
   ok,
   openSession,
   setUpAdministrator,
@@ -28,14 +29,6 @@ import {
 import { serverStoragePath } from './fs-layout.js';
 
 afterAll(disposeCores);
-
-async function freePort(): Promise<number> {
-  const reservation = createServer();
-  await new Promise<void>((resolve) => reservation.listen(0, '127.0.0.1', resolve));
-  const { port } = reservation.address() as { port: number };
-  await new Promise((resolve) => reservation.close(resolve));
-  return port;
-}
 
 function damageTablePage(path: string, table: string): void {
   const database = new Database(path);
@@ -53,7 +46,7 @@ function damageTablePage(path: string, table: string): void {
 async function writeNanoHostConfig(
   dataRoot: string
 ): Promise<{ readonly port: number; readonly slots: string }> {
-  const port = await freePort();
+  const port = await freePort(await configuredCorePorts(dataRoot));
   const slots = join(dirname(dataRoot), 'host-credentials');
   await mkdir(slots, { recursive: true });
   const { deploymentId } = JSON.parse(
