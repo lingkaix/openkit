@@ -1088,7 +1088,7 @@ interface DerivedSandboxMember extends OpenExecutionSandboxMember {
 }
 
 /**
- * Single Execution member derivation for one Sandbox (`cleanroom-s2-accept-1224.md` F4).
+ * Single Execution member derivation for one Sandbox.
  * Shared by `execution.sandbox.list-open`, `execution.sandbox.lifecycle` (`complete-stop`),
  * and `findPendingPlaceFileDeliveriesInTx` so all three cannot drift.
  */
@@ -1244,7 +1244,7 @@ export type PendingPlaceFileDeliveryResult =
   | { readonly status: 'unreadable'; readonly detail: string };
 
 /**
- * Execution-owned accept rule for a Workspace place P (`cleanroom-s2-accept-1224.md`):
+ * Execution-owned accept rule for a Workspace place P (`A-STO-122`):
  * an accept waits exactly while some collectible member of a non-Stopped Sandbox holding P
  * still owes its files record and can still produce it (or, on a Fenced Host, while Core
  * still holds a Host capture answer for that member). Every read is scoped strictly to P.

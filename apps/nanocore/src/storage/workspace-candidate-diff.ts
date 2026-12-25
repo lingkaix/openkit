@@ -726,14 +726,6 @@ export function isChangeSetSuperseded(
 }
 
 /**
- * Correction A1 + N4-A1 + N4-B3 single-step slot-collection guard run inside `files.review.finish`
- * (`readsCore` + `readsNanoHost`): refuses advancing `acceptedBase` when any live collect transfer
- * or uncollected attempt in the current Workspace DB generation can still deliver files to this
- * slot. Attempts from before the current DB generation, purged/lost Volumes (`Deleted` / `Lost`),
- * and terminally `Fenced` Hosts cannot bring files any more and do not block; unreadable stored
- * storage choices fail closed (N4-B3).
- */
-/**
  * One read-transaction visibility filter for workspace sync records, delegating every Thread check
  * directly to `mayReadThreadRecord`.
  *

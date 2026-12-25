@@ -31,7 +31,7 @@ import { CORE_CALLER } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
 
 /*
- * Clean-room accept-rule contract (cleanroom-s2-accept-1224.md & brief-s2-accept-cleanroom-1224.md):
+ * Accepting a review never loses files that can still arrive (`A-STO-122`):
  * An accept on a place P waits exactly while some Worker of P in a non-Stopped Sandbox still owes
  * its files record and can still produce it (or, on a Fenced Host, while Core still holds the
  * Host's answer for it). Every read is scoped to P and refuses with actionable words.
@@ -396,7 +396,7 @@ function seedHeldCaptureAnswer(
   }
 }
 
-describe('Clean-room accept rule contract (cleanroom-s2-accept-1224.md)', () => {
+describe('accepting a review never loses files that can still arrive (A-STO-122)', () => {
   let provider: ModelProvider;
   let team: Awaited<ReturnType<typeof seedTeam>>;
 
@@ -1425,7 +1425,7 @@ describe('Clean-room accept rule contract (cleanroom-s2-accept-1224.md)', () => 
     );
   }, 60_000);
 
-  it('Precision (review-rc7-s2-node6-fixes-1225.md): a later not-collected (unavailable) record on P does NOT supersede the earlier review or block accept', async () => {
+  it('a later not-collected (unavailable) record on P does NOT supersede the earlier review or block accept', async () => {
     const { core, workspaceId, owner } = await bootFreshCore();
     const { threadId, turnIds } = await createThreadAndTurns(
       core,
