@@ -46,6 +46,7 @@ import type { StorageWriteTx } from './core-write-operation-table.js';
 import {
   deriveSandboxDrainCutoffAt,
   listOpenExecutionSandboxesOffMain,
+  MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS,
   mutateExecutionSandboxLifecycleOffMain,
   parseParticipantCloseIntent,
   parseParticipantDisposeIntent,
@@ -67,6 +68,11 @@ import {
 
 const IMAGE_DIGEST = `sha256:${'a'.repeat(64)}`;
 const SCOPE_DIGEST = `sha256:${'b'.repeat(64)}`;
+const EXPOSURE_DIGEST_SHARED = `sha256:${'1'.repeat(64)}`;
+const EXPOSURE_DIGEST_OTHER = `sha256:${'2'.repeat(64)}`;
+const LAUNCH_SPEC_DIGEST = `sha256:${'3'.repeat(64)}`;
+const SHARING_GROUP_TOKEN = `sharing-v1:token:${'4'.repeat(64)}`;
+const SHARING_GROUP_OTHER = `sharing-v1:token:${'5'.repeat(64)}`;
 const RECEIPT_STORE_ID = 'c'.repeat(64);
 const PHYSICAL_EPOCH = 'hepoch_00000000-0000-7000-8000-000000000001';
 const BASE_TIME = '2026-12-25T10:00:00.000Z';
@@ -304,7 +310,7 @@ async function setupOnlineHostAndReadySandbox(
   const sandboxBindingRef = `sbind_${sandboxRuntimeId}`;
   const sandboxIntegrationBindingRef = `sibind_${sandboxRuntimeId}`;
   const createRequestId = `creq_${sandboxRuntimeId}`;
-  const compatKey = input.sandboxCompatibilityKey ?? `s8v2:${'d'.repeat(64)}`;
+  const compatKey = input.sandboxCompatibilityKey ?? `compat-v2:${'d'.repeat(64)}`;
 
   await mutateNanoHostRuntimeTargetOffMain(fixture.dataRoot, {
     kind: 'allocate',
@@ -664,10 +670,14 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       harnessInstanceId: 'hinst_codex_1',
       harnessHandleId: 'hnd_codex_1',
       participantId: 'sp_a',
-      expectedCompatibilityKey: sbx.compatKey,
-      sharingGroup: 's8-v1:shared',
-      exposureDigest: 'exp_same',
-      exposureVersion: 's8-v1',
+      sharing: {
+        expectedMembershipRevision: 1,
+        expectedCompatibilityKey: sbx.compatKey,
+        sharingGroup: SHARING_GROUP_TOKEN,
+        exposureDigest: EXPOSURE_DIGEST_SHARED,
+        exposureVersion: '2',
+        launchSpecDigest: LAUNCH_SPEC_DIGEST,
+      },
     });
 
     // Worker B joins as contributor on the same Volume (reservation_launch_id IS NULL) with its OWN slot!
@@ -727,6 +737,9 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       observedAt: BASE_TIME,
     });
 
+    const [afterJoinA] = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
+    const revAfterA = afterJoinA!.membershipRevision;
+
     // Conflicting duplicate harness_instance_id (same id, different adapter) fails closed instead of INSERT OR IGNORE!
     await expect(
       mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
@@ -750,10 +763,14 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
         harnessInstanceId: 'hinst_codex_1',
         harnessHandleId: 'hnd_codex_2',
         participantId: 'sp_b',
-        expectedCompatibilityKey: sbx.compatKey,
-        sharingGroup: 's8-v1:shared',
-        exposureDigest: 'exp_same',
-        exposureVersion: 's8-v1',
+        sharing: {
+          expectedMembershipRevision: revAfterA,
+          expectedCompatibilityKey: sbx.compatKey,
+          sharingGroup: SHARING_GROUP_TOKEN,
+          exposureDigest: EXPOSURE_DIGEST_SHARED,
+          exposureVersion: '2',
+          launchSpecDigest: LAUNCH_SPEC_DIGEST,
+        },
       })
     ).rejects.toMatchObject({ code: 'recovery_required' });
 
@@ -779,10 +796,14 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       harnessInstanceId: 'hinst_codex_2',
       harnessHandleId: 'hnd_codex_2',
       participantId: 'sp_b',
-      expectedCompatibilityKey: sbx.compatKey,
-      sharingGroup: 's8-v1:shared',
-      exposureDigest: 'exp_same',
-      exposureVersion: 's8-v1',
+      sharing: {
+        expectedMembershipRevision: revAfterA,
+        expectedCompatibilityKey: sbx.compatKey,
+        sharingGroup: SHARING_GROUP_TOKEN,
+        exposureDigest: EXPOSURE_DIGEST_SHARED,
+        exposureVersion: '2',
+        launchSpecDigest: LAUNCH_SPEC_DIGEST,
+      },
     });
 
     // Verify both Harness rows and both handles exist in nanohost.sqlite.
@@ -844,10 +865,15 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       },
     });
 
-    // Sandbox stays open (InUse) with B still Claimed, Volume still attached, and historicalLaunchIds includes A!
+    // Sandbox stays open (InUse) with B still Claimed, Volume still attached, historicalLaunchIds includes A,
+    // and listOpenExecutionSandboxesOffMain reads sp-j1: closeDeadlineAt via parseParticipantCloseIntent (28e5fe96 #1)!
     const [afterA] = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
     expect(afterA?.lifecycleState).toBe('open');
+    expect(afterA?.recoveryRequired).toBe(false);
     expect(afterA?.activeParticipantCount).toBe(1);
+    expect(afterA?.participants.find((p) => p.participantId === 'sp_a')?.closeDeadlineAt).toBe(
+      '2099-01-01T00:10:00.000Z'
+    );
     expect(afterA?.historicalLaunchIds).toEqual(
       expect.arrayContaining([workerA.launchId, workerB.launchId])
     );
@@ -1007,6 +1033,214 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     expect((await readWorkerStorageBindingOffMain(fixture.dataRoot, sbx.storageRef))?.state).toBe(
       'idle'
     );
+
+    // Every sp-j1: and sp-j2: commit uses closed schemaVersion 1 (28e5fe96 #1).
+    const nhIntents = new Database(nhPath, { readonly: true });
+    try {
+      const spRows = nhIntents
+        .prepare(
+          `SELECT original_key AS key, intent_json AS json
+           FROM lifecycle_original_commits
+           WHERE original_key LIKE 'sp-j1:%' OR original_key LIKE 'sp-j2:%'`
+        )
+        .all() as Array<{ key: string; json: string }>;
+      expect(spRows.length).toBeGreaterThanOrEqual(4);
+      for (const row of spRows) {
+        if (row.key.startsWith('sp-j1:')) {
+          const decoded = parseParticipantCloseIntent(row.json);
+          expect(decoded.kind).toBe('v1');
+        } else {
+          const decoded = parseParticipantDisposeIntent(row.json);
+          expect(decoded.kind).toBe('v1');
+        }
+      }
+    } finally {
+      nhIntents.close();
+    }
+  });
+
+  it('never assigns a neighbour slot to a creator or Worker without a participant row across all readers (6fea68ab B2/#8, 9967722a #6)', async () => {
+    const userId = allocateEntityId('usr');
+    const fixture = createStorageFixture([userId]);
+    cleanupFns.push(() => fixture.close());
+    attachNanoHost(fixture);
+    seedActiveUser(fixture.core, userId);
+    const tokenId = allocateEntityId('tok');
+    seedAccessToken(fixture.core, {
+      tokenId,
+      ownerUserId: userId,
+      workspaceIds: [fixture.workspaceId],
+    });
+
+    const creator = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'codex-creator',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+    const neighbour = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'pi-neighbour',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+    const orphan = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'pi-orphan',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+    const sbx = await setupOnlineHostAndReadySandbox(fixture, {
+      userId,
+      creator,
+      maxActiveTurns: 3,
+    });
+
+    // Creator has a backend session (`materializing`) and NO participant row yet.
+    await mutateWorkerBackendSessionOffMain(fixture.dataRoot, {
+      kind: 'materializing',
+      attemptId: creator.attemptId,
+      identity: {
+        launchId: creator.launchId,
+        backendKind: 'openshell',
+        backendSessionId: sbx.sandboxRuntimeId,
+        deploymentId: 'dep_s8',
+        packageSnapshotId: creator.packageSnapshotId,
+        runtimeTargetId: sbx.targetId,
+        stagingDirectoryRef: `server/runtime/worker-backend-sessions/${creator.packageSnapshotId}`,
+        transientProviderInstanceId: null,
+      },
+      backendVersion: '1.0.0',
+      backendLineage: { kind: 'reference', imageRef: `fixture@${IMAGE_DIGEST}` },
+      lineage: {
+        workspaceId: fixture.workspaceId,
+        threadId: creator.threadId,
+        turnId: creator.turnId,
+      },
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      observedAt: BASE_TIME,
+    });
+
+    // Neighbour admits its own distinct contributor slot and joins as a participant.
+    const storageBeforeN = (await readWorkerStorageBindingOffMain(
+      fixture.dataRoot,
+      sbx.storageRef
+    ))!;
+    const preparedN = prepareWorkerStorageContributor(
+      storageBeforeN,
+      {
+        workspaceId: fixture.workspaceId,
+        layout: BASE_LAYOUT,
+        responsibleUserId: userId,
+        threadId: neighbour.threadId,
+        purpose: 'work',
+      },
+      BASE_TIME,
+      storageBeforeN.attachmentGeneration
+    );
+    const updatedStorage = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'admit-contributor',
+      storageRef: sbx.storageRef,
+      expectedRevision: storageBeforeN.revision,
+      workspaceId: fixture.workspaceId,
+      layout: BASE_LAYOUT,
+      responsibleUserId: userId,
+      threadId: neighbour.threadId,
+      purpose: 'work',
+      authorizedContributorRefs: [
+        ...storageBeforeN.contributors.map((c) => c.contributorRef),
+        preparedN.contributorRef,
+      ],
+    });
+    const neighbourSlot = updatedStorage.contributors.find(
+      (c) => c.threadId === neighbour.threadId
+    )!.workSlotRef;
+    expect(neighbourSlot).not.toBe(sbx.creatorSlot);
+
+    await mutateWorkerBackendSessionOffMain(fixture.dataRoot, {
+      kind: 'materializing',
+      attemptId: neighbour.attemptId,
+      identity: {
+        launchId: neighbour.launchId,
+        backendKind: 'openshell',
+        backendSessionId: sbx.sandboxRuntimeId,
+        deploymentId: 'dep_s8',
+        packageSnapshotId: neighbour.packageSnapshotId,
+        runtimeTargetId: sbx.targetId,
+        stagingDirectoryRef: `server/runtime/worker-backend-sessions/${neighbour.packageSnapshotId}`,
+        transientProviderInstanceId: null,
+      },
+      backendVersion: '1.0.0',
+      backendLineage: { kind: 'reference', imageRef: `fixture@${IMAGE_DIGEST}` },
+      lineage: {
+        workspaceId: fixture.workspaceId,
+        threadId: neighbour.threadId,
+        turnId: neighbour.turnId,
+      },
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      observedAt: BASE_TIME,
+    });
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'join-participant',
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      workspaceId: fixture.workspaceId,
+      threadId: neighbour.threadId,
+      turnId: neighbour.turnId,
+      attemptId: neighbour.attemptId,
+      launchId: neighbour.launchId,
+      agentId: 'pi-neighbour',
+      principalId: userId,
+      adapterId: 'pi',
+      adapterVersion: '1.5.2',
+      runtimeFamily: 'pi',
+      imageDigest: IMAGE_DIGEST,
+      storageRef: sbx.storageRef,
+      attachmentGeneration: sbx.attachmentGeneration,
+      workSlotRef: neighbourSlot,
+      harnessInstanceId: 'h_neighbour',
+      harnessHandleId: 'hnd_neighbour',
+      participantId: 'sp_neighbour',
+      sharing: {
+        expectedMembershipRevision: 1,
+        expectedCompatibilityKey: sbx.compatKey,
+        sharingGroup: SHARING_GROUP_TOKEN,
+        exposureDigest: EXPOSURE_DIGEST_SHARED,
+        exposureVersion: '2',
+        launchSpecDigest: LAUNCH_SPEC_DIGEST,
+      },
+    });
+
+    // Orphan backend session has NEITHER a participant row NOR a contributor row.
+    await mutateWorkerBackendSessionOffMain(fixture.dataRoot, {
+      kind: 'materializing',
+      attemptId: orphan.attemptId,
+      identity: {
+        launchId: orphan.launchId,
+        backendKind: 'openshell',
+        backendSessionId: sbx.sandboxRuntimeId,
+        deploymentId: 'dep_s8',
+        packageSnapshotId: orphan.packageSnapshotId,
+        runtimeTargetId: sbx.targetId,
+        stagingDirectoryRef: `server/runtime/worker-backend-sessions/${orphan.packageSnapshotId}`,
+        transientProviderInstanceId: null,
+      },
+      backendVersion: '1.0.0',
+      backendLineage: { kind: 'reference', imageRef: `fixture@${IMAGE_DIGEST}` },
+      lineage: {
+        workspaceId: fixture.workspaceId,
+        threadId: orphan.threadId,
+        turnId: orphan.turnId,
+      },
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      observedAt: BASE_TIME,
+    });
+
+    const [listed] = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
+    expect(listed?.workSlotRef).toBe(sbx.creatorSlot);
+    const creatorMember = listed?.members.find((m) => m.attemptId === creator.attemptId);
+    const neighbourMember = listed?.members.find((m) => m.attemptId === neighbour.attemptId);
+    const orphanMember = listed?.members.find((m) => m.attemptId === orphan.attemptId);
+    expect(creatorMember?.workSlotRef).toBe(sbx.creatorSlot);
+    expect(neighbourMember?.workSlotRef).toBe(neighbourSlot);
+    expect(orphanMember?.workSlotRef).toBeNull();
   });
 
   it('enforces Draining monotonicity, derived cutoff without duplicate storage, restart survival, missing-deadline fallback, legacy sp-j1 decode, durable token fence, and corrupt intent fail-closed (A-SBX-34..40)', async () => {
@@ -1067,6 +1301,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       observedAt: BASE_TIME,
     });
 
+    let currentRev = 1;
     for (const [worker, pid, hid, hnd, slot] of [
       [workerA, 'sp_a', 'h_a', 'hnd_a', sbx.creatorSlot],
       [workerB, 'sp_b', 'h_b', 'hnd_b', 'slot_b'],
@@ -1092,13 +1327,23 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
         harnessInstanceId: hid,
         harnessHandleId: hnd,
         participantId: pid,
-        sharingGroup: 's8-v1:same',
-        exposureDigest: 'exp_same',
-        exposureVersion: 's8-v1',
+        sharing: {
+          expectedMembershipRevision: currentRev,
+          expectedCompatibilityKey: sbx.compatKey,
+          sharingGroup: SHARING_GROUP_TOKEN,
+          exposureDigest: EXPOSURE_DIGEST_SHARED,
+          exposureVersion: '2',
+          launchSpecDigest: LAUNCH_SPEC_DIGEST,
+        },
       });
+      const [refreshed] = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).filter(
+        (row) => row.sandboxRuntimeId === sbx.sandboxRuntimeId
+      );
+      currentRev = refreshed!.membershipRevision;
     }
 
-    // Worker A closes, stop unproved -> begin-drain fixes admitted set [sp_b] and deadline without storing duplicate cutoffAt!
+    // Worker A closes, stop unproved -> begin-drain validates workspaceId (9967722a smaller point)
+    // and enforces MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS (9967722a #9, 6fea68ab #11).
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'close-participant',
       sandboxRuntimeId: sbx.sandboxRuntimeId,
@@ -1106,6 +1351,33 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       closeRef: 'close_a',
       closeDeadlineAt: '2026-12-25T10:05:00.000Z',
     });
+    const wrongWorkspaceId = allocateEntityId('ws');
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'begin-drain',
+        sandboxRuntimeId: sbx.sandboxRuntimeId,
+        workspaceId: wrongWorkspaceId,
+        reason: 'member-stop-unproved',
+        triggerParticipantId: 'sp_a',
+        admittedDeadlines: { sp_b: '2026-12-25T10:30:00.000Z' },
+      })
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+
+    // Unbounded missing-deadline fallback (> drainedAt + MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS) is refused on write!
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'begin-drain',
+        sandboxRuntimeId: sbx.sandboxRuntimeId,
+        workspaceId: fixture.workspaceId,
+        reason: 'member-stop-unproved',
+        triggerParticipantId: 'sp_a',
+        admittedDeadlines: { sp_b: null },
+        missingDeadlineFallbackAt: new Date(
+          Date.now() + MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS + 60_000
+        ).toISOString(),
+      })
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+
     const deadlineB = '2026-12-25T10:30:00.000Z';
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'begin-drain',
@@ -1147,9 +1419,14 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
         harnessInstanceId: 'h_c',
         harnessHandleId: 'hnd_c',
         participantId: 'sp_c',
-        sharingGroup: 's8-v1:same',
-        exposureDigest: 'exp_same',
-        exposureVersion: 's8-v1',
+        sharing: {
+          expectedMembershipRevision: currentRev + 1,
+          expectedCompatibilityKey: sbx.compatKey,
+          sharingGroup: SHARING_GROUP_TOKEN,
+          exposureDigest: EXPOSURE_DIGEST_SHARED,
+          exposureVersion: '2',
+          launchSpecDigest: LAUNCH_SPEC_DIGEST,
+        },
       })
     ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
 
@@ -1236,7 +1513,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     expect(afterFenceRestart?.tokenFenced).toBe(true);
     expect(afterFenceRestart?.drainCutoffAt).toBe(deadlineB);
 
-    // Cutoff reached after restart -> S7 begin-stop closes Sandbox cleanly!
+    // Cutoff reached after restart -> S7 begin-stop closes Sandbox cleanly and writes v1 sp-j1: for sp_b (28e5fe96 #1)!
     const stopping = await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'begin-stop',
       sandboxRuntimeId: sbx.sandboxRuntimeId,
@@ -1244,8 +1521,28 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       stopDeadlineAt: '2026-12-25T10:35:00.000Z',
     });
     expect(stopping.lifecycleState).toBe('closing');
+    const nhAfterBeginStop = new Database(nhPath, { readonly: true });
+    try {
+      const spBClose = nhAfterBeginStop
+        .prepare(`SELECT intent_json FROM lifecycle_original_commits WHERE original_key = ?`)
+        .get(`sp-j1:${sbx.sandboxRuntimeId}:sp_b:stop_after_cutoff`) as
+        | { intent_json: string }
+        | undefined;
+      expect(spBClose).toBeDefined();
+      const parsedSpB = parseParticipantCloseIntent(spBClose!.intent_json);
+      expect(parsedSpB).toMatchObject({
+        kind: 'v1',
+        intent: {
+          schemaVersion: 1,
+          participantId: 'sp_b',
+          closeDeadlineAt: '2026-12-25T10:35:00.000Z',
+        },
+      });
+    } finally {
+      nhAfterBeginStop.close();
+    }
 
-    // Verify strict intent_json parsers: missing-deadline fallback, legacy sp-j1, and corrupt fail-closed.
+    // Verify strict intent_json parsers: bounded missing-deadline fallback, real rc.7 legacy sp-j1/sp-j2 decode, and corrupt fail-closed.
     const missingDeadlineIntent = parseSandboxDrainIntent(
       JSON.stringify({
         schemaVersion: 1,
@@ -1270,6 +1567,34 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       })
     );
     expect(deriveSandboxDrainCutoffAt(missingDeadlineIntent)).toBe('2026-12-25T10:15:00.000Z');
+    // Fallback later than drainedAt + MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS fails closed with recovery_required!
+    expect(() =>
+      parseSandboxDrainIntent(
+        JSON.stringify({
+          schemaVersion: 1,
+          workspaceId: fixture.workspaceId,
+          dbGeneration: 1,
+          sandboxIncarnation: sbx.sandboxRuntimeId,
+          reason: 'member-stop-unproved',
+          drainedAt: BASE_TIME,
+          triggerParticipantId: 'sp_a',
+          admittedParticipants: [
+            {
+              participantId: 'sp_b',
+              attemptId: workerB.attemptId,
+              turnId: workerB.turnId,
+              deadlineAt: null,
+            },
+          ],
+          missingDeadlineDecision: {
+            fallbackAt: new Date(
+              Date.parse(BASE_TIME) + MAX_SANDBOX_DRAIN_MISSING_DEADLINE_FALLBACK_MS + 1
+            ).toISOString(),
+            reason: 'participant-deadline-unrecorded',
+          },
+        })
+      )
+    ).toThrow(/Recovery is required/u);
     // Missing deadline WITHOUT missingDeadlineDecision fails closed with recovery_required!
     expect(() =>
       parseSandboxDrainIntent(
@@ -1293,30 +1618,202 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       )
     ).toThrow(/Recovery is required/u);
 
-    // Pre-S8 sp-j1: row without schemaVersion and closeDeadlineAt decodes as not recorded.
-    expect(parseParticipantCloseIntent(JSON.stringify({ kind: 'legacy' }))).toEqual({
+    // Exact pre-v1 rc.7 default transition rows decode cleanly; arbitrary legacy objects fail closed (28e5fe96 #1).
+    expect(
+      parseParticipantCloseIntent(
+        JSON.stringify({
+          object: 'SandboxParticipant',
+          subjectId: 'sp_rc7',
+          edgeId: 'J1',
+          nextState: 'Closing',
+        })
+      )
+    ).toEqual({
       kind: 'legacy-no-deadline',
       closeDeadlineAt: null,
     });
+    expect(
+      parseParticipantDisposeIntent(
+        JSON.stringify({
+          object: 'SandboxParticipant',
+          subjectId: 'sp_rc7',
+          edgeId: 'J2',
+          nextState: 'Disposed',
+        })
+      )
+    ).toEqual({ kind: 'legacy-unversioned' });
+    expect(() => parseParticipantCloseIntent(JSON.stringify({ kind: 'legacy' }))).toThrow();
+    expect(() => parseParticipantDisposeIntent(JSON.stringify({ kind: 'legacy' }))).toThrow();
     // Unknown schemaVersion or corrupt JSON fails closed with recovery_required for all four readers.
     expect(() => parseSandboxDrainIntent('{bad')).toThrow();
     expect(() => parseSandboxDrainIntent(JSON.stringify({ schemaVersion: 2 }))).toThrow();
     expect(() => parseSandboxTokenFenceIntent(JSON.stringify({ schemaVersion: 2 }))).toThrow();
     expect(() => parseParticipantCloseIntent(JSON.stringify({ schemaVersion: 2 }))).toThrow();
     expect(() => parseParticipantDisposeIntent(JSON.stringify({ schemaVersion: 2 }))).toThrow();
+  });
 
-    // Corrupt sbx-drain: row in nanohost.sqlite makes listOpenExecutionSandboxesOffMain fail closed with recovery_required!
+  it('isolates a damaged Draining record to that Sandbox only so healthy Sandboxes continue and the damaged Sandbox can still be stopped as a whole (28e5fe96 #2)', async () => {
+    const userId = allocateEntityId('usr');
+    const fixture = createStorageFixture([userId]);
+    cleanupFns.push(() => fixture.close());
+    const nhPath = attachNanoHost(fixture);
+    seedActiveUser(fixture.core, userId);
+    const tokenId = allocateEntityId('tok');
+    seedAccessToken(fixture.core, {
+      tokenId,
+      ownerUserId: userId,
+      workspaceIds: [fixture.workspaceId],
+    });
+
+    const damagedCreator = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'codex-dmg',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+    const healthyCreator = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'codex-ok',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+    const healthyJoiner = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'pi-ok',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+
+    const sbxDamaged = await setupOnlineHostAndReadySandbox(fixture, {
+      userId,
+      creator: damagedCreator,
+      maxActiveTurns: 2,
+    });
+    const sbxHealthy = await setupOnlineHostAndReadySandbox(fixture, {
+      userId,
+      creator: healthyCreator,
+      maxActiveTurns: 2,
+    });
+
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'join-participant',
+      sandboxRuntimeId: sbxHealthy.sandboxRuntimeId,
+      sandboxBindingRef: sbxHealthy.sandboxBindingRef,
+      workspaceId: fixture.workspaceId,
+      threadId: healthyCreator.threadId,
+      turnId: healthyCreator.turnId,
+      attemptId: healthyCreator.attemptId,
+      launchId: healthyCreator.launchId,
+      agentId: 'codex-ok',
+      principalId: userId,
+      adapterId: 'codex',
+      adapterVersion: '0.169.0',
+      runtimeFamily: 'codex',
+      imageDigest: IMAGE_DIGEST,
+      storageRef: sbxHealthy.storageRef,
+      attachmentGeneration: sbxHealthy.attachmentGeneration,
+      workSlotRef: sbxHealthy.creatorSlot,
+      harnessInstanceId: 'h_ok_1',
+      harnessHandleId: 'hnd_ok_1',
+      participantId: 'sp_ok_1',
+      sharing: {
+        expectedMembershipRevision: 1,
+        expectedCompatibilityKey: sbxHealthy.compatKey,
+        sharingGroup: SHARING_GROUP_TOKEN,
+        exposureDigest: EXPOSURE_DIGEST_SHARED,
+        exposureVersion: '2',
+        launchSpecDigest: LAUNCH_SPEC_DIGEST,
+      },
+    });
+
+    // Put sbxDamaged into Draining, then corrupt ONLY sbxDamaged's sbx-drain: row.
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'begin-drain',
+      sandboxRuntimeId: sbxDamaged.sandboxRuntimeId,
+      workspaceId: fixture.workspaceId,
+      reason: 'member-stop-unproved',
+      admittedDeadlines: {},
+    });
+    fixture.workspace.close();
+    fixture.core.close();
     await shutdownAllCoreStorageClients();
     const nhCorrupt = new Database(nhPath);
     nhCorrupt
       .prepare(
         `UPDATE lifecycle_original_commits SET intent_json = '{"schemaVersion":99}' WHERE original_key = ?`
       )
-      .run(`sbx-drain:${sbx.sandboxRuntimeId}`);
+      .run(`sbx-drain:${sbxDamaged.sandboxRuntimeId}`);
     nhCorrupt.close();
-    await expect(listOpenExecutionSandboxesOffMain(fixture.dataRoot)).rejects.toMatchObject({
-      code: 'recovery_required',
+
+    // Listing open Sandboxes succeeds: healthy Sandbox is untouched while damaged Sandbox is isolated!
+    const listed = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
+    const dmgSummary = listed.find((s) => s.sandboxRuntimeId === sbxDamaged.sandboxRuntimeId);
+    const okSummary = listed.find((s) => s.sandboxRuntimeId === sbxHealthy.sandboxRuntimeId);
+    expect(dmgSummary).toMatchObject({
+      recoveryRequired: true,
+      tokenFenced: true,
+      wholeRetirementPinned: true,
+      drainState: 'draining',
     });
+    expect(dmgSummary?.recoveryReason).toBeTruthy();
+    expect(okSummary).toMatchObject({
+      recoveryRequired: false,
+      tokenFenced: false,
+      drainState: 'accepting',
+    });
+
+    // Fence read on damaged Sandbox also fails closed without throwing.
+    const fenceDmg = await readSandboxTokenFenceOffMain(
+      fixture.dataRoot,
+      sbxDamaged.sandboxRuntimeId
+    );
+    expect(fenceDmg).toMatchObject({ fenced: true, recoveryRequired: true });
+
+    // Healthy Sandbox can still be used and admit a joining Worker!
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'join-participant',
+      sandboxRuntimeId: sbxHealthy.sandboxRuntimeId,
+      sandboxBindingRef: sbxHealthy.sandboxBindingRef,
+      workspaceId: fixture.workspaceId,
+      threadId: healthyJoiner.threadId,
+      turnId: healthyJoiner.turnId,
+      attemptId: healthyJoiner.attemptId,
+      launchId: healthyJoiner.launchId,
+      agentId: 'pi-ok',
+      principalId: userId,
+      adapterId: 'pi',
+      adapterVersion: '1.5.2',
+      runtimeFamily: 'pi',
+      imageDigest: IMAGE_DIGEST,
+      storageRef: sbxHealthy.storageRef,
+      attachmentGeneration: sbxHealthy.attachmentGeneration,
+      workSlotRef: 'slot_ok_2',
+      harnessInstanceId: 'h_ok_2',
+      harnessHandleId: 'hnd_ok_2',
+      participantId: 'sp_ok_2',
+      sharing: {
+        expectedMembershipRevision: okSummary!.membershipRevision,
+        expectedCompatibilityKey: sbxHealthy.compatKey,
+        sharingGroup: SHARING_GROUP_TOKEN,
+        exposureDigest: EXPOSURE_DIGEST_SHARED,
+        exposureVersion: '2',
+        launchSpecDigest: LAUNCH_SPEC_DIGEST,
+      },
+    });
+
+    // Damaged Sandbox can STILL be stopped as a whole (begin-stop -> complete-stop with never-admitted proof)!
+    const closingDmg = await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'begin-stop',
+      sandboxRuntimeId: sbxDamaged.sandboxRuntimeId,
+      stopRequestId: 'stop_damaged',
+      stopDeadlineAt: '2099-01-01T00:30:00.000Z',
+    });
+    expect(closingDmg.lifecycleState).toBe('closing');
+    const stoppedDmg = await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'complete-stop',
+      sandboxRuntimeId: sbxDamaged.sandboxRuntimeId,
+      physicalEpoch: PHYSICAL_EPOCH,
+      receiptStoreId: RECEIPT_STORE_ID,
+      stopProof: { kind: 'never-admitted' },
+    });
+    expect(stoppedDmg.lifecycleState).toBe('stopped');
   });
 
   it('refuses a neighbour on a pre-S8 legacy Sandbox (exposure_version = 1) and enforces in-tx readsCore credential parity on join-participant (F1b #5, 6fea #3)', async () => {
@@ -1341,7 +1838,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     });
     seedSession(fixture.core, { sessionId: sess1, userId });
 
-    // 1. Pre-S8 legacy exposure_version='1' Sandbox NEVER admits an S8 neighbour.
+    // 1. Unshared first Worker (omits atomic `sharing` -> writes exposure_version='1') NEVER admits a neighbour (28e5fe96 #5, 6fea68ab B1).
     const legacyA = await seedAdmittedAttempt(fixture, {
       userId,
       agentId: 'codex',
@@ -1378,8 +1875,11 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       harnessInstanceId: 'h_leg_a',
       harnessHandleId: 'hnd_leg_a',
       participantId: 'sp_leg_a',
-      exposureVersion: '1',
     });
+    const [legacySummary] = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).filter(
+      (row) => row.sandboxRuntimeId === legacySbx.sandboxRuntimeId
+    );
+    expect(legacySummary?.participants[0]?.exposureVersion).toBe('1');
     await expect(
       mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
         kind: 'join-participant',
@@ -1402,11 +1902,18 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
         harnessInstanceId: 'h_leg_b',
         harnessHandleId: 'hnd_leg_b',
         participantId: 'sp_leg_b',
-        exposureVersion: 's8-v1',
+        sharing: {
+          expectedMembershipRevision: legacySummary!.membershipRevision,
+          expectedCompatibilityKey: legacySbx.compatKey,
+          sharingGroup: SHARING_GROUP_TOKEN,
+          exposureDigest: EXPOSURE_DIGEST_SHARED,
+          exposureVersion: '2',
+          launchSpecDigest: LAUNCH_SPEC_DIGEST,
+        },
       })
     ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
 
-    // 2. In-tx readsCore credential parity on S8 Sandbox: different Token, Session vs Token, and revoked Token all fail closed!
+    // 2. Atomic sharing group + in-tx readsCore credential parity on shared Sandbox!
     const s8A = await seedAdmittedAttempt(fixture, {
       userId,
       agentId: 'codex',
@@ -1435,7 +1942,15 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     const joinOnS8 = (
       worker: Awaited<ReturnType<typeof seedAdmittedAttempt>>,
       pid: string,
-      hid: string
+      hid: string,
+      sharing?: {
+        readonly expectedMembershipRevision: number;
+        readonly expectedCompatibilityKey: string;
+        readonly sharingGroup: string;
+        readonly exposureDigest: string;
+        readonly exposureVersion: '2';
+        readonly launchSpecDigest: string;
+      }
     ) =>
       mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
         kind: 'join-participant',
@@ -1458,16 +1973,57 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
         harnessInstanceId: hid,
         harnessHandleId: `hnd_${pid}`,
         participantId: pid,
-        exposureVersion: 's8-v1',
+        ...(sharing ? { sharing } : {}),
       });
 
-    await joinOnS8(s8A, 'sp_s8_a', 'h_s8_a');
+    const validSharing = (expectedMembershipRevision: number) => ({
+      expectedMembershipRevision,
+      expectedCompatibilityKey: s8Sbx.compatKey,
+      sharingGroup: SHARING_GROUP_TOKEN,
+      exposureDigest: EXPOSURE_DIGEST_SHARED,
+      exposureVersion: '2' as const,
+      launchSpecDigest: LAUNCH_SPEC_DIGEST,
+    });
+
+    await joinOnS8(s8A, 'sp_s8_a', 'h_s8_a', validSharing(1));
+    const [afterS8A] = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).filter(
+      (row) => row.sandboxRuntimeId === s8Sbx.sandboxRuntimeId
+    );
+    const revAfterS8A = afterS8A!.membershipRevision;
+
+    // Omitting atomic `sharing` when a participant is already present -> refused!
+    await expect(joinOnS8(s8SameTok, 'sp_no_sharing', 'h_no_sh')).rejects.toMatchObject({
+      code: 'worker_storage_fenced',
+    });
+    // Stale expectedMembershipRevision -> refused!
+    await expect(
+      joinOnS8(s8SameTok, 'sp_stale_rev', 'h_stale', validSharing(revAfterS8A - 1))
+    ).rejects.toMatchObject({ code: 'revision_conflict' });
+    // Mismatched sharingGroup -> refused!
+    await expect(
+      joinOnS8(s8SameTok, 'sp_bad_grp', 'h_bad_grp', {
+        ...validSharing(revAfterS8A),
+        sharingGroup: SHARING_GROUP_OTHER,
+      })
+    ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
+    // Mismatched exposureDigest -> refused!
+    await expect(
+      joinOnS8(s8SameTok, 'sp_bad_exp', 'h_bad_exp', {
+        ...validSharing(revAfterS8A),
+        exposureDigest: EXPOSURE_DIGEST_OTHER,
+      })
+    ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
+
     // Different Token of same user -> refused inside join-participant!
-    await expect(joinOnS8(s8DiffTok, 'sp_diff_tok', 'h_diff')).rejects.toMatchObject({
+    await expect(
+      joinOnS8(s8DiffTok, 'sp_diff_tok', 'h_diff', validSharing(revAfterS8A))
+    ).rejects.toMatchObject({
       code: 'worker_storage_fenced',
     });
     // Interactive Session vs Token -> refused inside join-participant!
-    await expect(joinOnS8(s8Session, 'sp_sess', 'h_sess')).rejects.toMatchObject({
+    await expect(
+      joinOnS8(s8Session, 'sp_sess', 'h_sess', validSharing(revAfterS8A))
+    ).rejects.toMatchObject({
       code: 'worker_storage_fenced',
     });
     // Revoke tok1 in core.sqlite right before join-participant -> refused inside join-participant!
@@ -1476,23 +2032,25 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
         `UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ? WHERE token_id = ?`
       )
       .run(BASE_TIME, tok1);
-    await expect(joinOnS8(s8SameTok, 'sp_revoked', 'h_rev')).rejects.toMatchObject({
+    await expect(
+      joinOnS8(s8SameTok, 'sp_revoked', 'h_rev', validSharing(revAfterS8A))
+    ).rejects.toMatchObject({
       code: 'worker_storage_fenced',
     });
-    // Restore tok1 -> exact same active Token succeeds!
+    // Restore tok1 -> exact same active Token & matching atomic sharing metadata succeeds!
     fixture.core
       .prepare(
         `UPDATE openkit_access_tokens SET status = 'active', revoked_at = NULL WHERE token_id = ?`
       )
       .run(tok1);
-    await joinOnS8(s8SameTok, 'sp_same_tok', 'h_same');
+    await joinOnS8(s8SameTok, 'sp_same_tok', 'h_same', validSharing(revAfterS8A));
     const [listed] = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).filter(
       (row) => row.sandboxRuntimeId === s8Sbx.sandboxRuntimeId
     );
     expect(listed?.activeParticipantCount).toBe(2);
   });
 
-  it('restores a deployment backup made during Draining cleanly when the Sandbox no longer exists, and allows concurrent Threads in one Workspace while Workspace archive excludes work (Issue #1034, format review)', async () => {
+  it('preserves durable Draining state, admitted participant, and past cutoff across deployment backup and restore while allowing concurrent Threads and Workspace archive fencing (Issue #1034, 9967722a #7)', async () => {
     const provider = await startModelProvider();
     cleanupFns.push(() => provider.close());
     const seeded = await seedWorkers(provider);
@@ -1549,6 +2107,13 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       coreDb.close();
     }
     const drainedSbxId = `sbx_draining_backup`;
+    const pastDrainedAt = '2026-01-01T10:00:00.000Z';
+    const pastCutoffAt = '2026-01-01T10:05:00.000Z';
+    const bkpHarnessId = 'hinst_bkp_1';
+    const bkpHandleId = 'hnd_bkp_1';
+    const bkpParticipantId = 'sp_bkp_1';
+    const bkpAttemptId = allocateEntityId('attempt');
+    const bkpLaunchId = allocateEntityId('launch');
     const nh = new Database(nhPath);
     nh.prepare(
       `INSERT INTO nanohost_runtime_targets (
@@ -1556,7 +2121,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
          predecessor_fenced, ready, fresh_empty, physical_epoch,
          receipt_store_id, observed_at, slot_count, lifecycle_state
        ) VALUES ('nh_bkp', 'nh_bkp', 'dep_bkp', 1, 1, 0, 1, ?, ?, ?, 2, 'Unreachable')`
-    ).run(PHYSICAL_EPOCH, RECEIPT_STORE_ID, BASE_TIME);
+    ).run(PHYSICAL_EPOCH, RECEIPT_STORE_ID, pastDrainedAt);
     nh.prepare(
       `INSERT INTO sandbox_runtime_records (
          sandbox_runtime_id, runtime_target_id, origin_physical_epoch,
@@ -1569,10 +2134,65 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     ).run(
       drainedSbxId,
       PHYSICAL_EPOCH,
-      `s8v2:${'f'.repeat(64)}`,
+      `compat-v2:${'f'.repeat(64)}`,
       IMAGE_DIGEST,
-      BASE_TIME,
-      BASE_TIME
+      pastDrainedAt,
+      pastDrainedAt
+    );
+    nh.prepare(
+      `INSERT INTO harness_instance_records (
+         schema_version, harness_instance_id, sandbox_runtime_id, harness_binding_ref,
+         harness_compatibility_key, runtime_family, adapter_id, adapter_version,
+         protocol_version, capabilities_json, max_open_sessions, max_active_turns,
+         open_session_count, active_turn_count, lifecycle_state, drain_state,
+         next_sequence, operation_state, created_at, updated_at
+       ) VALUES (1, ?, ?, 'hbind_bkp', 'compat_bkp', 'codex', 'codex', '0.169.0',
+                 1, '{}', 2, 1, 1, 1, 'ready', 'accepting', 1, 'idle', ?, ?)`
+    ).run(bkpHarnessId, drainedSbxId, pastDrainedAt, pastDrainedAt);
+    nh.prepare(
+      `INSERT INTO harness_handles (
+         schema_version, harness_handle_id, harness_instance_id, launch_id,
+         workspace_id, thread_id, binding_compatibility_key, effective_setup_generation,
+         native_handle_state, next_turn_sequence, cleanup_state, created_at, updated_at, image_digest
+       ) VALUES (1, ?, ?, ?, ?, ?, 'compat_bkp', 1, 'pending', 1, 'clean', ?, ?, ?)`
+    ).run(
+      bkpHandleId,
+      bkpHarnessId,
+      bkpLaunchId,
+      workspaceId,
+      th1,
+      pastDrainedAt,
+      pastDrainedAt,
+      IMAGE_DIGEST
+    );
+    nh.prepare(
+      `INSERT INTO sandbox_participants (
+         workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
+         agent_id, thread_id, turn_id, run_occurrence_id, turn_occupied,
+         principal_id, role, sharing_group, exposure_digest, exposure_version,
+         physical_group_id, original_launch_ref, launch_spec_digest, original_placement_ref,
+         attempt_id, volume_id, volume_generation, storage_ref, attachment_generation,
+         work_slot_ref, harness_handle_id, harness_instance_id, state, harness_sequence,
+         schema_version
+       ) VALUES (?, 1, ?, ?, ?, 'codex', ?, ?, ?, 1, ?, 'worker', ?, ?, '2',
+                 'pg_bkp', ?, ?, 'place_bkp', ?, NULL, NULL, NULL, NULL,
+                 NULL, ?, ?, 'claimed', 1, 1)`
+    ).run(
+      workspaceId,
+      drainedSbxId,
+      drainedSbxId,
+      bkpParticipantId,
+      th1,
+      turn1Id,
+      bkpAttemptId,
+      owner.userId,
+      SHARING_GROUP_TOKEN,
+      EXPOSURE_DIGEST_SHARED,
+      bkpLaunchId,
+      LAUNCH_SPEC_DIGEST,
+      bkpAttemptId,
+      bkpHandleId,
+      bkpHarnessId
     );
     const drainIntentJson = JSON.stringify({
       schemaVersion: 1,
@@ -1580,16 +2200,23 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       dbGeneration: 1,
       sandboxIncarnation: drainedSbxId,
       reason: 'member-stop-unproved',
-      drainedAt: BASE_TIME,
+      drainedAt: pastDrainedAt,
       triggerParticipantId: null,
-      admittedParticipants: [],
+      admittedParticipants: [
+        {
+          participantId: bkpParticipantId,
+          attemptId: bkpAttemptId,
+          turnId: turn1Id,
+          deadlineAt: pastCutoffAt,
+        },
+      ],
     });
     nh.prepare(
       `INSERT INTO lifecycle_original_commits (
          original_key, owner_module, object_name, edge_id, request_id,
          committed_state, intent_json, receipt_digest, committed_at
        ) VALUES (?, 'Execution', 'Sandbox', 'fact', NULL, 'InUse', ?, ?, ?)`
-    ).run(`sbx-drain:${drainedSbxId}`, drainIntentJson, sha256Hex(drainIntentJson), BASE_TIME);
+    ).run(`sbx-drain:${drainedSbxId}`, drainIntentJson, sha256Hex(drainIntentJson), pastDrainedAt);
     nh.pragma('wal_checkpoint(TRUNCATE)');
     nh.close();
 
@@ -1632,44 +2259,70 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     );
     expect(freshThread.id).toBeTruthy();
 
-    // Workspace archive refuses while active Turns exist (409 cascade_confirmation_required),
-    // and once those Turns are stopped it archives cleanly and blocks new Thread creation (Issue #1034).
-    const blockedArchive = await restoredCore.call(
+    // Workspace archive refuses with 409 while the restored Draining Sandbox still holds its claimed participant!
+    const blockedByDrainingArchive = await restoredCore.call(
       'workspace.archive',
       { workspaceId },
       owner.session
     );
-    expect(blockedArchive.status).toBe(409);
+    expect(blockedByDrainingArchive.status).toBe(409);
+
+    // On a clean second Workspace without an unresolved Sandbox, Workspace archive refuses while
+    // active Turns exist (409) and archives cleanly once they stop, blocking subsequent Thread creation (Issue #1034).
+    const cleanWsId = ok(
+      await restoredCore.call(
+        'workspace.create',
+        { name: 'Archive Clean Workspace' },
+        owner.session
+      )
+    ).id as string;
+    const cleanThreadId = ok(
+      await restoredCore.call(
+        'thread.create',
+        { workspaceId: cleanWsId, name: 'Clean Active Thread', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+    const cleanTurnReply = await restoredCore.call(
+      'task.start',
+      { workspaceId: cleanWsId, threadId: cleanThreadId, input: 'Active Turn before archive.' },
+      owner.session
+    );
+    expect(cleanTurnReply.status, JSON.stringify(cleanTurnReply.body)).toBe(202);
+    const cleanTurnId = ok(cleanTurnReply).turn.id as string;
+    const blockedCleanArchive = await restoredCore.call(
+      'workspace.archive',
+      { workspaceId: cleanWsId },
+      owner.session
+    );
+    expect(blockedCleanArchive.status).toBe(409);
     ok(
       await restoredCore.call(
         'turn.interrupt',
-        { workspaceId, threadId: th1, turnId: turn1Id },
+        { workspaceId: cleanWsId, threadId: cleanThreadId, turnId: cleanTurnId },
         owner.session
       )
     );
-    ok(
-      await restoredCore.call(
-        'turn.interrupt',
-        { workspaceId, threadId: th2, turnId: turn2Id },
-        owner.session
-      )
-    );
-    ok(await restoredCore.call('workspace.archive', { workspaceId }, owner.session));
+    ok(await restoredCore.call('workspace.archive', { workspaceId: cleanWsId }, owner.session));
     const afterArchive = await restoredCore.call(
       'thread.create',
-      { workspaceId, name: 'Blocked after archive', visibility: 'workspace' },
+      { workspaceId: cleanWsId, name: 'Blocked after archive', visibility: 'workspace' },
       owner.session
     );
     expect(afterArchive.status).toBeGreaterThanOrEqual(400);
     await restoredCore.stop();
 
-    // After restoredCore stops cleanly, verify the restored Draining Sandbox stayed non-reusable in storage.
+    // Unconditionally assert the restored Draining state, admitted participant, and past derived cutoff
+    // (automatic post-cutoff ending on restart/restore belongs to the node that wires `begin-drain`, 6fea68ab #10).
     const openAfterRestore = await listOpenExecutionSandboxesOffMain(restoredRoot);
     const restoredDraining = openAfterRestore.find((s) => s.sandboxRuntimeId === drainedSbxId);
-    if (restoredDraining) {
-      expect(restoredDraining.drainState).toBe('draining');
-      expect(restoredDraining.wholeRetirementPinned).toBe(true);
-    }
+    expect(restoredDraining).toBeDefined();
+    expect(restoredDraining!.drainState).toBe('draining');
+    expect(restoredDraining!.wholeRetirementPinned).toBe(true);
+    expect(restoredDraining!.recoveryRequired).toBe(false);
+    expect(restoredDraining!.drainCutoffAt).toBe(pastCutoffAt);
+    expect(restoredDraining!.activeParticipantCount).toBe(1);
+    expect(restoredDraining!.participants.map((p) => p.participantId)).toEqual([bkpParticipantId]);
     await shutdownAllCoreStorageClients();
   }, 120_000);
 });

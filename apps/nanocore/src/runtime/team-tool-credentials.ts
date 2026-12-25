@@ -70,7 +70,17 @@ export async function openToolCredentials(
     if (
       !grant ||
       !reference ||
-      !mayUse(use, grant, reference) ||
+      !mayUseToolServerCredentialGrant(
+        {
+          serverScope: server.scope ?? 'workspace',
+          workspaceId,
+          agentId: environment.agent.agentId,
+          launchId,
+          operation,
+        },
+        grant,
+        reference
+      ) ||
       reference.backendKind !== backend.kind ||
       (isShared && !isActiveServerMcpReference(backend, reference))
     )
@@ -192,26 +202,40 @@ export async function openToolCredentials(
 }
 
 /** Whether one grant gives this Worker the credential behind it, for this operation and at this time. */
-function mayUse(
-  { server, environment, operation }: ToolCredentialUse,
+export function mayUseToolServerCredentialGrant(
+  use: {
+    readonly serverScope: 'workspace' | 'server';
+    readonly workspaceId: string;
+    readonly agentId: string;
+    readonly launchId: string;
+    readonly operation: ToolServerOperation;
+    readonly nowMs?: number | undefined;
+  },
   grant: VaultGrantRecord,
   reference: VaultReferenceRecord
 ): boolean {
-  const isShared = server.scope === 'server';
+  const isShared = use.serverScope === 'server';
   const scope = isShared ? 'server' : 'workspace';
-  const workspaceId = isShared ? null : environment.scope.workspaceId;
+  const workspaceId = isShared ? null : use.workspaceId;
   const isServerGrant =
     grant.userId === null &&
     grant.lifetime === 'server' &&
     grant.allowedInjectionPaths.length === 1 &&
     reference.userId === null &&
     reference.secretKind === 'mcp-credential';
+  if (
+    use.nowMs !== undefined &&
+    grant.expiresAt !== null &&
+    Date.parse(grant.expiresAt) <= use.nowMs
+  ) {
+    return false;
+  }
   return (
     allowsGrantUse(grant, {
       injectionPath: 'gateway-only',
-      agentId: environment.agent.agentId,
-      launchId: environment.scope.launchId,
-      capabilityId: operation,
+      agentId: use.agentId,
+      launchId: use.launchId,
+      capabilityId: use.operation,
     }) &&
     reference.status === 'active' &&
     grant.ownerScope === scope &&

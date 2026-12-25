@@ -35,7 +35,7 @@
     },
     {
       "id": "PM4",
-      "statement": "The Host daemon and its processes, descendants, shared secret mounts, Volume and pending mutations can survive the Host worker or link. Physical evidence for an individual participant session is the exit report of the Shim's per-Worker subreaper proving single-PID termination of the Worker and every adopted descendant, combined with revocation of the participant's ingress credentials. When that reaper report is absent, incomplete, or unverifiable (for example if a Worker terminates its own subreaper), only a qualified whole-incarnation Sandbox stop proved by the Host can discharge its claim; the Host maintains no separate per-Worker process census, markers, or cgroup."
+      "statement": "The Host daemon and its processes, descendants, shared secret mounts, Volume and pending mutations can survive the Host worker or link. Physical evidence for an individual participant session is the exit report of the Shim's per-Worker subreaper proving single-PID termination of the Worker and every adopted descendant, combined with revocation of the participant's ingress credentials. Relying on a report from inside the Sandbox holds under the same-person same-grants sharing limit and must be re-evaluated before lifting that limit. When that reaper report is absent, incomplete, or unverifiable (for example if a Worker terminates its own subreaper), only a qualified whole-incarnation Sandbox stop proved by the Host can discharge its claim; the Host maintains no separate per-Worker process census, markers, or cgroup."
     },
     {
       "id": "PM5",
