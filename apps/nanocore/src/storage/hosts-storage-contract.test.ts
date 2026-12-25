@@ -1,9 +1,8 @@
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
@@ -57,7 +56,7 @@ import {
   remainingTimeMs,
 } from './core-write-time.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
-import { applyServerOwnerJournal } from './migrate.js';
+import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.js';
 import {
   mutateNanoHostDesiredObjectsOffMain,
   readNanoHostDesiredObjectOffMain,
@@ -91,14 +90,12 @@ function createHostsFixture(): { readonly dataRoot: string } {
   const corePath = coreDbPath(dataRoot);
   mkdirSync(dirname(corePath), { recursive: true });
   const core = new Database(corePath);
-  core.pragma('journal_mode = WAL');
-  core.exec(
-    readFileSync(
-      fileURLToPath(new URL('../../drizzle/core/0000_baseline.sql', import.meta.url)),
-      'utf8'
-    )
-  );
-  core.close();
+  try {
+    applyNativeScopeMigrations(core, 'core');
+    core.pragma('wal_checkpoint(TRUNCATE)');
+  } finally {
+    core.close();
+  }
 
   const nhPath = serverStoragePath(dataRoot, 'nanohost');
   mkdirSync(dirname(nhPath), { recursive: true });

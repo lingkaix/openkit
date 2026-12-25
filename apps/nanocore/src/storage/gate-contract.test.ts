@@ -87,6 +87,7 @@ import {
   runLifecycleTransition,
   runObjectFactWrite,
 } from './lifecycle-commit-p03.js';
+import { applyNativeScopeMigrations } from './migrate.js';
 import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
 import { workspaceGenerationTarget } from './workspace-target.js';
 
@@ -100,10 +101,6 @@ const OUTSIDER_USER_ID = 'usr_00000000-0000-7000-8000-000000000004';
 
 const WORKSPACE_BASELINE_SQL = readFileSync(
   fileURLToPath(new URL('../../drizzle/workspace/0000_baseline.sql', import.meta.url)),
-  'utf8'
-);
-const CORE_BASELINE_SQL = readFileSync(
-  fileURLToPath(new URL('../../drizzle/core/0000_baseline.sql', import.meta.url)),
   'utf8'
 );
 
@@ -296,10 +293,7 @@ function initializeCoreSqlite(
   mkdirSync(dirname(path), { recursive: true });
   const db = new Database(path);
   try {
-    for (const stmt of CORE_BASELINE_SQL.split('--> statement-breakpoint')) {
-      const trimmed = stmt.trim();
-      if (trimmed.length > 0) db.exec(trimmed);
-    }
+    applyNativeScopeMigrations(db, 'core');
     const now = relativeIso(0);
     db.prepare(`INSERT INTO users (id, display_name, email) VALUES (?, ?, ?)`).run(
       OWNER_USER_ID,

@@ -42,6 +42,7 @@ import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import type { CoreDb } from './db.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { applyNativeScopeMigrations } from './migrate.js';
 import { decideOccurrenceAdmission } from './recurring-records.js';
 import {
   cancelSchedulerAdmissionOffMain,
@@ -101,13 +102,7 @@ function createAutomationFixture(): AutomationFixture {
   const corePath = coreDbPath(dataRoot);
   mkdirSync(dirname(corePath), { recursive: true });
   const core = new Database(corePath);
-  core.pragma('journal_mode = WAL');
-  core.exec(
-    readFileSync(
-      fileURLToPath(new URL('../../drizzle/core/0000_baseline.sql', import.meta.url)),
-      'utf8'
-    )
-  );
+  applyNativeScopeMigrations(core, 'core');
   core.pragma('foreign_keys = OFF');
   for (const uid of [userId, secondMemberUserId, nonMemberUserId, adminNonMemberUserId]) {
     core

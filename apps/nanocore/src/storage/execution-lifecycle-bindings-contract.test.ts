@@ -1,7 +1,6 @@
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { HumanAttentionRowSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, deriveEntityId, LifecycleGateError } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
@@ -43,7 +42,7 @@ import {
 } from './execution-turn-storage-ops.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { runLifecycleTransition, runObjectFactWrite } from './lifecycle-commit-p03.js';
-import { applyServerOwnerJournal } from './migrate.js';
+import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.js';
 import { listWorkspaceSchedulerAdmissionsOffMain } from './scheduler-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { fenceHost } from './test-support/fenced-host.js';
@@ -93,14 +92,12 @@ function createNanoHostFixture(): { readonly dataRoot: string; readonly nhPath: 
   const corePath = coreDbPath(dataRoot);
   mkdirSync(dirname(corePath), { recursive: true });
   const core = new Database(corePath);
-  core.pragma('journal_mode = WAL');
-  core.exec(
-    readFileSync(
-      fileURLToPath(new URL('../../drizzle/core/0000_baseline.sql', import.meta.url)),
-      'utf8'
-    )
-  );
-  core.close();
+  try {
+    applyNativeScopeMigrations(core, 'core');
+    core.pragma('wal_checkpoint(TRUNCATE)');
+  } finally {
+    core.close();
+  }
 
   const nhPath = serverStoragePath(dataRoot, 'nanohost');
   mkdirSync(dirname(nhPath), { recursive: true });

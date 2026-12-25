@@ -157,7 +157,7 @@ async function seedVersionNDeployment(): Promise<{
     isHeld: true,
   });
   await sealDataRootBackup({
-    backupId: 'bkp_version_n',
+    backupId: 'drb_00000000-0000-72d0-89a7-67474a8170db',
     backupRoot,
     captured,
     startedAt: '2026-12-25T00:00:00.000Z',
@@ -278,11 +278,14 @@ describe('database upgrade admission at start, restore, and serving boundaries (
           const core = new Database(coreDbPath(dataRoot));
           try {
             const last = core
-              .prepare('SELECT id FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1')
-              .get() as { id: number };
-            core
-              .prepare('UPDATE __drizzle_migrations SET hash = ? WHERE id = ?')
-              .run('0'.repeat(64), last.id);
+              .prepare(
+                'SELECT created_at AS createdAt FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1'
+              )
+              .get() as { createdAt: number };
+            const changed = core
+              .prepare('UPDATE __drizzle_migrations SET hash = ? WHERE created_at = ?')
+              .run('0'.repeat(64), last.createdAt);
+            expect(changed.changes).toBe(1);
             core.pragma('wal_checkpoint(TRUNCATE)');
           } finally {
             core.close();
@@ -300,11 +303,16 @@ describe('database upgrade admission at start, restore, and serving boundaries (
           const core = new Database(coreDbPath(dataRoot));
           try {
             const rows = core
-              .prepare('SELECT id FROM __drizzle_migrations ORDER BY created_at ASC')
-              .all() as { id: number }[];
+              .prepare(
+                'SELECT created_at AS createdAt FROM __drizzle_migrations ORDER BY created_at ASC'
+              )
+              .all() as { createdAt: number }[];
             // Remove the second-to-last row (STEP1) while keeping STEP2 -> strict gap in order.
             const step1Row = rows.at(-2)!;
-            core.prepare('DELETE FROM __drizzle_migrations WHERE id = ?').run(step1Row.id);
+            const removed = core
+              .prepare('DELETE FROM __drizzle_migrations WHERE created_at = ?')
+              .run(step1Row.createdAt);
+            expect(removed.changes).toBe(1);
             core.pragma('wal_checkpoint(TRUNCATE)');
           } finally {
             core.close();
@@ -411,12 +419,14 @@ describe('database upgrade admission at start, restore, and serving boundaries (
           const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
           try {
             const last = nh
-              .prepare('SELECT id FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1')
-              .get() as { id: number };
-            nh.prepare('UPDATE __drizzle_migrations SET hash = ? WHERE id = ?').run(
-              '0'.repeat(64),
-              last.id
-            );
+              .prepare(
+                'SELECT created_at AS createdAt FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1'
+              )
+              .get() as { createdAt: number };
+            const changed = nh
+              .prepare('UPDATE __drizzle_migrations SET hash = ? WHERE created_at = ?')
+              .run('0'.repeat(64), last.createdAt);
+            expect(changed.changes).toBe(1);
             nh.pragma('wal_checkpoint(TRUNCATE)');
           } finally {
             nh.close();
@@ -434,9 +444,14 @@ describe('database upgrade admission at start, restore, and serving boundaries (
           const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
           try {
             const rows = nh
-              .prepare('SELECT id FROM __drizzle_migrations ORDER BY created_at ASC')
-              .all() as { id: number }[];
-            nh.prepare('DELETE FROM __drizzle_migrations WHERE id = ?').run(rows.at(-2)!.id);
+              .prepare(
+                'SELECT created_at AS createdAt FROM __drizzle_migrations ORDER BY created_at ASC'
+              )
+              .all() as { createdAt: number }[];
+            const removed = nh
+              .prepare('DELETE FROM __drizzle_migrations WHERE created_at = ?')
+              .run(rows.at(-2)!.createdAt);
+            expect(removed.changes).toBe(1);
             nh.pragma('wal_checkpoint(TRUNCATE)');
           } finally {
             nh.close();
@@ -638,7 +653,7 @@ describe('database upgrade admission at start, restore, and serving boundaries (
       });
       await expect(
         sealDataRootBackup({
-          backupId: 'bkp_unmigrated',
+          backupId: 'drb_00000000-0000-72d0-89a7-67474a8170dc',
           backupRoot: liveBackupRoot,
           captured,
           startedAt: '2026-12-25T00:00:00.000Z',

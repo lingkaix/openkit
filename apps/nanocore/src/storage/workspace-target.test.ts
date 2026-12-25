@@ -16,6 +16,7 @@ import {
 import { projectOperationError } from '../operation-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { workspaceGenerationTarget, workspaceTarget } from './workspace-target.js';
 
@@ -47,13 +48,7 @@ function createCore() {
   const path = coreDbPath(dataRoot);
   mkdirSync(dirname(path), { recursive: true });
   const core = new Database(path);
-  core.pragma('journal_mode = WAL');
-  core.exec(
-    readFileSync(
-      fileURLToPath(new URL('../../drizzle/core/0000_baseline.sql', import.meta.url)),
-      'utf8'
-    )
-  );
+  applyNativeScopeMigrations(core, 'core');
   core.pragma('foreign_keys = OFF');
   const add = (id: string, state: string, generation: number | null) =>
     core

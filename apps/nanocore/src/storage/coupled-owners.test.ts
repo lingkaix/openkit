@@ -1,7 +1,6 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -18,7 +17,7 @@ import {
 } from './core-write-operation-table.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
-import { applyServerOwnerJournal } from './migrate.js';
+import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.js';
 import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 
 const HOST = 'nh_lost';
@@ -28,17 +27,15 @@ let path: string;
 let sandbox: string;
 let physicalEpoch: string;
 
-function createDatabase(file: string, baseline: string): void {
+function createDatabase(file: string, scope: 'core'): void {
   mkdirSync(dirname(file), { recursive: true });
   const db = new Database(file);
-  db.pragma('journal_mode = WAL');
-  db.exec(
-    readFileSync(
-      fileURLToPath(new URL(`../../drizzle/${baseline}/0000_baseline.sql`, import.meta.url)),
-      'utf8'
-    )
-  );
-  db.close();
+  try {
+    applyNativeScopeMigrations(db, scope);
+    db.pragma('wal_checkpoint(TRUNCATE)');
+  } finally {
+    db.close();
+  }
 }
 
 /** One Host that is online, with one Sandbox that it is starting. */

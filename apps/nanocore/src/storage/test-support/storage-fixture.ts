@@ -1,7 +1,6 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import {
@@ -10,6 +9,7 @@ import {
 } from '../../policy/admitted-document.js';
 import { shutdownAllCoreStorageClients } from '../core-write-entry.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from '../fs-layout.js';
+import { applyNativeScopeMigrations } from '../migrate.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 
@@ -27,21 +27,7 @@ export interface StorageFixture {
 function openBaseline(path: string, family: 'core' | 'user' | 'workspace'): Database.Database {
   mkdirSync(dirname(path), { recursive: true });
   const sqlite = new Database(path);
-  sqlite.pragma('journal_mode = WAL');
-  const journal = JSON.parse(
-    readFileSync(
-      fileURLToPath(new URL(`../../../drizzle/${family}/meta/_journal.json`, import.meta.url)),
-      'utf8'
-    )
-  ) as { readonly entries: ReadonlyArray<{ readonly tag: string }> };
-  for (const entry of journal.entries) {
-    sqlite.exec(
-      readFileSync(
-        fileURLToPath(new URL(`../../../drizzle/${family}/${entry.tag}.sql`, import.meta.url)),
-        'utf8'
-      )
-    );
-  }
+  applyNativeScopeMigrations(sqlite, family);
   // Each test arranges only the rows that it needs.
   sqlite.pragma('foreign_keys = OFF');
   return sqlite;
