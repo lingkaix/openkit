@@ -663,6 +663,42 @@ test('docs/core/module-map.json fails closed when a bridgeFiles entry does not e
   );
 });
 
+test('docs/core/module-map.json fails closed when a bridgeFiles entry is not in plain scanned path form', () => {
+  const nonPlainCases = [
+    ['leading dot-slash', './apps/nanocore/src/bridge.ts'],
+    ['double slash', 'apps/nanocore//src/bridge.ts'],
+    ['dot-dot segment', 'apps/nanocore/src/../src/bridge.ts'],
+  ];
+  for (const [label, entry] of nonPlainCases) {
+    withTree(
+      {
+        'docs/core/module-map.json': `${JSON.stringify({ version: 3, bridgeFiles: [entry] })}\n`,
+        'apps/nanocore/src/bridge.ts': 'export function topBridgeFn() { return 1; }\n',
+      },
+      (root) => {
+        assert.throws(
+          () => analyzeStructure(root),
+          (error) => {
+            assert.match(error.message, /docs\/core\/module-map\.json/, label);
+            assert.match(error.message, /docs\/core\/module-map\.md/, label);
+            assert.ok(error.message.includes(entry), `${label}: ${error.message}`);
+            return true;
+          },
+          label
+        );
+        const baseline = join(root, 'baseline.json');
+        writeFileSync(baseline, `${JSON.stringify(emptyBaseline())}\n`);
+        const run = spawnSync(process.execPath, [script, '--root', root, '--baseline', baseline], {
+          encoding: 'utf8',
+        });
+        assert.equal(run.status, 1, `${label}: expected exit 1, got ${run.status}`);
+        assert.match(run.stderr, /docs\/core\/module-map\.json/, label);
+        assert.match(run.stderr, /docs\/core\/module-map\.md/, label);
+      }
+    );
+  }
+});
+
 test('D8 reports uncalled exports (including test-only) and local functions while respecting callers and entries', () => {
   const files = {
     'packages/protocol/package.json': JSON.stringify({

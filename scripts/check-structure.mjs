@@ -714,11 +714,16 @@ function loadBridgeFiles(repoRoot) {
       throw new Error(`malformed ${ownerNote}: bridgeFiles entries must be non-empty strings`);
     }
     const target = resolve(rootDir, entry);
-    if (
-      !target.startsWith(`${rootDir}${sep}`) ||
-      !existsSync(target) ||
-      !statSync(target).isFile()
-    ) {
+    if (!target.startsWith(`${rootDir}${sep}`)) {
+      throw new Error(`invalid ${ownerNote}: bridgeFiles path does not exist: ${entry}`);
+    }
+    const canonical = relative(rootDir, target).split(sep).join('/');
+    if (entry.includes('\\') || entry !== canonical) {
+      throw new Error(
+        `malformed ${ownerNote}: bridgeFiles path must use plain repository-relative form (${canonical}): ${entry}`
+      );
+    }
+    if (!existsSync(target) || !statSync(target).isFile()) {
       throw new Error(`invalid ${ownerNote}: bridgeFiles path does not exist: ${entry}`);
     }
     files.add(entry);
