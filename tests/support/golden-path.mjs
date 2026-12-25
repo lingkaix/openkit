@@ -812,8 +812,7 @@ async function fileObservation(turn) {
 
 /** Prove what a Worker with the whole setup of its Agent gets, does and leaves behind. */
 async function workerSetup() {
-  for (const url of worker.destinations)
-    await command('destination', 'git', ['ls-remote', url, 'HEAD']);
+  await command('granted-destination', 'git', ['ls-remote', worker.granted, 'HEAD']);
   selector = await workspace('Golden path W3 with a whole setup');
   const place = { data: path.join(root, 'data'), workspaceId: selector.workspaceId };
   await worker.setUp({

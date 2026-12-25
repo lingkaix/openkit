@@ -289,8 +289,8 @@ export function createWorkerProof() {
 
   return {
     secret,
-    /** All of them answer outside a Sandbox, so a refusal inside one comes from the rules. */
-    destinations: Object.values(DESTINATIONS),
+    /** The run needs an answer of this one only. What the Sandbox refuses is proved by the words of the refusal. */
+    granted: DESTINATIONS.granted,
     messageOf: (phase) => MESSAGES[phase],
     answerOf: (phase) => ANSWERS[phase],
     isMine: (phase) => Object.hasOwn(ANSWERS, phase),
