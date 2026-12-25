@@ -59,6 +59,8 @@ import { createVaultUnlockState } from './vault/vault-unlock-state.js';
 const SHUTDOWN_DEADLINE_MS = 9_000;
 /** How long a stop lets file work go on that already runs. A longer copy is cut. */
 const FILE_WORK_DRAIN_MS = 1_000;
+/** Log which module is still starting when one start takes longer than this. */
+const MODULE_START_SLOW_LOG_MS = 5_000;
 
 const dataRoot = resolveDataRoot(process.env);
 const bootId = createBootId();
@@ -324,7 +326,16 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
   try {
     for (const module of core.modules) {
       if (stopping.signal.aborted) return;
-      await module.start?.();
+      if (!module.start) continue;
+      const slowStartLog = setTimeout(() => {
+        console.warn(`NanoCore module ${module.owner} is still starting.`);
+      }, MODULE_START_SLOW_LOG_MS);
+      slowStartLog.unref();
+      try {
+        await module.start();
+      } finally {
+        clearTimeout(slowStartLog);
+      }
     }
     if (!stopping.signal.aborted) readiness = bootReadiness;
   } catch (error) {

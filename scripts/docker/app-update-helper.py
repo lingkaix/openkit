@@ -2446,11 +2446,9 @@ class AppUpdateHelper:
         """Wait for a container to become ready, extending on starting only within the rollback-safe job clock."""
         ready_timeout = float(self.config["readyTimeoutSeconds"])
         starting_deadline = job_deadline - rollback_reserve
-        wait_started_at = self.now()
-        silent_since = wait_started_at
+        silent_since = self.now()
         unready_attempts = 0
-        starting_attempts = 0
-        max_starting_attempts = max(0, int(starting_deadline - wait_started_at))
+        starting_seen = False
         while True:
             current = self._inspect_container(container_ref)
             done, value = check(current)
@@ -2459,15 +2457,14 @@ class AppUpdateHelper:
             now = self.now()
             if now >= job_deadline:
                 return False, value
-            can_extend_starting = now < starting_deadline and starting_attempts < max_starting_attempts
-            if can_extend_starting and self._container_core_starting(container_ref, current):
+            if now < starting_deadline and self._container_core_starting(container_ref, current):
                 unready_attempts = 0
-                starting_attempts += 1
+                starting_seen = True
                 silent_since = self.now()
                 if silent_since >= starting_deadline:
                     return False, value
             else:
-                if starting_attempts > 0 and now >= starting_deadline:
+                if starting_seen and now >= starting_deadline:
                     return False, value
                 after_probe = self.now()
                 if (after_probe - silent_since) >= ready_timeout or unready_attempts >= ready_timeout:
@@ -2483,7 +2480,7 @@ class AppUpdateHelper:
         candidate: Mapping[str, Any],
         previous_readiness: Mapping[str, Any],
         *,
-        job_deadline: Optional[float] = None,
+        job_deadline: float,
     ) -> Dict[str, Any]:
         """Require candidate identity, retained data and readiness without new capability blocks."""
         previous = receipt.get("previousBoot")
@@ -2503,15 +2500,10 @@ class AppUpdateHelper:
                 return True, (observed[0], observed[1], identity)
             return False, None
 
-        effective_deadline = (
-            job_deadline
-            if job_deadline is not None
-            else self.now() + float(self.config["jobTimeoutSeconds"])
-        )
         ready, result = self._wait_until_ready(
             self.config["containerName"],
             check,
-            job_deadline=effective_deadline,
+            job_deadline=job_deadline,
             rollback_reserve=float(ROLLBACK_RESERVE_SECONDS),
         )
         if not ready or result is None:
