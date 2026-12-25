@@ -2237,6 +2237,10 @@ describe('Administration', () => {
           })),
         } as never,
         {
+          // The stream stays open and says nothing. A lost stream makes the page read the Items again.
+          subscribeTurnEvents: () => ({
+            [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }),
+          }),
           'thread.items': readItems,
           'artifact.read': vi.fn(async ({ artifactId }: { artifactId: string }) =>
             artifactId === AUTHORED_CANDIDATE.artifactId ? AUTHORED_ARTIFACT : CANDIDATE_ARTIFACT
