@@ -19,7 +19,14 @@ const script = fileURLToPath(new URL('../scripts/check-structure.mjs', import.me
 
 function withTree(files, run) {
   const root = mkdtempSync(join(tmpdir(), 'check-structure-'));
-  for (const [rel, text] of Object.entries(files)) {
+  const entries = Object.hasOwn(files, 'docs/core/module-map.json')
+    ? files
+    : {
+        'docs/core/module-map.json': `${JSON.stringify({ version: 3, bridgeFiles: [] })}\n`,
+        ...files,
+      };
+  for (const [rel, text] of Object.entries(entries)) {
+    if (text === null) continue;
     const abs = join(root, rel);
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, text);
@@ -371,7 +378,7 @@ test('D1 finds sandbox.delete effects outside their owner and ignores type-only 
   });
 });
 
-test('D1 records units in multi-module bridge files and skips single-module, unmapped, or map-free trees', () => {
+test('D1 records units in multi-module bridge files and skips single-module or unmapped files', () => {
   const moduleMap = JSON.stringify(
     { version: 2, bridgeFiles: ['apps/nanocore/src/runtime/bridge.ts'] },
     null,
@@ -547,4 +554,101 @@ test('Shrink-only baseline evaluation and --update cover sandbox-delete-effect a
     );
     assert.deepEqual(JSON.parse(readFileSync(baselineFile, 'utf8')), exactBaseline);
   });
+});
+
+test('missing docs/core/module-map.json fails closed and names the file and owner', () => {
+  withTree(
+    {
+      'docs/core/module-map.json': null,
+      'apps/nanocore/src/a.ts': 'export const a = 1;\n',
+    },
+    (root) => {
+      assert.throws(
+        () => analyzeStructure(root),
+        (error) => {
+          assert.match(error.message, /docs\/core\/module-map\.json/);
+          assert.match(error.message, /docs\/core\/module-map\.md/);
+          return true;
+        }
+      );
+      const baseline = join(root, 'baseline.json');
+      writeFileSync(baseline, `${JSON.stringify(emptyBaseline())}\n`);
+      const run = spawnSync(process.execPath, [script, '--root', root, '--baseline', baseline], {
+        encoding: 'utf8',
+      });
+      assert.equal(run.status, 1, `expected exit 1, got ${run.status}: ${run.stdout}${run.stderr}`);
+      assert.match(run.stderr, /docs\/core\/module-map\.json/);
+      assert.match(run.stderr, /docs\/core\/module-map\.md/);
+    }
+  );
+});
+
+test('malformed docs/core/module-map.json fails closed and names the file and owner', () => {
+  const malformedCases = [
+    ['invalid JSON syntax', '{not-json'],
+    ['non-object root', '[]\n'],
+    ['missing bridgeFiles array', '{"version": 3}\n'],
+    ['non-array bridgeFiles', '{"version": 3, "bridgeFiles": "apps/nanocore/src/a.ts"}\n'],
+    ['non-string bridgeFiles entry', '{"version": 3, "bridgeFiles": [123]}\n'],
+    ['empty string bridgeFiles entry', '{"version": 3, "bridgeFiles": ["   "]}\n'],
+  ];
+  for (const [label, content] of malformedCases) {
+    withTree(
+      {
+        'docs/core/module-map.json': content,
+        'apps/nanocore/src/a.ts': 'export const a = 1;\n',
+      },
+      (root) => {
+        assert.throws(
+          () => analyzeStructure(root),
+          (error) => {
+            assert.match(error.message, /docs\/core\/module-map\.json/, label);
+            assert.match(error.message, /docs\/core\/module-map\.md/, label);
+            return true;
+          },
+          label
+        );
+        const baseline = join(root, 'baseline.json');
+        writeFileSync(baseline, `${JSON.stringify(emptyBaseline())}\n`);
+        const run = spawnSync(process.execPath, [script, '--root', root, '--baseline', baseline], {
+          encoding: 'utf8',
+        });
+        assert.equal(run.status, 1, `${label}: expected exit 1, got ${run.status}`);
+        assert.match(run.stderr, /docs\/core\/module-map\.json/, label);
+        assert.match(run.stderr, /docs\/core\/module-map\.md/, label);
+      }
+    );
+  }
+});
+
+test('docs/core/module-map.json fails closed when a bridgeFiles entry does not exist on disk', () => {
+  withTree(
+    {
+      'docs/core/module-map.json': `${JSON.stringify({
+        version: 3,
+        bridgeFiles: ['apps/nanocore/src/renamed-bridge.ts'],
+      })}\n`,
+      'apps/nanocore/src/a.ts': 'export const a = 1;\n',
+    },
+    (root) => {
+      assert.throws(
+        () => analyzeStructure(root),
+        (error) => {
+          assert.match(error.message, /docs\/core\/module-map\.json/);
+          assert.match(error.message, /docs\/core\/module-map\.md/);
+          assert.match(error.message, /apps\/nanocore\/src\/renamed-bridge\.ts/);
+          return true;
+        }
+      );
+      const baseline = join(root, 'baseline.json');
+      writeFileSync(baseline, `${JSON.stringify(emptyBaseline())}\n`);
+      const run = spawnSync(process.execPath, [script, '--root', root, '--baseline', baseline], {
+        encoding: 'utf8',
+      });
+      assert.equal(run.status, 1);
+      assert.match(run.stderr, /docs\/core\/module-map\.json/);
+      assert.match(run.stderr, /docs\/core\/module-map\.md/);
+      assert.match(run.stderr, /apps\/nanocore\/src\/renamed-bridge\.ts/);
+    }
+  );
 });

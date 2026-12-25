@@ -12,8 +12,8 @@
  * list-then-search, D7 pass-through units. `--report` prints their top items on demand.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, sep } from 'node:path';
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript6';
 
@@ -40,6 +40,7 @@ const CANONICAL_NAME =
 const DENIAL_CODE = 'workspace_access_denied';
 const SANDBOX_DELETE_EFFECT = 'sandbox.delete';
 const MODULE_MAP_REL = 'docs/core/module-map.json';
+const MODULE_MAP_OWNER = 'docs/core/module-map.md';
 const MULTI_MODULE_HINT =
   'do not add new units to a multi-module bridge file; extract to a single-owner module';
 const LIST_METHOD = /^list[A-Z]\w*$/;
@@ -166,7 +167,7 @@ function runIsolatedCheck(relativeModule, exportName, heapMegabytes = null) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (args.root === REPO_ROOT) {
+  if (args.root === REPO_ROOT && !args.report) {
     if (
       !runIsolatedCheck(
         './check-lifecycle-contract.mjs',
@@ -180,7 +181,13 @@ function main() {
     console.error(`baseline already exists: ${args.baseline}`);
     return 2;
   }
-  const result = analyzeStructure(args.root);
+  let result;
+  try {
+    result = analyzeStructure(args.root);
+  } catch (error) {
+    console.error(error.message);
+    return 1;
+  }
   for (const file of result.parseErrors) console.error(`unparseable: ${file}`);
   if (result.parseErrors.length > 0) return 1;
   if (args.report) {
@@ -264,7 +271,7 @@ function isProduction(name) {
 
 function inspectFile(source, rel, ctx) {
   const anons = new Map();
-  const isMultiModule = ctx.bridgeFiles?.has(rel) ?? false;
+  const isMultiModule = ctx.bridgeFiles.has(rel);
   const file = {
     canonicalNames: new Set(),
     hashFns: [],
@@ -665,11 +672,45 @@ function unwrapUpwardsObject(objNode) {
 
 /** Files that the owner map names as multi-owner bridge files; D1 blocks new units in them. */
 function loadBridgeFiles(repoRoot) {
-  const mapPath = join(repoRoot, MODULE_MAP_REL);
-  if (!existsSync(mapPath)) return null;
-  const map = JSON.parse(readFileSync(mapPath, 'utf8'));
-  if (!Array.isArray(map?.bridgeFiles)) return null;
-  return new Set(map.bridgeFiles.filter((path) => typeof path === 'string'));
+  const rootDir = resolve(repoRoot);
+  const mapPath = join(rootDir, MODULE_MAP_REL);
+  const ownerNote = `${MODULE_MAP_REL} (owner: ${MODULE_MAP_OWNER})`;
+  let raw;
+  try {
+    raw = readFileSync(mapPath, 'utf8');
+  } catch (error) {
+    throw new Error(
+      error.code === 'ENOENT'
+        ? `missing ${ownerNote}`
+        : `cannot read ${ownerNote}: ${error.message}`,
+      { cause: error }
+    );
+  }
+  let map;
+  try {
+    map = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`malformed ${ownerNote}: invalid JSON (${error.message})`, { cause: error });
+  }
+  if (!map || typeof map !== 'object' || Array.isArray(map) || !Array.isArray(map.bridgeFiles)) {
+    throw new Error(`malformed ${ownerNote}: expected an object with a bridgeFiles array`);
+  }
+  const files = new Set();
+  for (const entry of map.bridgeFiles) {
+    if (typeof entry !== 'string' || entry.trim().length === 0) {
+      throw new Error(`malformed ${ownerNote}: bridgeFiles entries must be non-empty strings`);
+    }
+    const target = resolve(rootDir, entry);
+    if (
+      !target.startsWith(`${rootDir}${sep}`) ||
+      !existsSync(target) ||
+      !statSync(target).isFile()
+    ) {
+      throw new Error(`invalid ${ownerNote}: bridgeFiles path does not exist: ${entry}`);
+    }
+    files.add(entry);
+  }
+  return files;
 }
 
 function applyDigest(item, canonicalNames, source, rel, ctx) {
