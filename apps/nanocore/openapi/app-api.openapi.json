@@ -7169,7 +7169,7 @@
         "tags": [
           "thread"
         ],
-        "summary": "Read one visible Thread.",
+        "summary": "Read one visible Thread. After a Workspace restore, earlierDirectory offers the Thread directory from before the restore for the next Task only; pass its choice unchanged as workerStorageChoice to task.start (task_start) to continue there, or omit it to start in a new directory.",
         "security": [
           {
             "bearerAuth": []
@@ -7190,7 +7190,7 @@
         },
         "responses": {
           "200": {
-            "description": "Read one visible Thread.",
+            "description": "Read one visible Thread. After a Workspace restore, earlierDirectory offers the Thread directory from before the restore for the next Task only; pass its choice unchanged as workerStorageChoice to task.start (task_start) to continue there, or omit it to start in a new directory.",
             "content": {
               "application/json": {
                 "schema": {
@@ -55804,6 +55804,86 @@
           "updatedAt": {
             "type": "string",
             "minLength": 1
+          },
+          "earlierDirectory": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "const": "available"
+                  },
+                  "choice": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "selected"
+                      },
+                      "storageRef": {
+                        "type": "string",
+                        "pattern": "^wst_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      "expectedRevision": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "purpose": {
+                        "type": "string",
+                        "const": "work"
+                      },
+                      "reuseWorkSlotRef": {
+                        "type": "string",
+                        "pattern": "^wsl_[a-f0-9]{32}$"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "storageRef",
+                      "expectedRevision",
+                      "purpose",
+                      "reuseWorkSlotRef"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "status",
+                  "choice"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "const": "unavailable"
+                  },
+                  "reason": {
+                    "type": "string",
+                    "enum": [
+                      "secret_unavailable",
+                      "git_after_backup",
+                      "other_user_work",
+                      "storage_unavailable"
+                    ]
+                  },
+                  "message": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "status",
+                  "reason",
+                  "message"
+                ],
+                "additionalProperties": false
+              }
+            ]
           }
         },
         "required": [
@@ -115781,7 +115861,9 @@
                         "turn.run",
                         "vault.admin",
                         "vault.delegate-refresh",
+                        "vault.read",
                         "vault.use",
+                        "vault.withdraw",
                         "workspace.configure",
                         "workspace.export",
                         "workspace.leave",
@@ -193867,5 +193949,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:42912828a2382213d028b119255739126af262e9a168930ce387e5caad5fc6a6"
+  "x-openkit-source-digest": "sha256:8a6e74afdf7f249b9c88dbc64b439e40762092cf463936928a2cfa3757858e56"
 }
