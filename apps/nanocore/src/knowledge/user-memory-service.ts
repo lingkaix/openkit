@@ -764,9 +764,6 @@ async function loadExistingUserMemoryAsync(
   if (!(await fileWorkerParseScopeSchema(scopeSchemaText, signal)).ok) {
     throw new NotebookError('recovery_required');
   }
-  for (const acceptedRevision of evidence.acceptedProposalRevisions) {
-    await assertRevisionInHeadAncestryAsync(notebook, acceptedRevision);
-  }
   const rawSources = await notebook.readSourcePointersAsync(notebookRevision);
   await verifyCapturedUserSources(evidence, rawSources);
   return { memoryRoot, notebook, knowledgeBaseId, scopeSchemaText, notebookRevision, evidence };
@@ -1487,75 +1484,6 @@ export async function draftUserMemoryProposalAsync(input: {
   });
 }
 
-/**
- * Owner helper to list User Memory Proposals and their ordered append-only decision lists
- * directly from `user.sqlite` and Git.
- */
-export async function listUserMemoryProposalsAsync(input: {
-  readonly dataRoot: string;
-  readonly userId: string;
-  readonly caller: StorageCaller;
-  readonly signal?: AbortSignal | undefined;
-}): Promise<{
-  readonly headRevision: string | null;
-  readonly proposals: readonly {
-    readonly proposalState: NotebookProposalState;
-    readonly proposalDigest: string;
-    readonly reviews: readonly z.infer<typeof MemoryNotebookReviewSchema>[];
-    readonly status: NotebookProposalState['status'];
-  }[];
-}> {
-  try {
-    const { dataRoot, userId, caller, signal } = input;
-    const dbExists = await pathExists(userDbPath(dataRoot, userId), signal);
-    if (!dbExists) {
-      return { headRevision: null, proposals: [] };
-    }
-    const listed = await getCoreStorageClient(dataRoot).read(
-      userTarget(dataRoot, userId),
-      userNotebookStorageOperations.ops.read,
-      { userId, caller, includeProposals: true },
-      { signal }
-    );
-    if (listed.damagedProposalIds.length > 0) {
-      throw new NotebookError('recovery_required');
-    }
-    if (listed.proposals.length === 0) {
-      return { headRevision: listed.head?.notebookCommit ?? null, proposals: [] };
-    }
-    if (!listed.head) {
-      throw new NotebookError('recovery_required');
-    }
-    const loaded = await loadExistingUserMemoryAsync(dataRoot, userId, caller, signal);
-    if (!loaded || loaded.notebookRevision !== listed.head.notebookCommit) {
-      throw new NotebookError('recovery_required');
-    }
-    const results = [];
-    for (const entry of listed.proposals) {
-      const verified = await verifyProposalVersionInGitAsync({
-        loaded,
-        proposalState: entry,
-        headCommit: listed.head.notebookCommit,
-      });
-      const reviews = entry.decisions
-        .filter((d) => d.decision !== 'reversed')
-        .map((d) => projectUserMemoryReview(userId, verified, d));
-      results.push({
-        proposalState: entry,
-        proposalDigest: digestOfUserVersion(verified.version),
-        reviews,
-        status: entry.status,
-      });
-    }
-    return {
-      headRevision: listed.head.notebookCommit,
-      proposals: results,
-    };
-  } catch (error) {
-    mapMemoryError(error);
-  }
-}
-
 /** One edit of the Memory of a person. */
 interface UserMemoryEdit {
   readonly userId: string;
@@ -1590,7 +1518,7 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
   const ownerScope = { kind: 'user' as const, userId };
   const { publish } = userNotebookStorageOperations.ops;
   const { delegation } = input;
-  const producer: ActorRef = delegation ? context.actorRef : { kind: 'user', id: userId };
+  const producer: ActorRef = context.actorRef;
   const authority: NotebookCommitMetadata['authority'] = delegation?.authority ?? {
     kind: 'direct',
     instructionReference: `${operation}:${requestId}`,
@@ -2218,7 +2146,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
         const ownerScope = { kind: 'user' as const, userId };
         const path = pathForPageId(input.pageId);
         // Validate OKF document & profile BEFORE touching storage or Git so bad frontmatter answers 400.
-        const producer = { kind: 'user' as const, id: userId };
+        const producer: ActorRef = context.actorRef;
         const validated = attributedNotebookPageBytes(
           path,
           input.content,
@@ -3616,7 +3544,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
             notebookRevision: replay.value.notebookRevision,
             changedPageIds: [intent.pageId],
             receiptRef: {
-              operation: 'knowledge.notebook.delete',
+              operation: 'memory.forget',
               requestId: intent.requestId,
               ownerScope: intent.ownerScope,
             },
@@ -3766,7 +3694,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
                   notebookRevision: committed.value.notebookRevision,
                   changedPageIds: [intent.pageId],
                   receiptRef: {
-                    operation: 'knowledge.notebook.delete',
+                    operation: 'memory.forget',
                     requestId: intent.requestId,
                     ownerScope: intent.ownerScope,
                   },

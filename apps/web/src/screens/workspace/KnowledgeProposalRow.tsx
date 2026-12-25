@@ -49,9 +49,9 @@ function previewKey(source: Source) {
     'knowledge-proposal-preview',
     source.workspaceId,
     source.knowledgeProposalId,
-    source.proposalDigest,
-    source.baseRevision,
-    source.candidateRevision,
+    source.proposalDigest ?? '',
+    source.baseRevision ?? '',
+    source.candidateRevision ?? '',
   ];
 }
 
@@ -159,6 +159,9 @@ export function KnowledgeProposalRow({
   const accept = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
   const source = row.source as Source;
+  const inspectable =
+    source.status !== 'recovery_required' &&
+    Boolean(source.proposalDigest && source.baseRevision && source.candidateRevision);
   const key = previewKey(source);
   const preview = useQuery({
     queryKey: key,
@@ -170,7 +173,7 @@ export function KnowledgeProposalRow({
         }),
         source
       ),
-    enabled: open,
+    enabled: open && inspectable,
     retry: false,
     refetchOnMount: 'always',
   });
@@ -194,19 +197,21 @@ export function KnowledgeProposalRow({
           <p className="mt-0.5 text-xs text-fg-muted">{row.summary}</p>
         </div>
         <div className="flex min-w-0 flex-wrap items-start gap-2 pointer-coarse:gap-3.5">
-          <ActionButton
-            isQuiet
-            size="sm"
-            className={reviewAction}
-            aria-expanded={open}
-            isDisabled={blocked}
-            onPress={() => {
-              setReading(null);
-              setOpen(!open);
-            }}
-          >
-            {open ? 'Hide changes' : 'Inspect changes'}
-          </ActionButton>
+          {inspectable ? (
+            <ActionButton
+              isQuiet
+              size="sm"
+              className={reviewAction}
+              aria-expanded={open}
+              isDisabled={blocked}
+              onPress={() => {
+                setReading(null);
+                setOpen(!open);
+              }}
+            >
+              {open ? 'Hide changes' : 'Inspect changes'}
+            </ActionButton>
+          ) : null}
           {row.actions.map((action) => {
             const decision = decisionFor(action);
             return decision ? (

@@ -290,13 +290,36 @@ describe('storage that is lost or unreadable', () => {
   it.each(SERVER_KNOWLEDGE_FAULTS)(
     'closes only Server Knowledge and server Audit when server/knowledge/knowledge.sqlite is %s, and keeps sign-in, Workspaces, and Memory working',
     async (fault, harm) => {
-      // Case 15, A-STO-25, Committee Point 13 (K8)
+      // A-STO-25: damaged Server Knowledge stays isolated to its service scope.
       const dataRoot = await copyRoot(team.dataRoot);
       await useModelProvider(dataRoot, provider);
       await arrangeConversationPolicy(dataRoot, team.administrator.userId);
       let core = await startCore({ dataRoot, mode: 'server' });
       const adminWorkspaceId = ok(await core.call('workspace.list', {}, team.administrator.session))
         .items[0].workspace.id;
+      const wsListBefore = ok(
+        await core.call(
+          'knowledge.notebook.list',
+          { workspaceId: team.workspaceId },
+          team.owner.session
+        )
+      );
+      ok(
+        await core.call(
+          'knowledge.notebook.create',
+          {
+            workspaceId: team.workspaceId,
+            baseRevision: wsListBefore.notebookRevision,
+            path: 'lantern.md',
+            summary: 'Add lantern page.',
+            content: page('Lantern', 'The harbour lantern glows green at dusk.', {
+              kind: 'workspace',
+              workspaceId: team.workspaceId,
+            }),
+          },
+          team.owner.session
+        )
+      );
       ok(await remember(core, team.owner, 'first', null));
       provider.answer = (request) => ({
         toolCalls: [
@@ -366,9 +389,21 @@ describe('storage that is lost or unreadable', () => {
           expect(reply.status, `${operation}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
           expect(reply.body?.code, `${operation}: ${reply.raw}`).toBe('recovery_required');
         }
-        // Sign-in, Workspaces, and User Memory keep working.
+        // Sign-in, Workspaces, Workspace Knowledge search, and User Memory keep working.
         await openSession(core, 'owner');
         await expectOtherWorks(core, `${round} after server-knowledge ${fault}`);
+        const wsSearch = ok(
+          await core.call(
+            'knowledge.retrieval',
+            { workspaceId: team.workspaceId, query: 'lantern', sourceScope: 'workspace' },
+            team.owner.session
+          )
+        );
+        expect(
+          wsSearch.selected.map(
+            ({ reference }: { reference: { objectId: string } }) => reference.objectId
+          )
+        ).toEqual(['lantern']);
         for (const [name, { status, raw }] of await useMemory(
           core,
           team.owner,

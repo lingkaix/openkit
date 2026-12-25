@@ -115,9 +115,7 @@ const EMPTY_READ: NotebookReadOutput = {
   damagedProposalIds: [],
   suppressions: [],
   hasPriorAdmissionAudit: false,
-  acceptedProposalRevisions: [],
   captures: [],
-  workspaceName: null,
   threads: {},
   turns: {},
   items: {},
@@ -839,10 +837,8 @@ function projectServerReview(
     readonly decidedAt: string;
   }
 ): ServerKnowledgeReviewRecord {
-  const version =
-    proposal.versions.find((entry) => entry.versionNumber === decision.versionNumber) ??
-    proposal.latestVersion;
-  if (decision.decision === 'reversed') {
+  const version = proposal.versions.find((entry) => entry.versionNumber === decision.versionNumber);
+  if (!version || decision.decision === 'reversed') {
     throw new NotebookError('recovery_required');
   }
   const changedPageIds = inspected.paths.map((path) => path.slice(0, -'.md'.length));
@@ -957,10 +953,10 @@ export async function decideServerProposal(
     if (earlier) {
       const loaded = await loadReadOnly(scope);
       if (!loaded) throw new NotebookError('recovery_required');
-      const decidedVersion =
-        earlier.value.proposalState.versions.find(
-          (entry) => entry.versionNumber === earlier.value.decision.versionNumber
-        ) ?? earlier.value.proposalState.latestVersion;
+      const decidedVersion = earlier.value.proposalState.versions.find(
+        (entry) => entry.versionNumber === earlier.value.decision.versionNumber
+      );
+      if (!decidedVersion) throw new NotebookError('recovery_required');
       const inspected = await readProposedVersionPages(loaded, decidedVersion);
       const review = projectServerReview(
         earlier.value.proposalState,

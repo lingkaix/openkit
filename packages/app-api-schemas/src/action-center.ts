@@ -196,13 +196,26 @@ export const KnowledgeHumanAttentionSourceSchema = z
   .object({
     type: z.literal('knowledge'),
     knowledgeProposalId: z.string().min(1),
-    proposalDigest: KnowledgeProposalContentDigestSchema,
-    baseRevision: KnowledgeNotebookRevisionSchema,
-    candidateRevision: KnowledgeNotebookRevisionSchema,
+    proposalDigest: KnowledgeProposalContentDigestSchema.optional(),
+    baseRevision: KnowledgeNotebookRevisionSchema.optional(),
+    candidateRevision: KnowledgeNotebookRevisionSchema.optional(),
     workspaceId: WorkspaceIdSchema,
     status: z.string().min(1),
   })
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.status !== 'recovery_required') {
+      for (const field of ['proposalDigest', 'baseRevision', 'candidateRevision'] as const) {
+        if (value[field] === undefined) {
+          ctx.addIssue({
+            code: 'custom',
+            path: [field],
+            message: `${field} is required unless status is recovery_required.`,
+          });
+        }
+      }
+    }
+  });
 
 /** Stable source references used by the unified Human Attention read model. */
 export const HumanAttentionSourceSchema = z.discriminatedUnion('type', [
@@ -273,7 +286,7 @@ const humanAttentionRowFields = {
     .nullable()
     .optional(),
   severity: HumanAttentionSeveritySchema,
-  createdAt: z.string().min(1),
+  createdAt: z.string().min(1).optional(),
   ageSeconds: z.number().int().nonnegative().optional(),
   turnsSince: z.number().int().nonnegative().optional(),
   blocking: z.boolean().optional(),
@@ -292,10 +305,21 @@ function refineArtifactReviewAttentionRow(
     readonly reviewId?: string | undefined;
     readonly artifactId?: string | undefined;
     readonly artifactVersion?: number | undefined;
+    readonly createdAt?: string | undefined;
     readonly source: z.infer<typeof HumanAttentionSourceSchema>;
   },
   context: z.RefinementCtx
 ): void {
+  if (
+    value.createdAt === undefined &&
+    !(value.source.type === 'knowledge' && value.source.status === 'recovery_required')
+  ) {
+    context.addIssue({
+      code: 'custom',
+      message: 'createdAt is required unless a knowledge proposal needs recovery.',
+      path: ['createdAt'],
+    });
+  }
   if (value.source.type !== 'artifact_review') {
     return;
   }
@@ -371,7 +395,7 @@ export const SubmitKnowledgeProposalDecisionRequestSchema = z
 export const KnowledgeProposalApplicationSchema = z
   .object({
     knowledgePageId: KnowledgeProposalPageIdSchema.optional(),
-    changedPageIds: z.array(z.string().min(1)).min(1).max(256).optional(),
+    changedPageIds: z.array(z.string().min(1)).max(256).optional(),
     contentDigest: KnowledgeProposalContentDigestSchema,
     present: z.boolean(),
     notebookRevision: KnowledgeNotebookRevisionSchema,

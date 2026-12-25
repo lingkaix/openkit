@@ -764,18 +764,11 @@ export function createKnowledgeMaintenanceOperations(
       commands: { tell: 'knowledge.tell', maintain: 'knowledge.maintain' },
       readers: 'the people of the Workspace',
       currentRevision: async () => {
-        const { head, workspaceName } = await readHeadOffMain(dataRoot, workspaceId, caller, {
+        const { head } = await readHeadOffMain(dataRoot, workspaceId, caller, {
           signal,
         });
         return (
-          head ??
-          (await ensureWorkspaceKnowledgeInitialized(
-            dataRoot,
-            workspaceId,
-            caller,
-            workspaceName,
-            signal
-          ))
+          head ?? (await ensureWorkspaceKnowledgeInitialized(dataRoot, workspaceId, caller, signal))
         ).notebookCommit;
       },
       read: (threadId, during) => readNotebookPages({ ...history, signal: during }, threadId),

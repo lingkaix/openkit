@@ -998,7 +998,7 @@ describe('app api schemas', () => {
               errors: [
                 {
                   code: 'reference.unresolved_source',
-                  field: 'source_refs',
+                  field: 'sources',
                   message:
                     'Knowledge source reference source:ks_00000000-0000-7e65-a399-d53a84c98ecb does not resolve.',
                 },

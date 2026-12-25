@@ -109,7 +109,6 @@ export type FileWorkerRequest =
       readonly kind: 'ensure-workspace-kb-config';
       readonly workspaceRoot: string;
       readonly workspaceId: string;
-      readonly workspaceName: string | null;
     }
   | {
       readonly id: number;

@@ -18,6 +18,7 @@ import {
 interface WorkspaceDatabaseSelection {
   readonly lifecycleState: string;
   readonly generation: number | null;
+  readonly ownerUserId: string;
 }
 
 interface ActiveWorkspaceDatabase {
@@ -49,8 +50,12 @@ export const workspaceTargetOperations = defineOwnerStorageOperations('Workspace
     authorize: () => ({ allowed: true, grant: null }),
     validateOutput: (value: unknown) => value as WorkspaceDatabaseSelection | null,
     handler: (ctx, input: { readonly workspaceId: string }): WorkspaceDatabaseSelection | null =>
-      ctx.tx.get<{ lifecycleState: string; generation: number | null }>(
-        `SELECT lifecycle_state AS lifecycleState, active_db_generation AS generation
+      ctx.tx.get<{
+        lifecycleState: string;
+        generation: number | null;
+        ownerUserId: string;
+      }>(
+        `SELECT lifecycle_state AS lifecycleState, active_db_generation AS generation, owner_user_id AS ownerUserId
          FROM workspace_registry WHERE workspace_id = ?`,
         input.workspaceId
       ) ?? null,

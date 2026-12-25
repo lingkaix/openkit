@@ -173,6 +173,28 @@ export function applyAppMigrations(
   applyNativeScopeMigrations(sqlite, 'app', migrationsFolder);
 }
 
+/** Plain message shown when a backup's migration ledger does not belong to this OpenKit version. */
+export const DIFFERENT_VERSION_BACKUP_MESSAGE =
+  'This backup was made by a different version of OpenKit and this version cannot restore it.';
+
+/**
+ * Whether an error from checking a backup database means its migration ledger belongs to another
+ * OpenKit version (an earlier or later shipped ledger, or the retired `schema_migrations` ledger),
+ * rather than local file damage or a broken installation.
+ */
+export function isDifferentVersionBackupError(error: unknown): boolean {
+  if (error instanceof ServerOwnerAdmissionError) {
+    return error.reason === 'unsupported';
+  }
+  if (error instanceof BootConfigError) {
+    return (
+      error.code === 'migration_predecessor_ledger' ||
+      error.code.startsWith('migration_unsupported_')
+    );
+  }
+  return false;
+}
+
 /**
  * Refuses unsupported retained journal identities before migration or ordinary scope use.
  *
@@ -197,7 +219,7 @@ export function assertSupportedNativeLedger(
     : new Set(readJournal(migrationsFolder!).entries.map((entry) => entry.when));
   if (hasSqliteTable(sqlite, 'schema_migrations')) {
     throw new BootConfigError(
-      'migration_failed',
+      'migration_predecessor_ledger',
       `Predecessor ${scope} migration ledger requires offline handling.`
     );
   }

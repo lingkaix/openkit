@@ -83,6 +83,7 @@ async function readPinnedPage(
   });
   if (!head.head || head.head.knowledgeBaseId !== knowledgeBaseId) return null;
   const loaded = await loadNotebookForHead(
+    input.workspaceId,
     resolveDataRootPath(input.dataRoot, 'workspaces', input.workspaceId),
     head.head,
     input.signal

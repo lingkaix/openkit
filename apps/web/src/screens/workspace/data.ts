@@ -190,7 +190,11 @@ export type CheckKnowledgeHealthCommand = {
 
 /** Sort Needs-you rows longest-waiting first (oldest `createdAt` first). */
 export function sortByWaitingTime(rows: AttentionRow[]): AttentionRow[] {
-  return rows.toSorted((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+  return rows.toSorted(
+    (a, b) =>
+      (a.createdAt ? new Date(a.createdAt).getTime() : 0) -
+      (b.createdAt ? new Date(b.createdAt).getTime() : 0)
+  );
 }
 
 /** The one Needs-you attention read of a Workspace, shared by every observer of that Workspace. */
@@ -653,16 +657,21 @@ export function useCheckKnowledgeHealth() {
 export function useSubmitKnowledgeProposalDecision() {
   const client = useCoreClient();
   return useMutation({
-    mutationFn: (input: KnowledgeProposalDecisionInput) =>
-      client.operations['knowledge.proposal.decide']({
+    mutationFn: (input: KnowledgeProposalDecisionInput) => {
+      const { proposalDigest, baseRevision, candidateRevision } = input.source;
+      if (!proposalDigest || !baseRevision || !candidateRevision) {
+        throw new Error('This Knowledge Proposal requires recovery and cannot be decided.');
+      }
+      return client.operations['knowledge.proposal.decide']({
         workspaceId: input.source.workspaceId,
         proposalId: input.source.knowledgeProposalId,
-        proposalDigest: input.source.proposalDigest,
-        baseRevision: input.source.baseRevision,
-        candidateRevision: input.source.candidateRevision,
+        proposalDigest,
+        baseRevision,
+        candidateRevision,
         decision: input.decision,
         requestId: createRequestId(),
-      }),
+      });
+    },
     retry: false,
   });
 }
@@ -1132,7 +1141,8 @@ export function completionLabel(completedAt: string, now = Date.now()): string {
 }
 
 /** Human-readable waiting label from an ISO timestamp. */
-export function waitingLabel(createdAt: string, now = Date.now()): string {
+export function waitingLabel(createdAt: string | undefined, now = Date.now()): string | null {
+  if (!createdAt) return null;
   const ms = Math.max(0, now - new Date(createdAt).getTime());
   const minutes = Math.floor(ms / 60_000);
   if (minutes < 1) return 'Waiting just now';

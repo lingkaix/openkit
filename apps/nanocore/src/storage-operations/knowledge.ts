@@ -384,6 +384,13 @@ function requireNotebookHeadInTx(
   return head;
 }
 
+const DECISION_PHASE_RANK: Record<NotebookDecisionRecord['decision'], number> = {
+  deferred: 0,
+  accepted: 1,
+  rejected: 1,
+  reversed: 2,
+};
+
 function assembleProposalState(
   proposalId: string,
   versionRows: readonly RawProposalRow[],
@@ -411,35 +418,44 @@ function assembleProposalState(
     }
   }
   const decisions = decisionRows.map((row) => decodeNotebookDecisionRow(row, stage));
-  decisions.sort((left, right) =>
-    left.decidedAt === right.decidedAt
-      ? compareCodeUnits(left.decisionId, right.decisionId)
-      : compareCodeUnits(left.decidedAt, right.decidedAt)
-  );
-  let sawTerminal = false;
-  let sawAccepted = false;
-  let sawReversed = false;
+  const acceptedRows: NotebookDecisionRecord[] = [];
+  const rejectedRows: NotebookDecisionRecord[] = [];
+  const reversedRows: NotebookDecisionRecord[] = [];
+  const deferredRows: NotebookDecisionRecord[] = [];
   for (const decision of decisions) {
     if (decision.proposalId !== proposalId || decision.versionNumber > versions.length) {
       recoveryRequired('proposal-decision-version-invalid', stage);
     }
-    if (decision.decision === 'reversed') {
-      if (!sawAccepted || sawReversed) {
-        recoveryRequired('proposal-reversal-order-invalid', stage);
-      }
-      sawReversed = true;
-    } else {
-      if (sawTerminal) {
-        recoveryRequired('proposal-decision-after-terminal', stage);
-      }
-      if (decision.decision === 'accepted') {
-        sawTerminal = true;
-        sawAccepted = true;
-      } else if (decision.decision === 'rejected') {
-        sawTerminal = true;
-      }
+    if (decision.decision === 'accepted') acceptedRows.push(decision);
+    else if (decision.decision === 'rejected') rejectedRows.push(decision);
+    else if (decision.decision === 'reversed') reversedRows.push(decision);
+    else deferredRows.push(decision);
+  }
+  if (acceptedRows.length + rejectedRows.length > 1) {
+    recoveryRequired('proposal-multiple-terminal-decisions', stage);
+  }
+  if (reversedRows.length > 1) {
+    recoveryRequired('proposal-multiple-reversals', stage);
+  }
+  if (reversedRows.length === 1) {
+    if (acceptedRows.length !== 1) {
+      recoveryRequired('proposal-reversal-without-acceptance', stage);
+    }
+    if (reversedRows[0]!.versionNumber !== acceptedRows[0]!.versionNumber) {
+      recoveryRequired('proposal-reversal-version-mismatch', stage);
     }
   }
+  const terminal = acceptedRows[0] ?? rejectedRows[0];
+  if (terminal && deferredRows.some((entry) => entry.versionNumber > terminal.versionNumber)) {
+    recoveryRequired('proposal-deferred-after-terminal-version', stage);
+  }
+  decisions.sort(
+    (left, right) =>
+      DECISION_PHASE_RANK[left.decision] - DECISION_PHASE_RANK[right.decision] ||
+      left.versionNumber - right.versionNumber ||
+      compareCodeUnits(left.decidedAt, right.decidedAt) ||
+      compareCodeUnits(left.decisionId, right.decisionId)
+  );
   return {
     proposalId,
     knowledgeBaseId: first.knowledgeBaseId,
@@ -451,12 +467,51 @@ function assembleProposalState(
   };
 }
 
+/** Verifies A-KNW-11 acceptance Audits for one Proposal so damage stays isolated to that Proposal. */
+function verifyProposalAcceptedAuditsInTx(
+  tx: StorageReadTx,
+  workspaceId: string | null,
+  proposalState: NotebookProposalState,
+  stage: string
+): void {
+  const accepted = proposalState.decisions.find((entry) => entry.decision === 'accepted');
+  if (!accepted) return;
+  if (!accepted.publishedRevision) {
+    recoveryRequired('accepted-proposal-missing-published-revision', stage);
+  }
+  const actor: ActorRef = { kind: 'user', id: accepted.actorId };
+  const decideAudit = requireExactAuditRow(tx, {
+    workspaceId,
+    requestId: accepted.requestId,
+    action: 'knowledge.proposal.decide',
+    resource: `knowledge-proposal:${proposalState.proposalId}`,
+    resourceRevision: accepted.versionNumber,
+    actor,
+    stage,
+  });
+  const admitAudit = requireExactAuditRow(tx, {
+    workspaceId,
+    requestId: accepted.requestId,
+    action: 'knowledge.notebook.admit',
+    resource: `knowledge-notebook:${accepted.publishedRevision}`,
+    actor,
+    stage,
+  });
+  if (
+    decideAudit.created_at !== accepted.decidedAt ||
+    admitAudit.created_at !== accepted.decidedAt
+  ) {
+    recoveryRequired('accepted-proposal-audit-time-mismatch', stage);
+  }
+}
+
 /** Reads one Proposal with all its versions and decisions strictly; throws `recovery_required` on corruption. */
 export function readNotebookProposalInTx(
   tx: StorageReadTx,
   proposalId: string,
   scopeKind: NotebookStorageScopeKind,
-  stage = 'read'
+  stage = 'read',
+  workspaceId?: string | null
 ): NotebookProposalState | null {
   const versionRows = tx.all<RawProposalRow>(
     `SELECT proposal_id, version_number, knowledge_base_id, actor_json, request_id,
@@ -471,22 +526,27 @@ export function readNotebookProposalInTx(
             decision, published_revision, schema_version, decided_at
      FROM notebook_decisions
      WHERE proposal_id = ?
-     ORDER BY decided_at, decision_id`,
+     ORDER BY version_number, decided_at, decision_id`,
     proposalId
   );
   if (versionRows.length === 0 && decisionRows.length === 0) return null;
-  return assembleProposalState(proposalId, versionRows, decisionRows, scopeKind, stage);
+  const state = assembleProposalState(proposalId, versionRows, decisionRows, scopeKind, stage);
+  if (workspaceId !== undefined) {
+    verifyProposalAcceptedAuditsInTx(tx, workspaceId, state, stage);
+  }
+  return state;
 }
 
 /**
- * Lists all Proposals without letting one damaged Proposal block the rest of the list (§7 point 14).
- * Damaged Proposal IDs are returned separately so `attention.list` shows a recovery-needed item and
+ * Lists all Proposals without letting one damaged Proposal block the rest of the list.
+ * Damaged Proposal IDs are returned separately so administrators see recovery-needed items and
  * backup verification refuses them cleanly.
  */
 export function listNotebookProposalsInTx(
   tx: StorageReadTx,
   scopeKind: NotebookStorageScopeKind,
-  stage = 'read'
+  stage = 'read',
+  workspaceId?: string | null
 ): {
   readonly proposals: readonly NotebookProposalState[];
   readonly damagedProposalIds: readonly string[];
@@ -501,7 +561,7 @@ export function listNotebookProposalsInTx(
     `SELECT decision_id, proposal_id, version_number, actor_id, request_id,
             decision, published_revision, schema_version, decided_at
      FROM notebook_decisions
-     ORDER BY decided_at, decision_id`
+     ORDER BY version_number, decided_at, decision_id`
   );
   const versionsByProposal = new Map<string, RawProposalRow[]>();
   const decisionsByProposal = new Map<string, RawDecisionRow[]>();
@@ -529,17 +589,23 @@ export function listNotebookProposalsInTx(
   const damagedProposalIds: string[] = [];
   for (const proposalId of proposalOrder) {
     try {
-      proposals.push(
-        assembleProposalState(
-          proposalId,
-          versionsByProposal.get(proposalId) ?? [],
-          decisionsByProposal.get(proposalId) ?? [],
-          scopeKind,
-          stage
-        )
+      const state = assembleProposalState(
+        proposalId,
+        versionsByProposal.get(proposalId) ?? [],
+        decisionsByProposal.get(proposalId) ?? [],
+        scopeKind,
+        stage
       );
-    } catch {
-      damagedProposalIds.push(proposalId);
+      if (workspaceId !== undefined) {
+        verifyProposalAcceptedAuditsInTx(tx, workspaceId, state, stage);
+      }
+      proposals.push(state);
+    } catch (error: unknown) {
+      if (error instanceof StorageOperationRefusalError && error.code === 'recovery_required') {
+        damagedProposalIds.push(proposalId);
+      } else {
+        throw error;
+      }
     }
   }
   return { proposals, damagedProposalIds };
@@ -737,18 +803,128 @@ function requireExactAuditRow(
   return matching[0]!;
 }
 
-function hasPriorAdmissionAuditInTx(tx: StorageReadTx, workspaceId: string | null): boolean {
+/** Indexed SQL queries for notebook head and prior-admission checks against `audit_events_notebook_admit_candidate_idx`. */
+export const NOTEBOOK_ADMISSION_AUDIT_QUERIES = {
+  headNullWorkspace: `SELECT 1 AS ok FROM audit_events
+     WHERE action = 'knowledge.notebook.admit'
+       AND workspace_id IS NULL
+       AND json_extract(notebook_admission_json, '$.candidateRevision') = ?
+       AND outcome = 'succeeded'
+       AND (resource = ? OR resource GLOB 'knowledge-source:*')
+     LIMIT 1`,
+  headWorkspace: `SELECT 1 AS ok FROM audit_events
+     WHERE action = 'knowledge.notebook.admit'
+       AND workspace_id = ?
+       AND json_extract(notebook_admission_json, '$.candidateRevision') = ?
+       AND outcome = 'succeeded'
+       AND (resource = ? OR resource GLOB 'knowledge-source:*')
+     LIMIT 1`,
+  priorNullWorkspace: `SELECT 1 AS ok FROM audit_events
+     WHERE action = 'knowledge.notebook.admit'
+       AND workspace_id IS NULL
+       AND outcome = 'succeeded'
+     LIMIT 1`,
+  priorWorkspace: `SELECT 1 AS ok FROM audit_events
+     WHERE action = 'knowledge.notebook.admit'
+       AND workspace_id = ?
+       AND outcome = 'succeeded'
+     LIMIT 1`,
+} as const;
+
+/** Indexed check that the current published head has its `knowledge.notebook.admit` Audit. */
+function hasHeadAdmissionAuditInTx(
+  tx: StorageReadTx,
+  workspaceId: string | null,
+  notebookCommit: string
+): boolean {
+  const resource = `knowledge-notebook:${notebookCommit}`;
   const row =
     workspaceId === null
       ? tx.get<{ readonly ok: number }>(
-          `SELECT 1 AS ok FROM audit_events
-           WHERE workspace_id IS NULL AND action = 'knowledge.notebook.admit' AND outcome = 'succeeded'
-           LIMIT 1`
+          NOTEBOOK_ADMISSION_AUDIT_QUERIES.headNullWorkspace,
+          notebookCommit,
+          resource
         )
       : tx.get<{ readonly ok: number }>(
-          `SELECT 1 AS ok FROM audit_events
-           WHERE workspace_id = ? AND action = 'knowledge.notebook.admit' AND outcome = 'succeeded'
-           LIMIT 1`,
+          NOTEBOOK_ADMISSION_AUDIT_QUERIES.headWorkspace,
+          workspaceId,
+          notebookCommit,
+          resource
+        );
+  return row !== undefined;
+}
+
+/** Single shared verification that admission, completion, and notebook admission payload agree. */
+function verifyAdmissionAuditPairInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly workspaceId: string | null;
+    readonly ownerScope: KnowledgeOwnerScope;
+    readonly requestId: string;
+    readonly actor: ActorRef;
+    readonly completionAction: string;
+    readonly admitResource: string;
+    readonly completionResource: string;
+    readonly completionResourceRevision?: number | null | undefined;
+    readonly authority: ExpectedAdmissionAuthority;
+    readonly candidateRevision?: string | undefined;
+    readonly inputDigest?: string | undefined;
+    readonly producer: ActorRef;
+    readonly completionHasAdmission?: boolean | undefined;
+    readonly stage: string;
+  }
+): { readonly admission: KnowledgeNotebookAdmission; readonly createdAt: string } {
+  const admitRow = requireExactAuditRow(tx, {
+    workspaceId: input.workspaceId,
+    requestId: input.requestId,
+    action: 'knowledge.notebook.admit',
+    resource: input.admitResource,
+    actor: input.actor,
+    stage: input.stage,
+  });
+  const completionRow = requireExactAuditRow(tx, {
+    workspaceId: input.workspaceId,
+    requestId: input.requestId,
+    action: input.completionAction,
+    resource: input.completionResource,
+    ...(input.completionResourceRevision !== undefined
+      ? { resourceRevision: input.completionResourceRevision }
+      : {}),
+    actor: input.actor,
+    stage: input.stage,
+  });
+  const expected = {
+    ownerScope: input.ownerScope,
+    requestId: input.requestId,
+    authority: input.authority,
+    candidateRevision: input.candidateRevision,
+    inputDigest: input.inputDigest,
+    producer: input.producer,
+  };
+  const admitParsed = parseVerifiedNotebookAdmission(
+    admitRow.notebook_admission_json,
+    expected,
+    input.stage
+  );
+  if (input.completionHasAdmission !== false) {
+    const completionParsed = parseVerifiedNotebookAdmission(
+      completionRow.notebook_admission_json,
+      expected,
+      input.stage
+    );
+    if (!isDeepStrictEqual(admitParsed, completionParsed)) {
+      recoveryRequired('notebook-admission-disagreement', input.stage);
+    }
+  }
+  return { admission: admitParsed, createdAt: admitRow.created_at };
+}
+
+function hasPriorAdmissionAuditInTx(tx: StorageReadTx, workspaceId: string | null): boolean {
+  const row =
+    workspaceId === null
+      ? tx.get<{ readonly ok: number }>(NOTEBOOK_ADMISSION_AUDIT_QUERIES.priorNullWorkspace)
+      : tx.get<{ readonly ok: number }>(
+          NOTEBOOK_ADMISSION_AUDIT_QUERIES.priorWorkspace,
           workspaceId
         );
   return row !== undefined;
@@ -840,9 +1016,7 @@ export interface NotebookReadOutput {
   readonly damagedProposalIds: readonly string[];
   readonly suppressions: readonly NotebookSuppressionRecord[];
   readonly hasPriorAdmissionAudit: boolean;
-  readonly acceptedProposalRevisions: readonly string[];
   readonly captures: readonly (string | null)[];
-  readonly workspaceName: string | null;
   readonly threads: Readonly<Record<string, KnowledgeThreadVisibility>>;
   readonly turns: Readonly<Record<string, KnowledgeTurnVisibility>>;
   readonly items: Readonly<Record<string, KnowledgeItemVisibility>>;
@@ -1048,91 +1222,63 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
     tx: StorageReadTx,
     input: NotebookPublishInput<S>,
     responseId: string,
-    stage: string
+    stage: string,
+    expectedInputDigest = semanticInputDigest(input.semanticInput)
   ): {
     readonly admission: KnowledgeNotebookAdmission;
     readonly admitCreatedAt: string;
   } => {
     const workspaceId = config.auditWorkspaceIdOf(input);
     const ownerScope = config.ownerScopeOf(input);
-    const inputDigest = semanticInputDigest(input.semanticInput);
     if (input.commandName === 'knowledge.schema.apply') {
-      const completionRow = requireExactAuditRow(tx, {
-        workspaceId,
-        requestId: input.requestId,
-        action: 'knowledge.schema.apply',
-        resource: `${SCHEMA_REPORT_RESOURCE}${responseId}`,
-        actor: input.actor,
-        stage,
-      });
       const admitRows = queryAuditRows(tx, workspaceId, input.requestId, [
         'knowledge.notebook.admit',
       ]).filter((row) =>
         isDeepStrictEqual(parseStoredActorStrict(row.actor_json, stage), input.actor)
       );
-      if (admitRows.length !== 1) {
+      if (admitRows.length !== 1 || !admitRows[0]!.resource) {
         recoveryRequired('missing-schema-admit-audit', stage);
       }
-      const admission = parseVerifiedNotebookAdmission(
-        admitRows[0]!.notebook_admission_json,
-        {
-          ownerScope,
-          requestId: input.requestId,
-          authority: input.authority,
-          inputDigest,
-          producer: input.actor,
-        },
-        stage
-      );
+      const { admission, createdAt } = verifyAdmissionAuditPairInTx(tx, {
+        workspaceId,
+        ownerScope,
+        requestId: input.requestId,
+        actor: input.actor,
+        completionAction: 'knowledge.schema.apply',
+        admitResource: admitRows[0]!.resource,
+        completionResource: `${SCHEMA_REPORT_RESOURCE}${responseId}`,
+        authority: input.authority,
+        inputDigest: expectedInputDigest,
+        producer: input.actor,
+        completionHasAdmission: false,
+        stage,
+      });
       if (admitRows[0]!.resource !== `knowledge-notebook:${admission.candidateRevision}`) {
         recoveryRequired('schema-admit-resource-mismatch', stage);
       }
-      return { admission, admitCreatedAt: completionRow.created_at };
+      return { admission, admitCreatedAt: createdAt };
     }
 
     const resource =
       input.responseKind === 'knowledge_source'
         ? `knowledge-source:${responseId}`
         : `knowledge-notebook:${responseId}`;
-    const admitRow = requireExactAuditRow(tx, {
+    const { admission, createdAt } = verifyAdmissionAuditPairInTx(tx, {
       workspaceId,
-      requestId: input.requestId,
-      action: 'knowledge.notebook.admit',
-      resource,
-      actor: input.actor,
-      stage,
-    });
-    const completionRow = requireExactAuditRow(tx, {
-      workspaceId,
-      requestId: input.requestId,
-      action: input.commandName,
-      resource,
-      actor: input.actor,
-      stage,
-    });
-    const expected = {
       ownerScope,
       requestId: input.requestId,
+      actor: input.actor,
+      completionAction: input.commandName,
+      admitResource: resource,
+      completionResource: resource,
       authority: input.authority,
       candidateRevision:
         input.responseKind === 'knowledge_notebook_revision' ? responseId : undefined,
-      inputDigest,
+      inputDigest: expectedInputDigest,
       producer: input.actor,
-    };
-    const admitAdmission = parseVerifiedNotebookAdmission(
-      admitRow.notebook_admission_json,
-      expected,
-      stage
-    );
-    const completionAdmission = parseVerifiedNotebookAdmission(
-      completionRow.notebook_admission_json,
-      expected,
-      stage
-    );
-    if (!isDeepStrictEqual(admitAdmission, completionAdmission)) {
-      recoveryRequired('notebook-admission-disagreement', stage);
-    }
-    return { admission: admitAdmission, admitCreatedAt: admitRow.created_at };
+      stage,
+    });
+    return { admission, admitCreatedAt: createdAt };
   };
 
   return {
@@ -1175,96 +1321,23 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
       handler: (ctx: StorageReadContext, input: NotebookReadInput<S>): NotebookReadOutput => {
         const workspaceId = config.auditWorkspaceIdOf(input);
         const head = readSingleNotebookHeadInTx(ctx.tx, input.knowledgeBaseId, 'read');
-        if (head) {
-          // A-KNW-11: every accepted Proposal decision must retain its matching decide and admit Audits.
-          const acceptedRows = ctx.tx.all<{
-            readonly proposal_id: string;
-            readonly version_number: number;
-            readonly actor_id: string;
-            readonly request_id: string;
-            readonly published_revision: string | null;
-            readonly decided_at: string;
-          }>(
-            `SELECT proposal_id, version_number, actor_id, request_id, published_revision, decided_at
-             FROM notebook_decisions
-             WHERE decision = 'accepted'`
-          );
-          for (const accepted of acceptedRows) {
-            if (!accepted.published_revision) {
-              recoveryRequired('accepted-proposal-missing-published-revision', 'read');
-            }
-            const actor: ActorRef = { kind: 'user', id: accepted.actor_id };
-            const decideAudit = requireExactAuditRow(ctx.tx, {
-              workspaceId,
-              requestId: accepted.request_id,
-              action: 'knowledge.proposal.decide',
-              resource: `knowledge-proposal:${accepted.proposal_id}`,
-              resourceRevision: accepted.version_number,
-              actor,
-              stage: 'read',
-            });
-            const admitAudit = requireExactAuditRow(ctx.tx, {
-              workspaceId,
-              requestId: accepted.request_id,
-              action: 'knowledge.notebook.admit',
-              resource: `knowledge-notebook:${accepted.published_revision}`,
-              actor,
-              stage: 'read',
-            });
-            if (
-              decideAudit.created_at !== accepted.decided_at ||
-              admitAudit.created_at !== accepted.decided_at
-            ) {
-              recoveryRequired('accepted-proposal-audit-time-mismatch', 'read');
-            }
-          }
-        }
         const proposal = input.proposalId
-          ? readNotebookProposalInTx(ctx.tx, input.proposalId, scopeKind, 'read')
+          ? readNotebookProposalInTx(ctx.tx, input.proposalId, scopeKind, 'read', workspaceId)
           : null;
         const listed = input.includeProposals
-          ? listNotebookProposalsInTx(ctx.tx, scopeKind, 'read')
+          ? listNotebookProposalsInTx(ctx.tx, scopeKind, 'read', workspaceId)
           : { proposals: [], damagedProposalIds: [] };
         const suppressions = readNotebookSuppressionsInTx(ctx.tx, scopeKind, {
           activeOnly: !input.includeAllSuppressions,
           stage: 'read',
         });
-        const hasPriorAdmissionAudit = hasPriorAdmissionAuditInTx(ctx.tx, workspaceId);
+        const hasPriorAdmissionAudit =
+          head === null ? hasPriorAdmissionAuditInTx(ctx.tx, workspaceId) : true;
 
-        let acceptedProposalRevisions: string[] = [];
         let captures: (string | null)[] = [];
         if (input.includeAuditEvidence) {
-          if (head) {
-            const fromDecisions = ctx.tx
-              .all<{ readonly published_revision: string }>(
-                `SELECT DISTINCT published_revision
-                 FROM notebook_decisions
-                 WHERE decision = 'accepted' AND published_revision IS NOT NULL`
-              )
-              .map((row) => row.published_revision);
-            const fromAudits = (
-              workspaceId === null
-                ? ctx.tx.all<{ readonly candidate_revision: string }>(
-                    `SELECT DISTINCT json_extract(notebook_admission_json, '$.candidateRevision') AS candidate_revision
-                     FROM audit_events
-                     WHERE workspace_id IS NULL
-                       AND action = 'knowledge.notebook.admit'
-                       AND outcome = 'succeeded'
-                       AND json_extract(notebook_admission_json, '$.authority.kind') = 'proposal'`
-                  )
-                : ctx.tx.all<{ readonly candidate_revision: string }>(
-                    `SELECT DISTINCT json_extract(notebook_admission_json, '$.candidateRevision') AS candidate_revision
-                     FROM audit_events
-                     WHERE workspace_id = ?
-                       AND action = 'knowledge.notebook.admit'
-                       AND outcome = 'succeeded'
-                       AND json_extract(notebook_admission_json, '$.authority.kind') = 'proposal'`,
-                    workspaceId
-                  )
-            )
-              .map((row) => row.candidate_revision)
-              .filter((rev): rev is string => typeof rev === 'string' && rev.length > 0);
-            acceptedProposalRevisions = [...new Set([...fromDecisions, ...fromAudits])];
+          if (head && !hasHeadAdmissionAuditInTx(ctx.tx, workspaceId, head.notebookCommit)) {
+            recoveryRequired('head-missing-admission-audit', 'read');
           }
           captures = (
             workspaceId === null
@@ -1350,9 +1423,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           damagedProposalIds: listed.damagedProposalIds,
           suppressions,
           hasPriorAdmissionAudit,
-          acceptedProposalRevisions,
           captures,
-          workspaceName: null,
           threads,
           turns,
           items,
@@ -1558,57 +1629,13 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
         ) => {
           const decision = config.authorize(ctx, input);
           if (!decision.allowed || existing === null) return decision;
-          const workspaceId = config.auditWorkspaceIdOf(input);
-          const ownerScope = config.ownerScopeOf(input);
-          const expectedInputDigest = `sha256:${existing.inputHash}`;
-          const resource =
-            input.responseKind === 'knowledge_source'
-              ? `knowledge-source:${existing.responseId}`
-              : input.responseKind === 'knowledge_schema_report'
-                ? `${SCHEMA_REPORT_RESOURCE}${existing.responseId}`
-                : `knowledge-notebook:${existing.responseId}`;
-          const completionRow = requireExactAuditRow(ctx.tx, {
-            workspaceId,
-            requestId: input.requestId,
-            action: input.commandName,
-            resource,
-            actor: input.actor,
-            stage: 'replay',
-          });
-          if (input.commandName !== 'knowledge.schema.apply') {
-            const admitRow = requireExactAuditRow(ctx.tx, {
-              workspaceId,
-              requestId: input.requestId,
-              action: 'knowledge.notebook.admit',
-              resource,
-              actor: input.actor,
-              stage: 'replay',
-            });
-            const expected = {
-              ownerScope,
-              requestId: input.requestId,
-              authority: input.authority,
-              candidateRevision:
-                input.responseKind === 'knowledge_notebook_revision'
-                  ? existing.responseId
-                  : undefined,
-              inputDigest: expectedInputDigest,
-              producer: input.actor,
-            };
-            const admitAdmission = parseVerifiedNotebookAdmission(
-              admitRow.notebook_admission_json,
-              expected,
-              'replay'
-            );
-            const completionAdmission = parseVerifiedNotebookAdmission(
-              completionRow.notebook_admission_json,
-              expected,
-              'replay'
-            );
-            if (!isDeepStrictEqual(admitAdmission, completionAdmission)) {
-              recoveryRequired('live-receipt-admission-disagreement', 'replay');
-            }
-          }
+          verifyPublishAuditPair(
+            ctx.tx,
+            input,
+            existing.responseId,
+            'replay',
+            `sha256:${existing.inputHash}`
+          );
           requireNotebookHeadInTx(ctx.tx, undefined, 'replay');
           return decision;
         },
@@ -1840,7 +1867,8 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             tx,
             input.proposalId,
             scopeKind,
-            'project'
+            'project',
+            config.auditWorkspaceIdOf(input)
           );
           if (!proposalState) recoveryRequired('proposal-draft-project-missing', 'project');
           const version = proposalState.versions.find(
@@ -1897,7 +1925,8 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             ctx.tx,
             input.proposalId,
             scopeKind,
-            'replay'
+            'replay',
+            config.auditWorkspaceIdOf(input)
           );
           const version = proposalState?.versions.find(
             (entry) =>
@@ -1927,7 +1956,13 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           expiredReceipt: StoredIdempotencyReceipt | null
         ): EarlierRequest => {
           const workspaceId = config.auditWorkspaceIdOf(input);
-          const proposalState = readNotebookProposalInTx(tx, input.proposalId, scopeKind, 'replay');
+          const proposalState = readNotebookProposalInTx(
+            tx,
+            input.proposalId,
+            scopeKind,
+            'replay',
+            workspaceId
+          );
           const version = proposalState?.versions.find(
             (entry) => entry.requestId === input.requestId
           );
@@ -1992,7 +2027,13 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
         if (input.requireHeadMatchesBase && head.notebookCommit !== input.baseRevision) {
           conflictRefusal('proposal-draft-base-stale', 'apply');
         }
-        const existing = readNotebookProposalInTx(ctx.tx, input.proposalId, scopeKind, 'apply');
+        const existing = readNotebookProposalInTx(
+          ctx.tx,
+          input.proposalId,
+          scopeKind,
+          'apply',
+          config.auditWorkspaceIdOf(input)
+        );
         if (input.versionNumber === 1) {
           if (existing) conflictRefusal('proposal-already-exists', 'apply');
         } else {
@@ -2016,26 +2057,25 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           if (existing.versions.some((v) => v.proposedRevision === input.proposedRevision)) {
             conflictRefusal('proposal-duplicate-revision', 'apply');
           }
+          if (existing.versions.some((v) => v.requestId === input.requestId)) {
+            conflictRefusal('proposal-duplicate-request', 'apply');
+          }
         }
-        try {
-          ctx.tx.run(
-            `INSERT INTO notebook_proposals
-               (proposal_id, version_number, knowledge_base_id, actor_json, request_id,
-                base_revision, proposed_revision, kind, schema_version, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-            input.proposalId,
-            input.versionNumber,
-            input.knowledgeBaseId,
-            JSON.stringify(input.actor),
-            input.requestId,
-            input.baseRevision,
-            input.proposedRevision,
-            input.kind,
-            ctx.now
-          );
-        } catch (error: unknown) {
-          conflictRefusal('proposal-insert-conflict', 'apply', error);
-        }
+        ctx.tx.run(
+          `INSERT INTO notebook_proposals
+             (proposal_id, version_number, knowledge_base_id, actor_json, request_id,
+              base_revision, proposed_revision, kind, schema_version, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+          input.proposalId,
+          input.versionNumber,
+          input.knowledgeBaseId,
+          JSON.stringify(input.actor),
+          input.requestId,
+          input.baseRevision,
+          input.proposedRevision,
+          input.kind,
+          ctx.now
+        );
         const ownerScope = config.ownerScopeOf(input);
         const resource = `knowledge-proposal:${input.proposalId}`;
         appendAuditEvent(
@@ -2133,11 +2173,13 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
               actorId: input.actor.id,
               requestId: input.requestId,
             });
+          const workspaceId = config.auditWorkspaceIdOf(input);
           const proposalState = readNotebookProposalInTx(
             tx,
             input.proposalId,
             scopeKind,
-            'project'
+            'project',
+            workspaceId
           );
           if (!proposalState) recoveryRequired('proposal-decide-project-missing', 'project');
           const decision = proposalState.decisions.find(
@@ -2162,51 +2204,37 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           ) {
             recoveryRequired('proposal-decide-project-input-mismatch', 'project');
           }
-          const workspaceId = config.auditWorkspaceIdOf(input);
-          const decideAudit = requireExactAuditRow(tx, {
-            workspaceId,
-            requestId: input.requestId,
-            action: 'knowledge.proposal.decide',
-            resource: `knowledge-proposal:${input.proposalId}`,
-            resourceRevision: decision.versionNumber,
-            actor: input.actor,
-            stage: 'project',
-          });
           let sourceReferences: readonly string[] = [];
           if (decision.decision === 'accepted') {
             if (!decision.publishedRevision) {
               recoveryRequired('proposal-decide-missing-published-revision', 'project');
             }
-            const admitAudit = requireExactAuditRow(tx, {
+            const { admission } = verifyAdmissionAuditPairInTx(tx, {
               workspaceId,
-              requestId: input.requestId,
-              action: 'knowledge.notebook.admit',
-              resource: `knowledge-notebook:${decision.publishedRevision}`,
-              actor: input.actor,
-              stage: 'project',
-            });
-            const expectedAdmission = {
               ownerScope: config.ownerScopeOf(input),
               requestId: input.requestId,
-              authority: { kind: 'proposal' as const, proposalId: input.proposalId },
+              actor: input.actor,
+              completionAction: 'knowledge.proposal.decide',
+              admitResource: `knowledge-notebook:${decision.publishedRevision}`,
+              completionResource: `knowledge-proposal:${input.proposalId}`,
+              completionResourceRevision: decision.versionNumber,
+              authority: { kind: 'proposal', proposalId: input.proposalId },
               candidateRevision: decision.publishedRevision,
               inputDigest: semanticInputDigest(input.semanticInput),
               producer: version.actor,
-            };
-            const admitParsed = parseVerifiedNotebookAdmission(
-              admitAudit.notebook_admission_json,
-              expectedAdmission,
-              'project'
-            );
-            const decideParsed = parseVerifiedNotebookAdmission(
-              decideAudit.notebook_admission_json,
-              expectedAdmission,
-              'project'
-            );
-            if (!isDeepStrictEqual(admitParsed, decideParsed)) {
-              recoveryRequired('proposal-decide-admission-disagreement', 'project');
-            }
-            sourceReferences = admitParsed.sourceReferences;
+              stage: 'project',
+            });
+            sourceReferences = admission.sourceReferences;
+          } else {
+            requireExactAuditRow(tx, {
+              workspaceId,
+              requestId: input.requestId,
+              action: 'knowledge.proposal.decide',
+              resource: `knowledge-proposal:${input.proposalId}`,
+              resourceRevision: decision.versionNumber,
+              actor: input.actor,
+              stage: 'project',
+            });
           }
           const head =
             decision.decision === 'accepted'
@@ -2258,11 +2286,13 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             recoveryRequired('proposal-decide-live-receipt-missing-evidence', 'replay');
           }
           const decision = decodeNotebookDecisionRow(rawDecision, 'replay');
+          const workspaceId = config.auditWorkspaceIdOf(input);
           const proposalState = readNotebookProposalInTx(
             ctx.tx,
             decision.proposalId,
             scopeKind,
-            'replay'
+            'replay',
+            workspaceId
           );
           if (
             !proposalState ||
@@ -2275,16 +2305,6 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           if (decision.decidedAt !== existing.createdAt) {
             recoveryRequired('proposal-decide-live-receipt-time-mismatch', 'replay');
           }
-          const workspaceId = config.auditWorkspaceIdOf(input);
-          const decideAudit = requireExactAuditRow(ctx.tx, {
-            workspaceId,
-            requestId: input.requestId,
-            action: 'knowledge.proposal.decide',
-            resource: `knowledge-proposal:${decision.proposalId}`,
-            resourceRevision: decision.versionNumber,
-            actor: input.actor,
-            stage: 'replay',
-          });
           if (decision.decision === 'accepted') {
             if (!decision.publishedRevision) {
               recoveryRequired('proposal-decide-missing-published-revision', 'replay');
@@ -2293,36 +2313,32 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
               (entry) => entry.versionNumber === decision.versionNumber
             );
             if (!version) recoveryRequired('proposal-decide-version-missing', 'replay');
-            const admitAudit = requireExactAuditRow(ctx.tx, {
+            verifyAdmissionAuditPairInTx(ctx.tx, {
               workspaceId,
-              requestId: input.requestId,
-              action: 'knowledge.notebook.admit',
-              resource: `knowledge-notebook:${decision.publishedRevision}`,
-              actor: input.actor,
-              stage: 'replay',
-            });
-            const expectedAdmission = {
               ownerScope: config.ownerScopeOf(input),
               requestId: input.requestId,
-              authority: { kind: 'proposal' as const, proposalId: decision.proposalId },
+              actor: input.actor,
+              completionAction: 'knowledge.proposal.decide',
+              admitResource: `knowledge-notebook:${decision.publishedRevision}`,
+              completionResource: `knowledge-proposal:${decision.proposalId}`,
+              completionResourceRevision: decision.versionNumber,
+              authority: { kind: 'proposal', proposalId: decision.proposalId },
               candidateRevision: decision.publishedRevision,
               inputDigest: `sha256:${existing.inputHash}`,
               producer: version.actor,
-            };
-            const admitParsed = parseVerifiedNotebookAdmission(
-              admitAudit.notebook_admission_json,
-              expectedAdmission,
-              'replay'
-            );
-            const decideParsed = parseVerifiedNotebookAdmission(
-              decideAudit.notebook_admission_json,
-              expectedAdmission,
-              'replay'
-            );
-            if (!isDeepStrictEqual(admitParsed, decideParsed)) {
-              recoveryRequired('proposal-decide-admission-disagreement', 'replay');
-            }
+              stage: 'replay',
+            });
             requireNotebookHeadInTx(ctx.tx, proposalState.knowledgeBaseId, 'replay');
+          } else {
+            requireExactAuditRow(ctx.tx, {
+              workspaceId,
+              requestId: input.requestId,
+              action: 'knowledge.proposal.decide',
+              resource: `knowledge-proposal:${decision.proposalId}`,
+              resourceRevision: decision.versionNumber,
+              actor: input.actor,
+              stage: 'replay',
+            });
           }
           return auth;
         },
@@ -2387,57 +2403,50 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           ) {
             recoveryRequired('proposal-decide-prior-identity-mismatch', 'replay');
           }
-          const proposalState = readNotebookProposalInTx(tx, actualProposalId, scopeKind, 'replay');
+          const proposalState = readNotebookProposalInTx(
+            tx,
+            actualProposalId,
+            scopeKind,
+            'replay',
+            workspaceId
+          );
           if (!proposalState) recoveryRequired('proposal-decide-proposal-missing', 'replay');
           const version = proposalState.versions.find(
             (entry) => entry.versionNumber === priorDecision.versionNumber
           );
           if (!version) recoveryRequired('proposal-decide-version-missing', 'replay');
 
-          const decideAudit = requireExactAuditRow(tx, {
-            workspaceId,
-            requestId: input.requestId,
-            action: 'knowledge.proposal.decide',
-            resource: `knowledge-proposal:${actualProposalId}`,
-            resourceRevision: priorDecision.versionNumber,
-            actor: input.actor,
-            stage: 'replay',
-          });
           let priorInputDigest: string | undefined;
           if (priorDecision.decision === 'accepted') {
             if (!priorDecision.publishedRevision) {
               recoveryRequired('proposal-decide-missing-published-revision', 'replay');
             }
-            const admitAudit = requireExactAuditRow(tx, {
+            const { admission } = verifyAdmissionAuditPairInTx(tx, {
+              workspaceId,
+              ownerScope: config.ownerScopeOf(input),
+              requestId: input.requestId,
+              actor: input.actor,
+              completionAction: 'knowledge.proposal.decide',
+              admitResource: `knowledge-notebook:${priorDecision.publishedRevision}`,
+              completionResource: `knowledge-proposal:${actualProposalId}`,
+              completionResourceRevision: priorDecision.versionNumber,
+              authority: { kind: 'proposal', proposalId: actualProposalId },
+              candidateRevision: priorDecision.publishedRevision,
+              producer: version.actor,
+              stage: 'replay',
+            });
+            priorInputDigest = admission.inputDigest;
+            requireNotebookHeadInTx(tx, proposalState.knowledgeBaseId, 'replay');
+          } else {
+            requireExactAuditRow(tx, {
               workspaceId,
               requestId: input.requestId,
-              action: 'knowledge.notebook.admit',
-              resource: `knowledge-notebook:${priorDecision.publishedRevision}`,
+              action: 'knowledge.proposal.decide',
+              resource: `knowledge-proposal:${actualProposalId}`,
+              resourceRevision: priorDecision.versionNumber,
               actor: input.actor,
               stage: 'replay',
             });
-            const expectedBase = {
-              ownerScope: config.ownerScopeOf(input),
-              requestId: input.requestId,
-              authority: { kind: 'proposal' as const, proposalId: actualProposalId },
-              candidateRevision: priorDecision.publishedRevision,
-              producer: version.actor,
-            };
-            const admitParsed = parseVerifiedNotebookAdmission(
-              admitAudit.notebook_admission_json,
-              expectedBase,
-              'replay'
-            );
-            const decideParsed = parseVerifiedNotebookAdmission(
-              decideAudit.notebook_admission_json,
-              expectedBase,
-              'replay'
-            );
-            if (!isDeepStrictEqual(admitParsed, decideParsed)) {
-              recoveryRequired('proposal-decide-admission-disagreement', 'replay');
-            }
-            priorInputDigest = admitParsed.inputDigest;
-            requireNotebookHeadInTx(tx, proposalState.knowledgeBaseId, 'replay');
           }
 
           verifyExpiredOrPrunedReceiptInTx(tx, {
@@ -2472,7 +2481,8 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           ctx.tx,
           input.proposalId,
           scopeKind,
-          'apply'
+          'apply',
+          config.auditWorkspaceIdOf(input)
         );
         if (!proposalState) {
           throw new StorageOperationRefusalError('not_found', {
@@ -2584,24 +2594,20 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           );
         }
 
-        try {
-          ctx.tx.run(
-            `INSERT INTO notebook_decisions
-               (decision_id, proposal_id, version_number, actor_id, request_id,
-                decision, published_revision, schema_version, decided_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-            decisionId,
-            input.proposalId,
-            version.versionNumber,
-            input.actor.id,
-            input.requestId,
-            input.decision,
-            publishedRevision,
-            ctx.now
-          );
-        } catch (error: unknown) {
-          conflictRefusal('proposal-decision-insert-conflict', 'apply', error);
-        }
+        ctx.tx.run(
+          `INSERT INTO notebook_decisions
+             (decision_id, proposal_id, version_number, actor_id, request_id,
+              decision, published_revision, schema_version, decided_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+          decisionId,
+          input.proposalId,
+          version.versionNumber,
+          input.actor.id,
+          input.requestId,
+          input.decision,
+          publishedRevision,
+          ctx.now
+        );
 
         const decideResource = `knowledge-proposal:${input.proposalId}`;
         appendAuditEvent(
@@ -2690,11 +2696,13 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
               actorId: input.actor.id,
               requestId: input.requestId,
             });
+          const workspaceId = config.auditWorkspaceIdOf(input);
           const proposalState = readNotebookProposalInTx(
             tx,
             input.proposalId,
             scopeKind,
-            'project'
+            'project',
+            workspaceId
           );
           if (!proposalState) recoveryRequired('proposal-reverse-project-missing', 'project');
           const decision = proposalState.decisions.find(
@@ -2708,56 +2716,32 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           ) {
             recoveryRequired('proposal-reverse-project-decision-missing', 'project');
           }
-          const workspaceId = config.auditWorkspaceIdOf(input);
           const resource = `knowledge-notebook:${decision.publishedRevision}`;
-          const admitRow = requireExactAuditRow(tx, {
+          const { admission } = verifyAdmissionAuditPairInTx(tx, {
             workspaceId,
-            requestId: input.requestId,
-            action: 'knowledge.notebook.admit',
-            resource,
-            actor: input.actor,
-            stage: 'project',
-          });
-          const reverseRow = requireExactAuditRow(tx, {
-            workspaceId,
-            requestId: input.requestId,
-            action: 'knowledge.proposal.reverse',
-            resource,
-            actor: input.actor,
-            stage: 'project',
-          });
-          const expected = {
             ownerScope: config.ownerScopeOf(input),
             requestId: input.requestId,
+            actor: input.actor,
+            completionAction: 'knowledge.proposal.reverse',
+            admitResource: resource,
+            completionResource: resource,
             authority: {
-              kind: 'direct' as const,
+              kind: 'direct',
               instructionReference: `knowledge.proposal.reverse:${input.requestId}`,
             },
             candidateRevision: decision.publishedRevision,
             inputDigest: semanticInputDigest(input.semanticInput),
             producer: input.actor,
-          };
-          const admitParsed = parseVerifiedNotebookAdmission(
-            admitRow.notebook_admission_json,
-            expected,
-            'project'
-          );
-          const reverseParsed = parseVerifiedNotebookAdmission(
-            reverseRow.notebook_admission_json,
-            expected,
-            'project'
-          );
-          if (!isDeepStrictEqual(admitParsed, reverseParsed)) {
-            recoveryRequired('proposal-reverse-admission-disagreement', 'project');
-          }
+            stage: 'project',
+          });
           const head = requireNotebookHeadInTx(tx, proposalState.knowledgeBaseId, 'project');
           return {
             decision,
             proposalState,
             head,
             notebookRevision: decision.publishedRevision,
-            baseRevision: admitParsed.baseRevision,
-            sourceReferences: admitParsed.sourceReferences,
+            baseRevision: admission.baseRevision,
+            sourceReferences: admission.sourceReferences,
           };
         },
       },
@@ -2788,11 +2772,13 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
         ) => {
           const auth = config.authorize(ctx, input);
           if (!auth.allowed || existing === null) return auth;
+          const workspaceId = config.auditWorkspaceIdOf(input);
           const proposalState = readNotebookProposalInTx(
             ctx.tx,
             input.proposalId,
             scopeKind,
-            'replay'
+            'replay',
+            workspaceId
           );
           const decision = proposalState?.decisions.find(
             (entry) =>
@@ -2807,22 +2793,22 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           if (decision.decidedAt !== existing.createdAt) {
             recoveryRequired('proposal-reverse-live-receipt-time-mismatch', 'replay');
           }
-          const workspaceId = config.auditWorkspaceIdOf(input);
           const resource = `knowledge-notebook:${decision.publishedRevision}`;
-          requireExactAuditRow(ctx.tx, {
+          verifyAdmissionAuditPairInTx(ctx.tx, {
             workspaceId,
+            ownerScope: config.ownerScopeOf(input),
             requestId: input.requestId,
-            action: 'knowledge.notebook.admit',
-            resource,
             actor: input.actor,
-            stage: 'replay',
-          });
-          requireExactAuditRow(ctx.tx, {
-            workspaceId,
-            requestId: input.requestId,
-            action: 'knowledge.proposal.reverse',
-            resource,
-            actor: input.actor,
+            completionAction: 'knowledge.proposal.reverse',
+            admitResource: resource,
+            completionResource: resource,
+            authority: {
+              kind: 'direct',
+              instructionReference: `knowledge.proposal.reverse:${input.requestId}`,
+            },
+            candidateRevision: decision.publishedRevision,
+            inputDigest: `sha256:${existing.inputHash}`,
+            producer: input.actor,
             stage: 'replay',
           });
           requireNotebookHeadInTx(ctx.tx, proposalState.knowledgeBaseId, 'replay');
@@ -2841,7 +2827,13 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             actorId: input.actor.id,
             requestId: input.requestId,
           });
-          const proposalState = readNotebookProposalInTx(tx, input.proposalId, scopeKind, 'replay');
+          const proposalState = readNotebookProposalInTx(
+            tx,
+            input.proposalId,
+            scopeKind,
+            'replay',
+            workspaceId
+          );
           const prior = proposalState?.decisions.find(
             (entry) =>
               entry.decision === 'reversed' &&
@@ -2863,54 +2855,31 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             recoveryRequired('proposal-reverse-prior-identity-mismatch', 'replay');
           }
           const resource = `knowledge-notebook:${prior.publishedRevision}`;
-          const admitRow = requireExactAuditRow(tx, {
+          const { admission } = verifyAdmissionAuditPairInTx(tx, {
             workspaceId,
-            requestId: input.requestId,
-            action: 'knowledge.notebook.admit',
-            resource,
-            actor: input.actor,
-            stage: 'replay',
-          });
-          const reverseRow = requireExactAuditRow(tx, {
-            workspaceId,
-            requestId: input.requestId,
-            action: 'knowledge.proposal.reverse',
-            resource,
-            actor: input.actor,
-            stage: 'replay',
-          });
-          const expectedBase = {
             ownerScope: config.ownerScopeOf(input),
             requestId: input.requestId,
+            actor: input.actor,
+            completionAction: 'knowledge.proposal.reverse',
+            admitResource: resource,
+            completionResource: resource,
             authority: {
-              kind: 'direct' as const,
+              kind: 'direct',
               instructionReference: `knowledge.proposal.reverse:${input.requestId}`,
             },
             candidateRevision: prior.publishedRevision,
             producer: input.actor,
-          };
-          const admitParsed = parseVerifiedNotebookAdmission(
-            admitRow.notebook_admission_json,
-            expectedBase,
-            'replay'
-          );
-          const reverseParsed = parseVerifiedNotebookAdmission(
-            reverseRow.notebook_admission_json,
-            expectedBase,
-            'replay'
-          );
-          if (!isDeepStrictEqual(admitParsed, reverseParsed)) {
-            recoveryRequired('proposal-reverse-admission-disagreement', 'replay');
-          }
+            stage: 'replay',
+          });
           verifyExpiredOrPrunedReceiptInTx(tx, {
             commitTimestamp: prior.decidedAt,
             expiredReceipt,
             expectedResponseId: prior.decisionId,
-            expectedInputDigest: admitParsed.inputDigest,
+            expectedInputDigest: admission.inputDigest,
             checkPrefix: 'proposal-reverse',
           });
           requireNotebookHeadInTx(tx, proposalState!.knowledgeBaseId, 'replay');
-          return admitParsed.inputDigest === semanticInputDigest(input.semanticInput)
+          return admission.inputDigest === semanticInputDigest(input.semanticInput)
             ? { repeats: prior.decisionId }
             : 'key-used';
         },
@@ -2926,7 +2895,8 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           ctx.tx,
           input.proposalId,
           scopeKind,
-          'apply'
+          'apply',
+          config.auditWorkspaceIdOf(input)
         );
         if (!proposalState) {
           throw new StorageOperationRefusalError('not_found', {
@@ -2959,23 +2929,19 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           actorId: input.actor.id,
           requestId: input.requestId,
         });
-        try {
-          ctx.tx.run(
-            `INSERT INTO notebook_decisions
-               (decision_id, proposal_id, version_number, actor_id, request_id,
-                decision, published_revision, schema_version, decided_at)
-             VALUES (?, ?, ?, ?, ?, 'reversed', ?, 1, ?)`,
-            decisionId,
-            input.proposalId,
-            accepted.versionNumber,
-            input.actor.id,
-            input.requestId,
-            input.publishedRevision,
-            ctx.now
-          );
-        } catch (error: unknown) {
-          conflictRefusal('proposal-reverse-insert-conflict', 'apply', error);
-        }
+        ctx.tx.run(
+          `INSERT INTO notebook_decisions
+             (decision_id, proposal_id, version_number, actor_id, request_id,
+              decision, published_revision, schema_version, decided_at)
+           VALUES (?, ?, ?, ?, ?, 'reversed', ?, 1, ?)`,
+          decisionId,
+          input.proposalId,
+          accepted.versionNumber,
+          input.actor.id,
+          input.requestId,
+          input.publishedRevision,
+          ctx.now
+        );
 
         const nowDate = new Date(ctx.now);
         const admission: KnowledgeNotebookAdmission = {
@@ -3098,6 +3064,27 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           if (suppressions.length !== input.pages.length) {
             recoveryRequired('suppress-project-rows-mismatch', 'project');
           }
+          const action = scopeKind === 'user' ? 'memory.forget' : 'knowledge.notebook.mask';
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const ownerScope = config.ownerScopeOf(input);
+          for (const entry of suppressions) {
+            verifyAdmissionAuditPairInTx(tx, {
+              workspaceId,
+              ownerScope,
+              requestId: input.requestId,
+              actor: input.actor,
+              completionAction: action,
+              admitResource: `knowledge-notebook:${notebookRevision}`,
+              completionResource: `knowledge-suppression:${entry.suppressionId}`,
+              completionResourceRevision: null,
+              authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
+              candidateRevision: notebookRevision,
+              inputDigest: semanticInputDigest(input.semanticInput),
+              producer: input.actor,
+              completionHasAdmission: false,
+              stage: 'project',
+            });
+          }
           const head = requireNotebookHeadInTx(tx, suppressions[0]!.knowledgeBaseId, 'project');
           return {
             responseId: notebookRevision,
@@ -3125,7 +3112,44 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
         ) => {
           const auth = config.authorize(ctx, input);
           if (!auth.allowed || existing === null) return auth;
-          requireNotebookHeadInTx(ctx.tx, undefined, 'replay');
+          const rows = ctx.tx.all<RawSuppressionRow>(
+            `SELECT suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+                    source_references_json, actor_id, request_id, reason, created_at,
+                    lifted_at, lifted_by, lifted_request_id, schema_version
+             FROM notebook_suppressions
+             WHERE actor_id = ? AND request_id = ?
+             ORDER BY page_id`,
+            input.actor.id,
+            input.requestId
+          );
+          if (rows.length === 0) {
+            recoveryRequired('suppress-live-receipt-missing-rows', 'replay');
+          }
+          const suppressions = rows.map((row) =>
+            decodeNotebookSuppressionRow(row, scopeKind, 'replay')
+          );
+          const action = scopeKind === 'user' ? 'memory.forget' : 'knowledge.notebook.mask';
+          const workspaceId = config.auditWorkspaceIdOf(input);
+          const ownerScope = config.ownerScopeOf(input);
+          for (const entry of suppressions) {
+            verifyAdmissionAuditPairInTx(ctx.tx, {
+              workspaceId,
+              ownerScope,
+              requestId: input.requestId,
+              actor: input.actor,
+              completionAction: action,
+              admitResource: `knowledge-notebook:${existing.responseId}`,
+              completionResource: `knowledge-suppression:${entry.suppressionId}`,
+              completionResourceRevision: null,
+              authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
+              candidateRevision: existing.responseId,
+              inputDigest: `sha256:${existing.inputHash}`,
+              producer: input.actor,
+              completionHasAdmission: false,
+              stage: 'replay',
+            });
+          }
+          requireNotebookHeadInTx(ctx.tx, suppressions[0]!.knowledgeBaseId, 'replay');
           return auth;
         },
         checkPriorEffectOnMiss: (
@@ -3157,18 +3181,34 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           ]).filter((row) =>
             isDeepStrictEqual(parseStoredActorStrict(row.actor_json, 'replay'), input.actor)
           );
-          if (admitRows.length !== 1) {
+          if (admitRows.length !== 1 || !admitRows[0]!.resource) {
             recoveryRequired('suppress-missing-admit-audit', 'replay');
           }
-          const admission = parseVerifiedNotebookAdmission(
-            admitRows[0]!.notebook_admission_json,
-            {
-              ownerScope: config.ownerScopeOf(input),
+          const action = scopeKind === 'user' ? 'memory.forget' : 'knowledge.notebook.mask';
+          const ownerScope = config.ownerScopeOf(input);
+          let admission: KnowledgeNotebookAdmission | null = null;
+          for (const entry of suppressions) {
+            admission = verifyAdmissionAuditPairInTx(tx, {
+              workspaceId,
+              ownerScope,
               requestId: input.requestId,
+              actor: input.actor,
+              completionAction: action,
+              admitResource: admitRows[0]!.resource,
+              completionResource: `knowledge-suppression:${entry.suppressionId}`,
+              completionResourceRevision: null,
+              authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
               producer: input.actor,
-            },
-            'replay'
-          );
+              completionHasAdmission: false,
+              stage: 'replay',
+            }).admission;
+          }
+          if (
+            !admission ||
+            admitRows[0]!.resource !== `knowledge-notebook:${admission.candidateRevision}`
+          ) {
+            recoveryRequired('suppress-admit-resource-mismatch', 'replay');
+          }
           verifyExpiredOrPrunedReceiptInTx(tx, {
             commitTimestamp: suppressions[0]!.createdAt,
             expiredReceipt,
@@ -3187,6 +3227,20 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
       ): { readonly ok: true } => {
         if (!input.expectedHead || !input.nextHead) {
           invalidRequest('suppress-commit-required', 'apply');
+        }
+        const activeSuppressions = readNotebookSuppressionsInTx(ctx.tx, scopeKind, {
+          activeOnly: true,
+          stage: 'apply',
+        });
+        const activePageIds = new Set(
+          activeSuppressions
+            .filter((row) => row.knowledgeBaseId === input.expectedHead!.knowledgeBaseId)
+            .map((row) => row.pageId)
+        );
+        for (const page of input.pages) {
+          if (activePageIds.has(page.pageId)) {
+            conflictRefusal('page-already-suppressed', 'apply');
+          }
         }
         casUpdateHeadInTx(ctx.tx, input.expectedHead, input.nextHead);
         const ownerScope = config.ownerScopeOf(input);
@@ -3238,28 +3292,24 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             actorId: input.actor.id,
             requestId: input.requestId,
           });
-          try {
-            ctx.tx.run(
-              `INSERT INTO notebook_suppressions
-                 (suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
-                  source_references_json, actor_id, request_id, reason, created_at,
-                  lifted_at, lifted_by, lifted_request_id, schema_version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1)`,
-              suppressionId,
-              input.expectedHead.knowledgeBaseId,
-              page.pageId,
-              kind,
-              page.lastRevision,
-              page.pageDigest,
-              JSON.stringify([...page.sourceReferences]),
-              input.actor.id,
-              input.requestId,
-              kind === 'forget' ? null : (input.reason ?? null),
-              ctx.now
-            );
-          } catch (error: unknown) {
-            conflictRefusal('suppress-insert-conflict', 'apply', error);
-          }
+          ctx.tx.run(
+            `INSERT INTO notebook_suppressions
+               (suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+                source_references_json, actor_id, request_id, reason, created_at,
+                lifted_at, lifted_by, lifted_request_id, schema_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1)`,
+            suppressionId,
+            input.expectedHead.knowledgeBaseId,
+            page.pageId,
+            kind,
+            page.lastRevision,
+            page.pageDigest,
+            JSON.stringify([...page.sourceReferences]),
+            input.actor.id,
+            input.requestId,
+            kind === 'forget' ? null : (input.reason ?? null),
+            ctx.now
+          );
           const resource = `knowledge-suppression:${suppressionId}`;
           appendAuditEvent(
             ctx.tx,
@@ -3510,8 +3560,8 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
         const proposalId = named('knowledge.proposal.draft', 'knowledge-proposal:');
         return {
           baseRevision: proposalId
-            ? (readNotebookProposalInTx(ctx.tx, proposalId, scopeKind, 'read')?.latestVersion
-                .baseRevision ?? null)
+            ? (readNotebookProposalInTx(ctx.tx, proposalId, scopeKind, 'read', workspaceId)
+                ?.latestVersion.baseRevision ?? null)
             : named(MAINTENANCE_ADMITTED, 'knowledge-notebook:'),
           notebookRevision: named('knowledge.notebook.maintain', 'knowledge-notebook:'),
           proposalId,

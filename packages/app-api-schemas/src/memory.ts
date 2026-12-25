@@ -99,6 +99,7 @@ export const MemoryPublicationSchema = z
           'knowledge.notebook.update',
           'knowledge.notebook.restore',
           'knowledge.notebook.delete',
+          'memory.forget',
         ]),
         requestId: RequestIdSchema,
         ownerScope: MemoryOwnerSchema,

@@ -120,6 +120,22 @@ describe('canonical entity identifiers', () => {
     expect(isEntityId('wsexp', id)).toBe(true);
     expect(isEntityId('wsexp', `wsexp_delete_${requestId}`)).toBe(false);
   });
+  it('derives deterministic ksup suppression identifiers distinct from ks Knowledge Sources', () => {
+    const id = deriveEntityId('ksup', {
+      scope: 'workspace',
+      pageId: 'guide/intro',
+      requestId: 'req-1',
+    });
+    expect(id.startsWith('ksup_')).toBe(true);
+    expect(isEntityId('ksup', id)).toBe(true);
+    expect(isEntityId('ks', id)).toBe(false);
+    expect(
+      deriveEntityId('ksup', { scope: 'workspace', pageId: 'guide/intro', requestId: 'req-1' })
+    ).toBe(id);
+    expect(
+      deriveEntityId('ksup', { scope: 'workspace', pageId: 'guide/other', requestId: 'req-1' })
+    ).not.toBe(id);
+  });
   it('binds a stopped-server recovery Token to the exact retained attempt', () => {
     const requestId = '0190f4c8-0000-4000-8000-000000000001';
     const id = deriveEntityId('tok', ['admin_recovery', requestId]);
@@ -199,6 +215,7 @@ describe('canonical entity identifiers', () => {
           'mrev',
           'arev',
           'kr',
+          'ksup',
           'cap',
           'aud',
           'pd',
@@ -238,6 +255,7 @@ const NAMESPACE_VECTORS = {
   mrev: '6e1d53c8-fc8b-5d32-a604-f7e6512fa9fb',
   arev: 'a40208f9-65c3-5835-a9d9-62bd1f7bb702',
   kr: '3b07f200-5d22-5c31-8b49-5e968b4babb3',
+  ksup: '9ec3276c-1448-5461-917c-24974071d721',
   cap: 'f480d436-9bc1-5e40-982b-4704071b354b',
   aud: 'ba383b8c-5047-59df-84ad-af5a1190bdb5',
   pd: 'b244b688-0842-53d5-97cd-c9195190a373',

@@ -27,6 +27,10 @@ describe('exact Proposal preview contract', () => {
     ])
       expect(ReadKnowledgeProposalRequestSchema.safeParse(invalid).success).toBe(false);
     expect(ReadKnowledgeProposalResponseSchema.parse(tuple)).toEqual(tuple);
+    expect(ReadKnowledgeProposalResponseSchema.parse({ ...tuple, paths: [] })).toEqual({
+      ...tuple,
+      paths: [],
+    });
     expect(
       ReadKnowledgeProposalResponseSchema.parse({
         ...tuple,
@@ -37,6 +41,7 @@ describe('exact Proposal preview contract', () => {
       })
     ).toMatchObject({ before: null, after: '' });
     for (const invalid of [
+      { ...tuple, paths: [], path: 'note.md', before: null, after: '', nextOffset: null },
       { ...tuple, path: 'other.md', before: null, after: '', nextOffset: null },
       { ...tuple, before: '' },
       { ...tuple, path: 'note.md', before: '', after: 'x'.repeat(4097), nextOffset: 4096 },

@@ -1,7 +1,8 @@
 // openkit-test-platform: posix
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
@@ -77,11 +78,18 @@ async function workspace(person: Person = team.owner) {
         content,
       })
     );
-  /** The text of the schema in force, as Core keeps it for people. */
-  const schema = () =>
-    readFile(
-      join(core.dataRoot, 'workspaces', workspaceId, 'knowledge', 'schema', 'scope-schema.yaml'),
-      'utf8'
+  /** The text of the schema in force, read from the published Git tree. */
+  const schema = async () =>
+    execFileSync(
+      'git',
+      [
+        '--git-dir',
+        join(core.dataRoot, 'workspaces', workspaceId, 'knowledge', 'notebook.git'),
+        'cat-file',
+        '-p',
+        'refs/heads/published:schema/scope-schema.yaml',
+      ],
+      { encoding: 'utf8' }
     );
   const preview = async (schemaText: string) =>
     ok(await call('knowledge.schema.preview', { baseRevision: await revision(), schemaText }));
@@ -216,9 +224,16 @@ it('Scope And Relationships: a page is absent for the people to whom its convers
 
   // The report says that something is missing, and not what. Nobody can apply a schema on it.
   const { notebookRevision: baseRevision } = ok(await call('knowledge.notebook.list', {}));
-  const schemaText = await readFile(
-    join(core.dataRoot, 'workspaces', team.workspaceId, 'knowledge/schema/scope-schema.yaml'),
-    'utf8'
+  const schemaText = execFileSync(
+    'git',
+    [
+      '--git-dir',
+      join(core.dataRoot, 'workspaces', team.workspaceId, 'knowledge', 'notebook.git'),
+      'cat-file',
+      '-p',
+      `${baseRevision}:schema/scope-schema.yaml`,
+    ],
+    { encoding: 'utf8' }
   );
   const partial = ok(
     await call('knowledge.schema.preview', { baseRevision, schemaText }, team.member)
@@ -413,10 +428,22 @@ it('knowledge.schema.apply: puts a reviewed schema in force once, also when the 
   });
   expect(await schema()).toBe(schemaText);
   expect((await addRecipe()).status).toBe(200);
-  // The earlier schema and both reports stay.
+  // The earlier schema stays in Git history and both reports stay in content storage.
+  expect(
+    execFileSync(
+      'git',
+      [
+        '--git-dir',
+        join(core.dataRoot, 'workspaces', workspaceId, 'knowledge', 'notebook.git'),
+        'cat-file',
+        '-p',
+        `${applied.notebookRevision}^:schema/scope-schema.yaml`,
+      ],
+      { encoding: 'utf8' }
+    )
+  ).toBe(before);
   const content = join(core.dataRoot, 'workspaces', workspaceId, 'knowledge/content/sha256');
   const stored = (digest: string) => readFile(join(content, digest.slice(7)), 'utf8');
-  expect(await stored(applied.baseSchemaDigest)).toBe(before);
   expect(JSON.parse(await stored(applied.reportDigest))).toMatchObject({
     reviewedReport,
     actualReport: { notebookRevision: applied.notebookRevision },
@@ -532,6 +559,7 @@ it('the schema in force decides, and not the copy of it that people read', async
   await write('ferry', text('Ferry', 'It leaves at nine.'));
   const before = await schema();
   const copy = join(core.dataRoot, 'workspaces', workspaceId, 'knowledge/schema/scope-schema.yaml');
+  await mkdir(dirname(copy), { recursive: true });
   await writeFile(copy, withoutType(before, 'KnowledgePage'));
   expect((await preview(before)).baseSchemaDigest).toBe(contentDigest(before));
   expect(ok(await call('knowledge.indexes')).validation.records[0].indexed).toBe(true);

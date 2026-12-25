@@ -11,7 +11,6 @@ import {
   checkMemoryForgetCommandIntent,
   createUserMemoryOperationImplementations,
   draftUserMemoryProposalAsync,
-  listUserMemoryProposalsAsync,
 } from '../knowledge/user-memory-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
@@ -762,7 +761,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
   });
 
-  it('Case 8 / A3-cut2: commits final decision in user.sqlite, succeeds when post-commit refs/heads/published sync fails, returns the exact published revision on repeat, and blocks contrary decisions after reopen', async () => {
+  it('commits final decision in user.sqlite, succeeds when post-commit refs/heads/published sync fails, returns the exact published revision on repeat, and blocks contrary decisions after reopen', async () => {
     const aliceId = allocateEntityId('usr');
     const fixture = createStorageFixture([aliceId]);
     fixtures.push(fixture);
@@ -835,17 +834,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       );
       expect(readBack.proposalDigest).toBe(preview.proposalDigest);
 
-      // 3. Decision list reads exact committed Review and original decidedAt directly from user.sqlite.
-      const listed = await listUserMemoryProposalsAsync({
-        dataRoot,
-        userId: aliceId,
-        caller: aliceCtx.caller,
-      });
-      expect(listed.proposals).toHaveLength(1);
-      expect(listed.proposals[0]!.status).toBe('accepted');
-      expect(listed.proposals[0]!.reviews).toEqual([accepted.review]);
-
-      // 4. Case 8: Accepting the exact same version again returns the exact same published revision once.
+      // 3. Accepting the exact same version again returns the exact same published revision once.
       expect(await currentOps['memory.proposal.decide'](acceptInput, aliceCtx)).toEqual(accepted);
 
       // 5. Contrary decision with a fresh requestId MUST return 409 conflict and NEVER commit rejection.
@@ -975,5 +964,106 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
     expect(created.changedPageIds).toEqual(['style']);
+  });
+
+  it('attributes token-authored memory.create pages, commits, and audits to the process actor and refuses verified human entries (A-KNW-6)', async () => {
+    const aliceId = allocateEntityId('usr');
+    const tokenId = allocateEntityId('tok');
+    const fixture = createStorageFixture([aliceId]);
+    fixtures.push(fixture);
+    addUserDatabase(fixture, aliceId);
+    const { dataRoot } = fixture;
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
+    const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
+    const tokenActor: ActorRef = { kind: 'integration', id: tokenId, responsibleUserId: aliceId };
+    const tokenCtx: AdmittedOperationContext = {
+      kind: 'public',
+      actor: { kind: 'token', tokenId, userId: aliceId },
+      actorRef: tokenActor,
+      caller: { kind: 'user', userId: aliceId, isDeploymentAdministrator: false },
+      modelRole: null,
+      scope: { kind: 'user' },
+      delivery: 'human',
+      signal: new AbortController().signal,
+    };
+
+    const verifiedPage = makeUserMemoryPage(aliceId, 'Verified', 'Claimed as verified.').replace(
+      'status: "stable"',
+      `status: "stable"\nverified: ${JSON.stringify([{ by: `human:${aliceId}`, at: '2026-12-25T00:00:00.000Z' }])}`
+    );
+    await expect(
+      ops['memory.create'](
+        {
+          requestId: randomUUID(),
+          baseRevision: null,
+          pageId: 'bad-verified',
+          content: verifiedPage,
+          summary: 'Attempt verified entry from token',
+        },
+        tokenCtx
+      )
+    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+
+    const firstReqId = randomUUID();
+    const first = await ops['memory.create'](
+      {
+        requestId: firstReqId,
+        baseRevision: null,
+        pageId: 'first-note',
+        content: makeUserMemoryPage(aliceId, 'First Note', 'Written by a token.'),
+        summary: 'Add first token note',
+      },
+      tokenCtx
+    );
+    const secondReqId = randomUUID();
+    const second = await ops['memory.create'](
+      {
+        requestId: secondReqId,
+        baseRevision: first.notebookRevision,
+        pageId: 'second-note',
+        content: makeUserMemoryPage(aliceId, 'Second Note', 'Second token note.'),
+        summary: 'Add second token note',
+      },
+      tokenCtx
+    );
+
+    const readFirst = (await ops['memory.read']({ pageId: 'first-note' }, tokenCtx)).page!;
+    const readSecond = (await ops['memory.read']({ pageId: 'second-note' }, tokenCtx)).page!;
+    expect(readFirst.content).toContain(`by: process:${tokenId}`);
+    expect(readSecond.content).toContain(`by: process:${tokenId}`);
+    expect(readFirst.content).not.toContain(`by: human:${aliceId}`);
+    expect(readSecond.content).not.toContain(`by: human:${aliceId}`);
+
+    await expect(
+      ops['memory.create'](
+        {
+          requestId: randomUUID(),
+          baseRevision: second.notebookRevision,
+          pageId: 'bad-verified-2',
+          content: verifiedPage,
+          summary: 'Attempt verified entry after init',
+        },
+        tokenCtx
+      )
+    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+
+    const db = new Database(userDbPath(dataRoot, aliceId), { readonly: true });
+    try {
+      const audits = db
+        .prepare(
+          `SELECT request_id, action, actor_json FROM audit_events WHERE request_id IN (?, ?) ORDER BY request_id, action`
+        )
+        .all(firstReqId, secondReqId) as Array<{
+        request_id: string;
+        action: string;
+        actor_json: string;
+      }>;
+      expect(audits).toHaveLength(4);
+      for (const row of audits) {
+        expect(JSON.parse(row.actor_json)).toEqual(tokenActor);
+      }
+    } finally {
+      db.close();
+    }
   });
 });

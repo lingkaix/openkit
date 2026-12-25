@@ -58,6 +58,8 @@ CREATE TABLE `audit_events` (
 --> statement-breakpoint
 CREATE INDEX `audit_events_request_idx` ON `audit_events` (`request_id`);
 --> statement-breakpoint
+CREATE INDEX `audit_events_notebook_admit_candidate_idx` ON `audit_events` (`workspace_id`,json_extract(`notebook_admission_json`, '$.candidateRevision')) WHERE `action` = 'knowledge.notebook.admit';
+--> statement-breakpoint
 CREATE INDEX `audit_events_created_idx` ON `audit_events` (`created_at`, `audit_event_id`);
 --> statement-breakpoint
 CREATE TABLE `notebook_heads` (
@@ -112,7 +114,7 @@ CREATE TABLE `notebook_decisions` (
 	`decision_id` text PRIMARY KEY NOT NULL,
 	`proposal_id` text NOT NULL,
 	`version_number` integer NOT NULL,
-	`actor_id` text NOT NULL CHECK (`actor_id` LIKE 'usr_%'),
+	`actor_id` text NOT NULL CHECK (`actor_id` GLOB 'usr_?*'),
 	`request_id` text NOT NULL,
 	`decision` text NOT NULL CHECK (`decision` IN ('accepted', 'rejected', 'deferred', 'reversed')),
 	`published_revision` text CHECK ((`decision` IN ('accepted', 'reversed') AND length(`published_revision`) = 64 AND `published_revision` NOT GLOB '*[^0-9a-f]*') OR (`decision` IN ('rejected', 'deferred') AND `published_revision` IS NULL)),
@@ -162,14 +164,14 @@ CREATE TABLE `notebook_suppressions` (
 	`page_id` text NOT NULL,
 	`kind` text NOT NULL CHECK (`kind` = 'mask'),
 	`last_revision` text NOT NULL CHECK (length(`last_revision`) = 64 AND `last_revision` NOT GLOB '*[^0-9a-f]*'),
-	`page_digest` text NOT NULL CHECK (length(`page_digest`) = 71 AND `page_digest` LIKE 'sha256:%' AND substr(`page_digest`, 8) NOT GLOB '*[^0-9a-f]*'),
+	`page_digest` text NOT NULL CHECK (length(`page_digest`) = 71 AND `page_digest` GLOB 'sha256:*' AND substr(`page_digest`, 8) NOT GLOB '*[^0-9a-f]*'),
 	`source_references_json` text NOT NULL CHECK (json_valid(`source_references_json`) AND json_type(`source_references_json`) = 'array'),
-	`actor_id` text NOT NULL CHECK (`actor_id` LIKE 'usr_%'),
+	`actor_id` text NOT NULL CHECK (`actor_id` GLOB 'usr_?*'),
 	`request_id` text NOT NULL,
 	`reason` text NOT NULL CHECK (length(trim(`reason`)) > 0 AND length(`reason`) <= 2048),
 	`created_at` text NOT NULL,
 	`lifted_at` text,
-	`lifted_by` text CHECK (`lifted_by` IS NULL OR `lifted_by` LIKE 'usr_%'),
+	`lifted_by` text CHECK (`lifted_by` IS NULL OR `lifted_by` GLOB 'usr_?*'),
 	`lifted_request_id` text,
 	`schema_version` integer DEFAULT 1 NOT NULL CHECK (`schema_version` = 1),
 	CHECK ((`lifted_at` IS NULL AND `lifted_by` IS NULL AND `lifted_request_id` IS NULL) OR (`lifted_at` IS NOT NULL AND `lifted_by` IS NOT NULL AND `lifted_request_id` IS NOT NULL))

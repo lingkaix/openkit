@@ -13,7 +13,6 @@ import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
   createUserMemoryOperationImplementations,
   draftUserMemoryProposalAsync,
-  listUserMemoryProposalsAsync,
 } from '../knowledge/user-memory-service.js';
 import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -372,8 +371,11 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       )
     ).rejects.toMatchObject({ status: 409, code: 'conflict' });
     expect((await ops['memory.list']({}, ctx)).notebookRevision).toBe(moved.notebookRevision);
-    const listed = await listUserMemoryProposalsAsync({ dataRoot, userId, caller: ctx.caller });
-    expect(listed.proposals[0]!.status).toBe('pending');
+    const previewStillOpen = await ops['memory.proposal.read'](
+      { proposalId: drafted.proposalId, offset: 0 },
+      ctx
+    );
+    expect(previewStillOpen.candidateRevision).toBe(drafted.candidateRevision);
   });
 
   it('Row 2 (Crash points never split a decision): faults at Git sync, Proposal update, head update, admit/decide Audit, receipt, lost reply, ref update, and Review file write all recover cleanly without a Review file', async () => {
@@ -423,10 +425,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
     syncSpy.mockRestore();
     expect(trippedSync).toBe(true);
     expect((await ops['memory.read']({ pageId: 'fault' }, ctx)).page).toBeNull();
-    expect(
-      (await listUserMemoryProposalsAsync({ dataRoot, userId, caller: ctx.caller })).proposals[0]!
-        .status
-    ).toBe('pending');
+    expect((await ops['memory.list']({}, ctx)).notebookRevision).toBe(base.notebookRevision);
 
     // Cuts 2-5: Fault inside SQLite transaction at each table write (notebook_heads,
     // notebook_decisions, audit_events admit, audit_events decide, idempotency_requests)
@@ -477,14 +476,16 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         cleanDb.close();
       }
       expect((await ops['memory.read']({ pageId: 'fault' }, ctx)).page).toBeNull();
-      const listAfterAbort = await listUserMemoryProposalsAsync({
-        dataRoot,
-        userId,
-        caller: ctx.caller,
-      });
-      expect(listAfterAbort.headRevision).toBe(base.notebookRevision);
-      expect(listAfterAbort.proposals[0]!.status).toBe('pending');
-      expect(listAfterAbort.proposals[0]!.reviews).toEqual([]);
+      expect((await ops['memory.list']({}, ctx)).notebookRevision).toBe(base.notebookRevision);
+      const afterAbortDb = new Database(userDbPath(dataRoot, userId), { readonly: true });
+      try {
+        const count = afterAbortDb
+          .prepare('SELECT COUNT(*) AS count FROM notebook_decisions WHERE proposal_id = ?')
+          .get(drafted.proposalId) as { count: number };
+        expect(count.count).toBe(0);
+      } finally {
+        afterAbortDb.close();
+      }
     }
 
     // Cut 6: Commit succeeds in SQLite, then reply is lost before syncPublishedRefAsync and
@@ -526,20 +527,14 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       ctx
     );
     expect(previewAfterCrash.candidateRevision).toBe(drafted.candidateRevision);
-    const listAfterCrash = await listUserMemoryProposalsAsync({
-      dataRoot,
-      userId,
-      caller: ctx.caller,
-    });
-    expect(listAfterCrash.headRevision).toBe(drafted.candidateRevision);
-    expect(listAfterCrash.proposals[0]!.status).toBe('accepted');
-    const committedReview = listAfterCrash.proposals[0]!.reviews[0]!;
-    expect(committedReview.decidedAt).not.toBe('1970-01-01T00:00:00.000Z');
+    expect((await reopenedOps['memory.list']({}, ctx)).notebookRevision).toBe(
+      drafted.candidateRevision
+    );
 
     // Exact resend after crash returns the exact original committed Review & application even with no Review file.
     const replayed = await reopenedOps['memory.proposal.decide'](decideInput, ctx);
     expect(replayed.status).toBe('accepted');
-    expect(replayed.review).toEqual(committedReview);
+    expect(replayed.review.decidedAt).not.toBe('1970-01-01T00:00:00.000Z');
     expect(replayed.application?.notebookRevision).toBe(drafted.candidateRevision);
     expect(existsSync(reviewFilePath)).toBe(false);
 
@@ -763,14 +758,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       expect((await ops['memory.list']({}, ctx)).notebookRevision).toBe(
         directUpdated.notebookRevision
       );
-      const listedAfter = await listUserMemoryProposalsAsync({
-        dataRoot,
-        userId,
-        caller: ctx.caller,
-      });
-      expect(
-        listedAfter.proposals.find((p) => p.proposalState.proposalId === prop1.proposalId)?.status
-      ).toBe('accepted');
+      expect((await ops['memory.proposal.decide'](acceptInput, ctx)).status).toBe('accepted');
       expect(auditCountBefore()).toBe(beforeAudits);
     }
 
@@ -1078,8 +1066,8 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
     }
 
     // 4b. Removing required knowledge.proposal.decide Audit while receipt is LIVE ->
-    //     memory.read, subsequent write, exact repeat, changed input (BEFORE hash conflict!),
-    //     AND new ID ALL return recovery_required (review2-n1-386e45297 A1).
+    //     notebook pages remain readable and writable while reading or deciding THAT Proposal
+    //     (exact repeat, changed input, and new ID) returns recovery_required (A-KNW-11).
     {
       const { userId, dataRoot, ops, ctx, drafted, decideInput } = await seedAccepted();
       await shutdownAllCoreStorageClients();
@@ -1091,20 +1079,22 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       } finally {
         db.close();
       }
-      await expect(ops['memory.read']({ pageId: 'cand' }, ctx)).rejects.toMatchObject({
-        code: 'recovery_required',
-      });
+      expect((await ops['memory.read']({ pageId: 'cand' }, ctx)).page?.content).toContain(
+        'Candidate text.'
+      );
+      const edited = await ops['memory.update'](
+        {
+          requestId: randomUUID(),
+          baseRevision: drafted.candidateRevision,
+          pageId: 'cand',
+          content: makeUserMemoryPage(userId, 'Cand', 'Edited after missing decide audit.'),
+          summary: 'Subsequent write',
+        },
+        ctx
+      );
+      expect(edited.outcome).toBe('published');
       await expect(
-        ops['memory.update'](
-          {
-            requestId: randomUUID(),
-            baseRevision: drafted.candidateRevision,
-            pageId: 'cand',
-            content: makeUserMemoryPage(userId, 'Cand', 'Edited after missing decide audit.'),
-            summary: 'Subsequent write',
-          },
-          ctx
-        )
+        ops['memory.proposal.read']({ proposalId: drafted.proposalId, offset: 0 }, ctx)
       ).rejects.toMatchObject({ code: 'recovery_required' });
       await expect(ops['memory.proposal.decide'](decideInput, ctx)).rejects.toMatchObject({
         code: 'recovery_required',
@@ -1121,9 +1111,9 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
     }
 
     // 4b-advanced. After an unrelated direct memory.create advances the head past the accepted Proposal,
-    //              intact control reads cand cleanly, while removing ONLY the single knowledge.proposal.decide
-    //              Audit row for that acceptance STILL refuses memory.read(cand), subsequent writes,
-    //              and replay with recovery_required (review2-n1-c3c28a922 A1, A-KNW-11).
+    //              removing ONLY the single knowledge.proposal.decide Audit row for that older accepted
+    //              Proposal leaves notebook pages readable while refusing reads, repeats, and changed
+    //              decisions for THAT Proposal with recovery_required (A-KNW-11).
     {
       const { userId, dataRoot, ops, ctx, drafted, decideInput } = await seedAccepted();
       const other = await ops['memory.create'](
@@ -1146,7 +1136,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         'Unrelated later page.'
       );
 
-      // Remove ONLY the single knowledge.proposal.decide Audit row for the accepted Proposal.
+      // Remove ONLY the single knowledge.proposal.decide Audit row for the older accepted Proposal.
       await shutdownAllCoreStorageClients();
       const db = new Database(userDbPath(dataRoot, userId));
       try {
@@ -1160,23 +1150,13 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         db.close();
       }
 
-      await expect(ops['memory.read']({ pageId: 'cand' }, ctx)).rejects.toMatchObject({
-        code: 'recovery_required',
-      });
-      await expect(ops['memory.list']({}, ctx)).rejects.toMatchObject({
-        code: 'recovery_required',
-      });
+      // Notebook pages and further edits remain usable; damage stays isolated to that Proposal.
+      expect((await ops['memory.read']({ pageId: 'cand' }, ctx)).page?.content).toContain(
+        'Candidate text.'
+      );
+      expect((await ops['memory.list']({}, ctx)).pages.map((p) => p.id)).toContain('other');
       await expect(
-        ops['memory.update'](
-          {
-            requestId: randomUUID(),
-            baseRevision: other.notebookRevision,
-            pageId: 'other',
-            content: makeUserMemoryPage(userId, 'Other', 'Further edit after audit loss.'),
-            summary: 'Further edit',
-          },
-          ctx
-        )
+        ops['memory.proposal.read']({ proposalId: drafted.proposalId, offset: 0 }, ctx)
       ).rejects.toMatchObject({ code: 'recovery_required' });
       await expect(ops['memory.proposal.decide'](decideInput, ctx)).rejects.toMatchObject({
         code: 'recovery_required',

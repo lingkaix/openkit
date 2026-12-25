@@ -20,7 +20,6 @@ import {
   syncCanonicalTreeAsync,
 } from '@openkit/storage';
 import type Database from 'better-sqlite3';
-import { BootConfigError } from '../config/mode.js';
 import { writeFileAtomic } from './atomic-file-write.js';
 import type { CapturedDataRoot } from './data-root-capture.js';
 import {
@@ -33,7 +32,8 @@ import { WorkerTaskError } from './file-worker-error.js';
 import { readDataRootLayoutMarker, serverOwnerRelativePath } from './fs-layout.js';
 import {
   assertNativeBaseline,
-  ServerOwnerAdmissionError,
+  DIFFERENT_VERSION_BACKUP_MESSAGE,
+  isDifferentVersionBackupError,
   SPLIT_STORAGE_JOURNALS,
   type SplitStorageOwner,
   type StorageMigrationScope,
@@ -59,34 +59,27 @@ export interface SealDataRootBackupInput {
   readonly captured: CapturedDataRoot;
 }
 
-const EARLIER_VERSION_BACKUP_MESSAGE =
-  'This backup was made by an earlier version of OpenKit and this version cannot restore it.';
-
-function isEarlierVersionLedgerError(error: unknown): boolean {
-  return (
-    (error instanceof BootConfigError &&
-      (error.code.startsWith('migration_unsupported_') || error.code === 'migration_failed')) ||
-    (error instanceof ServerOwnerAdmissionError && error.reason === 'unsupported')
-  );
-}
-
 /** This release cannot read a database of the copy. */
 class DatabaseNotAdmittedError extends Error {
-  readonly earlierVersion: boolean;
   constructor(
     readonly path: string,
-    options: { cause: unknown; earlierVersion?: boolean }
+    options: { cause: unknown }
   ) {
-    const earlierVersion = options.earlierVersion ?? isEarlierVersionLedgerError(options.cause);
     super(
-      earlierVersion
-        ? EARLIER_VERSION_BACKUP_MESSAGE
+      isDifferentVersionBackupError(options.cause)
+        ? DIFFERENT_VERSION_BACKUP_MESSAGE
         : options.cause instanceof Error
           ? options.cause.message
           : 'The database is not admitted.',
       options
     );
-    this.earlierVersion = earlierVersion;
+  }
+}
+
+/** A Server owner database recorded in `core.sqlite` is absent from the backup inventory. */
+class MissingRecordedServerOwnerError extends Error {
+  constructor(readonly ownerPath: string) {
+    super(`Restore backup is missing its recorded Server owner: ${ownerPath}.`);
   }
 }
 
@@ -105,11 +98,19 @@ export async function sealDataRootBackup({
   try {
     await assertDatabasesAdmitted(backupRoot, contentInventory, { requireCurrent: true });
   } catch (cause) {
+    if (cause instanceof MissingRecordedServerOwnerError) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        `Backup copy is missing its recorded Server database ${cause.ownerPath}.`,
+        { cause }
+      );
+    }
     if (!(cause instanceof DatabaseNotAdmittedError)) throw cause;
-    const message = cause.earlierVersion
-      ? cause.message
-      : `Core cannot read the database ${cause.path} of the copy.`;
-    throw new WorkerTaskError('recovery_required', message, { cause });
+    throw new WorkerTaskError(
+      'recovery_required',
+      `Core cannot read the database ${cause.path} of the copy.`,
+      { cause }
+    );
   }
   // The thread also serves secrets, so it does other work between two files.
   await syncCanonicalTreeAsync(backupRoot);
@@ -251,7 +252,7 @@ export async function assertDatabasesAdmitted(
             .get(`storage.server-owner:${owner}`);
           const ownerPath = serverOwnerRelativePath(owner);
           if (recorded && !entries.has(ownerPath)) {
-            throw new Error(`Restore backup is missing its recorded Server owner: ${ownerPath}.`);
+            throw new MissingRecordedServerOwnerError(ownerPath);
           }
         }
         continue;
@@ -265,6 +266,7 @@ export async function assertDatabasesAdmitted(
         .get() as { schemaDigest: string } | undefined;
       assertCapturedAppDefinition(root, appPath, row);
     } catch (error) {
+      if (error instanceof MissingRecordedServerOwnerError) throw error;
       throw new DatabaseNotAdmittedError(path, { cause: error });
     } finally {
       try {
