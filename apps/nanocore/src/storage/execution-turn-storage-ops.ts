@@ -281,6 +281,7 @@ export interface AttachedWorker extends UncollectedWorker {
 /** The last known files of a work slot and, for one Worker, what Core already has of its files. */
 export interface SandboxCaptureStateResult extends UncollectedRecords {
   readonly cursor: WorkspaceSnapshotCursor | null;
+  readonly workspaceLifecycleState: string | null;
   readonly attachedWorkers?: readonly AttachedWorker[] | undefined;
   readonly capture: {
     readonly collectionId: string;
@@ -3125,17 +3126,27 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         refuseExecution('recovery_required', 'sandbox-capture-state-workspace-unreadable', 'load');
       }
       try {
+        const registryRow = ctx.tx.get<{ lifecycleState: string }>(
+          `SELECT lifecycle_state AS lifecycleState FROM workspace_registry WHERE workspace_id = ?`,
+          input.workspaceId
+        );
+        const workspaceLifecycleState = registryRow?.lifecycleState ?? null;
         const cursor = readWorkspaceSnapshotCursor(ctx.ownerTx, input);
         const records = readUncollectedRecords(ctx.ownerTx, input);
         const { worker } = input;
-        if (!worker) return { cursor, ...records, capture: null };
+        if (!worker) return { cursor, workspaceLifecycleState, ...records, capture: null };
         if (worker.workspaceId !== input.workspaceId)
           refuseExecution('invalid_request', 'sandbox-capture-state-worker', 'load');
         const { collectionId } = executionCaptureKey(worker);
         const collection = collectionOf(worker, collectionId);
         const isCommitted = readFilesOutcome(ctx.ownerTx, collection) !== null;
         const request = readCaptureRequest(ctx.tx, worker, cursor);
-        return { cursor, ...records, capture: { collectionId, isCommitted, request } };
+        return {
+          cursor,
+          workspaceLifecycleState,
+          ...records,
+          capture: { collectionId, isCommitted, request },
+        };
       } catch (error) {
         if (error instanceof StorageOperationRefusalError) throw error;
         refuseExecution('recovery_required', 'sandbox-capture-state-invalid', 'load');
@@ -3212,6 +3223,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     op: 'execution.sandbox.record-unavailable-files',
     families: ['workspace'],
     readsCore: true,
+    whileArchiving: true,
     validateInput: (payload: unknown): UnavailableFilesInput =>
       parseInput(
         UnavailableFilesInputSchema,
@@ -5744,8 +5756,9 @@ export async function recordUnavailableFilesOffMain(
   signal?: AbortSignal
 ): Promise<void> {
   const { workspaceId } = input.worker;
+  // Resolve the selected generation even during archive drain; the worker enforces `whileArchiving`.
   await getCoreStorageClient(dataRoot).write(
-    await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
+    await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
     ops.recordUnavailableFiles,
     { ...input, caller: CORE_CALLER },
     { signal }

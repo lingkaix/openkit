@@ -84,6 +84,13 @@ export interface AskHost {
 }
 
 const NOT_TAKEN = 'Core did not take the changes. They stay in the directory of the Thread.';
+/** Collection stops immediately while a Workspace is Archiving; files stay on the Host for the next Task. */
+const ARCHIVING_FILES_NOT_TAKEN = {
+  code: 'workspace_collection_failed',
+  message: `The Workspace is archiving, so Core did not store the files of the Worker. ${NOT_TAKEN} The next Task of the Thread brings them, if its Host is still there.`,
+} as const;
+const isArchivingState = (lifecycleState: string | null | undefined): boolean =>
+  lifecycleState === 'archiving' || lifecycleState === 'archived';
 /** Each reason with the cause that the record of the files gets, and whether another try can help. */
 const REASONS = {
   credential_in_files: {
@@ -390,6 +397,31 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
         await confirm(worker, options);
         return { problem: null, canCollectLater: false };
       }
+      const finishUnavailable = async (
+        latestState: SandboxCaptureStateResult,
+        cause: UnavailableFilesCause,
+        problem: NonNullable<FilesSettlement['problem']>
+      ): Promise<FilesSettlement> => {
+        if (latestState.capture?.isCommitted) {
+          await confirm(worker, options);
+          return { problem: null, canCollectLater: false };
+        }
+        files.cause = cause;
+        const settled = latestState.capture?.request.transfer
+          ? settledResult(latestState.capture.request.transfer)
+          : null;
+        const isRead = Boolean(latestState.capture?.request.transfer && !settled);
+        // The Host may still read the directory, so nobody else writes there before the Sandbox ended.
+        if (isRead) return { problem, canCollectLater: false };
+        if (typeof settled?.stagingPath === 'string')
+          await removePrivateTree(dirname(settled.stagingPath)).catch(() => {});
+        await recordUnavailableFilesOffMain(dataRoot, { worker, cause, sandboxEnd: null }, signal);
+        await confirm(worker, options);
+        return { problem, canCollectLater: false };
+      };
+      if (isArchivingState(state.workspaceLifecycleState)) {
+        return finishUnavailable(state, 'files_not_stored', ARCHIVING_FILES_NOT_TAKEN);
+      }
       let cause: UnavailableFilesCause;
       let isFinal = false;
       let problem: FilesSettlement['problem'];
@@ -415,6 +447,15 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
       } catch (error) {
         if (signal.aborted) throw error;
         const reason = error instanceof FilesNotTakenError ? REASONS[error.reason] : null;
+        if (!reason?.isFinal) {
+          const latest = await readSandboxCaptureStateOffMain(dataRoot, place, signal).catch(() => {
+            signal.throwIfAborted();
+            return null;
+          });
+          if (latest && isArchivingState(latest.workspaceLifecycleState)) {
+            return finishUnavailable(latest, 'files_not_stored', ARCHIVING_FILES_NOT_TAKEN);
+          }
+        }
         cause = reason?.cause ?? 'files_not_stored';
         isFinal = reason?.isFinal ?? false;
         problem = {
@@ -446,14 +487,8 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
           ...problem,
           message: `${problem.message} ${NOT_TAKEN} The next Task of the Thread brings them, if its Host is still there.`,
         };
-      files.cause = cause;
-      const { capture } = await readSandboxCaptureStateOffMain(dataRoot, place, signal);
-      const isRead = capture?.request.transfer && !settledResult(capture.request.transfer);
-      // The Host may still read the directory, so nobody else writes there before the Sandbox ended.
-      if (isRead) return { problem, canCollectLater: false };
-      await recordUnavailableFilesOffMain(dataRoot, { worker, cause, sandboxEnd: null }, signal);
-      await confirm(worker, options);
-      return { problem, canCollectLater: false };
+      const latest = await readSandboxCaptureStateOffMain(dataRoot, place, signal);
+      return finishUnavailable(latest, cause, problem);
     },
 
     async recordAtEnd(worker, { sandboxEnd, ...options }) {

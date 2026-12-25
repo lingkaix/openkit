@@ -1,0 +1,666 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { type Core, disposeCores, ok, stopCores } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  CANCELLED,
+  completeTurn,
+  endOfTask,
+  openBeforeTheHost,
+  openWorkers,
+  readTask,
+  seedWorkers,
+  startTask,
+  type WorkerSeed,
+  type WorkerTask,
+  workerTurn,
+} from '../test-support/outside-host.js';
+import {
+  crash,
+  fileRecords,
+  heldSandboxes,
+  PATIENCE,
+  released,
+  restart,
+} from '../test-support/worker-files.js';
+
+/*
+ * Archiving a Workspace with a live Worker ends collection at once instead of retrying writes that an
+ * Archiving Workspace refuses, stops the Sandbox, commits W5, keeps the files on the Host, and lets the
+ * next Task after unarchive bring them. Anchors: A-STO-26, A-STO-57 (docs/core/storage.md),
+ * A-RUN-21 (docs/core/runtime-model.md), A-FLT-50, A-FLT-57 (docs/core/fault-tolerance.md).
+ */
+
+/** Explicit hang bound far below COLLECT_MS (300s) so a hang fails as a hang, not a test timeout. */
+const ARCHIVE_FINISH_LIMIT_MS = 15_000;
+
+const simpleDiff = (filePath: string, line: string): Buffer =>
+  Buffer.from(
+    `diff --git a/${filePath} b/${filePath}\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..${'1'.repeat(40)}\n--- /dev/null\n+++ b/${filePath}\n@@ -0,0 +1 @@\n+${line}\n`,
+    'utf8'
+  );
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+});
+
+afterEach(async () => {
+  await stopCores();
+});
+
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+async function workspaceStatusOf(
+  core: Core,
+  workspaceId: string,
+  session: string
+): Promise<string | undefined> {
+  const { items } = ok(await core.call('workspace.list', {}, session));
+  const found = (
+    items as Array<{
+      readonly workspace: { readonly id: string; readonly status?: string };
+    }>
+  ).find((entry) => entry.workspace.id === workspaceId);
+  return found?.workspace.status;
+}
+
+/** Confirms cascade impact and commits W4 (Archiving) for a Workspace with running work. */
+async function confirmArchiveStart(
+  core: Core,
+  workspaceId: string,
+  session: string
+): Promise<{
+  readonly requestId: string;
+  readonly status: number;
+  readonly body: Record<string, unknown>;
+}> {
+  const unconfirmed = await core.call('workspace.archive', { workspaceId }, session, randomUUID());
+  expect(unconfirmed.status).toBe(409);
+  expect(unconfirmed.body.code).toBe('cascade_confirmation_required');
+  const confirmCascadeDigest = (unconfirmed.body.details as { readonly confirmationDigest: string })
+    .confirmationDigest;
+  const requestId = randomUUID();
+  const started = await core.call(
+    'workspace.archive',
+    { workspaceId, confirmCascadeDigest },
+    session,
+    requestId
+  );
+  return { requestId, status: started.status, body: started.body };
+}
+
+/** Waits for W5 (`archived`) and zero held Sandboxes within `limitMs`, failing loudly on hang. */
+async function waitArchivedAndReleased(
+  core: Core,
+  workspaceId: string,
+  session: string,
+  limitMs = ARCHIVE_FINISH_LIMIT_MS
+): Promise<void> {
+  const deadline = Date.now() + limitMs;
+  while (Date.now() < deadline) {
+    const status = await workspaceStatusOf(core, workspaceId, session);
+    const held = (await heldSandboxes(core, seed)).filter(
+      (item) => item.workspaceId === workspaceId || item.scope?.workspaceId === workspaceId
+    );
+    if (status === 'archived' && held.length === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  const finalStatus = await workspaceStatusOf(core, workspaceId, session);
+  const finalHeld = await heldSandboxes(core, seed);
+  throw new Error(
+    `Archive hung past ${limitMs}ms (far below COLLECT_MS): workspaceStatus=${String(finalStatus)}, heldSandboxes=${finalHeld.length}`
+  );
+}
+
+const notTaken = ({ turnId }: WorkerTask) => ({
+  action: 'files.capture.unavailable',
+  outcome: 'failed',
+  turnId,
+  hasChanges: false,
+});
+
+const taken = ({ turnId }: WorkerTask) => ({
+  action: 'files.capture.published',
+  outcome: 'succeeded',
+  turnId,
+  hasChanges: true,
+});
+
+describe('archiving a Workspace with a live Worker ends its Sandbox at once', () => {
+  it('finishes W5 without retrying collection, shows why files were not taken, and brings them on the next Task after unarchive', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const savedPatch = simpleDiff('archive-live-work.txt', 'changed before archive');
+
+    let finishWorker = () => {};
+    const waitToFinish = new Promise<void>((resolve) => {
+      finishWorker = resolve;
+    });
+    host.worker = async (turn) => {
+      await turn.start();
+      host.leave(turn, savedPatch);
+      await waitToFinish;
+      expect((await turn.finish(CANCELLED)).status).toBe(200);
+    };
+
+    const first = await startTask(core, workspaceId, owner);
+    await workerTurn(host, first);
+
+    let captureAttemptsAfterArchive = 0;
+    host.collected = (mode) => {
+      if (mode === 'capture') captureAttemptsAfterArchive += 1;
+      return undefined;
+    };
+
+    await confirmArchiveStart(core, workspaceId, owner.session);
+    finishWorker();
+
+    // Must stop the Sandbox and commit W5 well below COLLECT_MS (300s) with zero capture retries.
+    await waitArchivedAndReleased(core, workspaceId, owner.session);
+    expect(captureAttemptsAfterArchive).toBe(0);
+    expect(await heldSandboxes(core, seed)).toHaveLength(0);
+
+    // Unarchive the Workspace and inspect the stopped Task: person sees files were not taken and next Task brings them.
+    expect(
+      ok(await core.call('workspace.unarchive', { workspaceId }, owner.session, randomUUID())).state
+    ).toBe('active');
+    const stoppedTurn = await readTask(core, first, owner);
+    expect(stoppedTurn.status).toBe('cancelled');
+
+    const stoppedChanges = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: first.threadId, turnId: first.turnId },
+        owner.session
+      )
+    );
+    expect(stoppedChanges).toMatchObject({
+      status: 'unavailable',
+      unavailableCause: 'files_not_stored',
+    });
+    expect(await fileRecords(core, seed)).toEqual([notTaken(first)]);
+
+    // Next Task in the same Thread makes no new file edits; the earlier changed file comes through cleanly.
+    host.collected = () => undefined;
+    host.worker = async (turn) => {
+      await completeTurn(turn);
+    };
+    const next: WorkerTask = {
+      workspaceId,
+      threadId: first.threadId,
+      turnId: ok(
+        await core.call(
+          'task.start',
+          { workspaceId, threadId: first.threadId, input: 'Continue after unarchive.' },
+          owner.session
+        )
+      ).turn.id as string,
+    };
+    expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+    await released(core, seed);
+
+    const nextChanges = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: next.threadId, turnId: next.turnId },
+        owner.session
+      )
+    );
+    expect(nextChanges.status).toBe('changed');
+    expect(nextChanges.changedPaths).toEqual([
+      expect.objectContaining({ path: 'archive-live-work.txt', status: 'added' }),
+    ]);
+    expect(await fileRecords(core, seed)).toEqual([notTaken(first), taken(next)]);
+  }, 120_000);
+
+  it('finishes an already-hanging Archiving Workspace automatically on Core startup without a person', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const savedPatch = simpleDiff('stuck-archive.txt', 'left before upgrade');
+
+    // Leave a Sandbox held with uncollected files (as an earlier Core stuck in Archiving would).
+    host.worker = async (turn) => {
+      host.leave(turn, savedPatch);
+      await completeTurn(turn);
+    };
+    host.collected = (mode) => (mode === 'capture' ? { outcome: 'effect_failed' } : undefined);
+    const first = await startTask(core, workspaceId, owner);
+    await endOfTask(core, host, first, owner);
+    expect(await heldSandboxes(core, seed)).toHaveLength(1);
+
+    // Prevent the Sandbox stop before committing W4 so Core crashes mid-Archiving.
+    host.stops = false;
+    const archiveReply = await core.call(
+      'workspace.archive',
+      { workspaceId },
+      owner.session,
+      randomUUID()
+    );
+    expect(archiveReply.status).toBe(409);
+    expect(archiveReply.body.code).toBe('workspace_lifecycle_conflict');
+    expect(await workspaceStatusOf(core, workspaceId, owner.session)).toBe('active');
+
+    await crash({ core, host });
+
+    // Updated Core starts on the already-Archiving state with Host back: finishes W5 by itself without any caller.
+    host.stops = true;
+    host.collected = () => undefined;
+    const again = await restart(core);
+    await host.connect();
+
+    await waitArchivedAndReleased(again, workspaceId, owner.session);
+    expect(
+      ok(await again.call('workspace.unarchive', { workspaceId }, owner.session, randomUUID()))
+        .state
+    ).toBe('active');
+    const stoppedTurn = await readTask(again, first, owner);
+    expect(stoppedTurn.error?.message).toMatch(/next Task of the Thread brings them/i);
+    expect(
+      ok(
+        await again.call(
+          'sync.turn-changes',
+          { workspaceId, threadId: first.threadId, turnId: first.turnId },
+          owner.session
+        )
+      )
+    ).toMatchObject({
+      status: 'unavailable',
+      unavailableCause: 'files_not_stored',
+    });
+    expect(await fileRecords(again, seed)).toEqual([notTaken(first)]);
+
+    host.worker = async (turn) => {
+      await completeTurn(turn);
+    };
+    const next: WorkerTask = {
+      workspaceId,
+      threadId: first.threadId,
+      turnId: ok(
+        await again.call(
+          'task.start',
+          { workspaceId, threadId: first.threadId, input: 'Bring earlier files after restart.' },
+          owner.session
+        )
+      ).turn.id as string,
+    };
+    expect((await endOfTask(again, host, next, owner)).status).toBe('completed');
+    await released(again, seed);
+    const nextChanges = ok(
+      await again.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: next.threadId, turnId: next.turnId },
+        owner.session
+      )
+    );
+    expect(nextChanges.changedPaths).toEqual([
+      expect.objectContaining({ path: 'stuck-archive.txt', status: 'added' }),
+    ]);
+  }, 120_000);
+
+  it('never writes unavailable before the Sandbox is proved stopped when a Host transfer is in flight, and finishes cleanly once stop is proved', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const savedPatch = simpleDiff('inflight-transfer.txt', 'still being read by host');
+
+    let begin = () => {};
+    const mayWork = new Promise<void>((resolve) => {
+      begin = resolve;
+    });
+    let workerFinished = false;
+    host.worker = async (turn) => {
+      await mayWork;
+      host.leave(turn, savedPatch);
+      await completeTurn(turn);
+      workerFinished = true;
+    };
+    const first = await startTask(core, workspaceId, owner);
+    await workerTurn(host, first);
+    host.reads = false;
+    host.stops = false;
+    begin();
+    await expect.poll(() => workerFinished, PATIENCE).toBe(true);
+    await expect
+      .poll(async () => (await heldSandboxes(core, seed))[0]?.state.lifecycleState, PATIENCE)
+      .toBe('open');
+    // Allow Core to dispatch the open capture transfer to the Host before archiving.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    // Commit W4 while the Host collect transfer is open and unanswered.
+    const archiveReply = await confirmArchiveStart(core, workspaceId, owner.session);
+    const archiveRequestId = archiveReply.requestId;
+    expect(archiveReply.status).toBe(409);
+    expect(archiveReply.body.code).toBe('workspace_lifecycle_conflict');
+
+    // Restart Core while the open capture transfer is still unanswered and stops are blocked so
+    // reconciliation enters settle() with workspaceLifecycleState='archiving' and an open transfer.
+    await crash({ core, host });
+    const again = await restart(core);
+    await host.connect();
+    await expect
+      .poll(async () => (await heldSandboxes(again, seed))[0]?.state.lifecycleState, PATIENCE)
+      .toBe('closing');
+
+    // While Sandbox stop is not proved, Core MUST NOT record files as unavailable yet.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(await fileRecords(again, seed)).toEqual([]);
+    expect(await heldSandboxes(again, seed)).toHaveLength(1);
+    const replayWhileOpen = await again.call(
+      'workspace.archive',
+      { workspaceId },
+      owner.session,
+      archiveRequestId
+    );
+    expect(replayWhileOpen.status).toBe(409);
+    expect(replayWhileOpen.body.code).toBe('workspace_lifecycle_conflict');
+
+    // Once the Host proves the Sandbox stopped, Core records unavailable, commits W5, and next Task brings the files.
+    host.stops = true;
+    await waitArchivedAndReleased(again, workspaceId, owner.session);
+    expect(await fileRecords(again, seed)).toEqual([notTaken(first)]);
+
+    expect(
+      ok(await again.call('workspace.unarchive', { workspaceId }, owner.session, randomUUID()))
+        .state
+    ).toBe('active');
+    host.reads = true;
+    host.worker = async (turn) => {
+      await completeTurn(turn);
+    };
+    const next: WorkerTask = {
+      workspaceId,
+      threadId: first.threadId,
+      turnId: ok(
+        await again.call(
+          'task.start',
+          { workspaceId, threadId: first.threadId, input: 'Collect after inflight archive.' },
+          owner.session
+        )
+      ).turn.id as string,
+    };
+    expect((await endOfTask(again, host, next, owner)).status).toBe('completed');
+    await released(again, seed);
+    const nextChanges = ok(
+      await again.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: next.threadId, turnId: next.turnId },
+        owner.session
+      )
+    );
+    expect(nextChanges.changedPaths).toEqual([
+      expect.objectContaining({ path: 'inflight-transfer.txt', status: 'added' }),
+    ]);
+  }, 120_000);
+
+  it('waits visibly when the Host is away during Archiving, and finishes when the Host returns', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const savedPatch = simpleDiff('host-away-archive.txt', 'kept while host away');
+
+    host.worker = async (turn) => {
+      host.leave(turn, savedPatch);
+      await completeTurn(turn);
+    };
+    host.collected = (mode) => (mode === 'capture' ? { outcome: 'effect_failed' } : undefined);
+    const first = await startTask(core, workspaceId, owner);
+    await endOfTask(core, host, first, owner);
+    expect(await heldSandboxes(core, seed)).toHaveLength(1);
+
+    await host.disconnect();
+    const archiveRequestId = randomUUID();
+    const archiveReply = await core.call(
+      'workspace.archive',
+      { workspaceId },
+      owner.session,
+      archiveRequestId
+    );
+    expect(archiveReply.status).toBe(409);
+    expect(archiveReply.body.code).toBe('workspace_lifecycle_conflict');
+
+    // While Host is away, the stop cannot be proved so the Workspace stays visibly archiving.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    const replayWhileAway = await core.call(
+      'workspace.archive',
+      { workspaceId },
+      owner.session,
+      archiveRequestId
+    );
+    expect(replayWhileAway.status).toBe(409);
+    expect(replayWhileAway.body.code).toBe('workspace_lifecycle_conflict');
+    const heldWhileAway = await heldSandboxes(core, seed);
+    expect(heldWhileAway).toHaveLength(1);
+    expect(heldWhileAway[0]?.state?.lifecycleState).toMatch(/^(open|closing)$/);
+
+    // Host returns -> Sandbox stops -> W5 commits -> unarchive + next Task brings the files.
+    host.collected = () => undefined;
+    await host.connect();
+    await waitArchivedAndReleased(core, workspaceId, owner.session);
+    expect(
+      ok(await core.call('workspace.archive', { workspaceId }, owner.session, archiveRequestId))
+        .state
+    ).toBe('archived');
+    expect(await fileRecords(core, seed)).toEqual([notTaken(first)]);
+
+    expect(
+      ok(await core.call('workspace.unarchive', { workspaceId }, owner.session, randomUUID())).state
+    ).toBe('active');
+    host.worker = async (turn) => {
+      await completeTurn(turn);
+    };
+    const next: WorkerTask = {
+      workspaceId,
+      threadId: first.threadId,
+      turnId: ok(
+        await core.call(
+          'task.start',
+          { workspaceId, threadId: first.threadId, input: 'Collect after host return.' },
+          owner.session
+        )
+      ).turn.id as string,
+    };
+    expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+    await released(core, seed);
+    const nextChanges = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: next.threadId, turnId: next.turnId },
+        owner.session
+      )
+    );
+    expect(nextChanges.changedPaths).toEqual([
+      expect.objectContaining({ path: 'host-away-archive.txt', status: 'added' }),
+    ]);
+  }, 120_000);
+
+  it('ends in a normal result when an archive is taken back (W9) in the middle', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const savedPatch = simpleDiff('w9-cancel-archive.txt', 'survived w9');
+
+    let begin = () => {};
+    const mayWork = new Promise<void>((resolve) => {
+      begin = resolve;
+    });
+    let workerFinished = false;
+    host.worker = async (turn) => {
+      await mayWork;
+      host.leave(turn, savedPatch);
+      await completeTurn(turn);
+      workerFinished = true;
+    };
+    const first = await startTask(core, workspaceId, owner);
+    await workerTurn(host, first);
+    host.reads = false;
+    host.stops = false;
+    begin();
+    await expect.poll(() => workerFinished, PATIENCE).toBe(true);
+    await expect
+      .poll(async () => (await heldSandboxes(core, seed))[0]?.state.lifecycleState, PATIENCE)
+      .toBe('open');
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    const archiveReply = await confirmArchiveStart(core, workspaceId, owner.session);
+    expect(archiveReply.status).toBe(409);
+    expect(archiveReply.body.code).toBe('workspace_lifecycle_conflict');
+
+    // Take the archive back (W9) while the Sandbox is still held, then release the Host.
+    expect(
+      ok(await core.call('workspace.unarchive', { workspaceId }, owner.session, randomUUID())).state
+    ).toBe('active');
+    host.stops = true;
+    host.reads = true;
+    await released(core, seed);
+
+    const records = await fileRecords(core, seed);
+    expect(records).toHaveLength(1);
+    if (records[0]?.action === 'files.capture.published') {
+      const changes = ok(
+        await core.call(
+          'sync.turn-changes',
+          { workspaceId, threadId: first.threadId, turnId: first.turnId },
+          owner.session
+        )
+      );
+      expect(changes.changedPaths).toEqual([
+        expect.objectContaining({ path: 'w9-cancel-archive.txt', status: 'added' }),
+      ]);
+    } else {
+      expect(records).toEqual([notTaken(first)]);
+      host.worker = async (turn) => {
+        await completeTurn(turn);
+      };
+      const next: WorkerTask = {
+        workspaceId,
+        threadId: first.threadId,
+        turnId: ok(
+          await core.call(
+            'task.start',
+            { workspaceId, threadId: first.threadId, input: 'Collect after W9.' },
+            owner.session
+          )
+        ).turn.id as string,
+      };
+      expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+      await released(core, seed);
+      const nextChanges = ok(
+        await core.call(
+          'sync.turn-changes',
+          { workspaceId, threadId: next.threadId, turnId: next.turnId },
+          owner.session
+        )
+      );
+      expect(nextChanges.changedPaths).toEqual([
+        expect.objectContaining({ path: 'w9-cancel-archive.txt', status: 'added' }),
+      ]);
+    }
+  }, 120_000);
+
+  it('keeps normal turn.interrupt collection and another Workspace on the same Host untouched', async () => {
+    seed.needHost();
+    const { core, host } = await openBeforeTheHost(seed);
+    host.capacity = 2;
+    await host.connect();
+    const { workspaceId, owner, member } = seed.team;
+    const cancelPatch = simpleDiff('normal-cancel.txt', 'collected on normal cancel');
+    const otherPatch = simpleDiff('other-workspace.txt', 'untouched by sibling archive');
+
+    // 1. Normal Cancel on an active Workspace still collects changed files as before.
+    let finishCancel = () => {};
+    const waitCancel = new Promise<void>((resolve) => {
+      finishCancel = resolve;
+    });
+    host.worker = async (turn) => {
+      await turn.start();
+      host.leave(turn, cancelPatch);
+      await waitCancel;
+      expect((await turn.finish(CANCELLED)).status).toBe(200);
+    };
+    const cancelled = await startTask(core, workspaceId, owner);
+    await workerTurn(host, cancelled);
+    ok(
+      await core.call(
+        'turn.interrupt',
+        { workspaceId, threadId: cancelled.threadId, turnId: cancelled.turnId },
+        owner.session
+      )
+    );
+    finishCancel();
+    expect((await endOfTask(core, host, cancelled, owner)).status).toBe('interrupted');
+    await released(core, seed);
+    const cancelChanges = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: cancelled.threadId, turnId: cancelled.turnId },
+        owner.session
+      )
+    );
+    expect(cancelChanges.changedPaths).toEqual([
+      expect.objectContaining({ path: 'normal-cancel.txt', status: 'added' }),
+    ]);
+
+    // 2. Another member's Worker in a second Workspace on the same Host is untouched when workspaceId archives.
+    const otherWsId = ok(
+      await core.call(
+        'workspace.create',
+        { name: 'Sibling Workspace on Same Host' },
+        member.session,
+        randomUUID()
+      )
+    ).id as string;
+
+    let finishFirstWs = () => {};
+    const waitFirstWs = new Promise<void>((resolve) => {
+      finishFirstWs = resolve;
+    });
+    let finishOtherWs = () => {};
+    const waitOtherWs = new Promise<void>((resolve) => {
+      finishOtherWs = resolve;
+    });
+    host.worker = async (turn) => {
+      await turn.start();
+      if (turn.lineage.workspaceId === otherWsId) {
+        host.leave(turn, otherPatch);
+        await waitOtherWs;
+        expect((await turn.finish({ status: 'completed', stopReason: 'completed' })).status).toBe(
+          200
+        );
+      } else {
+        host.leave(turn, simpleDiff('first-ws-archiving.txt', 'archived'));
+        await waitFirstWs;
+        expect((await turn.finish(CANCELLED)).status).toBe(200);
+      }
+    };
+
+    const otherTask = await startTask(core, otherWsId, member);
+    await workerTurn(host, otherTask);
+    const firstWsTask = await startTask(core, workspaceId, owner);
+    await workerTurn(host, firstWsTask);
+
+    await confirmArchiveStart(core, workspaceId, owner.session);
+    finishFirstWs();
+    await waitArchivedAndReleased(core, workspaceId, owner.session);
+
+    // Sibling Workspace is still active and its Worker finishes and collects its files cleanly.
+    expect(await workspaceStatusOf(core, otherWsId, member.session)).toBe('active');
+    finishOtherWs();
+    expect((await endOfTask(core, host, otherTask, member)).status).toBe('completed');
+    const otherChanges = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId: otherWsId, threadId: otherTask.threadId, turnId: otherTask.turnId },
+        member.session
+      )
+    );
+    expect(otherChanges.changedPaths).toEqual([
+      expect.objectContaining({ path: 'other-workspace.txt', status: 'added' }),
+    ]);
+    await released(core, seed);
+  }, 120_000);
+});
