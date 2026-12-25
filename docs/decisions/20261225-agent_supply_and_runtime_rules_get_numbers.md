@@ -38,7 +38,7 @@ These rules of the runtime model are replaced by a link, because another documen
 - Release, reuse and replacement wait for their proofs: A-FLT-16 and A-FLT-28; the adoption of an execution: A-SBX-33.
 - The decision that permits an effect is durable before dispatch: A-FLT-1.
 
-One sentence of the runtime model has no number here: a routine delivery of NanoCore and Web must not require a delivery of NanoHost. Four promises of other documents say the opposite. A decision record of its own (`20261225-host_refusal_follows_the_transport_revision.md`) settles that and gives the sentence its number.
+One sentence of the runtime model keeps its text and has no number: a routine delivery of NanoCore and Web must not require a delivery of NanoHost. A-EVO-83, A-FLT-52, A-SBX-48 and A-SBX-49 refuse a Host of another release, and two earlier decisions keep the exact match of Core and NanoHost releases (`20261221-worker_environment_contract_v2.md` and `20261222-worker_contract_mismatch_retirement.md`). Which of the two holds is an open question for the engineer. This record does not answer it.
 
 A test is named only where it fails when a part of the promise is broken, and "review" stays.
 
