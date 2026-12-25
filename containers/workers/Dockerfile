@@ -2,7 +2,7 @@
 
 FROM ghcr.io/astral-sh/uv:0.11.30@sha256:93b61e21202b1dab861092748e46bbd6e0e41dd84f59b9174efd2353186e1b47 AS uv
 
-FROM node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS worker-shim-builder
+FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS worker-shim-builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -57,7 +57,7 @@ RUN pnpm --filter @openkit/protocol build \
   && pnpm --filter @openkit/worker-shim deploy --prod --legacy /deploy/worker-shim \
   && pnpm --filter @openkit/pi-runtime-host deploy --prod --legacy /deploy/pi-runtime-host
 
-FROM node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS worker-common
+FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS worker-common
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -92,10 +92,10 @@ ENV DEBIAN_FRONTEND="noninteractive" \
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     bash \
+    bind9-dnsutils \
     build-essential \
     ca-certificates \
     curl \
-    dnsutils \
     fd-find \
     file \
     git \

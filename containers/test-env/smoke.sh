@@ -20,6 +20,13 @@ print_required_version "zizmor" zizmor --version
 print_required_version "actionlint" actionlint -version
 print_required_version "osv-scanner" osv-scanner --version
 print_required_version "git" git --version
+(
+  git_smoke="$(mktemp -d "${TMPDIR:-/tmp}/openkit-git-smoke.XXXXXX")"
+  trap 'rm -rf "${git_smoke}"' EXIT
+  git init -q --object-format=sha256 --ref-format=reftable "${git_smoke}"
+  test "$(git -C "${git_smoke}" rev-parse --show-object-format)" = "sha256"
+  test "$(git -C "${git_smoke}" rev-parse --show-ref-format)" = "reftable"
+)
 print_required_version "docker" docker --version
 print_required_version "aws" aws --version
 print_required_version "kubectl" kubectl version --client --output=json

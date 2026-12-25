@@ -384,7 +384,7 @@ test('inside-image placement rejects a stale build-input digest before running t
 
 test('test image uses the exact worker baseline Node digest and does not derive worker-common', () => {
   const workerFrom = read('containers/workers/Dockerfile').match(
-    /^FROM (node:\d+\.\d+\.\d+-bookworm-slim@sha256:[a-f0-9]{64}) AS worker-common$/mu
+    /^FROM (node:\d+\.\d+\.\d+-trixie-slim@sha256:[a-f0-9]{64}) AS worker-common$/mu
   )?.[1];
   const testEnvFrom = testImageDockerfile.match(/^FROM (\S+)$/mu)?.[1];
 
@@ -469,7 +469,6 @@ test('test image smoke requires Playwright headless-shell and rejects Xvfb', () 
       'zizmor',
       'actionlint',
       'osv-scanner',
-      'git',
       'jq',
       'python3',
       'rustc',
@@ -484,20 +483,23 @@ test('test image smoke requires Playwright headless-shell and rejects Xvfb', () 
       );
     }
     const nativeVersionStubs = {
+      git: '#!/bin/sh\ncase "$*" in --version) echo "git version 2.47.3";; "init -q --object-format=sha256 --ref-format=reftable "*) exit 0;; "-C "*" rev-parse --show-object-format") echo sha256;; "-C "*" rev-parse --show-ref-format") echo reftable;; *) exit 97;; esac\n',
       aws: '#!/bin/sh\n[ "$*" = "--version" ] || exit 97\necho "aws-cli/2.40.0 fixture"\n',
       docker:
         '#!/bin/sh\n[ "$*" = "--version" ] || exit 97\necho "Docker version 29.7.2, build fixture"\n',
       kubectl:
         '#!/bin/sh\ncase "$*" in "version --client --output=json"|"version --client=true --output=json") echo \'{"clientVersion":{"gitVersion":"v1.37.2"}}\';; *) exit 97;; esac\n',
-      ssh: '#!/bin/sh\n[ "$*" = "-V" ] || exit 97\necho "OpenSSH_9.2p1 Debian-2+deb12u9" >&2\n',
+      ssh: '#!/bin/sh\n[ "$*" = "-V" ] || exit 97\necho "OpenSSH_10.0p2 Debian-7+deb13u4" >&2\n',
       'ssh-add': '#!/bin/sh\nexit 97\n',
       'ssh-agent': '#!/bin/sh\nexit 97\n',
       openssl: '#!/bin/sh\n[ "$*" = "version" ] || exit 97\necho "OpenSSL fixture"\n',
     };
     for (const [command, content] of Object.entries(nativeVersionStubs))
       writeFileSync(join(fakeBin, command), content, { mode: 0o755 });
-    for (const command of ['bash', 'find', 'basename']) {
-      const executable = command === 'bash' ? '/bin/bash' : `/usr/bin/${command}`;
+    for (const command of ['bash', 'find', 'basename', 'mktemp', 'rm']) {
+      const executable = existsSync(`/usr/bin/${command}`)
+        ? `/usr/bin/${command}`
+        : `/bin/${command}`;
       writeFileSync(join(fakeBin, command), `#!/bin/sh\nexec ${executable} "$@"\n`, {
         mode: 0o755,
       });

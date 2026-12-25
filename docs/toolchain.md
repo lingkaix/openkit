@@ -21,6 +21,7 @@ The default-tooling decision is:
 - Biome is the default linter and formatter.
 - lefthook is the default git-hook manager.
 - mise is the default tool installer and version anchor, bounded by Toolchain Provisioning Boundary below.
+- Git 2.45 or newer is required on developer machines and in container images, because Knowledge notebooks use `--object-format=sha256` and `--ref-format=reftable`. The Debian 13 container images ship Git 2.47.3.
 - Python, Go, Rust, and Zig are not part of the root default toolchain and are adopted only through cookbook-driven setup.
 - Bun is not the package manager and is not provisioned. It is adopted through the same cookbook-driven route as any other optional stack.
 

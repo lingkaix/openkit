@@ -1,4 +1,4 @@
-FROM node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS retrieval-builder
+FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS retrieval-builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV RUST_VERSION=1.100.0
@@ -37,7 +37,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=openkit-retrieval-reg
   && cp target/release/retrieval-kernel /out/retrieval-kernel \
   && python3 scripts/retrieval-notices.py --output /out/licenses/crates
 
-FROM node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS builder
+FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -74,7 +74,7 @@ RUN pnpm --filter @openkit/nanocore... --filter @openkit/web... build
 # Pin Zod exactly across the workspace because legacy deploy re-resolves schema-package ranges independently of NanoCore's locked converter; remove the pin once App deploy uses the shared lockfile.
 RUN pnpm --filter @openkit/nanocore deploy --prod --legacy /deploy/nanocore
 
-FROM node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS runtime-base
+FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS runtime-base
 
 ARG TARGETARCH
 
@@ -103,7 +103,7 @@ RUN apt-get update \
     tini \
   && rm -rf /var/lib/apt/lists/*
 
-# Keep Caddy independent of the older Bookworm package; verify each target's release archive.
+# Keep Caddy independent of the older Debian package; verify each target's release archive.
 RUN case "${TARGETARCH}" in \
       amd64) caddy_sha256=5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb ;; \
       arm64) caddy_sha256=5e377cff994fc9362a6fcf695c53f226cfca3a3ef85bd3a3687cf252d6310165 ;; \

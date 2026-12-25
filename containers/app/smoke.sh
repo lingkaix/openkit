@@ -12,6 +12,17 @@ print_required_version() {
 print_required_version "node" node --version
 print_required_version "pnpm" pnpm --version
 print_required_version "caddy" caddy version
+print_required_version "git" git --version
+test "$(command -v git)" = "/usr/bin/git"
+ffmpeg_version="$(ffmpeg -hide_banner -version)"
+printf 'ffmpeg: %s\n' "${ffmpeg_version%%$'\n'*}"
+(
+  git_smoke="$(mktemp -d /tmp/openkit-git-smoke.XXXXXX)"
+  trap 'rm -rf "${git_smoke}"' EXIT
+  git init -q --object-format=sha256 --ref-format=reftable "${git_smoke}"
+  test "$(git -C "${git_smoke}" rev-parse --show-object-format)" = "sha256"
+  test "$(git -C "${git_smoke}" rev-parse --show-ref-format)" = "reftable"
+)
 if command -v curl >/dev/null 2>&1; then
   echo "App runtime must not include the curl CLI." >&2
   exit 1
