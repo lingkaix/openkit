@@ -2,7 +2,7 @@ import type { WorkspaceRecords } from '../storage/workspace-copy.js';
 import { type ResolvedAgentSetupRow, resolvedAgentSetupFromRow } from './setup-ledger-records.js';
 
 const agentSetups: WorkspaceRecords = {
-  name: 'agents',
+  name: 'Agent setups',
   tables: ['resolved_agent_setups'],
   paths: [],
   verify: (copy) => {
