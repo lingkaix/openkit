@@ -142,6 +142,10 @@ it('names what the decision ends, and frees every place with it', async () => {
   expect((await read(core)).refusal.code).toBe('nanohost_online');
   await host.loseNetwork();
 
+  // Core hears nothing of the loss. It gives the Host up a minute after its last call, and then ends the Turn.
+  await expect
+    .poll(async () => (await read(core)).state, { timeout: 100_000, interval: 250 })
+    .toBe('unreachable');
   expect((await endOfTask(core, host, lost, owner)).status).toBe('interrupted');
   const view = await untilRefusalIs(core, undefined);
   const inThread = ({ threadId, turnId }: WorkerTask) => ({ workspaceId, threadId, turnId });
