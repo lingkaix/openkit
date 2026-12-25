@@ -14,6 +14,7 @@ import { AuthoredAgentConfigSchema } from '@openkit/config-schema';
 import { compareCodeUnits } from '@openkit/protocol';
 import { NativeEnvironmentRecordSchema } from '@openkit/worker-protocol';
 import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
+import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -319,6 +320,7 @@ export function createWorkerEnvironmentActivation(
       const recorded = await finishWorkerEnvironmentActivateOffMain(dataRoot, {
         workspaceId: home.workspaceId,
         caller: context.caller,
+        authentication: auditAuthenticationFromActor(context.actor),
         threadId: home.threadId,
         request,
         response,

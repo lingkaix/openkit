@@ -14,6 +14,8 @@ import {
   AccessTokenIdSchema,
   ArtifactIdSchema,
   type ArtifactVersionRecord,
+  AuditAuthenticationSchema,
+  type AuditEvent,
   AuthenticationSessionIdSchema,
   compareCodeUnits,
   deriveEntityId,
@@ -901,6 +903,7 @@ const ReadAuthoredForRecoveryInputSchema = z.strictObject({
 const RecoverPrepareInputSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   caller: z.unknown().transform(parseStorageCaller),
+  authentication: AuditAuthenticationSchema.optional(),
   workspaceRoot: directorySchema,
   contentRoot: directorySchema,
   administrationThreadId: ThreadIdSchema,
@@ -938,6 +941,7 @@ type StartActivateInput = z.output<typeof StartActivateInputSchema>;
 const FinishActivateInputSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   caller: z.unknown().transform(parseStorageCaller),
+  authentication: AuditAuthenticationSchema.optional(),
   workspaceRoot: directorySchema,
   contentRoot: directorySchema,
   threadId: ThreadIdSchema,
@@ -3162,6 +3166,7 @@ export async function recoverWorkerEnvironmentPrepareOffMain(
   input: {
     readonly workspaceId: string;
     readonly caller: StorageCaller;
+    readonly authentication?: AuditEvent['authentication'];
     readonly administrationThreadId: string;
     readonly requestId: string;
     readonly authoredCandidate: WorkerEnvironmentCandidateRef;
@@ -3182,6 +3187,7 @@ export async function recoverWorkerEnvironmentPrepareOffMain(
     {
       workspaceId: input.workspaceId,
       caller: input.caller,
+      ...(input.authentication ? { authentication: input.authentication } : {}),
       ...paths,
       administrationThreadId: input.administrationThreadId,
       requestId: input.requestId,
@@ -3263,6 +3269,7 @@ export async function finishWorkerEnvironmentActivateOffMain(
   input: {
     readonly workspaceId: string;
     readonly caller: StorageCaller;
+    readonly authentication?: AuditEvent['authentication'];
     readonly threadId: string;
     readonly request: ActivateWorkerEnvironmentRequest;
     readonly response: ActivateWorkerEnvironmentResponse;
@@ -3280,6 +3287,7 @@ export async function finishWorkerEnvironmentActivateOffMain(
     {
       workspaceId: input.workspaceId,
       caller: input.caller,
+      ...(input.authentication ? { authentication: input.authentication } : {}),
       ...paths,
       threadId: input.threadId,
       requestId: input.request.requestId,

@@ -6,6 +6,8 @@ import {
   ArtifactInlineContentSchema,
   type ArtifactVersionRecord,
   ArtifactVersionRecordSchema,
+  type AuditEvent,
+  deriveEntityId,
   readRetainedV1,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -19,6 +21,7 @@ import {
   removePrivateTreeSync,
 } from '@openkit/storage';
 import { z } from 'zod';
+import { appendAuditEvent, prepareAuditEvent } from '../../audit-events.js';
 import { writeFileAtomic } from '../atomic-file-write.js';
 import {
   StorageOperationRefusalError,
@@ -52,6 +55,14 @@ export interface NewArtifactVersion {
   readonly referenceId: string | null;
   /** The uploaded original of a file, already verified against the digest of the record. */
   readonly payloadPath?: string | undefined;
+  /** Non-secret credential attribution of the caller that published this version. */
+  readonly authentication?: AuditEvent['authentication'];
+  /** Producing Agent or Assistant id when an Agent published this version. */
+  readonly agentId?: string | null | undefined;
+  /** Producing Worker launch id when a running Worker published this version. */
+  readonly launchId?: string | null | undefined;
+  /** Capability call id when a Worker tool call published this version. */
+  readonly capabilityCallId?: string | null | undefined;
 }
 
 interface VersionRow {
@@ -253,6 +264,35 @@ export function acceptArtifactVersion(
     producer.threadId,
     producer.turnId,
     input.referenceId
+  );
+  appendAuditEvent(
+    store.tx,
+    prepareAuditEvent({
+      auditEventId: deriveEntityId('aud', [
+        'artifact.publish',
+        store.workspaceId,
+        artifact.id,
+        String(artifact.version),
+      ]),
+      workspaceId: store.workspaceId,
+      threadId: producer.threadId,
+      turnId: producer.turnId,
+      itemId: input.referenceId,
+      capabilityCallId: input.capabilityCallId ?? null,
+      requestId: artifact.lastMutationRequestId,
+      actor: producer.actor,
+      ...(input.authentication ? { authentication: input.authentication } : {}),
+      agentId: input.agentId ?? null,
+      launchId: input.launchId ?? null,
+      category: 'artifact',
+      action: 'artifact.publish',
+      resource: `artifact:${artifact.id}`,
+      resourceRevision: artifact.version,
+      outcome: 'succeeded',
+      severity: 'info',
+      summary: `Published ${artifact.kind} artifact.`,
+      now: new Date(artifact.updatedAt),
+    })
   );
   publishVersionDirectory(store.workspaceRoot, destination, record, input);
 }

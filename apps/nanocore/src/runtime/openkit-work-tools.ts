@@ -165,7 +165,7 @@ export function createOpenkitWorkTools(
     const { snapshotId, scope } = worker.environment;
     const artifactId = deriveEntityId('ar', [snapshotId, scope.turnId, requestId]);
     const meaning = sha256CanonicalJson(submission);
-    const run = async () => {
+    const run = async (callId: string) => {
       await authorize('artifact.write');
       const { client, target, request } = await connectWorker(dataRoot, worker, signal);
       const { ops } = workerToolOperations;
@@ -218,6 +218,8 @@ export function createOpenkitWorkTools(
             ...known,
             caller,
             contentRoot,
+            launchId: scope.launchId,
+            capabilityCallId: callId,
             kind,
             title,
             mediaType,

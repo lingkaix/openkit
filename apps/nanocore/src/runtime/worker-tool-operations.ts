@@ -1,6 +1,7 @@
 import {
   ArtifactIdSchema,
   ArtifactMediaTypeSchema,
+  CapabilityCallIdSchema,
   LaunchIdSchema,
   RequestIdSchema,
   ThreadIdSchema,
@@ -76,6 +77,8 @@ const workerTurnShape = {
 const SubmitInput = z.strictObject({
   ...workerTurnShape,
   contentRoot: z.string().min(1),
+  launchId: LaunchIdSchema,
+  capabilityCallId: CapabilityCallIdSchema,
   artifactId: ArtifactIdSchema,
   kind: z.enum(['report', 'diff', 'file', 'summary']),
   title: z.string().min(1),

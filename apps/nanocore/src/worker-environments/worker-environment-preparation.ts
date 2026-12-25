@@ -26,6 +26,7 @@ import { compareCodeUnits, type Turn } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { HostImageObjectSpec, HostObjectStatus } from '@openkit/worker-protocol';
 import { type ParseError, parse } from 'jsonc-parser';
+import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
@@ -808,6 +809,7 @@ export function createWorkerEnvironmentPreparation(
         const recovered = await recoverWorkerEnvironmentPrepareOffMain(dataRoot, {
           workspaceId,
           caller: context.caller,
+          authentication: auditAuthenticationFromActor(context.actor),
           administrationThreadId: request.administrationThreadId,
           requestId: request.requestId,
           authoredCandidate: inspected.authoredCandidate,
@@ -873,6 +875,7 @@ export function createWorkerEnvironmentPreparation(
       const recovered = await recoverWorkerEnvironmentPrepareOffMain(dataRoot, {
         workspaceId,
         caller: context.caller,
+        authentication: auditAuthenticationFromActor(context.actor),
         administrationThreadId: request.administrationThreadId,
         requestId: request.requestId,
         authoredCandidate: inspected.authoredCandidate,
