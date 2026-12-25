@@ -25,7 +25,7 @@ import {
   fieldColumnName,
   quoteIdent,
 } from '../generative-kernel/native.js';
-import { findChangedExport } from '../generative-kernel/schema.js';
+import { findChangedExports } from '../generative-kernel/schema.js';
 
 import {
   MAX_RESTORE_BYTES,
@@ -228,8 +228,11 @@ export function restoreSnapshot(
       saved.lifecycle !== 'active'
     )
       damaged();
-    if (input.preserveExports && findChangedExport(parseSchema(app), parseSchema(saved))) {
-      throw new StorageOperationRefusalError('forbidden', {
+    if (
+      input.preserveExports &&
+      findChangedExports(parseSchema(app), parseSchema(saved)).length > 0
+    ) {
+      throw new StorageOperationRefusalError('action_export_protected', {
         owner: 'Light Apps',
         check: 'preserve-exports',
         stage: 'execute',

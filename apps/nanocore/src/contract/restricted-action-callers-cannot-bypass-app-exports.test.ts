@@ -153,6 +153,21 @@ async function seedExportedApp(core: Core, workspaceId: string, owner: Person, a
   );
   const rev2 = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
 
+  // Insert one record after pre-export snapshot #1 so refused rollbacks prove data stays unchanged.
+  ok(
+    await core.call(
+      'kernel.records.create',
+      {
+        workspaceId,
+        appId,
+        collection: 'birds',
+        schemaRevision: rev2.schemaRevision,
+        data: { kind: 'osprey', seen: 4 },
+      },
+      owner.session
+    )
+  );
+
   // Rev 2 -> Rev 3: harmless purpose update while keeping `count_birds` (creates same-export snapshot #2).
   ok(
     await core.call(
@@ -242,13 +257,34 @@ async function assertExportProtection(
   expect(directBatch.status, directBatch.raw).toBe(403);
   expect(codeOf(directBatch), directBatch.raw).toBe('action_required');
 
-  const expectExportProtected = (reply: { status: number; raw: string; body: unknown }) => {
+  const expectExportProtected = (
+    reply: { status: number; raw: string; body: unknown },
+    expectedMessage = 'This App exports the Action count_birds, and a rule restricts Actions for you, so you cannot change or remove it. You can make changes that leave this Action as it is. Somebody without that restriction can make this change.'
+  ) => {
     expect(reply.status, reply.raw).toBe(403);
-    expect(codeOf(reply), reply.raw).toBe('forbidden');
-    expect(messageOf(reply), reply.raw).toContain('count_birds');
-    expect(messageOf(reply), reply.raw).toContain('restricts Actions for you');
-    expect(messageOf(reply), reply.raw).toContain('Somebody without that restriction');
+    expect(codeOf(reply), reply.raw).toBe('action_export_protected');
+    expect(messageOf(reply), reply.raw).toBe(expectedMessage);
   };
+
+  // A caller without read authority on the Workspace is refused before the export check and learns no Action name.
+  const outsiderReply = await core.call(
+    'kernel.schema.update',
+    {
+      workspaceId,
+      appId,
+      expectedAppRevision: current.appRevision,
+      expectedSchemaRevision: current.schemaRevision,
+      schema: {
+        ...DEFINITION,
+        collections: current.schema.collections,
+        purpose: 'Outsider attempt.',
+      },
+    },
+    team.outsider.session
+  );
+  expect(outsiderReply.status, outsiderReply.raw).toBe(403);
+  expect(codeOf(outsiderReply), outsiderReply.raw).toBe('workspace_access_denied');
+  expect(messageOf(outsiderReply), outsiderReply.raw).not.toContain('count_birds');
 
   // Dropping the export via kernel.schema.update is refused.
   expectExportProtected(
@@ -324,12 +360,22 @@ async function assertExportProtection(
     )
   );
 
-  // The export remains intact and appRevision did not move.
+  // The export, appRevision, and live record data remain unchanged after all refused attempts.
   const still = ok(
     await core.call('kernel.apps.get', { workspaceId, appId }, unrestricted.session)
   );
   expect(still.appRevision).toBe(current.appRevision);
+  expect(still.schemaRevision).toBe(current.schemaRevision);
   expect(still.schema.exports).toHaveLength(1);
+  const recordsAfterRefusals = ok(
+    await core.call(
+      'kernel.records.list',
+      { workspaceId, appId, collection: 'birds', schemaRevision: still.schemaRevision },
+      unrestricted.session
+    )
+  );
+  expect(recordsAfterRefusals.items).toHaveLength(1);
+  expect(recordsAfterRefusals.items[0]?.data?.kind).toBe('osprey');
 
   // Allowed changes for the restricted member:
   // (1) Add an optional column, another collection, and a NEW export while keeping count_birds unchanged.
@@ -374,6 +420,41 @@ async function assertExportProtection(
     )
   );
   expect(evolvedByRestricted.schema.exports).toHaveLength(2);
+
+  // Dropping multiple exports in one kernel.schema.update names ALL affected Actions in one refusal.
+  expectExportProtected(
+    await core.call(
+      'kernel.schema.update',
+      {
+        workspaceId,
+        appId,
+        expectedAppRevision: evolvedByRestricted.appRevision,
+        expectedSchemaRevision: evolvedByRestricted.schemaRevision,
+        schema: {
+          ...DEFINITION,
+          collections: evolvedByRestricted.schema.collections,
+          purpose: 'Attempt to drop both exports.',
+        },
+      },
+      restricted.session
+    ),
+    'This App exports the Actions count_birds, add_place, and a rule restricts Actions for you, so you cannot change or remove them. You can make changes that leave these Actions as they are. Somebody without that restriction can make this change.'
+  );
+
+  // Rolling back a multi-export App to a snapshot that drops add_place refuses with the fixed storage text.
+  expectExportProtected(
+    await core.call(
+      'kernel.snapshots.rollback',
+      {
+        workspaceId,
+        appId,
+        expectedAppRevision: evolvedByRestricted.appRevision,
+        snapshotId: sameExportSnapshotId,
+      },
+      restricted.session
+    ),
+    'This App exports an Action, and a rule restricts Actions for you, so you cannot change or remove it. You can make changes that leave this Action as it is. Somebody without that restriction can make this change.'
+  );
 
   // (2) Rollback to a snapshot that keeps count_birds intact when the current app has only count_birds.
   // First let the unrestricted owner activate birds-same-export (restoring the 1-export set),

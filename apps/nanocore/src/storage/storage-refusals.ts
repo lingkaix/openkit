@@ -101,6 +101,11 @@ export const APPROVED_STORAGE_REFUSALS = {
   },
 
   // Light Apps
+  action_export_protected: {
+    status: 403,
+    message:
+      'This App exports an Action, and a rule restricts Actions for you, so you cannot change or remove it. You can make changes that leave this Action as it is. Somebody without that restriction can make this change.',
+  },
   validation_failed: { status: 400, message: 'Light App validation failed.' },
   schema_stale: { status: 409, message: 'The Light App schema revision is stale.' },
   limit_exceeded: { status: 400, message: 'Light App limit exceeded.' },

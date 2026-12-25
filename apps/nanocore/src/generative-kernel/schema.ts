@@ -308,13 +308,13 @@ export function assertSafeSchemaEvolution(
 }
 
 /**
- * Returns the first existing exported Action id that is removed or semantically altered between
- * `previous` and `next`, or null when every existing export is preserved unchanged.
+ * Returns every existing exported Action id that is removed or semantically altered between
+ * `previous` and `next`, in existing export order, or an empty list when every export stays unchanged.
  */
-export function findChangedExport(
+export function findChangedExports(
   previous: LightAppAdmittedSchema,
   next: LightAppAdmittedSchema
-): string | null {
+): string[] {
   const nextById = new Map((next.exports ?? []).map((action) => [action.id, action]));
   const signature = (
     schema: LightAppAdmittedSchema,
@@ -332,19 +332,22 @@ export function findChangedExport(
           name: field?.name ?? null,
           type: field?.type ?? null,
           required: field?.required ?? null,
+          unit: field?.unit ?? null,
+          namespace: field?.namespace ?? null,
           options: field?.options ?? null,
         };
       }),
     };
   };
+  const changed: string[] = [];
   for (const prevExport of previous.exports ?? []) {
     const nextExport = nextById.get(prevExport.id);
     if (
       !nextExport ||
       !isDeepStrictEqual(signature(previous, prevExport), signature(next, nextExport))
     ) {
-      return prevExport.id;
+      changed.push(prevExport.id);
     }
   }
-  return null;
+  return changed;
 }

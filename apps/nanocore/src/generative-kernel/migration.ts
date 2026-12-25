@@ -13,7 +13,7 @@ import { type AppMetadataRow, assertWritable, requireCurrentSchema } from './app
 import { selectedSchema } from './definition.js';
 import { KernelCommandError } from './errors.js';
 import { additiveSchemaDdl } from './native.js';
-import { admitLightAppSchema, findChangedExport } from './schema.js';
+import { admitLightAppSchema, findChangedExports } from './schema.js';
 import { publishSnapshot, type SnapshotProof } from './snapshots.js';
 
 /** A-GEN-20: the complete pre-change copy survives even when SQLite must roll back the migration. */
@@ -38,8 +38,8 @@ export function updateSchema(
     'entryId' in input
       ? selectedSchema(dataRoot, input, app.appId, revision, previous)
       : { schema: admitLightAppSchema(input.schema, app.appId, revision, previous), source: null };
-  if (input.preserveExports && findChangedExport(previous, next)) {
-    throw new StorageOperationRefusalError('forbidden', {
+  if (input.preserveExports && findChangedExports(previous, next).length > 0) {
+    throw new StorageOperationRefusalError('action_export_protected', {
       owner: 'Light Apps',
       check: 'preserve-exports',
       stage: 'execute',

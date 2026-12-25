@@ -34,7 +34,7 @@ import {
 
 import { KernelCommandError } from './errors.js';
 import { resolveLightAppMeaning } from './meaning.js';
-import { admitLightAppSchema, findChangedExport } from './schema.js';
+import { admitLightAppSchema, findChangedExports } from './schema.js';
 import { withSnapshot } from './schema-update.js';
 import type { SnapshotProof } from './snapshots.js';
 import { allocateAppId } from './uuid.js';
@@ -204,41 +204,34 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
       allocateAppId(input.workspaceId, input.requestId, operation)
     );
   };
-  const classifyProtectedExportRefusal = (
+  const protectedExportRefusalMessage = (
     error: unknown,
     current: GetLightAppResponse,
     input?: OperationInput<'kernel.schema.update'> | OperationInput<'kernel.schema.activate'>
-  ): unknown => {
-    if (!(error instanceof OperationError) || error.code !== 'forbidden') return error;
+  ): string | null => {
+    if (!(error instanceof OperationError) || error.code !== 'action_export_protected') return null;
     const exports = current.schema?.exports ?? [];
-    if (exports.length === 0) return error;
-    let changedId: string | null = null;
+    if (exports.length === 0) return null;
+    let changedIds: string[] = [];
     if (input && 'schema' in input && current.schema) {
       try {
         const next = admitLightAppSchema(
           input.schema,
           current.appId,
-          current.schemaRevision + 1,
+          current.schema.schemaRevision + 1,
           current.schema
         );
-        changedId = findChangedExport(current.schema, next);
+        changedIds = findChangedExports(current.schema, next);
       } catch {
-        changedId = null;
+        changedIds = [];
       }
+    } else if (exports.length === 1) {
+      changedIds = [exports[0]!.id];
     }
-    const namedAction =
-      changedId ??
-      (exports.length === 1 ? exports[0]!.id : exports.map((action) => action.id).join(', '));
-    const subject =
-      changedId || exports.length === 1
-        ? `This App exports the Action ${namedAction}`
-        : `This App exports the Actions ${namedAction}`;
-    return new OperationError(
-      'forbidden',
-      `${subject}, and a rule restricts Actions for you. Somebody without that restriction can make this change.`,
-      403,
-      { cause: error }
-    );
+    if (changedIds.length === 0) return null;
+    return changedIds.length === 1
+      ? `This App exports the Action ${changedIds[0]}, and a rule restricts Actions for you, so you cannot change or remove it. You can make changes that leave this Action as it is. Somebody without that restriction can make this change.`
+      : `This App exports the Actions ${changedIds.join(', ')}, and a rule restricts Actions for you, so you cannot change or remove them. You can make changes that leave these Actions as they are. Somebody without that restriction can make this change.`;
   };
   const evolve = async (
     input: OperationInput<'kernel.schema.update'> | OperationInput<'kernel.schema.activate'>,
@@ -269,7 +262,11 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
               )
             ).value;
       } catch (error) {
-        throw classifyProtectedExportRefusal(error, current, input);
+        const message = protectedExportRefusalMessage(error, current, input);
+        if (message) {
+          throw new OperationError('action_export_protected', message, 403, { cause: error });
+        }
+        throw error;
       }
     };
     if (
@@ -419,7 +416,11 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
             )
           ).value;
         } catch (error) {
-          throw classifyProtectedExportRefusal(error, current);
+          const message = protectedExportRefusalMessage(error, current);
+          if (message) {
+            throw new OperationError('action_export_protected', message, 403, { cause: error });
+          }
+          throw error;
         }
       };
       if (current.lifecycle !== 'active' || current.appRevision !== input.expectedAppRevision)
