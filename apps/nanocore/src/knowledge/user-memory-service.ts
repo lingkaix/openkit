@@ -2506,7 +2506,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
           const notebook = new KnowledgeNotebook({ repositoryPath: repoPath });
           if (!(await notebook.isUnfinishedStart())) throw new NotebookError('recovery_required');
 
-          // A fresh User scope has no registered Sources yet; refuse dangling source_refs before init.
+          // A fresh User scope has no registered Sources yet; refuse dangling sources before init.
           const scopeSchemaText = createDefaultScopeKnowledgeSchemaText(new Date().toISOString());
           const knowledgeBaseId = await ensureUserConfigKnowledgeBaseIdAsync(
             dataRoot,

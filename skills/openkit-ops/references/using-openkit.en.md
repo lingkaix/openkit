@@ -148,7 +148,7 @@ Identify the workspace and thread context, then search the operation catalog wit
 
 Read current knowledge state before recording a new observation, claim, decision, or proposal. Preserve the source, scope, provenance, and revision information required by the described schema; do not infer missing provenance or present a projection as its durable owner.
 
-Reusable Claims and Observations are ordinary Notebook pages. Use the Notebook editor or `knowledge.notebook.update`, then read the exact published page. A Claim keeps numeric `confidence` from 0 through 1. An actual Observation conflict uses `conflict_status: unresolved` or `resolved` and canonical `subject_refs` for affected current pages; supporting `source_refs` are separate evidence. An exact subject pin applies only to that version. There is no separate claim, observation or conflict ledger operation. Do not use operational WorkObservation or Audit as a replacement Notebook.
+Reusable Claims and Observations are ordinary Notebook pages. Use the Notebook editor or `knowledge.notebook.update`, then read the exact published page. A Claim keeps numeric `x-openkit-confidence` from 0 through 1. An actual Observation conflict uses `x-openkit-conflict-status: unresolved` or `resolved` and canonical `x-openkit-subject-refs` for affected current pages; supporting `sources` are separate evidence. An exact subject pin applies only to that version. There is no separate claim, observation or conflict ledger operation. Do not use operational WorkObservation or Audit as a replacement Notebook.
 
 ## Apply governed changes
 
@@ -162,7 +162,7 @@ Present knowledge proposals and conflicts to the user with their evidence and sc
 
 Read `knowledge.proposal.read` before accepting a saved Proposal. First read its changed paths, then request each path and follow `nextOffset` until it is null. Offsets count Unicode code points. Retain the returned Proposal digest, base and candidate commits for the human decision. Every part must match that tuple; a stale or unavailable preview needs inspection before another decision. Web presents the same complete diff before enabling acceptance.
 
-Read `openkit_status` in each Page's complete candidate Markdown before Review. To activate an already-published draft, select Active in the existing fixed-base Page editor and complete any required Review.
+Read `status` in each Page's complete candidate Markdown before Review: `draft`, `stable` or `deprecated`. To activate an already-published draft, select Stable in the existing fixed-base Page editor and complete any required Review.
 
 A retrieved page is not automatically a sufficient answer. `knowledge.ask` runs the configured Knowledge Manager model with governed retrieval and page reads. It returns scope-qualified citations and uncertainty, with its own Thread, Turn and usage. It reads the Workspace notebook only, and names an existing Server notebook as a source that it did not use. User Memory does not enter shared work. The existing `knowledge.answer` operation uses the same agent path.
 
@@ -402,7 +402,7 @@ Source, Git, evidence and backup bytes remain retained under their existing rule
 
 To retain an exact literal document for later personal Knowledge work, use `memory.source.register` with `kind: document`, a title and the text. The Source belongs to your authenticated User and remains separate from the Memory notebook. Use `memory.source.list` and `memory.source.read` to inspect it. The retained text and digest are immutable; a retry with the same request id returns the same Source, while changed input conflicts. This operation supplies no conversation, URL or file provenance, creates no saved Memory page or candidate, and starts no model or automatic capture.
 
-To cite that Source in an explicitly authored page, put `source:<sourceId>` in its OKF `source_refs` list. You can also use `source:<sourceId>@<contentDigest>` to require the returned exact digest. The returned `contentDigest` includes `sha256:`; the pinned form is `source:ks_<uuid>@sha256:<64-hex-digest>`. Both forms require a currently admitted Source in your own registry; a raw Source id without `source:` is not a citation. These citations do not request generation or a Source-backed Proposal/Review. Retaining a Source does not enable automatic recall or internal semantic maintenance. Inspection of another User's Source collection remains unjoined.
+To cite that Source in an explicitly authored page, add an entry `resource: "source:<sourceId>"` to its OKF `sources` list. You can also use `source:<sourceId>@<contentDigest>` to require the returned exact digest. The returned `contentDigest` includes `sha256:`; the pinned form is `source:ks_<uuid>@sha256:<64-hex-digest>`. Both forms require a currently admitted Source in your own registry; a raw Source id without `source:` is not a citation. These citations do not request generation or a Source-backed Proposal/Review. Retaining a Source does not enable automatic recall or internal semantic maintenance. Inspection of another User's Source collection remains unjoined.
 
 ### External Events Through Scheduled Polls
 
