@@ -201,21 +201,34 @@ test('shared advisory identity requires independent clearance for each released 
 });
 
 test('a #850-class C acceptance refuses a fix, a missing fix fact, or known exploitation', () => {
-  const debian = {
-    purl: 'pkg:deb/debian/synthetic@1.0?arch=amd64&distro=bookworm',
-    location: 'image/linux-amd64',
-  };
-  const accepted = A({
-    class: 'C',
-    knownExploited: false,
-    component: debian,
-  });
-  const found = (overrides = {}) =>
-    F({ class: 'C', knownExploited: false, component: debian, fixAvailable: false, ...overrides });
-  admitted(G([found()], [accepted]), 'unchanged #850 acceptance');
-  refused(G([found({ fixAvailable: true })], [accepted]), 'fix available');
-  refused(G([found({ fixAvailable: undefined })], [accepted]), 'fix fact missing');
-  refused(G([found({ knownExploited: true })], [accepted]), 'known exploited');
+  for (const purl of [
+    'pkg:deb/debian/synthetic@1.0?arch=amd64&distro=bookworm',
+    'pkg:deb/debian/libcurl3t64-gnutls@8.14.1-2%2Bdeb13u7?arch=amd64&distro=trixie&source=curl',
+    'pkg:deb/debian/synthetic@1.0?arch=amd64&distro=debian-13',
+    'pkg:deb/debian/synthetic@1.0',
+  ]) {
+    const debian = {
+      purl,
+      location: 'image/linux-amd64',
+    };
+    const accepted = A({
+      class: 'C',
+      knownExploited: false,
+      component: debian,
+    });
+    const found = (overrides = {}) =>
+      F({
+        class: 'C',
+        knownExploited: false,
+        component: debian,
+        fixAvailable: false,
+        ...overrides,
+      });
+    admitted(G([found()], [accepted]), `unchanged #850 acceptance (${purl})`);
+    refused(G([found({ fixAvailable: true })], [accepted]), `fix available (${purl})`);
+    refused(G([found({ fixAvailable: undefined })], [accepted]), `fix fact missing (${purl})`);
+    refused(G([found({ knownExploited: true })], [accepted]), `known exploited (${purl})`);
+  }
   admitted(
     G(
       [F({ class: 'C', knownExploited: false, fixAvailable: true })],

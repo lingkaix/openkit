@@ -114,7 +114,7 @@ function sameBinding(finding, record) {
   );
 }
 /**
- * #850-class rows are engineer-accepted Debian bookworm C findings that are not known exploited.
+ * #850-class rows are engineer-accepted Debian C findings that are not known exploited.
  * The class is the existing component purl plus class and exploitation fields. No new register field.
  */
 function is850ClassAcceptance(record) {
@@ -124,8 +124,7 @@ function is850ClassAcceptance(record) {
     record.class === 'C' &&
     record.knownExploited === false &&
     typeof purl === 'string' &&
-    purl.startsWith('pkg:deb/debian/') &&
-    (purl.includes('distro=bookworm') || purl.includes('distro=debian-12'))
+    purl.startsWith('pkg:deb/debian/')
   );
 }
 /** A #850-class acceptance ends when a fix is not proven absent or the finding is known exploited. */
