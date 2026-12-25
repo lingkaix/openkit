@@ -392,9 +392,7 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     const reversed = await request('reverse', {
       ...{ proposalId, reviewId: accepted.first.review.reviewId, knowledgePageId: 'fjord' },
       ...{ baseRevision: await notebook.revision(), confirmRemoval: true },
-      expectedContentDigest: contentDigest(
-        accepted.first.application.canonicalPageBytes ?? content
-      ),
+      expectedContentDigest: accepted.first.application.contentDigest,
     });
     await close(threadId);
     expect(refusal(await draft.send())).toEqual(REFUSED);

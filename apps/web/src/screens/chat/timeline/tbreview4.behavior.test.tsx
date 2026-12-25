@@ -37,9 +37,9 @@ const at = '2026-11-08T12:00:00.000Z';
 const endedAt = '2026-11-08T12:31:00.000Z';
 const currentText = 'Currently admitted timeline body';
 const historicalText = 'Inactive historical timeline body';
-const publishedRevision = 'a'.repeat(40);
-const sourceHead = 'b'.repeat(40);
-const otherHead = 'c'.repeat(40);
+const publishedRevision = 'a'.repeat(64);
+const sourceHead = 'b'.repeat(64);
+const otherHead = 'c'.repeat(64);
 
 beforeEach(() => {
   localStorage.clear();

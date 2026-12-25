@@ -210,7 +210,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       (await ops['memory.source.read']({ sourceId: registered.source.id }, bobCtx)).source
     ).toBeNull();
 
-    // 5. Update page with source_refs, inspect history/diff, and restore prior revision.
+    // 5. Update page with sources, inspect history/diff, and restore prior revision.
     const headAfterSource = (await ops['memory.list']({}, aliceCtx)).notebookRevision;
     const styleV2 = makeUserMemoryPage(aliceId, 'Style', 'Prefer active voice and concise notes.', [
       `source:${registered.source.id}@${registered.source.contentDigest}`,

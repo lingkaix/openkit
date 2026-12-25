@@ -1,7 +1,7 @@
 import type { Page, Response } from '@playwright/test';
 
 /** The notebook list read that contains the page bytes just published. */
-export function waitForSupersededNotebookList(page: Page): Promise<Response> {
+export function waitForStableNotebookList(page: Page): Promise<Response> {
   return page.waitForResponse(async (response) => {
     if (
       response.request().method() !== 'POST' ||

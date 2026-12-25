@@ -135,7 +135,7 @@ test('CLI admits one 330-second KM response and keeps ordinary calls at the defa
     threadId: 'th_00000000-0000-7000-8000-000000000001',
     turnId: 'tu_00000000-0000-7000-8000-000000000001',
     outcome: 'no-change',
-    notebookRevision: 'a'.repeat(40),
+    notebookRevision: 'a'.repeat(64),
     summary: 'The overview is current.',
   };
   const server = createServer(async (request, response) => {

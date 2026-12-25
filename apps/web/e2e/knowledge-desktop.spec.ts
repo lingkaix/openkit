@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { waitForSupersededNotebookList } from './_lib/notebook-list.js';
+import { waitForStableNotebookList } from './_lib/notebook-list.js';
 import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
 
 /**
@@ -110,17 +110,17 @@ test('publishes a structured Knowledge page from the desktop sidebar', async ({ 
     .getByRole('option', { name: 'Stable — default retrieval includes it', exact: true })
     .click();
   await page.getByRole('textbox', { name: 'Edit summary', exact: true }).fill(SUMMARY);
-  const superseded = page.waitForResponse(
+  const restored = page.waitForResponse(
     (response) =>
       new URL(response.url()).pathname === '/api/app/operations/knowledge.notebook.update' &&
       response.request().method() === 'POST'
   );
-  const listed = waitForSupersededNotebookList(page);
+  const listed = waitForStableNotebookList(page);
   await page.getByRole('button', { name: 'Apply page edit', exact: true }).click();
-  const supersededResponse = await superseded;
+  const restoredResponse = await restored;
   await listed;
-  expect(supersededResponse.status()).toBe(200);
-  const published = supersededResponse.request().postDataJSON() as {
+  expect(restoredResponse.status()).toBe(200);
+  const published = restoredResponse.request().postDataJSON() as {
     changes?: Array<{ content?: string }>;
     summary?: string;
   };
@@ -155,5 +155,5 @@ test('publishes a structured Knowledge page from the desktop sidebar', async ({ 
   await expect(
     page.getByRole('list', { name: 'Pages' }).getByRole('button', { name: TITLE, exact: true })
   ).toBeVisible();
-  await expect(page.getByText('State: superseded', { exact: true })).toBeVisible();
+  await expect(page.getByText('State: stable', { exact: true })).toBeVisible();
 });

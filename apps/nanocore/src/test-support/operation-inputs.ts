@@ -65,6 +65,7 @@ const TEXT = [
   'text/plain',
   'agents/sample.agent.jsonc',
   '0'.repeat(40),
+  '0'.repeat(64),
   'v1.0.0',
   '1',
   'https://example.invalid/',

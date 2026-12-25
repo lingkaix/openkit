@@ -153,7 +153,7 @@ const GROUPS: Readonly<Record<string, Write>> = {
     const keep = keeper(kept);
     for (const { operation, input, marker } of await writeKnowledge(core, workspaceId, owner))
       keep(operation, marker, input);
-    const { knowledgeBaseId, notebookRevision } = await call(
+    const { knowledgeBaseId, notebookRevision, pages } = await call(
       'knowledge.notebook.list',
       { workspaceId },
       owner.session
@@ -161,7 +161,7 @@ const GROUPS: Readonly<Record<string, Write>> = {
     const scope = { kind: 'workspace', workspaceId } as const;
     const source = formatReferenceUri(
       { scopeId: `page/workspace/${workspaceId}/${knowledgeBaseId}`, objectId: 'launch' },
-      contentDigest(page('Launch', 'Page lapwing', scope))
+      pages.find(({ id }: { id: string }) => id === 'launch').contentDigest
     );
     const text = page('Proposal', 'Page dunlin', scope)
       .replace('sources: []', `sources: ${JSON.stringify([{ resource: source }])}`)
