@@ -48,8 +48,6 @@ export {
   AttemptAbandonmentScopeSchema,
   type RetryInterruptedWorkerCheckpointResponse,
   RetryInterruptedWorkerCheckpointResponseSchema,
-  THREAD_RUNTIME_ACTIVITY_MAX_ENTRIES,
-  THREAD_RUNTIME_ACTIVITY_MAX_TEXT_CHARACTERS,
 } from './models/execution-records.js';
 export {
   GoalActorContextSchema,

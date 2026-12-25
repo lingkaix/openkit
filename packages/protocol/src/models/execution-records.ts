@@ -24,12 +24,6 @@ export type RetryInterruptedWorkerCheckpointResponse = z.infer<
   typeof RetryInterruptedWorkerCheckpointResponseSchema
 >;
 
-/** Maximum outward runtime activity entries projected for one Turn. */
-export const THREAD_RUNTIME_ACTIVITY_MAX_ENTRIES = 50;
-
-/** Maximum outward text characters per activity entry; retained bodies remain complete. */
-export const THREAD_RUNTIME_ACTIVITY_MAX_TEXT_CHARACTERS = 1000;
-
 /** Maximum aggregate item count for the administrator cleanup observation. */
 export const ADMINISTRATOR_CLEANUP_MAX_ENTRIES = 100;
 /** Inclusive UTF-8 byte ceiling for the complete normalized JSON response. */

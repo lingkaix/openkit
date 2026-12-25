@@ -63238,89 +63238,6 @@
                   ],
                   "additionalProperties": false
                 },
-                "reportedActivity": {
-                  "anyOf": [
-                    {
-                      "type": "object",
-                      "properties": {
-                        "reportedBy": {
-                          "type": "string",
-                          "const": "worker"
-                        },
-                        "contentCapture": {
-                          "type": "string",
-                          "enum": [
-                            "off",
-                            "on",
-                            "unknown"
-                          ]
-                        },
-                        "coverage": {
-                          "type": "string",
-                          "enum": [
-                            "partial",
-                            "unavailable"
-                          ]
-                        },
-                        "entries": {
-                          "maxItems": 50,
-                          "type": "array",
-                          "items": {
-                            "type": "object",
-                            "properties": {
-                              "sequence": {
-                                "type": "integer",
-                                "exclusiveMinimum": 0,
-                                "maximum": 9007199254740991
-                              },
-                              "observedAt": {
-                                "type": "string",
-                                "minLength": 1
-                              },
-                              "kind": {
-                                "type": "string",
-                                "enum": [
-                                  "child-started",
-                                  "progress",
-                                  "result",
-                                  "failure"
-                                ]
-                              },
-                              "label": {
-                                "type": "string",
-                                "minLength": 1,
-                                "maxLength": 80
-                              }
-                            },
-                            "required": [
-                              "sequence",
-                              "observedAt",
-                              "kind",
-                              "label"
-                            ],
-                            "additionalProperties": false
-                          }
-                        },
-                        "omittedEntryCount": {
-                          "type": "integer",
-                          "minimum": 0,
-                          "maximum": 9007199254740991
-                        }
-                      },
-                      "required": [
-                        "reportedBy",
-                        "contentCapture",
-                        "coverage",
-                        "entries",
-                        "omittedEntryCount"
-                      ],
-                      "additionalProperties": false
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
                 "usage": {
                   "anyOf": [
                     {
@@ -76956,22 +76873,13 @@
                   "unavailable",
                   "restricted"
                 ]
-              },
-              "runtimeActivity": {
-                "type": "string",
-                "enum": [
-                  "available",
-                  "unavailable",
-                  "restricted"
-                ]
               }
             },
             "required": [
               "turns",
               "participants",
               "artifacts",
-              "taskInputs",
-              "runtimeActivity"
+              "taskInputs"
             ],
             "additionalProperties": false
           },
@@ -77055,18 +76963,6 @@
                   }
                 ]
               },
-              "queuePosition": {
-                "anyOf": [
-                  {
-                    "type": "integer",
-                    "exclusiveMinimum": 0,
-                    "maximum": 9007199254740991
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
               "stepsReportedLive": {
                 "type": [
                   "boolean",
@@ -77079,7 +76975,6 @@
               "status",
               "step",
               "lastEventAt",
-              "queuePosition",
               "stepsReportedLive"
             ],
             "additionalProperties": false
@@ -85689,94 +85584,6 @@
                 "resolution",
                 "ending",
                 "disposition"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "runtimeActivity": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "turnId": {
-                  "type": "string",
-                  "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                },
-                "contentCapture": {
-                  "type": "string",
-                  "enum": [
-                    "off",
-                    "on",
-                    "unknown"
-                  ]
-                },
-                "coverage": {
-                  "type": "string",
-                  "enum": [
-                    "collecting",
-                    "partial",
-                    "unavailable"
-                  ]
-                },
-                "entries": {
-                  "maxItems": 50,
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "sequence": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 9007199254740991
-                      },
-                      "observedAt": {
-                        "type": "string",
-                        "format": "date-time",
-                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                      },
-                      "kind": {
-                        "type": "string",
-                        "enum": [
-                          "child-started",
-                          "progress",
-                          "result",
-                          "failure"
-                        ]
-                      },
-                      "label": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 80
-                      },
-                      "text": {
-                        "type": "string",
-                        "maxLength": 1000
-                      },
-                      "textTruncated": {
-                        "type": "boolean"
-                      }
-                    },
-                    "required": [
-                      "sequence",
-                      "observedAt",
-                      "kind",
-                      "textTruncated"
-                    ],
-                    "additionalProperties": false
-                  }
-                },
-                "omittedEntryCount": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
-                }
-              },
-              "required": [
-                "turnId",
-                "contentCapture",
-                "coverage",
-                "entries",
-                "omittedEntryCount"
               ],
               "additionalProperties": false
             }
@@ -194107,5 +193914,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:8ce14314b8f3637ba1e729ba7f9664bf54298206185f77bc49fbe74dd14b1b90"
+  "x-openkit-source-digest": "sha256:3fa142c93c62b4816e1abbcd950bf0cb6f21ba55e8b48b317b29ff1c2e57c960"
 }

@@ -54,8 +54,6 @@ import {
   StagedWorkspaceReviewReaderSchema,
   StagedWorkspaceReviewSchema,
   SubmitArtifactReviewDecisionRequestSchema,
-  THREAD_RUNTIME_ACTIVITY_MAX_ENTRIES,
-  THREAD_RUNTIME_ACTIVITY_MAX_TEXT_CHARACTERS,
   UpdateAutomationRequestSchema,
   VaultCredentialExposureClassSchema,
   validKnowledgeProposalShape,
@@ -861,8 +859,6 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
       }).id
     ).toBe(presId);
 
-    expect(THREAD_RUNTIME_ACTIVITY_MAX_ENTRIES).toBe(50);
-    expect(THREAD_RUNTIME_ACTIVITY_MAX_TEXT_CHARACTERS).toBe(1000);
     expect(ADMINISTRATOR_CLEANUP_MAX_ENTRIES).toBe(100);
     expect(ADMINISTRATOR_CLEANUP_MAX_BYTES).toBe(262144);
     expect(ADMINISTRATOR_CLEANUP_SOURCES).toHaveLength(7);

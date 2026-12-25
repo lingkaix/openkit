@@ -21,10 +21,6 @@ import {
   WorkspaceIdSchema,
   WorkspaceRecordSchema,
 } from '@openkit/protocol';
-import {
-  THREAD_RUNTIME_ACTIVITY_MAX_ENTRIES,
-  THREAD_RUNTIME_ACTIVITY_MAX_TEXT_CHARACTERS,
-} from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { type HumanAttentionRow, HumanAttentionRowSchema } from './action-center.js';
 import { ApprovalEffectPreviewSchema } from './pending-request.js';
@@ -265,7 +261,6 @@ export const ThreadDashboardResponseSchema = z
         participants: z.literal('current-run'),
         artifacts: z.enum(['referenced-window', 'restricted']),
         taskInputs: z.enum(['available', 'unavailable', 'restricted']),
-        runtimeActivity: z.enum(['available', 'unavailable', 'restricted']),
       })
       .optional(),
     now: z
@@ -281,7 +276,6 @@ export const ThreadDashboardResponseSchema = z
           })
           .nullable(),
         lastEventAt: TimestampSchema.nullable(),
-        queuePosition: z.number().int().positive().nullable(),
         stepsReportedLive: z.boolean().nullable(),
       })
       .optional(),
@@ -352,33 +346,6 @@ export const ThreadDashboardResponseSchema = z
           ending: PendingRequestEndingSchema.nullable(),
           disposition: PendingRequestDispositionSchema.nullable(),
         })
-      )
-      .optional(),
-    /** Lossy outward activity, never retained bodies, execution authority, or proof of completeness. */
-    runtimeActivity: z
-      .array(
-        z
-          .object({
-            turnId: TurnIdSchema,
-            contentCapture: z.enum(['off', 'on', 'unknown']),
-            coverage: z.enum(['collecting', 'partial', 'unavailable']),
-            entries: z
-              .array(
-                z
-                  .object({
-                    sequence: z.number().int().nonnegative(),
-                    observedAt: z.iso.datetime(),
-                    kind: z.enum(['child-started', 'progress', 'result', 'failure']),
-                    label: z.string().min(1).max(80).optional(),
-                    text: z.string().max(THREAD_RUNTIME_ACTIVITY_MAX_TEXT_CHARACTERS).optional(),
-                    textTruncated: z.boolean(),
-                  })
-                  .strict()
-              )
-              .max(THREAD_RUNTIME_ACTIVITY_MAX_ENTRIES),
-            omittedEntryCount: z.number().int().nonnegative(),
-          })
-          .strict()
       )
       .optional(),
   })

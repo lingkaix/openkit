@@ -201,7 +201,6 @@ export function bundle(p = parameters()) {
           participants: 'current-run',
           artifacts: 'referenced-window',
           taskInputs: 'available',
-          runtimeActivity: 'available',
         },
         attention: { items: [], more: false, restricted: false },
       },
