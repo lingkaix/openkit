@@ -1,6 +1,8 @@
 import { posix } from 'node:path';
+import type { NotebookMaskRecord } from '@openkit/app-api-schemas';
 import { compareCodeUnits } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
@@ -16,6 +18,7 @@ import {
 } from '../storage-operations/knowledge.js';
 import { pageBytesContainCredentialPattern } from './credential-review.js';
 import type { NotebookSuppressionRecord } from './knowledge-records.js';
+import { NotebookError } from './notebook.js';
 import {
   extractOkfSourceReferences,
   parseKnowledgePageSourceReference,
@@ -548,4 +551,37 @@ export function assertValidMaskReason(reason: string): string {
     );
   }
   return reason;
+}
+
+/**
+ * Resolves the human actor for an operation already gated by Core's `decision` entry class in
+ * `policy/default-policy.ts`, without duplicating a second local authorization check.
+ */
+export function decidingHumanActor(context: AdmittedOperationContext): {
+  readonly kind: 'user';
+  readonly id: string;
+} {
+  if (context.actorRef.kind === 'user') return context.actorRef;
+  if (context.caller.kind === 'user') return { kind: 'user', id: context.caller.userId };
+  throw new NotebookError('recovery_required');
+}
+
+/** Projects one stored mask suppression row into the administrator-visible API shape. */
+export function projectNotebookMaskRecord(row: NotebookSuppressionRecord): NotebookMaskRecord {
+  if (row.reason === null) {
+    throw new NotebookError('recovery_required');
+  }
+  return {
+    suppressionId: row.suppressionId,
+    knowledgeBaseId: row.knowledgeBaseId,
+    pageId: row.pageId,
+    lastRevision: row.lastRevision,
+    reason: row.reason,
+    actorId: row.actorId,
+    requestId: row.requestId,
+    createdAt: row.createdAt,
+    liftedAt: row.liftedAt,
+    liftedBy: row.liftedBy,
+    liftedRequestId: row.liftedRequestId,
+  };
 }

@@ -59,6 +59,14 @@ import {
   ApplyKnowledgeSchemaResponseSchema,
   PreviewKnowledgeSchemaResponseSchema,
 } from './knowledge-schema.js';
+import {
+  ListNotebookMasksRequestSchema,
+  ListWorkspaceNotebookMasksResponseSchema,
+  MaskNotebookPageRequestSchema,
+  MaskWorkspaceNotebookPageResponseSchema,
+  UnmaskNotebookPagesRequestSchema,
+  UnmaskWorkspaceNotebookPagesResponseSchema,
+} from './knowledge-suppressions.js';
 import type { OperationDefinition } from './operation-contract.js';
 
 /** Credentials already used by the public Workspace, Thread and Turn families. */
@@ -454,5 +462,50 @@ export const KNOWLEDGE_NOTEBOOK_OPERATION_DEFINITIONS = {
     target: { kind: 'workspace' },
     policyOperation: 'knowledge.write',
     mutating: true,
+  },
+  'knowledge.notebook.mask': {
+    stability: 'release-coupled',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    description:
+      'Mask one Workspace Knowledge page for administrators after confirming its references and quoted-text notice.',
+    inputSchema: MaskNotebookPageRequestSchema.extend({ ...workspaceSelector }).strict(),
+    outputSchema: MaskWorkspaceNotebookPageResponseSchema,
+    credentials: publicCredentials,
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'knowledge.mask',
+    mutating: true,
+  },
+  'knowledge.notebook.unmask': {
+    stability: 'release-coupled',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    description:
+      'Lift one or more active Workspace Knowledge masks without rewriting notebook history.',
+    inputSchema: UnmaskNotebookPagesRequestSchema.extend({ ...workspaceSelector }).strict(),
+    outputSchema: UnmaskWorkspaceNotebookPagesResponseSchema,
+    credentials: publicCredentials,
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'knowledge.mask',
+    mutating: true,
+  },
+  'knowledge.notebook.masks': {
+    stability: 'release-coupled',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    description:
+      'List active or lifted Workspace Knowledge masks for administrators without disclosing page text.',
+    inputSchema: ListNotebookMasksRequestSchema.extend({ ...workspaceSelector }).strict(),
+    outputSchema: ListWorkspaceNotebookMasksResponseSchema,
+    credentials: publicCredentials,
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'knowledge.mask',
+    mutating: false,
   },
 } as const satisfies Record<string, OperationDefinition>;

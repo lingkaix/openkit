@@ -155,9 +155,10 @@ it('Knowledge Manager: keeps an edit as a Proposal, and a person puts exactly it
 
   const proposal = ok(await call('knowledge.proposal.read', { proposalId }));
   expect(proposal.paths).toEqual(['harbour.md']);
-  const { baseRevision, candidateRevision, proposalDigest } = proposal;
-  const decision = { proposalId, decision: 'accepted', baseRevision, candidateRevision };
-  ok(await call('knowledge.proposal.decide', { ...decision, proposalDigest }));
+  const { candidateRevision } = proposal;
+  ok(
+    await call('knowledge.proposal.decide', { proposalId, decision: 'accepted', candidateRevision })
+  );
   expect(await read('harbour')).toContain('The harbour opens at six.');
 });
 

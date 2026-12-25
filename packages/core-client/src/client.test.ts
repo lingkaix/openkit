@@ -3217,6 +3217,7 @@ describe('createCoreClient', () => {
               kind: 'workspace',
               workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             },
+            versionNumber: 1,
             baseRevision: notebookBaseRevision,
             candidateRevision: notebookCandidateRevision,
             knowledgePageId: 'lessons/release-review',
@@ -4049,7 +4050,6 @@ describe('createCoreClient', () => {
 
   it('routes remaining App API and feedback methods through sub-clients', async () => {
     const proposalPageDigest = `sha256:${'e'.repeat(64)}`;
-    const proposalDigest = `sha256:${'f'.repeat(64)}`;
     const { client, requests } = createFakeClient({
       'POST /api/app/operations/workspace.dashboard': { body: workspaceDashboard() },
       'POST /api/app/operations/thread.dashboard': { body: threadDashboard() },
@@ -4058,6 +4058,7 @@ describe('createCoreClient', () => {
           review: {
             reviewId: 'kr_00000000-0000-7612-9103-c189935bbc75',
             proposalId: 'kp_demo',
+            versionNumber: 1,
             workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
             decision: 'accepted',
             ownerScope: {
@@ -4067,7 +4068,6 @@ describe('createCoreClient', () => {
             baseRevision: notebookBaseRevision,
             candidateRevision: notebookCandidateRevision,
             actor: { kind: 'user', id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
-            proposalDigest,
             decidedAt: timestamp,
             requestId: '00000000-0000-4000-8000-000000000622',
             knowledgePageId: 'lessons/release-review',
@@ -4131,8 +4131,6 @@ describe('createCoreClient', () => {
         proposalId: 'kp_demo',
         ...{
           requestId: '00000000-0000-4000-8000-000000000622',
-          proposalDigest,
-          baseRevision: notebookBaseRevision,
           candidateRevision: notebookCandidateRevision,
           decision: 'accepted',
         },
@@ -4141,13 +4139,13 @@ describe('createCoreClient', () => {
       review: {
         reviewId: 'kr_00000000-0000-7612-9103-c189935bbc75',
         proposalId: 'kp_demo',
+        versionNumber: 1,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         decision: 'accepted',
         ownerScope: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
         baseRevision: notebookBaseRevision,
         candidateRevision: notebookCandidateRevision,
         actor: { kind: 'user', id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
-        proposalDigest,
         decidedAt: timestamp,
         requestId: '00000000-0000-4000-8000-000000000622',
         knowledgePageId: 'lessons/release-review',
@@ -4224,8 +4222,6 @@ describe('createCoreClient', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       proposalId: 'kp_demo',
       decision: 'accepted',
-      proposalDigest,
-      baseRevision: notebookBaseRevision,
       candidateRevision: notebookCandidateRevision,
     });
     expect(

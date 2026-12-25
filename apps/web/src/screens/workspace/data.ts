@@ -658,15 +658,13 @@ export function useSubmitKnowledgeProposalDecision() {
   const client = useCoreClient();
   return useMutation({
     mutationFn: (input: KnowledgeProposalDecisionInput) => {
-      const { proposalDigest, baseRevision, candidateRevision } = input.source;
-      if (!proposalDigest || !baseRevision || !candidateRevision) {
+      const { candidateRevision } = input.source;
+      if (!candidateRevision) {
         throw new Error('This Knowledge Proposal requires recovery and cannot be decided.');
       }
       return client.operations['knowledge.proposal.decide']({
         workspaceId: input.source.workspaceId,
         proposalId: input.source.knowledgeProposalId,
-        proposalDigest,
-        baseRevision,
         candidateRevision,
         decision: input.decision,
         requestId: createRequestId(),

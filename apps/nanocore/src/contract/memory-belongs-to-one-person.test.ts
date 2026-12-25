@@ -24,7 +24,6 @@ let core: Core;
 beforeEach(async () => {
   core = await runningCore(core);
 });
-let personalId: string;
 /** The Memory of the owner while it still held both pages. */
 let revision: string;
 
@@ -46,7 +45,6 @@ beforeAll(async () => {
     const workspaceId = await personalWorkspace(person);
     await call('thread.create', { workspaceId, name: 'Private Thread' }, person);
   }
-  personalId = await personalWorkspace(team.owner);
   const scope = { kind: 'user', userId: team.owner.userId } as const;
   let baseRevision: string | null = null;
   for (const { id: pageId, text } of [KEPT, FORGOTTEN]) {
@@ -96,22 +94,26 @@ describe('the Memory of one person', () => {
 
   it('is gone from every read after that person confirmed that it is forgotten, also after a crash', async () => {
     // A-POL-59, A-STO-98, A-STO-99
-    const { pages, notebookRevision } = await call('memory.list', {});
-    const { digest } = pages.find(({ id }: { id: string }) => id === 'forgotten');
-    const target = { pageId: 'forgotten', notebookRevision, digest };
-    // The person asks, decides and forgets under one request identity.
-    const requestId = randomUUID();
-    const ask = (operation: string, input: object) =>
-      core.call(operation, { ...input, workspaceId: personalId }, team.owner.session, requestId);
-    const { pendingRequestId, threadId, turnId } = ok(await ask('memory.forget.prepare', target));
-    const forget = () => ask('memory.forget', { threadId, pendingRequestId });
-    expect((await forget()).status).toBe(409);
+    const { notebookRevision: baseRevision } = await call('memory.list', {});
+    const preview = await core.call(
+      'memory.forget',
+      { pageId: 'forgotten', baseRevision },
+      team.owner.session
+    );
+    expect(preview.status).toBe(409);
+    expect(preview.body.code).toBe('cascade_confirmation_required');
     expect(shown(await readMemory(team.owner), FORGOTTEN)).toEqual(
       expect.arrayContaining(MEMORY_READS)
     );
-    const decision = { turnId, approvalRequestId: pendingRequestId, decision: 'granted' };
-    await call('approval.respond', { workspaceId: personalId, threadId, ...decision });
-    ok(await forget());
+    const confirmationDigest = preview.body.details.confirmationDigest as string;
+    ok(
+      await core.call(
+        'memory.forget',
+        { pageId: 'forgotten', baseRevision, confirmationDigest },
+        team.owner.session,
+        randomUUID()
+      )
+    );
 
     for (const crash of [false, true]) {
       if (crash) {

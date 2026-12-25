@@ -11,10 +11,7 @@ import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
 import { createKnowledgeUpkeepOperations } from '../knowledge/knowledge-upkeep.js';
 import { createMemoryMaintenanceOperations } from '../knowledge/memory-maintenance.js';
 import { createServerKnowledgeOperations } from '../knowledge/server-knowledge.js';
-import {
-  checkMemoryForgetCommandIntent,
-  createUserMemoryOperationImplementations,
-} from '../knowledge/user-memory-service.js';
+import { createUserMemoryOperationImplementations } from '../knowledge/user-memory-service.js';
 import {
   createKnowledgeOperationImplementations,
   createKnowledgeReviewAttentionSource,
@@ -64,12 +61,6 @@ export function createKnowledgeModule(
       }),
     },
     routes: (app) => registerKnowledgePackageRoutesOffMain(app, services),
-    commandIntentChecks: {
-      'memory.forget': checkMemoryForgetCommandIntent({
-        dataRoot: services.dataRoot,
-        runtimeConfig: services.runtimeConfig,
-      }),
-    },
     attention: createKnowledgeReviewAttentionSource(services.dataRoot),
     search: searchWorkspaceKnowledge(services.dataRoot),
     start: () => {

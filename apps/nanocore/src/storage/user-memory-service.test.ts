@@ -8,13 +8,11 @@ import type { Actor } from '../auth/identity.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
-  checkMemoryForgetCommandIntent,
   createUserMemoryOperationImplementations,
   draftUserMemoryProposalAsync,
 } from '../knowledge/user-memory-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { createPendingRequestOperationImplementations } from '../pending-request-operations.js';
 import { userNotebookStorageOperations } from '../storage-operations/knowledge.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
@@ -23,13 +21,13 @@ import {
   shutdownAllCoreStorageClients,
 } from './core-write-entry.js';
 import { shutdownFileWorker } from './file-worker-client.js';
-import { userDbPath, userMemoryRoot, workspaceDbPath } from './fs-layout.js';
+import { userDbPath, userMemoryRoot } from './fs-layout.js';
 import {
   addUserDatabase,
   createStorageFixture,
   type StorageFixture,
 } from './test-support/storage-fixture.js';
-import { userTarget, workspaceTarget } from './workspace-target.js';
+import { userTarget } from './workspace-target.js';
 
 // A check of a whole notebook parses every page. It belongs to the file worker, which this mock does not reach.
 vi.mock('../knowledge/notebook-validation.js', async (original) => ({
@@ -246,69 +244,32 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     const afterRestore = await ops['memory.read']({ pageId: 'style' }, aliceCtx);
     expect(afterRestore.page?.content).toContain('Prefer concise notes.');
 
-    // 6. Forget flow: prepare -> approval.respond (granted) -> memory.forget -> suppressed everywhere!
+    // 6. Direct forget flow: first call returns cascade_confirmation_required -> confirmed call forgets and suppresses everywhere!
     const forgetReqId = randomUUID();
     const targetPage = (await ops['memory.read']({ pageId: 'style' }, aliceCtx)).page!;
-    const prepared = await ops['memory.forget.prepare'](
-      {
-        requestId: forgetReqId,
-        workspaceId: fixture.workspaceId,
-        pageId: 'style',
-        notebookRevision: targetPage.notebookRevision,
-        digest: targetPage.digest,
-      },
-      aliceCtx
-    );
-    expect(prepared.pendingRequestId).toBe(forgetReqId);
-    expect(prepared.pageId).toBe('style');
-
-    // Memory forget before approval fails with approval_required.
-    await expect(
-      ops['memory.forget'](
+    let confirmationDigest = '';
+    try {
+      await ops['memory.forget'](
         {
           requestId: forgetReqId,
-          pendingRequestId: prepared.pendingRequestId,
-          workspaceId: fixture.workspaceId,
-          threadId: prepared.threadId,
+          pageId: 'style',
+          baseRevision: targetPage.notebookRevision,
         },
         aliceCtx
-      )
-    ).rejects.toMatchObject({ code: 'approval_required', status: 409 });
-
-    // Approve via real pending-request handler with our `checkMemoryForgetCommandIntent`.
-    const pendingOps = createPendingRequestOperationImplementations({
-      dataRoot,
-      resolveWorkspaceTarget: async (workspaceId) =>
-        workspaceTarget(dataRoot, workspaceId, { access: 'write' }),
-      evaluateActorAuthority: async () => ({
-        isDeploymentAdministrator: false,
-        policyPermits: true,
-        policyVersionId: 'test',
-      }),
-      checkCommandIntent: checkMemoryForgetCommandIntent({ dataRoot, runtimeConfig }),
-      capturedCall: async () => {
-        throw new Error('A person asked for this command, so no Agent has a call to run.');
-      },
-    });
-    await pendingOps['approval.respond'](
-      {
-        requestId: randomUUID(),
-        workspaceId: fixture.workspaceId,
-        threadId: prepared.threadId,
-        turnId: prepared.turnId,
-        approvalRequestId: prepared.pendingRequestId,
-        decision: 'granted',
-      },
-      aliceCtx
-    );
+      );
+      expect.unreachable('Expected cascade_confirmation_required');
+    } catch (error) {
+      expect(error).toMatchObject({ code: 'cascade_confirmation_required', status: 409 });
+      confirmationDigest = (error as OperationError).details?.confirmationDigest as string;
+    }
 
     // Apply memory.forget + verify suppression hides the page from read, list, history, and restore!
     const forgotten = await ops['memory.forget'](
       {
         requestId: forgetReqId,
-        pendingRequestId: prepared.pendingRequestId,
-        workspaceId: fixture.workspaceId,
-        threadId: prepared.threadId,
+        pageId: 'style',
+        baseRevision: targetPage.notebookRevision,
+        confirmationDigest,
       },
       aliceCtx
     );
@@ -319,9 +280,9 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     const forgottenReplay = await ops['memory.forget'](
       {
         requestId: forgetReqId,
-        pendingRequestId: prepared.pendingRequestId,
-        workspaceId: fixture.workspaceId,
-        threadId: prepared.threadId,
+        pageId: 'style',
+        baseRevision: targetPage.notebookRevision,
+        confirmationDigest,
       },
       aliceCtx
     );
@@ -706,8 +667,6 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       proposalId,
       requestId: randomUUID(),
       decision: 'accepted' as const,
-      proposalDigest: preview.proposalDigest,
-      baseRevision: preview.baseRevision,
       candidateRevision: preview.candidateRevision,
     };
     const accepted = await ops['memory.proposal.decide'](decideInput, aliceCtx);
@@ -809,8 +768,6 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       proposalId,
       requestId: randomUUID(),
       decision: 'accepted' as const,
-      proposalDigest: preview.proposalDigest,
-      baseRevision: preview.baseRevision,
       candidateRevision: preview.candidateRevision,
     };
     const accepted = await ops['memory.proposal.decide'](acceptInput, aliceCtx);
@@ -832,7 +789,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
         { proposalId, offset: 0 },
         aliceCtx
       );
-      expect(readBack.proposalDigest).toBe(preview.proposalDigest);
+      expect(readBack.candidateRevision).toBe(preview.candidateRevision);
 
       // 3. Accepting the exact same version again returns the exact same published revision once.
       expect(await currentOps['memory.proposal.decide'](acceptInput, aliceCtx)).toEqual(accepted);
@@ -904,66 +861,6 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       runtimeConfig: createRuntimeConfigManager({ dataRoot }),
     });
     await assertTruthAfterLaggingRef(reopenedOps);
-  });
-
-  it('refuses a retained forget intent that still holds the page text', async () => {
-    const aliceId = allocateEntityId('usr');
-    const fixture = createStorageFixture([aliceId]);
-    fixtures.push(fixture);
-    addUserDatabase(fixture, aliceId);
-    const { dataRoot } = fixture;
-    const runtimeConfig = createRuntimeConfigManager({ dataRoot });
-    const ops = createUserMemoryOperationImplementations({ dataRoot, runtimeConfig });
-    const aliceCtx = makeUserContext(aliceId);
-    const created = await ops['memory.create'](
-      {
-        requestId: randomUUID(),
-        baseRevision: null,
-        pageId: 'style',
-        content: makeUserMemoryPage(aliceId, 'Style', 'Prefer concise notes.'),
-        summary: 'Remember the style',
-      },
-      aliceCtx
-    );
-    const page = (await ops['memory.read']({ pageId: 'style' }, aliceCtx)).page!;
-    const requestId = randomUUID();
-    const prepared = await ops['memory.forget.prepare'](
-      {
-        requestId,
-        workspaceId: fixture.workspaceId,
-        pageId: 'style',
-        notebookRevision: page.notebookRevision,
-        digest: page.digest,
-      },
-      aliceCtx
-    );
-    const db = new Database(workspaceDbPath(dataRoot, fixture.workspaceId));
-    try {
-      const row = db
-        .prepare('SELECT governed_intent_json FROM pending_requests WHERE request_id = ?')
-        .get(prepared.pendingRequestId) as { governed_intent_json: string };
-      const intent = JSON.parse(row.governed_intent_json) as Record<string, unknown>;
-      intent.content = page.content;
-      db.prepare('UPDATE pending_requests SET governed_intent_json = ? WHERE request_id = ?').run(
-        JSON.stringify(intent),
-        prepared.pendingRequestId
-      );
-    } finally {
-      db.close();
-    }
-    await expect(
-      ops['memory.forget.prepare'](
-        {
-          requestId,
-          workspaceId: fixture.workspaceId,
-          pageId: 'style',
-          notebookRevision: page.notebookRevision,
-          digest: page.digest,
-        },
-        aliceCtx
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    expect(created.changedPageIds).toEqual(['style']);
   });
 
   it('attributes token-authored memory.create pages, commits, and audits to the process actor and refuses verified human entries (A-KNW-6)', async () => {

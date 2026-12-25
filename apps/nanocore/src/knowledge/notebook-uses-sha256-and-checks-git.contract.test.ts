@@ -193,8 +193,6 @@ it('new notebooks use SHA-256 with schema in the Git tree, return 64-hex IDs, an
       'knowledge.server.proposal.decide',
       {
         proposalId: srvMaintained.proposalId,
-        proposalDigest: srvProposal.proposalDigest,
-        baseRevision: srvProposal.baseRevision,
         candidateRevision: srvProposal.candidateRevision,
         decision: 'accepted',
       },
@@ -219,9 +217,7 @@ it('new notebooks use SHA-256 with schema in the Git tree, return 64-hex IDs, an
       'knowledge.server.proposal.decide',
       {
         proposalId: `kp_${'1'.repeat(64)}`,
-        proposalDigest: `sha256:${'2'.repeat(64)}`,
-        baseRevision: OLD_SHA1,
-        candidateRevision: 'b'.repeat(64),
+        candidateRevision: OLD_SHA1,
         decision: 'rejected',
       },
       team.administrator

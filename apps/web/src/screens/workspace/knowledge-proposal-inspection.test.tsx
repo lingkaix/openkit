@@ -14,7 +14,7 @@ const source = {
   type: 'knowledge' as const,
   workspaceId,
   knowledgeProposalId: 'release',
-  proposalDigest: `sha256:${'a'.repeat(64)}`,
+  versionNumber: 1,
   baseRevision: '1'.repeat(64),
   candidateRevision: '2'.repeat(64),
   status: 'pending',
@@ -70,10 +70,11 @@ function renderProposal() {
           inventories++;
           return Response.json({ items: [{ ...row, source: current }] });
         case operationHttpPath('knowledge.proposal.read'): {
-          const { proposalDigest, baseRevision, candidateRevision } = current;
+          const { versionNumber, baseRevision, candidateRevision } = current;
           const inventory = {
             proposalId: 'release',
-            proposalDigest,
+            versionNumber,
+            kind: 'edit' as const,
             baseRevision,
             candidateRevision,
             paths: ['one.md', 'two.md'],
@@ -95,12 +96,14 @@ function renderProposal() {
           return Response.json({
             review: {
               ...input,
+              versionNumber: current.versionNumber,
+              baseRevision: current.baseRevision,
               requestId,
               reviewId: allocateEntityId('kr'),
               ownerScope: { kind: 'workspace', workspaceId },
               actor: { kind: 'user', id: allocateEntityId('usr') },
               changedPageIds: ['one', 'two'],
-              contentDigest: current.proposalDigest,
+              contentDigest: `sha256:${'a'.repeat(64)}`,
               targetAbsentAtDecision: null,
               decidedAt: '2026-12-19T01:00:00.000Z',
             },
@@ -173,8 +176,6 @@ it('requires every part and page, then checks current state after an uncertain a
     {
       workspaceId,
       proposalId: 'release',
-      proposalDigest: source.proposalDigest,
-      baseRevision: source.baseRevision,
       candidateRevision: source.candidateRevision,
       decision: 'accepted',
       requestId: expect.any(String),
@@ -185,7 +186,7 @@ it('requires every part and page, then checks current state after an uncertain a
 it.each([
   { baseRevision: '3'.repeat(64) },
   { candidateRevision: '4'.repeat(64) },
-  { proposalDigest: `sha256:${'b'.repeat(64)}` },
+  { versionNumber: 2 },
 ])('clears inspection and hides old bytes after an identity change to %o', async (change) => {
   const { user, writes, replace } = renderProposal();
   await inspect(user);
@@ -208,8 +209,6 @@ it.each([
     {
       workspaceId,
       proposalId: 'release',
-      proposalDigest: source.proposalDigest,
-      baseRevision: source.baseRevision,
       candidateRevision: source.candidateRevision,
       decision,
       requestId: expect.any(String),

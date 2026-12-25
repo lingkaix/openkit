@@ -216,7 +216,6 @@ const canonicalKnowledgePageBytes = [
 const knowledgeContentDigest = `sha256:${createHash('sha256')
   .update(canonicalKnowledgePageBytes)
   .digest('hex')}`;
-const knowledgeProposalDigest = `sha256:${'2'.repeat(64)}`;
 const knowledgeBaseRevision = 'a'.repeat(64);
 const knowledgeCandidateRevision = 'b'.repeat(64);
 const knowledgeProposalDraftRequest = {
@@ -1231,6 +1230,7 @@ describe('app api schemas', () => {
           kind: 'workspace' as const,
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         },
+        versionNumber: 1,
         baseRevision: request.baseRevision,
         candidateRevision: knowledgeCandidateRevision,
         knowledgePageId: request.knowledgePageId,
@@ -5011,7 +5011,7 @@ describe('app api schemas', () => {
           type: 'knowledge',
           knowledgeProposalId: 'knowledge_proposal_demo',
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          proposalDigest: knowledgeProposalDigest,
+          versionNumber: 1,
           baseRevision: knowledgeBaseRevision,
           candidateRevision: knowledgeCandidateRevision,
           status: 'pending',
@@ -5166,8 +5166,6 @@ describe('app api schemas', () => {
         SubmitKnowledgeProposalDecisionRequestSchema.parse({
           requestId: requestIds[decision],
           decision,
-          proposalDigest: knowledgeProposalDigest,
-          baseRevision: knowledgeBaseRevision,
           candidateRevision: knowledgeCandidateRevision,
         }).decision
       ).toBe(decision);
@@ -5177,6 +5175,7 @@ describe('app api schemas', () => {
       review: {
         reviewId: 'kr_00000000-0000-7612-9103-c189935bbc75',
         proposalId: 'kp_demo',
+        versionNumber: 1,
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         ownerScope: {
           kind: 'workspace' as const,
@@ -5187,7 +5186,6 @@ describe('app api schemas', () => {
         requestId: requestIds.accepted,
         decision: 'accepted' as const,
         actor: { kind: 'user' as const, id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
-        proposalDigest: knowledgeProposalDigest,
         knowledgePageId,
         contentDigest: knowledgeContentDigest,
         targetAbsentAtDecision: true as const,
@@ -5241,8 +5239,6 @@ describe('app api schemas', () => {
   ])('rejects removed knowledge proposal request %s', (_name, request) => {
     expect(
       SubmitKnowledgeProposalDecisionRequestSchema.safeParse({
-        proposalDigest: knowledgeProposalDigest,
-        baseRevision: knowledgeBaseRevision,
         candidateRevision: knowledgeCandidateRevision,
         ...request,
       }).success

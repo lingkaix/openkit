@@ -359,8 +359,6 @@ describe('storage that is lost or unreadable', () => {
           'knowledge.server.proposal.decide',
           {
             proposalId: maintained.proposalId,
-            proposalDigest: proposal.proposalDigest,
-            baseRevision: proposal.baseRevision,
             candidateRevision: proposal.candidateRevision,
             decision: 'accepted',
           },

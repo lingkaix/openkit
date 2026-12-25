@@ -17,7 +17,7 @@ import { KnowledgeSchemaReviewReportSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { AdmittedOperationContext, OperationImplementations } from '../operation-contract.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerReadVerifiedText, fileWorkerSyncTree } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
@@ -491,12 +491,6 @@ export function createKnowledgeUpkeepOperations({
     'knowledge.schema.apply': async (request, context) => {
       const { workspaceId, requestId, baseRevision, schemaText, reviewedReport } = request;
       const { actorRef: actor, caller, signal } = context;
-      if (actor.kind !== 'user')
-        throw new OperationError(
-          WORKSPACE_ACCESS_DENIED.code,
-          'Only a person can apply a Knowledge schema. An Agent can preview it.',
-          WORKSPACE_ACCESS_DENIED.status
-        );
       const asker = askerOf(workspaceId, context);
       const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
       const contentRoot = join(workspaceRoot, 'knowledge', 'content');

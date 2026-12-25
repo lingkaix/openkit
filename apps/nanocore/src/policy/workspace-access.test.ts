@@ -28,6 +28,7 @@ const EXPECTED_PRODUCT_OPERATION_ACCESS_RIGHTS = {
   'audit.read': 'ar:audit-read',
   'deployment.recover': 'ar:deployment-recover',
   'invitation.respond': 'ar:invitation-respond',
+  'knowledge.mask': 'ar:knowledge-mask',
   'knowledge.propose': 'ar:knowledge-propose',
   'knowledge.read': 'ar:knowledge-read',
   'knowledge.write': 'ar:knowledge-write',
@@ -79,6 +80,7 @@ describe('Workspace current-fact Policy projection', () => {
           'deployment.recover',
           'invitation.respond',
           'administration.configuration.apply',
+          'knowledge.mask',
           'vault.admin',
           'vault.delegate-refresh',
           'vault.withdraw',
@@ -101,6 +103,7 @@ describe('Workspace current-fact Policy projection', () => {
     'deployment.recover',
     'invitation.respond',
     'administration.configuration.apply',
+    'knowledge.mask',
     'vault.admin',
     'vault.delegate-refresh',
     'vault.withdraw',
@@ -591,6 +594,7 @@ function registerServerAccessTests() {
     it.each([
       { family: 'administration', operation: 'api.call', right: 'ar:core-api-call' },
       { family: 'mcp', operation: 'api.call', right: 'ar:core-api-call' },
+      { family: 'knowledge', operation: 'knowledge.mask', right: 'ar:knowledge-mask' },
       { family: 'knowledge', operation: 'knowledge.read', right: 'ar:knowledge-read' },
       { family: 'knowledge', operation: 'knowledge.write', right: 'ar:knowledge-write' },
     ] as const)(

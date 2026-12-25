@@ -314,10 +314,10 @@ describe('a backup of the whole deployment', () => {
       const server = async (operation: string, given: Readonly<Record<string, unknown>>) =>
         ok(await core.call(`knowledge.server.${operation}`, given, reader));
       const { proposalId } = await server('maintain', { instruction: `Add ${marker}.` });
-      const { baseRevision, candidateRevision, proposalDigest } = await server('proposal.read', {
+      const { candidateRevision } = await server('proposal.read', {
         proposalId,
       });
-      const proposal = { proposalId, proposalDigest, baseRevision, candidateRevision };
+      const proposal = { proposalId, candidateRevision };
       await server('proposal.decide', { ...proposal, decision: 'accepted' });
       const input = { workspaceId: place, query: marker, sourceScope: 'server' };
       accepted.push({ operation: 'knowledge.retrieval', input, reader, marker });
@@ -485,8 +485,6 @@ describe('a backup of the whole deployment', () => {
     ok(
       await call(core, 'knowledge.server.proposal.decide', {
         proposalId: maintained.proposalId,
-        proposalDigest: proposal.proposalDigest,
-        baseRevision: proposal.baseRevision,
         candidateRevision: proposal.candidateRevision,
         decision: 'accepted',
       })

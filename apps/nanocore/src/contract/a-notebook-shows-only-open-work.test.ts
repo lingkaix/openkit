@@ -398,10 +398,10 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
       ...{ contentDigest: contentDigest(content), sourceReferences: [source] },
       ...{ rationale: 'Why fjord', confidence: 0.9 },
     });
-    const { proposalId, proposalDigest, candidateRevision } = ok(
+    const { proposalId, candidateRevision } = ok(
       await notebook.call('knowledge.proposal.read', { proposalId: draft.first.proposal.id })
     );
-    const read = { proposalId, proposalDigest, baseRevision, candidateRevision };
+    const read = { proposalId, candidateRevision };
     const deferred = await request('decide', { ...read, decision: 'deferred' });
     const accepted = await request('decide', { ...read, decision: 'accepted' });
     const reversed = await request('reverse', {

@@ -979,9 +979,7 @@ test('one catalog covers the checked App API and public Core projection', async 
   const proposalDecisionInput = {
     workspaceId: 'ws_00000000-0000-7588-a4ef-fda698630734',
     proposalId: 'proposal_1',
-    baseRevision: '1'.repeat(64),
     candidateRevision: '2'.repeat(64),
-    proposalDigest: `sha256:${'b'.repeat(64)}`,
     requestId: '00000000-0000-4000-8000-000000000001',
     decision: 'accepted',
   };
@@ -1049,9 +1047,13 @@ test('one catalog covers the checked App API and public Core projection', async 
       'diagnostics.app',
       'diagnostics.setup',
       'knowledge.server.maintain',
+      'knowledge.server.mask',
+      'knowledge.server.masks',
       'knowledge.server.proposal.decide',
       'knowledge.server.proposal.read',
+      'knowledge.server.restore',
       'knowledge.server.tell',
+      'knowledge.server.unmask',
       'local-ai.disable',
       'local-ai.enable',
       'local-ai.status',

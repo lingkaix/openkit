@@ -200,6 +200,10 @@ export const KnowledgeManagerPrepareContextResponseSchema = z
 export const KnowledgeManagerDraftProposalRequestSchema = z
   .object({
     requestId: RequestIdSchema,
+    proposalId: z
+      .string()
+      .regex(/^kp_[a-f0-9]{64}$/)
+      .optional(),
     baseRevision: KnowledgeNotebookRevisionSchema,
     knowledgePageId: KnowledgeProposalPageIdSchema,
     canonicalPageBytes: KnowledgeProposalSafeTextSchema,

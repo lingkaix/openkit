@@ -69,14 +69,15 @@ it.each([
       type: 'knowledge' as const,
       workspaceId,
       knowledgeProposalId: 'kp_00000000-0000-7000-8000-000000000001',
-      proposalDigest: `sha256:${'a'.repeat(64)}`,
+      versionNumber: 1,
       baseRevision: 'saved-base',
       candidateRevision: 'saved-candidate',
       status: 'pending' as const,
     };
     const identity = {
       proposalId: source.knowledgeProposalId,
-      proposalDigest: source.proposalDigest,
+      versionNumber: source.versionNumber,
+      kind: 'edit' as const,
       baseRevision: source.baseRevision,
       candidateRevision: source.candidateRevision,
       paths: ['notes.md'],

@@ -391,8 +391,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         proposalId: draft.proposal.id,
         requestId: randomUUID(),
         decision: 'deferred',
-        proposalDigest: preview.proposalDigest,
-        baseRevision: preview.baseRevision,
         candidateRevision: preview.candidateRevision,
       },
       ownerCtx
@@ -406,8 +404,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         proposalId: draft.proposal.id,
         requestId: randomUUID(),
         decision: 'accepted',
-        proposalDigest: preview.proposalDigest,
-        baseRevision: preview.baseRevision,
         candidateRevision: preview.candidateRevision,
       },
       ownerCtx
@@ -514,8 +510,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         proposalId: draft1.proposal.id,
         requestId: randomUUID(),
         decision: 'accepted',
-        proposalDigest: preview1.proposalDigest,
-        baseRevision: preview1.baseRevision,
         candidateRevision: preview1.candidateRevision,
       },
       ctx
@@ -598,8 +592,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         proposalId: draft2.proposal.id,
         requestId: randomUUID(),
         decision: 'accepted',
-        proposalDigest: preview2.proposalDigest,
-        baseRevision: preview2.baseRevision,
         candidateRevision: preview2.candidateRevision,
       },
       ctx
@@ -764,8 +756,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       proposalId: drafted.proposal.id,
       requestId: decideReqId,
       decision: 'accepted' as const,
-      proposalDigest: preview.proposalDigest,
-      baseRevision: preview.baseRevision,
       candidateRevision: preview.candidateRevision,
     };
     const decided = await ops['knowledge.proposal.decide'](decideInput, ctx);
@@ -1089,8 +1079,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         proposalId: ownerDraft.proposal.id,
         requestId: sharedDecisionReqId,
         decision: 'accepted',
-        proposalDigest: preview.proposalDigest,
-        baseRevision: preview.baseRevision,
         candidateRevision: preview.candidateRevision,
       },
       ownerCtx
@@ -1354,8 +1342,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         proposalId: healthyDraft.proposal.id,
         requestId: randomUUID(),
         decision: 'deferred',
-        proposalDigest: healthyPreview.proposalDigest,
-        baseRevision: healthyPreview.baseRevision,
         candidateRevision: healthyPreview.candidateRevision,
       },
       ctx
@@ -1418,8 +1404,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         proposalId: healthyDraft.proposal.id,
         requestId: randomUUID(),
         decision: 'accepted',
-        proposalDigest: healthyPreview.proposalDigest,
-        baseRevision: healthyPreview.baseRevision,
         candidateRevision: healthyPreview.candidateRevision,
       },
       ctx
@@ -2086,8 +2070,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       proposalId: proposal.id,
       requestId: randomUUID(),
       decision: 'accepted' as const,
-      proposalDigest: read.proposalDigest,
-      baseRevision: read.baseRevision,
       candidateRevision: read.candidateRevision,
     };
     const accepted = await ops['knowledge.proposal.decide'](accept, ctx);
@@ -2209,8 +2191,6 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       proposalId: draft.proposal.id,
       requestId: decideReq,
       decision: 'accepted' as const,
-      proposalDigest: preview.proposalDigest,
-      baseRevision: preview.baseRevision,
       candidateRevision: preview.candidateRevision,
     };
     const decided = await ops['knowledge.proposal.decide'](decideInput, ctx);

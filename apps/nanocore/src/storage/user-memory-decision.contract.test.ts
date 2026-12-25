@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { KNOWLEDGE_NOTEBOOK_COMMIT_SCHEMA_VERSION } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { knowledgeProposalId, proposalVersionDigest } from '../knowledge/knowledge-records.js';
+import { knowledgeProposalId } from '../knowledge/knowledge-records.js';
 import {
   type Core,
   disposeCores,
@@ -57,7 +57,6 @@ function seedPersistedUserProposal(input: {
   readonly rationale: string;
 }): {
   readonly proposalId: string;
-  readonly proposalDigest: string;
   readonly baseRevision: string;
   readonly candidateRevision: string;
 } {
@@ -116,12 +115,6 @@ function seedPersistedUserProposal(input: {
     ]);
 
     const createdAt = '2026-12-22T12:00:00.000Z';
-    const proposalDigest = proposalVersionDigest({
-      proposalId,
-      versionNumber: 1,
-      baseRevision,
-      proposedRevision: candidateRevision,
-    });
     db.prepare(
       `INSERT INTO notebook_proposals
          (proposal_id, version_number, knowledge_base_id, actor_json, request_id,
@@ -152,7 +145,7 @@ function seedPersistedUserProposal(input: {
       createdAt
     );
 
-    return { proposalId, proposalDigest, baseRevision, candidateRevision };
+    return { proposalId, baseRevision, candidateRevision };
   } finally {
     db.close();
   }
@@ -183,7 +176,6 @@ describe('User Memory decisions over public HTTP operations and persisted record
     rationale: string
   ): Promise<{
     readonly proposalId: string;
-    readonly proposalDigest: string;
     readonly baseRevision: string;
     readonly candidateRevision: string;
   }> {
@@ -214,7 +206,6 @@ describe('User Memory decisions over public HTTP operations and persisted record
   function decideBodyOf(
     proposal: Readonly<{
       proposalId: string;
-      proposalDigest: string;
       baseRevision: string;
       candidateRevision: string;
     }>,
@@ -224,8 +215,6 @@ describe('User Memory decisions over public HTTP operations and persisted record
       proposalId: proposal.proposalId,
       requestId,
       decision: 'accepted' as const,
-      proposalDigest: proposal.proposalDigest,
-      baseRevision: proposal.baseRevision,
       candidateRevision: proposal.candidateRevision,
     };
   }

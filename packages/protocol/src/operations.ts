@@ -13,6 +13,7 @@ export type OperationPolicy =
   | 'artifact.read'
   | 'artifact.write'
   | 'audit.read'
+  | 'knowledge.mask'
   | 'knowledge.propose'
   | 'knowledge.read'
   | 'knowledge.write'
@@ -2637,6 +2638,51 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'knowledge',
     },
   },
+  'knowledge.notebook.mask': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'knowledge.mask',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'knowledge',
+      group: 'knowledge',
+    },
+  },
+  'knowledge.notebook.unmask': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'knowledge.mask',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'knowledge',
+      group: 'knowledge',
+    },
+  },
+  'knowledge.notebook.masks': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
+    policyOperation: 'knowledge.mask',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'knowledge',
+      group: 'knowledge',
+    },
+  },
   'knowledge.package.export': {
     binding: 'streaming',
     scope: {
@@ -2878,20 +2924,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'memory.notebook.restore': {
-    binding: 'json',
-    scope: {
-      kind: 'user',
-    },
-    mutating: true,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'memory',
-      group: 'memory',
-    },
-  },
-  'memory.forget.prepare': {
     binding: 'json',
     scope: {
       kind: 'user',
@@ -4570,6 +4602,58 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'review.apply',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'knowledge',
+    },
+  },
+  'knowledge.server.mask': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: true,
+    policyOperation: 'knowledge.mask',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'knowledge',
+    },
+  },
+  'knowledge.server.unmask': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: true,
+    policyOperation: 'knowledge.mask',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'knowledge',
+    },
+  },
+  'knowledge.server.masks': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'knowledge.mask',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'knowledge',
+    },
+  },
+  'knowledge.server.restore': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: true,
+    policyOperation: 'knowledge.write',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',

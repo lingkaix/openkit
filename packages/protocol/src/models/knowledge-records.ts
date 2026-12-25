@@ -315,6 +315,7 @@ export function validKnowledgeProposalShape(value: {
 export const KnowledgeManagerDraftedProposalSchema = z
   .object({
     id: z.string().min(1),
+    versionNumber: z.number().int().min(1),
     workspaceId: WorkspaceIdSchema,
     operation: z.literal('notebook-change'),
     ownerScope: KnowledgeOwnerScopeSchema,
@@ -344,6 +345,7 @@ export const KnowledgeProposalDecisionSchema = z.enum(['accepted', 'rejected', '
 export const KnowledgeProposalReviewSchema = z
   .object({
     proposalId: z.string().min(1),
+    versionNumber: z.number().int().min(1),
     workspaceId: WorkspaceIdSchema,
     ownerScope: KnowledgeOwnerScopeSchema,
     baseRevision: KnowledgeNotebookRevisionSchema,
@@ -352,9 +354,8 @@ export const KnowledgeProposalReviewSchema = z
     requestId: RequestIdSchema,
     decision: KnowledgeProposalDecisionSchema,
     actor: ActorRefSchema,
-    proposalDigest: KnowledgeProposalContentDigestSchema,
     knowledgePageId: KnowledgeProposalPageIdSchema.optional(),
-    changedPageIds: z.array(z.string().min(1)).max(256).optional(),
+    changedPageIds: z.array(z.string().min(1)).min(1).max(256).optional(),
     contentDigest: KnowledgeProposalContentDigestSchema,
     targetAbsentAtDecision: z.boolean().nullable(),
     decidedAt: TimestampSchema,

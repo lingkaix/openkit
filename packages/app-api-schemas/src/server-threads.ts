@@ -15,11 +15,20 @@ import {
 import { z } from 'zod';
 
 import { KnowledgeMaintainRequestSchema, KnowledgeTellRequestSchema } from './knowledge-agent.js';
-
+import { RestoreKnowledgeNotebookRequestSchema } from './knowledge-notebook-history.js';
 import {
   ReadKnowledgeProposalRequestSchema,
   ReadKnowledgeProposalResponseSchema,
 } from './knowledge-proposal-preview.js';
+import {
+  ListNotebookMasksRequestSchema,
+  ListServerNotebookMasksResponseSchema,
+  MaskNotebookPageRequestSchema,
+  MaskServerNotebookPageResponseSchema,
+  RestoreServerKnowledgeNotebookResponseSchema,
+  UnmaskNotebookPagesRequestSchema,
+  UnmaskServerNotebookPagesResponseSchema,
+} from './knowledge-suppressions.js';
 import { ProductThreadSchema } from './thread-projection.js';
 
 /** Server ownership comes from current administration admission, never a Workspace selector. */
@@ -79,8 +88,6 @@ export const DecideServerKnowledgeProposalRequestSchema = z
   .object({
     proposalId: z.string().regex(/^kp_[a-f0-9]{64}$/),
     requestId: RequestIdSchema,
-    proposalDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    baseRevision: KnowledgeNotebookRevisionSchema,
     candidateRevision: KnowledgeNotebookRevisionSchema,
     decision: z.enum(['accepted', 'rejected', 'deferred']),
   })
@@ -167,6 +174,46 @@ export const SERVER_THREAD_OPERATION_DEFINITIONS = {
     inputSchema: DecideServerKnowledgeProposalRequestSchema,
     outputSchema: DecideServerKnowledgeProposalResponseSchema,
     policyOperation: 'review.apply',
+    mutating: true,
+  },
+  'knowledge.server.mask': {
+    stability: 'release-coupled',
+    ...common,
+    description:
+      'Mask one Server Knowledge page for administrators after confirming its references and quoted-text notice.',
+    inputSchema: MaskNotebookPageRequestSchema,
+    outputSchema: MaskServerNotebookPageResponseSchema,
+    policyOperation: 'knowledge.mask',
+    mutating: true,
+  },
+  'knowledge.server.unmask': {
+    stability: 'release-coupled',
+    ...common,
+    description:
+      'Lift one or more active Server Knowledge masks without rewriting notebook history.',
+    inputSchema: UnmaskNotebookPagesRequestSchema,
+    outputSchema: UnmaskServerNotebookPagesResponseSchema,
+    policyOperation: 'knowledge.mask',
+    mutating: true,
+  },
+  'knowledge.server.masks': {
+    stability: 'release-coupled',
+    ...common,
+    description:
+      'List active or lifted Server Knowledge masks for administrators without disclosing page text.',
+    inputSchema: ListNotebookMasksRequestSchema,
+    outputSchema: ListServerNotebookMasksResponseSchema,
+    policyOperation: 'knowledge.mask',
+    mutating: false,
+  },
+  'knowledge.server.restore': {
+    stability: 'release-coupled',
+    ...common,
+    description:
+      'Restore selected historical Server Knowledge pages through a new fixed-base publication.',
+    inputSchema: RestoreKnowledgeNotebookRequestSchema,
+    outputSchema: RestoreServerKnowledgeNotebookResponseSchema,
+    policyOperation: 'knowledge.write',
     mutating: true,
   },
 } as const;

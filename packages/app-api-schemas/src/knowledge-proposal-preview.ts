@@ -20,25 +20,40 @@ export const ReadKnowledgeProposalRequestSchema = z
   .strict()
   .refine(({ path, offset }) => path !== undefined || offset === 0, 'An offset requires a path.');
 
-/** Every inventory and chunk repeats the immutable tuple required by human Review. */
+/** Previous version coordinates shown alongside a revised Proposal (`A -> B` comparison). */
+export const PreviousKnowledgeProposalVersionSchema = z
+  .object({
+    versionNumber: z.number().int().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema,
+    candidateRevision: KnowledgeNotebookRevisionSchema,
+  })
+  .strict();
+
+/** Every inventory and chunk repeats the immutable version coordinates required by human Review. */
 export const ReadKnowledgeProposalResponseSchema = z
   .object({
     proposalId: KnowledgeManagerDraftedProposalSchema.shape.id,
-    proposalDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    versionNumber: z.number().int().min(1),
+    kind: z.enum(['edit', 'forget']),
     baseRevision: KnowledgeNotebookRevisionSchema,
     candidateRevision: KnowledgeNotebookRevisionSchema,
-    paths: z.array(KnowledgeNotebookEditPathSchema).max(256),
+    previousVersion: PreviousKnowledgeProposalVersionSchema.optional(),
+    paths: z.array(KnowledgeNotebookEditPathSchema).min(1).max(256),
     path: KnowledgeNotebookEditPathSchema.optional(),
+    previousBase: z.string().max(KNOWLEDGE_PROPOSAL_PREVIEW_CHUNK_UNITS).nullable().optional(),
     before: z.string().max(KNOWLEDGE_PROPOSAL_PREVIEW_CHUNK_UNITS).nullable().optional(),
     after: z.string().max(KNOWLEDGE_PROPOSAL_PREVIEW_CHUNK_UNITS).nullable().optional(),
     nextOffset: z.number().int().positive().safe().nullable().optional(),
   })
   .strict()
   .refine(
-    ({ path, paths, before, after, nextOffset }) =>
+    ({ path, paths, previousBase, before, after, nextOffset }) =>
       new Set(paths).size === paths.length &&
       (path === undefined
-        ? before === undefined && after === undefined && nextOffset === undefined
+        ? previousBase === undefined &&
+          before === undefined &&
+          after === undefined &&
+          nextOffset === undefined
         : paths.includes(path) &&
           before !== undefined &&
           after !== undefined &&

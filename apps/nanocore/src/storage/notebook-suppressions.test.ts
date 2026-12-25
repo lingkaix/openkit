@@ -497,8 +497,6 @@ describe('notebook-suppressions single gateway', () => {
           proposalId: drafted.proposal.id,
           requestId: randomUUID(),
           decision: 'accepted',
-          proposalDigest: previewBeforeMask.proposalDigest,
-          baseRevision: previewBeforeMask.baseRevision,
           candidateRevision: previewBeforeMask.candidateRevision,
         },
         ctx
@@ -514,8 +512,6 @@ describe('notebook-suppressions single gateway', () => {
         proposalId: drafted.proposal.id,
         requestId: randomUUID(),
         decision: 'rejected',
-        proposalDigest: previewBeforeMask.proposalDigest,
-        baseRevision: previewBeforeMask.baseRevision,
         candidateRevision: previewBeforeMask.candidateRevision,
       },
       ctx
@@ -688,8 +684,6 @@ describe('notebook-suppressions single gateway', () => {
       {
         proposalId: drafted.proposalId,
         requestId: randomUUID(),
-        proposalDigest: preview.proposalDigest,
-        baseRevision: preview.baseRevision,
         candidateRevision: preview.candidateRevision,
         decision: 'accepted',
       },
@@ -923,8 +917,6 @@ describe('notebook-suppressions single gateway', () => {
       {
         proposalId: draftedForget.proposalId,
         requestId: decideReqId,
-        proposalDigest: draftedForget.proposalDigest,
-        baseRevision: draftedForget.baseRevision,
         candidateRevision: draftedForget.candidateRevision,
         decision: 'accepted',
       },

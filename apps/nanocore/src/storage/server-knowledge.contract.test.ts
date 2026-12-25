@@ -95,8 +95,8 @@ async function add(path: string, title: string, body: string): Promise<Any> {
 }
 const decisionOn = async (proposalId: string, decision: string) => {
   const proposal = ok(await call('knowledge.server.proposal.read', { proposalId }));
-  const { proposalDigest, baseRevision, candidateRevision } = proposal;
-  return { proposalId, proposalDigest, baseRevision, candidateRevision, decision };
+  const { candidateRevision } = proposal;
+  return { proposalId, candidateRevision, decision };
 };
 const decide = (decision: object, requestId?: string, person?: Person) =>
   call('knowledge.server.proposal.decide', decision, person, requestId);
@@ -175,7 +175,7 @@ it('Server Knowledge: what an administrator tells waits for a decision, and is t
   expect(JSON.stringify(shown)).toContain('The ferry leaves at noon.');
   const requestId = randomUUID();
   const decision = await decisionOn(proposalId, 'accepted');
-  const other = { ...decision, proposalDigest: `sha256:${'0'.repeat(64)}` };
+  const other = { ...decision, candidateRevision: '0'.repeat(64) };
   expect(await decide(other)).toMatchObject({ status: 409 });
   const accepted = ok(await decide(decision, requestId));
   expect(accepted).toMatchObject({
@@ -369,4 +369,32 @@ it('Server Knowledge: audit.server-list merges Server Knowledge Audit events wit
   expect(allActions).toContain('knowledge.notebook.admit');
   expect(allActions).toContain('knowledge.proposal.draft');
   expect(allActions).toContain('knowledge.proposal.decide');
+});
+
+it('Server Knowledge: a busy Server Knowledge Audit store answers unavailable rather than recovery_required', async () => {
+  const dbPath = join(team.dataRoot, 'server', 'knowledge', 'knowledge.sqlite');
+  if (!existsSync(dbPath)) {
+    await add('busy-seed.md', 'Busy seed', 'Seed Server Knowledge before lock test.');
+  }
+  // Restart so Core admits the healthy store at boot without keeping a live worker handle open yet.
+  await core.stop();
+  core = await start();
+  const locker = new Database(dbPath);
+  try {
+    locker.pragma('locking_mode = EXCLUSIVE');
+    locker.exec('BEGIN EXCLUSIVE; CREATE TABLE _busy_probe (x INTEGER);');
+    const reply = await call('audit.server-list', { limit: 10 });
+    expect(reply.status, reply.raw).toBe(503);
+    expect(reply.body?.code, reply.raw).toBe('operation_storage_unavailable');
+  } finally {
+    try {
+      locker.exec('ROLLBACK');
+      locker.pragma('locking_mode = NORMAL');
+      locker.prepare('SELECT 1').get();
+    } finally {
+      locker.close();
+    }
+  }
+  const recovered = ok(await call('audit.server-list', { limit: 10 }));
+  expect(Array.isArray(recovered.auditEvents)).toBe(true);
 });
