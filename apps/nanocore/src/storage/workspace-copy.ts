@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import type { RequiredFeatureId } from '@openkit/config-schema';
 import { readRetainedV1 } from '@openkit/protocol';
+import type { WorkspaceRestoreKnowledgeSchemaChange } from '@openkit/protocol/retained';
 import { measureCanonicalFile, readCanonicalTextFile } from '@openkit/storage';
 import type { ContentOwner } from './content-body.js';
 import type { StorageReadTx, StorageWriteTx } from './core-write-operation-table.js';
@@ -142,6 +143,8 @@ export interface WorkspaceRestore {
   readonly restoredBy: { readonly userId: string; readonly requestId: string };
   /** Turns that the backup caught at work. Their owner ends them and names them here. */
   readonly interruptedTurnIds: string[];
+  /** Comparison of the restored and replaced Knowledge Scope Schemas, filled by the Knowledge owner. */
+  knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
 }
 
 /**
@@ -319,12 +322,16 @@ export function restoreWorkspaceRecords(
   const { workspaceId, root, files } = restore;
   for (const records of all) {
     if (!records.restore) continue;
-    write((tx) =>
-      records.restore!({
+    write((tx) => {
+      const stepRestore: WorkspaceRestore = {
         ...restore,
         copy: new WorkspaceCopy(workspaceId, root, files, tx, true),
-      })
-    );
+      };
+      records.restore!(stepRestore);
+      if (stepRestore.knowledgeSchemaChange !== undefined) {
+        restore.knowledgeSchemaChange = stepRestore.knowledgeSchemaChange;
+      }
+    });
   }
 }
 

@@ -1,6 +1,9 @@
 import type { WorkspaceRecoveryReport, WorkspaceSnapshotSelection } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import type { WorkspaceRetirementResponseSchema } from '@openkit/protocol/retained';
+import type {
+  WorkspaceRestoreKnowledgeSchemaChange,
+  WorkspaceRetirementResponseSchema,
+} from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import {
   refuseScope,
@@ -347,8 +350,9 @@ export async function finishWorkspaceRecovery(
               budget.signal()
             );
             let interruptedTurnIds: readonly string[];
+            let knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChange | undefined;
             try {
-              ({ interruptedTurnIds } = await placeRestore(dataRoot, {
+              ({ interruptedTurnIds, knowledgeSchemaChange } = await placeRestore(dataRoot, {
                 ...known,
                 caller,
                 finish: { requestId, requestedBy: known.requestedBy },
@@ -363,12 +367,14 @@ export async function finishWorkspaceRecovery(
               restore = await readRestore(dataRoot, again);
               if (!restore.w1) throw error;
               interruptedTurnIds = restore.w1.interruptedTurnIds;
+              knowledgeSchemaChange = restore.w1.knowledgeSchemaChange;
             }
             const { capture } = buildSnapshotReport({
               command: 'finish',
               disposition: 'restored',
               ...known.verified,
               interruptedTurnIds,
+              knowledgeSchemaChange,
             });
             made = { capture };
             await openAndSettle(dataRoot, input, w7Revision);

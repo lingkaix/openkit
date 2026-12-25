@@ -453,6 +453,19 @@ describe('a Workspace backup', () => {
     expect(verified.body.message).toBe(expectedMessage);
     expect(verified.body.message).not.toContain('The Knowledge of this Workspace cannot be read');
 
+    // Refused on an active Workspace BEFORE freezing or making a preservation backup,
+    // keeping pages, schema, and live work untouched.
+    const activeBackupsBefore = await readdir(backupsDir);
+    const activeRefused = await restore(core);
+    expect(activeRefused.status, activeRefused.raw).toBe(409);
+    expect(activeRefused.body.code).toBe('recovery_required');
+    expect(activeRefused.body.message).toBe(expectedMessage);
+    expect(await readdir(backupsDir)).toEqual(activeBackupsBefore);
+    expect(await readContent(core, knowledge().reads)).toEqual(knowledge().texts);
+    const listBefore = ok(
+      await call(core, 'knowledge.notebook.list', { workspaceId }, owner.session)
+    );
+
     ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
     const backupsBefore = await readdir(backupsDir);
     const refused = await restore(core);
@@ -467,6 +480,11 @@ describe('a Workspace backup', () => {
     ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
     expect(await threadNames(core)).toContain(later);
     expect(await readContent(core)).toEqual(original);
+    expect(await readContent(core, knowledge().reads)).toEqual(knowledge().texts);
+    expect(
+      ok(await call(core, 'knowledge.notebook.list', { workspaceId }, owner.session))
+        .notebookRevision
+    ).toBe(listBefore.notebookRevision);
   });
 });
 

@@ -494,8 +494,19 @@ async function initializeWorkspaceKnowledgeInsideWrite(
   if (!(await notebook.isUnfinishedStart())) throw new NotebookError('recovery_required');
   const target =
     writeTarget ?? (await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }));
+  const existingNotebookState = await getCoreStorageClient(dataRoot).read(
+    target,
+    workspaceNotebookStorageOperations.ops.read,
+    { workspaceId, caller, includeAllSuppressions: true },
+    { signal }
+  );
+  const preferredKnowledgeBaseId = existingNotebookState.suppressions[0]?.knowledgeBaseId;
   const { knowledgeBaseId } = await fileWorkerEnsureWorkspaceKnowledgeConfig(
-    { workspaceRoot, workspaceId },
+    {
+      workspaceRoot,
+      workspaceId,
+      ...(preferredKnowledgeBaseId !== undefined ? { preferredKnowledgeBaseId } : {}),
+    },
     signal
   );
   const now = new Date().toISOString();

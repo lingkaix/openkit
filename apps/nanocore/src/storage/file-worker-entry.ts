@@ -982,11 +982,14 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     }
 
     case 'ensure-workspace-kb-config': {
-      const { workspaceRoot, workspaceId } = request;
+      const { workspaceRoot, workspaceId, preferredKnowledgeBaseId } = request;
       const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
       const repoPath = join(workspaceRoot, 'knowledge', 'notebook.git');
       if (!existsSync(configPath)) {
-        const kbId = allocateEntityId('kb');
+        const kbId =
+          preferredKnowledgeBaseId !== undefined
+            ? KnowledgeBaseIdSchema.parse(preferredKnowledgeBaseId)
+            : allocateEntityId('kb');
         const configDir = dirname(configPath);
         mkdirSync(configDir, { recursive: true, mode: 0o700 });
         const document = writeRetainedV1({
@@ -1040,7 +1043,10 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           'Orphaned Knowledge storage without defaultKnowledgeBaseId.'
         );
       }
-      const kbId = allocateEntityId('kb');
+      const kbId =
+        preferredKnowledgeBaseId !== undefined
+          ? KnowledgeBaseIdSchema.parse(preferredKnowledgeBaseId)
+          : allocateEntityId('kb');
       const bound = applyEdits(
         raw,
         modify(raw, ['workspace', 'defaultKnowledgeBaseId'], kbId, {

@@ -1,5 +1,6 @@
 import type { AgentEnvironmentPackage, WorkspaceExportManifest } from '@openkit/config-schema';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
+import type { WorkspaceRestoreKnowledgeSchemaChange } from '@openkit/protocol/retained';
 import type {
   ConfigDeleteInput,
   ConfigListInput,
@@ -109,6 +110,8 @@ export type FileWorkerRequest =
       readonly kind: 'ensure-workspace-kb-config';
       readonly workspaceRoot: string;
       readonly workspaceId: string;
+      /** Reuse a carried-over mask's Knowledge Base ID when restoring a pre-notebook backup. */
+      readonly preferredKnowledgeBaseId?: string | undefined;
     }
   | {
       readonly id: number;
@@ -658,6 +661,7 @@ export interface FileWorkerStageWorkspaceRestoreResult {
   readonly totalBytes: number;
   readonly fileCount: number;
   readonly interruptedTurnIds: readonly string[];
+  readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
 }
 
 /** Result of atomic whole-root swap (`L -> P`, `S -> L`). */

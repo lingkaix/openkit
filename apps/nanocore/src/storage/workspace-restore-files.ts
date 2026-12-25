@@ -1,6 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { compareCodeUnits } from '@openkit/protocol';
+import type { WorkspaceRestoreKnowledgeSchemaChange } from '@openkit/protocol/retained';
 import {
   assertCanonicalDirectory,
   ensureCanonicalDirectory,
@@ -155,10 +156,13 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
   ensureWorkspaceLayoutRoot(stageDir);
 
   const interruptedTurnIds: string[] = [];
+  const restoreState: {
+    knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
+  } = {};
   const failed = new Set(input.failedChecks);
   const restore = (replaced: ReplacedWorkspace | null) =>
-    finishRestoredWorkspaceGeneration(databasePath, (write) =>
-      restoreWorkspaceRecords(WORKSPACE_RECORDS, write, {
+    finishRestoredWorkspaceGeneration(databasePath, (write) => {
+      const params = {
         workspaceId: input.workspaceId,
         root: stageDir,
         files: new Set(copied.keys()),
@@ -167,8 +171,11 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
         now: new Date().toISOString(),
         restoredBy: input.restoredBy,
         interruptedTurnIds,
-      })
-    );
+        knowledgeSchemaChange: undefined as WorkspaceRestoreKnowledgeSchemaChange | undefined,
+      };
+      restoreWorkspaceRecords(WORKSPACE_RECORDS, write, params);
+      restoreState.knowledgeSchemaChange = params.knowledgeSchemaChange;
+    });
   if (!failed.has(DATABASE_CHECK)) {
     const liveDir = workspaceLiveDir(input.dataRoot, input.workspaceId);
     withReadOnlyTxInWorker(
@@ -200,6 +207,9 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
     totalBytes: staged.totalBytes,
     fileCount: staged.files.length,
     interruptedTurnIds,
+    ...(restoreState.knowledgeSchemaChange !== undefined
+      ? { knowledgeSchemaChange: restoreState.knowledgeSchemaChange }
+      : {}),
   };
 }
 

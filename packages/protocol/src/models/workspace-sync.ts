@@ -586,6 +586,15 @@ export const WorkspaceMoveW1ReceiptSchema = z.strictObject({
   signature: z.string().regex(/^[A-Za-z0-9+/]{86}==$/),
 });
 
+/** Comparison of the restored and replaced Knowledge Scope Schemas (versions, digests, and state only). */
+export const WorkspaceRestoreKnowledgeSchemaChangeSchema = z.strictObject({
+  status: z.enum(['unchanged', 'changed', 'live_unreadable']),
+  restoredSchemaVersion: snapshotText.nullable(),
+  restoredSchemaDigest: snapshotDigest.nullable(),
+  replacedSchemaVersion: snapshotText.nullable(),
+  replacedSchemaDigest: snapshotDigest.nullable(),
+});
+
 /** Path-free report projection; original operational bundle verification stays with its owner. */
 export const WorkspaceSnapshotReportSchema = z.strictObject({
   command: z.enum([
@@ -675,6 +684,7 @@ export const WorkspaceSnapshotReportSchema = z.strictObject({
         .optional(),
       interruptedTurnIds: z.array(TurnIdSchema),
       unknownEffectTurnIds: z.array(TurnIdSchema),
+      knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
     })
     .optional(),
   droppedSourceMemberIds: z.array(UserIdSchema),
@@ -745,5 +755,9 @@ export type WorkspaceQuarantineRecord = z.infer<typeof WorkspaceQuarantineRecord
 export type WorkspaceSyncReviewItem = z.infer<typeof WorkspaceSyncReviewItemSchema>;
 /** Materialized workspace root projection captured for worker sessions. */
 export type MaterializedWorkspaceRoot = z.infer<typeof MaterializedWorkspaceRootSchema>;
+/** Comparison of the restored and replaced Knowledge Scope Schemas in a Workspace restore report. */
+export type WorkspaceRestoreKnowledgeSchemaChange = z.infer<
+  typeof WorkspaceRestoreKnowledgeSchemaChangeSchema
+>;
 /** Path-free workspace snapshot report projection. */
 export type WorkspaceSnapshotReport = z.infer<typeof WorkspaceSnapshotReportSchema>;

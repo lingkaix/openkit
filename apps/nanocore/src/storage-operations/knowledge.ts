@@ -3846,3 +3846,63 @@ export const knowledgeStorageBundles: readonly SealedStorageOperationBundle[] = 
   userNotebookStorageOperations,
   serverNotebookStorageOperations,
 ];
+
+/** Inserts one validated suppression row in a staged Workspace restore transaction. */
+export function insertNotebookSuppressionRowInTx(tx: StorageWriteTx, row: RawSuppressionRow): void {
+  tx.run(
+    `INSERT INTO notebook_suppressions (
+       suppression_id, knowledge_base_id, page_id, kind, last_revision, page_digest,
+       source_references_json, actor_id, request_id, reason, created_at,
+       lifted_at, lifted_by, lifted_request_id, schema_version
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    row.suppression_id,
+    row.knowledge_base_id,
+    row.page_id,
+    row.kind,
+    row.last_revision,
+    row.page_digest,
+    row.source_references_json,
+    row.actor_id,
+    row.request_id,
+    row.reason,
+    row.created_at,
+    row.lifted_at,
+    row.lifted_by,
+    row.lifted_request_id,
+    row.schema_version
+  );
+}
+
+/** Lifts one superseded active suppression row during a staged Workspace restore transaction. */
+export function liftNotebookSuppressionRowInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly suppressionId: string;
+    readonly liftedAt: string;
+    readonly liftedBy: string;
+    readonly liftedRequestId: string;
+  }
+): void {
+  tx.run(
+    `UPDATE notebook_suppressions
+     SET lifted_at = ?, lifted_by = ?, lifted_request_id = ?
+     WHERE suppression_id = ?`,
+    input.liftedAt,
+    input.liftedBy,
+    input.liftedRequestId,
+    input.suppressionId
+  );
+}
+
+/** Advances one notebook head commit during a staged Workspace restore transaction. */
+export function updateNotebookHeadCommitInTx(
+  tx: StorageWriteTx,
+  knowledgeBaseId: string,
+  notebookCommit: string
+): void {
+  tx.run(
+    'UPDATE notebook_heads SET notebook_commit = ? WHERE knowledge_base_id = ?',
+    notebookCommit,
+    knowledgeBaseId
+  );
+}

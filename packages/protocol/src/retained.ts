@@ -368,6 +368,8 @@ export {
   WorkspaceRecoveryDecisionSchema,
   type WorkspaceRelativePath,
   WorkspaceRelativePathSchema,
+  type WorkspaceRestoreKnowledgeSchemaChange,
+  WorkspaceRestoreKnowledgeSchemaChangeSchema,
   type WorkspaceSnapshotReport,
   WorkspaceSnapshotReportSchema,
   WorkspaceSnapshotSelectionSchema,

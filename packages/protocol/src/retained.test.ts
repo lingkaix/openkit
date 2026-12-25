@@ -77,6 +77,7 @@ import {
   WorkspaceReconciliationRecordReaderSchema,
   WorkspaceReconciliationRecordSchema,
   WorkspaceRecoveryDecisionSchema,
+  WorkspaceRestoreKnowledgeSchemaChangeSchema,
   WorkspaceRetirementResponseSchema,
   WorkspaceSnapshotReportSchema,
   WorkspaceSyncReviewPatchPayloadSchema,
@@ -318,6 +319,25 @@ describe('@openkit/protocol/retained U08 cohort', () => {
         nextAction: 'none',
       }).disposition
     ).toBe('verified');
+    expect(
+      WorkspaceRestoreKnowledgeSchemaChangeSchema.parse({
+        status: 'changed',
+        restoredSchemaVersion: 'openkit-scope-knowledge-schema-v2',
+        restoredSchemaDigest: `sha256:${'a'.repeat(64)}`,
+        replacedSchemaVersion: 'openkit-scope-knowledge-schema-v2',
+        replacedSchemaDigest: `sha256:${'b'.repeat(64)}`,
+      }).status
+    ).toBe('changed');
+    expect(
+      WorkspaceRestoreKnowledgeSchemaChangeSchema.safeParse({
+        status: 'changed',
+        restoredSchemaVersion: 'openkit-scope-knowledge-schema-v2',
+        restoredSchemaDigest: `sha256:${'a'.repeat(64)}`,
+        replacedSchemaVersion: null,
+        replacedSchemaDigest: null,
+        schemaText: 'must-not-be-stored',
+      }).success
+    ).toBe(false);
   });
 
   it('validates runtime-evidence, workspace-membership, and access-scope retained codecs strictly', () => {

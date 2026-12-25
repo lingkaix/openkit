@@ -647,7 +647,23 @@ describe('a damaged Workspace', () => {
       expect(ok(await restore(core, backupId, damageDigest)).disposition).toBe('restored');
       await core.stop();
       core = await start(core.dataRoot);
-      expect(await readAll(core)).toEqual(original);
+      const { workspaceId } = team;
+      if (what === 'a file') {
+        expect(await readAll(core)).toEqual(original);
+      } else {
+        // When the live database cannot be read, neither masks nor the live notebook can be read,
+        // so all backup Knowledge pages come back masked until an administrator unmasks them (A-KNW-28),
+        // while all other records come back intact.
+        for (const { name, operation, input } of reads) {
+          if (operation.startsWith('knowledge.notebook.')) continue;
+          expect(ok(await call(core, operation, input, team.owner.session)), name).toEqual(
+            original.get(name)
+          );
+        }
+        expect(
+          ok(await call(core, 'knowledge.notebook.list', { workspaceId }, team.owner.session)).pages
+        ).toEqual([]);
+      }
       // Who belongs to the Workspace now is one of its records. Nobody returns on an old one.
       expect(await sees(core, team.member.session)).toBe(what === 'a file');
 
@@ -657,7 +673,6 @@ describe('a damaged Workspace', () => {
       const keptId = /wsbak_[^/]+/.exec(kept[0]!)?.[0];
       expect(keptId).toBeDefined();
       const revision = await archive(core);
-      const { workspaceId } = team;
       for (const operation of ['workspace.backup-verify', 'workspace.backup-download']) {
         const reply = await call(core, operation, { workspaceId, backupId: keptId });
         expect(reply.status, `${operation}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
