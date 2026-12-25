@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
@@ -29,17 +30,22 @@ beforeAll(async () => {
 afterAll(disposeCores);
 
 /** Calls one operation, and waits while a backup holds the Workspace. */
-async function call(operation: string, input: object, { session }: Person): Promise<Reply> {
+async function call(
+  operation: string,
+  input: object,
+  { session }: Person,
+  requestId?: string
+): Promise<Reply> {
   const deadline = Date.now() + 30_000;
   for (;;) {
-    const reply = await core.call(operation, { ...input }, session);
+    const reply = await core.call(operation, { ...input }, session, requestId);
     if (!BUSY.includes(reply.body?.code) || Date.now() > deadline) return reply;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
 
-/** A Workspace with one page, and the acts of the administrator on it. */
-async function openWorkspace(name: string) {
+/** A Workspace, and the acts of the administrator on its notebook, which it does not have at first. */
+async function openEmptyWorkspace(name: string) {
   const { administrator, owner } = team;
   const { id: workspaceId } = ok(await call('workspace.create', { name }, owner));
   const settled: Core = {
@@ -48,18 +54,24 @@ async function openWorkspace(name: string) {
       call(operation, input, { ...owner, session }),
   };
   const notebook = openNotebook(() => settled, workspaceId, owner);
-  ok(await notebook.create('ferry', notebook.text('ferry', 'The ferry is late.')));
   let taken = 0;
   return {
     notebook,
+    async write(pageId: string, body: string) {
+      return await notebook.create(pageId, notebook.text(pageId, body));
+    },
+    /** Masks one page, and answers how the same request is sent again. */
     async mask(pageId: string) {
       const input = {
         ...{ workspaceId, pageId, baseRevision: await notebook.revision() },
         reason: 'It names a partner.',
       };
       const asked = await call('knowledge.notebook.mask', input, administrator);
-      const { confirmationDigest } = asked.body.details;
-      ok(await call('knowledge.notebook.mask', { ...input, confirmationDigest }, administrator));
+      const confirmed = { ...input, confirmationDigest: asked.body.details.confirmationDigest };
+      const requestId = randomUUID();
+      const send = () => call('knowledge.notebook.mask', confirmed, administrator, requestId);
+      const first = ok(await send());
+      return async () => expect(ok(await send())).toEqual(first);
     },
     async unmask(pageId: string): Promise<string> {
       const input = { workspaceId, pageIds: [pageId] };
@@ -84,6 +96,13 @@ async function openWorkspace(name: string) {
       };
     },
   };
+}
+
+/** The same with one page. */
+async function openWorkspace(name: string) {
+  const workspace = await openEmptyWorkspace(name);
+  ok(await workspace.write('ferry', 'The ferry is late.'));
+  return workspace;
 }
 
 describe('a page that an administrator masked', () => {
@@ -124,5 +143,54 @@ describe('a page that an administrator masked', () => {
     expect((await notebook.list()).map(({ content }) => content)).toEqual([
       expect.stringContaining('The ferry is late.'),
     ]);
+  });
+
+  it('stays gone after the restore of a backup in which the Workspace had another notebook', async () => {
+    const { notebook, backup, write, mask, unmask, masked } =
+      await openEmptyWorkspace('Another notebook');
+    const withoutNotebook = await backup();
+    ok(await write('ferry', 'The ferry is late.'));
+    ok(await write('dock', 'The dock is new.'));
+    const withFirstNotebook = await backup();
+    await withoutNotebook();
+    ok(await write('ferry', 'The ferry is early.'));
+    await mask('ferry');
+    await withFirstNotebook();
+
+    expect(await masked()).toEqual(['ferry']);
+    expect(await notebook.ids()).toEqual(['dock']);
+
+    // The mask belongs to the notebook that is there now: it is taken back and made as anywhere else.
+    ok(await notebook.restore('ferry', await unmask('ferry')));
+    expect((await notebook.list()).map(({ content }) => content)).toEqual([
+      expect.stringContaining('The dock is new.'),
+      expect.stringContaining('The ferry is late.'),
+    ]);
+    const repeat = await mask('ferry');
+    await repeat();
+    expect(await notebook.ids()).toEqual(['dock']);
+  });
+
+  it('stays gone after the restore of a backup from before the first notebook', async () => {
+    const { notebook, backup, write, mask, unmask, masked } =
+      await openEmptyWorkspace('No notebook yet');
+    const withoutNotebook = await backup();
+    ok(await write('ferry', 'The ferry is late.'));
+    await mask('ferry');
+    await withoutNotebook();
+
+    expect(await masked()).toEqual(['ferry']);
+    ok(await write('dock', 'The dock is new.'));
+    expect(await masked()).toEqual(['ferry']);
+    const again = await write('ferry', 'The ferry is late.');
+    expect(again.status, again.raw).toBeGreaterThanOrEqual(400);
+    expect(await notebook.ids()).toEqual(['dock']);
+
+    // After the administrator took it back, the page is written and masked as any other.
+    await unmask('ferry');
+    ok(await write('ferry', 'The ferry is early.'));
+    const repeat = await mask('ferry');
+    await repeat();
+    expect(await notebook.ids()).toEqual(['dock']);
   });
 });

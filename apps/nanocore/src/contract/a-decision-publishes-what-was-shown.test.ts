@@ -6,6 +6,7 @@ import {
   type Core,
   disposeCores,
   ok,
+  type Person,
   runningCore,
   seedTeam,
   startCore,
@@ -18,6 +19,7 @@ import {
 } from '../test-support/model-provider-stub.js';
 import { openNotebook } from '../test-support/notebook.js';
 import { openThreeNotebooks, THREE_NOTEBOOKS } from '../test-support/three-notebooks.js';
+import { contentDigest } from '../test-support/workspace-content.js';
 
 /*
  * A person decides about a change that the Knowledge Manager proposes. Other changes go on meanwhile.
@@ -119,6 +121,29 @@ describe.each(THREE_NOTEBOOKS)('a Proposal for %s', (name) => {
     expect(await notebook.read(map.proposalId)).toEqual(map);
   });
 
+  it('is published and answered also when it changes the overview of the notebook', async () => {
+    // A-KNW-11
+    const notebook = notebooks[name];
+    const alone = await notebook.propose({ index: '# Overview\n\nThe harbour in short.' });
+    const { workspaceId, owner } = team;
+    ok(await core.call('attention.list', { workspaceId }, owner.session));
+    const requestId = randomUUID();
+    const first = await notebook.decide(alone, 'accepted', undefined, requestId);
+    const isPublished = (await notebook.revision()) === alone.candidateRevision;
+    expect({ status: first.status, isPublished }, first.raw).toEqual({
+      status: 200,
+      isPublished: true,
+    });
+    expect(ok(await notebook.decide(alone, 'accepted', undefined, requestId))).toEqual(first.body);
+
+    const withPage = await notebook.propose({
+      index: '# Overview\n\n- [Crane](crane.md) - lifts the boats',
+      crane: 'Lifts nine tons.',
+    });
+    ok(await notebook.decide(withPage, 'accepted'));
+    expect(await notebook.holding('nine')).toEqual(['crane']);
+  });
+
   it('can be put off, and is decided later as it was shown', async () => {
     const notebook = notebooks[name];
     const seen = await notebook.propose({ mast: 'Made of cedar.' });
@@ -162,4 +187,33 @@ it('is refused for everybody when the conversation that a Proposal cites is no l
     expect(reply.status, reply.raw).toBeLessThan(500);
   }
   expect(await notebook.ids()).not.toContain('sluice');
+});
+
+it('shows of its earlier version no text from a conversation that is closed to the reader', async () => {
+  const { workspaceId, owner, member } = team;
+  const notebook = openNotebook(() => core, workspaceId, owner);
+  const target = await notebook.thread('workspace');
+  const closing = await notebook.source(target);
+  const open = await notebook.source(await notebook.thread('workspace'));
+  const text = (body: string, source: string) => notebook.text('lock', body, [source]);
+  const draft = async (body: string, proposalId?: string) => {
+    const content = text(body, open);
+    return await notebook.call('knowledge.proposal.draft', {
+      ...{ proposalId, baseRevision: await notebook.revision(), knowledgePageId: 'lock' },
+      ...{ canonicalPageBytes: content, contentDigest: contentDigest(content) },
+      ...{ sourceReferences: [open], rationale: 'Say when it opens', confidence: 0.9 },
+    });
+  };
+  ok(await notebook.create('lock', text('The lock opens at dawn.', closing)));
+  const { proposalId } = await notebook.readProposal(await draft('The lock opens at ten.'));
+  ok(await notebook.update('lock', text('The lock opens at eleven.', open)));
+  ok(await draft('The lock opens at twelve.', proposalId));
+  const read = (person: Person) =>
+    notebook.call('knowledge.proposal.read', { proposalId, path: 'lock.md' }, person);
+  expect(ok(await read(member)).previousBase).toContain('dawn');
+
+  await restrictThread(core, workspaceId, owner, { target, readers: [owner] });
+  const later = await read(member);
+  expect(later.raw).not.toContain('dawn');
+  expect(ok(later).after).toContain('twelve');
 });
