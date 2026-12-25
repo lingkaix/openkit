@@ -509,85 +509,106 @@ describe('#978 Cascade blast-radius contract', () => {
 
     // 3. Same A3 proof on goal.cancel: User Token with the exact matching digest is refused 403,
     // while a signed-in human session with that exact SAME digest succeeds!
+    // Hold the Coordinator's first model answer so its Turn is running through every check below.
     const createGoalReq = randomUUID();
-    const createdGoal = ok(
-      await core.call(
-        'goal.create',
-        {
-          workspaceId,
-          intent: 'Verify human-only cascade confirmation',
-          requestId: createGoalReq,
-        },
-        owner.session,
-        createGoalReq
-      )
-    );
-    const goalId = createdGoal.goal.goalId as string;
-    const goalThreadId = createdGoal.goal.threadId as string;
-    const goalPreview = ok(
-      await core.call(
-        'work.cascade-preview',
-        { workspaceId, action: 'goal.cancel', threadId: goalThreadId, goalId },
-        owner.session
-      )
-    );
-    expect(goalPreview.affected.hasRunningDescendants).toBe(true);
-    const goalDigest = goalPreview.confirmationDigest as string;
+    const expectedGoalId = `g_${createGoalReq}`;
+    const previousAnswer = provider.answer;
+    let coordinatorAtModel = (): void => undefined;
+    const coordinatorRunning = new Promise<void>((resolve) => {
+      coordinatorAtModel = resolve;
+    });
+    provider.answer = (request) => {
+      if (request.raw.includes(expectedGoalId)) {
+        coordinatorAtModel();
+        return { text: 'Planning goal...', hold: true };
+      }
+      return previousAnswer(request);
+    };
+    try {
+      const createdGoal = ok(
+        await core.call(
+          'goal.create',
+          {
+            workspaceId,
+            intent: 'Verify human-only cascade confirmation',
+            requestId: createGoalReq,
+          },
+          owner.session,
+          createGoalReq
+        )
+      );
+      const goalId = createdGoal.goal.goalId as string;
+      const goalThreadId = createdGoal.goal.threadId as string;
+      await coordinatorRunning;
+      const goalPreview = ok(
+        await core.call(
+          'work.cascade-preview',
+          { workspaceId, action: 'goal.cancel', threadId: goalThreadId, goalId },
+          owner.session
+        )
+      );
+      expect(goalPreview.affected.hasRunningDescendants).toBe(true);
+      const goalDigest = goalPreview.confirmationDigest as string;
 
-    const tokenNoConfirmReq = randomUUID();
-    const tokenGoalNoConfirm = await core.call(
-      'goal.cancel',
-      {
-        workspaceId,
-        threadId: goalThreadId,
-        goalId,
-        expectedRevision: createdGoal.goal.changeRevision,
-        reason: 'Token cancel without confirm',
-        requestId: tokenNoConfirmReq,
-      },
-      ownerToken,
-      tokenNoConfirmReq
-    );
-    expect(tokenGoalNoConfirm.status).toBe(409);
-    expect(tokenGoalNoConfirm.body.code).toBe('cascade_confirmation_required');
-
-    const tokenWithDigestReq = randomUUID();
-    const tokenGoalWithDigest = await core.call(
-      'goal.cancel',
-      {
-        workspaceId,
-        threadId: goalThreadId,
-        goalId,
-        expectedRevision: createdGoal.goal.changeRevision,
-        reason: 'Token forged confirm',
-        requestId: tokenWithDigestReq,
-        confirmCascadeDigest: goalDigest,
-      },
-      ownerToken,
-      tokenWithDigestReq
-    );
-    expect(tokenGoalWithDigest.status).toBe(403);
-
-    const sessionCancelReq = randomUUID();
-    const sessionGoalWithDigest = ok(
-      await core.call(
+      const tokenNoConfirmReq = randomUUID();
+      const tokenGoalNoConfirm = await core.call(
         'goal.cancel',
         {
           workspaceId,
           threadId: goalThreadId,
           goalId,
           expectedRevision: createdGoal.goal.changeRevision,
-          reason: 'Human confirmed cancel',
-          requestId: sessionCancelReq,
+          reason: 'Token cancel without confirm',
+          requestId: tokenNoConfirmReq,
+        },
+        ownerToken,
+        tokenNoConfirmReq
+      );
+      expect(tokenGoalNoConfirm.status).toBe(409);
+      expect(tokenGoalNoConfirm.body.code).toBe('cascade_confirmation_required');
+
+      const tokenWithDigestReq = randomUUID();
+      const tokenGoalWithDigest = await core.call(
+        'goal.cancel',
+        {
+          workspaceId,
+          threadId: goalThreadId,
+          goalId,
+          expectedRevision: createdGoal.goal.changeRevision,
+          reason: 'Token forged confirm',
+          requestId: tokenWithDigestReq,
           confirmCascadeDigest: goalDigest,
         },
-        owner.session,
-        sessionCancelReq
-      )
-    );
-    expect(sessionGoalWithDigest.affected.goals).toEqual([
-      expect.objectContaining({ goalId, threadId: goalThreadId }),
-    ]);
+        ownerToken,
+        tokenWithDigestReq
+      );
+      expect(tokenGoalWithDigest.status).toBe(403);
+
+      const sessionCancelReq = randomUUID();
+      const sessionGoalWithDigest = ok(
+        await core.call(
+          'goal.cancel',
+          {
+            workspaceId,
+            threadId: goalThreadId,
+            goalId,
+            expectedRevision: createdGoal.goal.changeRevision,
+            reason: 'Human confirmed cancel',
+            requestId: sessionCancelReq,
+            confirmCascadeDigest: goalDigest,
+          },
+          owner.session,
+          sessionCancelReq
+        )
+      );
+      expect(sessionGoalWithDigest.affected.hasRunningDescendants).toBe(true);
+      expect(sessionGoalWithDigest.affected.goals).toEqual([
+        expect.objectContaining({ goalId, threadId: goalThreadId }),
+      ]);
+    } finally {
+      provider.answer = previousAnswer;
+      provider.settle('complete');
+    }
   }, 120_000);
 
   it('allows a Goal Coordinator to cancel a card with a running Task on its own Goal without confirmation and refuses a remote MCP agent calling goal.cancel while work runs (N2-B2)', async () => {
