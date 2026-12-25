@@ -3443,6 +3443,170 @@ describe('Worker Harness loop', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['throw', 'invalid-result', 'http-400'] as const)(
+    'isolates a single-Harness %s fault without ending siblings and lets Harness B finish two more commands',
+    async (faultMode) => {
+      const controller = new AbortController();
+      const faultA = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-a' };
+      const replayA = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-a' };
+      const b0 = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-b' };
+      const b1 = {
+        ...command('session.inspect', 1, {
+          launchId: 'launch_00000000-0000-75b0-a387-3019b80ed6d1',
+          harnessHandleId: 'hnd-b1',
+        }),
+        harnessInstanceId: 'harness-b',
+      };
+      const originalHandle = WorkerHarness.prototype.handle;
+      const handleSpy = vi
+        .spyOn(WorkerHarness.prototype, 'handle')
+        .mockImplementation(async function (this: WorkerHarness, cmd) {
+          if (cmd.harnessInstanceId === 'harness-a') {
+            if (faultMode === 'throw') throw new Error('adapter A crashed unexpectedly');
+            if (faultMode === 'invalid-result') {
+              return {
+                schemaVersion: 2,
+                harnessInstanceId: cmd.harnessInstanceId,
+                operationId: cmd.operationId,
+                sequence: cmd.sequence,
+                disposition: 'succeeded',
+                body: { state: 'invalid-drain-state' },
+              } as unknown as HarnessResultEnvelope;
+            }
+          }
+          return originalHandle.call(this, cmd);
+        });
+      const results: HarnessResultEnvelope[] = [];
+      const polls: Array<
+        Array<{ harnessInstanceId: string; nextSequence: number; busy?: boolean }>
+      > = [];
+      let aHandled = false;
+      let b0Settled = false;
+      let b1Settled = false;
+      const queue = [faultA, replayA, b0, b1];
+      loopFixture.client = {
+        close: async () => undefined,
+        ready: Promise.resolve(),
+        harnessControlFetch: async (path: string, init: { body: string }) => {
+          if (path.endsWith('/result')) {
+            const posted = JSON.parse(init.body) as HarnessResultEnvelope;
+            results.push(posted);
+            if (posted.harnessInstanceId === 'harness-a') {
+              aHandled = true;
+              if (faultMode === 'http-400') {
+                return { ok: false, status: 400, text: async () => '' };
+              }
+              return { ok: true, status: 204, text: async () => '' };
+            }
+            if (posted.harnessInstanceId === 'harness-b' && posted.sequence === 0) b0Settled = true;
+            if (posted.harnessInstanceId === 'harness-b' && posted.sequence === 1) b1Settled = true;
+            return { ok: true, status: 204, text: async () => '' };
+          }
+          const harnesses = JSON.parse(init.body).harnesses as Array<{
+            harnessInstanceId: string;
+            nextSequence: number;
+            busy?: boolean;
+          }>;
+          polls.push(harnesses);
+          if (queue[0] === faultA) {
+            return { ok: true, status: 200, text: async () => JSON.stringify(queue.shift()) };
+          }
+          if (!aHandled) {
+            return { ok: true, status: 204, text: async () => '' };
+          }
+          if (queue[0] === replayA) {
+            return { ok: true, status: 200, text: async () => JSON.stringify(queue.shift()) };
+          }
+          if (queue[0] === b0) {
+            return { ok: true, status: 200, text: async () => JSON.stringify(queue.shift()) };
+          }
+          if (!b0Settled) {
+            return { ok: true, status: 204, text: async () => '' };
+          }
+          if (queue[0] === b1) {
+            return { ok: true, status: 200, text: async () => JSON.stringify(queue.shift()) };
+          }
+          if (b1Settled && harnesses.every((entry) => !entry.busy)) {
+            controller.abort(new Error('fixture-complete'));
+          }
+          return { ok: true, status: 204, text: async () => '' };
+        },
+      } as unknown as SandboxIntegrationClient;
+
+      let handledCalls: Array<[string, number]> = [];
+      try {
+        await expect(
+          runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT, signal: controller.signal })
+        ).rejects.toThrow('fixture-complete');
+        handledCalls = handleSpy.mock.calls.map(([cmd]) => [cmd.harnessInstanceId, cmd.sequence]);
+      } finally {
+        handleSpy.mockRestore();
+      }
+      // Harness A ran once and was then held (never re-run on replayA).
+      expect(handledCalls).toEqual([
+        ['harness-a', 0],
+        ['harness-b', 0],
+        ['harness-b', 1],
+      ]);
+      // On local fault (throw/invalid-result), Core received an explicit unknown answer for A;
+      // on http-400, A's posted result was refused and held. In all modes, B finished both commands.
+      if (faultMode === 'http-400') {
+        expect(results[0]).toMatchObject({
+          harnessInstanceId: 'harness-a',
+          sequence: 0,
+          disposition: 'succeeded',
+        });
+      } else {
+        expect(results[0]).toMatchObject({
+          harnessInstanceId: 'harness-a',
+          operationId: faultA.operationId,
+          sequence: 0,
+          disposition: 'unknown',
+          body: { reasonCode: 'outcome_unknown' },
+        });
+      }
+      expect(results.slice(1)).toEqual([
+        {
+          body: { activeTurns: 0, openSessions: 0, state: 'draining' },
+          disposition: 'succeeded',
+          harnessInstanceId: 'harness-b',
+          operationId: b0.operationId,
+          schemaVersion: 2,
+          sequence: 0,
+        },
+        {
+          body: { reasonCode: 'missing' },
+          disposition: 'refused',
+          harnessInstanceId: 'harness-b',
+          operationId: b1.operationId,
+          schemaVersion: 2,
+          sequence: 1,
+        },
+      ]);
+      expect(polls.at(-1)).toEqual([{ harnessInstanceId: 'harness-b', nextSequence: 2 }]);
+    }
+  );
+
+  it('still ends the shared loop on a whole-Sandbox 401 refusal of a Harness result', async () => {
+    const cmdA = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-a' };
+    let dispatched = false;
+    loopFixture.client = {
+      close: async () => undefined,
+      ready: Promise.resolve(),
+      harnessControlFetch: async (path: string) => {
+        if (path.endsWith('/result')) {
+          return { ok: false, status: 401, text: async () => '' };
+        }
+        if (!dispatched) {
+          dispatched = true;
+          return { ok: true, status: 200, text: async () => JSON.stringify(cmdA) };
+        }
+        return { ok: true, status: 204, text: async () => '' };
+      },
+    } as unknown as SandboxIntegrationClient;
+    await expect(runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT })).rejects.toThrow(/401/u);
+  });
+
   it.each(['collected', 'text'] as const)(
     'refuses an abandoned %s command without parsing or handling it',
     async (phase) => {

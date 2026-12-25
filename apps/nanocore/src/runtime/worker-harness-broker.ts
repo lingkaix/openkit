@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { canonicalJsonText } from '@openkit/protocol';
+import { canonicalJsonText, isRecord } from '@openkit/protocol';
 import {
   buildWorkerCanonicalTerminalEventRecord,
   canonicalWorkerLiveReport,
@@ -184,7 +184,8 @@ interface LiveHarnessSession {
   readonly requiredFeatures: readonly string[];
   /** The number of the next command that the Harness gets. A command has none while it is queued. */
   nextSequence: number;
-  canonicalReport: string | null;
+  /** Whether this Harness's adapter and feature requirements passed the Sandbox's live report. */
+  compatibilityVerified: boolean;
   /** Optional features that the running adapter reports and that this release has qualified. */
   features: readonly string[];
   incompatibleError: WorkerReleaseIncompatibleError | null;
@@ -735,7 +736,7 @@ export function createWorkerHarnessBroker(deps: {
         requiredAdapterKind: input.requiredAdapterKind,
         requiredFeatures: [...(input.requiredFeatures ?? [])],
         nextSequence: 0,
-        canonicalReport: null,
+        compatibilityVerified: false,
         features: [],
         incompatibleError: sandbox.incompatibleError,
         queue: [],
@@ -785,7 +786,7 @@ export function createWorkerHarnessBroker(deps: {
       if (session.incompatibleError) {
         return Promise.reject(session.incompatibleError);
       }
-      if (session.canonicalReport !== null) {
+      if (session.compatibilityVerified) {
         return Promise.resolve();
       }
       if (signal?.aborted) {
@@ -836,6 +837,13 @@ export function createWorkerHarnessBroker(deps: {
       const { session } = resolved;
       if (session.incompatibleError) {
         return Promise.reject(session.incompatibleError);
+      }
+      if (session.resultRefused) {
+        return Promise.reject(
+          new HarnessCommandUnsentError(
+            `Harness ${session.harnessInstanceId} is held after a refused result.`
+          )
+        );
       }
       const { whileQueued, record, operationId = randomBytes(32).toString('hex') } = options;
       if (signal?.aborted || whileQueued?.aborted) {
@@ -1050,17 +1058,18 @@ export function createWorkerHarnessBroker(deps: {
             firstIncompatible ??= session.incompatibleError;
             continue;
           }
+          if (session.compatibilityVerified) {
+            compatibleCount += 1;
+            continue;
+          }
           try {
             const liveReport = requireCompatibleWorkerContract(parsed.data.report, {
               requiredAdapterKind: session.requiredAdapterKind,
               ...(session.requiredFeatures.length > 0
                 ? { requiredFeatures: session.requiredFeatures }
                 : {}),
-              ...(session.canonicalReport !== null
-                ? { previousCanonicalReport: session.canonicalReport }
-                : {}),
             });
-            session.canonicalReport = canonicalWorkerLiveReport(liveReport);
+            session.compatibilityVerified = true;
             const adapter = liveReport.adapters.find(
               ({ kind }) => kind === session.requiredAdapterKind
             );
@@ -1199,6 +1208,18 @@ export function createWorkerHarnessBroker(deps: {
         if (!read.ok) return read.response;
         const parsed = HarnessResultEnvelopeReaderSchema.safeParse(read.data);
         if (!parsed.success) {
+          const harnessInstanceId =
+            isRecord(read.data) && typeof read.data.harnessInstanceId === 'string'
+              ? read.data.harnessInstanceId
+              : null;
+          const session = harnessInstanceId ? sandbox.sessions.get(harnessInstanceId) : undefined;
+          if (session) {
+            session.resultRefused = true;
+            rejectHarness(
+              session,
+              new Error('Harness returned an invalid result envelope; command outcome is unknown.')
+            );
+          }
           return c.json(
             { code: 'invalid_request', message: 'Invalid Harness result envelope.' },
             400
@@ -1232,6 +1253,12 @@ export function createWorkerHarnessBroker(deps: {
         ) {
           if (inflight && inflight.envelope.sequence === data.sequence) {
             session.resultRefused = true;
+            rejectHarness(
+              session,
+              new Error(
+                `Harness result for ${inflight.command.operation} did not match the active command; outcome is unknown.`
+              )
+            );
           }
           return c.json(
             { code: 'harness_conflict', message: 'Harness result does not match active command.' },
@@ -1240,6 +1267,13 @@ export function createWorkerHarnessBroker(deps: {
         }
         const { command } = inflight;
         if (!isHarnessResultBodyValid(command.operation, data)) {
+          session.resultRefused = true;
+          rejectHarness(
+            session,
+            new Error(
+              `Harness returned an invalid result body for ${command.operation}; outcome is unknown.`
+            )
+          );
           return c.json({ code: 'invalid_request', message: 'Invalid Harness result body.' }, 400);
         }
         const parsedResultBody = parseHarnessResultBody(command.operation, data) as Readonly<
@@ -1280,7 +1314,10 @@ export function createWorkerHarnessBroker(deps: {
           waiting.abort();
           if (stored !== undefined && stored !== fingerprint) {
             session.resultRefused = true;
-            command.reject(new Error(`The result of Harness ${command.operation} was refused.`));
+            rejectHarness(
+              session,
+              new Error(`The result of Harness ${command.operation} was refused.`)
+            );
             return c.json(
               { code: 'harness_conflict', message: 'Core knows another end of this command.' },
               409

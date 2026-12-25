@@ -196,19 +196,154 @@ it('repeats the same command until its result arrives, takes a repeated result, 
   await expect(second).rejects.toThrow();
 });
 
-it('refuses a result and a command that do not fit the contract, and loses no command over it', async () => {
+it('refuses a command and a result that do not fit the contract, fails the caller as unknown, and never runs the command twice', async () => {
   const { broker, sandboxBindingRef, close, poll, report } = openHarness();
   const invalid = { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_1' };
   await expect(
     broker.sendHarnessCommand(sandboxBindingRef, 'session.open', invalid as never)
-  ).rejects.toThrow();
+  ).rejects.toBeInstanceOf(HarnessCommandUnsentError);
 
   const sent = close('hnd_1');
   const command = (await poll())!;
   expect(command.sequence).toBe(0);
   expect(await report(command, { state: 'not a state' })).toBe(400);
-  expect(await report(command)).toBe(204);
-  expect(await sent).toEqual({ disposition: 'succeeded', body: CLOSED });
+  await expect(sent).rejects.toThrow(/invalid result body/u);
+  await expect(sent).rejects.not.toBeInstanceOf(HarnessCommandUnsentError);
+  // Core holds the faulted Harness: it never redelivers sequence 0 or accepts a late replacement.
+  expect(await poll(0)).toBeNull();
+  expect(await report(command)).toBe(409);
+  await expect(close('hnd_2')).rejects.toBeInstanceOf(HarnessCommandUnsentError);
+  broker.unregisterHarness(sandboxBindingRef);
+});
+
+it('isolates a 400 bad result to the faulted Harness so its caller gets a definite answer and a sibling finishes two more commands', async () => {
+  const MULTI_REPORT = {
+    contract: 'openkit-worker-v2',
+    adapters: [
+      { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
+      { kind: 'pi', nativeVersion: '1.5.2', features: [] },
+    ],
+  };
+  const broker = createWorkerHarnessBroker({
+    dataRoot: '/nonexistent',
+    gateway: {} as GatewayModule,
+    runtimeConfig: {} as RuntimeConfigManager,
+    readWorkerAdmission: async () => null,
+    onRawOutputStop: async () => {},
+  });
+  const routes = new Hono();
+  broker.mountRoutes(routes as never);
+  const sandboxBindingRef = 'sbind_fault_iso';
+  const sandboxIntegrationBindingRef = 'sibind_fault_iso';
+  const headers = {
+    'content-type': 'application/json',
+    'x-openkit-sandbox-binding': sandboxBindingRef,
+    'x-openkit-integration-binding': sandboxIntegrationBindingRef,
+  };
+  const post = (route: 'poll' | 'result', body: object) =>
+    routes.request(`http://local/worker-control/harness/${route}`, {
+      method: 'POST',
+      headers: route === 'poll' ? headers : besideResult(headers),
+      body: JSON.stringify({ schemaVersion: 2, ...body }),
+    });
+  const poll = async (
+    harnesses: Array<{ harnessInstanceId: string; nextSequence: number; busy?: boolean }>
+  ) => {
+    const reply = await post('poll', { report: MULTI_REPORT, harnesses });
+    if (reply.status === 204) return null;
+    expect(reply.status).toBe(200);
+    return (await reply.json()) as Command & { readonly body: Record<string, unknown> };
+  };
+
+  broker.registerHarness({
+    harnessInstanceId: 'hinst_a',
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef,
+    requiredAdapterKind: 'codex',
+  });
+  broker.registerHarness({
+    harnessInstanceId: 'hinst_b',
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef,
+    requiredAdapterKind: 'pi',
+  });
+  broker.registerHarness({
+    harnessInstanceId: 'hinst_c',
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef,
+    requiredAdapterKind: 'codex',
+  });
+
+  const callerA = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_a0' },
+    undefined,
+    { harnessInstanceId: 'hinst_a' }
+  );
+  const cmdA = (await poll([]))!;
+  expect(cmdA).toMatchObject({ harnessInstanceId: 'hinst_a', sequence: 0 });
+  // Harness A posts an invalid result body (400): caller A gets an explicit unknown/failed error,
+  // and A's command is never dispatched again.
+  const badBodyReply = await post('result', {
+    ...cmdA,
+    disposition: 'succeeded',
+    body: { state: 'bogus' },
+  });
+  expect(badBodyReply.status).toBe(400);
+  await expect(callerA).rejects.toThrow(/invalid result body/u);
+  await expect(callerA).rejects.not.toBeInstanceOf(HarnessCommandUnsentError);
+  expect(await poll([{ harnessInstanceId: 'hinst_a', nextSequence: 0 }])).toBeNull();
+
+  // Harness C posts an invalid result envelope (400): caller C also gets an explicit failure.
+  const callerC = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_c0' },
+    undefined,
+    { harnessInstanceId: 'hinst_c' }
+  );
+  const cmdC = (await poll([]))!;
+  expect(cmdC).toMatchObject({ harnessInstanceId: 'hinst_c', sequence: 0 });
+  const badEnvelopeReply = await post('result', {
+    harnessInstanceId: 'hinst_c',
+    disposition: 'not-a-disposition',
+  });
+  expect(badEnvelopeReply.status).toBe(400);
+  await expect(callerC).rejects.toThrow(/invalid result envelope/u);
+  await expect(callerC).rejects.not.toBeInstanceOf(HarnessCommandUnsentError);
+  expect(await poll([{ harnessInstanceId: 'hinst_c', nextSequence: 0 }])).toBeNull();
+
+  // Sibling Harness B is untouched and finishes two consecutive commands cleanly.
+  const callerB0 = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_b0' },
+    undefined,
+    { harnessInstanceId: 'hinst_b' }
+  );
+  const cmdB0 = (await poll([]))!;
+  expect(cmdB0).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 0 });
+  expect((await post('result', { ...cmdB0, disposition: 'succeeded', body: CLOSED })).status).toBe(
+    204
+  );
+  expect(await callerB0).toEqual({ disposition: 'succeeded', body: CLOSED });
+
+  const callerB1 = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_b1' },
+    undefined,
+    { harnessInstanceId: 'hinst_b' }
+  );
+  const cmdB1 = (await poll([{ harnessInstanceId: 'hinst_b', nextSequence: 1 }]))!;
+  expect(cmdB1).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 1 });
+  expect((await post('result', { ...cmdB1, disposition: 'succeeded', body: CLOSED })).status).toBe(
+    204
+  );
+  expect(await callerB1).toEqual({ disposition: 'succeeded', body: CLOSED });
+
+  broker.unregisterHarness(sandboxBindingRef);
 });
 
 it('dispatches and settles multiple Harnesses concurrently on one Sandbox without blocking on a busy sibling', async () => {

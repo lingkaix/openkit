@@ -1764,6 +1764,11 @@ export async function runWorkerHarness(
       }
     }
   };
+  const holdHarness = (owner: { busy: boolean; resultRefused?: true }) => {
+    owner.resultRefused = true;
+    owner.busy = false;
+    wakePoll();
+  };
   const runHarnessCommand = (
     owner: {
       readonly harness: WorkerHarness;
@@ -1776,25 +1781,53 @@ export async function runWorkerHarness(
     owner.busy = true;
     const task = (async () => {
       try {
-        const settled = HarnessResultEnvelopeSchema.parse(await owner.harness.handle(command));
-        if (!isHarnessResultBodyValid(command.operation, settled))
-          throw new Error('Harness emitted an invalid operation result.');
+        let settled: HarnessResultEnvelope | null = null;
+        let localFault = false;
+        try {
+          const candidate = HarnessResultEnvelopeSchema.parse(await owner.harness.handle(command));
+          if (!isHarnessResultBodyValid(command.operation, candidate)) {
+            localFault = true;
+          } else {
+            settled = candidate;
+          }
+        } catch {
+          if (loopSignal.aborted) {
+            owner.busy = false;
+            return;
+          }
+          // A throwing or malformed adapter belongs only to this Harness: report an explicit
+          // unknown outcome to Core and hold only this Harness so sibling Workers continue.
+          localFault = true;
+        }
+        if (localFault) {
+          owner.resultRefused = true;
+          settled = result(command, 'unknown', { reasonCode: 'outcome_unknown' });
+        }
         const resultResponse = await requestWithOutageBudget(
           integration,
           HARNESS_RESULT_PATH,
-          JSON.stringify(settled),
+          JSON.stringify(settled!),
           loopSignal
         );
-        if (resultResponse.status === 409) {
-          // A definite refusal holds this Harness at its original sequence until Sandbox recovery.
-          // Other work still runs independently on the same Integration.
-          owner.resultRefused = true;
-          owner.busy = false;
-          wakePoll();
+        if (
+          resultResponse.status === 409 ||
+          resultResponse.status === 400 ||
+          resultResponse.status === 413
+        ) {
+          // A definite refusal of this Harness's result holds only this Harness until recovery;
+          // sibling Harnesses continue independently over the shared Integration.
+          holdHarness(owner);
           return;
         }
         if (resultResponse.status !== 204 || (await resultResponse.text()) !== '') {
-          throw new Error('Harness result was not accepted with an empty 204.');
+          // Whole-Sandbox refusals (such as 401) or broken channel replies end the shared loop.
+          throw new Error(
+            `Harness result was not accepted with an empty 204 (HTTP ${resultResponse.status}).`
+          );
+        }
+        if (localFault) {
+          holdHarness(owner);
+          return;
         }
         owner.nextSequence += 1;
         owner.busy = false;
