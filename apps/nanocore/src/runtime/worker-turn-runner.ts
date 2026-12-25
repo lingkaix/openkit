@@ -1842,7 +1842,7 @@ export function createWorkerTurnRunner(deps: {
         },
         shutdown
       );
-      assertSourceFitsFiles(source, place.cursor);
+      assertSourceFitsFiles(source, place.cursor, place);
     } catch (error) {
       if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
       logRedactedErrorCause('worker_place_refused', error, { workspaceId, turnId, launchId });
@@ -2687,6 +2687,7 @@ export function createWorkerTurnRunner(deps: {
               identity: baselineIdentity,
               commit: source?.source.commit ?? null,
               checkedOut: opened.workspaceGitBaseline?.commit ?? null,
+              hasEarlierWorkers: place.hadEarlierWorkers,
               collect: () =>
                 executeTurnTransferObject(hosts.objectExchange, 'workspace.collect', {
                   identity,

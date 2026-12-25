@@ -3,6 +3,7 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import {
   StagedWorkspaceReviewSchema,
   type WorkspaceChangedPath,
+  WorkspaceChangedPathSchema,
   type WorkspaceChangeSet,
   WorkspaceChangeSetSchema,
   WorkspaceInputSnapshotSchema,
@@ -11,7 +12,7 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { readThreadRow } from '../runtime/history-records.js';
-import { sameWorkspaceSnapshot } from '../runtime/workspace-collect-wire.js';
+import { EMPTY_DIRECTORY, sameWorkspaceSnapshot } from '../runtime/workspace-collect-wire.js';
 import {
   linkCollectionToChangeSet,
   readWorkspaceSnapshotCursor,
@@ -19,10 +20,18 @@ import {
   WorkspaceCollectionIdentitySchema,
   type WorkspaceCollectionOutcome,
 } from '../runtime/workspace-snapshot-chain.js';
-import { type CollectedFiles, readCollectedFiles } from './accepted-workspace-files.js';
+import {
+  type CollectedFiles,
+  readAcceptedFilesState,
+  readCollectedFiles,
+} from './accepted-workspace-files.js';
 import { artifactOriginThread } from './artifacts/artifact-version-records.js';
 import type { StorageReadTx, StorageWriteTx } from './core-write-operation-table.js';
 import type { WorkspaceDb } from './db.js';
+import {
+  listAttachedWorkersInTx,
+  readCommittedNoNewHeadSpecInTx,
+} from './execution-turn-storage-ops.js';
 import { mayReadThreadRecord, type StorageCaller } from './storage-caller.js';
 import type { CandidatePathFingerprint } from './workspace-candidate-parser.js';
 import {
@@ -1006,10 +1015,111 @@ export interface PreviouslyRefusedChanges {
   readonly reviewIds: string[];
 }
 
+export type TurnComparisonScope =
+  | 'since_last_accepted'
+  | 'since_work_start'
+  | 'accepted_before_restore'
+  | 'accepted_unknown';
+
 export interface ReviewProjectionMeta {
   readonly superseded: boolean;
-  readonly comparisonScope?: 'since_last_accepted' | 'since_work_start' | undefined;
+  readonly comparisonScope?: TurnComparisonScope | undefined;
+  readonly unchangedAcceptedCount?: number | null | undefined;
   readonly previouslyRefused?: PreviouslyRefusedChanges | undefined;
+}
+
+export interface TurnChangesExtraReads {
+  readonly coreTx?: StorageReadTx | undefined;
+  readonly nanohostTx?: StorageReadTx | undefined;
+}
+
+function comparisonScopeOf(
+  sourceKind: 'git' | 'non_git',
+  comparedBy: CollectedFiles['comparedBy']
+): TurnComparisonScope {
+  if (sourceKind === 'git') return 'since_work_start';
+  if (comparedBy === 'core') return 'accepted_before_restore';
+  if (comparedBy === 'nobody') return 'accepted_unknown';
+  return 'since_last_accepted';
+}
+
+function readAttachmentGeneration(identityJson: string): number | null {
+  try {
+    const parsed = JSON.parse(identityJson) as { readonly attachmentGeneration?: unknown };
+    return typeof parsed.attachmentGeneration === 'number' &&
+      Number.isInteger(parsed.attachmentGeneration) &&
+      parsed.attachmentGeneration > 0
+      ? parsed.attachmentGeneration
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+type EmptiedDirectoryOutcome =
+  | { readonly kind: 'unknown' }
+  | {
+      readonly kind: 'known';
+      readonly changedPaths: WorkspaceChangedPath[];
+      readonly fingerprints: ReadonlyMap<string, CandidatePathFingerprint>;
+    };
+
+/**
+ * Checks whether a non-Git `no_new_head` collection represents an emptied directory when files
+ * were accepted earlier. Uses ONLY the stored transfer request in `core.sqlite:host_desired_objects`
+ * (requiring BOTH `acceptedBase` and `lastCaptured` to equal `EMPTY_DIRECTORY`), never the cursor.
+ */
+function readEmptiedDirectoryOutcome(
+  tx: StorageReadTx,
+  extra: TurnChangesExtraReads | undefined,
+  row: {
+    readonly rowid: number;
+    readonly workspaceId: string;
+    readonly storageRef: string;
+    readonly workSlot: string;
+    readonly collectionId: string;
+  }
+): EmptiedDirectoryOutcome | null {
+  if (!extra?.coreTx) return null;
+  const spec = readCommittedNoNewHeadSpecInTx(extra.coreTx, {
+    storageRef: row.storageRef,
+    workSlot: row.workSlot,
+    collectionId: row.collectionId,
+  });
+  if (
+    !spec ||
+    !sameWorkspaceSnapshot(spec.acceptedBase, EMPTY_DIRECTORY) ||
+    !sameWorkspaceSnapshot(spec.lastCaptured, EMPTY_DIRECTORY)
+  ) {
+    return null;
+  }
+  const acceptedState = readAcceptedFilesState(
+    tx,
+    { workspaceId: row.workspaceId, storageRef: row.storageRef, workSlot: row.workSlot },
+    row.rowid
+  );
+  if (acceptedState.kind === 'none') return null;
+  if (acceptedState.kind === 'unknown') return { kind: 'unknown' };
+  if (acceptedState.accepted.files.size === 0) return null;
+  const fingerprints = new Map<string, CandidatePathFingerprint>();
+  const changedPaths: WorkspaceChangedPath[] = [...acceptedState.accepted.files.entries()]
+    .sort(([left], [right]) => compareCodeUnits(left, right))
+    .map(([path, file]) => {
+      fingerprints.set(path, {
+        path,
+        status: 'deleted',
+        binary: file.binary,
+        postBlobId: null,
+        ...(file.permissions ? { oldPermissions: file.permissions } : {}),
+      });
+      return WorkspaceChangedPathSchema.parse({
+        path,
+        status: 'deleted',
+        binary: file.binary,
+        ...(file.permissions ? { oldPermissions: file.permissions } : {}),
+      });
+    });
+  return { kind: 'known', changedPaths, fingerprints };
 }
 
 function samePathPostImage(a: CandidatePathFingerprint, b: CandidatePathFingerprint): boolean {
@@ -1089,7 +1199,6 @@ export function computePreviouslyRefusedChanges(
       continue;
     }
     const baseParsed = SnapshotPairSchema.safeParse(parsedResult.acceptedBase);
-    if (!baseParsed.success) continue;
     let earlierThreadId: string | null = null;
     try {
       earlierThreadId = readRetainedV1(row, () =>
@@ -1102,7 +1211,11 @@ export function computePreviouslyRefusedChanges(
     const { pathFingerprints: earlierFingerprints } = readCollectedFiles(
       tx,
       { ...slot, workspaceId },
-      { rowid: row.rowid, acceptedBase: baseParsed.data, candidate: row.candidate }
+      {
+        rowid: row.rowid,
+        acceptedBase: baseParsed.success ? baseParsed.data : null,
+        candidate: row.candidate,
+      }
     );
     for (const [path, currentFp] of currentFingerprints) {
       const earlierFp = earlierFingerprints.get(path);
@@ -1130,29 +1243,30 @@ export function readReviewProjectionMeta(
   if (!origin) return { superseded: false };
   const superseded =
     reviewStatus === 'pending' && isCollectionReviewSuperseded(tx, workspaceId, origin);
-  const comparisonScope: 'since_last_accepted' | 'since_work_start' =
-    origin.acceptedCommit !== null ? 'since_work_start' : 'since_last_accepted';
   const row = tx.get<{ readonly candidate: Buffer | null }>(
     `SELECT candidate FROM workspace_snapshot_collections
      WHERE workspace_id = ? AND rowid = ?`,
     workspaceId,
     origin.rowid
   );
+  const sourceKind: 'git' | 'non_git' = origin.acceptedCommit !== null ? 'git' : 'non_git';
+  const collected = row?.candidate
+    ? readCollectedFiles(tx, { ...origin, workspaceId }, { ...origin, candidate: row.candidate })
+    : null;
+  const comparisonScope = comparisonScopeOf(sourceKind, collected?.comparedBy ?? 'host');
+  const unchangedAcceptedCount =
+    sourceKind === 'non_git' && collected?.comparedBy === 'core' ? collected.sameCount : null;
   const previouslyRefused =
-    origin.acceptedCommit === null && row?.candidate
+    origin.acceptedCommit === null && collected
       ? computePreviouslyRefusedChanges(
           tx,
           workspaceId,
           origin,
-          readCollectedFiles(
-            tx,
-            { ...origin, workspaceId },
-            { ...origin, candidate: row.candidate }
-          ).pathFingerprints,
+          collected.pathFingerprints,
           canReadThread
         )
       : { paths: [], reviewIds: [] };
-  return { superseded, comparisonScope, previouslyRefused };
+  return { superseded, comparisonScope, unchangedAcceptedCount, previouslyRefused };
 }
 
 /**
@@ -1169,16 +1283,16 @@ function computeTurnAttribution(
     readonly workSlot: string;
     readonly outcome: string;
     readonly acceptedBase: { readonly tree: string; readonly manifest: string } | null;
+    readonly attachmentGeneration?: number | null | undefined;
+    readonly comparedBy?: CollectedFiles['comparedBy'] | undefined;
     readonly fingerprints: ReadonlyMap<string, CandidatePathFingerprint>;
   },
-  canReadThread: (threadId: string) => boolean
+  canReadThread: (threadId: string) => boolean,
+  extra?: TurnChangesExtraReads
 ): {
   readonly turnAttribution: 'exact' | 'unavailable_prior_turn';
   readonly turnChangedPaths: TurnAttributedPath[];
 } {
-  if (current.outcome === 'no_new_head') {
-    return { turnAttribution: 'exact', turnChangedPaths: [] };
-  }
   // Read lightweight metadata first so older candidate blobs are never loaded into memory (N6-B1).
   const priorRows = tx.all<{
     readonly rowid: number;
@@ -1206,6 +1320,40 @@ function computeTurnAttribution(
     current.rowid
   );
 
+  // Check whether any unrecorded Worker may have worked in this directory between the preceding
+  // recorded collection and this one (e.g. after a restore), even when the Host still has both states.
+  if (
+    extra?.coreTx &&
+    extra?.nanohostTx &&
+    current.attachmentGeneration !== undefined &&
+    current.attachmentGeneration !== null
+  ) {
+    const afterGeneration = priorRows[0]
+      ? (readAttachmentGeneration(priorRows[0].identity_json) ?? 0)
+      : 0;
+    if (current.attachmentGeneration > afterGeneration) {
+      const unrecorded = listAttachedWorkersInTx(
+        extra.coreTx,
+        extra.nanohostTx,
+        {
+          workspaceId,
+          storageRef: current.storageRef,
+          workSlot: current.workSlot,
+          afterGeneration,
+          beforeGeneration: current.attachmentGeneration,
+        },
+        { onUnknownAttempt: 'include' }
+      );
+      if (unrecorded.length > 0) {
+        return { turnAttribution: 'unavailable_prior_turn', turnChangedPaths: [] };
+      }
+    }
+  }
+
+  if (current.outcome === 'no_new_head') {
+    return { turnAttribution: 'exact', turnChangedPaths: [] };
+  }
+
   let priorCandidateFingerprints: ReadonlyMap<string, CandidatePathFingerprint> | null = null;
   let priorThreadId: string | null = null;
   for (const prior of priorRows) {
@@ -1224,30 +1372,35 @@ function computeTurnAttribution(
       if (
         current.acceptedBase &&
         priorBase.success &&
-        sameWorkspaceSnapshot(priorBase.data, current.acceptedBase) &&
         priorOutcome === 'candidate' &&
         // The base can be the empty directory again after an accept, when the Host lost the files.
         prior.isAccepted === 0
       ) {
-        const blobRow = tx.get<{ readonly candidate: Buffer | null }>(
-          `SELECT candidate
-           FROM workspace_snapshot_collections
-           WHERE workspace_id = ? AND rowid = ?`,
-          workspaceId,
-          prior.rowid
-        );
-        if (blobRow?.candidate) {
-          priorCandidateFingerprints = readCollectedFiles(
-            tx,
-            { ...current, workspaceId },
-            { rowid: prior.rowid, acceptedBase: priorBase.data, candidate: blobRow.candidate }
-          ).pathFingerprints;
-          try {
-            priorThreadId = readRetainedV1(prior, () =>
-              WorkspaceCollectionIdentitySchema.parse(JSON.parse(prior.identity_json))
-            ).threadId;
-          } catch {
-            priorThreadId = null;
+        const sameBase = sameWorkspaceSnapshot(priorBase.data, current.acceptedBase);
+        if (sameBase || current.comparedBy !== 'nobody') {
+          const blobRow = tx.get<{ readonly candidate: Buffer | null }>(
+            `SELECT candidate
+             FROM workspace_snapshot_collections
+             WHERE workspace_id = ? AND rowid = ?`,
+            workspaceId,
+            prior.rowid
+          );
+          if (blobRow?.candidate) {
+            const priorFiles = readCollectedFiles(
+              tx,
+              { ...current, workspaceId },
+              { rowid: prior.rowid, acceptedBase: priorBase.data, candidate: blobRow.candidate }
+            );
+            if (sameBase || priorFiles.comparedBy !== 'nobody') {
+              priorCandidateFingerprints = priorFiles.pathFingerprints;
+              try {
+                priorThreadId = readRetainedV1(prior, () =>
+                  WorkspaceCollectionIdentitySchema.parse(JSON.parse(prior.identity_json))
+                ).threadId;
+              } catch {
+                priorThreadId = null;
+              }
+            }
           }
         }
       }
@@ -1294,16 +1447,19 @@ export function countTurnCollectedFilesInTx(
   workspaceId: string,
   threadId: string,
   turnId: string,
-  canReadThread: (threadId: string) => boolean
+  canReadThread: (threadId: string) => boolean,
+  extra?: TurnChangesExtraReads
 ): number {
   const row = tx.get<{
     readonly rowid: number;
     readonly storage_ref: string;
     readonly work_slot: string;
+    readonly collection_id: string;
+    readonly identity_json: string;
     readonly result_json: string;
     readonly candidate: Buffer | null;
   }>(
-    `SELECT rowid, storage_ref, work_slot, result_json, candidate
+    `SELECT rowid, storage_ref, work_slot, collection_id, identity_json, result_json, candidate
      FROM workspace_snapshot_collections
      WHERE workspace_id = ?
        AND json_extract(identity_json, '$.threadId') = ?
@@ -1323,6 +1479,7 @@ export function countTurnCollectedFilesInTx(
   const outcome = String(result.outcome ?? '');
   const parsedBase = SnapshotPairSchema.safeParse(result.acceptedBase);
   const acceptedBase = parsedBase.success ? parsedBase.data : null;
+  const attachmentGeneration = readAttachmentGeneration(row.identity_json);
   if (outcome === 'empty') {
     return computeTurnAttribution(
       tx,
@@ -1333,10 +1490,41 @@ export function countTurnCollectedFilesInTx(
         workSlot: row.work_slot,
         outcome: 'empty',
         acceptedBase,
+        attachmentGeneration,
         fingerprints: new Map(),
       },
-      canReadThread
+      canReadThread,
+      extra
     ).turnChangedPaths.length;
+  }
+  if (outcome === 'no_new_head' && typeof result.acceptedCommit !== 'string') {
+    const emptied = readEmptiedDirectoryOutcome(tx, extra, {
+      rowid: row.rowid,
+      workspaceId,
+      storageRef: row.storage_ref,
+      workSlot: row.work_slot,
+      collectionId: row.collection_id,
+    });
+    if (emptied?.kind !== 'known') return 0;
+    const attribution = computeTurnAttribution(
+      tx,
+      workspaceId,
+      {
+        rowid: row.rowid,
+        storageRef: row.storage_ref,
+        workSlot: row.work_slot,
+        outcome: 'candidate',
+        acceptedBase: EMPTY_DIRECTORY,
+        attachmentGeneration,
+        comparedBy: 'core',
+        fingerprints: emptied.fingerprints,
+      },
+      canReadThread,
+      extra
+    );
+    return attribution.turnAttribution === 'exact'
+      ? attribution.turnChangedPaths.length
+      : emptied.changedPaths.length;
   }
   if (outcome !== 'candidate' || !row.candidate) return 0;
   const files = readCollectedFiles(
@@ -1353,9 +1541,12 @@ export function countTurnCollectedFilesInTx(
       workSlot: row.work_slot,
       outcome: 'candidate',
       acceptedBase,
+      attachmentGeneration,
+      comparedBy: files.comparedBy,
       fingerprints: files.pathFingerprints,
     },
-    canReadThread
+    canReadThread,
+    extra
   );
   return attribution.turnAttribution === 'exact'
     ? attribution.turnChangedPaths.length
@@ -1368,7 +1559,9 @@ export interface StoredTurnWorkspaceChanges {
   readonly turnId: string;
   readonly status: 'changed' | 'unchanged' | 'unavailable' | 'none';
   readonly sourceKind: 'git' | 'non_git' | null;
-  readonly comparisonScope: 'since_last_accepted' | 'since_work_start' | null;
+  readonly comparisonScope: TurnComparisonScope | null;
+  readonly unchangedAcceptedCount: number | null;
+  readonly isDirectoryEmpty?: boolean | undefined;
   readonly turnAttribution: 'exact' | 'unavailable_prior_turn' | null;
   readonly unavailableCause: string | null;
   readonly collectionId: string | null;
@@ -1399,7 +1592,8 @@ export function readTurnWorkspaceChangesInDb(
   workspaceId: string,
   threadId: string,
   turnId: string,
-  canReadThread: (threadId: string) => boolean
+  canReadThread: (threadId: string) => boolean,
+  extra?: TurnChangesExtraReads
 ): StoredTurnWorkspaceChanges {
   const row = tx.get<{
     readonly rowid: number;
@@ -1431,6 +1625,7 @@ export function readTurnWorkspaceChangesInDb(
       status: 'none',
       sourceKind: null,
       comparisonScope: null,
+      unchangedAcceptedCount: null,
       turnAttribution: null,
       unavailableCause: null,
       collectionId: null,
@@ -1456,6 +1651,7 @@ export function readTurnWorkspaceChangesInDb(
       status: 'unavailable',
       sourceKind: null,
       comparisonScope: null,
+      unchangedAcceptedCount: null,
       turnAttribution: null,
       unavailableCause: typeof result.cause === 'string' ? result.cause : 'unknown',
       collectionId: identity.collectionId,
@@ -1469,7 +1665,7 @@ export function readTurnWorkspaceChangesInDb(
 
   const sourceKind: 'git' | 'non_git' =
     typeof result.acceptedCommit === 'string' ? 'git' : 'non_git';
-  const comparisonScope: 'since_last_accepted' | 'since_work_start' =
+  const defaultScope: TurnComparisonScope =
     sourceKind === 'git' ? 'since_work_start' : 'since_last_accepted';
   const parsedAcceptedBase = SnapshotPairSchema.safeParse(result.acceptedBase);
   const acceptedBase = parsedAcceptedBase.success ? parsedAcceptedBase.data : null;
@@ -1484,9 +1680,11 @@ export function readTurnWorkspaceChangesInDb(
         workSlot: row.work_slot,
         outcome: 'empty',
         acceptedBase,
+        attachmentGeneration: identity.attachmentGeneration,
         fingerprints: new Map(),
       },
-      canReadThread
+      canReadThread,
+      extra
     );
     return {
       workspaceId,
@@ -1494,7 +1692,8 @@ export function readTurnWorkspaceChangesInDb(
       turnId,
       status: attribution.turnChangedPaths.length > 0 ? 'changed' : 'unchanged',
       sourceKind,
-      comparisonScope,
+      comparisonScope: defaultScope,
+      unchangedAcceptedCount: null,
       turnAttribution: attribution.turnAttribution,
       unavailableCause: null,
       collectionId: identity.collectionId,
@@ -1507,14 +1706,115 @@ export function readTurnWorkspaceChangesInDb(
   }
 
   if (outcome !== 'candidate' || !row.candidate) {
+    if (outcome === 'no_new_head' && sourceKind === 'non_git') {
+      const emptied = readEmptiedDirectoryOutcome(tx, extra, {
+        rowid: row.rowid,
+        workspaceId,
+        storageRef: row.storage_ref,
+        workSlot: row.work_slot,
+        collectionId: row.collection_id,
+      });
+      if (emptied?.kind === 'known') {
+        const attribution = computeTurnAttribution(
+          tx,
+          workspaceId,
+          {
+            rowid: row.rowid,
+            storageRef: row.storage_ref,
+            workSlot: row.work_slot,
+            outcome: 'candidate',
+            acceptedBase: EMPTY_DIRECTORY,
+            attachmentGeneration: identity.attachmentGeneration,
+            comparedBy: 'core',
+            fingerprints: emptied.fingerprints,
+          },
+          canReadThread,
+          extra
+        );
+        return {
+          workspaceId,
+          threadId,
+          turnId,
+          status: 'changed',
+          sourceKind,
+          comparisonScope: 'accepted_before_restore',
+          unchangedAcceptedCount: 0,
+          isDirectoryEmpty: true,
+          turnAttribution: attribution.turnAttribution,
+          unavailableCause: null,
+          collectionId: identity.collectionId,
+          turnChangedPaths: attribution.turnChangedPaths,
+          changedPaths: emptied.changedPaths,
+          diffSummary: {
+            filesChanged: emptied.changedPaths.length,
+            additions: 0,
+            deletions: 0,
+          },
+          patchPayload: null,
+          review: null,
+        };
+      }
+      if (emptied?.kind === 'unknown') {
+        const attribution = computeTurnAttribution(
+          tx,
+          workspaceId,
+          {
+            rowid: row.rowid,
+            storageRef: row.storage_ref,
+            workSlot: row.work_slot,
+            outcome: 'no_new_head',
+            acceptedBase: EMPTY_DIRECTORY,
+            attachmentGeneration: identity.attachmentGeneration,
+            comparedBy: 'nobody',
+            fingerprints: new Map(),
+          },
+          canReadThread,
+          extra
+        );
+        return {
+          workspaceId,
+          threadId,
+          turnId,
+          status: 'changed',
+          sourceKind,
+          comparisonScope: 'accepted_unknown',
+          unchangedAcceptedCount: null,
+          isDirectoryEmpty: true,
+          turnAttribution: attribution.turnAttribution,
+          unavailableCause: null,
+          collectionId: identity.collectionId,
+          turnChangedPaths: [],
+          changedPaths: [],
+          diffSummary: null,
+          patchPayload: null,
+          review: null,
+        };
+      }
+    }
+    const attribution = computeTurnAttribution(
+      tx,
+      workspaceId,
+      {
+        rowid: row.rowid,
+        storageRef: row.storage_ref,
+        workSlot: row.work_slot,
+        outcome: 'no_new_head',
+        acceptedBase,
+        attachmentGeneration: identity.attachmentGeneration,
+        fingerprints: new Map(),
+      },
+      canReadThread,
+      extra
+    );
     return {
       workspaceId,
       threadId,
       turnId,
       status: 'unchanged',
       sourceKind,
-      comparisonScope,
-      turnAttribution: 'exact',
+      comparisonScope: defaultScope,
+      unchangedAcceptedCount: null,
+      turnAttribution: attribution.turnAttribution,
       unavailableCause: null,
       collectionId: identity.collectionId,
       turnChangedPaths: [],
@@ -1530,6 +1830,9 @@ export function readTurnWorkspaceChangesInDb(
     { workspaceId, storageRef: row.storage_ref, workSlot: row.work_slot },
     { rowid: row.rowid, acceptedBase, candidate: row.candidate }
   );
+  const comparisonScope = comparisonScopeOf(sourceKind, files.comparedBy);
+  const unchangedAcceptedCount =
+    sourceKind === 'non_git' && files.comparedBy === 'core' ? files.sameCount : null;
   const attribution = computeTurnAttribution(
     tx,
     workspaceId,
@@ -1539,9 +1842,12 @@ export function readTurnWorkspaceChangesInDb(
       workSlot: row.work_slot,
       outcome: 'candidate',
       acceptedBase,
+      attachmentGeneration: identity.attachmentGeneration,
+      comparedBy: files.comparedBy,
       fingerprints: files.pathFingerprints,
     },
-    canReadThread
+    canReadThread,
+    extra
   );
   const previouslyRefused =
     sourceKind === 'non_git' && acceptedBase
@@ -1610,6 +1916,7 @@ export function readTurnWorkspaceChangesInDb(
       status: 'unchanged',
       sourceKind,
       comparisonScope,
+      unchangedAcceptedCount,
       turnAttribution: attribution.turnAttribution,
       unavailableCause: null,
       collectionId: identity.collectionId,
@@ -1628,6 +1935,7 @@ export function readTurnWorkspaceChangesInDb(
     status: 'changed',
     sourceKind,
     comparisonScope,
+    unchangedAcceptedCount,
     turnAttribution: attribution.turnAttribution,
     unavailableCause: null,
     collectionId: identity.collectionId,

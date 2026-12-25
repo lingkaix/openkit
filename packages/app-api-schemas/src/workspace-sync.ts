@@ -35,7 +35,12 @@ export const PreviouslyRefusedChangesSchema = z
   .strict();
 
 /** What baseline a candidate diff compares against. */
-export const TurnComparisonScopeSchema = z.enum(['since_last_accepted', 'since_work_start']);
+export const TurnComparisonScopeSchema = z.enum([
+  'since_last_accepted',
+  'since_work_start',
+  'accepted_before_restore',
+  'accepted_unknown',
+]);
 
 /** Whether Core can attribute exact paths to this Turn or an earlier Turn's files were unavailable. */
 export const TurnAttributionStatusSchema = z.enum(['exact', 'unavailable_prior_turn']);
@@ -55,6 +60,7 @@ export const TurnAttributedPathSchema = z
 export const WorkspaceSyncReviewViewSchema = WorkspaceSyncReviewItemSchema.extend({
   superseded: z.boolean().optional(),
   comparisonScope: TurnComparisonScopeSchema.optional(),
+  unchangedAcceptedCount: z.number().int().nonnegative().nullable().optional(),
   previouslyRefused: PreviouslyRefusedChangesSchema.optional(),
 }).strict();
 
@@ -197,6 +203,8 @@ export const GetTurnWorkspaceChangesResponseSchema = z
     status: z.enum(['changed', 'unchanged', 'unavailable', 'none']),
     sourceKind: z.enum(['git', 'non_git']).nullable(),
     comparisonScope: TurnComparisonScopeSchema.nullable(),
+    unchangedAcceptedCount: z.number().int().nonnegative().nullable(),
+    isDirectoryEmpty: z.boolean().optional(),
     turnAttribution: TurnAttributionStatusSchema.nullable(),
     unavailableCause: z.string().min(1).nullable(),
     collectionId: z.string().min(1).nullable(),

@@ -193,6 +193,9 @@ describe('a directory whose accepted files the Host no longer has', () => {
         newPermissions: '0700',
       },
     ]);
+    expect(changes.comparisonScope).toBe('accepted_before_restore');
+    expect(changes.unchangedAcceptedCount).toBe(9);
+    expect(changes.isDirectoryEmpty).toBeUndefined();
     expect(changes.turnChangedPaths).toEqual(changes.changedPaths);
   });
 
@@ -213,6 +216,8 @@ describe('a directory whose accepted files the Host no longer has', () => {
     decide(first, 'rejected');
     loseBase();
     const changes = await collect('now');
+    expect(changes.comparisonScope).toBe('accepted_unknown');
+    expect(changes.unchangedAcceptedCount).toBeNull();
     expect(summaryOf(changes)).toContain('it cannot tell which of them are new');
     expect(changes.changedPaths).not.toContainEqual(expect.objectContaining({ status: 'deleted' }));
   });
@@ -221,6 +226,8 @@ describe('a directory whose accepted files the Host no longer has', () => {
     decide(await collect('first'), 'rejected');
     loseBase();
     const changes = await collect('now');
+    expect(changes.comparisonScope).toBe('since_last_accepted');
+    expect(changes.unchangedAcceptedCount).toBeNull();
     // The Host also lists the two new directories. They are not files.
     expect(changes.changedPaths.map(({ path }) => path)).toEqual([
       '.gitignore',
@@ -297,6 +304,171 @@ describe('a directory whose accepted files the Host no longer has', () => {
         'run.sh',
       ],
       reviewIds: [refusedAfterAccept.review!.reviewId],
+    });
+  });
+
+  it('does not silently drop a refused review when its stored acceptedBase is damaged', async () => {
+    const refused = await collect('first');
+    decide(refused, 'rejected');
+    fixture.workspace
+      .prepare(
+        `UPDATE workspace_snapshot_collections
+         SET result_json = json_set(result_json, '$.acceptedBase', 'damaged')
+         WHERE collection_id = 'col_first'`
+      )
+      .run();
+    loseBase();
+
+    const changes = await collect('now');
+    expect(changes.review?.previouslyRefused).toEqual({
+      paths: ['docs/kept.md', 'docs/private.md'],
+      reviewIds: [refused.review!.reviewId],
+    });
+  });
+
+  it('separates an emptied directory from an unchanged non-empty directory using only the stored request', async () => {
+    const recordNoNewHead = async (
+      name: string,
+      specPairs: {
+        readonly acceptedBase: WorkspaceSnapshotPair;
+        readonly lastCaptured: WorkspaceSnapshotPair;
+      } | null
+    ) => {
+      const identity = identityOf(name);
+      await client().write(await target('write'), capturePublish, {
+        workspaceId: fixture.workspaceId,
+        caller: CORE_CALLER,
+        capture: {
+          action: 'accept',
+          identity,
+          source: null,
+          result: { outcome: 'no_new_head', unstable: false },
+          idleAnchor: null,
+        },
+        candidateBytes: null,
+      });
+      if (specPairs) {
+        const now = '2026-12-25T07:00:00.000Z';
+        const spec = {
+          operation: 'collect',
+          incarnationId: identity.sandboxId,
+          sandboxId: identity.sandboxId,
+          mode: 'capture',
+          storageRef: identity.storageRef,
+          scopeDigest: identity.scopeDigest,
+          attachmentGeneration: identity.attachmentGeneration,
+          workSlot: identity.workSlot,
+          collectionId: identity.collectionId,
+          acceptedBase: specPairs.acceptedBase,
+          lastCaptured: specPairs.lastCaptured,
+          hasCredentialChecks: true,
+          attemptNonce: `att_${name}`,
+        };
+        const status = {
+          id: `obj_${name}`,
+          kind: 'transfer',
+          phase: 'succeeded',
+          attempt: 1,
+          result: { requestId: `obj_${name}`, outcome: 'no_new_head', unstable: false },
+        };
+        fixture.core
+          .prepare(
+            `INSERT INTO host_desired_objects (
+               target_id, object_id, kind, want, spec_json, spec_digest,
+               desired_revision, ever_contacted, origin_epoch_id, settlement_meta_json,
+               created_at, updated_at, last_observed_epoch, last_observed_seq,
+               last_observed_attempt, last_status_json, settled_at, forgotten_at, schema_version
+             ) VALUES ('host_1', ?, 'transfer', 'run', ?, ?, 1, 1, NULL, NULL, ?, ?, 'hepoch_1', 1, 1, ?, ?, NULL, 1)`
+          )
+          .run(
+            `obj_${name}`,
+            JSON.stringify(spec),
+            `sha256:${'1'.repeat(64)}`,
+            now,
+            now,
+            JSON.stringify(status),
+            now
+          );
+      }
+      return identity.turnId;
+    };
+
+    // 1. Nothing accepted yet, directory has files (`acceptedBase = EMPTY`, `lastCaptured = H_first`):
+    //    `no_new_head` means unchanged, NEVER an emptied directory.
+    await collect('first', 'unaccepted_first');
+    const nonEmptyTurnId = await recordNoNewHead('unchanged_with_files', {
+      acceptedBase: EMPTY_DIRECTORY,
+      lastCaptured: hostStep('first').head,
+    });
+    expect(await readTurn(nonEmptyTurnId)).toMatchObject({
+      status: 'unchanged',
+      comparisonScope: 'since_last_accepted',
+      unchangedAcceptedCount: null,
+      changedPaths: [],
+    });
+    expect((await readTurn(nonEmptyTurnId)).isDirectoryEmpty).toBeUndefined();
+
+    // 2. Files accepted earlier, base lost, directory now empty (`acceptedBase = EMPTY` AND `lastCaptured = EMPTY`).
+    loseBase();
+    const acceptedFirst = await collect('first', 'acc_first');
+    decide(acceptedFirst, 'accepted');
+    decide(await collect('second', 'acc_second'), 'accepted');
+    loseBase();
+    const emptiedTurnId = await recordNoNewHead('emptied_dir', {
+      acceptedBase: EMPTY_DIRECTORY,
+      lastCaptured: EMPTY_DIRECTORY,
+    });
+    const emptied = await readTurn(emptiedTurnId);
+    expect(emptied).toMatchObject({
+      status: 'changed',
+      comparisonScope: 'accepted_before_restore',
+      unchangedAcceptedCount: 0,
+      isDirectoryEmpty: true,
+      review: null,
+      patchPayload: null,
+      diffSummary: { filesChanged: 8, additions: 0, deletions: 0 },
+    });
+    expect(emptied.changedPaths.map(({ path, status }) => [path, status])).toEqual([
+      ['docs/changed.md', 'deleted'],
+      ['docs/gone.md', 'deleted'],
+      ['docs/kept.md', 'deleted'],
+      ['docs/old name.md', 'deleted'],
+      ['docs/private.md', 'deleted'],
+      ['docs/second.md', 'deleted'],
+      ['notes.log', 'deleted'],
+      ['run.sh', 'deleted'],
+    ]);
+
+    // 3. Cursor moves to non-empty later, and a `no_new_head` with NO stored request never falls back to cursor.
+    const noRequestTurnId = await recordNoNewHead('no_stored_request', null);
+    expect(await readTurn(noRequestTurnId)).toMatchObject({
+      status: 'unchanged',
+      changedPaths: [],
+    });
+    expect((await readTurn(noRequestTurnId)).isDirectoryEmpty).toBeUndefined();
+
+    const laterNonEmpty = await collect('now', 'later_non_empty');
+    decide(laterNonEmpty, 'accepted');
+    // Re-reading the earlier emptied-directory Turn stays immutable even though cursor moved.
+    const rereadEmptied = await readTurn(emptiedTurnId);
+    expect(rereadEmptied.isDirectoryEmpty).toBe(true);
+    expect(rereadEmptied.changedPaths).toHaveLength(8);
+
+    // 4. Chain gap on an emptied directory reports accepted_unknown without inventing paths.
+    decide(laterNonEmpty, 'rejected');
+    decide(acceptedFirst, 'rejected');
+    loseBase();
+    const gapEmptiedTurnId = await recordNoNewHead('gap_emptied', {
+      acceptedBase: EMPTY_DIRECTORY,
+      lastCaptured: EMPTY_DIRECTORY,
+    });
+    expect(await readTurn(gapEmptiedTurnId)).toMatchObject({
+      status: 'changed',
+      comparisonScope: 'accepted_unknown',
+      unchangedAcceptedCount: null,
+      isDirectoryEmpty: true,
+      changedPaths: [],
+      review: null,
     });
   });
 });

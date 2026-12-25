@@ -29,10 +29,16 @@ interface AcceptedFile {
 }
 
 /** The accepted state of a directory: its files, and the permissions of the directories in it. */
-interface AcceptedFiles {
+export interface AcceptedFiles {
   readonly files: Map<string, AcceptedFile>;
   readonly directories: Map<string, string>;
 }
+
+/** What Core can reconstruct from accepted reviews before one collection in a directory. */
+export type AcceptedFilesState =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'unknown' }
+  | { readonly kind: 'known'; readonly accepted: AcceptedFiles };
 
 interface AcceptedReview {
   readonly rowid: number;
@@ -212,6 +218,19 @@ function toChangedPath(change: CandidatePathFingerprint): WorkspaceChangedPath {
   });
 }
 
+/** Reconstructs the accepted files of a directory before one collection from its accepted-review chain. */
+export function readAcceptedFilesState(
+  tx: StorageReadTx,
+  place: WorkerDirectory,
+  beforeRowid: number
+): AcceptedFilesState {
+  const reviews = readAcceptedReviews(tx, place, beforeRowid);
+  if (reviews.length === 0) return { kind: 'none' };
+  const chain = chainOf(reviews);
+  const accepted = chain && readChain(tx, place.workspaceId, chain);
+  return accepted ? { kind: 'known', accepted } : { kind: 'unknown' };
+}
+
 /**
  * Reads what one collection changed. The Host compares the files with the accepted ones, and Core takes
  * that comparison as it is. Only when the Host had to compare with an empty directory although files
@@ -231,13 +250,11 @@ export function readCollectedFiles(
   const byHost: CollectedFiles = { ...parsed, comparedBy: 'host', sameCount: 0 };
   if (!collection.acceptedBase || !sameWorkspaceSnapshot(collection.acceptedBase, EMPTY_DIRECTORY))
     return byHost;
-  const reviews = readAcceptedReviews(tx, place, collection.rowid);
-  if (reviews.length === 0) return byHost;
-  const chain = chainOf(reviews);
-  const accepted = chain && readChain(tx, place.workspaceId, chain);
-  if (!accepted) return { ...byHost, comparedBy: 'nobody' };
+  const state = readAcceptedFilesState(tx, place, collection.rowid);
+  if (state.kind === 'none') return byHost;
+  if (state.kind === 'unknown') return { ...byHost, comparedBy: 'nobody' };
 
-  const { changes, sameCount } = compare(accepted, parsed);
+  const { changes, sameCount } = compare(state.accepted, parsed);
   const partsOf = (...statuses: CandidatePathFingerprint['status'][]) =>
     selectPatch(
       parsed.patchBytes,

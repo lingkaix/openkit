@@ -1,4 +1,5 @@
 import { type Item, type ItemType, ItemTypeSchema } from '@openkit/protocol';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import {
   decodeStoredItem,
   type HistoryReader,
@@ -30,6 +31,8 @@ export interface ItemsOnTheirWay {
 
 /** One visible Thread in one read transaction, and what its reader may see of it. */
 export interface TimelineReader extends HistoryReader {
+  readonly coreTx?: StorageReadTx | undefined;
+  readonly nanohostTx?: StorageReadTx | undefined;
   readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
   readonly threadId: string;
   /** Whether the caller may see an Item. One that names another record can be hidden. */

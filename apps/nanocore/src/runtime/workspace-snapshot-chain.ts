@@ -24,6 +24,7 @@ import { OperationError } from '../operation-error-core.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 
 import {
+  EMPTY_DIRECTORY,
   sameWorkspaceSnapshot,
   WorkspaceCollectionError,
   type WorkspaceSnapshotPair,
@@ -727,6 +728,58 @@ export function moveAcceptedBase(
     place.storageRef,
     place.workSlot
   );
+}
+
+/**
+ * Moves a directory's snapshot cursor after the Host reported that a named snapshot is gone,
+ * only while the cursor still matches the exact pair that the refused request named.
+ * Returns true when the cursor moved, false when nothing changed (stale cursor, Git base loss,
+ * already at target, or missing cursor).
+ */
+export function recoverWorkspaceSnapshotCursor(
+  tx: StorageWriteTx,
+  place: Pick<WorkspaceCollectionIdentity, 'workspaceId' | 'storageRef' | 'workSlot'>,
+  expected: {
+    readonly acceptedBase: WorkspaceSnapshotPair;
+    readonly head: WorkspaceSnapshotPair;
+  },
+  cause: 'snapshot_unavailable' | 'accepted_base_unknown'
+): boolean {
+  const cursor = readWorkspaceSnapshotCursor(tx, place);
+  if (!cursor) return false;
+  if (
+    !sameWorkspaceSnapshot(cursor.acceptedBase, expected.acceptedBase) ||
+    !sameWorkspaceSnapshot(cursor.head, expected.head)
+  ) {
+    return false;
+  }
+  if (cause === 'snapshot_unavailable') {
+    if (sameWorkspaceSnapshot(cursor.head, cursor.acceptedBase)) return false;
+    tx.run(
+      'UPDATE workspace_snapshot_cursors SET head_json = ? WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ?',
+      JSON.stringify(cursor.acceptedBase),
+      place.workspaceId,
+      place.storageRef,
+      place.workSlot
+    );
+    return true;
+  }
+  if (cursor.acceptedCommit !== null) return false;
+  if (
+    sameWorkspaceSnapshot(cursor.acceptedBase, EMPTY_DIRECTORY) &&
+    sameWorkspaceSnapshot(cursor.head, EMPTY_DIRECTORY)
+  ) {
+    return false;
+  }
+  tx.run(
+    'UPDATE workspace_snapshot_cursors SET accepted_base_json = ?, head_json = ? WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ?',
+    JSON.stringify(EMPTY_DIRECTORY),
+    JSON.stringify(EMPTY_DIRECTORY),
+    place.workspaceId,
+    place.storageRef,
+    place.workSlot
+  );
+  return true;
 }
 
 /** Closed capture source facts; SQL alone owns receipts, cursors and disposition. */

@@ -80,6 +80,8 @@ export const threadTimelineOperations = defineOwnerStorageOperations('History', 
     kind: 'read',
     op: 'history.thread.timeline',
     families: ['workspace'] as const,
+    readsCore: true,
+    readsNanoHost: true,
     validateInput: parseTimelineRequest,
     bindSubject: ({ owner }: TimelineRequest) => `workspace:${owner.workspaceId}`,
     authorize: authorizeHistoryCaller,
@@ -101,6 +103,8 @@ function openThread(
   };
   return {
     ...history,
+    coreTx: ctx.coreTx,
+    nanohostTx: ctx.nanohostTx,
     threadId: input.threadId,
     mayRead: (item) =>
       (item.type !== 'artifact-reference' || facts.mayReadArtifacts) &&

@@ -164,7 +164,8 @@ function collectedFilesChangedCount(reader: TimelineReader, turnId: string): num
     reader.owner.workspaceId,
     reader.threadId,
     turnId,
-    reader.canReadThread
+    reader.canReadThread,
+    { coreTx: reader.coreTx, nanohostTx: reader.nanohostTx }
   );
 }
 

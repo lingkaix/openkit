@@ -422,7 +422,8 @@ export class OutsideHost {
     turn
   ) => turn.transcript(path);
   /** What the Host reports about the files of the Worker, or the archive of changed files that it sends; `undefined` keeps the ordinary report about what is in its directory. */
-  collected: (mode: 'baseline' | 'capture') => Json | Buffer | undefined = () => undefined;
+  collected: (mode: 'baseline' | 'capture', spec?: Json) => Json | Buffer | undefined = () =>
+    undefined;
   /** What Core asked the Host to collect, in the order of its requests. */
   readonly collections: Json[] = [];
   /** The credentials that Core told the Host to look for, in the order of its requests. */
@@ -528,7 +529,16 @@ export class OutsideHost {
       });
     for (const [storageRef, { worktrees, conversations, targets, attached }] of like.#volumes)
       this.#volumes.set(storageRef, {
-        worktrees: new Map([...worktrees].map(([path, tree]) => [path, { ...tree }])),
+        worktrees: new Map(
+          [...worktrees].map(([path, tree]) => [
+            path,
+            {
+              ...tree,
+              ...(tree.retention ? { retention: { ...tree.retention } } : {}),
+              ...(tree.collectAnswers ? { collectAnswers: new Map(tree.collectAnswers) } : {}),
+            },
+          ])
+        ),
         conversations: new Map(conversations),
         targets: new Map(targets),
         attached: attached && { ...attached },
@@ -1119,6 +1129,15 @@ export class OutsideHost {
     worktree.changes = changes;
   }
 
+  /** Removes all files from the directory of this Worker, leaving it empty. */
+  clear({ package: { extensions }, place }: WorkerTurn): void {
+    const { slots } = extensions.openkit.sessionWorkspace.layout;
+    const { path } = slots.find(({ kind }: Json) => kind === 'worktree');
+    const worktree = this.#volumes.get(place.spec.storage.storageRef)?.worktrees.get(path);
+    if (!worktree) throw new Error('This Worker has no directory.');
+    worktree.changes = undefined;
+  }
+
   /** The Host reads only the directory that the session of the Worker made in this volume. */
   // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
   async #collect(id: string, sandbox: Sandbox | undefined, spec: any): Promise<Json | undefined> {
@@ -1130,17 +1149,95 @@ export class OutsideHost {
         ? this.#worktree(spec.storageRef, spec.workSlot)
         : undefined;
     if (!worktree) return { outcome: 'effect_failed' };
-    const report = this.collected(spec.mode) ?? (spec.mode === 'capture' && worktree.changes);
-    if (Buffer.isBuffer(report))
-      return hasCredential(report, checks)
-        ? { outcome: 'credential_hit', file: CHANGED_FILE }
-        : this.#sendChanges(id, spec, report);
-    return (
-      report ||
-      (spec.mode === 'baseline'
-        ? { outcome: 'baseline', head: worktree.checkout ? REPOSITORY_HEAD : EMPTY_HEAD }
-        : { outcome: 'no_new_head', unstable: false })
-    );
+
+    const remembered = worktree.collectAnswers?.get(id);
+    if (remembered) {
+      if (remembered.upload) {
+        await this.#uploadArchive(
+          id,
+          remembered.upload.spec,
+          remembered.upload.archive,
+          remembered.upload.head
+        );
+      }
+      return remembered.result;
+    }
+    const remember = (result: Json, upload?: StoredCollectAnswer['upload']): Json => {
+      worktree.collectAnswers ??= new Map();
+      worktree.collectAnswers.set(id, { result, ...(upload ? { upload } : {}) });
+      return result;
+    };
+
+    const scripted = this.collected(spec.mode, spec);
+    if (scripted && !Buffer.isBuffer(scripted)) return scripted;
+
+    if (spec.mode === 'baseline') {
+      // Matches workspace_collect.rs baseline() (lines 1096, 1143-1145).
+      if (worktree.retention?.accepted) return { outcome: 'effect_failed' };
+      const source = Buffer.isBuffer(scripted) ? scripted : worktree.changes;
+      if (source && hasCredential(source, checks)) {
+        return remember({ outcome: 'credential_hit', file: CHANGED_FILE });
+      }
+      const head = source ? pairOf(source) : worktree.checkout ? REPOSITORY_HEAD : EMPTY_HEAD;
+      worktree.retention = { baseline: head };
+      return remember({ outcome: 'baseline', head });
+    }
+
+    // Matches workspace_collect.rs prepare() (lines 1206-1226).
+    const acceptedBase = spec.acceptedBase as SnapshotPair | undefined;
+    const previousHead = spec.lastCaptured as SnapshotPair | undefined;
+    if (!acceptedBase || !previousHead) return { outcome: 'effect_failed' };
+    if (!hasRetainedPair(worktree.retention, acceptedBase)) {
+      return remember({ outcome: 'recovery_required', cause: 'accepted_base_unknown' });
+    }
+    if (
+      !samePair(previousHead, acceptedBase) &&
+      !hasRetainedPair(worktree.retention, previousHead)
+    ) {
+      return remember({ outcome: 'recovery_required', cause: 'snapshot_unavailable' });
+    }
+    const nextPending =
+      worktree.retention?.pending && !samePair(worktree.retention.pending, previousHead)
+        ? worktree.retention.pending
+        : undefined;
+    const prepared: WorktreeRetention = {
+      accepted: acceptedBase,
+      head: previousHead,
+      ...(nextPending ? { pending: nextPending } : {}),
+    };
+    worktree.retention = prepared;
+
+    const archive = Buffer.isBuffer(scripted) ? scripted : worktree.changes;
+    if (archive && hasCredential(archive, checks)) {
+      return remember({ outcome: 'credential_hit', file: CHANGED_FILE });
+    }
+    const currentHead = archive
+      ? pairOf(archive)
+      : worktree.checkout
+        ? REPOSITORY_HEAD
+        : EMPTY_HEAD;
+    // Matches workspace_collect.rs collect_between()/finish_unchanged() (lines 1080, 1228-1240).
+    if (samePair(currentHead, previousHead)) {
+      return remember({ outcome: 'no_new_head', unstable: false });
+    }
+    // Matches workspace_collect.rs finish_new() empty revert + prune (lines 1260-1282).
+    if (samePair(currentHead, acceptedBase)) {
+      worktree.retention = { accepted: acceptedBase, head: previousHead, pending: currentHead };
+      return remember({
+        outcome: 'empty',
+        head: currentHead,
+        previousHead,
+        acceptedBase,
+        unstable: false,
+      });
+    }
+    if (!archive) {
+      return remember({ outcome: 'no_new_head', unstable: false });
+    }
+    // Matches workspace_collect.rs finish_new() candidate + prune (lines 1243-1299).
+    const result = await this.#sendChanges(id, spec, archive, currentHead);
+    worktree.retention = { accepted: acceptedBase, head: previousHead, pending: currentHead };
+    return remember(result, { archive, spec, head: currentHead });
   }
 
   /** Asks Core what to look for. The Host reads no directory without a complete answer. */
@@ -1161,10 +1258,9 @@ export class OutsideHost {
   }
 
   // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
-  async #sendChanges(id: string, spec: any, archive: Buffer): Promise<Json> {
-    const facts = { byteLength: archive.byteLength, sha256: sha256(archive), unstable: false };
-    const pair = ({ tree, manifest }: Json) => `${tree} ${manifest}`;
-    const head = { tree: hex(archive).slice(0, 40), manifest: hex(archive).slice(24) };
+  async #uploadArchive(id: string, spec: any, archive: Buffer, head: SnapshotPair): Promise<void> {
+    const facts = { byteLength: archive.byteLength, sha256: sha256(archive) };
+    const pair = ({ tree, manifest }: SnapshotPair) => `${tree} ${manifest}`;
     const { status } = await this.#request(NANOHOST_OBJECT_BYTE_PATHS.collectUpload, archive, {
       'content-length': String(facts.byteLength),
       'content-type': 'application/octet-stream',
@@ -1178,6 +1274,12 @@ export class OutsideHost {
       'x-openkit-unstable': 'false',
     });
     if (status !== 204) throw new Error(`Core refused the changed files: ${status}`);
+  }
+
+  // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
+  async #sendChanges(id: string, spec: any, archive: Buffer, head: SnapshotPair): Promise<Json> {
+    const facts = { byteLength: archive.byteLength, sha256: sha256(archive), unstable: false };
+    await this.#uploadArchive(id, spec, archive, head);
     const { acceptedBase, lastCaptured: previousHead } = spec;
     return { ...facts, outcome: 'candidate', head, previousHead, acceptedBase };
   }
@@ -1385,10 +1487,59 @@ function hasCredential(files: Buffer, { runtimeEnv, loopbackDigests }: CollectCh
   return false;
 }
 
+interface SnapshotPair {
+  readonly tree: string;
+  readonly manifest: string;
+}
+
+interface WorktreeRetention {
+  baseline?: SnapshotPair | undefined;
+  accepted?: SnapshotPair | undefined;
+  head?: SnapshotPair | undefined;
+  pending?: SnapshotPair | undefined;
+}
+
+interface StoredCollectAnswer {
+  readonly result: Json;
+  readonly upload?:
+    | {
+        readonly archive: Buffer;
+        readonly spec: Json;
+        readonly head: SnapshotPair;
+      }
+    | undefined;
+}
+
+function samePair(left: SnapshotPair | undefined, right: SnapshotPair | undefined): boolean {
+  return Boolean(left && right && left.tree === right.tree && left.manifest === right.manifest);
+}
+
+function pairOf(archive: Buffer): SnapshotPair {
+  return { tree: hex(archive).slice(0, 40), manifest: hex(archive).slice(24) };
+}
+
+function hasRetainedPair(
+  retention: WorktreeRetention | undefined,
+  pair: SnapshotPair | undefined
+): boolean {
+  if (!pair) return false;
+  // Matches workspace_collect.rs ensure_empty_pair: EMPTY_HEAD is always constructible.
+  if (samePair(pair, EMPTY_HEAD)) return true;
+  if (!retention) return false;
+  return (
+    samePair(pair, retention.baseline) ||
+    samePair(pair, retention.accepted) ||
+    samePair(pair, retention.head) ||
+    samePair(pair, retention.pending)
+  );
+}
+
 /** One working directory: the address of the repository in it, and the files that a Worker left. */
 interface Worktree {
   readonly checkout: string | null;
-  changes?: Buffer;
+  changes?: Buffer | undefined;
+  retention?: WorktreeRetention | undefined;
+  collectAnswers?: Map<string, StoredCollectAnswer> | undefined;
 }
 
 /** What stays on the Host when a Sandbox ends. */

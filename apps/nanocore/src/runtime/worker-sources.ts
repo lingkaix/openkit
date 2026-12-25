@@ -190,9 +190,19 @@ export function assertAdmittedSource(admittedJson: string, source: WorkerSource 
  */
 export function assertSourceFitsFiles(
   source: WorkerSource | null,
-  cursor: WorkspaceSnapshotCursor | null
+  cursor: WorkspaceSnapshotCursor | null,
+  earlier?: { readonly hadEarlierWorkers: boolean; readonly hadEarlierGitWorkers: boolean }
 ): void {
-  if (!cursor || cursor.acceptedCommit === (source?.source.commit ?? null)) return;
+  if (!cursor) {
+    if (earlier?.hadEarlierWorkers && (source !== null || earlier.hadEarlierGitWorkers)) {
+      blocked(
+        'The earlier directory has Git work that began after the backup, so Core cannot know its starting commit.',
+        'Start a new Task to work in a new directory.'
+      );
+    }
+    return;
+  }
+  if (cursor.acceptedCommit === (source?.source.commit ?? null)) return;
   blocked(
     cursor.acceptedCommit === null
       ? 'This Thread began its files without this repository, and Core does not mix the two.'

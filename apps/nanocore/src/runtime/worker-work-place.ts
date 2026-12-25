@@ -182,6 +182,10 @@ export interface WorkerWorkPlace {
   readonly resume: HarnessResume | null;
   /** The accepted files of the directory, or null when it never had any. */
   readonly cursor: WorkspaceSnapshotCursor | null;
+  /** Whether an earlier Worker may have worked in this directory (including after a backup). */
+  readonly hadEarlierWorkers: boolean;
+  /** Whether an earlier Worker in this directory had a Git repository source. */
+  readonly hadEarlierGitWorkers: boolean;
 }
 
 const NEW_TASK = 'Start a new Task to work without the earlier conversation.';
@@ -244,6 +248,8 @@ export async function selectWorkerPlace(
     const selected = choice?.kind === 'selected' ? choice : null;
     const files = { workspaceId, storageRef, workSlot: workSlotRef };
     const hasSlot = binding.contributors.some((one) => one.workSlotRef === workSlotRef);
+    const captureState = await readSandboxCaptureStateOffMain(dataRoot, files, signal);
+    const attached = captureState.attachedWorkers ?? [];
     return {
       storage: {
         storageRef,
@@ -254,7 +260,9 @@ export async function selectWorkerPlace(
       },
       workSlotRef,
       resume,
-      cursor: (await readSandboxCaptureStateOffMain(dataRoot, files, signal)).cursor,
+      cursor: captureState.cursor,
+      hadEarlierWorkers: attached.length > 0,
+      hadEarlierGitWorkers: attached.some((one) => one.hasGitSource),
     };
   };
 
@@ -302,5 +310,12 @@ export async function selectWorkerPlace(
 
   // Without a conversation to go on with, only a person decides that a Worker gets earlier storage.
   const workSlotRef = workerStorageDefaultWorkSlotRef(workspaceId, threadId);
-  return { storage: null, workSlotRef, resume: null, cursor: null };
+  return {
+    storage: null,
+    workSlotRef,
+    resume: null,
+    cursor: null,
+    hadEarlierWorkers: false,
+    hadEarlierGitWorkers: false,
+  };
 }

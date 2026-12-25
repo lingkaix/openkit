@@ -39,12 +39,34 @@ export async function acceptFirstFiles(
     readonly commit: string | null;
     /** The commit that the Worker checked out now, or null when it checked out none. */
     readonly checkedOut: string | null;
+    /** Whether an earlier Worker already worked in this directory without a cursor in this Workspace (after a backup). */
+    readonly hasEarlierWorkers?: boolean | undefined;
     /** Lets the Host read the directory. */
     readonly collect: () => Promise<Readonly<Record<string, unknown>>>;
   },
   signal: AbortSignal
 ): Promise<WorkspaceSnapshotPair> {
-  const { identity, commit, checkedOut, collect } = input;
+  const { identity, commit, checkedOut, hasEarlierWorkers, collect } = input;
+  if (hasEarlierWorkers) {
+    if (commit !== null || checkedOut !== null)
+      throw unknownStart('The earlier directory has Git work that began after the backup.');
+    const publish = (baseline: FilesBaselinePublishInput) =>
+      getCoreStorageClient(dataRoot).write(
+        target,
+        filesSyncStorageOperations.ops.baselinePublish,
+        { workspaceId: identity.workspaceId, caller: CORE_CALLER, baseline },
+        { signal }
+      );
+    await publish({ action: 'initialize', identity });
+    await publish({
+      action: 'accept',
+      identity,
+      head: EMPTY_DIRECTORY,
+      expectedTree: EMPTY_DIRECTORY.tree,
+      acceptedCommit: null,
+    });
+    return EMPTY_DIRECTORY;
+  }
   if (commit !== null && checkedOut === null)
     throw unknownStart('The Worker did not report which commit of the repository it checked out.');
   if (commit !== null && checkedOut !== commit)

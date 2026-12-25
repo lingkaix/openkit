@@ -14,7 +14,10 @@ import {
   writeRetainedV1,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
-import { NativeEnvironmentRecordSchema } from '@openkit/worker-protocol';
+import {
+  type HostTransferObjectSpec,
+  NativeEnvironmentRecordSchema,
+} from '@openkit/worker-protocol';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent, readTurnInterruptAudit } from '../audit-events.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
@@ -22,6 +25,11 @@ import { readAgentEnvironmentPackageSnapshotByIdOffMain } from '../runtime/aep-s
 import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
 import { workerInputId } from '../runtime/turn-command-operations.js';
 import { carriesOutcomes } from '../runtime/worker-outcomes.js';
+import {
+  sameWorkspaceSnapshot,
+  type WorkspaceSnapshotPair,
+  WorkspaceSnapshotPairSchema,
+} from '../runtime/workspace-collect-wire.js';
 import {
   readUnavailableWorkerFiles,
   readUncollectedRecords,
@@ -261,9 +269,15 @@ const AttachedWorkersInputSchema = ReadSandboxCaptureStateInputSchema.omit({ wor
 );
 type AttachedWorkersInput = z.output<typeof AttachedWorkersInputSchema>;
 
+/** One Worker that attached to a directory and may have worked there. */
+export interface AttachedWorker extends UncollectedWorker {
+  readonly hasGitSource: boolean;
+}
+
 /** The last known files of a work slot and, for one Worker, what Core already has of its files. */
 export interface SandboxCaptureStateResult extends UncollectedRecords {
   readonly cursor: WorkspaceSnapshotCursor | null;
+  readonly attachedWorkers?: readonly AttachedWorker[] | undefined;
   readonly capture: {
     readonly collectionId: string;
     /** Whether the Workspace has the files, or the record that they are not available. */
@@ -965,20 +979,167 @@ export interface CaptureRequest {
   readonly notBefore: string | null;
 }
 
+function captureSpecMatchesCursor(
+  transfer: StoredNanoHostDesiredObject,
+  cursor: WorkspaceSnapshotCursor | null
+): boolean {
+  if (!cursor) return true;
+  const spec = transfer.spec as Partial<
+    Extract<HostTransferObjectSpec, { readonly operation: 'collect' }>
+  >;
+  if (spec.operation !== 'collect' || spec.mode !== 'capture') return true;
+  const accepted = WorkspaceSnapshotPairSchema.safeParse(spec.acceptedBase);
+  const previous = WorkspaceSnapshotPairSchema.safeParse(spec.lastCaptured);
+  if (!accepted.success || !previous.success) return false;
+  return (
+    sameWorkspaceSnapshot(accepted.data, cursor.acceptedBase) &&
+    sameWorkspaceSnapshot(previous.data, cursor.head)
+  );
+}
+
 function readCaptureRequest(
   coreTx: StorageReadTx,
-  worker: Parameters<typeof executionCaptureKey>[0] & { readonly runtimeTargetId: string }
+  worker: Parameters<typeof executionCaptureKey>[0] & { readonly runtimeTargetId: string },
+  cursor: WorkspaceSnapshotCursor | null = null
 ): CaptureRequest {
   let notBefore: string | null = null;
   for (let request = 1; ; request += 1) {
     const { transferId } = executionCaptureKey(worker, request);
     const transfer = readNanoHostDesiredObject(coreTx, worker.runtimeTargetId, transferId);
     if (!transfer) return { transferId, transfer, notBefore };
+    if (
+      transfer.lastStatus?.phase === 'succeeded' &&
+      transfer.lastStatus.result.outcome === 'recovery_required' &&
+      !captureSpecMatchesCursor(transfer, cursor)
+    ) {
+      // Core already moved the cursor after this refusal; the next request is immediately due.
+      notBefore = null;
+      continue;
+    }
     if (!endedWithoutAnswer(transfer)) return { transferId, transfer, notBefore: null };
     const endedAt = Date.parse(transfer.settledAt ?? transfer.updatedAt);
     const waitMs = 2 ** Math.min(request - 1, CAPTURE_WAIT_MAX_EXPONENT) * 1_000;
     notBefore = new Date(endedAt + waitMs).toISOString();
   }
+}
+
+function parseHasGitSource(workspaceRootsJson: string | null): boolean {
+  if (!workspaceRootsJson) return false;
+  try {
+    const parsed = JSON.parse(workspaceRootsJson);
+    return Array.isArray(parsed) && parsed.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Single query owner for listing Workers that may have worked in a directory between two
+ * attachments. Shared by `execution.sandbox.list-attached-workers` and Turn file attribution.
+ */
+export function listAttachedWorkersInTx(
+  coreTx: StorageReadTx,
+  nanohostTx: StorageReadTx,
+  input: {
+    readonly workspaceId: string;
+    readonly storageRef: string;
+    readonly workSlot: string;
+    readonly afterGeneration: number;
+    readonly beforeGeneration?: number | undefined;
+  },
+  options?: { readonly onUnknownAttempt?: 'refuse' | 'include' }
+): readonly AttachedWorker[] {
+  const attached = nanohostTx.all<{ readonly launchId: string }>(
+    `SELECT reservation_launch_id AS launchId FROM worker_storage_contributors
+     WHERE workspace_id = ? AND storage_ref = ? AND work_slot_ref = ?
+       AND attachment_generation > ? AND attachment_generation < ?
+       AND reservation_launch_id IS NOT NULL
+     ORDER BY attachment_generation DESC`,
+    input.workspaceId,
+    input.storageRef,
+    input.workSlot,
+    input.afterGeneration,
+    input.beforeGeneration ?? Number.MAX_SAFE_INTEGER
+  );
+  return attached.flatMap(({ launchId }) => {
+    const attempt = coreTx.get<{
+      readonly disposition: string;
+      readonly packageSnapshotId: string | null;
+      readonly workspaceRootsJson: string | null;
+    }>(
+      `SELECT a.disposition AS disposition,
+              a.input_ref AS packageSnapshotId,
+              e.workspace_roots_json AS workspaceRootsJson
+       FROM scheduler_execution_attempts a
+       LEFT JOIN scheduler_admission_entries e ON e.queue_entry_id = a.queue_entry_id
+       WHERE a.workspace_id = ? AND a.launch_id = ?`,
+      input.workspaceId,
+      launchId
+    );
+    if (!attempt) {
+      if (options?.onUnknownAttempt === 'include') {
+        return [{ launchId, packageSnapshotId: '', hasGitSource: false }];
+      }
+      // Without it nobody knows which secrets this Worker had.
+      refuseExecution('recovery_required', 'attached-worker-unknown', 'load');
+    }
+    const { packageSnapshotId } = attempt;
+    const hasWorked = mayHaveWorked(attempt, { isParticipant: false, backendState: null });
+    return hasWorked && packageSnapshotId
+      ? [
+          {
+            launchId,
+            packageSnapshotId,
+            hasGitSource: parseHasGitSource(attempt.workspaceRootsJson),
+          },
+        ]
+      : [];
+  });
+}
+
+/**
+ * Reads the exact `acceptedBase` and `lastCaptured` named by the succeeded `no_new_head` transfer
+ * request for a committed collection in `core.sqlite:host_desired_objects`.
+ */
+export function readCommittedNoNewHeadSpecInTx(
+  coreTx: StorageReadTx,
+  collection: {
+    readonly storageRef: string;
+    readonly workSlot: string;
+    readonly collectionId: string;
+  }
+): {
+  readonly acceptedBase: WorkspaceSnapshotPair;
+  readonly lastCaptured: WorkspaceSnapshotPair;
+} | null {
+  const row = coreTx.get<{ readonly specJson: string }>(
+    `SELECT spec_json AS specJson
+     FROM host_desired_objects
+     WHERE kind = 'transfer'
+       AND json_extract(spec_json, '$.operation') = 'collect'
+       AND json_extract(spec_json, '$.mode') = 'capture'
+       AND json_extract(spec_json, '$.storageRef') = ?
+       AND json_extract(spec_json, '$.workSlot') = ?
+       AND json_extract(spec_json, '$.collectionId') = ?
+       AND json_extract(last_status_json, '$.phase') = 'succeeded'
+       AND json_extract(last_status_json, '$.result.outcome') = 'no_new_head'
+     ORDER BY updated_at DESC, rowid DESC
+     LIMIT 1`,
+    collection.storageRef,
+    collection.workSlot,
+    collection.collectionId
+  );
+  if (!row) return null;
+  let spec: Record<string, unknown>;
+  try {
+    spec = JSON.parse(row.specJson) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const acceptedBase = WorkspaceSnapshotPairSchema.safeParse(spec.acceptedBase);
+  const lastCaptured = WorkspaceSnapshotPairSchema.safeParse(spec.lastCaptured);
+  if (!acceptedBase.success || !lastCaptured.success) return null;
+  return { acceptedBase: acceptedBase.data, lastCaptured: lastCaptured.data };
 }
 
 /** Whether the Host may still read the files for this request, or its answer is not known. */
@@ -1392,17 +1553,22 @@ export function findPendingPlaceFileDeliveriesInTx(
         }
 
         if (hostLifecycleState === 'Fenced') {
-          const capture = readCaptureRequest(coreTx, {
-            runtimeTargetId: sandbox.runtimeTargetId,
-            workspaceId: member.workspaceId,
-            sandboxRuntimeId: sandbox.sandboxRuntimeId,
-            attemptId: member.attemptId,
-            launchId: member.launchId,
-            packageSnapshotId: member.packageSnapshotId,
-            storageRef: member.storageRef,
-            attachmentGeneration: member.attachmentGeneration,
-            workSlot: member.workSlotRef,
-          });
+          const cursor = readWorkspaceSnapshotCursor(workspaceTx, place);
+          const capture = readCaptureRequest(
+            coreTx,
+            {
+              runtimeTargetId: sandbox.runtimeTargetId,
+              workspaceId: member.workspaceId,
+              sandboxRuntimeId: sandbox.sandboxRuntimeId,
+              attemptId: member.attemptId,
+              launchId: member.launchId,
+              packageSnapshotId: member.packageSnapshotId,
+              storageRef: member.storageRef,
+              attachmentGeneration: member.attachmentGeneration,
+              workSlot: member.workSlotRef,
+            },
+            cursor
+          );
           if (capture.transfer?.lastStatus?.phase === 'succeeded') {
             return {
               status: 'waiting',
@@ -2181,7 +2347,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         const { collectionId } = executionCaptureKey(worker);
         const collection = collectionOf(worker, collectionId);
         const isCommitted = readFilesOutcome(ctx.ownerTx, collection) !== null;
-        const request = readCaptureRequest(ctx.tx, worker);
+        const request = readCaptureRequest(ctx.tx, worker, cursor);
         return { cursor, ...records, capture: { collectionId, isCommitted, request } };
       } catch (error) {
         if (error instanceof StorageOperationRefusalError) throw error;
@@ -2203,37 +2369,10 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       parseInput(AttachedWorkersInputSchema, payload, 'execution.sandbox.list-attached-workers'),
     bindSubject: () => 'core',
     authorize: authorizeCoreOnly,
-    validateOutput: (value: unknown) => value as readonly UncollectedWorker[],
-    handler: (ctx, input: AttachedWorkersInput): readonly UncollectedWorker[] => {
+    validateOutput: (value: unknown) => value as readonly AttachedWorker[],
+    handler: (ctx, input: AttachedWorkersInput): readonly AttachedWorker[] => {
       if (!ctx.ownerTx) refuseExecution('recovery_required', 'attached-workers-unreadable', 'load');
-      const attached = ctx.ownerTx.all<{ readonly launchId: string }>(
-        `SELECT reservation_launch_id AS launchId FROM worker_storage_contributors
-         WHERE workspace_id = ? AND storage_ref = ? AND work_slot_ref = ?
-           AND attachment_generation > ? AND attachment_generation < ?
-           AND reservation_launch_id IS NOT NULL
-         ORDER BY attachment_generation DESC`,
-        input.workspaceId,
-        input.storageRef,
-        input.workSlot,
-        input.afterGeneration,
-        input.beforeGeneration ?? Number.MAX_SAFE_INTEGER
-      );
-      return attached.flatMap(({ launchId }) => {
-        const attempt = ctx.tx.get<{
-          readonly disposition: string;
-          readonly packageSnapshotId: string | null;
-        }>(
-          `SELECT disposition, input_ref AS packageSnapshotId
-           FROM scheduler_execution_attempts WHERE workspace_id = ? AND launch_id = ?`,
-          input.workspaceId,
-          launchId
-        );
-        // Without it nobody knows which secrets this Worker had.
-        if (!attempt) refuseExecution('recovery_required', 'attached-worker-unknown', 'load');
-        const { packageSnapshotId } = attempt;
-        const hasWorked = mayHaveWorked(attempt, { isParticipant: false, backendState: null });
-        return hasWorked && packageSnapshotId ? [{ launchId, packageSnapshotId }] : [];
-      });
+      return listAttachedWorkersInTx(ctx.tx, ctx.ownerTx, input);
     },
   },
 
@@ -2305,7 +2444,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       if (hasSandboxReleaseHandoff(coreTx, worker.sandboxRuntimeId, worker.attemptId))
         refuseExecution('recovery_required', 'unavailable-files-collected', 'execute');
       const { collectionId } = executionCaptureKey(worker);
-      const request = readCaptureRequest(coreTx, worker);
+      const cursor = readWorkspaceSnapshotCursor(ctx.tx, worker);
+      const request = readCaptureRequest(coreTx, worker, cursor);
       const hasEnded = sandboxEnd !== null && isSandboxEndProved(coreTx, worker, sandboxEnd);
       if (cause === 'sandbox_ended_before_collection' && !hasEnded)
         refuseExecution('recovery_required', 'unavailable-files-stop-unproved', 'execute');
@@ -3929,7 +4069,11 @@ export async function readSandboxCaptureStateOffMain(
   );
   const known = new Set(state.uncollected.map(({ launchId }) => launchId));
   const unrecorded = attached.filter(({ launchId }) => !known.has(launchId));
-  return { ...state, uncollected: [...state.uncollected, ...unrecorded] };
+  return {
+    ...state,
+    attachedWorkers: attached,
+    uncollected: [...state.uncollected, ...unrecorded],
+  };
 }
 
 /** Verifies one member's committed Files collection receipt in Workspace DB and pins the Core release handoff. */

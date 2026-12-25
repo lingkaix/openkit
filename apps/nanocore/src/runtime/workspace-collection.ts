@@ -39,6 +39,8 @@ import {
   credentialHitFile,
   WORKER_FILES_CONTAIN_SECRET,
   WorkspaceCollectionRecoveryCauseSchema,
+  type WorkspaceSnapshotPair,
+  WorkspaceSnapshotPairSchema,
 } from './workspace-collect-wire.js';
 import {
   type UnavailableFilesCause,
@@ -191,6 +193,45 @@ async function readStagedCandidate(result: HostResult, signal: AbortSignal): Pro
     },
     signal
   );
+}
+
+/**
+ * Moves the directory's snapshot cursor in one compare-and-set transaction after the Host proved
+ * that a named snapshot is gone. Returns true only when the cursor actually moved.
+ */
+async function recoverCursor(
+  dataRoot: string,
+  worker: CollectedWorker,
+  collectionId: string,
+  input: {
+    readonly expectedAcceptedBase: WorkspaceSnapshotPair;
+    readonly expectedHead: WorkspaceSnapshotPair;
+    readonly cause: 'snapshot_unavailable' | 'accepted_base_unknown';
+  },
+  signal: AbortSignal
+): Promise<boolean> {
+  const { workspaceId, storageRef, scopeDigest, workSlot, attachmentGeneration } = worker;
+  const { launchId, threadId, turnId, packageSnapshotId, sandboxRuntimeId: sandboxId } = worker;
+  const response = await getCoreStorageClient(dataRoot).write(
+    await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
+    filesSyncStorageOperations.ops.baselinePublish,
+    {
+      workspaceId,
+      caller: CORE_CALLER,
+      baseline: {
+        action: 'recover',
+        identity: {
+          ...{ workspaceId, storageRef, scopeDigest, workSlot, attachmentGeneration, sandboxId },
+          ...{ collectionId, launchId, threadId, turnId, packageSnapshotId },
+        },
+        expectedAcceptedBase: input.expectedAcceptedBase,
+        expectedHead: input.expectedHead,
+        cause: input.cause,
+      },
+    },
+    { signal }
+  );
+  return response.value.moved === true;
 }
 
 /** Commits in one Workspace transaction what the Host found, under the original key. */
@@ -353,6 +394,11 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
       try {
         const result = await collect(dataRoot, worker, state, {
           ...{ askHost, bound: files.bound, mustEndNow, signal },
+          canRequestMore: () =>
+            files.bound !== null &&
+            files.requestsLeft > 0 &&
+            remainingTimeMs(files.bound) > 0 &&
+            !mustEndNow(),
           onRequest: () => {
             files.requestsLeft -= 1;
           },
@@ -427,41 +473,102 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
 
 /**
  * Brings the files of one Worker into its Workspace. It continues from what an earlier pass left: the
- * finished transfer, then the Host.
+ * finished transfer, then the Host. When the Host reports a missing snapshot (`snapshot_unavailable`
+ * or `accepted_base_unknown`), Core moves the cursor in one compare-and-set transaction and asks again
+ * while its collection bound still allows another request.
  *
  * @returns What the Host found, or null when only the Host could give the files and cannot be asked.
  */
 async function collect(
   dataRoot: string,
   worker: CollectedWorker,
-  { cursor, uncollected, capture }: SandboxCaptureStateResult,
+  initial: SandboxCaptureStateResult,
   options: {
     readonly askHost: AskHost | null;
     readonly bound: AbsoluteMonotonicDeadline | null;
     readonly mustEndNow: () => boolean;
+    readonly canRequestMore: () => boolean;
     readonly onRequest: () => void;
     readonly signal: AbortSignal;
   }
 ): Promise<HostResult | null> {
-  const { askHost, bound, mustEndNow, onRequest, signal } = options;
-  const { collectionId, request } = capture!;
-  let result = settledResult(request.transfer);
-  if (!result) {
-    if (!askHost) return null;
-    if (!askHost.exchange || !bound) throw new FilesNotTakenError('host_sent_nothing');
-    result = await requestFiles(worker, request, {
-      ...{ collectionId, cursor, bound, mustEndNow, onRequest, signal, exchange: askHost.exchange },
-      checkValues: () => askHost.checkValues(uncollected),
-    });
+  const { askHost, bound, mustEndNow, canRequestMore, onRequest, signal } = options;
+  const place = {
+    workspaceId: worker.workspaceId,
+    storageRef: worker.storageRef,
+    workSlot: worker.workSlot,
+    worker,
+  };
+  let state = initial;
+  for (;;) {
+    const { cursor, uncollected, capture } = state;
+    if (!capture) throw new Error('Core gave no state of the collection.');
+    if (capture.isCommitted) return {};
+    const { collectionId, request } = capture;
+    let result = settledResult(request.transfer);
+    let requestedPairs: {
+      readonly acceptedBase: WorkspaceSnapshotPair;
+      readonly lastCaptured: WorkspaceSnapshotPair;
+    } | null = null;
+    if (result) {
+      const spec = request.transfer?.spec as
+        | Partial<Extract<HostTransferObjectSpec, { readonly operation: 'collect' }>>
+        | undefined;
+      const accepted = WorkspaceSnapshotPairSchema.safeParse(spec?.acceptedBase);
+      const previous = WorkspaceSnapshotPairSchema.safeParse(spec?.lastCaptured);
+      if (accepted.success && previous.success) {
+        requestedPairs = { acceptedBase: accepted.data, lastCaptured: previous.data };
+      }
+    } else {
+      if (!askHost) return null;
+      if (!askHost.exchange || !bound) throw new FilesNotTakenError('host_sent_nothing');
+      const asked = await requestFiles(worker, request, {
+        ...{
+          collectionId,
+          cursor,
+          bound,
+          mustEndNow,
+          onRequest,
+          signal,
+          exchange: askHost.exchange,
+        },
+        checkValues: () => askHost.checkValues(uncollected),
+      });
+      result = asked.result;
+      requestedPairs = asked.requestedPairs;
+    }
+    if (result.outcome === 'credential_hit')
+      throw new FilesNotTakenError('credential_in_files', { file: credentialHitFile(result) });
+    if (result.outcome === 'recovery_required') {
+      const hostReason = WorkspaceCollectionRecoveryCauseSchema.parse(result.cause);
+      if (
+        (hostReason === 'snapshot_unavailable' || hostReason === 'accepted_base_unknown') &&
+        requestedPairs
+      ) {
+        const moved = await recoverCursor(
+          dataRoot,
+          worker,
+          collectionId,
+          {
+            expectedAcceptedBase: requestedPairs.acceptedBase,
+            expectedHead: requestedPairs.lastCaptured,
+            cause: hostReason,
+          },
+          signal
+        );
+        if (moved) {
+          if (!canRequestMore()) {
+            throw new FilesNotTakenError('host_sent_nothing');
+          }
+          state = await readSandboxCaptureStateOffMain(dataRoot, place, signal);
+          continue;
+        }
+      }
+      throw new FilesNotTakenError('host_refused', { hostReason });
+    }
+    await publish(dataRoot, worker, collectionId, result, signal);
+    return result;
   }
-  if (result.outcome === 'credential_hit')
-    throw new FilesNotTakenError('credential_in_files', { file: credentialHitFile(result) });
-  if (result.outcome === 'recovery_required') {
-    const hostReason = WorkspaceCollectionRecoveryCauseSchema.parse(result.cause);
-    throw new FilesNotTakenError('host_refused', { hostReason });
-  }
-  await publish(dataRoot, worker, collectionId, result, signal);
-  return result;
 }
 
 /** Asks the Host once for the files of one Worker, not before the time that the request before set. */
@@ -479,7 +586,13 @@ async function requestFiles(
     readonly onRequest: () => void;
     readonly signal: AbortSignal;
   }
-): Promise<HostResult> {
+): Promise<{
+  readonly result: HostResult;
+  readonly requestedPairs: {
+    readonly acceptedBase: WorkspaceSnapshotPair;
+    readonly lastCaptured: WorkspaceSnapshotPair;
+  } | null;
+}> {
   const { collectionId, cursor, exchange, bound, mustEndNow, onRequest, signal } = options;
   const isTooEarly = notBefore !== null && Date.parse(notBefore) > Date.now();
   // The last pass still finds out whether Core can read the credentials, because that is the reason to give.
@@ -498,9 +611,15 @@ async function requestFiles(
     | undefined;
   const acceptedBase = original?.acceptedBase ?? cursor?.acceptedBase;
   const previousHead = original?.lastCaptured ?? cursor?.head;
+  const parsedAccepted = WorkspaceSnapshotPairSchema.safeParse(acceptedBase);
+  const parsedPrevious = WorkspaceSnapshotPairSchema.safeParse(previousHead);
+  const requestedPairs =
+    parsedAccepted.success && parsedPrevious.success
+      ? { acceptedBase: parsedAccepted.data, lastCaptured: parsedPrevious.data }
+      : null;
   onRequest();
   try {
-    return await executeTurnTransferObject(exchange, 'workspace.collect', {
+    const result = await executeTurnTransferObject(exchange, 'workspace.collect', {
       identity: { backendSessionId: sandboxRuntimeId, packageSnapshotId },
       attemptId,
       requestId: transferId,
@@ -514,6 +633,7 @@ async function requestFiles(
       deliveryDeadlineUnixMs: Date.now() + remainingTimeMs(bound),
       signal: AbortSignal.any([signal, AbortSignal.timeout(Math.ceil(remainingTimeMs(bound)))]),
     });
+    return { result, requestedPairs };
   } catch (error) {
     signal.throwIfAborted();
     throw new FilesNotTakenError('host_sent_nothing', { cause: error });

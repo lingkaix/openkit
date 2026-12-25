@@ -44,6 +44,7 @@ import {
   RawWorkspaceCaptureV1Schema,
   readWorkspaceCollection,
   readWorkspaceSnapshotCursor,
+  recoverWorkspaceSnapshotCursor,
   WorkspaceCollectionIdentitySchema,
 } from '../runtime/workspace-snapshot-chain.js';
 import { listWorkspaceChangeSets } from '../runtime/workspace-sync-records.js';
@@ -254,6 +255,13 @@ const BaselinePublishSchema = z.discriminatedUnion('action', [
     expectedTree: z.string().nullable(),
     acceptedCommit: z.string().nullable(),
   }),
+  z.strictObject({
+    action: z.literal('recover'),
+    identity: WorkspaceCollectionIdentitySchema,
+    expectedAcceptedBase: WorkspaceSnapshotPairSchema,
+    expectedHead: WorkspaceSnapshotPairSchema,
+    cause: z.enum(['snapshot_unavailable', 'accepted_base_unknown']),
+  }),
 ]);
 
 export type FilesBaselinePublishInput = z.infer<typeof BaselinePublishSchema>;
@@ -458,7 +466,8 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     bindSubject: (input: { readonly workspaceId: string }) => `workspace:${input.workspaceId}`,
     authorize: (ctx, input: { readonly workspaceId: string; readonly caller: StorageCaller }) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    validateOutput: (value: unknown) => value as { readonly ok: true },
+    validateOutput: (value: unknown) =>
+      value as { readonly ok: true; readonly moved?: boolean | undefined },
     answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (
@@ -468,6 +477,17 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       try {
         if (input.baseline.action === 'initialize') {
           authorizeWorkspaceBaselineInitialization(ctx.tx, input.baseline.identity);
+        } else if (input.baseline.action === 'recover') {
+          const moved = recoverWorkspaceSnapshotCursor(
+            ctx.tx,
+            input.baseline.identity,
+            {
+              acceptedBase: input.baseline.expectedAcceptedBase,
+              head: input.baseline.expectedHead,
+            },
+            input.baseline.cause
+          );
+          return { ok: true as const, moved };
         } else {
           acceptWorkspaceBaseline(
             ctx.tx,
@@ -1028,6 +1048,8 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     kind: 'read',
     op: 'files.sync.list',
     families: ['workspace'],
+    readsCore: true,
+    readsNanoHost: true,
     validateInput: (payload: unknown) => {
       const workspaceId = requireField(payload, 'workspaceId');
       const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
@@ -1181,7 +1203,8 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
               input.workspaceId,
               input.query.threadId,
               input.query.turnId,
-              visibility.canReadThread
+              visibility.canReadThread,
+              { coreTx: ctx.coreTx, nanohostTx: ctx.nanohostTx }
             );
           case 'input-snapshots':
             return listWorkspaceInputSnapshots(ctx.tx, input.workspaceId).filter((snapshot) =>
