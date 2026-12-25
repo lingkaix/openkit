@@ -45,6 +45,7 @@ import {
   registerNanoHostTransportReadinessRoute,
 } from '../runtime/nanohost-transport-readiness.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { remainingTimeMs } from '../storage/core-write-time.js';
 import {
   readNanoHostDesiredObjectOffMain,
   readWorkerImageSettlementOffMain,
@@ -126,12 +127,21 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
   sessionAuthority.bindPublicationBarrier?.(publicationBarrier);
 
   const owner: AdmittedNanoHostTransportStorage['owner'] = {
-    allocateTransportConnection: async (_kernel, request, connection, _allocationId) => {
+    allocateTransportConnection: async (_kernel, request, connection, _allocationId, options) => {
       const closed = () => connection.destroyed || connection.closed;
       if (!hasConsumedNanoHostPhysicalAdmission(connection) || closed()) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
-      const target = await mutateNanoHostRuntimeTargetOffMain(dataRoot, request);
+      const timeoutMs = options?.deadline
+        ? Math.ceil(remainingTimeMs(options.deadline))
+        : undefined;
+      if (timeoutMs !== undefined && timeoutMs <= 0) {
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+      const target = await mutateNanoHostRuntimeTargetOffMain(dataRoot, request, {
+        ...(options?.signal ? { signal: options.signal } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      });
       if (!target) {
         throw new ControlStoreWorkerError('owner-recovery-required', 'unknown');
       }

@@ -621,7 +621,11 @@ export interface AdmittedNanoHostTransportStorage {
       kernel: NanoHostRuntimeTargetEpochKernel,
       input: Extract<ControlRuntimeTargetInput, { kind: 'allocate' }>,
       connection: import('node:http2').Http2Session,
-      allocationId: string
+      allocationId: string,
+      options?: {
+        readonly deadline?: AbsoluteMonotonicDeadline | undefined;
+        readonly signal?: AbortSignal | undefined;
+      }
     ): Promise<{
       readonly target: NanoHostRuntimeTargetRecord;
       closeDisconnected(authoritativeGeneration: number | null): Promise<void>;
@@ -674,6 +678,7 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
   options?: {
     readonly occurrenceId?: string;
     readonly closeIdentity?: ExactCloseIdentity;
+    readonly deadline?: AbsoluteMonotonicDeadline;
     readonly signal?: AbortSignal;
   }
 ): Promise<StorageResult<'nanohost' | 'control-kernel', ControlRuntimeTargetResult>> {
@@ -681,6 +686,7 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
   options = freezeEntry(options);
   const { owner, kernel } = storage;
   const frozenCloseIdentity = options?.closeIdentity;
+  const deadline = options?.deadline;
   const signal = options?.signal;
   const publicationBarrier = resolveTargetPublicationBarrier(storage);
   const occurrenceId =
@@ -691,13 +697,17 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
   if (targetId && publicationBarrier && publicationBarrier.activeStage(targetId) !== null) {
     const waited = await publicationBarrier.awaitPublished(
       targetId,
-      deadlineFromTimeoutMs(DEFAULT_PUBLICATION_BARRIER_WAIT_MS),
+      deadline ?? deadlineFromTimeoutMs(DEFAULT_PUBLICATION_BARRIER_WAIT_MS),
       signal
     );
     if (waited.state !== 'published') {
       if (input.kind === 'close') throw new ControlStoreWorkerError('unavailable', 'not-committed');
       return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
     }
+  }
+  if (deadline && Math.ceil(remainingTimeMs(deadline)) <= 0) {
+    if (input.kind === 'close') throw new ControlStoreWorkerError('busy', 'not-committed');
+    return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
   }
   const token =
     targetId && publicationBarrier
@@ -707,8 +717,14 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
     StorageResult<'nanohost' | 'control-kernel', ControlRuntimeTargetResult>
   > => {
     if (storage.dataRoot && !storage.v2 && !owner.prepareRuntimeTarget) {
+      const timeoutMs = deadline ? Math.ceil(remainingTimeMs(deadline)) : undefined;
+      if (timeoutMs !== undefined && timeoutMs <= 0) {
+        if (input.kind === 'close') throw new ControlStoreWorkerError('busy', 'not-committed');
+        return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
+      }
       const value = await mutateNanoHostRuntimeTargetOffMain(storage.dataRoot, input, {
         ...(signal ? { signal } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       });
       return { state: 'ready', value };
     }
@@ -717,7 +733,7 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
       const prepared = await storage.v2.readNanoHostSnapshot(
         'nanohost.prepare-runtime-target-transition',
         { input, occurrenceKey: occurrenceId },
-        deadlineFromTimeoutMs(DEFAULT_PUBLICATION_BARRIER_WAIT_MS),
+        deadline ?? deadlineFromTimeoutMs(DEFAULT_PUBLICATION_BARRIER_WAIT_MS),
         signal
       );
       if (prepared.state === 'value') {

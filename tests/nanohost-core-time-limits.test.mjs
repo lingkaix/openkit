@@ -16,12 +16,15 @@ function parseInteger(raw, label) {
   return value;
 }
 
-function parseTsMsConstant(relativePath, name) {
-  const source = readRepoFile(relativePath);
+function parseTsMsConstantFromSource(source, relativePath, name) {
   const pattern = new RegExp(`(?:export\\s+)?const\\s+${name}\\s*=\\s*([0-9_]+)\\s*;`, 'u');
   const match = pattern.exec(source);
   assert.ok(match, `missing TypeScript constant ${name} in ${relativePath}`);
   return parseInteger(match[1], `${relativePath}:${name}`);
+}
+
+function parseTsMsConstant(relativePath, name) {
+  return parseTsMsConstantFromSource(readRepoFile(relativePath), relativePath, name);
 }
 
 function parseRustDurationMs(relativePath, name) {
@@ -47,39 +50,65 @@ function parseRustU64Ms(relativePath, name) {
   return parseInteger(match[1], `${relativePath}:${name}`);
 }
 
-function parseAdmissionStorageBudgetMs(relativePath) {
-  const source = readRepoFile(relativePath);
-  const sharedMatch =
-    /(?:export\s+)?const\s+ADMISSION_STORAGE_TIMEOUT_MS\s*=\s*([0-9_]+)\s*;/u.exec(source);
-  if (sharedMatch) {
-    assert.match(
-      source,
-      /deadlineFromTimeoutMs\(ADMISSION_STORAGE_TIMEOUT_MS\)/u,
-      `${relativePath}: ADMISSION_STORAGE_TIMEOUT_MS must bind one shared deadline across admission steps`
-    );
-    return parseInteger(sharedMatch[1], `${relativePath}:ADMISSION_STORAGE_TIMEOUT_MS`);
-  }
-  const perReadMatch = /(?:export\s+)?const\s+ADMISSION_READ_TIMEOUT_MS\s*=\s*([0-9_]+)\s*;/u.exec(
-    source
+function readSharedAdmissionBudgetMs() {
+  const admissionPath = 'apps/nanocore/src/auth/nanohost-transport-admission.ts';
+  const admissionSource = readRepoFile(admissionPath);
+  const hostsPath = 'apps/nanocore/src/composition/hosts.ts';
+  const hostsSource = readRepoFile(hostsPath);
+  const timeoutMs = parseTsMsConstantFromSource(
+    admissionSource,
+    admissionPath,
+    'ADMISSION_STORAGE_TIMEOUT_MS'
   );
-  assert.ok(
-    perReadMatch,
-    `missing ADMISSION_STORAGE_TIMEOUT_MS or ADMISSION_READ_TIMEOUT_MS in ${relativePath}`
+  assert.match(
+    admissionSource,
+    /deadlineFromTimeoutMs\(ADMISSION_STORAGE_TIMEOUT_MS\)/u,
+    `${admissionPath}: ADMISSION_STORAGE_TIMEOUT_MS must bind one shared admission deadline`
   );
-  const perReadMs = parseInteger(perReadMatch[1], `${relativePath}:ADMISSION_READ_TIMEOUT_MS`);
-  // Separate verify + readCurrent timers stack sequentially before Core answers the Host.
-  return perReadMs * 2;
+  assert.match(
+    admissionSource,
+    /owner\.allocateTransportConnection\([\s\S]*?deadline:\s*admissionDeadline/u,
+    `${admissionPath}: allocate must forward admissionDeadline into owner.allocateTransportConnection`
+  );
+  assert.match(
+    hostsSource,
+    /allocateTransportConnection:[\s\S]*?remainingTimeMs\(options\.deadline\)[\s\S]*?mutateNanoHostRuntimeTargetOffMain\([\s\S]*?timeoutMs/u,
+    `${hostsPath}: allocateTransportConnection must bound mutateNanoHostRuntimeTargetOffMain by options.deadline`
+  );
+  return timeoutMs;
 }
 
-function parseReadinessVerifyReadTimeoutMs(relativePath) {
-  const source = readRepoFile(relativePath);
-  const named = /(?:export\s+)?const\s+READINESS_VERIFY_READ_TIMEOUT_MS\s*=\s*([0-9_]+)\s*;/u.exec(
-    source
+function readSharedReadinessBudgetMs() {
+  const readinessPath = 'apps/nanocore/src/runtime/nanohost-transport-readiness.ts';
+  const readinessSource = readRepoFile(readinessPath);
+  const ownerPath = 'apps/nanocore/src/storage/nanohost-transport-owner.ts';
+  const ownerSource = readRepoFile(ownerPath);
+  const timeoutMs = parseTsMsConstantFromSource(
+    readinessSource,
+    readinessPath,
+    'READINESS_TIMEOUT_MS'
   );
-  if (named) return parseInteger(named[1], `${relativePath}:READINESS_VERIFY_READ_TIMEOUT_MS`);
-  const inline = /readNanoHostRuntimeTargetOffMain\([\s\S]*?timeoutMs:\s*([0-9_]+)/u.exec(source);
-  assert.ok(inline, `missing readiness verify read timeout in ${relativePath}`);
-  return parseInteger(inline[1], `${relativePath}:readNanoHostRuntimeTargetOffMain.timeoutMs`);
+  assert.match(
+    readinessSource,
+    /deadlineFromTimeoutMs\(READINESS_TIMEOUT_MS\)/u,
+    `${readinessPath}: READINESS_TIMEOUT_MS must bind one shared readiness deadline`
+  );
+  assert.match(
+    readinessSource,
+    /transitionAdmittedNanoHostRuntimeTarget\([\s\S]*?deadline:\s*readinessDeadline/u,
+    `${readinessPath}: readiness write must run under readinessDeadline`
+  );
+  assert.match(
+    readinessSource,
+    /verifyDurableReadiness\(accepted,\s*readinessDeadline/u,
+    `${readinessPath}: readiness durable verification read must share readinessDeadline`
+  );
+  assert.match(
+    ownerSource,
+    /transitionAdmittedNanoHostRuntimeTarget[\s\S]*?remainingTimeMs\(deadline\)[\s\S]*?mutateNanoHostRuntimeTargetOffMain\([\s\S]*?timeoutMs/u,
+    `${ownerPath}: transitionAdmittedNanoHostRuntimeTarget must bound mutateNanoHostRuntimeTargetOffMain by deadline`
+  );
+  return timeoutMs;
 }
 
 function readActualLimits() {
@@ -101,9 +130,7 @@ function readActualLimits() {
       'apps/nanohost/src/contract/shared_values.rs',
       'OUTER_SESSION_RECONNECT_DELAY'
     ),
-    admissionStorageTimeoutMs: parseAdmissionStorageBudgetMs(
-      'apps/nanocore/src/auth/nanohost-transport-admission.ts'
-    ),
+    admissionStorageTimeoutMs: readSharedAdmissionBudgetMs(),
     predecessorAnswerLimitMs: parseTsMsConstant(
       'apps/nanocore/src/auth/nanohost-physical-connections.ts',
       'ANSWER_LIMIT_MS'
@@ -112,9 +139,7 @@ function readActualLimits() {
       'apps/nanocore/src/runtime/nanohost-object-exchange.ts',
       'EXCHANGE_WRITE_TIMEOUT_MS'
     ),
-    readinessVerifyReadTimeoutMs: parseReadinessVerifyReadTimeoutMs(
-      'apps/nanocore/src/runtime/nanohost-transport-readiness.ts'
-    ),
+    readinessTimeoutMs: readSharedReadinessBudgetMs(),
     startupReadinessHardLimitMs: parseRustDurationMs(
       'apps/nanohost/src/epoch_runtime/fault.rs',
       'STARTUP_READINESS_HARD_LIMIT'
@@ -186,10 +211,10 @@ function checkNanoHostCoreTimeLimits(limits) {
     `exchange-write-budget: EXCHANGE_WRITE_TIMEOUT_MS (${limits.exchangeWriteTimeoutMs} ms) must stay below CORE_ANSWER_LIMIT (${limits.coreAnswerLimitMs} ms); otherwise the Host drops a live session while Core is still committing its exchange answer, causing reconnect churn and stalled work.`
   );
 
-  // 4. Readiness durable verification read timeout vs Host answer limit.
+  // 4. Shared readiness request budget (ready write + durable verification read) vs Host answer limit.
   assert.ok(
-    limits.readinessVerifyReadTimeoutMs < limits.coreAnswerLimitMs,
-    `readiness-read-budget: READINESS_VERIFY_READ_TIMEOUT_MS (${limits.readinessVerifyReadTimeoutMs} ms) must stay below CORE_ANSWER_LIMIT (${limits.coreAnswerLimitMs} ms); otherwise a slow disk makes the Host abandon its connecting session before Ready settles, delaying or losing Worker Turns.`
+    limits.readinessTimeoutMs < limits.coreAnswerLimitMs,
+    `readiness-answer-budget: READINESS_TIMEOUT_MS (${limits.readinessTimeoutMs} ms) must stay below CORE_ANSWER_LIMIT (${limits.coreAnswerLimitMs} ms); otherwise a slow disk makes the Host abandon its connecting session before Ready settles, delaying or losing Worker Turns.`
   );
 
   // 5. Startup readiness hard bound vs Epoch rebuild hard bound (no existing test covers this pair).
@@ -213,51 +238,49 @@ test('NanoHost and NanoCore time limits fit each other across the two trees', ()
   checkNanoHostCoreTimeLimits(readActualLimits());
 });
 
-test('NanoHost/NanoCore time-limit check goes red for every perturbed relation', () => {
+test('NanoHost/NanoCore time-limit check goes red for every perturbed relation and missing constant', () => {
   const baseline = readActualLimits();
-  const validBaseline = {
-    ...baseline,
-    admissionStorageTimeoutMs: Math.min(
-      baseline.admissionStorageTimeoutMs,
-      baseline.coreAnswerLimitMs - baseline.predecessorAnswerLimitMs - 1_000
-    ),
-  };
-  checkNanoHostCoreTimeLimits(validBaseline);
+  checkNanoHostCoreTimeLimits(baseline);
+
+  assert.throws(
+    () => parseTsMsConstantFromSource('', 'fixture.ts', 'READINESS_TIMEOUT_MS'),
+    /missing TypeScript constant READINESS_TIMEOUT_MS/u
+  );
 
   // Same perturbation as the replaced Rust check: raising CORE_ANSWER_LIMIT past half the remaining lease window.
   assert.throws(
-    () => checkNanoHostCoreTimeLimits({ ...validBaseline, coreAnswerLimitMs: 28_000 }),
+    () => checkNanoHostCoreTimeLimits({ ...baseline, coreAnswerLimitMs: 28_000 }),
     /reconnect-lease-budget/u
   );
   assert.throws(
-    () => checkNanoHostCoreTimeLimits({ ...validBaseline, exchangeIntervalMs: 20_000 }),
+    () => checkNanoHostCoreTimeLimits({ ...baseline, exchangeIntervalMs: 20_000 }),
     /reconnect-lease-budget/u
   );
   assert.throws(
-    () => checkNanoHostCoreTimeLimits({ ...validBaseline, admissionStorageTimeoutMs: 18_000 }),
+    () => checkNanoHostCoreTimeLimits({ ...baseline, admissionStorageTimeoutMs: 18_000 }),
     /admission-answer-budget/u
   );
   assert.throws(
-    () => checkNanoHostCoreTimeLimits({ ...validBaseline, exchangeWriteTimeoutMs: 20_000 }),
+    () => checkNanoHostCoreTimeLimits({ ...baseline, exchangeWriteTimeoutMs: 20_000 }),
     /exchange-write-budget/u
   );
   assert.throws(
-    () => checkNanoHostCoreTimeLimits({ ...validBaseline, readinessVerifyReadTimeoutMs: 20_000 }),
-    /readiness-read-budget/u
+    () => checkNanoHostCoreTimeLimits({ ...baseline, readinessTimeoutMs: 20_000 }),
+    /readiness-answer-budget/u
   );
   assert.throws(
     () =>
       checkNanoHostCoreTimeLimits({
-        ...validBaseline,
-        startupReadinessHardLimitMs: validBaseline.rebuildHardLimitMs + 1_000,
+        ...baseline,
+        startupReadinessHardLimitMs: baseline.rebuildHardLimitMs + 1_000,
       }),
     /startup-rebuild-budget/u
   );
   assert.throws(
     () =>
       checkNanoHostCoreTimeLimits({
-        ...validBaseline,
-        hostDeadlinesMs: { ...validBaseline.hostDeadlinesMs, 'sandbox.release': 999_000 },
+        ...baseline,
+        hostDeadlinesMs: { ...baseline.hostDeadlinesMs, 'sandbox.release': 999_000 },
       }),
     /class-deadline-drift\(sandbox\.release\)/u
   );

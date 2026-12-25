@@ -11,6 +11,11 @@ import {
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import {
+  type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
+  remainingTimeMs,
+} from '../storage/core-write-time.js';
+import {
   type AdmittedNanoHostTransportStorage,
   transitionAdmittedNanoHostRuntimeTarget,
 } from '../storage/nanohost-transport-owner.js';
@@ -26,7 +31,8 @@ const HEX64_RE = /^[0-9a-f]{64}$/;
 /** How long Core waits for a silent Host. The Host has its own limit; `tests/nanohost-core-time-limits.test.mjs` compares the two. */
 export const DEFAULT_HOST_LEASE_TTL_MS = 60_000;
 const HOST_LEASE_FAILURE_RETRY_MS = 1_000;
-const READINESS_VERIFY_READ_TIMEOUT_MS = 15_000;
+// Shared budget across the readiness write and durable verification read (< 20 s Host CORE_ANSWER_LIMIT).
+const READINESS_TIMEOUT_MS = 15_000;
 
 /** Live authenticated NanoHost readiness snapshot held for the active physical HTTP/2 session. */
 export interface NanoHostLiveReadiness {
@@ -160,12 +166,23 @@ export function registerNanoHostTransportReadinessRoute(input: {
   };
 
   const verifyDurableReadiness = async (
-    readiness: NanoHostLiveReadiness
+    readiness: NanoHostLiveReadiness,
+    deadline: AbsoluteMonotonicDeadline,
+    signal?: AbortSignal
   ): Promise<NanoHostRuntimeTargetRecord> => {
+    const budgetMs = Math.ceil(remainingTimeMs(deadline));
+    if (budgetMs <= 0) {
+      throw new ReadinessRouteError(
+        503,
+        'nanohost_transport_storage_unavailable',
+        'NanoHost RuntimeTarget storage is unavailable.'
+      );
+    }
     let target: NanoHostRuntimeTargetRecord | null;
     try {
       target = await readNanoHostRuntimeTargetOffMain(input.dataRoot, readiness.targetId, {
-        timeoutMs: READINESS_VERIFY_READ_TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
+        timeoutMs: budgetMs,
       });
     } catch (cause) {
       throw new ReadinessRouteError(
@@ -202,6 +219,7 @@ export function registerNanoHostTransportReadinessRoute(input: {
       return c.body(null, 405, { allow: 'POST' });
     }
     try {
+      const readinessDeadline = deadlineFromTimeoutMs(READINESS_TIMEOUT_MS);
       if (input.nativeStorage?.state !== 'ready' || !input.nanoHostConfig) {
         throw new ReadinessRouteError(
           503,
@@ -350,23 +368,27 @@ export function registerNanoHostTransportReadinessRoute(input: {
           'NanoHost deployment identity is not configured.'
         );
       }
-      const applied = await transitionAdmittedNanoHostRuntimeTarget(input.nativeStorage.value, {
-        kind: 'ready',
-        connectionGeneration,
-        slotCount: advertisedSlots === 2 ? 2 : 1,
-        deploymentId,
-        freshEmpty: readiness.freshEmpty,
-        identityId,
-        observedAt: new Date().toISOString(),
-        physicalEpoch,
-        receiptStoreId,
-        predecessorFenced: readiness.predecessorFenced,
-        ready: readiness.ready,
-        hostSequence: readiness.hostSequence,
-        liveSandboxes: readiness.liveSandboxes,
-        liveMounts: readiness.liveMounts,
-        targetId,
-      });
+      const applied = await transitionAdmittedNanoHostRuntimeTarget(
+        input.nativeStorage.value,
+        {
+          kind: 'ready',
+          connectionGeneration,
+          slotCount: advertisedSlots === 2 ? 2 : 1,
+          deploymentId,
+          freshEmpty: readiness.freshEmpty,
+          identityId,
+          observedAt: new Date().toISOString(),
+          physicalEpoch,
+          receiptStoreId,
+          predecessorFenced: readiness.predecessorFenced,
+          ready: readiness.ready,
+          hostSequence: readiness.hostSequence,
+          liveSandboxes: readiness.liveSandboxes,
+          liveMounts: readiness.liveMounts,
+          targetId,
+        },
+        { deadline: readinessDeadline, signal: c.req.raw.signal }
+      );
       if (applied.state !== 'ready') {
         throw new ReadinessRouteError(
           503,
@@ -402,7 +424,7 @@ export function registerNanoHostTransportReadinessRoute(input: {
         liveMounts: readiness.liveMounts,
         physicalConnection,
       };
-      await verifyDurableReadiness(accepted);
+      await verifyDurableReadiness(accepted, readinessDeadline, c.req.raw.signal);
       if (!input.sessionAuthority.mayCarryWork(physicalConnection)) {
         throw new ReadinessRouteError(
           409,

@@ -1,4 +1,6 @@
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { connect, createServer } from 'node:http2';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +14,8 @@ import {
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
+import { createNanoHostCalls } from '../auth/nanohost-calls.js';
+import { admitNativeNanoHostTransportConnection } from '../auth/nanohost-transport-admission.js';
 import {
   getNanoHostTransportDeliveryOffMain,
   getNanoHostTransportIdentityOffMain,
@@ -22,6 +26,12 @@ import {
   recordNanoHostTransportAuditOffMain,
   verifyCurrentDeploymentAdminOffMain,
 } from '../auth/nanohost-transport-native.js';
+import transportRevision from '../auth/nanohost-transport-revision.json' with { type: 'json' };
+import {
+  consumeNanoHostPhysicalConnectionAdmission,
+  createNanoHostTransportSessionAuthority,
+  readNanoHostPhysicalConnectionContext,
+} from '../auth/nanohost-transport-session.js';
 import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
@@ -38,7 +48,13 @@ import {
   requireCompatibleWorkerContract,
   WorkerReleaseIncompatibleError,
 } from '../runtime/worker-contract-check.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import {
+  type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
+  remainingTimeMs,
+} from './core-write-time.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import {
@@ -50,6 +66,11 @@ import {
   reconcileNanoHostHandoffOutboxOffMain,
   recordWorkerImageSettlementOffMain,
 } from './nanohost-desired-objects-storage-ops.js';
+import {
+  type AdmittedNanoHostTransportStorage,
+  createTargetPublicationBarrier,
+  transitionAdmittedNanoHostRuntimeTarget,
+} from './nanohost-transport-owner.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { fenceHost } from './test-support/fenced-host.js';
 
@@ -1469,6 +1490,277 @@ describe('Hosts shared off-Main storage contract', () => {
       ]);
     } finally {
       nhRead.close();
+    }
+  });
+
+  it('forwards the shared 14 s admission deadline into allocateTransportConnection and preserves unknown timeout as storage_unavailable', async () => {
+    const { dataRoot } = createHostsFixture();
+    const identityId = 'nh_admit_deadline';
+    const deploymentId = allocateEntityId('dep');
+    const secret = createOpenKitAccessTokenSecret();
+    await mutateNanoHostTransportOffMain(dataRoot, {
+      kind: 'enroll',
+      record: {
+        tokenId: allocateEntityId('nhtok'),
+        tokenHash: hashOpenKitAccessTokenSecret(secret),
+        ownerNanoHostIdentityId: identityId,
+        deploymentId,
+        responsibleServerAdminActorId: allocateEntityId('usr'),
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      },
+    });
+
+    const authority = createNanoHostTransportSessionAuthority();
+    const publicationBarrier = createTargetPublicationBarrier();
+    const observedDeadlines: (AbsoluteMonotonicDeadline | undefined)[] = [];
+    const storage: AdmittedNanoHostTransportStorage = {
+      dataRoot,
+      publicationBarrier,
+      owner: {
+        allocateTransportConnection: async (
+          _kernel,
+          _input,
+          _connection,
+          _allocationId,
+          options
+        ) => {
+          observedDeadlines.push(options?.deadline);
+          throw new ControlStoreWorkerError('unavailable', 'unknown');
+        },
+        readSnapshot: async () => ({ state: 'unavailable', owner: 'nanohost', reason: 'missing' }),
+        readIngressSealed: async () => ({
+          state: 'unavailable',
+          owner: 'nanohost',
+          reason: 'missing',
+        }),
+        transport: async () => {
+          throw new Error('unexpected direct transport');
+        },
+        harnessLifecycle: async () => {
+          throw new Error('unexpected harness');
+        },
+        transitionRuntimeTarget: async () => {
+          throw new Error('unexpected transition');
+        },
+      },
+      kernel: {},
+    };
+
+    let capture!: (physical: import('node:http2').Http2Session) => void;
+    const captured = new Promise<import('node:http2').Http2Session>((resolve) => {
+      capture = resolve;
+    });
+    const server = createServer((request, response) => {
+      const physical = readNanoHostPhysicalConnectionContext(
+        request
+      )! as import('node:http2').Http2Session;
+      capture(physical);
+      response.end();
+    });
+    let client: ReturnType<typeof connect> | undefined;
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing test listener.');
+      client = connect(`http://127.0.0.1:${address.port}`);
+      const request = client.request({ ':path': '/' });
+      request.resume();
+      request.end();
+      const physical = await captured;
+      await once(request, 'end');
+
+      const result = await admitNativeNanoHostTransportConnection(
+        storage,
+        authority,
+        {
+          secret,
+          physicalConnection: physical,
+          transportRevision: String(transportRevision),
+          targetId: identityId,
+        },
+        createNanoHostCalls()
+      );
+
+      expect(result).toEqual({ ok: false, reason: 'storage_unavailable' });
+      expect(observedDeadlines).toHaveLength(1);
+      expect(observedDeadlines[0]?.originBudgetMs).toBe(14_000);
+      expect(remainingTimeMs(observedDeadlines[0]!)).toBeGreaterThan(0);
+      expect(publicationBarrier.recoveryObligations(identityId)).toHaveLength(1);
+      expect(publicationBarrier.recoveryObligations(identityId)[0]?.stage).toBe('lost');
+    } finally {
+      client?.destroy();
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve()))
+      );
+    }
+  });
+
+  it('bounds composition allocateTransportConnection and transitionAdmittedNanoHostRuntimeTarget writes by caller deadline under SQLite contention', async () => {
+    const { dataRoot } = createHostsFixture();
+    const nhPath = serverStoragePath(dataRoot, 'nanohost');
+    const identityId = 'nh_hosts_deadline_lock';
+    const deploymentId = allocateEntityId('dep');
+    const physicalEpoch = allocateEntityId('hepoch');
+    const services = {
+      dataRoot,
+      admission: { dataRoot },
+      mode: 'server',
+      runtimeConfig: {
+        current: () => ({
+          openKitConfig: {
+            nanohost: {
+              identityId,
+              deploymentId,
+            },
+          },
+        }),
+        bindNanoHostTransportFence: () => () => false,
+      },
+    } as unknown as CoreServices;
+    const hosts = createHostsModule(services);
+    if (hosts.nativeStorage.state !== 'ready') throw new Error('Expected ready nativeStorage.');
+    const allocate = hosts.nativeStorage.value.owner.allocateTransportConnection;
+    if (!allocate) throw new Error('Expected allocateTransportConnection.');
+
+    let capture!: (physical: import('node:http2').Http2Session) => void;
+    const captured = new Promise<import('node:http2').Http2Session>((resolve) => {
+      capture = resolve;
+    });
+    const server = createServer((request, response) => {
+      const physical = readNanoHostPhysicalConnectionContext(
+        request
+      )! as import('node:http2').Http2Session;
+      capture(physical);
+      response.end();
+    });
+    let client: ReturnType<typeof connect> | undefined;
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing test listener.');
+      client = connect(`http://127.0.0.1:${address.port}`);
+      const request = client.request({ ':path': '/' });
+      request.resume();
+      request.end();
+      const physical = await captured;
+      await once(request, 'end');
+      expect(consumeNanoHostPhysicalConnectionAdmission(physical)).toBe(true);
+
+      const allocateInput = {
+        kind: 'allocate' as const,
+        targetId: identityId,
+        identityId,
+        deploymentId,
+        observedAt: '2026-12-25T00:00:00.000Z',
+      };
+
+      // Pre-expired deadline stops before dispatch without mutating RuntimeTarget storage.
+      await expect(
+        allocate(hosts.nativeStorage.value.kernel, allocateInput, physical, 'alloc-expired', {
+          deadline: deadlineFromTimeoutMs(0),
+        })
+      ).rejects.toMatchObject({
+        name: 'ControlStoreWorkerError',
+        code: 'busy',
+        commit: 'not-committed',
+      });
+      expect(await readNanoHostRuntimeTargetOffMain(dataRoot, identityId)).toBeNull();
+
+      // Under SQLite writer contention, allocateTransportConnection stops at the deadline with unknown commit.
+      const blocker = new Database(nhPath);
+      blocker.exec('BEGIN EXCLUSIVE');
+      try {
+        const startedAt = performance.now();
+        let caught: unknown;
+        try {
+          await allocate(
+            hosts.nativeStorage.value.kernel,
+            allocateInput,
+            physical,
+            'alloc-locked',
+            {
+              deadline: deadlineFromTimeoutMs(100),
+            }
+          );
+        } catch (error) {
+          caught = error;
+        }
+        expect(performance.now() - startedAt).toBeLessThan(5_000);
+        expect(caught).toBeInstanceOf(ControlStoreWorkerError);
+        expect(caught).toMatchObject({
+          code: 'unavailable',
+          commit: 'unknown',
+        });
+      } finally {
+        blocker.exec('ROLLBACK');
+        blocker.close();
+      }
+
+      // Allocate cleanly once the lock clears, then verify readiness transition respects caller deadline.
+      const allocated = await mutateNanoHostRuntimeTargetOffMain(dataRoot, allocateInput);
+      if (!allocated) throw new Error('Expected allocated RuntimeTarget.');
+      const publicationBarrier = createTargetPublicationBarrier();
+      const storage: AdmittedNanoHostTransportStorage = {
+        dataRoot,
+        publicationBarrier,
+        owner: hosts.nativeStorage.value.owner,
+        kernel: hosts.nativeStorage.value.kernel,
+      };
+      const readyInput = {
+        kind: 'ready' as const,
+        targetId: identityId,
+        identityId,
+        deploymentId,
+        connectionGeneration: allocated.connectionGeneration,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        physicalEpoch,
+        receiptStoreId: 'b'.repeat(64),
+        hostSequence: 1,
+        slotCount: 1 as const,
+        liveSandboxes: [],
+        liveMounts: [],
+        observedAt: '2026-12-25T00:00:01.000Z',
+      };
+
+      const preExpiredReady = await transitionAdmittedNanoHostRuntimeTarget(storage, readyInput, {
+        deadline: deadlineFromTimeoutMs(0),
+      });
+      expect(preExpiredReady).toEqual({
+        state: 'unavailable',
+        owner: 'nanohost',
+        reason: 'recovery-required',
+      });
+      expect(publicationBarrier.recoveryObligations(identityId)).toHaveLength(0);
+
+      const readyBlocker = new Database(nhPath);
+      readyBlocker.exec('BEGIN EXCLUSIVE');
+      try {
+        const startedAt = performance.now();
+        const timedOutReady = await transitionAdmittedNanoHostRuntimeTarget(storage, readyInput, {
+          deadline: deadlineFromTimeoutMs(100),
+        });
+        expect(performance.now() - startedAt).toBeLessThan(5_000);
+        expect(timedOutReady).toEqual({
+          state: 'unavailable',
+          owner: 'nanohost',
+          reason: 'recovery-required',
+        });
+        expect(publicationBarrier.recoveryObligations(identityId)).toHaveLength(1);
+        expect(publicationBarrier.recoveryObligations(identityId)[0]?.stage).toBe('lost');
+      } finally {
+        readyBlocker.exec('ROLLBACK');
+        readyBlocker.close();
+      }
+    } finally {
+      await hosts.stop?.();
+      client?.destroy();
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve()))
+      );
     }
   });
 });

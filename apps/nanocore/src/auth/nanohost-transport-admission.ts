@@ -134,7 +134,7 @@ type TransportAdmissionStorage = {
   ): Promise<unknown>;
 };
 
-// Shared budget across verify, readCurrent, and allocate barrier waits (14 s + 2 s predecessor check < 20 s Host CORE_ANSWER_LIMIT).
+// Shared budget across verify, readCurrent, and allocate (14 s + 2 s predecessor check < 20 s Host CORE_ANSWER_LIMIT).
 const ADMISSION_STORAGE_TIMEOUT_MS = 14_000;
 const ADMISSION_CLOSE_TIMEOUT_MS = 10_000;
 
@@ -238,6 +238,9 @@ export async function admitNativeNanoHostTransportConnection(
             );
             if (waited.state !== 'published') throw new NanoHostTransportStorageUnavailable();
           }
+          if (Math.ceil(remainingTimeMs(admissionDeadline)) <= 0) {
+            throw new NanoHostTransportStorageUnavailable();
+          }
           const allocationId = randomUUID();
           const occurrenceKey = formatAllocationOccurrenceKey(target.targetId, allocationId);
           const allocToken = barrier?.beginPublication(
@@ -262,7 +265,11 @@ export async function admitNativeNanoHostTransportConnection(
               storage.kernel,
               { ...target, kind: 'allocate' },
               connection,
-              allocationId
+              allocationId,
+              {
+                deadline: admissionDeadline,
+                ...(input.signal ? { signal: input.signal } : {}),
+              }
             );
             return {
               target: allocated.target,
