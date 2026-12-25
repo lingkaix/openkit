@@ -152,6 +152,7 @@ function carryOverLiveMasks({ copy, replaced, now, restoredBy }: WorkspaceRestor
      WHERE lifted_at IS NULL
      ORDER BY knowledge_base_id, page_id`
   );
+  const createdCountByKb = new Map<string, number>();
   for (const liveRow of liveActive) {
     // Validate every live row before copying it into the staged store.
     decodeNotebookSuppressionRow(liveRow, 'workspace');
@@ -191,7 +192,7 @@ function carryOverLiveMasks({ copy, replaced, now, restoredBy }: WorkspaceRestor
     if (existingSameId) {
       // The backup holds the same suppression_id as LIFTED (e.g. mask -> B1 -> unmask -> B2 ->
       // restore B1 -> restore B2). A lifted row cannot be un-lifted, so insert a new active mask
-      // record preserving the live active mask (`A-KNW-28`).
+      // record attributed to the person performing this restore while keeping the mask reason.
       const replacementId = deriveEntityId('ksup', [
         'workspace',
         copy.workspaceId,
@@ -205,15 +206,54 @@ function carryOverLiveMasks({ copy, replaced, now, restoredBy }: WorkspaceRestor
       insertNotebookSuppressionRowInTx(copy.tx, {
         ...liveRow,
         suppression_id: replacementId,
+        actor_id: restoredBy.userId,
         request_id: restoredBy.requestId,
         created_at: now,
         lifted_at: null,
         lifted_by: null,
         lifted_request_id: null,
       });
+      createdCountByKb.set(
+        liveRow.knowledge_base_id,
+        (createdCountByKb.get(liveRow.knowledge_base_id) ?? 0) + 1
+      );
     } else {
       insertNotebookSuppressionRowInTx(copy.tx, liveRow);
     }
+  }
+  const auditTimestamp = new Date(now);
+  for (const [knowledgeBaseId, count] of [...createdCountByKb.entries()].sort(([a], [b]) =>
+    compareCodeUnits(a, b)
+  )) {
+    const resource = `knowledge-notebook:${knowledgeBaseId}`;
+    appendAuditEvent(
+      copy.tx,
+      prepareAuditEvent({
+        auditEventId: deriveEntityId('aud', [
+          'workspace',
+          copy.workspaceId,
+          'knowledge.notebook.mask',
+          resource,
+          restoredBy.userId,
+          restoredBy.requestId,
+        ]),
+        workspaceId: copy.workspaceId,
+        action: 'knowledge.notebook.mask',
+        category: 'knowledge',
+        actor: { kind: 'user', id: restoredBy.userId },
+        requestId: restoredBy.requestId,
+        outcome: 'succeeded',
+        resource,
+        resourceRevision: null,
+        severity: 'info',
+        summary:
+          count === 1
+            ? 'Carried over 1 active Knowledge mask across Workspace restore.'
+            : `Carried over ${count} active Knowledge masks across Workspace restore.`,
+        now: auditTimestamp,
+        occurredAt: auditTimestamp,
+      })
+    );
   }
 }
 

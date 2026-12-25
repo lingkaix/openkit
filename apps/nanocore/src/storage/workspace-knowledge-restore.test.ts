@@ -961,11 +961,32 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     const masksAfterB1 = await listWorkspaceNotebookMasksAsync(dataRoot, { workspaceId }, ctx);
     expect(masksAfterB1.masks.map((m) => m.pageId)).toEqual(['secret']);
 
-    // Now restore B2 where M is lifted: the live active mask MUST stay in force via a new active record.
+    // Now restore B2 as a SECOND administrator: the live active mask MUST stay in force via a
+    // new active record attributed to the restoring administrator while keeping the original reason,
+    // preserving the old lifted record's original actor, and writing one knowledge.notebook.mask Audit.
+    const restoringAdminId = allocateEntityId('usr');
+    await shutdownAllCoreStorageClients();
+    const coreForSecondAdmin = openCoreDb(dataRoot);
+    try {
+      coreForSecondAdmin.sqlite
+        .prepare(
+          `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
+           VALUES (?, 'Admin Two', 'admin2@example.test', 1, 'human', 'active', 1734825600000, 1734825600000)`
+        )
+        .run(restoringAdminId);
+    } finally {
+      coreForSecondAdmin.sqlite.close();
+    }
+    const secondAdminCaller = {
+      kind: 'user' as const,
+      userId: restoringAdminId,
+      isDeploymentAdministrator: true,
+    };
+
     await fx.archiveNow();
     const restoreB2ReqId = randomUUID();
     const restoredB2 = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: fx.caller,
+      caller: secondAdminCaller,
       workspaceId,
       backupId: b2,
       requestId: restoreB2ReqId,
@@ -975,9 +996,22 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
 
     const listed = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
     expect(listed.pages.map((item) => item.path)).toEqual([]);
-    const masksAfterB2 = await listWorkspaceNotebookMasksAsync(dataRoot, { workspaceId }, ctx);
-    expect(masksAfterB2.masks.map((m) => m.pageId)).toEqual(['secret']);
-    expect(masksAfterB2.masks[0]!.suppressionId).not.toBe(masked.suppression.suppressionId);
+    const masksAfterB2 = await listWorkspaceNotebookMasksAsync(
+      dataRoot,
+      { workspaceId, includeLifted: true },
+      ctx
+    );
+    const activeAfterB2 = masksAfterB2.masks.filter((m) => m.liftedAt === null);
+    const liftedAfterB2 = masksAfterB2.masks.filter((m) => m.liftedAt !== null);
+    expect(activeAfterB2).toHaveLength(1);
+    expect(activeAfterB2[0]!.pageId).toBe('secret');
+    expect(activeAfterB2[0]!.suppressionId).not.toBe(masked.suppression.suppressionId);
+    expect(activeAfterB2[0]!.actorId).toBe(restoringAdminId);
+    expect(activeAfterB2[0]!.requestId).toBe(restoreB2ReqId);
+    expect(activeAfterB2[0]!.reason).toBe('Mask before B1');
+    expect(liftedAfterB2).toHaveLength(1);
+    expect(liftedAfterB2[0]!.suppressionId).toBe(masked.suppression.suppressionId);
+    expect(liftedAfterB2[0]!.actorId).toBe(fx.adminUserId);
 
     const search = await fx.retrievalOps['knowledge.retrieval'](
       {
@@ -992,7 +1026,8 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     );
     expect(search.selected).toEqual([]);
 
-    // Placed Git head has no secret.md, and restore Audit uses category='knowledge'.
+    // Placed Git head has no secret.md, and restore Audits use category='knowledge' with one
+    // knowledge.notebook.mask event attributed to the restoring administrator.
     const restoredNotebook = new KnowledgeNotebook({
       repositoryPath: join(workspaceLiveDir(dataRoot, workspaceId), 'knowledge', 'notebook.git'),
       selectedRevision: listed.notebookRevision,
@@ -1010,6 +1045,28 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
         )
         .get(restoreB2ReqId) as { category: string } | undefined;
       expect(admit?.category).toBe('knowledge');
+      const maskAudits = gen3Db
+        .prepare(
+          `SELECT category, resource, resource_revision, actor_json, summary
+           FROM audit_events WHERE action = 'knowledge.notebook.mask' AND request_id = ?`
+        )
+        .all(restoreB2ReqId) as Array<{
+        category: string;
+        resource: string;
+        resource_revision: number | null;
+        actor_json: string;
+        summary: string;
+      }>;
+      expect(maskAudits).toHaveLength(1);
+      expect(maskAudits[0]!.category).toBe('knowledge');
+      expect(maskAudits[0]!.resource).toMatch(/^knowledge-notebook:kb_/);
+      expect(maskAudits[0]!.resource_revision).toBeNull();
+      expect(JSON.parse(maskAudits[0]!.actor_json)).toEqual({
+        kind: 'user',
+        id: restoringAdminId,
+      });
+      expect(maskAudits[0]!.summary).toContain('1 active Knowledge mask');
+      expect(maskAudits[0]!.summary).not.toContain('secret');
     } finally {
       gen3Db.close();
     }
