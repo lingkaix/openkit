@@ -90,6 +90,9 @@ async function observeEpochMounts() {
 
 /** Retry transient release-host failures (5xx, 429, network, abort); every other status fails at once (#988). */
 const DOWNLOAD_BACKOFF_MS = [2_000, 5_000];
+/** Bounded per-attempt timeout and retry waits for the pre-Worker check of the granted Git host. */
+const GRANTED_PROBE_TIMEOUT_MS = 30_000;
+const GRANTED_PROBE_BACKOFF_MS = [2_000, 5_000];
 
 /** Download only the same checksum-bound release inputs used by packaging CI. */
 async function download(url, destination, digest, backoff = DOWNLOAD_BACKOFF_MS) {
@@ -810,9 +813,201 @@ async function fileObservation(turn) {
   assert.equal(artifact.origin.turnId, turn.id);
 }
 
+/** Extract concise curl/git lines from a failed `git ls-remote` trace. */
+function extractGitDiagnostic(result, timeoutMs = GRANTED_PROBE_TIMEOUT_MS) {
+  const lines = String(result.stderr ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const picked = [];
+  for (const line of lines) {
+    // Real GIT_TRACE_CURL lines start with a timestamp and source location (`HH:MM:SS.ffffff http.c:953 `).
+    const stripped = line.replace(/^\d{2}:\d{2}:\d{2}\.\d+\s+\S+:\d+\s+/, '');
+    if (/^(?:fatal:|error:)/i.test(stripped)) {
+      picked.push(stripped);
+    } else if (/^<= Recv header:\s+HTTP\//i.test(stripped)) {
+      picked.push(stripped.replace(/^<= Recv header:\s+/i, ''));
+    } else if (
+      /^== Info:\s+(?:connect to |Failed to connect |Could not resolve host:|Operation timed out|Connection timed out|SSL )/i.test(
+        stripped
+      )
+    ) {
+      picked.push(stripped.replace(/^== Info:\s+/i, ''));
+    }
+  }
+  const kept = picked.slice(-2);
+  const detail =
+    kept.length > 0
+      ? kept.join(' ')
+      : (lines.at(-1) ?? `exit ${result.exitCode ?? result.signal ?? 'unknown'}`);
+  return result.timedOut ? `timed out after ${timeoutMs}ms (${detail})` : detail;
+}
+
+/** Missing or refused repository answers prove the host answered and will not clear on backoff retry. */
+function isMissingOrRefusedRepository(result) {
+  return /requested URL returned error: (?:401|403|404|410)\b|Recv header:\s+HTTP\/\S+\s+(?:401|403|404|410)\b|repository .* not found/i.test(
+    String(result.stderr ?? '')
+  );
+}
+
+/** Probe the granted Git repository outside the Sandbox with bounded per-attempt timeout and waits. */
+async function probeGrantedDestination(
+  url,
+  {
+    run = execute,
+    backoff = GRANTED_PROBE_BACKOFF_MS,
+    timeoutMs = GRANTED_PROBE_TIMEOUT_MS,
+    evidenceName = 'granted-destination',
+    saveEvidence = true,
+  } = {}
+) {
+  const host = new URL(url).host;
+  const env = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_TRACE_CURL: '1',
+    GIT_TRACE_CURL_NO_DATA: '1',
+  };
+  let result;
+  let attempts = 0;
+  let repositoryUnavailable = false;
+  for (let attempt = 0; attempt <= backoff.length; attempt++) {
+    attempts = attempt + 1;
+    result = await run('git', ['ls-remote', url, 'HEAD'], { env, timeout: timeoutMs });
+    if (result.exitCode === 0) break;
+    repositoryUnavailable = isMissingOrRefusedRepository(result);
+    if (repositoryUnavailable || attempt >= backoff.length) break;
+    await delay(backoff[attempt]);
+  }
+  if (saveEvidence)
+    await save(
+      path.join(evidence, `${evidenceName}.json`),
+      { host, url, attempts, ...result },
+      secrets,
+      false
+    );
+  if (result.exitCode === 0) return { ok: true, host, url, attempts, result };
+  return {
+    ok: false,
+    host,
+    url,
+    attempts,
+    repositoryUnavailable,
+    exitCode: result.exitCode,
+    signal: result.signal,
+    timedOut: Boolean(result.timedOut),
+    diagnostic: extractGitDiagnostic(result, timeoutMs),
+    result,
+  };
+}
+
+/** Fail loudly with explicit classification when the granted repository cannot be read outside the Sandbox. */
+async function requireGrantedDestination(url, options = {}) {
+  const probe = await probeGrantedDestination(url, options);
+  if (probe.ok) return probe;
+  if (probe.repositoryUnavailable) {
+    const error = new Error(
+      `Granted Git repository ${probe.url} on ${probe.host} is missing or refused outside the Sandbox (${probe.diagnostic}); the host answered, so check whether the fixture repository moved or changed access.`
+    );
+    error.classification = {
+      kind: 'external-repository-unavailable',
+      stage: 'preflight',
+      host: probe.host,
+      url: probe.url,
+      attempts: probe.attempts,
+      exitCode: probe.exitCode,
+      diagnostic: probe.diagnostic,
+    };
+    throw error;
+  }
+  const error = new Error(
+    `External Git host ${probe.host} is unreachable outside the Sandbox after ${probe.attempts} attempt(s) (${probe.diagnostic}); golden path cannot prove the granted network rule while it is down.`
+  );
+  error.classification = {
+    kind: 'external-host-outage',
+    stage: 'preflight',
+    host: probe.host,
+    url: probe.url,
+    attempts: probe.attempts,
+    exitCode: probe.exitCode,
+    diagnostic: probe.diagnostic,
+  };
+  throw error;
+}
+
+/**
+ * When `worker-first` fails with `granted=failed`, probe the granted repository once outside the Sandbox
+ * so the failure reports what the outside check observed without overclaiming a single cause.
+ */
+async function classifyWorkerFirstFailure(error, observation, url, options = {}) {
+  if (observation?.status !== 'failed') return error;
+  const probe = await probeGrantedDestination(url, {
+    ...options,
+    backoff: [],
+    evidenceName: options.evidenceName ?? 'granted-destination-post-failure',
+  });
+  if (!probe.ok && probe.repositoryUnavailable) {
+    const classified = new Error(
+      `Granted Git repository ${probe.url} on ${probe.host} is missing or refused outside the Sandbox after worker-first failed (${probe.diagnostic}; inside Sandbox: ${observation.detail}); the host answered, so check whether the fixture repository moved or changed access.`,
+      { cause: error }
+    );
+    classified.classification = {
+      kind: 'external-repository-unavailable',
+      stage: 'worker-first',
+      host: probe.host,
+      url: probe.url,
+      attempts: probe.attempts,
+      exitCode: probe.exitCode,
+      diagnostic: probe.diagnostic,
+      sandboxDiagnostic: observation.detail,
+    };
+    return classified;
+  }
+  if (!probe.ok) {
+    const classified = new Error(
+      `External Git host ${probe.host} is unreachable outside the Sandbox after worker-first failed (${probe.diagnostic}; inside Sandbox: ${observation.detail}); golden path cannot prove the granted network rule while it is down.`,
+      { cause: error }
+    );
+    classified.classification = {
+      kind: 'external-host-outage',
+      stage: 'worker-first',
+      host: probe.host,
+      url: probe.url,
+      attempts: probe.attempts,
+      exitCode: probe.exitCode,
+      diagnostic: probe.diagnostic,
+      sandboxDiagnostic: observation.detail,
+    };
+    return classified;
+  }
+  const classified = new Error(
+    `Granted Git host ${probe.host} failed inside the Sandbox during worker-first (${observation.detail}), then answered outside the Sandbox in a later check; either the outside host had a brief interruption or Sandbox egress failed.`,
+    { cause: error }
+  );
+  classified.classification = {
+    kind: 'granted-host-failed-inside-sandbox',
+    stage: 'worker-first',
+    host: probe.host,
+    url: probe.url,
+    outsideCheck: 'answered',
+    diagnostic: observation.detail,
+  };
+  return classified;
+}
+
+/** Format the top-level `failure.json` record, retaining structured classification when present. */
+function failureRecord(currentPhase, error) {
+  return {
+    phase: currentPhase,
+    error: error.message,
+    ...(error?.classification ? error.classification : {}),
+  };
+}
+
 /** Prove what a Worker with the whole setup of its Agent gets, does and leaves behind. */
 async function workerSetup() {
-  await command('granted-destination', 'git', ['ls-remote', worker.granted, 'HEAD']);
+  phase = 'worker-setup';
+  await requireGrantedDestination(worker.granted);
   selector = await workspace('Golden path W3 with a whole setup');
   const place = { data: path.join(root, 'data'), workspaceId: selector.workspaceId };
   await worker.setUp({
@@ -823,8 +1018,15 @@ async function workerSetup() {
     hide: (value) => secrets.push(value),
   });
   const turnIds = [];
-  for (const label of ['worker-first', 'worker-second'])
-    turnIds.push((await turn(label, worker.answerOf(label), worker.messageOf(label))).id);
+  for (const label of ['worker-first', 'worker-second']) {
+    try {
+      turnIds.push((await turn(label, worker.answerOf(label), worker.messageOf(label))).id);
+    } catch (error) {
+      if (label === 'worker-first')
+        throw await classifyWorkerFirstFailure(error, worker.grantedObservation(), worker.granted);
+      throw error;
+    }
+  }
   const logs = [];
   for (const [executable, ...args] of [
     ['docker', 'logs', 'golden-path-app'],
@@ -945,7 +1147,7 @@ async function run() {
     );
   } catch (error) {
     failure = error;
-    await save(path.join(evidence, 'failure.json'), { phase, error: error.message }, secrets);
+    await save(path.join(evidence, 'failure.json'), failureRecord(phase, error), secrets);
   } finally {
     if (bearer) {
       for (const [id, input] of [
@@ -1021,6 +1223,239 @@ async function checkDownloadRetry() {
   );
   console.log(
     'Golden path download retry self-check PASS: 5xx, 429, network error, attempt cap, 4xx, digest'
+  );
+}
+
+/** Prove preflight bounded waits and failure classification against real git trace format and loopback HTTP. */
+async function checkGrantedHostProbe() {
+  const url = worker.granted;
+  assert.equal(new URL(url).host, 'gitlab.com', 'gitlab.com stays the granted Git host');
+  const script = (outcomes) => {
+    const seen = [];
+    const run = async (executable, args, options) => {
+      assert.equal(executable, 'git');
+      assert.deepEqual(args, ['ls-remote', url, 'HEAD']);
+      assert.equal(options.env.GIT_TERMINAL_PROMPT, '0');
+      assert.equal(options.env.GIT_TRACE_CURL, '1');
+      assert.equal(options.env.GIT_TRACE_CURL_NO_DATA, '1');
+      assert.equal(options.timeout, GRANTED_PROBE_TIMEOUT_MS);
+      seen.push(options);
+      return outcomes[Math.min(seen.length - 1, outcomes.length - 1)];
+    };
+    return { run, seen };
+  };
+  const ok = { exitCode: 0, signal: null, timedOut: false, stdout: 'abc\tHEAD\n', stderr: '' };
+  const err503 = {
+    exitCode: 128,
+    signal: null,
+    timedOut: false,
+    stdout: '',
+    stderr: [
+      '11:24:37.801627 http.c:941              <= Recv header, 0000000013 bytes (0x0000000d)',
+      '11:24:37.801643 http.c:953              <= Recv header: HTTP/2 503',
+      '11:24:37.801770 http.c:994              == Info: Connection #0 to host gitlab.com left intact',
+      `fatal: unable to access '${url}/': The requested URL returned error: 503`,
+    ].join('\n'),
+  };
+  const errTimeout = {
+    exitCode: null,
+    signal: 'SIGKILL',
+    timedOut: true,
+    stdout: '',
+    stderr:
+      '11:24:37.796346 http.c:994              == Info: connect to 172.65.251.78 port 443 failed: Connection timed out\n',
+  };
+  const err404 = {
+    exitCode: 128,
+    signal: null,
+    timedOut: false,
+    stdout: '',
+    stderr: [
+      '11:24:37.834607 http.c:953              <= Recv header: HTTP/2 404',
+      `fatal: repository '${url}/' not found`,
+    ].join('\n'),
+  };
+
+  // 1. Immediate preflight success on attempt 1.
+  const first = script([ok]);
+  const passed = await requireGrantedDestination(url, {
+    run: first.run,
+    backoff: [0, 0],
+    saveEvidence: false,
+  });
+  assert.equal(passed.attempts, 1);
+  assert.equal(first.seen.length, 1);
+
+  // 2. Transient 503 then timeout recovers on attempt 3.
+  const recovered = script([err503, errTimeout, ok]);
+  const recoveredResult = await requireGrantedDestination(url, {
+    run: recovered.run,
+    backoff: [0, 0],
+    saveEvidence: false,
+  });
+  assert.equal(recoveredResult.attempts, 3);
+  assert.equal(recovered.seen.length, 3);
+
+  // 3. Persistent outage caps at 3 attempts, saves redacted probe evidence, and emits external-host-outage.
+  const outage = script([err503, err503, err503, ok]);
+  let outageError;
+  try {
+    await requireGrantedDestination(url, {
+      run: outage.run,
+      backoff: [0, 0],
+    });
+    assert.fail('Persistent outage must fail');
+  } catch (error) {
+    outageError = error;
+  }
+  const savedOutage = JSON.parse(
+    await fs.readFile(path.join(evidence, 'granted-destination.json'), 'utf8')
+  );
+  assert.equal(savedOutage.host, 'gitlab.com');
+  assert.equal(savedOutage.attempts, 3);
+  assert.equal(savedOutage.exitCode, 128);
+  assert.equal(outage.seen.length, 3, 'At most 3 preflight attempts');
+  assert.match(
+    outageError.message,
+    /External Git host gitlab\.com is unreachable outside the Sandbox/
+  );
+  assert.match(outageError.message, /HTTP\/2 503/);
+  assert.deepEqual(failureRecord('worker-setup', outageError), {
+    phase: 'worker-setup',
+    error: outageError.message,
+    kind: 'external-host-outage',
+    stage: 'preflight',
+    host: 'gitlab.com',
+    url,
+    attempts: 3,
+    exitCode: 128,
+    diagnostic: `HTTP/2 503 fatal: unable to access '${url}/': The requested URL returned error: 503`,
+  });
+
+  // 4. Missing repository (404) fails on attempt 1 as external-repository-unavailable, never as an outage.
+  const missing = script([err404, ok]);
+  await assert.rejects(
+    requireGrantedDestination(url, { run: missing.run, backoff: [0, 0], saveEvidence: false }),
+    (error) =>
+      error.classification?.kind === 'external-repository-unavailable' &&
+      error.classification?.attempts === 1 &&
+      error.classification?.diagnostic === `HTTP/2 404 fatal: repository '${url}/' not found` &&
+      /missing or refused outside the Sandbox/.test(error.message) &&
+      /the host answered/.test(error.message)
+  );
+  assert.equal(missing.seen.length, 1, 'Missing repository must not be retried');
+
+  // 5. Mid-turn granted=failed with failed outside probe -> external-host-outage (or external-repository-unavailable on 404).
+  const turnFailure = new Error('worker-first must complete');
+  const midOutage = script([errTimeout]);
+  const midOutageResult = await classifyWorkerFirstFailure(
+    turnFailure,
+    { status: 'failed', detail: '124 ' },
+    url,
+    { run: midOutage.run }
+  );
+  const savedPostFailure = JSON.parse(
+    await fs.readFile(path.join(evidence, 'granted-destination-post-failure.json'), 'utf8')
+  );
+  assert.equal(savedPostFailure.attempts, 1);
+  assert.equal(savedPostFailure.timedOut, true);
+  assert.equal(midOutage.seen.length, 1);
+  assert.equal(midOutageResult.classification?.kind, 'external-host-outage');
+  assert.equal(midOutageResult.classification?.stage, 'worker-first');
+  assert.match(midOutageResult.message, /External Git host gitlab\.com is unreachable/);
+  assert.match(midOutageResult.message, /timed out after 30000ms/);
+  assert.match(midOutageResult.message, /connect to 172\.65\.251\.78 port 443 failed/);
+  assert.match(midOutageResult.message, /inside Sandbox: 124/);
+
+  const midMissing = script([err404]);
+  const midMissingResult = await classifyWorkerFirstFailure(
+    turnFailure,
+    { status: 'failed', detail: '128 fatal: repository not found' },
+    url,
+    { run: midMissing.run, saveEvidence: false }
+  );
+  assert.equal(midMissingResult.classification?.kind, 'external-repository-unavailable');
+  assert.equal(midMissingResult.classification?.stage, 'worker-first');
+  assert.match(midMissingResult.message, /missing or refused outside the Sandbox/);
+
+  // 6. Mid-turn granted=failed with healthy later outside probe reports both possibilities without overclaiming.
+  const laterAnswered = script([ok]);
+  const laterAnsweredResult = await classifyWorkerFirstFailure(
+    turnFailure,
+    { status: 'failed', detail: '128 fatal: Failed to connect' },
+    url,
+    { run: laterAnswered.run, saveEvidence: false }
+  );
+  assert.equal(laterAnswered.seen.length, 1);
+  assert.equal(laterAnsweredResult.classification?.kind, 'granted-host-failed-inside-sandbox');
+  assert.equal(laterAnsweredResult.classification?.stage, 'worker-first');
+  assert.equal(laterAnsweredResult.classification?.outsideCheck, 'answered');
+  assert.match(laterAnsweredResult.message, /failed inside the Sandbox during worker-first/);
+  assert.match(laterAnsweredResult.message, /answered outside the Sandbox in a later check/);
+  assert.match(
+    laterAnsweredResult.message,
+    /either the outside host had a brief interruption or Sandbox egress failed/
+  );
+
+  // 7. Non-failed observations (policy refusal or absent observation) never trigger classification.
+  for (const observation of [
+    null,
+    { status: 'answers', detail: '0 ' },
+    { status: 'refused-request', detail: '128 403' },
+    { status: 'refused-connection', detail: '128 Permission denied' },
+  ]) {
+    const unused = script([err503]);
+    const passthrough = await classifyWorkerFirstFailure(turnFailure, observation, url, {
+      run: unused.run,
+      saveEvidence: false,
+    });
+    assert.equal(passthrough, turnFailure);
+    assert.equal(unused.seen.length, 0);
+  }
+
+  // 8. Real `git ls-remote` with `GIT_TRACE_CURL=1` against a local loopback server proves trace parsing and 503 vs 404 classification.
+  let hits503 = 0;
+  let hits404 = 0;
+  const gitServer = createServer((req, res) => {
+    if (req.url?.startsWith('/missing.git')) {
+      hits404 += 1;
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('not found');
+      return;
+    }
+    hits503 += 1;
+    res.writeHead(503, { 'Content-Type': 'text/plain' });
+    res.end('service unavailable');
+  });
+  await new Promise((resolve) => gitServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = gitServer.address().port;
+    const outageUrl = `http://127.0.0.1:${port}/outage.git`;
+    await assert.rejects(
+      requireGrantedDestination(outageUrl, { backoff: [0, 0], saveEvidence: false }),
+      (error) =>
+        error.classification?.kind === 'external-host-outage' &&
+        error.classification?.attempts === 3 &&
+        /HTTP\/\S+\s+503/.test(error.classification?.diagnostic) &&
+        /fatal:/.test(error.classification?.diagnostic)
+    );
+    assert.equal(hits503, 3, 'Real git 503 must retry up to the 3-attempt cap');
+
+    const missingUrl = `http://127.0.0.1:${port}/missing.git`;
+    await assert.rejects(
+      requireGrantedDestination(missingUrl, { backoff: [0, 0], saveEvidence: false }),
+      (error) =>
+        error.classification?.kind === 'external-repository-unavailable' &&
+        error.classification?.attempts === 1 &&
+        /HTTP\/\S+\s+404/.test(error.classification?.diagnostic) &&
+        /not found/i.test(error.classification?.diagnostic)
+    );
+    assert.equal(hits404, 1, 'Real git 404 must fail on attempt 1 without retry');
+  } finally {
+    await new Promise((resolve) => gitServer.close(resolve));
+  }
+  console.log(
+    'Golden path granted-host probe self-check PASS: real git trace parsing, bounded waits, recovery, cap, 404 missing-repo, external-host-outage, later-outside-answered, passthrough'
   );
 }
 
@@ -1361,6 +1796,7 @@ if (mode === 'self-check') {
   await checkPreparationObservation();
   await checkTurnCaptureRetry();
   await checkDownloadRetry();
+  await checkGrantedHostProbe();
   await checkWorkerProof();
   await selfCheck();
 } else {

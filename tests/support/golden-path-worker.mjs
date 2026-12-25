@@ -291,6 +291,9 @@ export function createWorkerProof() {
     secret,
     /** The run needs an answer of this one only. What the Sandbox refuses is proved by the words of the refusal. */
     granted: DESTINATIONS.granted,
+    /** The last Worker check of the granted repository, when it ran in `worker-first`. */
+    grantedObservation: () =>
+      facts ? { status: facts.get('granted'), detail: facts.get('granted-says') ?? '' } : null,
     messageOf: (phase) => MESSAGES[phase],
     answerOf: (phase) => ANSWERS[phase],
     isMine: (phase) => Object.hasOwn(ANSWERS, phase),
@@ -387,6 +390,7 @@ export async function checkWorkerProof() {
   const firstEnd = async (wrong) =>
     proof.answer('worker-first', 2, told(await runFirstCommand({ ...ends, ...wrong })));
   assert.equal((await firstEnd({})).text, ANSWERS['worker-first']);
+  assert.deepEqual(proof.grantedObservation(), { status: 'answers', detail: '0 ' });
   for (const [wrong, reason] of [
     [{ granted: 'exit 124' }, /Must answer: 124/],
     [{ 'other-path': 'exit 124' }, /must refuse other-path: 124/],
