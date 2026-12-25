@@ -269,6 +269,14 @@ export function verifyCoreRestoreCopy(
 const RESTORE_GUIDANCE =
   'Keep the deployment stopped and restore its latest deployment backup, as "Backup And Restore" in skills/openkit-ops/references/nanocore-operations.en.md describes. Install OpenKit again only when there is no backup.';
 
+function lostCoreDatabase(state: 'empty in' | 'missing from', cause?: unknown): BootConfigError {
+  return new BootConfigError(
+    'migration_unsupported_core',
+    `Core database is ${state} an existing deployment, and Core created no new one. ${RESTORE_GUIDANCE}`,
+    { cause }
+  );
+}
+
 /** Whether SQLite itself proved that the file is not an intact database. */
 function isDamagedDatabase(error: unknown): boolean {
   const code = (error as { readonly code?: unknown } | null)?.code;
@@ -285,18 +293,16 @@ export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void
     present = await inspectServerOwnerFile(dataRoot, 'control-kernel');
   } catch (error) {
     if (!(error instanceof ServerOwnerAdmissionError)) throw error;
+    // The inspection answers `corrupt` for an empty file and `recovery-required` for a journal without its database.
+    if (error.reason === 'corrupt' || error.reason === 'recovery-required')
+      throw lostCoreDatabase(error.reason === 'corrupt' ? 'empty in' : 'missing from', error);
     throw new BootConfigError(
       'migration_unsupported_core',
       'Unsupported Core database. A fresh v0.2.0 installation is required.',
       { cause: error }
     );
   }
-  // SQLite reads an empty file as a new database, but an existing deployment always had content here.
-  if (!present || present.size === 0)
-    throw new BootConfigError(
-      'migration_unsupported_core',
-      `Core database is ${present ? 'empty in' : 'missing from'} an existing deployment, and Core created no new one. ${RESTORE_GUIDANCE}`
-    );
+  if (!present) throw lostCoreDatabase('missing from');
 
   const [root, scratch] = await Promise.all([realpath(dataRoot), realpath(tmpdir())]);
   const relativeScratch = relative(root, scratch);
