@@ -64,7 +64,7 @@ import {
 } from '../config/runtime-config-file-ops.js';
 import { remintKnowledgePackage } from '../knowledge/knowledge-package-remint.js';
 import { admitMemoryPageSources } from '../knowledge/memory-page-sources.js';
-import { KnowledgeNotebook } from '../knowledge/notebook.js';
+import { KnowledgeNotebook, validateNotebookFiles } from '../knowledge/notebook.js';
 import { NotebookError } from '../knowledge/notebook-error.js';
 import { type NotebookIdentity, readNotebookOrigins } from '../knowledge/notebook-origins.js';
 import { readNotebookPage } from '../knowledge/notebook-page-read.js';
@@ -1169,17 +1169,42 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       );
 
     case 'read-notebook-pages': {
-      // knowledge.retrieval used to parse every page on Main; 300 pages still held Main after list moved.
+      // knowledge.retrieval and memory history parse pages off-Main here so Main never parses YAML/OKF.
       const notebook = new KnowledgeNotebook({
         repositoryPath: request.repoPath,
         selectedRevision: request.revision,
       });
-      const { entries } = await notebook.inspectRevisionAsync(request.revision);
-      const allIds = Object.keys(entries).map((path) => path.slice(0, -3));
+      const scopeSchema = parseScopeKnowledgeSchema(request.scopeSchemaText);
       const isNavigation = (id: string) => {
         const base = id.slice(id.lastIndexOf('/') + 1);
         return base === 'index' || base === 'log';
       };
+      if (request.paths !== undefined) {
+        const snapshot = await notebook.readRevisionAsync(request.revision, request.paths);
+        let filesValid = true;
+        try {
+          validateNotebookFiles(snapshot.files, true);
+        } catch {
+          filesValid = false;
+        }
+        const pages: FileWorkerStoredNotebookPage[] = [];
+        for (const [path, content] of Object.entries(snapshot.files)) {
+          const id = path.endsWith('.md') ? path.slice(0, -3) : path;
+          pages.push(
+            readNotebookPage(id, content, request.ownerKind, scopeSchema, request.ownerScope)
+          );
+        }
+        const answer: FileWorkerStoredNotebook = {
+          pages,
+          pointerTexts: {},
+          metadata: snapshot.metadata,
+          navigationIds: pages.map(({ id }) => id).filter(isNavigation),
+          filesValid,
+        };
+        return answer;
+      }
+      const { entries } = await notebook.inspectRevisionAsync(request.revision);
+      const allIds = Object.keys(entries).map((path) => path.slice(0, -3));
       const pageIds = allIds.filter((id) => id === 'index' || !isNavigation(id));
       const snapshot = await notebook.readRevisionWithSourcesAsync(request.revision, {
         pageIds,
@@ -1187,10 +1212,15 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       });
       const pages: FileWorkerStoredNotebookPage[] = [];
       // Retrieval used to validate every candidate page on Main after the parse moved here.
-      const scopeSchema = parseScopeKnowledgeSchema(request.scopeSchemaText);
       for (const id of pageIds)
         pages.push(
-          readNotebookPage(id, snapshot.files[`${id}.md`] as string, request.ownerKind, scopeSchema)
+          readNotebookPage(
+            id,
+            snapshot.files[`${id}.md`] as string,
+            request.ownerKind,
+            scopeSchema,
+            request.ownerScope
+          )
         );
       const answer: FileWorkerStoredNotebook = {
         pages,

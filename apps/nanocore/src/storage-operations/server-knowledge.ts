@@ -184,11 +184,8 @@ const proposalId = ServerKnowledgeProposalRecordSchema.shape.proposalId;
 const startOf = requestOf({
   knowledgeBaseId: KnowledgeBaseIdSchema,
   scopeSchemaDigest: ServerKnowledgeProposalRecordSchema.shape.contentDigest,
-  /** The evidence for the first revision, or the revision that an earlier release published. */
-  first: z.union([
-    z.strictObject({ admission: admissionOf }),
-    z.strictObject({ publishedEarlier: revision }),
-  ]),
+  /** The evidence for the first revision of a new server notebook. */
+  first: z.strictObject({ admission: admissionOf }),
 });
 const publicationOf = requestOf({
   admission: admissionOf,
@@ -250,10 +247,7 @@ export const serverKnowledgeStorageOperations = defineOwnerStorageOperations('Kn
     }),
   },
 
-  /**
-   * Stores the first head. A notebook that an earlier release published starts from its last revision,
-   * and only when the evidence of that release says that it is the last one.
-   */
+  /** Stores the first head for a new server notebook. */
   start: {
     kind: 'write',
     op: 'knowledge.server.start',
@@ -270,23 +264,11 @@ export const serverKnowledgeStorageOperations = defineOwnerStorageOperations('Kn
       const { first, knowledgeBaseId, scopeSchemaDigest } = input;
       const { now, tx } = ctx;
       if (readHead(tx)) refuse('conflict', 'head-exists');
-      let notebookCommit: string;
-      if ('admission' in first) {
-        if (tx.get(`SELECT 1 ${PUBLICATIONS} LIMIT 1`)) refuse('recovery_required', 'head-lost');
-        notebookCommit = first.admission.candidateRevision;
-        auditPublication(ctx, first.admission, first.admission.producer, {
-          action: 'knowledge.notebook.initialize',
-        });
-      } else {
-        notebookCommit = first.publishedEarlier;
-        const count = (member: 'baseRevision' | 'candidateRevision') =>
-          tx.get<{ readonly n: number }>(
-            `SELECT count(*) AS n ${PUBLICATIONS} AND json_extract(notebook_admission_json, '$.${member}') = ?`,
-            notebookCommit
-          )?.n ?? 0;
-        if (count('candidateRevision') === 0 || count('baseRevision') > 0)
-          refuse('recovery_required', 'last-revision-unproved');
-      }
+      if (tx.get(`SELECT 1 ${PUBLICATIONS} LIMIT 1`)) refuse('recovery_required', 'head-lost');
+      const notebookCommit = first.admission.candidateRevision;
+      auditPublication(ctx, first.admission, first.admission.producer, {
+        action: 'knowledge.notebook.initialize',
+      });
       tx.run(
         `INSERT INTO server_knowledge_heads
            (knowledge_base_id, notebook_commit, scope_schema_digest, created_at, updated_at)

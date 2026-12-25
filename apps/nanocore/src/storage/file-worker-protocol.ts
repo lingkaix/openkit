@@ -154,7 +154,9 @@ export type FileWorkerRequest =
       readonly repoPath: string;
       readonly revision: string;
       readonly ownerKind: KnowledgeOwnerScope['kind'];
+      readonly ownerScope?: KnowledgeOwnerScope | undefined;
       readonly scopeSchemaText: string;
+      readonly paths?: readonly string[] | undefined;
     }
   | {
       readonly id: number;
@@ -825,6 +827,8 @@ export interface FileWorkerStoredNotebook {
   readonly pointerTexts: Readonly<Record<string, string>>;
   readonly metadata: NotebookCommitMetadata;
   readonly navigationIds: readonly string[];
+  /** Present and false when selected paths violated notebook file limits or path rules. */
+  readonly filesValid?: boolean | undefined;
 }
 
 /** The paths of one published revision and the work each page came from. The bytes stay in the worker. */

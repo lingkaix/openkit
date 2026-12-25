@@ -60,6 +60,7 @@ import {
   fileWorkerExists,
   fileWorkerParseScopeSchema,
   fileWorkerReadJsonlDir,
+  fileWorkerReadNotebookPages,
   fileWorkerReadText,
   fileWorkerReadVerifiedText,
   fileWorkerSyncTree,
@@ -84,7 +85,7 @@ import {
   knowledgeProposalId,
   type UserMemoryProposalReviewRecord,
 } from './knowledge-records.js';
-import { admitMemoryPageSources } from './memory-page-sources.js';
+import { admitMemoryPageSources, admitParsedMemoryPageSources } from './memory-page-sources.js';
 import {
   DEFAULT_NOTEBOOK_INDEX,
   KnowledgeNotebook,
@@ -100,10 +101,10 @@ import {
   extractOkfSourceReferences,
   KnowledgePageValidationError,
   OKF_PROFILE_KEYS,
+  type OkfDocument,
   parseOkfDocument,
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
-  validateScopeKnowledgeSchema,
 } from './okf.js';
 import {
   decodeSourcePointer,
@@ -379,20 +380,17 @@ function pathForPageId(pageId: string): string {
   return path;
 }
 
-function memoryPageFacts(path: string, content: string) {
-  if (path.startsWith('@sources/')) return null;
-  const parsed = parseOkfDocument({ path, content });
-  if (!parsed.ok) return null;
-  if (parsed.document.reserved) return null;
-  const sensitivity = stringFrontmatterField(parsed.document, OKF_PROFILE_KEYS.sensitivity);
+function memoryPageFactsFromParsed(path: string, content: string, document: OkfDocument | null) {
+  if (path.startsWith('@sources/') || !document || document.reserved) return null;
+  const sensitivity = stringFrontmatterField(document, OKF_PROFILE_KEYS.sensitivity);
   if (!sensitivity || !['public', 'normal', 'internal', 'confidential'].includes(sensitivity)) {
     return null;
   }
-  const reviewState = stringFrontmatterField(parsed.document, OKF_PROFILE_KEYS.reviewState) ?? '';
+  const reviewState = stringFrontmatterField(document, OKF_PROFILE_KEYS.reviewState) ?? '';
   if (!['user-authored', 'delegated', 'accepted'].includes(reviewState)) {
     return null;
   }
-  const sources = extractOkfSourceReferences(parsed.document);
+  const sources = extractOkfSourceReferences(document);
   if (
     !sources ||
     sources.some(
@@ -402,12 +400,18 @@ function memoryPageFacts(path: string, content: string) {
     return null;
   }
   return {
-    id: parsed.document.conceptId,
+    id: document.conceptId,
     path,
-    title: stringFrontmatterField(parsed.document, 'title'),
+    title: stringFrontmatterField(document, 'title'),
     sensitivity: sensitivity as 'public' | 'normal' | 'internal' | 'confidential',
     digest: sha256Digest(content),
   };
+}
+
+function memoryPageFacts(path: string, content: string) {
+  if (path.startsWith('@sources/')) return null;
+  const parsed = parseOkfDocument({ path, content });
+  return parsed.ok ? memoryPageFactsFromParsed(path, content, parsed.document) : null;
 }
 
 export function mapMemoryError(error: unknown): never {
@@ -2079,7 +2083,8 @@ export function createUserMemoryOperationImplementations(dependencies: {
   const { dataRoot, runtimeConfig } = dependencies;
   const checkForgetIntent = checkMemoryForgetCommandIntent(dependencies);
 
-  async function readHistoryFilesAsync(
+  /** Reads and validates historical Memory pages off-Main through the shared file-worker page reader. */
+  async function readMemoryHistoryPagesOffMain(
     loaded: NonNullable<Awaited<ReturnType<typeof loadExistingUserMemoryAsync>>>,
     userId: string,
     revision: string,
@@ -2089,27 +2094,43 @@ export function createUserMemoryOperationImplementations(dependencies: {
     await assertPagesNotSuppressedAsync(loaded.memoryRoot, userId, paths, signal);
     const schema = await fileWorkerParseScopeSchema(loaded.scopeSchemaText, signal);
     if (!schema.ok) throw new NotebookError('recovery_required');
-    const selected = await loaded.notebook.readRevisionAsync(revision, paths);
-    validateNotebookFiles(selected.files, true);
+    if (paths.length === 0) return {};
     const ownerScope = { kind: 'user' as const, userId };
-    for (const [path, content] of Object.entries(selected.files)) {
-      const parsed = parseOkfDocument({ path, content });
-      if (!parsed.ok) throw new NotebookError('recovery_required');
-      if (parsed.document.reserved) {
-        const sources = extractOkfSourceReferences(parsed.document);
+    const stored = await fileWorkerReadNotebookPages(
+      {
+        repoPath: userNotebookRepoPath(dataRoot, userId),
+        revision,
+        ownerKind: 'user',
+        ownerScope,
+        scopeSchemaText: loaded.scopeSchemaText,
+        paths,
+      },
+      signal
+    );
+    if (stored.filesValid === false) throw new NotebookError('recovery_required');
+    const files: Record<string, string> = Object.create(null);
+    const parsedPages: { readonly path: string; readonly document: OkfDocument | null }[] = [];
+    for (const page of stored.pages) {
+      const path = `${page.id}.md`;
+      if (!page.document) throw new NotebookError('recovery_required');
+      if (page.document.reserved) {
+        const sources = extractOkfSourceReferences(page.document);
         if (
           sources?.length ||
-          (sources === null && Object.hasOwn(parsed.document.frontmatter, 'sources'))
+          (sources === null && Object.hasOwn(page.document.frontmatter, 'sources'))
         ) {
           throw new MemoryPageUnavailableError();
         }
-        continue;
+      } else {
+        if (!memoryPageFactsFromParsed(path, page.content, page.document)) {
+          throw new MemoryPageUnavailableError();
+        }
+        if (page.conformance !== 'scope-schema-valid' || page.validationErrors.length > 0) {
+          throw new NotebookError('recovery_required');
+        }
       }
-      if (!memoryPageFacts(path, content)) throw new MemoryPageUnavailableError();
-      const report = validateScopeKnowledgeSchema(parsed.document, schema.schema, ownerScope);
-      if (report.conformance !== 'scope-schema-valid' || report.errors.length > 0) {
-        throw new NotebookError('recovery_required');
-      }
+      files[path] = page.content;
+      parsedPages.push({ path, document: page.document });
     }
     const rawSources = await loaded.notebook.readSourcePointersAsync(loaded.notebookRevision);
     const pointers = await decodeUserSourcePointers({
@@ -2119,7 +2140,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
       rawSources,
     });
     try {
-      admitUserPageSources(selected.files, pointers);
+      admitParsedMemoryPageSources(parsedPages, digestsOf(pointers));
     } catch (error) {
       if (error instanceof NotebookError && error.code === 'invalid_request') {
         throw new MemoryPageUnavailableError({ cause: error });
@@ -2127,7 +2148,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
       throw error;
     }
     await assertPagesNotSuppressedAsync(loaded.memoryRoot, userId, paths, signal);
-    return selected.files;
+    return files;
   }
 
   async function computeHistoryDiffAsync(
@@ -2155,14 +2176,14 @@ export function createUserMemoryOperationImplementations(dependencies: {
     ) {
       throw new MemoryPageUnavailableError();
     }
-    const before = await readHistoryFilesAsync(
+    const before = await readMemoryHistoryPagesOffMain(
       loaded,
       userId,
       input.baseRevision,
       paths.filter((path) => Object.hasOwn(baseEntries, path)),
       signal
     );
-    const after = await readHistoryFilesAsync(
+    const after = await readMemoryHistoryPagesOffMain(
       loaded,
       userId,
       input.fromRevision,
@@ -3001,7 +3022,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
                   )
                 ).map(({ path }) => path)
               : Object.keys(
-                  await readHistoryFilesAsync(
+                  await readMemoryHistoryPagesOffMain(
                     loaded,
                     userId,
                     entry.revision,
