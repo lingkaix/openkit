@@ -204,7 +204,7 @@ jobs:
             bash -c 'bash scripts/test-env.sh any pnpm install --frozen-lockfile && node scripts/check-security.mjs --base "${SECURITY_BASE}" --head "${SECURITY_HEAD}" && pnpm -w check:repo && python3 -I -B scripts/docker/app-update-helper.test.py'
 
       - name: Report quality trend (non-blocking)
-        if: always()
+        if: "!cancelled()"
         continue-on-error: true
         timeout-minutes: 5
         run: |
@@ -649,7 +649,6 @@ jobs:
           SHARD_ID: ${{ matrix.id }}
         run: |
           if [ "${SHARD_ID}" != "static" ]; then exit 0; fi
-          chown -R node:node "${GITHUB_WORKSPACE}" "${HOME}"
           runuser -u node -- env HOME="${HOME}" node scripts/quality-trend.mjs --static-out temp/ci-shards/quality/static.json
       - name: Retain shard execution evidence
         if: always()

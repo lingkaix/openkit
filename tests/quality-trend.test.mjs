@@ -53,45 +53,60 @@ function coverageTable(pkg, rows, note = '') {
   ].join('\n');
 }
 
-test('collectStaticQuality counts structure signals, dead code candidates, and file sizes', async () => {
+test('collectStaticQuality counts structure signals (d5 LCOM4>1, d6 summed), dead exports, and file sizes', async () => {
   const overProd = `${'export const a = 1;\n'.repeat(3005)}`;
   const overTest = `${'// line\n'.repeat(3010)}`;
   const files = {
     'docs/core/module-map.json': `${JSON.stringify({ version: 3, bridgeFiles: [] })}\n`,
     'apps/nanocore/src/index.ts': [
       "import { a } from './big.js';",
-      'export function boot() { return a; }',
+      "import { Cohesive, Split, doubleSearch } from './signals.js';",
+      'export function boot(s: { listItems(): number[] }) { return [a, new Cohesive(), new Split(), doubleSearch(s)]; }',
+      '',
+    ].join('\n'),
+    'apps/nanocore/src/signals.ts': [
+      'export class Cohesive {',
+      '  x = 1;',
+      '  getA() { return this.x; }',
+      '  getB() { return this.getA() + 1; }',
+      '}',
+      'export class Split {',
+      '  a = 1;',
+      '  b = 2;',
+      '  getA() { return this.a; }',
+      '  getB() { return this.b; }',
+      '}',
+      'export function doubleSearch(s: { listItems(): number[] }) {',
+      '  const first = s.listItems().find((v) => v === 1);',
+      '  const second = s.listItems().find((v) => v === 2);',
+      '  return [first, second];',
+      '}',
       '',
     ].join('\n'),
     'apps/nanocore/src/big.ts': overProd,
-    'apps/nanocore/src/dead.ts': [
-      'function unusedLocal() { return 1; }',
-      'export function unusedExport() { return 2; }',
-      '',
-    ].join('\n'),
+    'apps/nanocore/src/dead.ts': 'export function unusedExport() { return 2; }\n',
     'apps/nanocore/src/large.test.ts': overTest,
     'tests/small.test.mjs': 'export const ok = true;\n',
+    'target/ignored.test.mjs': 'export const ignored = true;\n',
+    'build/ignored.spec.ts': 'export const ignored = true;\n',
   };
   await withTempDir(files, async (root) => {
     const metrics = await collectStaticQuality(root);
     assert.equal(metrics.d4, 0);
-    assert.equal(metrics.d5, 0);
-    assert.equal(metrics.d6, 0);
+    assert.equal(metrics.d5, 1);
+    assert.equal(metrics.d6, 2);
     assert.equal(metrics.d7, 0);
     assert.equal(metrics.deadExports, 1);
-    assert.equal(metrics.deadFns, 1);
-    assert.equal(metrics.prodFiles, 3);
+    assert.equal(Object.hasOwn(metrics, 'deadFns'), false);
+    assert.equal(Object.hasOwn(metrics, 'd5Split'), false);
     assert.equal(metrics.prodOver3000, 1);
-    assert.equal(metrics.prodExcessLines, 5);
     assert.equal(metrics.testFiles, 2);
     assert.equal(metrics.testOver3000, 1);
     assert.equal(metrics.testExcessLines, 10);
-    assert.equal(metrics.nanoCoreTestOver3000, 1);
-    assert.equal(metrics.nanoCoreTestExcessLines, 10);
   });
 });
 
-test('unparseable production code fails closed and names the file', async () => {
+test('unparseable production or consumer script code fails closed and names the file', async () => {
   await withTempDir(
     {
       'docs/core/module-map.json': `${JSON.stringify({ version: 3, bridgeFiles: [] })}\n`,
@@ -102,6 +117,16 @@ test('unparseable production code fails closed and names the file', async () => 
       const run = spawnSync(process.execPath, [script, '--root', root], { encoding: 'utf8' });
       assert.equal(run.status, 1);
       assert.match(run.stderr, /apps\/nanocore\/src\/broken\.ts/);
+    }
+  );
+  await withTempDir(
+    {
+      'docs/core/module-map.json': `${JSON.stringify({ version: 3, bridgeFiles: [] })}\n`,
+      'apps/nanocore/src/ok.ts': 'export const ok = 1;\n',
+      'scripts/broken-consumer.mjs': 'import { ok from "../apps/nanocore/src/ok.js";\n',
+    },
+    async (root) => {
+      await assert.rejects(() => collectStaticQuality(root), /scripts\/broken-consumer\.mjs/);
     }
   );
 });
@@ -147,10 +172,30 @@ test('readCoverageTables aggregates covered/all from merged and whole tables and
 
   withTempDir({}, (emptyDir) => {
     assert.equal(readCoverageTables(emptyDir), null);
+    assert.equal(readCoverageTables(join(emptyDir, 'missing-dir')), null);
   });
+
+  // Unknown started-process count text is recorded distinctly from null.
+  const unknownProc = parseCoverageMarkdown(
+    coverageTable(
+      '@openkit/nanocore',
+      [
+        ['lines', 80, 80, 100],
+        ['functions', 85, 17, 20],
+        ['branches', 70, 70, 100],
+        ['statements', 75, 75, 100],
+      ],
+      'Started processes: no counts were given, so it is unknown how many reports are lost.'
+    ),
+    'unknown.coverage.md'
+  );
+  assert.equal(unknownProc[0].processes, 'unknown');
 });
 
-test('readCoverageTables fails closed naming the file on malformed or duplicate tables', () => {
+test('readCoverageTables fails closed naming the file on malformed, unreadable, or duplicate tables', () => {
+  withTempDir({ 'not-a-dir': 'plain file\n' }, (dir) => {
+    assert.throws(() => readCoverageTables(join(dir, 'not-a-dir')), /not-a-dir/);
+  });
   withTempDir(
     {
       'bad-execution.report.coverage.md': '| Package | Measure |\n|---|---|\nno rows here\n',
@@ -273,7 +318,7 @@ test('CLI --static-out and --from format one stable trend line, append summary, 
       );
       assert.match(
         absentRun.stdout,
-        /^quality-trend: d4=0 d5=0 d6=0 d7=0 dead_exports=1 dead_fns=0 prod_lines=1 prod_over3000=0 test_files=1 test_lines=1 test_over3000=0\(\+0\) cov_lines=n\/a cov_fns=n\/a cov_branches=n\/a cov_stmts=n\/a loop_p99=n\/a loop_p999=n\/a loop_late_p99=n\/a loop_late_p999=n\/a\n$/u
+        /^quality-trend: d4=0 d5=0 d6=0 d7=0 dead_exports=1 prod_lines=1 prod_over3000=0 test_files=1 test_lines=1 test_over3000=0\(\+0\) cov_lines=n\/a cov_fns=n\/a cov_branches=n\/a cov_stmts=n\/a loop_p99=n\/a loop_p999=n\/a loop_late_p99=n\/a loop_late_p999=n\/a\n$/u
       );
 
       // Present coverage and latency populate exact values and write summary.
@@ -312,8 +357,20 @@ test('CLI --static-out and --from format one stable trend line, append summary, 
       assert.equal(badLatency.status, 1);
       assert.match(badLatency.stderr, /latency\.log/);
 
-      // Corrupt coverage table fails closed and names the file.
+      // Existing but unreadable latency log (EISDIR) fails closed naming the file with no n/a output.
       rmSync(join(artifactsDir, 'quality', 'latency.log'));
+      mkdirSync(join(artifactsDir, 'quality', 'latency.log'));
+      const unreadableLatency = spawnSync(
+        process.execPath,
+        [standaloneScript, '--from', artifactsDir],
+        { cwd: artifactsDir, encoding: 'utf8' }
+      );
+      assert.equal(unreadableLatency.status, 1);
+      assert.match(unreadableLatency.stderr, /latency\.log/);
+      assert.equal(unreadableLatency.stdout, '');
+
+      // Corrupt coverage table fails closed and names the file.
+      rmSync(join(artifactsDir, 'quality', 'latency.log'), { recursive: true, force: true });
       writeFileSync(join(artifactsDir, 'web-execution.report.coverage.md'), 'not a table\n');
       const badCov = spawnSync(process.execPath, [standaloneScript, '--from', artifactsDir], {
         cwd: artifactsDir,
@@ -322,7 +379,21 @@ test('CLI --static-out and --from format one stable trend line, append summary, 
       assert.equal(badCov.status, 1);
       assert.match(badCov.stderr, /web-execution\.report\.coverage\.md/);
 
+      // Existing but unreadable static.json (EISDIR) fails closed naming the file.
+      rmSync(join(artifactsDir, 'web-execution.report.coverage.md'));
+      rmSync(staticOut);
+      mkdirSync(staticOut);
+      const unreadableStatic = spawnSync(
+        process.execPath,
+        [standaloneScript, '--from', artifactsDir],
+        { cwd: artifactsDir, encoding: 'utf8' }
+      );
+      assert.equal(unreadableStatic.status, 1);
+      assert.match(unreadableStatic.stderr, /static\.json/);
+      assert.equal(unreadableStatic.stdout, '');
+
       // Corrupt static.json fails closed and names the file.
+      rmSync(staticOut, { recursive: true, force: true });
       writeFileSync(staticOut, '{not-json');
       const badStatic = spawnSync(process.execPath, [standaloneScript, '--from', artifactsDir], {
         cwd: artifactsDir,
@@ -347,16 +418,18 @@ test('CLI --static-out and --from format one stable trend line, append summary, 
 test('CI workflow wires non-blocking quality trend steps and preserves latency failure under bash pipefail', () => {
   const workflow = parseYaml(readFileSync(join(repoRoot, '.github/workflows/ci.yml'), 'utf8'));
 
-  // pr-check: separate non-blocking trend step with timeout.
+  // pr-check: separate non-blocking trend step with timeout and !cancelled().
   const prTrend = workflow.jobs['pr-check'].steps.find(
     (s) => s.name === 'Report quality trend (non-blocking)'
   );
   assert.ok(prTrend);
+  assert.equal(prTrend.if, '!cancelled()');
   assert.equal(prTrend['continue-on-error'], true);
   assert.ok(Number.isInteger(prTrend['timeout-minutes']) && prTrend['timeout-minutes'] > 0);
   assert.match(prTrend.run, /node scripts\/quality-trend\.mjs/u);
 
-  // l0-l2-shards: writes static.json into temp/ci-shards/quality/ (never top-level *.json).
+  // l0-l2-shards: writes static.json into temp/ci-shards/quality/ (never top-level *.json),
+  // without repeating a recursive chown over the workspace.
   const shardTrend = workflow.jobs['l0-l2-shards'].steps.find(
     (s) => s.name === 'Collect static quality trend (advisory)'
   );
@@ -364,6 +437,7 @@ test('CI workflow wires non-blocking quality trend steps and preserves latency f
   assert.equal(shardTrend['continue-on-error'], true);
   assert.ok(Number.isInteger(shardTrend['timeout-minutes']) && shardTrend['timeout-minutes'] > 0);
   assert.equal(shardTrend.if, "steps.reuse.outputs.reused != 'true'");
+  assert.doesNotMatch(shardTrend.run, /chown/u);
   assert.match(
     shardTrend.run,
     /node scripts\/quality-trend\.mjs --static-out temp\/ci-shards\/quality\/static\.json/u

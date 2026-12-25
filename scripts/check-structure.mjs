@@ -9,8 +9,8 @@
  * vanished keys and lowers values. Keys never contain line numbers.
  *
  * Signals (never gate, no baseline): D4 cognitive complexity, D5 LCOM4 cohesion, D6
- * list-then-search, D7 pass-through units, D8 dead code candidates (exports and functions without
- * production callers). `--report` prints their top items on demand.
+ * list-then-search, D7 pass-through units, D8 dead-export candidates (non-type value exports
+ * without production, script, or skill callers). `--report` prints their top items on demand.
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -70,7 +70,7 @@ const HINT = {
   D5: 'cohesion components',
   D6: 'list-then-search; prefer a keyed read',
   D7: 'pass-through unit',
-  D8: 'dead code candidate (export or function without production caller)',
+  D8: 'dead code candidate (export without production caller)',
 };
 const APP_ENTRYPOINTS = new Set([
   'apps/nanocore/src/index.ts',
@@ -108,7 +108,7 @@ export function analyzeStructure(repoRoot, options = {}) {
   const parsedSet = new Set(parsed);
   const valueEdges = resolveEdges(ctx.valueImports, parsedSet);
   addCycles(findings, valueEdges, tarjan(parsed, valueEdges));
-  addDeadCodeCandidates(repoRoot, scopeRoots, sources, parsedSet, findings);
+  addDeadCodeCandidates(repoRoot, scopeRoots, sources, parsedSet, findings, ctx.parseErrors);
   return { findings, files: parsed.length, parsedFiles: parsed, parseErrors: ctx.parseErrors };
 }
 
@@ -1866,11 +1866,11 @@ function renderReport(findings, top = 20) {
 }
 
 /**
- * Candidate dead-code signal (D8): production value exports with no external production/script
- * caller and no same-file reference (test-only exports count as candidates), plus non-exported
- * top-level functions with no reference outside their own declaration. Advisory only; never gates.
+ * Candidate dead-code signal (D8): non-type production value exports with zero production,
+ * script, skill, or same-file references (type-only references count as callers; exports used
+ * only by tests count as candidates). Advisory only; never gates.
  */
-function addDeadCodeCandidates(repoRoot, scopeRoots, sources, parsedSet, findings) {
+function addDeadCodeCandidates(repoRoot, scopeRoots, sources, parsedSet, findings, parseErrors) {
   const { packageSpecifiers, entryFiles } = loadWorkspaceEntries(repoRoot, scopeRoots, parsedSet);
   const importedNames = new Map();
   const importedAll = new Set();
@@ -1906,6 +1906,10 @@ function addDeadCodeCandidates(repoRoot, scopeRoots, sources, parsedSet, finding
         ? ts.ScriptKind.JS
         : ts.ScriptKind.TS;
     const source = ts.createSourceFile(consumerRel, text, ts.ScriptTarget.Latest, true, kind);
+    if (source.parseDiagnostics.length > 0) {
+      parseErrors.push(consumerRel);
+      continue;
+    }
     collectModuleReferences(source, consumerRel, resolveConsumerTarget, markName, null);
   }
 
@@ -1913,29 +1917,19 @@ function addDeadCodeCandidates(repoRoot, scopeRoots, sources, parsedSet, finding
 
   for (const [rel, source] of sources) {
     const isEntry = entryFiles.has(rel) || TOOL_ENTRYPOINT_FILE.test(rel);
-    const { valueExports, localFunctions } = collectTopLevelDeclarations(source);
-    const externalAll = importedAll.has(rel);
+    if (isEntry || importedAll.has(rel)) continue;
+    const valueExports = collectTopLevelValueExports(source);
+    if (valueExports.length === 0) continue;
     const externalNames = importedNames.get(rel);
     const refs = collectIdentifierReferences(source);
 
-    if (!isEntry && !externalAll) {
-      for (const item of valueExports) {
-        if (externalNames?.has(item.exportName)) continue;
-        if (item.localName && hasReferenceOutside(refs, item.localName, item.declRanges)) continue;
-        setOnce(
-          findings.D8,
-          `${rel} :: ${item.exportName} :: dead-export`,
-          site(rel, item.line, 1, 'dead-code candidate: export without production caller')
-        );
-      }
-    }
-
-    for (const fn of localFunctions) {
-      if (hasReferenceOutside(refs, fn.name, fn.declRanges)) continue;
+    for (const item of valueExports) {
+      if (externalNames?.has(item.exportName)) continue;
+      if (item.localName && hasReferenceOutside(refs, item.localName, item.declRanges)) continue;
       setOnce(
         findings.D8,
-        `${rel} :: ${fn.name} :: dead-fn`,
-        site(rel, fn.line, 1, 'dead-code candidate: function without caller')
+        `${rel} :: ${item.exportName} :: dead-export`,
+        site(rel, item.line, 1, 'dead-code candidate: export without production caller')
       );
     }
   }
@@ -1954,14 +1948,29 @@ function loadWorkspaceEntries(repoRoot, scopeRoots, parsedSet) {
       if (!entry.isDirectory()) continue;
       const pkgRel = `${scope}/${entry.name}`;
       const pkgPath = join(repoRoot, pkgRel, 'package.json');
-      if (!existsSync(pkgPath)) continue;
+      let raw;
+      try {
+        raw = readFileSync(pkgPath, 'utf8');
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw new Error(`cannot read workspace manifest ${pkgPath}: ${error.message}`, {
+          cause: error,
+        });
+      }
       let pkg;
       try {
-        pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
-      } catch {
-        continue;
+        pkg = JSON.parse(raw);
+      } catch (error) {
+        throw new Error(
+          `malformed workspace manifest ${pkgPath}: invalid JSON (${error.message})`,
+          {
+            cause: error,
+          }
+        );
       }
-      if (!pkg || typeof pkg !== 'object') continue;
+      if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+        throw new Error(`malformed workspace manifest ${pkgPath}: expected JSON object`);
+      }
       const pkgName = typeof pkg.name === 'string' ? pkg.name : null;
       const addTarget = (spec, target) => {
         const resolved = resolvePackageTarget(pkgRel, target, parsedSet);
@@ -2176,6 +2185,8 @@ function staticUrlSpecifiers(node) {
   if (ts.isConditionalExpression(expr)) {
     return [...staticUrlSpecifiers(expr.whenTrue), ...staticUrlSpecifiers(expr.whenFalse)];
   }
+  // Production child loaders (`apps/nanocore/src/context/pdf-text-layer.ts` and
+  // `vision-view.ts`) resolve `./*-child.${extension}` via `new URL(..., import.meta.url)`.
   if (ts.isTemplateExpression(expr) && expr.templateSpans.length === 1) {
     const head = expr.head.text;
     const tail = expr.templateSpans[0].literal.text;
@@ -2236,22 +2247,18 @@ function propagateReExportUsage(importedNames, importedAll, reExports) {
   }
 }
 
-function collectTopLevelDeclarations(source) {
+function collectTopLevelValueExports(source) {
   const valueDecls = new Map();
   const typeOnlyNames = new Set();
-  const exportedLocals = new Set();
   const valueExports = [];
-  const localFunctions = [];
 
-  const recordValueDecl = (name, range, line, isFunc, isExported) => {
+  const recordValueDecl = (name, range, line) => {
     let entry = valueDecls.get(name);
     if (!entry) {
-      entry = { name, line, ranges: [], isFunc: false, isExported: false };
+      entry = { line, ranges: [] };
       valueDecls.set(name, entry);
     }
     entry.ranges.push(range);
-    if (isFunc) entry.isFunc = true;
-    if (isExported) entry.isExported = true;
   };
 
   for (const stmt of source.statements) {
@@ -2267,9 +2274,8 @@ function collectTopLevelDeclarations(source) {
       const line = lineOf(source, stmt);
       const range = [stmt.getStart(source), stmt.getEnd()];
       if (stmt.name) {
-        recordValueDecl(stmt.name.text, range, line, true, exported);
+        recordValueDecl(stmt.name.text, range, line);
         if (exported) {
-          exportedLocals.add(stmt.name.text);
           valueExports.push({
             exportName: isDefault ? 'default' : stmt.name.text,
             localName: stmt.name.text,
@@ -2288,9 +2294,8 @@ function collectTopLevelDeclarations(source) {
       const line = lineOf(source, stmt);
       const range = [stmt.getStart(source), stmt.getEnd()];
       if (stmt.name) {
-        recordValueDecl(stmt.name.text, range, line, false, exported);
+        recordValueDecl(stmt.name.text, range, line);
         if (exported) {
-          exportedLocals.add(stmt.name.text);
           valueExports.push({
             exportName: isDefault ? 'default' : stmt.name.text,
             localName: stmt.name.text,
@@ -2306,16 +2311,13 @@ function collectTopLevelDeclarations(source) {
     if (ts.isVariableStatement(stmt)) {
       const exported = hasExport(stmt);
       for (const decl of stmt.declarationList.declarations) {
-        const init = decl.initializer ? unwrap(decl.initializer) : null;
-        const isFunc = Boolean(init && isPlainFn(init));
         const line = lineOf(source, decl);
         const range = [decl.getStart(source), decl.getEnd()];
         const names = [];
         collectBindingNames(decl.name, names);
         for (const name of names) {
-          recordValueDecl(name, range, line, isFunc, exported);
+          recordValueDecl(name, range, line);
           if (exported) {
-            exportedLocals.add(name);
             valueExports.push({ exportName: name, localName: name, line, declRanges: [range] });
           }
         }
@@ -2325,7 +2327,6 @@ function collectTopLevelDeclarations(source) {
     if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
       const expr = unwrap(stmt.expression);
       const localName = expr && ts.isIdentifier(expr) ? expr.text : null;
-      if (localName) exportedLocals.add(localName);
       const existing = localName ? valueDecls.get(localName) : null;
       valueExports.push({
         exportName: 'default',
@@ -2348,7 +2349,6 @@ function collectTopLevelDeclarations(source) {
         if (element.isTypeOnly) continue;
         const localName = element.propertyName ? element.propertyName.text : element.name.text;
         if (typeOnlyNames.has(localName) && !valueDecls.has(localName)) continue;
-        exportedLocals.add(localName);
         const existing = valueDecls.get(localName);
         if (!existing) continue;
         valueExports.push({
@@ -2361,12 +2361,7 @@ function collectTopLevelDeclarations(source) {
     }
   }
 
-  for (const entry of valueDecls.values()) {
-    if (entry.isFunc && !entry.isExported && !exportedLocals.has(entry.name)) {
-      localFunctions.push({ name: entry.name, line: entry.line, declRanges: entry.ranges });
-    }
-  }
-  return { valueExports, localFunctions };
+  return valueExports;
 }
 
 function collectIdentifierReferences(source) {

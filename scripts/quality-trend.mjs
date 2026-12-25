@@ -13,22 +13,26 @@
  * Top-level imports use Node built-ins only so `--from <artifacts-dir>` runs in CI join jobs
  * without node_modules installed.
  */
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-} from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 
 const REPO_ROOT = resolve(dirname(new URL(import.meta.url).pathname), '..');
 const OVER_LINE_LIMIT = 3000;
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
-const IGNORED_DIRS = new Set(['.git', '.turbo', 'coverage', 'dist', 'node_modules', 'temp']);
+const IGNORED_DIRS = new Set([
+  '.git',
+  '.next',
+  '.turbo',
+  'build',
+  'coverage',
+  'dist',
+  'node_modules',
+  'out',
+  'target',
+  'temp',
+]);
 const COVERAGE_METRICS = ['lines', 'functions', 'branches', 'statements'];
 const PARTITION_COVERAGE_FILE = /-\d+-execution\.report\.coverage\.md$/u;
 const COVERAGE_FILE = /-execution\.report\.coverage\.md$/u;
@@ -70,58 +74,39 @@ export async function collectStaticQuality(repoRoot) {
 
   let prodLines = 0;
   let prodOver3000 = 0;
-  let prodExcessLines = 0;
   for (const rel of result.parsedFiles) {
     const lines = physicalLines(readFileSync(join(resolvedRoot, rel), 'utf8'));
     prodLines += lines;
-    if (lines > OVER_LINE_LIMIT) {
-      prodOver3000 += 1;
-      prodExcessLines += lines - OVER_LINE_LIMIT;
-    }
+    if (lines > OVER_LINE_LIMIT) prodOver3000 += 1;
   }
 
   const tests = collectTestFiles(resolvedRoot);
   let testLines = 0;
   let testOver3000 = 0;
   let testExcessLines = 0;
-  let nanoCoreTestOver3000 = 0;
-  let nanoCoreTestExcessLines = 0;
   for (const abs of tests) {
     const lines = physicalLines(readFileSync(abs, 'utf8'));
     testLines += lines;
     if (lines > OVER_LINE_LIMIT) {
-      const excess = lines - OVER_LINE_LIMIT;
       testOver3000 += 1;
-      testExcessLines += excess;
-      const rel = relative(resolvedRoot, abs).split(sep).join('/');
-      if (rel.startsWith('apps/nanocore/')) {
-        nanoCoreTestOver3000 += 1;
-        nanoCoreTestExcessLines += excess;
-      }
+      testExcessLines += lines - OVER_LINE_LIMIT;
     }
   }
 
-  const d5Values = Object.values(result.findings.D5).map((item) => item.value);
-  const d8Keys = Object.keys(result.findings.D8);
   return {
     version: 1,
     d4: Object.keys(result.findings.D4).length,
-    d5: d5Values.length,
-    d5Split: d5Values.filter((value) => value > 1).length,
-    d6: Object.keys(result.findings.D6).length,
+    d5: Object.values(result.findings.D5).filter((item) => item.value > 1).length,
+    d6: Object.values(result.findings.D6).reduce((sum, item) => sum + item.value, 0),
     d7: Object.keys(result.findings.D7).length,
-    deadExports: d8Keys.filter((key) => key.endsWith(' :: dead-export')).length,
-    deadFns: d8Keys.filter((key) => key.endsWith(' :: dead-fn')).length,
-    prodFiles: result.files,
+    deadExports: Object.keys(result.findings.D8).filter((key) => key.endsWith(' :: dead-export'))
+      .length,
     prodLines,
     prodOver3000,
-    prodExcessLines,
     testFiles: tests.length,
     testLines,
     testOver3000,
     testExcessLines,
-    nanoCoreTestOver3000,
-    nanoCoreTestExcessLines,
   };
 }
 
@@ -131,8 +116,6 @@ const REQUIRED_STATIC_FIELDS = [
   'd6',
   'd7',
   'deadExports',
-  'deadFns',
-  'prodFiles',
   'prodLines',
   'prodOver3000',
   'testFiles',
@@ -211,13 +194,19 @@ export function parseCoverageMarkdown(text, filePath) {
     /Started processes:\s*(\d+)\s+counted,\s*(\d+)\s+left out[^,]*,\s*(\d+)\s+with a lost report/u.exec(
       text
     );
+  const unknownProcessMatch =
+    /Started processes:\s*no counts were given, so it is unknown how many reports are lost\./u.test(
+      text
+    );
   const processes = processMatch
     ? {
         counted: Number(processMatch[1]),
         killed: Number(processMatch[2]),
         lost: Number(processMatch[3]),
       }
-    : null;
+    : unknownProcessMatch
+      ? 'unknown'
+      : null;
   for (const entry of packages.values()) {
     for (const metric of COVERAGE_METRICS) {
       if (!Object.hasOwn(entry.metrics, metric)) {
@@ -233,21 +222,24 @@ export function parseCoverageMarkdown(text, filePath) {
 
 function collectCoverageFiles(root) {
   const files = [];
-  const walk = (dir) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  const walk = (dir, isRoot) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      if (isRoot && error.code === 'ENOENT') return;
+      throw new Error(`cannot read coverage directory ${dir}: ${error.message}`, { cause: error });
+    }
+    for (const entry of entries) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
-        walk(full);
-      } else if (
-        entry.isFile() &&
-        COVERAGE_FILE.test(entry.name) &&
-        !PARTITION_COVERAGE_FILE.test(entry.name)
-      ) {
+        walk(full, false);
+      } else if (COVERAGE_FILE.test(entry.name) && !PARTITION_COVERAGE_FILE.test(entry.name)) {
         files.push(full);
       }
     }
   };
-  if (existsSync(root)) walk(root);
+  walk(root, true);
   return files.sort();
 }
 
@@ -353,7 +345,6 @@ export function formatTrendLine({ staticMetrics, coverage = null, latency = null
     `d6=${staticMetrics.d6}`,
     `d7=${staticMetrics.d7}`,
     `dead_exports=${staticMetrics.deadExports}`,
-    `dead_fns=${staticMetrics.deadFns}`,
     `prod_lines=${staticMetrics.prodLines}`,
     `prod_over3000=${staticMetrics.prodOver3000}`,
     `test_files=${staticMetrics.testFiles}`,
