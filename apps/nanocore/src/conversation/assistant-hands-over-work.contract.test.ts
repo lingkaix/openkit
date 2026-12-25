@@ -25,6 +25,7 @@ import {
 import {
   endOfTask,
   eventually,
+  type OutsideHost,
   openWorkers,
   seedWorkers,
   WORKER_AGENT,
