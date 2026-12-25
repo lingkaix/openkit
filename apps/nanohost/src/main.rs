@@ -5527,6 +5527,444 @@ mod tests {
         startup_peer.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn readiness_503_preserves_epoch_and_worker_while_refusals_and_hard_bounds_stay_terminal()
+    {
+        use crate::epoch_runtime::EpochCoordinator;
+        use crate::session::OuterSessionDisposition;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::SystemTime;
+        use tokio::net::TcpListener;
+
+        struct FixtureRoot(std::path::PathBuf);
+        impl Drop for FixtureRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct LiveMemberGuard {
+            pid: u32,
+            stdin: Option<ChildStdin>,
+            stdout: Option<BufReader<ChildStdout>>,
+        }
+        impl Drop for LiveMemberGuard {
+            fn drop(&mut self) {
+                self.stdin.take();
+            }
+        }
+        impl LiveMemberGuard {
+            fn spawn() -> (Child, Self) {
+                let mut child = Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "while IFS= read -r line; do printf '%s\\n' \"$line\"; done",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn supervised fixture member");
+                let pid = child.id();
+                let stdin = child.stdin.take().expect("member stdin");
+                let stdout = BufReader::new(child.stdout.take().expect("member stdout"));
+                (
+                    child,
+                    Self {
+                        pid,
+                        stdin: Some(stdin),
+                        stdout: Some(stdout),
+                    },
+                )
+            }
+
+            async fn assert_alive(&mut self, token: &str) {
+                let stdin = self.stdin.as_mut().expect("open member stdin");
+                writeln!(stdin, "{token}").expect("write ping to member");
+                stdin.flush().expect("flush ping to member");
+                let mut stdout = self.stdout.take().expect("member stdout");
+                let (stdout, line) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || {
+                        let mut line = String::new();
+                        stdout.read_line(&mut line).expect("read ping reply");
+                        (stdout, line)
+                    }),
+                )
+                .await
+                .expect("supervised member must remain responsive")
+                .expect("member echo task");
+                self.stdout = Some(stdout);
+                assert_eq!(line, format!("{token}\n"));
+            }
+
+            async fn assert_terminated_while_stdin_open(&mut self) {
+                assert!(self.stdin.is_some());
+                let mut stdout = self.stdout.take().expect("member stdout");
+                let bytes = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || {
+                        let mut buf = [0u8; 1];
+                        stdout.read(&mut buf)
+                    }),
+                )
+                .await
+                .expect("supervised member stdout must reach EOF after teardown")
+                .expect("member EOF task")
+                .expect("member stdout read");
+                assert_eq!(bytes, 0);
+                #[cfg(target_os = "linux")]
+                assert!(!std::path::Path::new(&format!("/proc/{}", self.pid)).exists());
+            }
+        }
+
+        let unique = format!(
+            "readiness-503-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let fresh_root = |label: &str| {
+            let root = std::env::temp_dir().join(format!("{unique}-{label}"));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            FixtureRoot(root)
+        };
+
+        async fn serve_connection(
+            socket: tokio::net::TcpStream,
+            generation: u64,
+            expected_epoch: String,
+            readiness_status: u16,
+            exchange_status: u16,
+            recorded_seq: Arc<AtomicU64>,
+            gate: Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        ) {
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let mut admitted = false;
+            let mut ready = false;
+            let mut gate = gate;
+            while let Some(Ok((request, mut respond))) = connection.accept().await {
+                let path = request.uri().path().to_owned();
+                let mut body = request.into_body();
+                let Ok(Some(bytes)) =
+                    crate::boundary_tests::test_support::session_fixture::read_session_fixture_body(
+                        &mut connection,
+                        &mut body,
+                        false,
+                    )
+                    .await
+                else {
+                    return;
+                };
+                if path == "/api/nanohost/transport/session/admit" {
+                    assert!(!admitted);
+                    admitted = true;
+                    let payload = serde_json::json!({
+                        "connectionGeneration": generation,
+                        "deploymentId": "deployment-main",
+                        "identityId": "integration_nanohost_main",
+                        "mayCarryWork": true,
+                        "role": "authoritative"
+                    });
+                    let mut response = respond
+                        .send_response(
+                            http::Response::builder()
+                                .status(200)
+                                .header(
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION_HEADER,
+                                    crate::contract::Contract::NANOHOST_TRANSPORT_REVISION.trim(),
+                                )
+                                .body(())
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap();
+                    response
+                        .send_data(
+                            bytes::Bytes::from(serde_json::to_vec(&payload).unwrap()),
+                            true,
+                        )
+                        .unwrap();
+                } else if path == "/api/nanohost/transport/session/readiness" {
+                    assert!(admitted && !ready);
+                    ready = true;
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["physicalEpoch"], expected_epoch);
+                    let seq = body["hostSequence"].as_u64().unwrap();
+                    recorded_seq.store(seq, Ordering::SeqCst);
+                    respond
+                        .send_response(
+                            http::Response::builder()
+                                .status(readiness_status)
+                                .body(())
+                                .unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                } else {
+                    assert!(ready, "exchange follows readiness");
+                    assert_eq!(path, "/api/nanohost/transport/objects/exchange");
+                    let inventory: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(inventory["session"]["physicalEpoch"], expected_epoch);
+                    assert_eq!(inventory["session"]["connectionGeneration"], generation);
+                    if let Some((arrived_tx, release_rx)) = gate.take() {
+                        let _ = arrived_tx.send(());
+                        let _ = release_rx.await;
+                    }
+                    respond
+                        .send_response(
+                            http::Response::builder()
+                                .status(exchange_status)
+                                .body(())
+                                .unwrap(),
+                            true,
+                        )
+                        .unwrap();
+                }
+            }
+        }
+
+        // Case 1: Host with live work reconnects -> Core returns 503 once at readiness ->
+        // Host reconnects in the SAME Epoch with a strictly higher hostSequence and keeps its
+        // supervised member alive; then a real 409 readiness refusal stays terminal.
+        let root = fresh_root("reconnect-readiness-503");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let inputs = loopback_session_inputs(&root.0, &format!("http://{address}"));
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        let physical_epoch = coordinator.physical_epoch().to_string();
+        let marker = root.0.join("fence-started");
+        let (child, mut member) = LiveMemberGuard::spawn();
+        member.assert_alive("before-session").await;
+        coordinator.fixture_invalidation_reports_with_members(&root.0, marker.clone(), vec![child]);
+        let signal = coordinator.member_failure_signal();
+
+        let host = super::run_sessions_fixture(
+            inputs,
+            coordinator,
+            None,
+            tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+        );
+        tokio::pin!(host);
+
+        let seq1 = Arc::new(AtomicU64::new(0));
+        let (s1, _) = tokio::select! {
+            result = &mut host => panic!("Host ended before gen 1: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => {
+                accepted.unwrap().unwrap()
+            }
+        };
+        let p1 = tokio::spawn(serve_connection(
+            s1,
+            1,
+            physical_epoch.clone(),
+            204,
+            503,
+            Arc::clone(&seq1),
+            None,
+        ));
+
+        let seq2 = Arc::new(AtomicU64::new(0));
+        let (s2, _) = tokio::select! {
+            result = &mut host => panic!(
+                "Host failed to reconnect after gen 1 exchange 503: {}",
+                result.unwrap_err()
+            ),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => {
+                accepted.unwrap().unwrap()
+            }
+        };
+        let p2 = tokio::spawn(serve_connection(
+            s2,
+            2,
+            physical_epoch.clone(),
+            503,
+            200,
+            Arc::clone(&seq2),
+            None,
+        ));
+
+        let seq3 = Arc::new(AtomicU64::new(0));
+        let (s3, _) = tokio::select! {
+            result = &mut host => panic!(
+                "Host ended on transient readiness 503 instead of reconnecting: {}",
+                result.unwrap_err()
+            ),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => {
+                accepted.unwrap().unwrap()
+            }
+        };
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let p3 = tokio::spawn(serve_connection(
+            s3,
+            3,
+            physical_epoch.clone(),
+            204,
+            503,
+            Arc::clone(&seq3),
+            Some((arrived_tx, release_rx)),
+        ));
+        tokio::select! {
+            result = &mut host => panic!(
+                "Host ended before gen 3 exchange: {}",
+                result.unwrap_err()
+            ),
+            arrived = tokio::time::timeout(Duration::from_secs(5), arrived_rx) => {
+                arrived.expect("gen 3 exchange").unwrap()
+            }
+        };
+        assert!(!signal.is_failed(), "readiness 503 must not fence the Epoch");
+        assert!(!marker.exists(), "readiness 503 must not write fence-started");
+        member.assert_alive("after-readiness-503-reconnect").await;
+        assert!(seq2.load(Ordering::SeqCst) > seq1.load(Ordering::SeqCst));
+        assert!(seq3.load(Ordering::SeqCst) > seq2.load(Ordering::SeqCst));
+        release_tx.send(()).unwrap();
+
+        // Next reconnect: real 409 refusal at readiness stays terminal.
+        let seq4 = Arc::new(AtomicU64::new(0));
+        let (s4, _) = tokio::select! {
+            result = &mut host => panic!("Host ended before gen 4: {}", result.unwrap_err()),
+            accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => {
+                accepted.unwrap().unwrap()
+            }
+        };
+        let p4 = tokio::spawn(serve_connection(
+            s4,
+            4,
+            physical_epoch,
+            409,
+            200,
+            Arc::clone(&seq4),
+            None,
+        ));
+        let terminal = tokio::time::timeout(Duration::from_secs(5), &mut host)
+            .await
+            .expect("readiness 409 must terminate")
+            .expect_err("readiness 409 is terminal");
+        assert!(signal.is_failed(), "readiness 409 must fence the Epoch");
+        assert!(marker.is_file(), "readiness 409 must write fence-started");
+        member.assert_terminated_while_stdin_open().await;
+        let super::NanoHostRunFailure::OuterSession(failure) = terminal else {
+            panic!("expected outer-session failure on 409");
+        };
+        assert_eq!(failure.disposition(), OuterSessionDisposition::Terminal);
+        assert_eq!(failure.status(), Some(409));
+        assert_eq!(failure.reason(), "outer-session readiness rejected");
+        p1.await.unwrap();
+        p2.await.unwrap();
+        p3.await.unwrap();
+        p4.await.unwrap();
+
+        // Case 2: Repeated readiness 503 during initial startup still terminates at the startup
+        // hard bound.
+        let boot_root = fresh_root("startup-503-bound");
+        let boot_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let boot_addr = boot_listener.local_addr().unwrap();
+        let boot_inputs = loopback_session_inputs(&boot_root.0, &format!("http://{boot_addr}"));
+        let (mut boot_coordinator, _) = EpochCoordinator::collection_fixture(&boot_root.0);
+        let boot_epoch = boot_coordinator.physical_epoch().to_string();
+        let boot_marker = boot_root.0.join("fence-started");
+        boot_coordinator.fixture_invalidation_reports(&boot_root.0);
+        let boot_server = tokio::spawn(async move {
+            let mut gen_n = 0_u64;
+            let seq = Arc::new(AtomicU64::new(0));
+            while let Ok((sock, _)) = boot_listener.accept().await {
+                gen_n += 1;
+                tokio::spawn(serve_connection(
+                    sock,
+                    gen_n,
+                    boot_epoch.clone(),
+                    503,
+                    200,
+                    Arc::clone(&seq),
+                    None,
+                ));
+            }
+        });
+        let boot_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::run_sessions_fixture(
+                boot_inputs,
+                boot_coordinator,
+                None,
+                tokio::time::Instant::now() + Duration::from_millis(600),
+            ),
+        )
+        .await
+        .expect("repeated readiness 503 must stop at startup hard bound")
+        .expect_err("startup hard bound failure expected");
+        boot_server.abort();
+        let super::NanoHostRunFailure::OuterSession(boot_failure) = boot_err else {
+            panic!("expected outer-session startup bound failure");
+        };
+        assert_eq!(boot_failure.disposition(), OuterSessionDisposition::Terminal);
+        assert_eq!(
+            boot_failure.reason(),
+            "outer-session startup hard bound exceeded"
+        );
+        let _ = boot_marker;
+
+        // Case 3: Expired rebuild hard bound stays terminal even when readiness returns 503.
+        let rebuild_root = fresh_root("rebuild-503-bound");
+        let rebuild_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rebuild_addr = rebuild_listener.local_addr().unwrap();
+        let rebuild_inputs =
+            loopback_session_inputs(&rebuild_root.0, &format!("http://{rebuild_addr}"));
+        let (mut rebuild_coordinator, _) = EpochCoordinator::collection_fixture(&rebuild_root.0);
+        let rebuild_epoch = rebuild_coordinator.physical_epoch().to_string();
+        rebuild_coordinator.fixture_invalidation_reports(&rebuild_root.0);
+        let rebuild_server = tokio::spawn(async move {
+            let mut gen_n = 0_u64;
+            let seq = Arc::new(AtomicU64::new(0));
+            while let Ok((sock, _)) = rebuild_listener.accept().await {
+                gen_n += 1;
+                tokio::spawn(serve_connection(
+                    sock,
+                    gen_n,
+                    rebuild_epoch.clone(),
+                    503,
+                    200,
+                    Arc::clone(&seq),
+                    None,
+                ));
+            }
+        });
+        let rebuild_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::run_sessions_fixture(
+                rebuild_inputs,
+                rebuild_coordinator,
+                Some(SystemTime::now() - Duration::from_secs(600)),
+                tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+            ),
+        )
+        .await
+        .expect("expired rebuild bound must stop immediately")
+        .expect_err("rebuild hard bound failure expected");
+        rebuild_server.abort();
+        let super::NanoHostRunFailure::OuterSession(rebuild_failure) = rebuild_err else {
+            panic!("expected outer-session rebuild bound failure");
+        };
+        assert_eq!(
+            rebuild_failure.disposition(),
+            OuterSessionDisposition::Terminal
+        );
+        assert_eq!(
+            rebuild_failure.reason(),
+            "epoch rebuild hard bound exceeded"
+        );
+    }
+
     #[test]
     fn wp5_r8_orders_verified_image_input_before_build_and_retains_only_results() {
         let image_acq = include_str!("workers/image_acquisition.rs");

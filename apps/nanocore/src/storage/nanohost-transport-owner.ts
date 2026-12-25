@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { z } from 'zod';
 import type {
   ControlNanoHostTransportInput,
@@ -13,6 +14,7 @@ import {
   type NanoHostRuntimeTargetRecord,
   RuntimeTargetRefusal,
 } from '../runtime/nanohost-lifecycle.js';
+import { ControlStoreBusyError, ControlStoreNoSpaceError } from './control-store-config.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import type {
   ControlCoreIdleDeleteResult,
@@ -702,11 +704,33 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
     );
     if (waited.state !== 'published') {
       if (input.kind === 'close') throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      try {
+        logRedactedErrorCause(
+          'nanohost_transport_readiness_storage_unavailable',
+          new Error(`publication_barrier_${waited.state}`),
+          { stage: `${input.kind}:barrier`, reason: waited.state, targetId }
+        );
+      } catch {
+        // A cause log cannot replace the fixed result.
+      }
       return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
     }
   }
   if (deadline && Math.ceil(remainingTimeMs(deadline)) <= 0) {
     if (input.kind === 'close') throw new ControlStoreWorkerError('busy', 'not-committed');
+    try {
+      logRedactedErrorCause(
+        'nanohost_transport_readiness_storage_unavailable',
+        new Error('deadline_expired_before_dispatch'),
+        {
+          stage: `${input.kind}:budget`,
+          reason: 'deadline_expired_before_dispatch',
+          targetId: targetId ?? null,
+        }
+      );
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
     return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
   }
   const token =
@@ -777,6 +801,17 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
         publicationBarrier.markPublicationLost(token, `transition_unavailable:${result.reason}`);
       }
     }
+    if (result.state !== 'ready' && input.kind !== 'close') {
+      try {
+        logRedactedErrorCause(
+          'nanohost_transport_readiness_storage_unavailable',
+          new Error(`transition_unavailable:${result.reason}`),
+          { stage: input.kind, reason: result.reason, targetId: targetId ?? null }
+        );
+      } catch {
+        // A cause log cannot replace the fixed result.
+      }
+    }
     return result;
   } catch (error) {
     if (token && publicationBarrier) {
@@ -785,13 +820,27 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
         error instanceof Error ? error.message : 'transition_failed'
       );
     }
-    if (error instanceof ControlStoreWorkerError && input.kind !== 'close') {
+    if (
+      (error instanceof ControlStoreWorkerError ||
+        error instanceof ControlStoreBusyError ||
+        error instanceof ControlStoreNoSpaceError) &&
+      input.kind !== 'close'
+    ) {
       if (
+        error instanceof ControlStoreWorkerError &&
         error.commit === 'not-committed' &&
         error.domain?.code === 'runtime_target_refused' &&
         error.domain.message === RuntimeTargetRefusal.staleHostSequence
       )
         throw new RuntimeTargetRefusal(RuntimeTargetRefusal.staleHostSequence);
+      try {
+        logRedactedErrorCause('nanohost_transport_readiness_storage_unavailable', error, {
+          stage: input.kind,
+          targetId: targetId ?? null,
+        });
+      } catch {
+        // A cause log cannot replace the fixed result.
+      }
       return { state: 'unavailable', owner: 'nanohost', reason: 'recovery-required' };
     }
     throw error;

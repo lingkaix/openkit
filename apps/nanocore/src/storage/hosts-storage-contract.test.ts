@@ -48,6 +48,7 @@ import {
   requireCompatibleWorkerContract,
   WorkerReleaseIncompatibleError,
 } from '../runtime/worker-contract-check.js';
+import { ControlStoreBusyError } from './control-store-config.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import {
@@ -1688,11 +1689,14 @@ describe('Hosts shared off-Main storage contract', () => {
           caught = error;
         }
         expect(performance.now() - startedAt).toBeLessThan(5_000);
-        expect(caught).toBeInstanceOf(ControlStoreWorkerError);
-        expect(caught).toMatchObject({
-          code: 'unavailable',
-          commit: 'unknown',
-        });
+        if (caught instanceof ControlStoreWorkerError) {
+          expect(caught).toMatchObject({
+            code: 'unavailable',
+            commit: 'unknown',
+          });
+        } else {
+          expect(caught).toBeInstanceOf(ControlStoreBusyError);
+        }
       } finally {
         blocker.exec('ROLLBACK');
         blocker.close();
@@ -1754,6 +1758,64 @@ describe('Hosts shared off-Main storage contract', () => {
       } finally {
         readyBlocker.exec('ROLLBACK');
         readyBlocker.close();
+      }
+
+      // After a readiness write ends with unknown outcome (publication 'lost' -> 503),
+      // the next connection allocates a new generation and reaches Ready without looping.
+      const reconnect1 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, allocateInput);
+      if (!reconnect1) throw new Error('Expected reconnect 1 allocation.');
+      expect(reconnect1.connectionGeneration).toBeGreaterThan(allocated.connectionGeneration);
+      const afterRolledBackReady = await transitionAdmittedNanoHostRuntimeTarget(storage, {
+        ...readyInput,
+        connectionGeneration: reconnect1.connectionGeneration,
+        hostSequence: 2,
+        observedAt: '2026-12-25T00:00:02.000Z',
+      });
+      expect(afterRolledBackReady.state).toBe('ready');
+      if (afterRolledBackReady.state === 'ready') {
+        expect(afterRolledBackReady.value?.ready).toBe(true);
+        expect(afterRolledBackReady.value?.physicalEpoch).toBe(physicalEpoch);
+      }
+
+      // Even when the timed-out readiness write actually committed in SQLite before the Host saw 503
+      // (watermark advanced with a running Sandbox and publication marked 'lost'), the next connection
+      // reaches Ready cleanly on the same Epoch with the running Sandbox intact.
+      const runningSandboxId = allocateEntityId('sbxi');
+      const silentCommitGen = await mutateNanoHostRuntimeTargetOffMain(dataRoot, allocateInput);
+      if (!silentCommitGen) throw new Error('Expected silent-commit allocation.');
+      const committedSilently = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        ...readyInput,
+        connectionGeneration: silentCommitGen.connectionGeneration,
+        freshEmpty: false,
+        liveSandboxes: [runningSandboxId],
+        hostSequence: 3,
+        observedAt: '2026-12-25T00:00:03.000Z',
+      });
+      expect(committedSilently?.ready).toBe(true);
+      const lostToken = publicationBarrier.beginPublication(
+        identityId,
+        `ready-silent-commit:${silentCommitGen.connectionGeneration}`,
+        'ready'
+      );
+      publicationBarrier.markPublicationLost(lostToken, 'unknown_after_commit');
+      const reconnect2 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, allocateInput);
+      if (!reconnect2) throw new Error('Expected reconnect 2 allocation.');
+      expect(reconnect2.connectionGeneration).toBeGreaterThan(silentCommitGen.connectionGeneration);
+      const afterSilentCommitReady = await transitionAdmittedNanoHostRuntimeTarget(storage, {
+        ...readyInput,
+        connectionGeneration: reconnect2.connectionGeneration,
+        freshEmpty: false,
+        liveSandboxes: [runningSandboxId],
+        hostSequence: 4,
+        observedAt: '2026-12-25T00:00:04.000Z',
+      });
+      expect(afterSilentCommitReady.state).toBe('ready');
+      if (afterSilentCommitReady.state === 'ready') {
+        expect(afterSilentCommitReady.value?.ready).toBe(true);
+        expect(afterSilentCommitReady.value?.physicalEpoch).toBe(physicalEpoch);
+        expect(afterSilentCommitReady.value?.connectionGeneration).toBe(
+          reconnect2.connectionGeneration
+        );
       }
     } finally {
       await hosts.stop?.();

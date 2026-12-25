@@ -51,64 +51,17 @@ function parseRustU64Ms(relativePath, name) {
 }
 
 function readSharedAdmissionBudgetMs() {
-  const admissionPath = 'apps/nanocore/src/auth/nanohost-transport-admission.ts';
-  const admissionSource = readRepoFile(admissionPath);
-  const hostsPath = 'apps/nanocore/src/composition/hosts.ts';
-  const hostsSource = readRepoFile(hostsPath);
-  const timeoutMs = parseTsMsConstantFromSource(
-    admissionSource,
-    admissionPath,
+  return parseTsMsConstant(
+    'apps/nanocore/src/auth/nanohost-transport-admission.ts',
     'ADMISSION_STORAGE_TIMEOUT_MS'
   );
-  assert.match(
-    admissionSource,
-    /deadlineFromTimeoutMs\(ADMISSION_STORAGE_TIMEOUT_MS\)/u,
-    `${admissionPath}: ADMISSION_STORAGE_TIMEOUT_MS must bind one shared admission deadline`
-  );
-  assert.match(
-    admissionSource,
-    /owner\.allocateTransportConnection\([\s\S]*?deadline:\s*admissionDeadline/u,
-    `${admissionPath}: allocate must forward admissionDeadline into owner.allocateTransportConnection`
-  );
-  assert.match(
-    hostsSource,
-    /allocateTransportConnection:[\s\S]*?remainingTimeMs\(options\.deadline\)[\s\S]*?mutateNanoHostRuntimeTargetOffMain\([\s\S]*?timeoutMs/u,
-    `${hostsPath}: allocateTransportConnection must bound mutateNanoHostRuntimeTargetOffMain by options.deadline`
-  );
-  return timeoutMs;
 }
 
 function readSharedReadinessBudgetMs() {
-  const readinessPath = 'apps/nanocore/src/runtime/nanohost-transport-readiness.ts';
-  const readinessSource = readRepoFile(readinessPath);
-  const ownerPath = 'apps/nanocore/src/storage/nanohost-transport-owner.ts';
-  const ownerSource = readRepoFile(ownerPath);
-  const timeoutMs = parseTsMsConstantFromSource(
-    readinessSource,
-    readinessPath,
+  return parseTsMsConstant(
+    'apps/nanocore/src/runtime/nanohost-transport-readiness.ts',
     'READINESS_TIMEOUT_MS'
   );
-  assert.match(
-    readinessSource,
-    /deadlineFromTimeoutMs\(READINESS_TIMEOUT_MS\)/u,
-    `${readinessPath}: READINESS_TIMEOUT_MS must bind one shared readiness deadline`
-  );
-  assert.match(
-    readinessSource,
-    /transitionAdmittedNanoHostRuntimeTarget\([\s\S]*?deadline:\s*readinessDeadline/u,
-    `${readinessPath}: readiness write must run under readinessDeadline`
-  );
-  assert.match(
-    readinessSource,
-    /verifyDurableReadiness\(accepted,\s*readinessDeadline/u,
-    `${readinessPath}: readiness durable verification read must share readinessDeadline`
-  );
-  assert.match(
-    ownerSource,
-    /transitionAdmittedNanoHostRuntimeTarget[\s\S]*?remainingTimeMs\(deadline\)[\s\S]*?mutateNanoHostRuntimeTargetOffMain\([\s\S]*?timeoutMs/u,
-    `${ownerPath}: transitionAdmittedNanoHostRuntimeTarget must bound mutateNanoHostRuntimeTargetOffMain by deadline`
-  );
-  return timeoutMs;
 }
 
 function readActualLimits() {

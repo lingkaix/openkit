@@ -20,6 +20,10 @@ import {
   NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
 } from '@openkit/worker-protocol';
 import { OperationError } from '../operation-error.js';
+import {
+  ControlStoreBusyError,
+  ControlStoreNoSpaceError,
+} from '../storage/control-store-config.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import {
@@ -1087,7 +1091,11 @@ export function createNanoHostObjectExchange(
             cause: error,
           });
         }
-        if (error instanceof ControlStoreWorkerError) {
+        if (
+          error instanceof ControlStoreWorkerError ||
+          error instanceof ControlStoreBusyError ||
+          error instanceof ControlStoreNoSpaceError
+        ) {
           throw new NanoHostObjectExchangeError(
             503,
             'nanohost_object_storage_unavailable',

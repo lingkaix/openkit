@@ -1,5 +1,6 @@
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 import { isEntityId } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Hono } from 'hono';
 import { asApiError } from '../api-errors.js';
 import type { AuthVariables } from '../auth/middleware.js';
@@ -8,6 +9,10 @@ import {
   type NanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
+import {
+  ControlStoreBusyError,
+  ControlStoreNoSpaceError,
+} from '../storage/control-store-config.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import {
@@ -71,11 +76,14 @@ class ReadinessRouteError extends Error {
     readonly status: 400 | 409 | 503,
     readonly code: string,
     message: string,
-    options?: ErrorOptions
+    options?: ErrorOptions & { readonly alreadyLogged?: boolean }
   ) {
     super(message, options);
     this.name = 'ReadinessRouteError';
+    this.alreadyLogged = options?.alreadyLogged === true;
   }
+
+  readonly alreadyLogged: boolean;
 }
 
 interface HostLease {
@@ -393,7 +401,8 @@ export function registerNanoHostTransportReadinessRoute(input: {
         throw new ReadinessRouteError(
           503,
           'nanohost_transport_storage_unavailable',
-          'NanoHost RuntimeTarget readiness is unavailable.'
+          'NanoHost RuntimeTarget readiness is unavailable.',
+          { alreadyLogged: true }
         );
       }
       if (!applied.value?.ready) {
@@ -462,6 +471,17 @@ export function registerNanoHostTransportReadinessRoute(input: {
       return c.body(null, 204);
     } catch (error) {
       if (error instanceof ReadinessRouteError) {
+        if (error.status === 503 && !error.alreadyLogged) {
+          try {
+            logRedactedErrorCause(
+              'nanohost_transport_readiness_storage_unavailable',
+              error.cause ?? error,
+              { code: error.code }
+            );
+          } catch {
+            // A cause log cannot replace the fixed result.
+          }
+        }
         return asApiError(error.message, error.code, error.status);
       }
       if (error instanceof StorageOperationRefusalError) {
@@ -472,11 +492,20 @@ export function registerNanoHostTransportReadinessRoute(input: {
         );
       }
       if (
-        error instanceof ControlStoreWorkerError &&
-        error.code !== 'precondition' &&
-        error.code !== 'invalid-request' &&
-        error.code !== 'constraint'
+        error instanceof ControlStoreBusyError ||
+        error instanceof ControlStoreNoSpaceError ||
+        (error instanceof ControlStoreWorkerError &&
+          error.code !== 'precondition' &&
+          error.code !== 'invalid-request' &&
+          error.code !== 'constraint')
       ) {
+        try {
+          logRedactedErrorCause('nanohost_transport_readiness_storage_unavailable', error, {
+            stage: 'readiness',
+          });
+        } catch {
+          // A cause log cannot replace the fixed result.
+        }
         return asApiError(
           'NanoHost RuntimeTarget storage is unavailable.',
           'nanohost_transport_storage_unavailable',

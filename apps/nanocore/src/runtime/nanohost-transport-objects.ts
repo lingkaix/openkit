@@ -11,6 +11,7 @@ import {
   MAX_ARTIFACT_FILE_BYTES,
   REFERENCE_IMPORT_SELECTOR_HEADERS,
 } from '@openkit/protocol';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   createPrivateTree,
   ensureCanonicalDirectoryAsync,
@@ -30,6 +31,10 @@ import {
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
 import type { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
+import {
+  ControlStoreBusyError,
+  ControlStoreNoSpaceError,
+} from '../storage/control-store-config.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   type NanoHostObjectExchange,
@@ -793,16 +798,48 @@ function projectObjectRouteError(error: unknown, outgoing?: Http2ServerResponse)
     return RESPONSE_ALREADY_SENT;
   }
   if (error instanceof NanoHostObjectExchangeError) {
+    if (error.status === 503) {
+      try {
+        logRedactedErrorCause(
+          'nanohost_object_exchange_storage_unavailable',
+          error.cause ?? error,
+          { code: error.code }
+        );
+      } catch {
+        // A cause log cannot replace the fixed result.
+      }
+    }
     return asApiError(error.message, error.code, error.status);
   }
   if (error instanceof ObjectRouteTransportError) {
     return asApiError(error.message, error.code, error.status);
   }
   if (error instanceof WorkerImageSettlementDeferred) {
+    try {
+      logRedactedErrorCause('nanohost_object_exchange_storage_unavailable', error, {
+        code: 'nanohost_object_storage_unavailable',
+      });
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
     return asApiError(error.message, 'nanohost_object_storage_unavailable', 503);
   }
   if (error instanceof WorkerImageSettlementConflict) {
     return asApiError(error.message, 'nanohost_image_settlement_conflict', 409);
+  }
+  if (error instanceof ControlStoreBusyError || error instanceof ControlStoreNoSpaceError) {
+    try {
+      logRedactedErrorCause('nanohost_object_exchange_storage_unavailable', error, {
+        code: 'nanohost_object_storage_unavailable',
+      });
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
+    return asApiError(
+      'Core durable desired-object storage is unavailable.',
+      'nanohost_object_storage_unavailable',
+      503
+    );
   }
   if (error instanceof ControlStoreWorkerError) {
     const status =
@@ -813,6 +850,13 @@ function projectObjectRouteError(error: unknown, outgoing?: Http2ServerResponse)
         : 503;
     const code =
       status === 503 ? 'nanohost_object_storage_unavailable' : 'nanohost_object_protocol_fault';
+    if (status === 503) {
+      try {
+        logRedactedErrorCause('nanohost_object_exchange_storage_unavailable', error, { code });
+      } catch {
+        // A cause log cannot replace the fixed result.
+      }
+    }
     return asApiError('NanoHost object storage refused the request.', code, status);
   }
   return asApiError(

@@ -1783,6 +1783,15 @@ mod readiness_ack {
         response_body: &mut h2::RecvStream,
         connection_generation: u64,
     ) -> Result<VerifiedReadinessAck, OuterSessionFailure> {
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            return Err(OuterSessionFailure::reconnect(
+                OuterSessionStage::Readiness,
+                OuterSessionOperation::None,
+                Some(status.as_u16()),
+                "outer-session readiness temporarily unavailable",
+                Some(connection_generation),
+            ));
+        }
         if status != StatusCode::NO_CONTENT {
             return Err(OuterSessionFailure::terminal(
                 OuterSessionStage::Readiness,
@@ -3101,6 +3110,15 @@ where
                 #[cfg(test)]
                 cr2::cr2_hit(cr2_key, 5, true).await;
                 let status = response.status();
+                if status == StatusCode::SERVICE_UNAVAILABLE {
+                    return Err(OuterSessionFailure::reconnect(
+                        OuterSessionStage::Readiness,
+                        OuterSessionOperation::None,
+                        Some(status.as_u16()),
+                        "outer-session readiness temporarily unavailable",
+                        Some(connection_generation),
+                    ));
+                }
                 if status != StatusCode::NO_CONTENT {
                     return Err(OuterSessionFailure::terminal(
                         OuterSessionStage::Readiness,

@@ -143,7 +143,7 @@ class NanoHostTransportStorageUnavailable extends Error {}
 function requireNativeResult<Value>(
   result: StorageResult<'nanohost' | 'control-kernel', Value>
 ): Value {
-  if (result.state !== 'ready') throw new NanoHostTransportStorageUnavailable();
+  if (result.state !== 'ready') throw new NanoHostTransportStorageUnavailable('transition');
   return result.value;
 }
 
@@ -177,16 +177,16 @@ export async function admitNativeNanoHostTransportConnection(
       {
         async verify(secret, options) {
           let budgetMs = Math.ceil(remainingTimeMs(admissionDeadline));
-          if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable();
+          if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable('verify:budget');
           await tracker.waitBeforeNativeRead(
             budgetMs,
-            () => new NanoHostTransportStorageUnavailable()
+            () => new NanoHostTransportStorageUnavailable('verify:barrier')
           );
           const request = prepareNanoHostTransportVerification(secret, options);
           if (!request) return null;
           if (storage.dataRoot) {
             budgetMs = Math.ceil(remainingTimeMs(admissionDeadline));
-            if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable();
+            if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable('verify:budget');
             // Also a Host that Core refuses now still runs. Only a withdrawn Token does not count, so that
             // a machine that nobody can switch off cannot hold up the decision about it for ever.
             const tokenId = await findNanoHostTransportTokenOffMain(
@@ -200,26 +200,28 @@ export async function admitNativeNanoHostTransportConnection(
             if (tokenId) calls.record(tokenId);
           }
           budgetMs = Math.ceil(remainingTimeMs(admissionDeadline));
-          if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable();
+          if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable('verify:budget');
           const result = storage.dataRoot
             ? await mutateNanoHostTransportOffMain(storage.dataRoot, request, {
                 ...(input.signal ? { signal: input.signal } : {}),
                 timeoutMs: budgetMs,
               })
             : await owner.transport(request);
-          if (result.kind !== 'record') throw new NanoHostTransportStorageUnavailable();
+          if (result.kind !== 'record')
+            throw new NanoHostTransportStorageUnavailable('verify:result');
           return result.record;
         },
         async readCurrent(tokenId, now) {
           let budgetMs = Math.ceil(remainingTimeMs(admissionDeadline));
-          if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable();
+          if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable('read-current:budget');
           await tracker.waitBeforeNativeRead(
             budgetMs,
-            () => new NanoHostTransportStorageUnavailable()
+            () => new NanoHostTransportStorageUnavailable('read-current:barrier')
           );
-          if (!storage.dataRoot) throw new NanoHostTransportStorageUnavailable();
+          if (!storage.dataRoot)
+            throw new NanoHostTransportStorageUnavailable('read-current:data-root');
           budgetMs = Math.ceil(remainingTimeMs(admissionDeadline));
-          if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable();
+          if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable('read-current:budget');
           const observed = await getNanoHostTransportDeliveryOffMain(storage.dataRoot, tokenId, {
             ...(input.signal ? { signal: input.signal } : {}),
             timeoutMs: budgetMs,
@@ -229,17 +231,19 @@ export async function admitNativeNanoHostTransportConnection(
             : null;
         },
         async allocate(target, connection) {
-          if (!owner.allocateTransportConnection) throw new NanoHostTransportStorageUnavailable();
+          if (!owner.allocateTransportConnection)
+            throw new NanoHostTransportStorageUnavailable('allocate:owner');
           if (barrier && barrier.activeStage(target.targetId) !== null) {
             const waited = await barrier.awaitPublished(
               target.targetId,
               admissionDeadline,
               input.signal
             );
-            if (waited.state !== 'published') throw new NanoHostTransportStorageUnavailable();
+            if (waited.state !== 'published')
+              throw new NanoHostTransportStorageUnavailable(`allocate:barrier:${waited.state}`);
           }
           if (Math.ceil(remainingTimeMs(admissionDeadline)) <= 0) {
-            throw new NanoHostTransportStorageUnavailable();
+            throw new NanoHostTransportStorageUnavailable('allocate:budget');
           }
           const allocationId = randomUUID();
           const occurrenceKey = formatAllocationOccurrenceKey(target.targetId, allocationId);
@@ -375,7 +379,18 @@ export async function admitNativeNanoHostTransportConnection(
         streamClosed: false,
         destroyed: false,
       });
-      return mapTransportAdmissionProjection(error.outcome, projection);
+      const mapped = mapTransportAdmissionProjection(error.outcome, projection);
+      if (mapped.reason === 'storage_unavailable') {
+        try {
+          logRedactedErrorCause('nanohost_transport_admission_storage_unavailable', error, {
+            stage: 'classified-write',
+            outcomeClass: error.outcome.outcomeClass,
+          });
+        } catch {
+          // A cause log cannot replace the fixed result.
+        }
+      }
+      return mapped;
     }
     // The stored record of the Host refuses this connection. Its storage works, so waiting changes nothing.
     if (error instanceof OperationError && error.code === 'runtime_target_refused') {
@@ -383,6 +398,13 @@ export async function admitNativeNanoHostTransportConnection(
       return { ok: false, reason: 'rejected' };
     }
     // A missing read, refused epoch or unknown owner commit cannot admit the physical connection.
+    try {
+      logRedactedErrorCause('nanohost_transport_admission_storage_unavailable', error, {
+        stage: error instanceof NanoHostTransportStorageUnavailable ? error.message : 'admission',
+      });
+    } catch {
+      // A cause log cannot replace the fixed result.
+    }
     return { ok: false, reason: 'storage_unavailable' };
   } finally {
     tracker.releaseOwnAllocToken(0);
@@ -471,7 +493,18 @@ export function registerNanoHostTransportAdmissionRoutes({
   readonly calls: NanoHostCalls;
 }): void {
   app.post('/api/nanohost/transport/session/admit', async (c) => {
-    if (nativeStorage?.state !== 'ready') return unavailableAdmission();
+    if (nativeStorage?.state !== 'ready') {
+      try {
+        logRedactedErrorCause(
+          'nanohost_transport_admission_storage_unavailable',
+          new Error('native_storage_not_ready'),
+          { stage: 'native-storage', storageState: nativeStorage?.state ?? 'missing' }
+        );
+      } catch {
+        // A cause log cannot replace the fixed result.
+      }
+      return unavailableAdmission();
+    }
 
     const secret = readBearerSecret(c);
     if (!secret) {
