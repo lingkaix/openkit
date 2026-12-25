@@ -243,6 +243,23 @@ describe('a new Task', () => {
       body: { code: 'private_artifact' },
     });
     expect(host.turns).toHaveLength(turns);
+    const place = ok(await call('thread.create', { name: 'Open', visibility: 'workspace' })).id;
+    const revise = (threadId: string) =>
+      core.call(
+        'artifact.version-commit',
+        {
+          workspaceId,
+          threadId,
+          artifactId,
+          expectedArtifactVersion: 1,
+          title: 'Report',
+          summary: null,
+          content: { format: 'text', body: 'Second' },
+        },
+        owner.session
+      );
+    expect(await revise(place)).toMatchObject({ status: 409, body: { code: 'private_artifact' } });
+    expect(ok(await call('thread.items', { threadId: place })).items).toEqual([]);
     const { targetRef } = (await targets(source)).find(
       ({ kind }: { kind: string }) => kind === 'running-worker'
     );

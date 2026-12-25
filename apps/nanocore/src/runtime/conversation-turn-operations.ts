@@ -1,7 +1,11 @@
 import type { Item, Thread, Turn, UserMessageItemSchema } from '@openkit/protocol';
 import { deriveEntityId } from '@openkit/protocol';
 import type { z } from 'zod';
-import { artifactReference, requireArtifactVersion } from '../artifact-storage-operations.js';
+import {
+  artifactReference,
+  requireArtifactVersion,
+  requireSharable,
+} from '../artifact-storage-operations.js';
 import { artifactReferenceItemId } from '../lib/artifact-reference-id.js';
 import { QUICK_CHAT_AGENT_ID } from '../quick-chat-agent.js';
 import {
@@ -17,7 +21,6 @@ import {
   StoredCaptureCoverageV1Schema,
   StoredTurnPayloadV1Shape,
 } from '../storage/retained-work-metadata-v1.js';
-import { mayPassOn } from '../storage/storage-caller.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
 import type { DamagedTurn } from '../storage/turn-record.js';
 import {
@@ -255,39 +258,27 @@ function lastWorkerTurn(
   }
 }
 
+/** Addresses the Artifacts of the Workspace in which a person writes, for that person. */
+export const artifactRequestOf = ({
+  owner,
+  caller,
+  workspaceRoot,
+}: ThreadCommandRequest & Pick<ConversationMessageContent, 'workspaceRoot'>) => ({
+  workspaceId: owner.workspaceId,
+  caller,
+  workspaceRoot,
+});
+
 /** Reads the selected versions. One that this person may not see is reported as missing. */
 export function selectedArtifacts(
   tx: StorageReadTx,
   input: ThreadCommandRequest & ConversationMessageContent
 ) {
-  const request = {
-    workspaceId: input.owner.workspaceId,
-    caller: input.caller,
-    workspaceRoot: input.workspaceRoot,
-  };
+  const request = artifactRequestOf(input);
   return (input.artifacts ?? []).map(
     ({ artifactId, artifactVersion }) =>
       requireArtifactVersion(tx, request, artifactId, artifactVersion).artifact
   );
-}
-
-/**
- * Refuses an Artifact that more people could read after it went to this Thread (`A-POL-53`). Only its
- * own person reads a private conversation, so everything that they can select may go there.
- */
-export function requireSharable(
-  tx: StorageReadTx,
-  { owner, caller }: ThreadCommandRequest,
-  artifacts: ReturnType<typeof selectedArtifacts>,
-  receiver: Thread
-): void {
-  if (receiver.visibility === 'private') return;
-  for (const { origin } of artifacts) {
-    if (origin.kind !== 'turn-output') continue;
-    const source = readThreadRow(tx, owner, origin.threadId)?.thread;
-    if (!source || !mayPassOn(source, receiver, caller))
-      refuse('private_artifact', 'artifact-thread');
-  }
 }
 
 /** What names a message that a person sent without words: the first thing that it carries. */
@@ -413,7 +404,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
       const turnId = conversationTurnId(input);
       const artifacts = selectedArtifacts(ctx.tx, input);
       const row = conversationThread(ctx.tx, input);
-      requireSharable(ctx.tx, input, artifacts, row.thread);
+      requireSharable(ctx.tx, artifactRequestOf(input), artifacts, row.thread);
       createTurn(writer, row, {
         turn: {
           id: turnId,

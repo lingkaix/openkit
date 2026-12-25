@@ -54,6 +54,7 @@ import type { LifecycleEffect } from './storage/lifecycle-commit-p03.js';
 import {
   assertActorIsCaller,
   authorizeWorkspaceCaller,
+  mayPassOn,
   mayReadThreadRecord,
   parseStorageCaller,
   type StorageCaller,
@@ -214,11 +215,43 @@ export function requireArtifactVersion(
   return record ?? refuseArtifact('not_found', 'artifact');
 }
 
+/**
+ * Refuses an Artifact that more people could read after it went to this Thread (`A-POL-53`). Only its
+ * own person reads a private conversation, so everything that they can select may go there.
+ */
+export function requireSharable(
+  tx: StorageReadTx,
+  request: Pick<ArtifactRequest, 'workspaceId' | 'caller'>,
+  artifacts: readonly Artifact[],
+  receiver: ThreadRow['thread']
+): void {
+  if (receiver.visibility === 'private') return;
+  for (const { origin } of artifacts) {
+    if (origin.kind !== 'turn-output') continue;
+    const source = readThreadRow(tx, ownerOf(request), origin.threadId)?.thread;
+    if (!source || !mayPassOn(source, receiver, request.caller))
+      refuseArtifact('private_artifact', 'artifact-thread');
+  }
+}
+
 function requireThread(tx: StorageReadTx, input: Presentation): ThreadRow {
   const row = readThreadRow(tx, ownerOf(input), input.threadId);
   return row && mayReadThreadRecord(row.thread, input.caller)
     ? row
     : refuseArtifact('not_found', 'thread');
+}
+
+/** The Thread in which a person presents an Artifact. A private one takes it from its own person only. */
+function requireReceiver(tx: StorageReadTx, input: Presentation): ThreadRow['thread'] {
+  const { thread } = requireThread(tx, input);
+  const { caller } = input;
+  if (
+    thread.visibility === 'private' &&
+    caller.kind === 'user' &&
+    thread.privateOwnerUserId !== caller.userId
+  )
+    refuseArtifact('not_found', 'thread-owner');
+  return thread;
 }
 
 /** Tells whether an Artifact only carries the evidence of a Workspace Sync Review. */
@@ -684,8 +717,9 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
       },
     },
     handler: (ctx: StorageWriteContext, input: Commit): void => {
-      requireThread(ctx.tx, input);
+      const receiver = requireReceiver(ctx.tx, input);
       const current = requireArtifactVersion(ctx.tx, input, input.artifactId).artifact;
+      requireSharable(ctx.tx, input, [current], receiver);
       if (current.version !== input.expectedArtifactVersion)
         refuseArtifact('conflict', 'artifact-version');
       const { content } = input;
@@ -772,6 +806,7 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
       },
     },
     handler: (ctx: StorageWriteContext, input: Introduce): void => {
+      requireReceiver(ctx.tx, input);
       const { artifact } = requireArtifactVersion(ctx.tx, input, input.artifactId);
       if (artifact.origin.kind !== 'imported') refuseArtifact('stale', 'artifact-origin');
       if (artifact.version !== input.expectedArtifactVersion)

@@ -120,4 +120,41 @@ describe('the private material of a person', () => {
     expectNothingPrivate(received(start));
     expectNothingPrivate(await seen());
   });
+
+  it('has the same readers wherever its Artifact is shown', async () => {
+    // A-POL-52, A-POL-53
+    const { administrator } = team;
+    const mine = (operation: string, input: object) =>
+      core.call(operation, input as Readonly<Record<string, unknown>>, administrator.session);
+    const { items: workspaces } = ok(await mine('workspace.list', {}));
+    const workspaceId = workspaces.find(
+      ({ ownerUserId }: { ownerUserId: string }) => ownerUserId === administrator.userId
+    ).workspace.id;
+    // The administration conversation is private, and the change that it prepared is an Artifact there.
+    const [{ id: artifactId, version }] = ok(await mine('artifact.list', { workspaceId })).items;
+    const thread = async (visibility: string) =>
+      ok(await mine('thread.create', { workspaceId, name: 'Place', visibility })).id;
+    const commit = (threadId: string) =>
+      mine('artifact.version-commit', {
+        workspaceId,
+        threadId,
+        artifactId,
+        expectedArtifactVersion: version,
+        title: `Plan ${NAME}`,
+        summary: WORDS,
+        content: { format: 'text', body: MEMORY },
+      });
+
+    const shared = await thread('workspace');
+    expect(await commit(shared)).toMatchObject({
+      status: 409,
+      body: { code: 'private_artifact' },
+    });
+    expect(ok(await mine('thread.items', { workspaceId, threadId: shared })).items).toEqual([]);
+    const versions = ok(await mine('artifact.version-list', { workspaceId, artifactId })).items;
+    expect(versions).toHaveLength(version);
+
+    // Only that person reads this Thread, so the version may stand there.
+    expect((await commit(await thread('private'))).status).toBe(201);
+  });
 });

@@ -1,5 +1,6 @@
 import type { Item, Thread } from '@openkit/protocol';
 import { deriveEntityId } from '@openkit/protocol';
+import { requireSharable } from '../artifact-storage-operations.js';
 import {
   defineOwnerStorageOperations,
   type ReceiptDescriptor,
@@ -10,13 +11,13 @@ import {
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
 import {
+  artifactRequestOf,
   type ConversationMessageContent,
   messageSemantics,
   messageTitle,
   parseMessageContent,
   personMessage,
   publishMessageFiles,
-  requireSharable,
   selectedArtifacts,
   selectionItemIds,
   selectionItems,
@@ -195,7 +196,7 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
       const artifacts = selectedArtifacts(tx, input);
       requireSharable(
         tx,
-        input,
+        artifactRequestOf(input),
         artifacts,
         originTurnId
           ? taskThread(owner, undefined, written.thread.id, threadId, now)

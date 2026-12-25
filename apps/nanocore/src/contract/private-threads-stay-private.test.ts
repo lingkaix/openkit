@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { createHash } from 'node:crypto';
 import { OPERATION_REGISTRY } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -144,6 +145,48 @@ describe('a private Thread in a shared Workspace', () => {
       ok(await core.call('thread.read', { workspaceId, threadId }, owner.session))
     ).toMatchObject({ name: NAME, status: 'active' });
     expect(provider.requests).toHaveLength(requests);
+  });
+
+  it('takes an Artifact only from its own person', async () => {
+    // A-POL-52, A-POL-74: an administrator reads the Thread, and presents nothing there.
+    const { workspaceId, administrator, owner } = team;
+    const { threadId } = privateThread;
+    const bytes = Buffer.from('Notes');
+    const { artifactId } = ok(
+      await core.call(
+        'artifact.import-inline',
+        {
+          workspaceId,
+          title: 'Notes',
+          mediaType: 'text/plain',
+          byteLength: bytes.byteLength,
+          contentDigest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+          contentBase64: bytes.toString('base64'),
+        },
+        owner.session
+      )
+    );
+    const present = [
+      ['artifact.introduce', {}],
+      [
+        'artifact.version-commit',
+        { title: 'Notes', summary: null, content: { format: 'text', body: 'More notes' } },
+      ],
+    ] as const;
+    const call = (index: 0 | 1, caller: Caller) => {
+      const [operation, input] = present[index];
+      const fixed = { workspaceId, threadId, artifactId, expectedArtifactVersion: 1 };
+      return core.call(operation, { ...fixed, ...input }, caller);
+    };
+    const items = async () =>
+      ok(await core.call('thread.items', { workspaceId, threadId }, owner.session)).items;
+    const before = await items();
+    for (const index of [0, 1] as const)
+      expect.soft((await call(index, administrator.session)).status).toBe(404);
+    expect(await items()).toEqual(before);
+    for (const index of [0, 1] as const)
+      expect((await call(index, owner.session)).status).toBe(201);
+    expect(await items()).toHaveLength(before.length + 2);
   });
 
   it('is readable for a current administrator, who does not become a member', async () => {
