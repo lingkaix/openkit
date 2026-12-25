@@ -1387,9 +1387,7 @@ export function compilePolicyGraph(
     if (notAfter !== undefined && Date.parse(notAfter) <= primary!.serverPolicy!.now) continue;
     if (
       !statement.scope.subjects.some(
-        (selector) =>
-          (selector.kind === 'human' && selector.id === primary!.facts.userId) ||
-          canonicalIdentifierName(selector) === canonicalIdentifierName(principal)
+        (selector) => selector.kind === 'human' && selector.id === primary!.facts.userId
       )
     )
       continue;

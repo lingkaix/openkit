@@ -1,5 +1,7 @@
 import {
+  compiledServerPolicyFromRuntimeConfig,
   type PolicyAdmissionSnapshot,
+  type PolicySnapshotOwner,
   readAdmittedPolicyRevisionsOffMain,
   runWithAdmittedPolicySnapshot,
 } from '../policy/admitted-document.js';
@@ -26,9 +28,7 @@ export type WorkspaceMembershipQuerySelector = WorkspaceMembershipSelection & {
     | { readonly mode: 'all' }
   );
 
-interface DataRootOwner {
-  readonly dataRoot: string;
-}
+type DataRootOwner = PolicySnapshotOwner;
 
 /** Builds the serializable presented-credential actor input for off-Main authority reads. */
 export function authorityActorFromActor(actor: Actor): WorkspaceAuthorityActorInput {
@@ -135,9 +135,10 @@ export async function withWorkerWorkspaceMembership<T>(
     coreDb.dataRoot,
     workspaceId,
     async () => {
+      const compiledPolicy = compiledServerPolicyFromRuntimeConfig(coreDb.runtimeConfig);
       const [result, loadedPolicy] = await Promise.all([
         fetchWorkerWorkspaceAuthority(coreDb, selector),
-        readAdmittedPolicyRevisionsOffMain(coreDb.dataRoot).catch(() => undefined),
+        readAdmittedPolicyRevisionsOffMain(coreDb.dataRoot, compiledPolicy).catch(() => undefined),
       ]);
       generation = result.snapshots[0]?.generation ?? null;
       policySnapshot = loadedPolicy;

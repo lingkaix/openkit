@@ -55,7 +55,7 @@ export type AutomationSelectionOutcome =
   | {
       readonly kind: 'refused';
       readonly reason: 'selection_unavailable' | 'authority_denied';
-      readonly policyRevision?: string | undefined;
+      readonly policyDenied?: boolean | undefined;
     };
 
 /** Dependencies for off-Main Automation admission, scanning, and external-poll deduplication. */
@@ -374,8 +374,8 @@ async function publishOccurrenceSerialized(
       try {
         const settled = await schedules.recordRefusal(
           occurrence,
-          selection.reason === 'authority_denied' && selection.policyRevision
-            ? { check: 'policy_denied', policyRevision: selection.policyRevision }
+          selection.reason === 'authority_denied' && selection.policyDenied
+            ? { check: 'policy_denied' }
             : { check: 'pre_enqueue' }
         );
         return { status: 'refused', occurrence: settled };

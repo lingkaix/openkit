@@ -953,8 +953,10 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
     kind: 'read',
     op: 'identity.usable-deployment-admins',
     families: ['core'],
-    validateInput: (payload: unknown): { readonly now?: string | undefined } =>
-      z.object({ now: z.string().optional() }).strict().parse(payload),
+    validateInput: (
+      payload: unknown
+    ): { readonly serverMode: boolean; readonly now?: string | undefined } =>
+      z.object({ serverMode: z.boolean(), now: z.string().optional() }).strict().parse(payload),
     bindSubject: () => 'core',
     authorize: () => ({ allowed: true as const, grant: undefined }),
     validateOutput: (value: unknown) =>
@@ -962,26 +964,44 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
         .array(
           z.object({
             userId: UserIdSchema,
-            personalWorkspaceId: z.string().nullable(),
+            personalWorkspaceId: WorkspaceIdSchema,
           })
         )
         .parse(value),
     handler: (
       ctx: StorageReadContext,
-      payload: { readonly now?: string | undefined }
-    ): { readonly userId: string; readonly personalWorkspaceId: string | null }[] => {
+      payload: { readonly serverMode: boolean; readonly now?: string | undefined }
+    ): { readonly userId: string; readonly personalWorkspaceId: string }[] => {
       const now = payload.now ? new Date(payload.now) : new Date();
+      // Local users can act only in local mode; an administrator without an active personal Workspace has no administration home.
+      const sql = payload.serverMode
+        ? `SELECT u.id, u.kind, u.personal_workspace_id AS personalWorkspaceId
+           FROM users u
+           JOIN workspace_registry w ON w.workspace_id = u.personal_workspace_id
+           WHERE u.status = 'active'
+             AND u.kind = 'human'
+             AND w.status = 'active'
+             AND w.lifecycle_state = 'active'
+             AND w.owner_user_id = u.id
+           ORDER BY u.id ASC`
+        : `SELECT u.id, u.kind, u.personal_workspace_id AS personalWorkspaceId
+           FROM users u
+           JOIN workspace_registry w ON w.workspace_id = u.personal_workspace_id
+           WHERE u.status = 'active'
+             AND u.kind IN ('local', 'human')
+             AND w.status = 'active'
+             AND w.lifecycle_state = 'active'
+             AND w.owner_user_id = u.id
+           ORDER BY u.id ASC`;
       const rows = ctx.tx.all<{
         id: string;
         kind: string;
-        personalWorkspaceId: string | null;
-      }>(
-        "SELECT id, kind, personal_workspace_id AS personalWorkspaceId FROM users WHERE status = 'active' AND kind IN ('local', 'human') ORDER BY id ASC"
-      );
+        personalWorkspaceId: string;
+      }>(sql);
       return rows
         .filter(
           (row) =>
-            row.kind === 'local' ||
+            (!payload.serverMode && row.kind === 'local') ||
             resolveSessionDeploymentAdminTokenIdInTx(ctx.tx, row.id, now) !== null
         )
         .map((row) => ({ userId: row.id, personalWorkspaceId: row.personalWorkspaceId }));
@@ -1652,12 +1672,15 @@ export async function readBootstrapAuthorityOffMain(
 
 export async function listUsableDeploymentAdminsOffMain(
   dataRoot: string,
-  now?: Date
-): Promise<readonly { readonly userId: string; readonly personalWorkspaceId: string | null }[]> {
+  options: { readonly serverMode: boolean; readonly now?: Date | undefined }
+): Promise<readonly { readonly userId: string; readonly personalWorkspaceId: string }[]> {
   return getCoreStorageClient(dataRoot).read(
     coreStorageTarget(dataRoot),
     identityStorageOps.usableDeploymentAdminsRead,
-    now ? { now: now.toISOString() } : {}
+    {
+      serverMode: options.serverMode,
+      ...(options.now ? { now: options.now.toISOString() } : {}),
+    }
   );
 }
 

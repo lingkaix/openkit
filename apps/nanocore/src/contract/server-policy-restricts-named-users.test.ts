@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
@@ -272,8 +273,11 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     expect(await ownerAgent.tools()).toContain('task_start');
   });
 
-  it('refuses locking out the only administrator, and binds a restricted administrator when another usable administrator remains', async () => {
+  it('refuses locking out the only administrator on both Tool proposal and configuration-apply, and binds a restricted administrator when another usable administrator remains', async () => {
     // A-POL-39, A-POL-75
+    const expectedLockoutText =
+      'With this change, no active administrator could change the Policy any more. Leave at least one active administrator the right to change it.';
+
     const core = await openDeployment();
     const { workspaceId, administrator, owner } = seed.team;
     const threadId = ok(
@@ -284,7 +288,8 @@ describe('Server Policy restricts named Users across credentials and contexts', 
       )
     ).id as string;
 
-    // Taking turn.run from the sole usable administrator would close the way back: must be refused clearly.
+    // Taking turn.run from the sole usable human administrator must fail with policy_no_administrator_left
+    // and the exact public refusal text on the Tool proposal path.
     const lockout = serverUserProhibition(
       'lockout-only-admin',
       administrator.userId,
@@ -296,9 +301,41 @@ describe('Server Policy restricts named Users across credentials and contexts', 
         ...document,
         statements: [...document.statements, lockout],
       }))
-    ).rejects.toThrow(/leave no usable administrator able to change Policy/);
+    ).rejects.toThrow(
+      new RegExp(
+        `"code":"policy_no_administrator_left".*${expectedLockoutText.replaceAll('.', '\\.')}`
+      )
+    );
 
-    // Once a second usable administrator exists, restricting the first administrator is accepted and binds them.
+    // Prepare a valid candidate while a second administrator exists, then revoke the second admin's
+    // token before configuration-apply: configuration-apply must return 409 policy_no_administrator_left
+    // with the exact same public refusal text.
+    const temporaryAdminToken = await issueToken(core, administrator, owner, {
+      scope: 'server-admin',
+    });
+    const staleProposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, lockout],
+    }));
+    ok(
+      await core.call(
+        'credential.revoke',
+        { kind: 'access-token', id: temporaryAdminToken.tokenId },
+        administrator.session
+      )
+    );
+    const applyRefused = await core.call(
+      'administration.configuration-apply',
+      staleProposal,
+      administrator.session
+    );
+    expect(applyRefused.status, applyRefused.raw).toBe(409);
+    expect(applyRefused.body).toMatchObject({
+      code: 'policy_no_administrator_left',
+      message: expectedLockoutText,
+    });
+
+    // Once a second usable administrator remains, restricting the first administrator is accepted and binds them.
     await issueToken(core, administrator, owner, { scope: 'server-admin' });
     const secondAdmin = await openSession(core, 'owner', 'sign-in');
     const proposal = await proposePolicy(core, provider, administrator, (document) => ({
@@ -316,7 +353,6 @@ describe('Server Policy restricts named Users across credentials and contexts', 
             workspaceId,
             threadId,
             input: 'Restricted admin cannot launch.',
-            requestId: randomUUID(),
           },
           administrator.session
         )
@@ -589,5 +625,171 @@ describe('Server Policy restricts named Users across credentials and contexts', 
       );
       expect(restoredMcp.refused, restoredMcp.texts[0]).toBe(false);
     }
+  });
+
+  it('keeps the full public Policy-change path working when the only administrator is restricted from every product operation outside the lockout set', async () => {
+    // A-POL-39, A-POL-75, A-POL-83
+    const core = await openDeployment();
+    const { workspaceId, administrator, owner, member } = seed.team;
+    const threadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Lockout Completeness', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+
+    const policyAdminRights = new Set([
+      'workspace.configure',
+      'turn.run',
+      'workspace.read',
+      'thread.read',
+      'artifact.read',
+    ]);
+    const allOtherOperations = Object.keys(PRODUCT_OPERATION_ACCESS_RIGHTS).filter(
+      (operation) => !policyAdminRights.has(operation)
+    );
+    expect(allOtherOperations).toEqual(
+      expect.arrayContaining(['llm.gateway.use', 'api.call', 'workspace.write', 'artifact.write'])
+    );
+
+    const restrictAdmin = serverUserProhibition(
+      'restrict-only-admin-everything-else',
+      administrator.userId,
+      administrator.userId,
+      allOtherOperations
+    );
+    const applyAdminRestriction = await proposePolicy(
+      core,
+      provider,
+      administrator,
+      (document) => ({
+        ...document,
+        statements: [...document.statements, restrictAdmin],
+      })
+    );
+    ok(
+      await core.call(
+        'administration.configuration-apply',
+        applyAdminRestriction,
+        administrator.session
+      )
+    );
+
+    // Confirm restricted operations (including api.call and workspace.write) are actually blocked.
+    expect(
+      (await core.call('workspace.create', { name: 'Blocked For Admin' }, administrator.session))
+        .status
+    ).toBe(403);
+    expect(
+      (
+        await core.call(
+          'memory.ask',
+          { workspaceId, question: 'Blocked api.call for admin.' },
+          administrator.session
+        )
+      ).status
+    ).toBe(403);
+
+    // The restricted sole administrator can still run the full public Policy-change path:
+    // administration.conversation-submit -> thread.read + artifact.read -> configuration-apply,
+    // both adding and withdrawing a statement on another person.
+    const restrictMember = serverUserProhibition(
+      'restrict-member-turn-run-while-admin-narrowed',
+      administrator.userId,
+      member.userId,
+      ['turn.run']
+    );
+    const addMemberProposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, restrictMember],
+    }));
+    const candidate = addMemberProposal.candidate as { artifactId: string };
+    const { items: workspaces } = ok(
+      await core.call('workspace.list', {}, administrator.session)
+    ) as { items: { workspace: { id: string; kind?: string }; ownerUserId: string }[] };
+    const personalWs = workspaces.find((item) => item.ownerUserId === administrator.userId)!
+      .workspace.id;
+    const { items: adminThreads } = ok(
+      await core.call('thread.list', { workspaceId: personalWs }, administrator.session)
+    ) as { items: { id: string; entryPath?: string }[] };
+    const adminThread = adminThreads.find((t) => t.entryPath === 'administration')!;
+    ok(
+      await core.call(
+        'thread.read',
+        { workspaceId: personalWs, threadId: adminThread.id },
+        administrator.session
+      )
+    );
+    ok(
+      await core.call(
+        'artifact.read',
+        { workspaceId: personalWs, artifactId: candidate.artifactId },
+        administrator.session
+      )
+    );
+    ok(
+      await core.call(
+        'administration.configuration-apply',
+        addMemberProposal,
+        administrator.session
+      )
+    );
+
+    expect(
+      (
+        await core.call(
+          'task.start',
+          {
+            workspaceId,
+            threadId,
+            input: 'Blocked by restricted admin policy.',
+          },
+          member.session
+        )
+      ).status
+    ).toBe(403);
+
+    // Withdraw the statement on member through the full public way.
+    const withdrawMemberProposal = await proposePolicy(
+      core,
+      provider,
+      administrator,
+      (document) => ({
+        ...document,
+        statements: document.statements.filter(
+          (entry: { id: string }) => entry.id !== restrictMember.id
+        ),
+      })
+    );
+    ok(
+      await core.call(
+        'administration.configuration-apply',
+        withdrawMemberProposal,
+        administrator.session
+      )
+    );
+    ok(
+      await core.call(
+        'task.start',
+        {
+          workspaceId,
+          threadId,
+          input: 'Allowed again after withdrawal.',
+        },
+        member.session
+      )
+    );
+
+    // Attempting to withdraw one's own restriction reaches preparePolicyConfiguration and hits A-POL-83
+    // (no self-widening), proving administration itself stayed open.
+    await expect(
+      proposePolicy(core, provider, administrator, (document) => ({
+        ...document,
+        statements: document.statements.filter(
+          (entry: { id: string }) => entry.id !== restrictAdmin.id
+        ),
+      }))
+    ).rejects.toThrow(/Policy authors cannot widen their own authority\./);
   });
 });

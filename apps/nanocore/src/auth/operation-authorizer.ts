@@ -21,7 +21,6 @@ import {
 import {
   credentialLimits,
   credentialPresets,
-  isServerUserProhibitionStatement,
   type PublicOperationAccess,
 } from '../policy/default-policy.js';
 import { evaluatePolicyKernel, type ProductPolicyInput } from '../policy/workspace-access.js';
@@ -143,7 +142,7 @@ function currentServerPolicy(
 ): ProductPolicyInput['serverPolicy'] | undefined {
   if (ignoreServerRestrictions) return undefined;
   const document = readAdmittedServerPolicy(owner);
-  if (!document || !document.statements.some(isServerUserProhibitionStatement)) return undefined;
+  if (!document) return undefined;
   return { document, now: now.getTime() };
 }
 

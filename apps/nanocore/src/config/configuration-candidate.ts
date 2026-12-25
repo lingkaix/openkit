@@ -19,6 +19,7 @@ import type { Actor } from '../auth/identity.js';
 import { preparePolicyConfiguration } from '../policy/configuration.js';
 import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { parseJsoncObject } from './jsonc.js';
+import type { CoreMode } from './mode.js';
 import type { RuntimeConfigSnapshot } from './runtime-config.js';
 import {
   type AsyncRuntimeConfigFileService,
@@ -47,6 +48,7 @@ export type CatalogFamily = 'provider' | 'gateway' | 'policy';
  */
 export interface ConfigurationCandidateOwner extends WorkerGitReadRepairOwner {
   readonly actor: Actor;
+  readonly mode?: CoreMode | undefined;
   readonly files: CandidateFileService;
   readonly runtimeConfig: () => RuntimeConfigSnapshot;
 }
@@ -229,6 +231,7 @@ export async function prepareConfigurationCandidate(
     return await preparePolicyConfiguration({
       request,
       actor: owner.actor,
+      ...(owner.mode ? { mode: owner.mode } : {}),
       coreDb: { dataRoot: owner.dataRoot },
       files,
       loadedPolicy: owner.runtimeConfig().openKitConfig.policy?.mediation,

@@ -1,5 +1,5 @@
 import { isSealedTurnTerminal } from '@openkit/protocol';
-import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { computeReadiness, isAgentLaunchable } from '../agents/readiness.js';
 import { selectAgent } from '../agents/selector.js';
@@ -27,7 +27,6 @@ import { AutomationStore } from '../lib/automation-store.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { readAdmittedServerPolicy } from '../policy/admitted-document.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   selectorForSchedulerAdmission,
@@ -777,7 +776,7 @@ export function createExecutionModule(
       return { kind: 'refused', reason: 'authority_denied' };
     }
     try {
-      const outcome = await withWorkerWorkspaceMembership(
+      const allowed = await withWorkerWorkspaceMembership(
         services.admission,
         {
           mode: 'workspace',
@@ -785,38 +784,24 @@ export function createExecutionModule(
           memberUserIds: [responsibleUserId],
           extraUserIds: [responsibleUserId],
         },
-        () => {
-          const allowed =
-            currentWorkspaceAuthority(
-              services.admission,
-              occurrence.workspaceId,
-              { kind: 'user', id: responsibleUserId },
-              'turn.run',
-              true
-            ) !== null &&
-            currentWorkspaceAuthority(
-              services.admission,
-              occurrence.workspaceId,
-              { kind: 'user', id: responsibleUserId },
-              'runtime.launch',
-              true
-            ) !== null;
-          if (allowed) return { allowed: true as const };
-          const serverPolicy = readAdmittedServerPolicy(services.admission);
-          return {
-            allowed: false as const,
-            policyRevision: serverPolicy?.statements.some((s) => s.state !== 'inactive')
-              ? policyDigest(serverPolicy)
-              : undefined,
-          };
-        }
+        () =>
+          currentWorkspaceAuthority(
+            services.admission,
+            occurrence.workspaceId,
+            { kind: 'user', id: responsibleUserId },
+            'turn.run',
+            true
+          ) !== null &&
+          currentWorkspaceAuthority(
+            services.admission,
+            occurrence.workspaceId,
+            { kind: 'user', id: responsibleUserId },
+            'runtime.launch',
+            true
+          ) !== null
       );
-      if (!outcome.allowed) {
-        return {
-          kind: 'refused',
-          reason: 'authority_denied',
-          ...(outcome.policyRevision ? { policyRevision: outcome.policyRevision } : {}),
-        };
+      if (!allowed) {
+        return { kind: 'refused', reason: 'authority_denied', policyDenied: true };
       }
     } catch {
       return { kind: 'refused', reason: 'authority_denied' };

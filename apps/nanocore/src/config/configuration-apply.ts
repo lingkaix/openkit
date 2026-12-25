@@ -78,7 +78,10 @@ async function readStreamUtf8(
   return Buffer.concat(chunks).toString('utf8');
 }
 
-type ApplyServices = Pick<CoreServices, 'admission' | 'dataRoot' | 'invoke' | 'runtimeConfig'>;
+type ApplyServices = Pick<
+  CoreServices,
+  'admission' | 'dataRoot' | 'invoke' | 'mode' | 'runtimeConfig'
+>;
 
 /** On whose authority a candidate is applied, and what stops it before its effect. */
 export interface ConfigurationApplier {
@@ -250,7 +253,7 @@ async function applyCandidate(
 
   try {
     return await withWorkerWorkspaceMembership(
-      { dataRoot },
+      admission,
       { ...workspaceAuthority(admission, actor), mode: 'all' },
       async () => {
         requireAdmin();
@@ -321,6 +324,7 @@ async function applyCandidate(
         const candidateOwner = {
           dataRoot,
           actor,
+          mode: services.mode,
           files,
           runtimeConfig: () => runtimeConfig.current(),
           readTurn: (turn: { workspaceId: string; threadId: string; turnId: string }) =>
@@ -505,7 +509,7 @@ async function applyCandidate(
           ...(policyWriteOutcome ? { policyWriteOutcome } : {}),
         });
 
-        await withAdmittedPolicySnapshot(dataRoot, () => requireHome(threadId, turnId));
+        await withAdmittedPolicySnapshot(admission, () => requireHome(threadId, turnId));
         return result;
       }
     );

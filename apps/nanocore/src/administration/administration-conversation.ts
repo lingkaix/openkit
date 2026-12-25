@@ -135,6 +135,7 @@ export function createAdministrationConversation(
       configurationTools: createAdministrationConfigurationTools({
         dataRoot,
         actor,
+        mode: services.mode,
         snapshot: runtimeConfig.current(),
         runtimeConfig: () => runtimeConfig.current(),
         files: new RuntimeConfigFileService({

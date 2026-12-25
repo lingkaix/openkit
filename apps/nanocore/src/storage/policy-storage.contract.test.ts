@@ -21,6 +21,7 @@ import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { recordUserAuditEvent } from '../audit-events.js';
+import { listUsableDeploymentAdminsOffMain } from '../auth/identity-storage.js';
 import {
   authorizedWorkspaceSet,
   authorizeWorkspace,
@@ -31,6 +32,10 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { loadBootPolicyKernel } from '../bootstrap/policy.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  readAdmittedServerPolicy,
+  runWithAdmittedPolicySnapshot,
+} from '../policy/admitted-document.js';
 import { preparePolicyConfiguration } from '../policy/configuration.js';
 import { PolicyInterception } from '../policy/interception.js';
 import {
@@ -589,7 +594,52 @@ describe('Policy Tier 1 storage contracts', () => {
           policyOperation: 'workspace.read',
         })
       ).toThrow(OperationError);
+
+      // Missing Server Policy in the loaded snapshot must fail closed with typed 503, never null/allow.
+      runWithAdmittedPolicySnapshot({ dataRoot, admittedRevisions: new Set(), writes: 0 }, () => {
+        expect(() => readAdmittedServerPolicy(ownerOnly)).toThrow(
+          expect.objectContaining({ code: 'policy_admission_unavailable', status: 503 })
+        );
+        expect(() =>
+          evaluateProductAuthorization(
+            ownerOnly,
+            localActor,
+            { kind: 'server' },
+            'workspace.configure',
+            true
+          )
+        ).toThrow(expect.objectContaining({ code: 'policy_admission_unavailable', status: 503 }));
+      });
     });
+
+    // Usable administrator counting excludes local users in server mode and excludes admins without an active personal Workspace.
+    const localOnlyUserId = allocateEntityId('usr');
+    const localPersonalWsId = allocateEntityId('ws');
+    const localNowMs = Date.now();
+    const localNowIso = new Date(localNowMs).toISOString();
+    coreDb.sqlite
+      .prepare(
+        `INSERT INTO users (
+          id, display_name, email, email_verified, image, created_at, updated_at, kind, status
+        ) VALUES (?, 'Local', 'local@example.test', 1, NULL, ?, ?, 'local', 'active')`
+      )
+      .run(localOnlyUserId, localNowMs, localNowMs);
+    expect(await listUsableDeploymentAdminsOffMain(dataRoot, { serverMode: false })).toEqual([]);
+    coreDb.sqlite
+      .prepare(
+        `INSERT INTO workspace_registry (
+          workspace_id, owner_user_id, status, lifecycle_state, active_db_generation,
+          delete_after, revision, created_at, updated_at
+        ) VALUES (?, ?, 'active', 'active', 1, 0, 1, ?, ?)`
+      )
+      .run(localPersonalWsId, localOnlyUserId, localNowIso, localNowIso);
+    coreDb.sqlite
+      .prepare('UPDATE users SET personal_workspace_id = ? WHERE id = ?')
+      .run(localPersonalWsId, localOnlyUserId);
+    expect(await listUsableDeploymentAdminsOffMain(dataRoot, { serverMode: false })).toEqual([
+      { userId: localOnlyUserId, personalWorkspaceId: localPersonalWsId },
+    ]);
+    expect(await listUsableDeploymentAdminsOffMain(dataRoot, { serverMode: true })).toEqual([]);
 
     // Mode 'all' decides authorizedWorkspaceSet without a lifecycle port and excludes deleteAfter/restoring/deleted Workspaces.
     const restoringWsId = allocateEntityId('ws');

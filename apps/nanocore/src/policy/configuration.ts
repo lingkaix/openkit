@@ -23,6 +23,7 @@ import {
 } from '../auth/operation-authorizer.js';
 import { readMcpToolSchemaSnapshotOffMain } from '../capability/gateway-storage.js';
 import { parseJsoncObject } from '../config/jsonc.js';
+import type { CoreMode } from '../config/mode.js';
 import {
   type AsyncRuntimeConfigFileService,
   type RuntimeConfigFileService,
@@ -121,6 +122,7 @@ function preservesRestriction(
 export async function preparePolicyConfiguration(input: {
   readonly request: Extract<ProposeAdministrationConfigurationRequest, { targetFamily: 'policy' }>;
   readonly actor: Actor;
+  readonly mode?: CoreMode | undefined;
   readonly coreDb: AuthorityDataRoot;
   readonly files: {
     readonly readFile: (
@@ -529,11 +531,15 @@ export async function preparePolicyConfiguration(input: {
   const hasServerProhibition = prepared.document.statements.some(isServerUserProhibitionStatement);
   if (hasServerProhibition) {
     const nowMs = Date.now();
-    const usableAdmins = await listUsableDeploymentAdminsOffMain(input.coreDb.dataRoot);
+    const serverMode =
+      (input.mode ?? (input.actor.kind === 'local' ? 'local' : 'server')) === 'server';
+    const usableAdmins = await listUsableDeploymentAdminsOffMain(input.coreDb.dataRoot, {
+      serverMode,
+    });
     const serverPolicy = { document: prepared.document, now: nowMs };
     const canChangePolicy = (admin: {
       readonly userId: string;
-      readonly personalWorkspaceId: string | null;
+      readonly personalWorkspaceId: string;
     }) => {
       const facts = {
         userId: admin.userId,
@@ -548,7 +554,7 @@ export async function preparePolicyConfiguration(input: {
       };
       const personalWorkspace = {
         kind: 'workspace' as const,
-        workspaceId: admin.personalWorkspaceId ?? 'personal-admin-workspace',
+        workspaceId: admin.personalWorkspaceId,
         active: true,
         membership: 'owner' as const,
       };
@@ -587,12 +593,19 @@ export async function preparePolicyConfiguration(input: {
           operation: 'thread.read',
           mutating: false,
           serverPolicy,
+        }).effect === 'allow' &&
+        evaluatePolicyKernel({
+          facts,
+          target: personalWorkspace,
+          operation: 'artifact.read',
+          mutating: false,
+          serverPolicy,
         }).effect === 'allow'
       );
     };
     if (!usableAdmins.some(canChangePolicy)) {
       throw new RuntimeConfigFileServiceError(
-        'configuration_request_rejected',
+        'policy_no_administrator_left',
         POLICY_ADMIN_LOCKOUT_REFUSAL,
         409
       );

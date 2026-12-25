@@ -52,7 +52,7 @@ import {
 } from '../llm/logical-models.js';
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { LISTENER_TLS_PLAN_PATH, type NativeTlsReloadCheck } from '../native-listener-tls.js';
-import { registerRuntimeServerPolicyReader } from '../policy/admitted-document.js';
+import { type CompiledServerPolicy, compileServerPolicy } from '../policy/admitted-document.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { type ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
@@ -194,6 +194,8 @@ export interface RuntimeConfigSnapshot {
   sources: RuntimeConfigSource[];
   /** Parsed OpenKit server config. */
   openKitConfig: OpenKitConfig;
+  /** Server Policy parsed and digested once for this immutable config snapshot. */
+  compiledServerPolicy: CompiledServerPolicy;
   /** Runtime provider registry. */
   providerRegistry: ProviderRegistry;
   /** Deployment model extension metadata captured with the Provider registry. */
@@ -653,12 +655,6 @@ export function createRuntimeConfigManager(
       subscriptionAccounts: options.subscriptionAccounts,
       providerCredentialConfigured: options.providerCredentialConfigured,
     });
-  if (options.dataRoot) {
-    registerRuntimeServerPolicyReader(
-      options.dataRoot,
-      () => current.openKitConfig.policy?.mediation
-    );
-  }
   let lastReload: RuntimeConfigReloadSummary | null = null;
   let lastFailedReload: RuntimeConfigReloadSummary | null = null;
   let pendingRestart: RuntimeConfigChange[] = [];
@@ -1702,8 +1698,10 @@ function createRuntimeConfigSnapshot(
   input: RuntimeConfigSnapshotConstructionInput
 ): RuntimeConfigSnapshot {
   const loadedAt = input.loadedAt ?? new Date().toISOString();
+  const compiledServerPolicy = compileServerPolicy(input.openKitConfig.policy?.mediation);
   const snapshot = {
     ...input,
+    compiledServerPolicy,
     loadedAt,
     contentHash: '',
   };

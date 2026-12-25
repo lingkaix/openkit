@@ -74,7 +74,7 @@ export const SELF_PROTECTIVE_OPERATIONS: ReadonlySet<ApiOperationId> = new Set([
 
 /** Public refusal returned when a proposed Policy change would leave no usable administrator able to change Policy. */
 export const POLICY_ADMIN_LOCKOUT_REFUSAL =
-  'This Policy change would leave no usable administrator able to change Policy. Revise the statement so at least one active administrator keeps Policy change access.';
+  'With this change, no active administrator could change the Policy any more. Leave at least one active administrator the right to change it.';
 
 /** Whether one Policy statement is an active Server-anchored human prohibition over canonical Server/User/Workspace containers. */
 export function isServerUserProhibitionStatement(
@@ -243,11 +243,13 @@ const IDENTITY_ENTRY_OPERATIONS = ops(
  * A request for approval is deliberately separate from a response to it.
  */
 const ENTRY_CLASS_RULES: readonly EntryClassRule[] = [
+  // Core delivers an existing Turn grant under the exact Worker package's vault.use authority.
   {
     className: 'delivery',
     operations: ops('vault.binding-deliver'),
     allows: ['human', 'worker'],
   },
+  // The Goal owner distinguishes a Coordinator proposal or grant consumption from a human answer.
   {
     className: 'decision',
     operations: ops('goal.plan.approve', 'goal.completion.accept'),
@@ -285,6 +287,7 @@ const ENTRY_CLASS_RULES: readonly EntryClassRule[] = [
     operations: ops('workspace.archive', 'workspace.delete'),
     allows: ['non-model'],
   },
+  // The invitation owner independently verifies the exact invitee or one-time link for User credentials.
   {
     className: 'invitation',
     operations: ops(

@@ -80,7 +80,7 @@ export function createConfigModule(services: CoreServices): CoreModule {
   ) => {
     return (input: I, context: Parameters<(typeof runtimeOps)['runtime.file-list']>[1]) =>
       withWorkerWorkspaceMembership(
-        { dataRoot },
+        admission,
         { ...workspaceAuthority(admission, publicOperationActor(context)), mode: 'all' },
         () => op(input, context)
       );
