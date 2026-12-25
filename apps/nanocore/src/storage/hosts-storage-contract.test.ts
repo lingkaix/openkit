@@ -1795,7 +1795,7 @@ describe('Hosts shared off-Main storage contract', () => {
       const lostToken = publicationBarrier.beginPublication(
         identityId,
         `ready-silent-commit:${silentCommitGen.connectionGeneration}`,
-        'ready'
+        'ready-committing'
       );
       publicationBarrier.markPublicationLost(lostToken, 'unknown_after_commit');
       const reconnect2 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, allocateInput);
