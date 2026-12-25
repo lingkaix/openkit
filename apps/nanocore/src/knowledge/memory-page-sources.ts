@@ -2,13 +2,14 @@ import { compareCodeUnits } from '@openkit/protocol';
 import { NotebookError } from './notebook-error.js';
 import {
   extractOkfSourceReferences,
+  type OkfDocument,
   parseOkfDocument,
   resolveRegisteredKnowledgeSourceReference,
 } from './okf.js';
 
-/** The registered Sources that these pages cite. @throws NotebookError for any other citation. */
-export function admitMemoryPageSources(
-  files: Readonly<Record<string, string>>,
+/** Checks registered Source citations on already-parsed pages without parsing YAML on Main. */
+export function admitParsedMemoryPageSources(
+  pages: readonly { readonly path: string; readonly document: OkfDocument | null }[],
   sourceDigests: ReadonlyMap<string, string>
 ): {
   readonly registeredSources: Map<string, string | null>;
@@ -16,13 +17,12 @@ export function admitMemoryPageSources(
 } {
   const registeredSources = new Map<string, string | null>();
   const fingerprints = new Set<string>();
-  for (const [path, content] of Object.entries(files)) {
+  for (const { path, document } of pages) {
     if (path.startsWith('@sources/')) continue;
-    const parsed = parseOkfDocument({ path, content });
-    if (!parsed.ok) throw new NotebookError('invalid_request');
-    const references = extractOkfSourceReferences(parsed.document);
+    if (!document) throw new NotebookError('invalid_request');
+    const references = extractOkfSourceReferences(document);
     if (references === null) {
-      if (!parsed.document.reserved || Object.hasOwn(parsed.document.frontmatter, 'sources')) {
+      if (!document.reserved || Object.hasOwn(document.frontmatter, 'sources')) {
         throw new NotebookError('invalid_request');
       }
       continue;
@@ -40,4 +40,21 @@ export function admitMemoryPageSources(
     registeredSources,
     sourceFingerprints: [...fingerprints].sort(compareCodeUnits),
   };
+}
+
+/** The registered Sources that these pages cite. @throws NotebookError for any other citation. */
+export function admitMemoryPageSources(
+  files: Readonly<Record<string, string>>,
+  sourceDigests: ReadonlyMap<string, string>
+): {
+  readonly registeredSources: Map<string, string | null>;
+  readonly sourceFingerprints: readonly string[];
+} {
+  const parsedPages: { readonly path: string; readonly document: OkfDocument | null }[] = [];
+  for (const [path, content] of Object.entries(files)) {
+    if (path.startsWith('@sources/')) continue;
+    const parsed = parseOkfDocument({ path, content });
+    parsedPages.push({ path, document: parsed.ok ? parsed.document : null });
+  }
+  return admitParsedMemoryPageSources(parsedPages, sourceDigests);
 }

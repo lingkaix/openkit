@@ -13,11 +13,7 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { HistoryScope } from '../runtime/work-history.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import {
-  fileWorkerReadText,
-  fileWorkerSyncTree,
-  fileWorkerWriteAtomic,
-} from '../storage/file-worker-client.js';
+import { fileWorkerSyncTree, fileWorkerWriteAtomic } from '../storage/file-worker-client.js';
 import { serverKnowledgeRoot } from '../storage/fs-layout.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import type { MaintenanceEffect } from '../storage-operations/knowledge.js';
@@ -86,14 +82,7 @@ interface LoadedNotebook {
   readonly scopeSchemaText: string;
 }
 
-async function readScopeSchema({ dataRoot, signal }: ServerKnowledgeScope): Promise<string> {
-  const { text } = await fileWorkerReadText(schemaPathOf(dataRoot), { optional: true, signal });
-  if (text === null || !parseScopeKnowledgeSchema(text).ok)
-    throw new NotebookError('recovery_required');
-  return text;
-}
-
-/** Stores the first head: for a new notebook, or for the one that an earlier release has published. */
+/** Stores the first head for a new server notebook. */
 async function start(scope: ServerKnowledgeScope): Promise<ServerKnowledgeHead> {
   const { dataRoot, signal } = scope;
   const { caller, client, options, target } = connect(scope);
@@ -101,18 +90,7 @@ async function start(scope: ServerKnowledgeScope): Promise<ServerKnowledgeHead> 
   const known = await findDefaultKnowledgeBaseIdAsync({ dataRoot, scope: SERVER_SCOPE });
   const existing = new KnowledgeNotebook({ repositoryPath });
   if (!(await existing.isUnfinishedStart())) {
-    if (!known) throw new NotebookError('recovery_required');
-    const publishedEarlier = await existing.publishedRevisionAsync().catch((cause: unknown) => {
-      throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
-    });
-    const scopeSchemaDigest = digestOf(await readScopeSchema(scope));
-    const input = {
-      caller,
-      knowledgeBaseId: known,
-      scopeSchemaDigest,
-      first: { publishedEarlier },
-    };
-    return (await client.write(target, ops.start, input, options)).value;
+    throw new NotebookError('recovery_required');
   }
   const scopeSchemaText = createDefaultScopeKnowledgeSchemaText(new Date().toISOString());
   await fileWorkerWriteAtomic(schemaPathOf(dataRoot), scopeSchemaText, { signal });

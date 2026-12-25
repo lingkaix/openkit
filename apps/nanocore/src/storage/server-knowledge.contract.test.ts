@@ -1,5 +1,4 @@
 // openkit-test-platform: posix
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -312,32 +311,4 @@ it('Server Knowledge: publishes on the authority that the server gave, except pr
   );
   expect(ok(await maintain())).toMatchObject({ outcome: 'review-required' });
   expect(await found('plane')).toEqual(['plane']);
-});
-
-it('Server Knowledge: takes over the notebook of an earlier release, only when its last revision is proved', async () => {
-  // DA-1: that release kept the published revision in the repository, and its evidence in the Audit.
-  await core.stop();
-  const database = new Database(join(team.dataRoot, 'server', 'db', 'core.sqlite'));
-  const { id, head } = database
-    .prepare('SELECT knowledge_base_id AS id, notebook_commit AS head FROM server_knowledge_heads')
-    .get() as { id: string; head: string };
-  const forget = () => {
-    database.exec('DELETE FROM server_knowledge_heads');
-  };
-  forget();
-  const path = join(team.dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  await writeFile(path, JSON.stringify({ ...config, defaultKnowledgeBaseId: id }));
-  const repository = join(team.dataRoot, 'server', 'knowledge', 'notebook.git');
-  const git = (...args: string[]) =>
-    execFileSync('git', ['-C', repository, ...args], { encoding: 'utf8' }).trim();
-  expect(git('rev-parse', 'refs/heads/published')).toBe(head);
-
-  // An older revision has a later one in the evidence.
-  git('update-ref', 'refs/heads/published', `${head}^`);
-  core = await start();
-  expect(await search('plane')).toMatchObject({ body: { code: 'recovery_required' } });
-  git('update-ref', 'refs/heads/published', head);
-  expect(await found('plane')).toEqual(['plane']);
-  database.close();
 });

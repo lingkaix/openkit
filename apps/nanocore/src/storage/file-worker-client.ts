@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { type Transferable, Worker } from 'node:worker_threads';
 import type { AgentEnvironmentPackage, KnowledgeMount } from '@openkit/config-schema';
+import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import type {
   ConfigDeleteInput,
   ConfigDeleteResult,
@@ -682,7 +683,9 @@ export function fileWorkerReadNotebookPages(
     readonly repoPath: string;
     readonly revision: string;
     readonly ownerKind: 'workspace' | 'user' | 'server';
+    readonly ownerScope?: KnowledgeOwnerScope | undefined;
     readonly scopeSchemaText: string;
+    readonly paths?: readonly string[] | undefined;
   },
   signal?: AbortSignal
 ): Promise<FileWorkerStoredNotebook> {
@@ -692,7 +695,9 @@ export function fileWorkerReadNotebookPages(
       repoPath: input.repoPath,
       revision: input.revision,
       ownerKind: input.ownerKind,
+      ...(input.ownerScope ? { ownerScope: input.ownerScope } : {}),
       scopeSchemaText: input.scopeSchemaText,
+      ...(input.paths ? { paths: input.paths } : {}),
     },
     signal
   );
