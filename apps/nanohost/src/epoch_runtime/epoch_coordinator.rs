@@ -2266,7 +2266,7 @@ impl EpochCoordinator {
         stop_deadline: Instant,
         cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
     ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
-        self.stop_selected_incarnation(id, origin, name, false, stop_deadline, cancel)
+        self.stop_selected_incarnation(id, origin, name, stop_deadline, cancel)
     }
 
     /// Projects the original storage tuple for an admitted incarnation before stop (r07, G5).
@@ -2285,7 +2285,6 @@ impl EpochCoordinator {
         id: &str,
         origin: &str,
         name: &str,
-        rejected_create_absent: bool,
         stop_deadline: Instant,
         cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
     ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
@@ -2347,8 +2346,7 @@ impl EpochCoordinator {
             .map_or(stop_deadline, |existing| existing.min(stop_deadline));
         original.stop_deadline = Some(effective_deadline);
         let original = original.clone();
-        let resource_summary =
-            match self.stop_original(&original, name, rejected_create_absent, cancel) {
+        let resource_summary = match self.stop_original(&original, name, cancel) {
                 Ok(summary) => summary,
                 Err(stage) => {
                     eprintln!("nanohost Sandbox stop pending: {stage}");
@@ -2405,7 +2403,6 @@ impl EpochCoordinator {
         &mut self,
         original: &SandboxIncarnation,
         name: &str,
-        _rejected_create_absent: bool,
         cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
     ) -> Result<Option<serde_json::Value>, std::borrow::Cow<'static, str>> {
         let deadline = original
