@@ -790,10 +790,9 @@ export function wireStorageWorker(
           return null;
         });
       } catch (error) {
-        if (innerError) throw innerError.error;
-        if (!nested) {
+        if (!innerError) {
           if (entry.readsNanoHost === 'optional') {
-            return run({ ...baseView, nanohostUnavailable: true });
+            return nested ? nested.value : run({ ...baseView, nanohostUnavailable: true });
           }
           throw error;
         }
