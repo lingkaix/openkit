@@ -18,6 +18,7 @@ import {
   type InternalAgentLoopInput,
   type InternalAgentProviderCall,
   InternalAgentProviderError,
+  providerToolDefinitions,
   raceWithSignal,
 } from './internal-agent-loop.js';
 import { redactInternalAgentText } from './redaction.js';
@@ -237,6 +238,7 @@ export async function prepareInternalAgentContext(
   input: InternalAgentContextInput
 ): Promise<InternalAgentContext> {
   const { history, turn, systemPrompt, tools, model, limits } = input;
+  const providerTools = providerToolDefinitions(tools);
   const startedAt = Date.now();
   const deadline = AbortSignal.timeout(limits.deadlineMs);
   const signal = AbortSignal.any([input.signal, deadline]);
@@ -247,7 +249,7 @@ export async function prepareInternalAgentContext(
     );
   const assertFits = (messages: readonly AgentMessage[]) =>
     assertInternalAgentContextFits(
-      { systemPrompt, messages, tools },
+      { systemPrompt, messages, tools: providerTools },
       input.bounds.context ?? undefined,
       input.bounds.output ?? undefined
     );
@@ -309,7 +311,7 @@ export async function prepareInternalAgentContext(
     version: 1,
     strategy: 'rolling',
     systemPrompt,
-    tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+    tools: providerTools,
     model,
     environmentFacts: input.environmentFacts,
   });
@@ -412,11 +414,7 @@ export async function prepareInternalAgentContext(
       input.callProvider({
         systemPrompt,
         messages: requestFor(end),
-        tools: tools.map(({ name, description, inputSchema }) => ({
-          name,
-          description,
-          inputSchema,
-        })),
+        tools: providerTools,
         model,
         signal,
       }),

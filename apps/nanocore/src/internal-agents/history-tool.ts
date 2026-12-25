@@ -198,7 +198,6 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
       return knowledge;
     };
   }
-  const { $schema: _schema, ...inputSchema } = z.toJSONSchema(input, { io: 'input' });
 
   /**
    * Marks the running Turn when what it is shown came from external content, as its context would.
@@ -356,17 +355,17 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
     name: 'thread.history.read',
     description:
       'Read earlier messages of the conversations in this Workspace that the person may read now. Give query to find messages with these words, or range to read the original Items of the part that a context summary covers, in order. knowledge beside an answer names the pages behind it that were changed or withdrawn since, or says that its sources cannot be checked; ask Knowledge or Memory for what is current. A result with next has more: call again with the same input and cursor set to next.',
-    inputSchema,
     input,
     async execute(value, { signal }) {
       signal.throwIfAborted();
-      const parsed = input.safeParse(value);
-      if (
-        !parsed.success ||
-        (parsed.data.query === undefined) === (parsed.data.range === undefined)
-      )
-        return failed({ code: 'invalid_tool_input' });
-      const { query, cursor, limit = 5 } = parsed.data;
+      const { query, range: askedRange, cursor, limit = 5 } = value as z.output<typeof input>;
+      if (query === undefined && askedRange === undefined)
+        return failed({ code: 'invalid_tool_input', message: 'Set either "query" or "range".' });
+      if (query !== undefined && askedRange !== undefined)
+        return failed({
+          code: 'invalid_tool_input',
+          message: 'Set only one of "query" or "range".',
+        });
       const searchFrom = cursor === undefined ? { after: 0 } : decodeCursor(cursor, ['after']);
       const rangeFrom =
         cursor === undefined ? { index: 0, offset: 0 } : decodeCursor(cursor, ['index', 'offset']);
@@ -380,7 +379,7 @@ export function createHistoryReader(scope: HistoryToolScope): HistoryReader {
           (history) =>
             query !== undefined
               ? search(history, query, searchFrom!.after, limit)
-              : range(history, parsed.data.range!, rangeFrom!, limit),
+              : range(history, askedRange!, rangeFrom!, limit),
           signal
         );
       } catch (error) {

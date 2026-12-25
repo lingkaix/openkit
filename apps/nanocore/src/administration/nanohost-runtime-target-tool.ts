@@ -1,5 +1,4 @@
 import { ADMINISTRATION_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import type { AgentTool, AgentToolResult } from '../internal-agents/internal-agent-loop.js';
 import { OperationError } from '../operation-error.js';
@@ -18,11 +17,6 @@ export interface CreateAdministrationNanoHostRuntimeTargetToolInput {
   };
 }
 
-// The RuntimeTarget read Tool keeps the published operation input. It does not change with the Turn.
-const RUNTIME_TARGET_INPUT_SCHEMA = z.toJSONSchema(
-  ADMINISTRATION_OPERATION_DEFINITIONS['nanohost.runtime-target'].inputSchema
-);
-
 /** Derives the fixed administration read Tool and routes each call through native invocation. */
 export function createAdministrationNanoHostRuntimeTargetTool(
   input: CreateAdministrationNanoHostRuntimeTargetToolInput
@@ -32,7 +26,6 @@ export function createAdministrationNanoHostRuntimeTargetTool(
   return {
     name: id,
     description: definition.description,
-    inputSchema: RUNTIME_TARGET_INPUT_SCHEMA,
     input: definition.inputSchema,
     execute: async (value): Promise<AgentToolResult> => {
       try {

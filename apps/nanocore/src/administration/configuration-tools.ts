@@ -1,6 +1,7 @@
 import {
   type ApplyAdministrationConfigurationResponse,
   ApplyDelegatedAdministrationConfigurationRequestSchema,
+  ConfigurationGitFailureRefSchema,
   ProposeAdministrationConfigurationRequestSchema,
   WorkerGitReadConfigurationProposalSchema,
 } from '@openkit/app-api-schemas';
@@ -20,6 +21,7 @@ import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
 import type { AgentTool, AgentToolResult } from '../internal-agents/internal-agent-loop.js';
 import { OperationError } from '../operation-error.js';
+import { formatToolInputError } from '../tool-input.js';
 
 /** Exact public Policy refusal that the Administration surface may publish without disclosing private Tool output. */
 export const POLICY_SELF_WIDENING_REFUSAL = 'Policy authors cannot widen their own authority.';
@@ -55,26 +57,18 @@ const CONFIGURATION_READ_INPUT = z.strictObject({
   agentId: z.string().min(1).optional(),
 });
 const SCHEMA_READ_INPUT = z.strictObject({ targetFamily: CONFIGURATION_FAMILY });
+const PROPOSE_INPUT = z.strictObject({
+  targetFamily: CONFIGURATION_FAMILY,
+  targetId: z.string().min(1),
+  expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  failure: ConfigurationGitFailureRefSchema.optional(),
+  changes: z.record(z.string(), z.unknown()),
+});
 
-// These JSON Schemas are the published Tool contract. They do not read the Turn snapshot.
-const { $schema: _configurationReadSchema, ...CONFIGURATION_READ_SCHEMA } = z.toJSONSchema(
-  CONFIGURATION_READ_INPUT,
-  { io: 'input' }
-);
-const { $schema: _schemaReadSchema, ...SCHEMA_READ_SCHEMA } = z.toJSONSchema(SCHEMA_READ_INPUT, {
+// Returned inside administration.schema.read so models see the finite Agent Git-read proposal shape.
+const GIT_READ_CORRECTION_SCHEMA = z.toJSONSchema(WorkerGitReadConfigurationProposalSchema, {
   io: 'input',
 });
-const GIT_READ_CORRECTION_SCHEMA = z.toJSONSchema(WorkerGitReadConfigurationProposalSchema);
-const PROPOSE_INPUT_SCHEMA = z.toJSONSchema(ProposeAdministrationConfigurationRequestSchema, {
-  override: ({ jsonSchema }) => {
-    // A string constant already constrains the type. Omit the redundant assertion in the model Tool.
-    if (jsonSchema.type === 'string' && typeof jsonSchema.const === 'string')
-      delete jsonSchema.type;
-  },
-});
-const DISPATCH_INPUT_SCHEMA = z.toJSONSchema(
-  ApplyDelegatedAdministrationConfigurationRequestSchema
-);
 
 /** Creates the read, schema, proposal and delegated apply Tools of one Turn, in a fixed order. */
 export function createAdministrationConfigurationTools(
@@ -85,7 +79,6 @@ export function createAdministrationConfigurationTools(
       name: 'administration.configuration.read',
       description:
         'List or read current Agent, Provider, Gateway or Policy configuration. Agent detail includes its current network rules and exact source revision. Provider/Gateway reads return editable catalog fields and the exact revision; Use targetId gateway for Gateway and server for Policy.',
-      inputSchema: CONFIGURATION_READ_SCHEMA,
       input: CONFIGURATION_READ_INPUT,
       execute: async (value) => {
         const args = value as { targetFamily: string; targetId?: string };
@@ -105,7 +98,6 @@ export function createAdministrationConfigurationTools(
       name: 'administration.schema.read',
       description:
         'Read the registered Agent schema for image preparation and its finite Git-read proposal shape, or allowed Provider/Gateway/Policy change fields. Configuration application excludes credential and endpoint changes.',
-      inputSchema: SCHEMA_READ_SCHEMA,
       input: SCHEMA_READ_INPUT,
       execute: async (value) => {
         const family = (value as { targetFamily: string }).targetFamily;
@@ -128,20 +120,34 @@ export function createAdministrationConfigurationTools(
       name: 'administration.configuration.propose',
       description:
         'Publish an immutable registered Provider, Gateway, Policy or finite Worker Git-read candidate. For a Worker correction, include the exact failed Turn and the complete rule list of the grant, with every rule for anything else as it is. This Tool never writes configuration.',
-      inputSchema: PROPOSE_INPUT_SCHEMA,
-      input: ProposeAdministrationConfigurationRequestSchema,
-      execute: async (value) =>
-        catalogResult(() => proposeConfiguration(owner, value, owner.publish)),
+      input: PROPOSE_INPUT,
+      execute: async (value) => {
+        const parsed = ProposeAdministrationConfigurationRequestSchema.safeParse(value);
+        if (!parsed.success) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  code: 'invalid_tool_input',
+                  message: formatToolInputError(parsed.error),
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        return catalogResult(() => proposeConfiguration(owner, parsed.data, owner.publish));
+      },
     },
     {
       name: 'administration.configuration.dispatch',
       description:
         'Apply an exact Worker Git-read candidate only under the current finite Server Policy assignment. Provider, Gateway and Policy candidates require human confirmation through their public command. After an unknown outcome, read the Agent again and compare it with the candidate; do not send another request for the same repair.',
-      inputSchema: DISPATCH_INPUT_SCHEMA,
       input: ApplyDelegatedAdministrationConfigurationRequestSchema,
       execute: async (value) =>
         catalogResult(() =>
-          owner.dispatch(ApplyDelegatedAdministrationConfigurationRequestSchema.parse(value))
+          owner.dispatch(value as ApplyDelegatedAdministrationConfigurationRequest)
         ),
     },
   ];

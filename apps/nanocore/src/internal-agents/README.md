@@ -5,6 +5,7 @@ This directory owns the deterministic Workflow Coordinator, Internal Role Execut
 ## Boundaries
 
 - Keep Coordinator decisions request-scoped and deterministic; mode services own persistence and effects. Mode entries supply required trusted `entryIntent: explicit_task`, which selects eligible worker supply and composes the exact instruction without semantic reclassification. Direct `task.start` derives it from the operation; confirmed Assistant handoff derives it from the existing Pending Request's exact human selection. Ordinary conversation reaches the Assistant model and fixed Tools.
+- Every internal `AgentTool` carries only its validating Zod `input` schema; `internal-agent-loop.ts`, `rolling-context.ts`, and `assistant-answer.ts` derive the wire JSON Schema through `providerToolDefinitions` and `../tool-input.ts`. The loop validates arguments once and hands the parsed value to `execute`, returning a bounded `invalid_tool_input` refusal on failure without silent coercion or unknown-key echoing.
 
 
 - `goal-task-tools.ts` has the Tools with which the Coordinator of a Goal gives work and reads what came back. It works for the responsible person: each call checks the rights of that person and the approved Plan together, and its reads reach the Task Threads of this Goal only.

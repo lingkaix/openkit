@@ -4,8 +4,9 @@ import {
   operationModelInput,
 } from '@openkit/app-api-schemas';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import { z } from 'zod';
+import type { z } from 'zod';
 import { OperationError } from '../operation-error.js';
+import { formatToolInputError } from '../tool-input.js';
 import type { AgentTool, AgentToolResult } from './internal-agent-loop.js';
 import { redactInternalAgentText } from './redaction.js';
 
@@ -34,16 +35,18 @@ export function createOperationTool(
       ? base.safeExtend({ targetThreadId: fields.threadId as z.ZodType })
       : base
   ).strict();
-  const { $schema: _schema, ...inputSchema } = z.toJSONSchema(schema, { io: 'input' });
   return {
     name: id,
     description: definition.description,
-    inputSchema,
     input: schema,
     async execute(value, { signal, toolOccurrence }) {
       signal.throwIfAborted();
       const parsed = schema.safeParse(value);
-      if (!parsed.success) return failed({ code: 'invalid_tool_input' });
+      if (!parsed.success)
+        return failed({
+          code: 'invalid_tool_input',
+          message: formatToolInputError(parsed.error),
+        });
       const { targetThreadId, ...given } = parsed.data as Record<string, unknown>;
       const supplied = {
         ...values(id, toolOccurrence),

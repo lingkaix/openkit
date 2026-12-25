@@ -196,9 +196,6 @@ export function createGoalTaskTools(
     return new Set(tasks.map((task) => task.threadId));
   }
 
-  const { $schema: _schema, ...inputSchema } = z.toJSONSchema(DispatchInputSchema, {
-    io: 'input',
-  });
   const notOfThisGoal = () =>
     new OperationError('not_found', 'No Task of this Goal has this record.', 404);
   return [
@@ -206,15 +203,14 @@ export function createGoalTaskTools(
       name: 'goal.task.dispatch',
       description:
         'Give one bounded Task for a card to a Worker, under the active Plan. Name the revisions of the card and of the intent that you read. Leave out threadId for a new Task, or give the threadId of a Task of the same card to send its Worker the next message. The answer comes when the Task is accepted, not when it is finished; you start again when the Worker has stopped.',
-      inputSchema,
       input: DispatchInputSchema,
       async execute(value, { signal, toolOccurrence }) {
         signal.throwIfAborted();
-        const parsed = DispatchInputSchema.safeParse(value);
-        if (!parsed.success) return failed({ code: 'invalid_tool_input' });
         try {
           const request = requestId('goal.task.dispatch', toolOccurrence);
-          return succeeded(await dispatch(parsed.data, request, signal));
+          return succeeded(
+            await dispatch(value as z.output<typeof DispatchInputSchema>, request, signal)
+          );
         } catch (error) {
           signal.throwIfAborted();
           logRedactedErrorCause('assistant_tool_failed', error);

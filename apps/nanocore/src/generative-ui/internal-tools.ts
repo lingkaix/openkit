@@ -5,9 +5,9 @@ import {
   KERNEL_REMAINING_OPERATION_DEFINITIONS,
   operationModelInput,
 } from '@openkit/app-api-schemas';
-import { z } from 'zod';
 import type { AgentTool, ToolExecutionContext } from '../internal-agents/internal-agent-loop.js';
 import { OperationError } from '../operation-error.js';
+import { formatToolInputError } from '../tool-input.js';
 
 const definitions = composeOperationTables(
   KERNEL_OPERATION_DEFINITIONS,
@@ -55,11 +55,9 @@ export function createAssistantGenerativeTools(invoke: AssistantGenerativeInvoca
       'turnId',
       'requestId',
     ]);
-    const { $schema: _schema, ...inputSchema } = z.toJSONSchema(schema, { io: 'input' });
     return Object.freeze({
       name,
       description: definition.description,
-      inputSchema,
       input: schema,
       async execute(input: unknown, context: ToolExecutionContext) {
         context.signal.throwIfAborted();
@@ -72,7 +70,7 @@ export function createAssistantGenerativeTools(invoke: AssistantGenerativeInvoca
             );
           const parsed = schema.safeParse(input);
           if (!parsed.success)
-            throw new OperationError('invalid_request', 'Invalid operation input.', 400);
+            throw new OperationError('invalid_request', formatToolInputError(parsed.error), 400);
           const result = definition.outputSchema.safeParse(
             await invoke(name, parsed.data, context)
           );

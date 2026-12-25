@@ -6,6 +6,7 @@ import {
 } from '@openkit/protocol/retained';
 import { describe, expect, it, vi } from 'vitest';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { modelToolInputSchema } from '../tool-input.js';
 import { createAssistantGenerativeTools } from './internal-tools.js';
 
 const context = {
@@ -31,8 +32,9 @@ describe('Assistant Generative native Tools', () => {
       'generative-ui.publish',
     ]);
     for (const tool of tools) {
-      expect(tool.inputSchema.additionalProperties).toBe(false);
-      const properties = tool.inputSchema.properties as Record<string, unknown>;
+      const schema = modelToolInputSchema(tool.input);
+      expect(schema.additionalProperties).toBe(false);
+      const properties = schema.properties as Record<string, unknown>;
       for (const key of ['workspaceId', 'threadId', 'turnId', 'requestId'])
         expect(properties).not.toHaveProperty(key);
     }

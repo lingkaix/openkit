@@ -222,7 +222,6 @@ describe('structured credential redaction', () => {
     const tool: AgentTool = {
       name: 'environment.status',
       description: 'Read a synthetic status.',
-      inputSchema: { type: 'object', additionalProperties: false },
       input: z.strictObject({}),
       execute,
     };

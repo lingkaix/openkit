@@ -71,13 +71,11 @@ export function agentTool<T extends z.ZodType>(
   schema: T,
   execute: (input: z.output<T>, signal: AbortSignal) => Promise<AgentToolResult>
 ): AgentTool {
-  const { $schema: _schema, ...inputSchema } = z.toJSONSchema(schema, { io: 'input' });
   return {
     name,
     description,
-    inputSchema,
     input: schema,
-    execute: (value, { signal }) => execute(schema.parse(value), signal),
+    execute: (value, { signal }) => execute(value as z.output<T>, signal),
   };
 }
 

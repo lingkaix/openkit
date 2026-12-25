@@ -44,10 +44,6 @@ const STATUS_INPUT = z.strictObject({
   workspaceId: z.string().min(1),
   storageRef: z.string().regex(entityIdPattern('wst')),
 });
-const { $schema: _listSchema, ...LIST_INPUT_SCHEMA } = z.toJSONSchema(LIST_INPUT, { io: 'input' });
-const { $schema: _statusSchema, ...STATUS_INPUT_SCHEMA } = z.toJSONSchema(STATUS_INPUT, {
-  io: 'input',
-});
 
 /** Creates the exact list, status, and owner-supplied preparation and recovery Tool sequence. */
 export function createAdministrationEnvironmentTools(
@@ -64,7 +60,6 @@ export function createAdministrationEnvironmentTools(
       name: 'worker-environment.list',
       description:
         'List a bounded page of retained Worker environments currently visible to the administrator in one exact Workspace.',
-      inputSchema: LIST_INPUT_SCHEMA,
       input: LIST_INPUT,
       execute: async (value) =>
         operationResult(() => {
@@ -79,7 +74,6 @@ export function createAdministrationEnvironmentTools(
       name: 'worker-environment.status',
       description:
         'Inspect current Core and host status for one exact retained Worker environment in one exact Workspace.',
-      inputSchema: STATUS_INPUT_SCHEMA,
       input: STATUS_INPUT,
       execute: async (value) =>
         operationResult(() => {
@@ -103,8 +97,6 @@ const RECOVER_MODEL_SCHEMA = operationModelInput(
   WORKER_ENVIRONMENT_OPERATION_DEFINITIONS['worker-environment.recover'].inputSchema,
   ['administrationThreadId', 'requestId']
 );
-const PREPARE_INPUT_SCHEMA = z.toJSONSchema(PREPARE_MODEL_SCHEMA);
-const RECOVER_INPUT_SCHEMA = z.toJSONSchema(RECOVER_MODEL_SCHEMA);
 
 /** Creates preparation and recovery Tools bound to its actual private Turn, with no model-selected authority. */
 export function createAdministrationEnvironmentCandidateTools(input: {
@@ -122,7 +114,6 @@ export function createAdministrationEnvironmentCandidateTools(input: {
     return {
       name: `worker-environment.${mode}`,
       description: definition.description,
-      inputSchema: mode === 'prepare' ? PREPARE_INPUT_SCHEMA : RECOVER_INPUT_SCHEMA,
       input: schema,
       execute: async (value, context) =>
         operationResult(async () => {

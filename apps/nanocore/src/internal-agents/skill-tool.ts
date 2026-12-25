@@ -95,7 +95,6 @@ const answer = (value: unknown): AgentToolResult => ({
  */
 export function createSkillReadTool(scope: SkillToolScope): AgentTool {
   const { workspaceId, skillIds, invoke } = scope;
-  const { $schema: _schema, ...inputSchema } = z.toJSONSchema(input, { io: 'input' });
   /** The version of each selected Skill, fixed at the first read of this run. */
   let versions: ReadonlyMap<string, string | null> | null = null;
 
@@ -186,14 +185,15 @@ export function createSkillReadTool(scope: SkillToolScope): AgentTool {
     name: 'skill.read',
     description:
       'Read a Skill that this Workspace selected for the Assistant. Without skillId, list the selected Skills. With skillId and no path, list the files of its exact version. With path, read that text file; a result with next has more: call again with cursor set to next.',
-    inputSchema,
     input,
     async execute(value, { signal }) {
       signal.throwIfAborted();
-      const parsed = input.safeParse(value);
-      if (!parsed.success || (parsed.data.skillId === undefined && parsed.data.path !== undefined))
-        return failed({ code: 'invalid_tool_input' });
-      const { skillId, path, cursor } = parsed.data;
+      const { skillId, path, cursor } = value as z.output<typeof input>;
+      if (skillId === undefined && path !== undefined)
+        return failed({
+          code: 'invalid_tool_input',
+          message: 'Field "skillId" is required when "path" is set.',
+        });
       const from = cursor === undefined ? { offset: 0 } : decodeCursor(cursor, ['offset']);
       if (!from || (cursor !== undefined && path === undefined))
         return failed({

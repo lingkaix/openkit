@@ -1,7 +1,6 @@
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { type AssistantHandoff, AssistantHandoffSchema } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
 import { wordsOf } from '../runtime/assistant-handoff.js';
 import type { ProposedHandoff } from '../runtime/assistant-handoff-operations.js';
@@ -35,17 +34,16 @@ export function createHandoffTools(
   const receiverOf = (given: { readonly targetWorkspaceId?: string | undefined }) =>
     given.targetWorkspaceId ?? workspaceId;
 
-  const tool = (
-    name: keyof typeof input,
+  const tool = <TName extends keyof typeof input>(
+    name: TName,
     description: string,
-    handoffOf: (value: unknown) => AssistantHandoff | null
+    handoffOf: (value: (typeof input)[TName]['_output']) => AssistantHandoff
   ): AgentTool => {
-    const { $schema: _schema, ...inputSchema } = z.toJSONSchema(input[name], { io: 'input' });
+    const schema = input[name];
     return {
       name,
       description,
-      inputSchema,
-      input: input[name],
+      input: schema,
       async execute(value, { signal }) {
         signal.throwIfAborted();
         if (proposal || checking)
@@ -53,8 +51,12 @@ export function createHandoffTools(
             code: 'handoff_already_proposed',
             message: 'One answer can propose one piece of work. The first proposal stands.',
           });
-        const handoff = handoffOf(value);
-        if (!handoff || !wordsOf(handoff).trim()) return failed({ code: 'invalid_tool_input' });
+        const handoff = handoffOf(value as (typeof input)[TName]['_output']);
+        if (!wordsOf(handoff).trim())
+          return failed({
+            code: 'invalid_tool_input',
+            message: `Field "${name === 'task.start' ? 'input' : 'intent'}" must contain non-whitespace text.`,
+          });
         if (redactInternalAgentText(wordsOf(handoff)) !== wordsOf(handoff))
           return failed({
             code: 'handoff_holds_credential',
@@ -80,14 +82,16 @@ export function createHandoffTools(
 
   return {
     tools: [
-      tool('task.start', describe('one bounded Task for a Worker'), (value) => {
-        const { success, data } = input['task.start'].safeParse(value);
-        return success ? { ...data, kind: 'task', targetWorkspaceId: receiverOf(data) } : null;
-      }),
-      tool('goal.create', describe('one continuous Goal with its own Coordinator'), (value) => {
-        const { success, data } = input['goal.create'].safeParse(value);
-        return success ? { ...data, kind: 'goal', targetWorkspaceId: receiverOf(data) } : null;
-      }),
+      tool('task.start', describe('one bounded Task for a Worker'), (data) => ({
+        ...data,
+        kind: 'task',
+        targetWorkspaceId: receiverOf(data),
+      })),
+      tool('goal.create', describe('one continuous Goal with its own Coordinator'), (data) => ({
+        ...data,
+        kind: 'goal',
+        targetWorkspaceId: receiverOf(data),
+      })),
     ] as readonly AgentTool[],
     /** What the run has proposed, or null. */
     proposed: (): ProposedHandoff | null => proposal,

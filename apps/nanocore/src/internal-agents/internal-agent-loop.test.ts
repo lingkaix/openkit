@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
+import { modelToolInputSchema } from '../tool-input.js';
 import {
   type AgentAssistantMessage,
   type AgentMessage,
@@ -80,7 +81,6 @@ describe('internal Agent loop', () => {
     const tool: AgentTool = {
       name: 'environment.status',
       description: 'Read admitted native state.',
-      inputSchema: { type: 'object', additionalProperties: false },
       input: z.strictObject({}),
       execute,
     };
@@ -123,7 +123,6 @@ describe('internal Agent loop', () => {
         const tool: AgentTool = {
           name: 'environment.status',
           description: 'Read admitted native state.',
-          inputSchema: { type: 'object', properties: { query: { type: 'string' } } },
           input: z.object({ query: z.string().optional() }),
           execute: async () => {
             const error = Object.assign(
@@ -208,7 +207,6 @@ describe('internal Agent loop', () => {
       const tool: AgentTool = {
         name: 'environment.status',
         description: 'Read admitted native state.',
-        inputSchema: { type: 'object' },
         input: z.object({}),
         execute: async () => {
           throw new TypeError('Synthetic Tool failure.');
@@ -257,7 +255,6 @@ describe('internal Agent loop', () => {
     const tool: AgentTool = {
       name: 'native.test',
       description: 'Read native state.',
-      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
       input: z.strictObject({}),
       execute: async (_value, context) => {
         accepted.push({
@@ -300,12 +297,6 @@ describe('internal Agent loop', () => {
       {
         name: 'environment.status',
         description: 'Read one environment status.',
-        inputSchema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: { id: { type: 'string' } },
-          required: ['id'],
-        },
         input: z.strictObject({ id: z.string() }),
         execute: async (value) => {
           executionOrder.push((value as { id: string }).id);
@@ -344,7 +335,7 @@ describe('internal Agent loop', () => {
       {
         name: 'environment.status',
         description: 'Read one environment status.',
-        inputSchema: tools[0]?.inputSchema,
+        inputSchema: modelToolInputSchema(tools[0]!.input),
       },
     ]);
     expect(call.mock.calls[1]?.[0].messages.slice(-2)).toEqual([
@@ -368,32 +359,27 @@ describe('internal Agent loop', () => {
     const tool: AgentTool = {
       name: 'environment.prepare',
       description: 'Prepare one environment candidate.',
-      inputSchema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: { image: { type: 'string' } },
-        required: ['image'],
-      },
       input: z.strictObject({ image: z.string() }),
       execute,
     };
+    const invalidProvider = vi
+      .fn()
+      .mockResolvedValueOnce({
+        message: assistantMessage([
+          {
+            type: 'toolCall',
+            callId: 'invalid',
+            name: tool.name,
+            arguments: { image: 'ok', extra: true },
+          },
+        ]),
+      })
+      .mockResolvedValueOnce({
+        message: assistantMessage([{ type: 'text', text: 'Cannot prepare.' }]),
+      });
     const invalid = await runInternalAgentLoop(
       { ...input([tool]), limits: { maxModelTurns: 2, maxToolCalls: 2, deadlineMs: 5_000 } },
-      vi
-        .fn()
-        .mockResolvedValueOnce({
-          message: assistantMessage([
-            {
-              type: 'toolCall',
-              callId: 'invalid',
-              name: tool.name,
-              arguments: { image: 'ok', extra: true },
-            },
-          ]),
-        })
-        .mockResolvedValueOnce({
-          message: assistantMessage([{ type: 'text', text: 'Cannot prepare.' }]),
-        })
+      invalidProvider
     );
     const truncated = await runInternalAgentLoop(
       { ...input([tool]), limits: { maxModelTurns: 1, maxToolCalls: 2, deadlineMs: 5_000 } },
@@ -413,6 +399,14 @@ describe('internal Agent loop', () => {
     );
 
     expect(invalid.kind).toBe('quiescent');
+    const refusal = invalidProvider.mock.calls[1]?.[0].messages.at(-1);
+    expect(refusal).toMatchObject({ role: 'tool', callId: 'invalid', isError: true });
+    if (refusal?.role === 'tool' && refusal.content[0]?.type === 'text') {
+      expect(JSON.parse(refusal.content[0].text)).toEqual({
+        code: 'invalid_tool_input',
+        message: 'Unknown field.',
+      });
+    }
     expect(truncated).toMatchObject({ kind: 'limit_reached', limit: 'model_turns' });
     expect(execute).not.toHaveBeenCalled();
   });
@@ -422,12 +416,6 @@ describe('internal Agent loop', () => {
     const tool: AgentTool = {
       name: 'environment.prepare',
       description: 'Prepare one environment candidate.',
-      inputSchema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: { image: { type: 'string' } },
-        required: ['image'],
-      },
       input: z.strictObject({ image: z.string() }),
       execute,
     };
@@ -460,7 +448,6 @@ describe('internal Agent loop', () => {
     const tool: AgentTool = {
       name: 'environment.status',
       description: 'Read status.',
-      inputSchema: { type: 'object' },
       input: z.object({}),
       execute,
     };
@@ -489,7 +476,6 @@ describe('internal Agent loop', () => {
     const tool: AgentTool = {
       name: 'environment.status',
       description: 'Read status.',
-      inputSchema: { type: 'object' },
       input: z.object({}),
       execute: () => toolPromise,
     };
@@ -538,7 +524,6 @@ describe('internal Agent loop', () => {
     const tool: AgentTool = {
       name: 'environment.status',
       description: 'Read status.',
-      inputSchema: { type: 'object' },
       input: z.object({}),
       execute: async () => {
         queueMicrotask(() => queueMicrotask(() => controller.abort()));
@@ -643,7 +628,6 @@ describe('internal Agent loop', () => {
     const tool: AgentTool = {
       name: 'environment.status',
       description: 'Read status.',
-      inputSchema: { type: 'object' },
       input: z.object({}),
       execute: async () => ({
         content: [{ type: 'text', text: 'authorization: Bearer secret-value token=abc123' }],
@@ -687,7 +671,6 @@ describe('internal Agent assembled context', () => {
     const tool: AgentTool = {
       name: 'source.read',
       description: 'Read an admitted source.',
-      inputSchema: { type: 'object', additionalProperties: false },
       input: z.strictObject({}),
       execute,
     };
@@ -731,7 +714,6 @@ describe('internal Agent assembled context', () => {
     const definition = {
       name: 'source.read',
       description: 'Read an admitted source.',
-      inputSchema: { type: 'object', additionalProperties: false },
       input: z.strictObject({}),
     };
     const earlierProvider = vi

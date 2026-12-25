@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isRecord } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { z } from 'zod';
+import { formatToolInputError, modelToolInputSchema } from '../tool-input.js';
 import { redactInternalAgentText } from './redaction.js';
 
 /** JSON Schema supplied to a model-visible internal Tool. */
@@ -59,10 +60,20 @@ export interface AgentToolResult {
 export interface AgentTool<TInput = unknown> {
   readonly name: string;
   readonly description: string;
-  readonly inputSchema: JsonSchema;
-  /** Zod owner of the same input. The loop checks the arguments with it. */
+  /** Sole Zod owner of the Tool's input; wire JSON Schema and validation both derive from it. */
   readonly input: z.ZodType;
   execute(input: TInput, context: ToolExecutionContext): Promise<AgentToolResult>;
+}
+
+/** Projects internal Agent Tools to their provider-facing definitions from their single Zod owner. */
+export function providerToolDefinitions(
+  tools: readonly AgentTool[]
+): readonly InternalAgentProviderTool[] {
+  return tools.map(({ name, description, input }) => ({
+    name,
+    description,
+    inputSchema: modelToolInputSchema(input),
+  }));
 }
 
 /** Logical-model identity and effective capabilities pinned for one run. */
@@ -151,8 +162,10 @@ export async function runInternalAgentLoop(
   callProvider: InternalAgentProviderCall
 ): Promise<InternalAgentLoopExit> {
   const messages = Array.isArray(input.messages) ? [...input.messages] : [];
+  let providerTools: readonly InternalAgentProviderTool[];
   try {
     assertInput(input);
+    providerTools = providerToolDefinitions(input.tools);
   } catch {
     return { kind: 'failed', messages, code: 'internal_agent_input_invalid' };
   }
@@ -169,11 +182,6 @@ export async function runInternalAgentLoop(
   deadlineTimer.unref();
   let running = true;
   const signal = AbortSignal.any([input.signal, deadlineSignal]);
-  const providerTools = input.tools.map(({ name, description, inputSchema }) => ({
-    name,
-    description,
-    inputSchema,
-  }));
   const tools = new Map(input.tools.map((tool) => [tool.name, tool]));
   const callIds = new Set<string>();
   let modelTurns = 0;
@@ -274,9 +282,16 @@ export async function runInternalAgentLoop(
           messages.push(toolError(call.callId, 'The requested Tool is unavailable.'));
           continue;
         }
-        if (!tool.input.safeParse(call.arguments).success) {
+        const parsed = tool.input.safeParse(call.arguments);
+        if (!parsed.success) {
           messages.push(
-            toolError(call.callId, 'The Tool arguments do not match the required schema.')
+            toolError(
+              call.callId,
+              JSON.stringify({
+                code: 'invalid_tool_input',
+                message: formatToolInputError(parsed.error),
+              })
+            )
           );
           continue;
         }
@@ -287,7 +302,7 @@ export async function runInternalAgentLoop(
         toolCalls += 1;
         try {
           const result = await raceWithSignal(
-            tool.execute(call.arguments, {
+            tool.execute(parsed.data, {
               callId: call.callId,
               toolOccurrence: toolCalls,
               signal,
@@ -364,9 +379,7 @@ function assertInput(input: InternalAgentLoopInput): void {
   }
   const names = input.tools.map((tool) => tool.name);
   if (
-    input.tools.some(
-      (tool) => !tool.name.trim() || !tool.description.trim() || !isRecord(tool.inputSchema)
-    ) ||
+    input.tools.some((tool) => !tool.name.trim() || !tool.description.trim()) ||
     new Set(names).size !== names.length
   ) {
     throw new Error('Invalid internal Agent Tool set.');

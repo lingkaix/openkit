@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { modelToolInputSchema } from '../tool-input.js';
 import {
   createAdministrationEnvironmentCandidateTools,
   createAdministrationEnvironmentTools,
@@ -11,7 +12,6 @@ const actor = { kind: 'local', userId: 'usr_00000000-0000-768a-8658-44c33d82c1f5
 const prepareTool: AgentTool = {
   name: 'worker-environment.prepare',
   description: 'Prepare.',
-  inputSchema: { type: 'object' },
   input: z.object({}),
   execute: async () => ({ content: [] }),
 };
@@ -77,11 +77,14 @@ describe('administration Worker environment Tools', () => {
       administrationTurnId: 'tu_00000000-0000-7e13-bcb6-acb21b36a45c',
       prepare,
     });
-    expect(prepareToolView.inputSchema).toMatchObject({
+    expect(modelToolInputSchema(prepareToolView.input)).toMatchObject({
       type: 'object',
       required: expect.arrayContaining(['configuration', 'declaration', 'target']),
     });
-    expect(tool.inputSchema).toMatchObject({ type: 'object', required: ['recoverFrom'] });
+    expect(modelToolInputSchema(tool.input)).toMatchObject({
+      type: 'object',
+      required: ['recoverFrom'],
+    });
     const args = {
       recoverFrom: {
         artifactId: testEntityId('ar', 'artifact_a'),

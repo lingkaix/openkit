@@ -18,6 +18,7 @@ import {
   type InternalAgentLoopInput,
   type InternalAgentProviderCall,
   InternalAgentProviderError,
+  providerToolDefinitions,
   runInternalAgentLoop,
 } from './internal-agent-loop.js';
 import {
@@ -196,7 +197,7 @@ export async function answerWithModel(
       );
     await recordTurnEnvironment({ ...history, caller: CORE_CALLER }, turn.id, {
       systemPrompt,
-      tools,
+      tools: providerToolDefinitions(tools),
     });
     const reasoningEffort = question.reasoningEffort ?? profile?.reasoningEffort;
     const { dispatcher, resolveGatewayProvider } = gateway;
