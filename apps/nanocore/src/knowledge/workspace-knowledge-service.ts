@@ -106,6 +106,11 @@ import {
 } from './notebook-edit.js';
 import { withNotebookGate } from './notebook-gate.js';
 import {
+  assertTouchedPathsUnchanged,
+  headCheckFailedError,
+  resolveEditBaseAsync,
+} from './notebook-rebase.js';
+import {
   assertValidMaskReason,
   decidingHumanActor,
   expandSuppressionSourceRefs,
@@ -436,6 +441,7 @@ export async function verifyPublishedGitRevisionAsync(
     readonly authority?: NotebookCommitMetadata['authority'] | undefined;
     readonly proposalId?: string | undefined;
     readonly baseRevision?: string | null | undefined;
+    readonly decidedRevision?: string | undefined;
     readonly sourceReferences?: readonly string[] | undefined;
   }
 ): Promise<void> {
@@ -474,6 +480,12 @@ export async function verifyPublishedGitRevisionAsync(
       throw new NotebookError('recovery_required');
     }
     if (expected.baseRevision !== undefined && inspected.parentRevision !== expected.baseRevision) {
+      throw new NotebookError('recovery_required');
+    }
+    if (
+      expected.decidedRevision !== undefined &&
+      inspected.metadata.decidedRevision !== expected.decidedRevision
+    ) {
       throw new NotebookError('recovery_required');
     }
     if (
@@ -851,6 +863,7 @@ interface NotebookEdit {
     readonly scopeSchemaText: string;
     readonly notebook: KnowledgeNotebook;
     readonly baseFiles: Readonly<Record<string, string>>;
+    readonly headFiles: Readonly<Record<string, string>>;
     readonly readableSourcePointers: ReadonlyMap<string, SourcePointer>;
   }) => Promise<Readonly<Record<string, string | null>>>;
 }
@@ -858,6 +871,7 @@ interface NotebookEdit {
 /** One checked edit of the current notebook. Nothing of it is stored yet. */
 interface PreparedNotebookEdit extends CheckedNotebookEdit {
   readonly loaded: LoadedWorkspaceNotebook;
+  readonly commitBaseRevision: string;
 }
 
 /** Tells which of the Turns and Items that pages cite the caller may read. */
@@ -885,17 +899,30 @@ async function prepareNotebookEdit(
     readonly target: StorageDbTarget<'workspace'>;
     readonly reviewState: 'user-authored' | 'delegated';
     readonly stampGenerated?: boolean;
+    readonly requireExactHead?: boolean;
     readonly reviewRequiredPageIds?: (() => readonly string[]) | undefined;
   }
 ): Promise<PreparedNotebookEdit> {
-  const { workspaceId, baseRevision, context, reviewState, stampGenerated = true, target } = input;
+  const {
+    workspaceId,
+    baseRevision,
+    context,
+    reviewState,
+    stampGenerated = true,
+    requireExactHead = false,
+    target,
+  } = input;
   const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
   const readRes = await readHeadOffMain(dataRoot, workspaceId, context.caller, {
     target,
     signal: context.signal,
   });
-  if (!readRes.head || readRes.head.notebookCommit !== baseRevision) {
-    throw new NotebookError('conflict', readRes.head?.notebookCommit);
+  if (!readRes.head) {
+    throw new NotebookError('conflict');
+  }
+  const headCommit = readRes.head.notebookCommit;
+  if (requireExactHead && headCommit !== baseRevision) {
+    throw new NotebookError('conflict', headCommit);
   }
 
   const loaded = await loadNotebookForHead(
@@ -904,8 +931,12 @@ async function prepareNotebookEdit(
     readRes.head,
     context.signal
   );
-  const baseFiles = await loaded.notebook.readContentAsync(baseRevision);
-  const rawSources = await loaded.notebook.readSourcePointersAsync(baseRevision);
+  const { seenFiles, headFiles } = await resolveEditBaseAsync(
+    loaded.notebook,
+    baseRevision,
+    headCommit
+  );
+  const rawSources = await loaded.notebook.readSourcePointersAsync(headCommit);
   const allPointers = await decodeWorkspaceSourcePointers(
     workspaceId,
     loaded.head,
@@ -930,9 +961,12 @@ async function prepareNotebookEdit(
     head: loaded.head,
     scopeSchemaText: loaded.scopeSchemaText,
     notebook: loaded.notebook,
-    baseFiles,
+    baseFiles: seenFiles,
+    headFiles,
     readableSourcePointers: readablePointers,
   });
+  const paths = Object.keys(changes);
+  assertTouchedPathsUnchanged(seenFiles, headFiles, paths);
   const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
   if (suppressions.records.length > 0) {
     const blockedIds: string[] = [];
@@ -946,11 +980,10 @@ async function prepareNotebookEdit(
       throw suppressedPageConflictError(blockedIds);
     }
   }
-  const paths = Object.keys(changes);
   assertNoReviewRequired(input.reviewRequiredPageIds?.() ?? [], paths);
   await assertPublishable(viewOf(dataRoot, loaded, context), {
-    before: baseRevision,
-    after: baseRevision,
+    before: headCommit,
+    after: headCommit,
     edit: changes,
     paths,
   });
@@ -958,7 +991,7 @@ async function prepareNotebookEdit(
     ownerScope: { kind: 'workspace', workspaceId },
     knowledgeBaseId: loaded.head.knowledgeBaseId,
     scopeSchemaText: loaded.scopeSchemaText,
-    baseFiles,
+    baseFiles: headFiles,
     changes,
     sources: readablePointers,
     reviewState,
@@ -974,7 +1007,7 @@ async function prepareNotebookEdit(
   ) {
     throw new NotebookError('review_required');
   }
-  return { loaded, ...checked };
+  return { loaded, commitBaseRevision: headCommit, ...checked };
 }
 
 async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
@@ -1037,19 +1070,26 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
       });
     }
 
-    const { loaded, changes, sourceReferences } = await prepareNotebookEdit(dataRoot, {
-      ...input,
-      target: writeTarget,
-      reviewState: delegation ? 'delegated' : 'user-authored',
-      stampGenerated: operation !== 'knowledge.notebook.restore',
-      reviewRequiredPageIds,
-    });
+    const { loaded, commitBaseRevision, changes, sourceReferences } = await prepareNotebookEdit(
+      dataRoot,
+      {
+        ...input,
+        target: writeTarget,
+        reviewState: delegation ? 'delegated' : 'user-authored',
+        stampGenerated: operation !== 'knowledge.notebook.restore',
+        reviewRequiredPageIds,
+      }
+    );
     const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
+    const extraInfluence = [
+      ...(commitBaseRevision !== baseRevision ? [baseRevision] : []),
+      ...(input.extraInfluenceRevisions ?? []),
+    ];
     const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
       loaded.notebook,
-      baseRevision,
+      commitBaseRevision,
       context,
-      input.extraInfluenceRevisions
+      extraInfluence
     );
     const metadata: NotebookCommitMetadata = {
       summary,
@@ -1061,11 +1101,14 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
     };
 
     const candidateRevision = await loaded.notebook.prepareAsync({
-      baseRevision,
+      baseRevision: commitBaseRevision,
       changes,
       metadata,
     });
-    await loaded.notebook.verifyCandidateForPublishAsync({ baseRevision, candidateRevision });
+    await loaded.notebook.verifyCandidateForPublishAsync({
+      baseRevision: commitBaseRevision,
+      candidateRevision,
+    });
     await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), context.signal);
 
     const nextHead: NotebookHeadRecord = {
@@ -1076,7 +1119,7 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
       ownerScope,
       requestId,
       inputDigest,
-      baseRevision,
+      baseRevision: commitBaseRevision,
       candidateRevision,
       producer: actor,
       authority,
@@ -1237,6 +1280,7 @@ export async function proposeMaintainedNotebook(
       ...edit,
       target,
       reviewState: 'delegated',
+      requireExactHead: true,
       computeChanges: async () => edit.changes,
     });
     const candidateRevision = await loaded.notebook.prepareAsync({
@@ -1430,6 +1474,9 @@ function projectProposalApplication(
     contentDigest: inspected.contentDigest,
     present: true,
     notebookRevision: decision.publishedRevision,
+    ...(decision.publishedRevision !== inspected.version.proposedRevision
+      ? { decidedRevision: inspected.version.proposedRevision }
+      : {}),
   };
 }
 
@@ -2220,9 +2267,10 @@ export function createKnowledgeOperationImplementations(dependencies: {
           },
           context,
           authority: directly(input.workspaceId),
-          computeChanges: async ({ notebook, baseFiles }) => {
-            await notebook.assertPublishedAncestryAsync(input.baseRevision);
+          computeChanges: async ({ notebook, baseFiles, headFiles }) => {
             await notebook.assertPublishedAncestryAsync(input.fromRevision);
+            const selectedPaths = input.pageIds.map((id) => `${id}.md`);
+            assertTouchedPathsUnchanged(baseFiles, headFiles, selectedPaths);
             const fromFiles = await notebook.readContentAsync(input.fromRevision);
             const ownerScope = { kind: 'workspace' as const, workspaceId: input.workspaceId };
             const currentSuppressions = indexActiveSuppressions(
@@ -2678,14 +2726,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
         ) {
           throw pageUnavailable();
         }
-        const isAccepted = proposal.status === 'accepted' || proposal.status === 'reversed';
-        if (!isAccepted && loaded.head.notebookCommit !== inspected.version.baseRevision) {
-          throw new OperationError(
-            'conflict',
-            'Saved Proposal base is stale. Create a new Proposal.',
-            409
-          );
-        }
         const previousVersionRow =
           inspected.version.versionNumber > 1
             ? proposal.versions.find(
@@ -2778,9 +2818,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
             const { decision } = replay.value;
             let targetAbsentAtDecision: boolean | null = null;
             if (decision.decision === 'accepted' && decision.publishedRevision) {
+              const wasRebased = decision.publishedRevision !== inspectedVersion.proposedRevision;
               await verifyPublishedGitRevisionAsync(loaded.notebook, decision.publishedRevision, {
                 proposalId,
-                baseRevision: inspectedVersion.baseRevision,
+                ...(wasRebased
+                  ? { decidedRevision: inspectedVersion.proposedRevision }
+                  : { baseRevision: inspectedVersion.baseRevision }),
                 producer: replay.value.admittedProducer,
                 sourceReferences: replay.value.sourceReferences,
               });
@@ -2829,6 +2872,9 @@ export function createKnowledgeOperationImplementations(dependencies: {
           }
 
           let targetAbsentAtDecision: boolean | null = null;
+          let expectedHeadRevision = targetInspected.version.baseRevision;
+          let publishedRevision = targetInspected.version.proposedRevision;
+          let decidedRevision: string | undefined;
           if (input.decision !== 'rejected' && suppressions.records.length > 0) {
             const candidatePaths = targetInspected.changedPaths.filter(
               (path) => !path.startsWith('@sources/')
@@ -2856,22 +2902,146 @@ export function createKnowledgeOperationImplementations(dependencies: {
             }
           }
           if (input.decision === 'accepted') {
-            if (loaded.head.notebookCommit !== targetInspected.version.baseRevision) {
-              throw new NotebookError('conflict', loaded.head.notebookCommit);
-            }
-            await assertPublishable(view, targetInspected.comparison);
-            await loaded.notebook.verifyCandidateForPublishAsync({
-              baseRevision: targetInspected.version.baseRevision,
-              candidateRevision: targetInspected.version.proposedRevision,
-            });
+            const headCommit = loaded.head.notebookCommit;
+            const versionBase = targetInspected.version.baseRevision;
+            const versionCandidate = targetInspected.version.proposedRevision;
+            const [seenFiles, candidateFiles] = await Promise.all([
+              loaded.notebook.readContentAsync(versionBase),
+              loaded.notebook.readContentAsync(versionCandidate),
+            ]);
             if ('knowledgePageId' in targetInspected.target) {
-              const baseFiles = await loaded.notebook.readContentAsync(
-                targetInspected.version.baseRevision
-              );
               targetAbsentAtDecision = !Object.hasOwn(
-                baseFiles,
+                seenFiles,
                 `${targetInspected.target.knowledgePageId}.md`
               );
+            }
+            expectedHeadRevision = headCommit;
+            if (headCommit === versionBase) {
+              await assertPublishable(view, targetInspected.comparison);
+              await loaded.notebook.verifyCandidateForPublishAsync({
+                baseRevision: versionBase,
+                candidateRevision: versionCandidate,
+              });
+              publishedRevision = versionCandidate;
+            } else {
+              const headFiles = await loaded.notebook.readContentAsync(headCommit);
+              assertTouchedPathsUnchanged(seenFiles, headFiles, targetInspected.changedPaths);
+              const patch: Record<string, string | null> = Object.create(null);
+              const rebasedFiles: Record<string, string> = { ...headFiles };
+              for (const path of targetInspected.changedPaths) {
+                if (Object.hasOwn(candidateFiles, path)) {
+                  patch[path] = candidateFiles[path]!;
+                  rebasedFiles[path] = candidateFiles[path]!;
+                } else {
+                  patch[path] = null;
+                  delete rebasedFiles[path];
+                }
+              }
+              await assertPublishable(view, {
+                before: headCommit,
+                after: versionCandidate,
+                edit: patch,
+                paths: [...targetInspected.changedPaths],
+                references: targetInspected.metadata.sourceReferences,
+              });
+              const rawSources = await loaded.notebook.readSourcePointersAsync(headCommit);
+              const allPointers = await decodeWorkspaceSourcePointers(
+                workspaceId,
+                loaded.head,
+                loaded.scopeSchemaText,
+                rawSources
+              );
+              const lineage = await checkSourcesLineageVisibility(
+                dataRoot,
+                workspaceId,
+                context.caller,
+                allPointers.values(),
+                context.signal
+              );
+              const readableSourceDigests = new Map<string, string>();
+              for (const [id, pointer] of allPointers) {
+                if (isSourceLineageReadable(pointer, lineage.threads, lineage.turns)) {
+                  readableSourceDigests.set(id, pointer.source.contentDigest);
+                }
+              }
+              const pageScopeId = pageScopeOf(
+                { kind: 'workspace', workspaceId },
+                loaded.head.knowledgeBaseId
+              );
+              const referencesByPage = new Map<string, readonly string[]>();
+              for (const path of targetInspected.changedPaths) {
+                if (path.startsWith('@sources/')) continue;
+                const text = rebasedFiles[path];
+                if (text !== undefined) {
+                  referencesByPage.set(
+                    path.slice(0, -'.md'.length),
+                    extractPageSourceRefs(path, text)
+                  );
+                }
+              }
+              const refCheck = await resolveReferenceChecks({
+                ownerScope: { kind: 'workspace', workspaceId },
+                pageScopeId,
+                filesForPins: rebasedFiles,
+                readableSources: readableSourceDigests,
+                referencesByPage,
+                readableWork: workReadableIn(dataRoot, workspaceId, context),
+              });
+              if (refCheck.invalidReferences.length > 0) {
+                throw headCheckFailedError(
+                  'Proposal cannot be published on the current notebook revision because a referenced source is no longer available.'
+                );
+              }
+              const validation = await validateNotebookOffMain(
+                {
+                  ownerScope: { kind: 'workspace', workspaceId },
+                  pageScopeId,
+                  baseFiles: headFiles,
+                  candidateFiles: rebasedFiles,
+                  scopeSchemaText: loaded.scopeSchemaText,
+                  registeredSources: readableSourceDigests,
+                  resolvedReferences: refCheck.resolvedReferences,
+                  suppressedPageIds: [...suppressions.suppressedPageIds],
+                },
+                context.signal
+              );
+              if (validation.errors.length > 0) {
+                const codes = [...new Set(validation.errors.map(({ code }) => code))];
+                throw headCheckFailedError(
+                  `Proposal cannot be published on the current notebook revision: ${codes.join(', ')}.`
+                );
+              }
+              const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
+                loaded.notebook,
+                headCommit,
+                { actorRef: targetInspected.version.actor },
+                [versionCandidate]
+              );
+              publishedRevision = await loaded.notebook.prepareAsync({
+                baseRevision: headCommit,
+                changes: patch,
+                metadata: {
+                  summary: targetInspected.metadata.summary,
+                  changeRequest: {
+                    requestId,
+                    inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
+                  },
+                  producer: targetInspected.version.actor,
+                  authority: { kind: 'proposal', proposalId },
+                  decidedRevision: versionCandidate,
+                  sourceReferences: [...targetInspected.metadata.sourceReferences],
+                  externallyInfluenced,
+                },
+              });
+              await loaded.notebook.verifyCandidateForPublishAsync({
+                baseRevision: headCommit,
+                candidateRevision: publishedRevision,
+              });
+              await fileWorkerSyncTree(
+                notebookRepoPath(workspaceRootPath(dataRoot, workspaceId)),
+                context.signal
+              );
+              decidedRevision = versionCandidate;
             }
           }
 
@@ -2882,8 +3052,9 @@ export function createKnowledgeOperationImplementations(dependencies: {
               ...baseCommand,
               ...(input.decision === 'accepted'
                 ? {
-                    expectedHeadRevision: targetInspected.version.baseRevision,
-                    publishedRevision: targetInspected.version.proposedRevision,
+                    expectedHeadRevision,
+                    publishedRevision,
+                    ...(decidedRevision ? { decidedRevision } : {}),
                     sourceReferences: [...targetInspected.metadata.sourceReferences],
                   }
                 : {}),
@@ -3005,33 +3176,40 @@ export function createKnowledgeOperationImplementations(dependencies: {
             );
           }
 
-          if (loaded.head.notebookCommit !== input.baseRevision) {
-            throw new NotebookError('conflict', loaded.head.notebookCommit);
-          }
+          const headCommit = loaded.head.notebookCommit;
+          const { seenFiles, headFiles } = await resolveEditBaseAsync(
+            loaded.notebook,
+            input.baseRevision,
+            headCommit
+          );
+          assertTouchedPathsUnchanged(seenFiles, headFiles, [pagePath]);
+          const acceptedWasRebased =
+            acceptedDecision.publishedRevision !== inspected.version.proposedRevision;
           await verifyPublishedGitRevisionAsync(
             loaded.notebook,
             acceptedDecision.publishedRevision,
             {
               proposalId,
-              baseRevision: inspected.version.baseRevision,
+              ...(acceptedWasRebased
+                ? { decidedRevision: inspected.version.proposedRevision }
+                : { baseRevision: inspected.version.baseRevision }),
             }
           );
-          const [currentFiles, acceptedFiles] = await Promise.all([
-            loaded.notebook.readContentAsync(input.baseRevision),
-            loaded.notebook.readContentAsync(acceptedDecision.publishedRevision),
-          ]);
+          const acceptedFiles = await loaded.notebook.readContentAsync(
+            acceptedDecision.publishedRevision
+          );
           const acceptedBytes = acceptedFiles[pagePath];
           if (acceptedBytes === undefined) {
             throw new NotebookError('recovery_required');
           }
-          const currentBytes = currentFiles[pagePath];
+          const currentBytes = headFiles[pagePath];
           if (
             currentBytes === undefined ||
             currentBytes !== acceptedBytes ||
             pageDigest(currentBytes) !== inspected.contentDigest ||
             pageDigest(currentBytes) !== input.expectedContentDigest
           ) {
-            throw new NotebookError('conflict', loaded.head.notebookCommit);
+            throw new NotebookError('conflict', headCommit);
           }
           const preProposalFiles = await loaded.notebook.readContentAsync(
             inspected.version.baseRevision
@@ -3060,16 +3238,16 @@ export function createKnowledgeOperationImplementations(dependencies: {
           const { reviewRequiredPageIds } = directly(workspaceId);
           assertNoReviewRequired(reviewRequiredPageIds(), [pagePath]);
           await assertPublishable(viewOf(dataRoot, loaded, context), {
-            before: input.baseRevision,
-            after: input.baseRevision,
+            before: headCommit,
+            after: headCommit,
             edit: { [pagePath]: normalizedAfter },
             paths: [pagePath],
           });
-          const candidateFiles: Record<string, string> = { ...currentFiles };
+          const candidateFiles: Record<string, string> = { ...headFiles };
           if (normalizedAfter === null) delete candidateFiles[pagePath];
           else candidateFiles[pagePath] = normalizedAfter;
 
-          const rawSources = await loaded.notebook.readSourcePointersAsync(input.baseRevision);
+          const rawSources = await loaded.notebook.readSourcePointersAsync(headCommit);
           const allPointers = await decodeWorkspaceSourcePointers(
             workspaceId,
             loaded.head,
@@ -3110,7 +3288,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             {
               ownerScope,
               pageScopeId,
-              baseFiles: currentFiles,
+              baseFiles: headFiles,
               candidateFiles,
               scopeSchemaText: loaded.scopeSchemaText,
               registeredSources: readableSourceDigests,
@@ -3134,12 +3312,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
           };
           const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
             loaded.notebook,
-            input.baseRevision,
+            headCommit,
             context,
             [acceptedDecision.publishedRevision, inspected.version.baseRevision]
           );
           const candidateRevision = await loaded.notebook.prepareAsync({
-            baseRevision: input.baseRevision,
+            baseRevision: headCommit,
             changes: { [pagePath]: normalizedAfter },
             metadata: {
               summary: `Reverse Knowledge Proposal ${proposalId}`,
@@ -3151,7 +3329,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             },
           });
           await loaded.notebook.verifyCandidateForPublishAsync({
-            baseRevision: input.baseRevision,
+            baseRevision: headCommit,
             candidateRevision,
           });
           await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), context.signal);
@@ -3166,7 +3344,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               requestId,
               actor,
               proposalId,
-              expectedHeadRevision: input.baseRevision,
+              expectedHeadRevision: headCommit,
               publishedRevision: candidateRevision,
               sourceReferences: [...validation.sourceReferences],
               semanticInput,

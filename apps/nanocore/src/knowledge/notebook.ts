@@ -1059,10 +1059,17 @@ export class KnowledgeNotebook {
 
   /** Checks history's limit-one published ancestry without loading Page bodies. */
   async assertPublishedAncestryAsync(revision: string): Promise<void> {
+    if (!HEX_64_PATTERN.test(revision)) throw new NotebookError('invalid_request');
     const published = await this.publishedRevisionAsync();
-    await this.inspectRevisionAsync(revision);
-    if ((await this.gitAsync(['merge-base', revision, published])).trim() !== revision)
+    if (revision === published) return;
+    let mergeBase: string;
+    try {
+      mergeBase = (await this.gitAsync(['merge-base', revision, published])).trim();
+    } catch {
       throw new NotebookError('invalid_request');
+    }
+    if (mergeBase !== revision) throw new NotebookError('invalid_request');
+    await this.inspectRevisionAsync(revision);
   }
 
   /**
