@@ -51,6 +51,7 @@ pub(crate) use attempt_runtime::{
 pub(crate) use exec_ctx::{AttemptCancelHandle, ManualClock, OwnerBudget};
 pub(crate) use exec_ctx::{
     Clock, EpochCancelToken, ExecAbortReason, ExecCtx, ExecDeadline, RegisteredChild, SystemClock,
+    run_bounded_systemctl,
 };
 
 // --- Credential slots ---

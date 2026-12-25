@@ -184,6 +184,7 @@ impl CoreProcess {
                 identity_id: IDENTITY.into(),
                 deployment_id: self.deployment_id.clone(),
             },
+            healthy_backoff_reset_hook: None,
         }
     }
 

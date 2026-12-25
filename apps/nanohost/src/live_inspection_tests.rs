@@ -30,7 +30,7 @@ const EPOCH: &str = "hepoch_019af584-0001-7abc-8123-456789abcdef";
 const MACHINE_DIGEST: &str = "6ed6653dba3d6aee8110c6e23de37f15c609b8a6e29aa164d1acace604e5cb7e";
 const UNIT_DIGEST: &str = "e428c3859b06b474a99bd455572a79e9743048737898747bfb059463775f57f7";
 // Independent SHA-256 of the sorted property map, with no ExecStop command.
-const EFFECTIVE_DIGEST: &str = "67383c6b08c8f4b18305a724f47b27b78ef425cc926c80b54a6458be1464357e";
+const EFFECTIVE_DIGEST: &str = "559f26e1c44d1c1587a11fadfd78f5664c4af81128041a942d1e6c380209d1ff";
 static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 
 /// Drives the actual native handshake while the test controls readiness EOF.
@@ -478,7 +478,7 @@ fn uid() -> u32 {
 
 /// Builds the complete accepted property set without importing producer constants.
 fn unit_properties(pid: u32) -> String {
-    let names = "Type NotifyAccess ExecStart ExecStop ExecStopPost User Group SupplementaryGroups DynamicUser NoNewPrivileges PrivateMounts PrivateTmp ProtectSystem ProtectHome InaccessiblePaths ReadOnlyPaths ReadWritePaths BindPaths BindReadOnlyPaths TemporaryFileSystem RootDirectory RootImage WorkingDirectory EnvironmentFiles LoadCredential LoadCredentialEncrypted PassEnvironment UnsetEnvironment Slice KillMode Restart RestartUSec RestartPreventExitStatus TimeoutStopUSec CapabilityBoundingSet AmbientCapabilities RestrictNamespaces RestrictAddressFamilies SystemCallFilter DevicePolicy DeviceAllow DropInPaths";
+    let names = "Type ExecStart ExecStop ExecStopPost User Group SupplementaryGroups DynamicUser NoNewPrivileges PrivateMounts PrivateTmp ProtectSystem ProtectHome InaccessiblePaths ReadOnlyPaths ReadWritePaths BindPaths BindReadOnlyPaths TemporaryFileSystem RootDirectory RootImage WorkingDirectory EnvironmentFiles LoadCredential LoadCredentialEncrypted PassEnvironment UnsetEnvironment Slice KillMode Restart RestartUSec RestartPreventExitStatus TimeoutStopUSec CapabilityBoundingSet AmbientCapabilities RestrictNamespaces RestrictAddressFamilies SystemCallFilter DevicePolicy DeviceAllow DropInPaths";
     let mut fields: BTreeMap<&str, String> = names
         .split_whitespace()
         .map(|name| (name, String::new()))
@@ -486,7 +486,6 @@ fn unit_properties(pid: u32) -> String {
     let kill = "{ path=/usr/bin/systemctl ; argv[]=/usr/bin/systemctl kill --signal=SIGKILL --kill-whom=all openkit-nanohost.slice ; ignore_errors=yes ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0 }";
     for (name, value) in [
         ("Type", "simple"),
-        ("NotifyAccess", "main"),
         (
             "ExecStart",
             "{ path=/usr/lib/openkit/nanohost ; argv[]=/usr/lib/openkit/nanohost ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0 }",
@@ -780,7 +779,7 @@ async fn live_inspection_accepts_systemd_empty_property_omissions() {
             let mut text = host.unit.lock().unwrap();
             let omitted = without_unit_line(text.as_str(), "ExecStop");
             let omitted = without_unit_line(&omitted, "DeviceAllow");
-            assert_eq!(omitted.lines().count(), 44);
+            assert_eq!(omitted.lines().count(), 43);
             *text = omitted;
         }
         let _server = InspectionServer::start_fixture(host.state(), host.fixture()).unwrap();

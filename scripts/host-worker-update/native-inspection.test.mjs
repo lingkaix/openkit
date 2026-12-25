@@ -74,13 +74,12 @@ after(async () => {
 /** Independent accepted unit fixture; only its canonical digest leaves the real producer. */
 function unitProperties() {
   const properties = Object.fromEntries(
-    'Type NotifyAccess ExecStart ExecStop ExecStopPost User Group SupplementaryGroups DynamicUser NoNewPrivileges PrivateMounts PrivateTmp ProtectSystem ProtectHome InaccessiblePaths ReadOnlyPaths ReadWritePaths BindPaths BindReadOnlyPaths TemporaryFileSystem RootDirectory RootImage WorkingDirectory EnvironmentFiles LoadCredential LoadCredentialEncrypted PassEnvironment UnsetEnvironment Slice KillMode Restart RestartUSec RestartPreventExitStatus TimeoutStopUSec CapabilityBoundingSet AmbientCapabilities RestrictNamespaces RestrictAddressFamilies SystemCallFilter DevicePolicy DeviceAllow DropInPaths'
+    'Type ExecStart ExecStop ExecStopPost User Group SupplementaryGroups DynamicUser NoNewPrivileges PrivateMounts PrivateTmp ProtectSystem ProtectHome InaccessiblePaths ReadOnlyPaths ReadWritePaths BindPaths BindReadOnlyPaths TemporaryFileSystem RootDirectory RootImage WorkingDirectory EnvironmentFiles LoadCredential LoadCredentialEncrypted PassEnvironment UnsetEnvironment Slice KillMode Restart RestartUSec RestartPreventExitStatus TimeoutStopUSec CapabilityBoundingSet AmbientCapabilities RestrictNamespaces RestrictAddressFamilies SystemCallFilter DevicePolicy DeviceAllow DropInPaths'
       .split(' ')
       .map((name) => [name, ''])
   );
   Object.assign(properties, {
     Type: 'simple',
-    NotifyAccess: 'main',
     PrivateMounts: 'yes',
     TemporaryFileSystem: '/run:mode=0755',
     BindReadOnlyPaths: '-/run/systemd:/run/systemd:rbind -/run/dbus:/run/dbus:rbind',

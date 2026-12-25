@@ -80,6 +80,9 @@ struct NanoHostSessionInputs {
     transport: VerifiedSessionTransport,
     /// Fixed marker owner; test fixtures bind it to their private root.
     rebuild_marker: PathBuf,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    healthy_backoff_reset_hook: Option<(Duration, Arc<dyn Fn() -> bool + Send + Sync>)>,
 }
 
 /// Delay between failed successor connection attempts.
@@ -96,209 +99,33 @@ const OBJECT_EXCHANGE_IDLE_INTERVAL: Duration = Duration::from_millis(500);
 /// `RestartMaxDelaySec=5min`.
 const HEALTHY_RESTART_BACKOFF_RESET_DELAY: Duration = Duration::from_secs(60);
 
-/// Bound for the systemd restart-backoff query and fallback `systemctl reset-failed` call.
+/// Bound for the single `systemctl reset-failed` call on `openkit-nanohost.service`.
 #[cfg_attr(test, allow(dead_code))]
 const SYSTEMCTL_RESTART_RESET_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Extracts a safe systemd `*.service` unit name from one unified cgroup v2 `/proc/self/cgroup` body.
-fn parse_systemd_service_unit_from_cgroup(cgroup_text: &str) -> Option<String> {
-    let mut lines = cgroup_text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    let line = lines.next()?;
-    if lines.next().is_some() {
-        return None;
-    }
-    let path = line.strip_prefix("0::")?;
-    if !path.starts_with('/') {
-        return None;
-    }
-    let mut last = None;
-    for component in path.split('/').filter(|part| !part.is_empty()) {
-        if component == "." || component == ".." {
-            return None;
-        }
-        last = Some(component);
-    }
-    let unit = last?;
-    if !unit.ends_with(".service")
-        || unit.len() <= ".service".len()
-        || unit.len() > 255
-        || !unit
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b':'))
-    {
-        return None;
-    }
-    Some(unit.to_owned())
-}
-
-/// Sends `RESTART_RESET=1` to systemd's `$NOTIFY_SOCKET` without blocking (systemd >= 258).
-fn send_systemd_restart_reset(notify_socket: &std::ffi::OsStr) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::net::UnixDatagram;
-
-    let bytes = notify_socket.as_bytes();
-    if bytes.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "empty notify socket",
-        ));
-    }
-    let socket = UnixDatagram::unbound()?;
-    socket.set_nonblocking(true)?;
-    let payload = b"RESTART_RESET=1";
-    let sent = if bytes[0] == b'@' {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::linux::net::SocketAddrExt;
-            let addr = std::os::unix::net::SocketAddr::from_abstract_name(&bytes[1..])?;
-            socket.send_to_addr(payload, &addr)?
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "abstract notify socket unsupported",
-            ));
-        }
-    } else {
-        socket.send_to(payload, Path::new(notify_socket))?
-    };
-    if sent != payload.len() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WriteZero,
-            "short notify datagram write",
-        ));
-    }
-    Ok(())
-}
-
-/// Runs one fixed `/usr/bin/systemctl` command under `deadline`, capturing bounded stdout.
-#[cfg_attr(test, allow(dead_code))]
-fn run_bounded_systemctl(args: &[&str], deadline: std::time::Instant) -> Option<String> {
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
-    use std::process::Stdio;
-
-    if SystemClock::std_now() >= deadline {
-        return None;
-    }
-    let mut cmd = exec_core::ExecCtx::command_pgid("/usr/bin/systemctl");
-    cmd.env_clear()
-        .env("LC_ALL", "C")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let bound = exec_core::ExecDeadline::from_std_deadline(deadline);
-    let mut registered = bound.spawn_pgid(&mut cmd).ok()?.ok()?;
-    let mut stdout = match registered.take_stdout() {
-        Some(stdout) => stdout,
-        None => {
-            let _ = registered.kill_and_reap();
-            return None;
-        }
-    };
-    let read_result = (|| -> Option<String> {
-        // SAFETY: `fcntl` sets `O_NONBLOCK` on our owned pipe descriptor.
-        if unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 256];
-        loop {
-            if SystemClock::std_now() >= deadline {
-                return None;
-            }
-            match stdout.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(count) => {
-                    bytes.extend_from_slice(&chunk[..count]);
-                    if bytes.len() > 1024 {
-                        return None;
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    exec_core::ExecCtx::sleep_blocking_step(Duration::from_millis(5));
-                }
-                Err(_) => return None,
-            }
-        }
-        String::from_utf8(bytes).ok()
-    })();
-    drop(stdout);
-    match read_result {
-        Some(text) => match registered.wait_blocking() {
-            Ok(status) if status.success() => Some(text),
-            _ => None,
-        },
-        None => {
-            let _ = registered.kill_and_reap();
-            None
-        }
-    }
-}
-
-/// Checks `NRestarts` and invokes `systemctl reset-failed` only if a counter remains non-zero
-/// (covers systemd 254-257 where `RESTART_RESET=1` is ignored).
-#[cfg_attr(test, allow(dead_code))]
-fn reset_systemd_restart_backoff_fallback(unit: &str) -> bool {
-    let deadline = SystemClock::std_now() + SYSTEMCTL_RESTART_RESET_TIMEOUT;
-    let Some(output) = run_bounded_systemctl(
-        &[
-            "--no-pager",
-            "show",
-            "--property=NRestarts",
-            "--value",
-            "--",
-            unit,
-        ],
-        deadline,
-    ) else {
-        return false;
-    };
-    let Ok(n_restarts) = output.trim().parse::<u64>() else {
-        return false;
-    };
-    if n_restarts == 0 {
-        return true;
-    }
-    run_bounded_systemctl(&["--no-pager", "reset-failed", "--", unit], deadline).is_some()
-}
-
-/// Resets systemd's restart backoff counter for the current NanoHost service process.
+/// Resets systemd's restart backoff counter for `openkit-nanohost.service` using one bounded
+/// `systemctl reset-failed` call (works on every systemd version that supports `RestartSteps=`).
 #[cfg(not(test))]
 async fn reset_systemd_restart_backoff_current_process() -> bool {
-    let notify_socket = std::env::var_os("NOTIFY_SOCKET");
-    let under_systemd = notify_socket.is_some() || std::env::var_os("INVOCATION_ID").is_some();
-    if !under_systemd {
+    if std::env::var_os("INVOCATION_ID").is_none() {
         return true;
     }
-    let notify_sent = notify_socket
-        .as_deref()
-        .is_some_and(|socket| send_systemd_restart_reset(socket).is_ok());
-    if notify_sent {
-        // Give systemd >= 258 a brief moment to apply `RESTART_RESET=1` before checking `NRestarts`.
-        exec_core::ExecCtx::sleep_async_step(Duration::from_millis(250)).await;
-    }
-    let unit = read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|text| parse_systemd_service_unit_from_cgroup(&text));
-    match unit {
-        Some(unit) => {
-            match AttemptRuntime::spawn_epoch_blocking("session.systemd_restart_reset", move || {
-                reset_systemd_restart_backoff_fallback(&unit)
-            })
-            .await
-            {
-                Ok(done) => done,
-                Err(_) => notify_sent,
-            }
-        }
-        None => notify_sent,
-    }
+    AttemptRuntime::spawn_epoch_blocking("session.systemd_restart_reset", || {
+        let deadline = SystemClock::std_now() + SYSTEMCTL_RESTART_RESET_TIMEOUT;
+        exec_core::run_bounded_systemctl(
+            &[
+                "--no-pager",
+                "reset-failed",
+                "--",
+                "openkit-nanohost.service",
+            ],
+            deadline,
+            1024,
+        )
+        .is_some()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Spawns one standing task that invokes `reset_fn` once after `delay` of continuous connected
@@ -402,6 +229,8 @@ fn parse_nanohost_session_inputs(
         },
         slot_paths,
         transport,
+        #[cfg(test)]
+        healthy_backoff_reset_hook: None,
     })
 }
 
@@ -3234,6 +3063,21 @@ async fn run_sessions(
                     } else {
                         None
                     };
+                    #[cfg(test)]
+                    let _healthy_backoff_reset = if !restart_backoff_reset_done
+                        && initial_startup_deadline.is_none()
+                        && let Some((delay, hook)) =
+                            session_inputs.healthy_backoff_reset_hook.as_ref()
+                    {
+                        let hook = Arc::clone(hook);
+                        Some(spawn_healthy_restart_reset_task(
+                            *delay,
+                            Arc::clone(&backoff_reset_completed),
+                            move || async move { hook() },
+                        ))
+                    } else {
+                        None
+                    };
                     loop {
                         match drain_object_events_bounded(
                             &mut session_loop,
@@ -3860,6 +3704,7 @@ mod tests {
             rendezvous_url: url.to_string(),
             slot_paths,
             selection_context,
+            healthy_backoff_reset_hook: None,
         }
     }
 
@@ -4241,6 +4086,7 @@ mod tests {
                 identity_id: "fixture-host".into(),
                 deployment_id: "fixture-deployment".into(),
             },
+            healthy_backoff_reset_hook: None,
         };
         let (mut coordinator, _) =
             crate::epoch_runtime::EpochCoordinator::collection_fixture(&root.0);
@@ -4329,6 +4175,7 @@ mod tests {
             rendezvous_url: url,
             slot_paths,
             selection_context,
+            healthy_backoff_reset_hook: None,
         };
         let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
         let physical_epoch = coordinator.physical_epoch().to_string();
@@ -7071,79 +6918,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn systemd_service_unit_parses_only_valid_service_cgroup_paths() {
-        assert_eq!(
-            crate::parse_systemd_service_unit_from_cgroup(
-                "0::/openkit.slice/openkit-nanohost.slice/openkit-nanohost.service\n"
-            ),
-            Some("openkit-nanohost.service".to_owned())
-        );
-        assert_eq!(
-            crate::parse_systemd_service_unit_from_cgroup(
-                "0::/system.slice/openkit-probe@1.service\n"
-            ),
-            Some("openkit-probe@1.service".to_owned())
-        );
-        for invalid in [
-            "",
-            "1:name=systemd:/system.slice/openkit-nanohost.service\n",
-            "0::/openkit.slice/openkit-nanohost.slice/docker.scope\n",
-            "0::/openkit.slice/../openkit-nanohost.service\n",
-            "0::/openkit.slice/.service\n",
-            "0::/openkit.slice/bad unit.service\n",
-            "0::/openkit.slice/a.service\n0::/openkit.slice/b.service\n",
-        ] {
-            assert_eq!(
-                crate::parse_systemd_service_unit_from_cgroup(invalid),
-                None,
-                "invalid cgroup text must be rejected: {invalid:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn systemd_restart_reset_datagram_reaches_notify_socket() {
-        use std::os::unix::net::UnixDatagram;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let dir = std::env::temp_dir().join(format!(
-            "nanohost-notify-reset-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock_path = dir.join("notify.sock");
-        let receiver = UnixDatagram::bind(&sock_path).unwrap();
-        receiver
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        crate::send_systemd_restart_reset(sock_path.as_os_str()).unwrap();
-        let mut buf = [0u8; 64];
-        let n = receiver.recv(&mut buf).unwrap();
-        assert_eq!(&buf[..n], b"RESTART_RESET=1");
-        let _ = std::fs::remove_dir_all(&dir);
-
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::linux::net::SocketAddrExt;
-            let abstract_name = format!("openkit-notify-reset-{}", std::process::id());
-            let addr = std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes())
-                .unwrap();
-            let receiver = UnixDatagram::bind_addr(&addr).unwrap();
-            receiver
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let env_value = std::ffi::OsString::from(format!("@{abstract_name}"));
-            crate::send_systemd_restart_reset(&env_value).unwrap();
-            let n = receiver.recv(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"RESTART_RESET=1");
-        }
-    }
-
     #[tokio::test]
     async fn healthy_restart_reset_task_cancels_before_threshold_and_fires_once_after() {
         use std::sync::Arc;
@@ -7190,5 +6964,116 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
         assert!(healthy_done.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn run_sessions_resets_restart_backoff_only_after_sustained_ready_session() {
+        use crate::boundary_tests::test_support::session_fixture::{CorePeer, exchange};
+        use crate::epoch_runtime::{EpochCoordinator, EpochFault};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = std::env::temp_dir().join(format!(
+            "nanohost-backoff-session-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Case 1: member fails immediately after readiness — reset must NOT fire.
+        let early_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+            let mut notify = Some(seen_tx);
+            let peer = CorePeer::start(move |seen, _| {
+                if let Some(tx) = notify.take() {
+                    let _ = tx.send(());
+                }
+                exchange(seen, 1, &[])
+            })
+            .await;
+            let case_root = root.join("early");
+            std::fs::create_dir_all(&case_root).unwrap();
+            let mut inputs = loopback_session_inputs(&case_root, &peer.url);
+            inputs.healthy_backoff_reset_hook = Some((
+                Duration::from_millis(250),
+                Arc::new({
+                    let calls = Arc::clone(&early_calls);
+                    move || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        true
+                    }
+                }),
+            ));
+            let (mut coordinator, _) = EpochCoordinator::collection_fixture(&case_root);
+            coordinator.fixture_invalidation_reports(&case_root);
+            let members = coordinator.fixture_invalidation_requester();
+            let host = super::run_sessions_fixture(
+                inputs,
+                coordinator,
+                None,
+                tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+            );
+            tokio::pin!(host);
+            tokio::select! {
+                result = &mut host => panic!("Host ended before initial exchange: {}", result.unwrap_err()),
+                ready = tokio::time::timeout(Duration::from_secs(5), seen_rx) => ready.unwrap().unwrap(),
+            }
+            members.send(Some(EpochFault::MemberExited(None))).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut host)
+                .await
+                .unwrap();
+            drop(peer);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(early_calls.load(Ordering::SeqCst), 0);
+
+        // Case 2: connected, ready session stays healthy past threshold — reset fires once.
+        let healthy_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let (reset_tx, reset_rx) = tokio::sync::oneshot::channel();
+            let reset_notify = Mutex::new(Some(reset_tx));
+            let peer = CorePeer::start(|seen, _| exchange(seen, 1, &[])).await;
+            let case_root = root.join("healthy");
+            std::fs::create_dir_all(&case_root).unwrap();
+            let mut inputs = loopback_session_inputs(&case_root, &peer.url);
+            inputs.healthy_backoff_reset_hook = Some((
+                Duration::from_millis(50),
+                Arc::new({
+                    let calls = Arc::clone(&healthy_calls);
+                    move || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if let Some(tx) = reset_notify.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        true
+                    }
+                }),
+            ));
+            let (mut coordinator, _) = EpochCoordinator::collection_fixture(&case_root);
+            coordinator.fixture_invalidation_reports(&case_root);
+            let members = coordinator.fixture_invalidation_requester();
+            let host = super::run_sessions_fixture(
+                inputs,
+                coordinator,
+                None,
+                tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
+            );
+            tokio::pin!(host);
+            tokio::select! {
+                result = &mut host => panic!("Host ended before healthy reset: {}", result.unwrap_err()),
+                fired = tokio::time::timeout(Duration::from_secs(5), reset_rx) => fired.unwrap().unwrap(),
+            }
+            members.send(Some(EpochFault::MemberExited(None))).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut host)
+                .await
+                .unwrap();
+            drop(peer);
+        }
+        assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

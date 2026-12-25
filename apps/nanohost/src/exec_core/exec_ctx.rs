@@ -256,6 +256,76 @@ pub fn command_pgid(program: impl AsRef<OsStr>) -> Command {
     cmd
 }
 
+/// Runs one fixed `/usr/bin/systemctl` command under `deadline`, capturing bounded UTF-8 stdout
+/// via a non-blocking pipe and killing the child process group on any error or timeout.
+pub(crate) fn run_bounded_systemctl(
+    args: &[&str],
+    deadline: Instant,
+    max_stdout_bytes: usize,
+) -> Option<String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let mut cmd = command_pgid("/usr/bin/systemctl");
+    cmd.env_clear()
+        .env("LC_ALL", "C")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let bound = ExecDeadline::from_std_deadline(deadline);
+    let mut registered = bound.spawn_pgid(&mut cmd).ok()?.ok()?;
+    let mut output = match registered.take_stdout() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = registered.kill_and_reap();
+            return None;
+        }
+    };
+    let read_result = (|| -> Option<String> {
+        // SAFETY: fcntl acts on our owned pipe descriptor; O_NONBLOCK changes no owner.
+        if unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            match output.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => {
+                    bytes.extend_from_slice(&chunk[..count]);
+                    if bytes.len() > max_stdout_bytes {
+                        return None;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    sleep_blocking_step(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
+        String::from_utf8(bytes).ok()
+    })();
+    drop(output);
+    match read_result {
+        Some(text) => match registered.wait_blocking() {
+            Ok(status) if status.success() => Some(text),
+            _ => None,
+        },
+        None => {
+            let _ = registered.kill_and_reap();
+            None
+        }
+    }
+}
+
 /// Sleeps a blocking caller for a bounded poll step via `exec_ctx` (SC3).
 pub fn sleep_blocking_step(step: Duration) {
     std::thread::sleep(step);

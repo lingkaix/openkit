@@ -4,7 +4,6 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-NotifyAccess=main
 EnvironmentFile=/etc/openkit/nanohost.env
 PrivateMounts=yes
 TemporaryFileSystem=/run:mode=0755

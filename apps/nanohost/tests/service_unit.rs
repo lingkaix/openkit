@@ -7,8 +7,7 @@ const SLICE_KILL: &str =
     "-/usr/bin/systemctl kill --signal=SIGKILL --kill-whom=all openkit-nanohost.slice";
 
 /// Keys whose effective value is one `[Service]` assignment.
-const SERVICE_POLICY: [&str; 9] = [
-    "NotifyAccess",
+const SERVICE_POLICY: [&str; 8] = [
     "TemporaryFileSystem",
     "BindReadOnlyPaths",
     "Restart",
@@ -112,10 +111,6 @@ fn wp3a_u3a2_service_unit_owns_one_bounded_fail_stop_slice() {
         directives
             .iter()
             .any(|line| line == "EnvironmentFile=/etc/openkit/nanohost.env")
-    );
-    assert_eq!(
-        service_policy(&rows, "NotifyAccess").expect("NotifyAccess"),
-        "main"
     );
     assert!(directives.iter().any(|line| line == "PrivateMounts=yes"));
     assert_eq!(
