@@ -1247,7 +1247,7 @@ async function evaluateWorkerReachInSnapshot(input: {
       entry,
       ownThreadAudience,
       reachKey: canonicalJsonText(reachPayload),
-      exposureDigest: sha256CanonicalJson(reachPayload),
+      exposureDigest: `sha256:${sha256CanonicalJson(reachPayload)}`,
     },
   };
 }
@@ -1600,6 +1600,40 @@ async function evaluateWorkerSetParity(input: {
       return { ok: true, evaluated };
     }
   );
+}
+
+/**
+ * Computes the creator's exact v2 sharing group and exposure digest before `join-participant` on a
+ * newly allocated Sandbox. Returns `null` when the creator is restricted-placement (e.g. Goal Task,
+ * automation, harness login, runtime-file secret) or missing a required fact, in which case the
+ * creator's Sandbox stays unshareable (`exposureVersion: '1'`).
+ */
+export async function evaluateCreatorSharingEnvelope(input: {
+  readonly owner: SharingEvaluationOwner;
+  readonly creator: SharingWorkerContext;
+  readonly nowMs?: number | undefined;
+}): Promise<{
+  readonly sharingGroup: string;
+  readonly exposureDigest: string;
+  readonly exposureVersion: typeof SHARED_SANDBOX_EXPOSURE_VERSION;
+  readonly subject: TurnSharingSubject;
+} | null> {
+  const result = await evaluateWorkerSetParity({
+    owner: input.owner,
+    workspaceId: input.creator.workspaceId,
+    workers: [input.creator],
+    disposedThreadIds: [],
+    disposedResidualDeclarations: [],
+    nowMs: input.nowMs ?? Date.now(),
+  });
+  if (!result.ok) return null;
+  const reach = result.evaluated[0]!;
+  return {
+    sharingGroup: reach.subject.sharingGroupKey,
+    exposureDigest: reach.exposureDigest,
+    exposureVersion: SHARED_SANDBOX_EXPOSURE_VERSION,
+    subject: reach.subject,
+  };
 }
 
 /**

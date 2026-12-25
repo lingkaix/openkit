@@ -1349,6 +1349,7 @@ export interface OpenExecutionSandboxSummary {
   readonly attemptPhase: 'open' | 'closing' | 'closed' | null;
   readonly attemptDisposition: 'not_accepted' | 'accepted' | 'unknown' | null;
   readonly desiredWant: 'run' | 'absent' | 'forget' | null;
+  readonly desiredDeleteRequestId: string | null;
   readonly desiredExactStopProved: boolean;
   readonly desiredNeverStarted: boolean;
   /**
@@ -1403,6 +1404,7 @@ interface DesiredSandboxInspection {
   readonly everContacted: number | null;
   readonly originEpochId: string | null;
   readonly specJson: string | null;
+  readonly deleteRequestId: string | null;
   readonly lastStatusJson: string | null;
   readonly settlementMetaJson: string | null;
   readonly exactStopProved: boolean;
@@ -1459,6 +1461,7 @@ function inspectDesiredSandboxInTx(
       everContacted: null,
       originEpochId: null,
       specJson: null,
+      deleteRequestId: null,
       lastStatusJson: null,
       settlementMetaJson: null,
       exactStopProved: false,
@@ -1515,11 +1518,21 @@ function inspectDesiredSandboxInTx(
       // Remain unproved.
     }
   }
+  let deleteRequestId: string | null = null;
+  try {
+    const parsedSpec = JSON.parse(desired.specJson) as { readonly deleteRequestId?: unknown };
+    if (typeof parsedSpec.deleteRequestId === 'string') {
+      deleteRequestId = parsedSpec.deleteRequestId;
+    }
+  } catch {
+    deleteRequestId = null;
+  }
   return {
     want: desired.want,
     everContacted: desired.everContacted,
     originEpochId: desired.originEpochId,
     specJson: desired.specJson,
+    deleteRequestId,
     lastStatusJson: desired.lastStatusJson,
     settlementMetaJson: desired.settlementMetaJson,
     exactStopProved,
@@ -5510,6 +5523,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           attemptPhase: latestAttempt?.phase ?? null,
           attemptDisposition: latestAttempt?.disposition ?? null,
           desiredWant: desired.want,
+          desiredDeleteRequestId: desired.deleteRequestId,
           desiredExactStopProved: desired.exactStopProved,
           desiredNeverStarted: desired.neverStarted,
           workerDoneAt,
@@ -5637,8 +5651,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         payload,
         'execution.sandbox.list-peers-for-turn'
       ),
-    bindSubject: (input: { readonly workspaceId: string; readonly turnId: string }) =>
-      `${input.workspaceId}:${input.turnId}`,
+    bindSubject: () => 'nanohost',
     authorize: authorizeCoreOnly,
     validateOutput: (value: unknown) => value as SandboxPeersForTurn | null,
     handler: (

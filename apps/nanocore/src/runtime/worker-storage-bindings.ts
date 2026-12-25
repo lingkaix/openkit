@@ -352,7 +352,7 @@ export async function reserveWorkerStorageAttachment(
 /** Admits a joining Worker as a contributor on an already-attached Volume without altering its reservation. */
 export async function admitWorkerStorageContributor(
   coreDb: Pick<CoreDb, 'dataRoot'>,
-  input: WorkerStorageAudienceSelection & {
+  input: Omit<WorkerStorageAudienceSelection, 'expectedRevision'> & {
     readonly now?: string;
     readonly reuseWorkSlotRef?: string;
   },

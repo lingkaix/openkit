@@ -375,7 +375,7 @@ async function lastingPort(): Promise<number> {
  *
  * @param slots Where the credential is; a copied Data Root keeps the place of its original.
  */
-async function configureHost(
+export async function configureHost(
   dataRoot: string,
   slots = join(dirname(dataRoot), 'host-credentials'),
   identityId = 'stand-in-host'
@@ -393,6 +393,7 @@ async function configureHost(
     JSON.stringify({
       ...authored,
       nanohost: {
+        ...(authored.nanohost ?? {}),
         bind: { host: '127.0.0.1', port },
         credentialRef: 'nanohost-transport:stand-in',
         credentialSlots: { A: slot('A'), B: slot('B') },
@@ -1835,8 +1836,12 @@ export async function dailyBackupIsMade(
   });
 }
 
-/** The request by which an administrator has the Worker image of the shipped agent prepared, in a new Thread. */
-export async function preparationOfTheImage(core: Core, { session }: Person) {
+/** The request by which an administrator has the Worker image of a shipped agent prepared, in a new Thread. */
+export async function preparationOfTheImage(
+  core: Core,
+  { session }: Person,
+  agentFile = AGENT_FILE
+) {
   const { receivingThreadId: administrationThreadId } = ok(
     await core.call(
       'administration.conversation-submit',
@@ -1844,21 +1849,26 @@ export async function preparationOfTheImage(core: Core, { session }: Person) {
       session
     )
   );
-  const content = await readFile(join(core.dataRoot, 'config', AGENT_FILE), 'utf8');
+  const content = await readFile(join(core.dataRoot, 'config', agentFile), 'utf8');
   const agent = JSON.parse(content);
   return {
     administrationThreadId,
-    configuration: { expectedRevision: sha256(content), fileId: AGENT_FILE },
+    configuration: { expectedRevision: sha256(content), fileId: agentFile },
     declaration: agent.runtime.image,
     replaceNow: null,
     target: { agentId: agent.id, kind: 'agent' },
   };
 }
 
-/** An administrator has the Worker image of the shipped agent prepared, and reads what became of it. */
-export async function prepareImage(core: Core, host: OutsideHost, administrator: Person) {
+/** An administrator has the Worker image of a shipped agent prepared, and reads what became of it. */
+export async function prepareImage(
+  core: Core,
+  host: OutsideHost,
+  administrator: Person,
+  agentFile = AGENT_FILE
+) {
   const { session } = administrator;
-  const input = await preparationOfTheImage(core, administrator);
+  const input = await preparationOfTheImage(core, administrator, agentFile);
   const { workspaceId, turnId } = ok(await core.call('worker-environment.prepare', input, session));
   const turn = { workspaceId, threadId: input.administrationThreadId, turnId };
   return eventually(
@@ -1914,6 +1924,19 @@ export type WorkerSeed = Awaited<ReturnType<typeof seedWorkers>>;
 
 /** Changes the authored configuration in a Data Root whose Core does not run yet. */
 export type Author = (dataRoot: string) => Promise<void>;
+
+/** Authors `nanohost.maxActiveTurnsPerSandbox = 1` for cases that test Sandbox-slot limits at 1 Worker per Sandbox. */
+export const oneWorkerPerSandbox: Author = async (dataRoot) => {
+  const path = join(dataRoot, 'config', 'server.jsonc');
+  const authored = JSON.parse(await readFile(path, 'utf8'));
+  await writeFile(
+    path,
+    JSON.stringify({
+      ...authored,
+      nanohost: { ...(authored.nanohost ?? {}), maxActiveTurnsPerSandbox: 1 },
+    })
+  );
+};
 
 /** Starts one more copy of a seeded deployment. Its Host exists and is not connected yet. */
 export async function openBeforeTheHost(

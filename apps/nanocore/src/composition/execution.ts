@@ -745,6 +745,10 @@ export function createExecutionModule(
         turnId,
         turnRunnerRef?.secretsOf(turnId) ?? []
       ),
+    checkSharedSandboxParity: (input) =>
+      turnRunnerRef
+        ? turnRunnerRef.checkSharedSandboxParity(input)
+        : Promise.resolve({ allowed: true as const }),
   });
   const turnRunner = createWorkerTurnRunner({
     dataRoot,

@@ -217,6 +217,7 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
+    await shutdownAllCoreStorageClients();
     while (cleanups.length > 0) await cleanups.pop()?.();
   });
 
@@ -586,7 +587,6 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
         backendLineage: { kind: 'reference', imageRef: `fixture@${IMAGE_DIGEST}` },
         lineage: { workspaceId: fixture.workspaceId, threadId: w.threadId, turnId: w.turnId },
         sandboxBindingRef: sbx.sandboxBindingRef,
-        observedAt: BASE_TIME,
       });
       await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
         kind: 'join-participant',

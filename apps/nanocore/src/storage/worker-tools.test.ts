@@ -232,6 +232,8 @@ it('A-POL-118: a Tool that Policy prohibits is not offered and has no effect', a
     'knowledge_ask',
     'knowledge_tell',
     SUBMIT,
+    'work_peer_list',
+    'work_peer_read',
   ]);
   const question = { id: 'side', header: 'Side', question: 'Left or right?', options: null };
   const questions = [{ ...question, isOther: true, isSecret: false }];
