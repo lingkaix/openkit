@@ -7011,7 +7011,10 @@ mod tests {
 
     #[tokio::test]
     async fn registry_acquisition_streams_without_scratch_tar_and_rejects_corrupt_blob() {
+        let _registry_guard = REGISTRY_TEST_LOCK.lock().await;
         let root = test_root("registry-direct-stream");
+        let _root_cleanup = remove_test_root(root.clone());
+        let _fixture_cleanup = clear_fixture_on_drop();
         let store = open_store(&root);
         let config = br#"{"architecture":"arm64","os":"linux","config":{"User":"1000:1000","WorkingDir":"/workspace","Labels":{"org.openkit.worker-runtime.family":"openkit-worker","org.openkit.worker-runtime.version":"1"}}}"#.to_vec();
         // > 5 MiB layer crosses the 4 MiB BoundedBlobWriter + PacedFileWriter sliding window.
@@ -7104,8 +7107,5 @@ mod tests {
                 .await,
             Err(AcquisitionError::InvalidOciResult)
         );
-        super::clear_registry_fixture();
-        let _ = fs::remove_dir_all(&staging_bad);
-        let _ = fs::remove_dir_all(&root);
     }
 }
