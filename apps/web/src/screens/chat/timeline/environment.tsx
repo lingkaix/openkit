@@ -40,6 +40,7 @@ function metricRole(source: string | null): string {
   if (suffix === 'total') return timelineCopy.usageTotal;
   if (suffix === 'cache_read') return timelineCopy.usageCacheRead;
   if (suffix === 'cache_write') return timelineCopy.usageCacheWrite;
+  if (suffix === 'cost_estimate') return timelineCopy.usageEstimated;
   return '';
 }
 
@@ -56,6 +57,8 @@ export function environmentLines(
     const bound = usage.coverage === 'partial' ? timelineCopy.usageAtLeast : '';
     for (const measurement of usage.measurements) {
       if (!Number.isFinite(measurement.quantity) || measurement.quantity < 0) continue;
+      // A sum of small costs carries binary noise in its last digits.
+      const quantity = Number(measurement.quantity.toPrecision(12));
       const category = CATEGORY[measurement.category] ?? '';
       const unit = UNIT[measurement.unit] ?? '';
       const detail = [
@@ -65,11 +68,7 @@ export function environmentLines(
       ]
         .filter((part) => part.length > 0)
         .join(' ');
-      lines.push(
-        detail.length > 0
-          ? `${bound}${measurement.quantity} ${detail}`
-          : `${bound}${measurement.quantity}`
-      );
+      lines.push(detail.length > 0 ? `${bound}${quantity} ${detail}` : `${bound}${quantity}`);
     }
   }
   if (fallback && fallback.callsWithFallback > 0) {

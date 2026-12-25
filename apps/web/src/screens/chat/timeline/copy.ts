@@ -35,6 +35,7 @@ export const timelineCopy = {
   usageTotal: 'total',
   usageCacheRead: 'cache read',
   usageCacheWrite: 'cache write',
+  usageEstimated: 'estimated',
   usageLlm: 'llm',
   usageTool: 'tool',
   usageRuntime: 'runtime',

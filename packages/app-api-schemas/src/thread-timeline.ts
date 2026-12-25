@@ -276,7 +276,7 @@ export const TimelineRunEntrySchema = z.object({
   /** Actual reached route members only; no inferred serving model or current configuration. */
   fallback: z
     .object({
-      callsWithFallback: z.number().int().nonnegative().max(16),
+      callsWithFallback: z.number().int().nonnegative(),
       coverage: z.enum(['complete', 'partial']),
     })
     .nullable()

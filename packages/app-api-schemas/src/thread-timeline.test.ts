@@ -69,7 +69,7 @@ describe('bounded Thread timeline contract', () => {
     ).toBe(false);
   });
 
-  it('bounds recorded fallback counts without defaulting historical absence to zero', () => {
+  it('counts recorded fallbacks without a maximum and without defaulting historical absence to zero', () => {
     const fallback = TimelineRunEntrySchema.shape.fallback;
     expect(fallback.parse({ callsWithFallback: 0, coverage: 'complete' })).toEqual({
       callsWithFallback: 0,
@@ -77,7 +77,8 @@ describe('bounded Thread timeline contract', () => {
     });
     expect(fallback.parse(null)).toBeNull();
     expect(fallback.parse(undefined)).toBeUndefined();
-    for (const callsWithFallback of [-1, 0.5, 17])
+    expect(fallback.safeParse({ callsWithFallback: 17, coverage: 'complete' }).success).toBe(true);
+    for (const callsWithFallback of [-1, 0.5])
       expect(fallback.safeParse({ callsWithFallback, coverage: 'complete' }).success).toBe(false);
   });
   it('classifies every protocol Item with only the shared narrative/step fact', () => {

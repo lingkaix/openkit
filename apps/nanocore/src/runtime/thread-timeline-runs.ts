@@ -2,6 +2,7 @@ import type { TimelineItem, TimelineRunEntry } from '@openkit/app-api-schemas';
 import type { ItemType } from '@openkit/protocol';
 import { readTurnInterruptAudit } from '../audit-events.js';
 import { boundedJsonText } from '../bounded-read-text.js';
+import { readTurnUsageInTx } from '../capability/gateway-storage.js';
 import { countTurnCollectedFilesInTx } from '../storage/workspace-candidate-diff.js';
 import { isThreadItemSourceType } from '../thread-item-body.js';
 import {
@@ -82,6 +83,7 @@ export function presentRun(reader: TimelineReader, row: TurnRow, budget: number)
     planSegments: readPlanSegments(reader, turn.id, clamp(budget / 3, 128, 1536)),
     interruptedBy: readInterruption(reader, row),
     restrictedReferences: false,
+    ...readUsage(reader, row),
   };
 
   // The answer, the notes and the plan come first; the rest of the story takes what is left.
@@ -196,6 +198,17 @@ function readInterruption(
       ? readTurnInterruptAudit(reader.tx, reader.owner.workspaceId, reader.threadId, turn.id)
       : null;
   return { visibility: 'available', actor: event?.actor ?? null };
+}
+
+/** What a run used. Only a reader of the audit may know it, as for the usage page. */
+function readUsage(
+  { tx, owner, threadId, mayReadAudit }: TimelineReader,
+  { turn }: TurnRow
+): Pick<TimelineRunEntry, 'usage' | 'fallback'> {
+  if (!mayReadAudit) return { usage: null, fallback: null };
+  const { workspaceId } = owner;
+  const ended = turn.completedAt !== null;
+  return readTurnUsageInTx(tx, { workspaceId, threadId, turnId: turn.id, ended });
 }
 
 type PlanSegments = NonNullable<TimelineRunEntry['planSegments']>;

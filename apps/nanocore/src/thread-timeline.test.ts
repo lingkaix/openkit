@@ -3,6 +3,12 @@ import { type ThreadTimelineInput, ThreadTimelineResponseSchema } from '@openkit
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { importArtifact, withUploadedFile } from './artifacts.js';
+import {
+  finishCapabilityCall,
+  recordUsage,
+  startCapabilityCall,
+  writeGatewayRouteLineage,
+} from './capability/usage-ledger.js';
 import { pendingRequestAttention } from './history-attention.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
 import { createGate } from './runtime/gate.js';
@@ -22,6 +28,7 @@ const TIME = '2026-12-22T00:00:00.000Z';
 let fixture: WorkspaceFixture;
 let threadId: string;
 let artifactsOpen: boolean;
+let auditOpen: boolean;
 let itemsOnTheirWay: string[];
 
 const caller = (userId: string) => ({
@@ -36,6 +43,7 @@ const core = () => workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_
 beforeEach(async () => {
   fixture = await createWorkspaceFixture([OWNER, MEMBER]);
   artifactsOpen = true;
+  auditOpen = true;
   itemsOnTheirWay = [];
   threadId = await startThread('workspace');
 });
@@ -69,7 +77,8 @@ function operationsOf(userId: string) {
         { actorId: userId, actorAuthority: authority },
         async () => true
       ),
-    mayRead: (_context, _workspaceId, operation) => operation !== 'artifact.read' || artifactsOpen,
+    mayRead: (_context, _workspaceId, operation) =>
+      operation === 'artifact.read' ? artifactsOpen : operation !== 'audit.read' || auditOpen,
     itemsOnTheirWay: () => itemsOnTheirWay,
   });
   const context = {
@@ -151,6 +160,68 @@ async function finishedTurn(items: (turnId: string) => Item[]): Promise<string> 
   const turnId = await startTurn(items);
   await endTurn(core(), turnId, { outcome: 'completed' });
   return turnId;
+}
+
+/**
+ * Records one model call of a Turn: the route member of each attempt in order, and the tokens that
+ * the last one reported, if it answered.
+ */
+async function modelCall(
+  turnId: string,
+  members: readonly string[],
+  tokens?: { input: number; output: number }
+): Promise<void> {
+  const { dataRoot, workspaceId } = fixture;
+  const workspaceDb = { scope: 'workspace' as const, dataRoot, workspaceId };
+  const call = await startCapabilityCall({
+    workspaceDb,
+    workspaceId,
+    authorityActor: { kind: 'user', id: OWNER },
+    threadId,
+    turnId,
+    family: 'llm',
+    operation: 'chat_completions',
+    capabilityId: 'llm.chat_completions',
+    providerRef: 'openai',
+    serviceRef: 'llm-gateway',
+    redactionClass: 'metadata-only',
+    requestId: randomUUID(),
+    summary: 'A model call.',
+  });
+  for (const [index, routeMemberId] of members.entries()) {
+    const answered = tokens !== undefined && index === members.length - 1;
+    await writeGatewayRouteLineage({
+      workspaceDb,
+      call,
+      logicalModelId: 'core',
+      entry: {
+        kind: 'attempt',
+        routeMemberId,
+        providerProfileId: 'openai',
+        providerModel: 'a-model',
+        selectionReason: 'primary',
+        attemptOrder: index,
+        retryIndex: 0,
+        outputBegan: answered,
+        terminalResult: answered ? 'succeeded' : 'failed',
+      },
+    });
+  }
+  const records = Object.entries(tokens ?? {}).map(([kind, quantity]) => ({
+    category: 'llm' as const,
+    unit: 'tokens' as const,
+    quantity,
+    modelId: 'core',
+    providerModel: 'a-model',
+    providerRef: 'openai',
+    source: `llm-gateway-adapter-reported:${kind}`,
+  }));
+  if (records.length) await recordUsage({ workspaceDb, call, records });
+  await finishCapabilityCall({
+    workspaceDb,
+    callId: call.id,
+    status: tokens ? 'succeeded' : 'failed',
+  });
 }
 
 const ids = (items: readonly { id: string }[]) => items.map(({ id }) => id);
@@ -236,6 +307,65 @@ it('shows the answer, the plan and the numbers of a run, and pages through its s
   expect(rest.items.map(({ type }) => type)).toEqual(['file-change']);
   expect(rest.afterCursor).toBeNull();
   expect(ids((await timeline({ cursor: rest.beforeCursor! })).items)).toEqual(ids(page.items));
+});
+
+it('adds up what every call of a run used, and says when that is not all', async () => {
+  const run = async (turnId: string, userId = OWNER) => {
+    const { runs } = await timeline({}, userId);
+    const { usage, fallback } = runs.find(({ id }) => id === turnId)!;
+    return { usage, fallback };
+  };
+  const tokens = { input: 10, output: 5 };
+  const used = (calls: number, coverage: 'complete' | 'partial') => ({
+    coverage,
+    measurements: [
+      ['input', 10 * calls],
+      ['output', 5 * calls],
+    ].map(([kind, quantity]) => ({
+      category: 'llm',
+      unit: 'tokens',
+      source: `llm-gateway-adapter-reported:${kind}`,
+      quantity,
+    })),
+  });
+
+  const turnId = await startTurn();
+  expect(await run(turnId)).toEqual({ usage: null, fallback: null });
+  for (let call = 0; call < 16; call += 1) await modelCall(turnId, ['first'], tokens);
+  // A second attempt on the same route member is no fallback.
+  await modelCall(turnId, ['first', 'first'], tokens);
+  await modelCall(turnId, ['first', 'second'], tokens);
+  expect(await run(turnId)).toEqual({
+    usage: used(18, 'partial'),
+    fallback: { callsWithFallback: 1, coverage: 'partial' },
+  });
+  // The run is over, but nobody knows what the first attempts of the last two calls used.
+  await endTurn(core(), turnId, { outcome: 'completed' });
+  expect(await run(turnId)).toEqual({
+    usage: used(18, 'partial'),
+    fallback: { callsWithFallback: 1, coverage: 'complete' },
+  });
+
+  const known = await startTurn();
+  await modelCall(known, ['first'], tokens);
+  await endTurn(core(), known, { outcome: 'completed' });
+  expect(await run(known)).toEqual({
+    usage: used(1, 'complete'),
+    fallback: { callsWithFallback: 0, coverage: 'complete' },
+  });
+
+  // Nobody knows either what a call used that failed before the model answered.
+  const failed = await startTurn();
+  await modelCall(failed, ['first'], tokens);
+  await modelCall(failed, ['first']);
+  await endTurn(core(), failed, { outcome: 'completed' });
+  expect(await run(failed)).toEqual({
+    usage: used(1, 'partial'),
+    fallback: { callsWithFallback: 0, coverage: 'complete' },
+  });
+
+  auditOpen = false;
+  expect(await run(turnId, MEMBER)).toEqual({ usage: null, fallback: null });
 });
 
 it('stays inside its size limit when every run holds long texts', async () => {

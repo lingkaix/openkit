@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { TimelineRunEntry } from '@openkit/app-api-schemas';
 import {
   type ActorRef,
   ActorRefSchema,
@@ -265,20 +266,6 @@ export interface CapabilityAuditLineage {
   readonly commandRequestId: string;
 }
 
-/** Bounded recorded facts only; private call/member/provider identities never leave this projection. */
-export interface RecordedTurnEnvironment {
-  usage: {
-    measurements: Array<{
-      category: UsageRecord['category'];
-      unit: UsageRecord['unit'];
-      source: string | null;
-      quantity: number;
-    }>;
-    coverage: 'partial';
-  } | null;
-  fallback: { callsWithFallback: number; coverage: 'complete' | 'partial' } | null;
-}
-
 /** Latest current-session LLM usage joined to a family=llm capability call. */
 export interface CurrentLaunchLlmUsage {
   readonly capabilityCallId: string;
@@ -535,14 +522,6 @@ export interface UsageEvidencePage {
   readonly usageRecords: readonly UsageRecord[];
   readonly moreUsage: boolean;
 }
-
-const TurnEnvironmentReadInputSchema = z
-  .object({
-    workspaceId: z.string().min(1),
-    threadId: z.string().min(1),
-    turnId: z.string().min(1),
-  })
-  .strict();
 
 const LaunchUsageLatestInputSchema = z
   .object({
@@ -2497,120 +2476,80 @@ export function approveMcpDefinitionInTx(
   return admission.schemaSnapshotId;
 }
 
-function readRecordedTurnEnvironmentInTx(
-  tx: StorageReadTx,
-  input: z.infer<typeof TurnEnvironmentReadInputSchema>
-): RecordedTurnEnvironment {
-  const calls = tx.all<{ call_id: string; family: string; schema_version: number }>(
-    `SELECT call_id, family, schema_version
-     FROM capability_calls INDEXED BY capability_calls_turn_family_idx
-     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ?
-     ORDER BY family, started_at, call_id LIMIT 17`,
-    input.workspaceId,
-    input.threadId,
-    input.turnId
-  );
-  const measurements = new Map<
-    string,
-    {
-      category: UsageRecord['category'];
-      unit: UsageRecord['unit'];
-      source: string | null;
-      quantity: number;
-    }
-  >();
-  let fallbackPartial = calls.length > 16;
-  let fallbackKnown = false;
-  let callsWithFallback = 0;
-  let extensionAllowance = 65_536;
+/** What the recorded calls of one Turn used, and how many of them went on to another route member. */
+export type TurnUsage = Pick<TimelineRunEntry, 'usage' | 'fallback'>;
 
-  for (const call of calls.slice(0, 16)) {
-    try {
-      readRetainedV1({ schemaVersion: call.schema_version }, () => undefined);
-    } catch {
-      fallbackPartial = true;
-      continue;
-    }
-    const rows = tx.all<Record<string, unknown>>(
-      `SELECT usage_id, schema_version, workspace_id, thread_id, turn_id, capability_call_id,
-              category, unit, quantity,
-              CASE WHEN length(CAST(source AS BLOB)) <= 96 THEN source ELSE NULL END AS source,
-              CASE WHEN source IS NOT NULL AND length(CAST(source AS BLOB)) > 96 THEN 1 ELSE 0 END AS oversized_source
-       FROM usage_records INDEXED BY usage_records_capability_call_idx
-       WHERE capability_call_id = ? ORDER BY rowid LIMIT 33`,
-      call.call_id
-    );
-    for (const row of rows.slice(0, 32)) {
-      if (
-        row.workspace_id !== input.workspaceId ||
-        row.thread_id !== input.threadId ||
-        row.turn_id !== input.turnId ||
-        row.capability_call_id !== call.call_id
-      ) {
-        continue;
-      }
-      try {
-        readRetainedV1({ schemaVersion: row.schema_version }, () => undefined);
-        const category = UsageRecordSchema.shape.category.parse(row.category);
-        const unit = UsageRecordSchema.shape.unit.parse(row.unit);
-        const quantity = UsageRecordSchema.shape.quantity.parse(row.quantity);
-        if (row.oversized_source) continue;
-        const source = UsageRecordSchema.shape.source.parse(row.source);
-        const key =
-          source === null ? String(row.usage_id) : JSON.stringify([category, unit, source]);
-        const previous = measurements.get(key);
-        if (!previous && measurements.size >= 8) continue;
-        const total = (previous?.quantity ?? 0) + quantity;
-        if (!Number.isFinite(total)) continue;
-        measurements.set(key, { category, unit, source, quantity: total });
-      } catch {
-        // Unreadable measurements supply no value; coverage stays partial.
-      }
-    }
-    if (call.family !== 'llm') continue;
-    const extRow = tx.get<{ extensions: string | null }>(
-      `SELECT CASE WHEN length(CAST(extensions_json AS BLOB)) <= ? THEN extensions_json ELSE NULL END AS extensions
-       FROM capability_calls WHERE call_id = ?`,
-      extensionAllowance,
-      call.call_id
-    );
-    try {
-      if (extRow?.extensions) extensionAllowance -= Buffer.byteLength(extRow.extensions, 'utf8');
-      const route = extRow?.extensions
-        ? CanonicalCapabilityCallExtensionsSchema.parse(JSON.parse(extRow.extensions))[
-            'openkit.gateway/routeLineage'
-          ]
-        : undefined;
-      if (!route || route.entries.length > 64) {
-        fallbackPartial = true;
-        continue;
-      }
-      if (route.entries.some((entry) => entry.kind === 'unavailable')) fallbackPartial = true;
-      const reached = new Set(
-        route.entries
-          .filter((entry) => entry.kind === 'attempt')
-          .map((entry) => entry.routeMemberId)
-      );
-      if (!reached.size) {
-        fallbackPartial = true;
-        continue;
-      }
-      fallbackKnown = true;
-      if (reached.size > 1) callsWithFallback++;
-    } catch {
-      fallbackPartial = true;
-    }
-  }
+const TURN_MEASUREMENTS = 8;
+const TurnMeasurementSchema = z.object({
+  category: UsageRecordSchema.shape.category,
+  unit: UsageRecordSchema.shape.unit,
+  source: z.string().min(1).max(96).nullable(),
+  quantity: UsageRecordSchema.shape.quantity,
+});
+
+/**
+ * Sums what is recorded for every call of one Turn. A number is complete only when the Turn has
+ * ended and nothing is unknown: a call that failed before the model answered has no record, and when
+ * a later attempt answered, nobody knows what the earlier one used.
+ */
+export function readTurnUsageInTx(
+  tx: StorageReadTx,
+  turn: { workspaceId: string; threadId: string; turnId: string; ended: boolean }
+): TurnUsage {
+  const ofTurn = [turn.workspaceId, turn.threadId, turn.turnId] as const;
+  const calls = tx.get<{ llm: number; unmeasured: number; unrouted: number; fallback: number }>(
+    `SELECT COUNT(*) AS llm,
+            TOTAL(NOT measured OR attempts > 1) AS unmeasured,
+            TOTAL(reached = 0 OR excluded > 0) AS unrouted,
+            TOTAL(reached > 1) AS fallback
+     FROM (
+       SELECT EXISTS (
+                SELECT 1 FROM usage_records u WHERE u.capability_call_id = c.call_id
+              ) AS measured,
+              COUNT(DISTINCT CASE WHEN e.value ->> '$.kind' = 'attempt'
+                                  THEN e.value ->> '$.routeMemberId' END) AS reached,
+              TOTAL(e.value ->> '$.kind' = 'attempt') AS attempts,
+              TOTAL(e.value ->> '$.kind' = 'unavailable') AS excluded
+       FROM capability_calls c INDEXED BY capability_calls_turn_family_idx
+       LEFT JOIN json_each(
+         CASE WHEN c.schema_version = 1 AND json_valid(c.extensions_json)
+              THEN c.extensions_json END,
+         '$."openkit.gateway/routeLineage".entries'
+       ) e
+       WHERE c.workspace_id = ? AND c.thread_id = ? AND c.turn_id = ? AND c.family = 'llm'
+       GROUP BY c.call_id
+     )`,
+    ...ofTurn
+  )!;
+  // Tokens and cost come first, so a limit never drops them by chance.
+  const groups = tx.all<Record<string, unknown>>(
+    `SELECT u.schema_version, u.category, u.unit, u.source, SUM(u.quantity) AS quantity
+     FROM capability_calls c INDEXED BY capability_calls_turn_family_idx
+     JOIN usage_records u INDEXED BY usage_records_capability_call_idx
+       ON u.capability_call_id = c.call_id
+     WHERE c.workspace_id = ? AND c.thread_id = ? AND c.turn_id = ?
+     GROUP BY u.schema_version, u.category, u.unit, u.source
+     ORDER BY u.unit NOT IN ('tokens', 'usd'), u.category, u.unit, u.source`,
+    ...ofTurn
+  );
+  const readable = groups.flatMap(({ schema_version, ...group }) => {
+    const parsed = TurnMeasurementSchema.safeParse(group);
+    return schema_version === 1 && parsed.success ? [parsed.data] : [];
+  });
+  const measurements = readable.slice(0, TURN_MEASUREMENTS);
+  const coverage = (complete: boolean) =>
+    turn.ended && complete ? ('complete' as const) : ('partial' as const);
   return {
-    usage: measurements.size
-      ? { measurements: [...measurements.values()], coverage: 'partial' as const }
-      : null,
-    fallback: fallbackKnown
+    usage: measurements.length
       ? {
-          callsWithFallback,
-          coverage: fallbackPartial ? ('partial' as const) : ('complete' as const),
+          measurements,
+          coverage: coverage(calls.unmeasured === 0 && measurements.length === groups.length),
         }
       : null,
+    fallback:
+      calls.llm > calls.unrouted || calls.fallback > 0
+        ? { callsWithFallback: calls.fallback, coverage: coverage(calls.unrouted === 0) }
+        : null,
   };
 }
 
@@ -3189,20 +3128,6 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
       ctx: StorageReadContext,
       payload: z.infer<typeof UsagePageInputSchema> & { readonly caller: StorageCaller }
     ): UsageEvidencePage => readUsagePageInTx(ctx.tx, payload),
-  },
-
-  turnEnvironmentRead: {
-    kind: 'read',
-    op: 'gateway.turn-environment.read',
-    families: ['workspace'],
-    validateInput: (payload: unknown): z.infer<typeof TurnEnvironmentReadInputSchema> =>
-      TurnEnvironmentReadInputSchema.parse(payload),
-    bindSubject: (payload: z.infer<typeof TurnEnvironmentReadInputSchema>) =>
-      `workspace:${payload.workspaceId}`,
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: (value: unknown) => value as RecordedTurnEnvironment,
-    handler: (ctx: StorageReadContext, payload: z.infer<typeof TurnEnvironmentReadInputSchema>) =>
-      readRecordedTurnEnvironmentInTx(ctx.tx, payload),
   },
 
   launchUsageLatest: {

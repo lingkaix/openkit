@@ -102,7 +102,7 @@ describe('per-run environment line', () => {
             category: 'llm',
             unit: 'usd',
             source: 'llm-gateway-adapter-reported:cost_estimate',
-            quantity: 1,
+            quantity: 0.1 + 0.2,
           },
         ],
       },
@@ -111,7 +111,7 @@ describe('per-run environment line', () => {
     expect(screen.getByText('at least 30 llm input tokens')).toBeInTheDocument();
     expect(screen.getByText('at least 10 llm output tokens')).toBeInTheDocument();
     expect(screen.getByText('at least 40 llm total tokens')).toBeInTheDocument();
-    expect(screen.getByText('at least 1 llm usd')).toBeInTheDocument();
+    expect(screen.getByText('at least 0.3 llm estimated usd')).toBeInTheDocument();
     expect(screen.queryByText(/80/)).not.toBeInTheDocument();
     expect(screen.queryByText(/llm-gateway/)).not.toBeInTheDocument();
     expect(screen.queryByText(/provider|model|price/i)).not.toBeInTheDocument();
