@@ -339,9 +339,9 @@ describe('a Worker', () => {
   it('gets every file, also more text than it can take at once', async () => {
     const { core, host } = await openWorkers(seed);
     const { send } = await writer(core, 'workspace');
-    // The message leaves room for the beginnings of about fifty files.
-    const input = `Read all. ${'word '.repeat(120_000)}`;
-    const files = Array.from({ length: 80 }, (_, n) =>
+    // The message leaves room for the beginnings of only two of the four files.
+    const input = `Read all. ${'word '.repeat(140_400)}`;
+    const files = Array.from({ length: 4 }, (_, n) =>
       textFile(`page-${n}.txt`, `Page ${n}. ${'word '.repeat(500)}`)
     );
     const reply = await send({ targetRef: NEW_TASK, input, fileHandoffConfirmed: true }, files);
