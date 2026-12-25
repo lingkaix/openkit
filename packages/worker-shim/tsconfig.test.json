@@ -4,6 +4,7 @@
     "exactOptionalPropertyTypes": false,
     "noUncheckedIndexedAccess": false,
     "noImplicitAny": false,
+    "allowImportingTsExtensions": true,
     "rootDir": "../..",
     "noEmit": true
   },
