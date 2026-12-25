@@ -330,9 +330,9 @@ async function waitForHttp(url, child, output, deadline = Date.now() + 30_000) {
       if (response.ok) {
         return;
       }
-    } catch {
-      await sleep(100);
-    }
+    } catch {}
+
+    await sleep(100);
   }
 
   throw new Error(`Timed out waiting for ${url}.`);

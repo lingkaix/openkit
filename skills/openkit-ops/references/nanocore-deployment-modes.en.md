@@ -140,7 +140,7 @@ For an existing enrolled host, use [installed NanoHost release replacement](nano
 
 ## Verification
 
-Check that the App answers, then read its readiness with an administrator credential through the bundled CLI, run from the installed `openkit-ops` directory:
+Check that the App answers, then read its readiness with an administrator credential through the bundled CLI, run from the installed `openkit-ops` directory. While NanoCore is still starting its modules, `/api/health` answers HTTP `503` with `{"status":"starting","service":"nanocore"}` and mutating product work waits until every module has started; once started, `/api/health` answers HTTP `200` with `{"status":"ok","service":"nanocore"}`:
 
 ```bash
 curl -fsS http://127.0.0.1:3000/api/health

@@ -20,6 +20,7 @@ import {
   computeCurrentReadiness,
   createBootId,
   createShutdownReadinessSnapshot,
+  createStartingReadinessSnapshot,
   withScopeAdmissionReadiness,
 } from './bootstrap/readiness.js';
 import { closeWithDeadline, forceShutdownAtDeadline } from './bootstrap/shutdown.js';
@@ -316,6 +317,8 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
     serviceVersion: releaseIdentity?.releaseTag ?? releaseIdentity?.sourceCommit ?? undefined,
     deploymentEnvironment: core.services.mode,
   });
+  const bootReadiness = readiness;
+  if (!stopping.signal.aborted) readiness = createStartingReadinessSnapshot(bootReadiness);
   if (shutdownCompletion) await shutdownCompletion;
   await server.open(app);
   try {
@@ -323,6 +326,7 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
       if (stopping.signal.aborted) return;
       await module.start?.();
     }
+    if (!stopping.signal.aborted) readiness = bootReadiness;
   } catch (error) {
     // A stop can arrive while the modules start. Then the stop ends their work and the process.
     if (!stopping.signal.aborted) throw error;

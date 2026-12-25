@@ -119,6 +119,14 @@ APP_UPDATE_SSH_DESTS = (
     "/run/openkit/app-update/known_hosts",
 )
 GETTING_STARTED_BACKUP_DIR = "/data/openkit.backups"
+# Runs inside the App container to tell a slow module start from a dead or hung Core before Caddy starts.
+CORE_STARTING_PROBE = (
+    "const p=process.env.OPENKIT_HTTP_PORT||process.env.PORT||4317;"
+    "fetch('http://127.0.0.1:'+p+'/api/health',{signal:AbortSignal.timeout(2000)})"
+    ".then(async r=>{const b=await r.json().catch(()=>null);"
+    "if(r.status===503&&b?.status==='starting'&&b?.service==='nanocore'){console.log('starting');process.exit(0)}"
+    "process.exit(1)}).catch(()=>process.exit(1))"
+)
 # Verify the sealed backups with the exact installed App image's storage owner.
 GETTING_STARTED_BACKUP_INVENTORY = r"""
 import { createHash } from 'node:crypto';
@@ -928,19 +936,20 @@ class AppUpdateHelper:
 
     def _verify_conversion_boot(self, name: str, candidate_id: str, image: Mapping[str, Any], previous_boot: str) -> None:
         """Confirm the exact same-image App is healthy and now passes strict update binding admission."""
-        timeout = int(self.config["readyTimeoutSeconds"])
-        for attempt in range(timeout + 1):
-            current = self._inspect_container(name)
+        def check(current: Dict[str, Any]) -> Tuple[bool, Optional[Dict[str, Any]]]:
             if current.get("Id") != candidate_id or current.get("Image") != image["id"]:
                 raise HelperError("app_update_recovery_required", "The converted App identity does not match the original image.")
             state = current.get("State") or {}
             if state.get("Running") is True and (state.get("Health") or {}).get("Status") == "healthy":
                 observed = self._observe_boot(image["id"], None)
                 if observed and observed[0]["bootId"] != previous_boot and observed[0]["acceptingProductWork"] is True:
-                    self._assert_configured_deployment_bindings(current, image)
-                    return
-            if attempt < timeout:
-                self._sleep(1)
+                    return True, current
+            return False, None
+
+        ready, current = self._wait_until_ready(name, check)
+        if ready and current is not None:
+            self._assert_configured_deployment_bindings(current, image)
+            return
         raise HelperError("app_update_unavailable", "The converted App did not become healthy.")
 
     def _restore_conversion(
@@ -969,19 +978,20 @@ class AppUpdateHelper:
                 self._conversion_docker(["rename", original_id, name], "Could not restore the original App name.")
             self._conversion_docker(["start", original_id], "Could not restart the original App.")
 
-        timeout = int(self.config["readyTimeoutSeconds"])
-        for attempt in range(timeout + 1):
-            current = self._inspect_container(original_id)
+        def check(current: Dict[str, Any]) -> Tuple[bool, Optional[bool]]:
             state = current.get("State") or {}
             if (
                 current.get("Id") != original_id or current.get("Image") != image_id
                 or current.get("Name") != "/" + name or state.get("Running") is not True
             ):
-                break
+                return True, False
             if (state.get("Health") or {}).get("Status") == "healthy":
-                return not running
-            if attempt < timeout:
-                self._sleep(1)
+                return True, True
+            return False, None
+
+        ready, healthy = self._wait_until_ready(original_id, check)
+        if ready and healthy is True:
+            return not running
         raise HelperError("app_update_recovery_required", "The original App did not return to a healthy state.")
 
     def prepare(self, command: Mapping[str, Any]) -> Dict[str, Any]:
@@ -2395,6 +2405,45 @@ class AppUpdateHelper:
             return False
         return observed == receipt.get("retainedAuthSnapshot")
 
+    def _container_core_starting(self, container_ref: str, inspect: Mapping[str, Any]) -> bool:
+        """Return True only when the container is running and NanoCore answers 503 starting."""
+        if (inspect.get("State") or {}).get("Running") is not True:
+            return False
+        try:
+            code, stdout, _ = self.effects.run(
+                ["docker", "exec", container_ref, "node", "-e", CORE_STARTING_PROBE],
+                timeout=10,
+            )
+        except Exception:
+            return False
+        return code == 0 and (stdout or "").strip() == "starting"
+
+    def _wait_until_ready(
+        self,
+        container_ref: str,
+        check: Callable[[Dict[str, Any]], Tuple[bool, Any]],
+    ) -> Tuple[bool, Any]:
+        """Wait for a container to become ready, extending the wait while Core answers starting."""
+        ready_timeout = int(self.config["readyTimeoutSeconds"])
+        max_wait = max(ready_timeout, int(self.config["jobTimeoutSeconds"]))
+        unready_attempts = 0
+        total_waited = 0
+        while True:
+            current = self._inspect_container(container_ref)
+            done, value = check(current)
+            if done:
+                return True, value
+            if total_waited >= max_wait:
+                return False, value
+            if self._container_core_starting(container_ref, current):
+                unready_attempts = 0
+            else:
+                if unready_attempts >= ready_timeout:
+                    return False, value
+                unready_attempts += 1
+            total_waited += 1
+            self._sleep(1)
+
     def _verify(
         self, receipt: Dict[str, Any], candidate: Mapping[str, Any], previous_readiness: Mapping[str, Any]
     ) -> Dict[str, Any]:
@@ -2405,25 +2454,21 @@ class AppUpdateHelper:
             if isinstance(previous, dict) and BOOT_ID_RE.match(str(previous.get("bootId") or ""))
             else None
         )
-        boot = None
-        parsed: Optional[Dict[str, Any]] = None
-        running_identity: Optional[Dict[str, Any]] = None
-        timeout = int(self.config["readyTimeoutSeconds"])
-        for attempt in range(timeout + 1):
-            running = self._inspect_container(self.config["containerName"])
-            running_identity = self._image_identity(str(running.get("Image") or ""))
-            observed = self._observe_boot(running_identity["id"], candidate["source_commit"])
+        def check(running: Dict[str, Any]) -> Tuple[bool, Optional[Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]]]:
+            identity = self._image_identity(str(running.get("Image") or ""))
+            observed = self._observe_boot(identity["id"], candidate["source_commit"])
             if (
                 observed
                 and observed[0]["bootId"] != previous_boot_id
                 and BOOT_ID_RE.match(str(observed[0]["bootId"]))
             ):
-                boot, parsed = observed
-                break
-            if attempt < timeout:
-                self._sleep(1)
-        if boot is None or parsed is None or running_identity is None:
+                return True, (observed[0], observed[1], identity)
+            return False, None
+
+        ready, result = self._wait_until_ready(self.config["containerName"], check)
+        if not ready or result is None:
             raise RuntimeError("candidate boot observation is missing")
+        boot, parsed, running_identity = result
         receipt["candidateBoot"] = boot
         image_match = candidate["published_digest"] in running_identity["repo_digest_ids"]
         mapped = receipt.get("sourceImageMap") if isinstance(receipt.get("sourceImageMap"), dict) else {}

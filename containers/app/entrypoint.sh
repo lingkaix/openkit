@@ -50,18 +50,33 @@ mkdir -p "${OPENKIT_DATA_ROOT}"
 node /app/nanocore/dist/index.js &
 nanocore_pid="$!"
 
-for attempt in $(seq 1 120); do
-  if node -e 'fetch(process.argv[1], {signal: AbortSignal.timeout(1000)}).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))' "http://127.0.0.1:${OPENKIT_HTTP_PORT}/api/health"; then
+unanswered=0
+starting_attempts=0
+while :; do
+  probe_status=0
+  node -e 'fetch(process.argv[1], {signal: AbortSignal.timeout(1000)}).then(async r => { const body = await r.json().catch(() => null); if (r.ok && body?.status === "ok") process.exit(0); if (r.status === 503 && body?.status === "starting") process.exit(2); process.exit(1); }).catch(() => process.exit(1))' "http://127.0.0.1:${OPENKIT_HTTP_PORT}/api/health" || probe_status="$?"
+
+  if [[ "${probe_status}" -eq 0 ]]; then
     break
   fi
 
   if ! kill -0 "${nanocore_pid}" >/dev/null 2>&1; then
     wait "${nanocore_pid}"
+    exit 1
   fi
 
-  if [[ "${attempt}" -eq 120 ]]; then
-    echo "NanoCore did not become ready on 127.0.0.1:${OPENKIT_HTTP_PORT} within 120 seconds." >&2
-    exit 1
+  if [[ "${probe_status}" -eq 2 ]]; then
+    unanswered=0
+    starting_attempts=$((starting_attempts + 1))
+    if [[ "${starting_attempts}" -eq 1 || $((starting_attempts % 15)) -eq 0 ]]; then
+      echo "NanoCore is still starting its modules on 127.0.0.1:${OPENKIT_HTTP_PORT} (${starting_attempts}s)." >&2
+    fi
+  else
+    unanswered=$((unanswered + 1))
+    if [[ "${unanswered}" -ge 120 ]]; then
+      echo "NanoCore did not become ready on 127.0.0.1:${OPENKIT_HTTP_PORT} within 120 seconds." >&2
+      exit 1
+    fi
   fi
 
   sleep 1

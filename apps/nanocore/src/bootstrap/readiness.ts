@@ -351,6 +351,44 @@ export function computeCurrentReadiness(input: {
 }
 
 /**
+ * Creates the startup readiness projection that holds product-work admission until composed
+ * modules finish starting.
+ *
+ * @param snapshot Current boot readiness snapshot.
+ * @returns Readiness snapshot with product work admission closed during module start.
+ */
+export function createStartingReadinessSnapshot(
+  snapshot: BootReadinessSnapshot
+): BootReadinessSnapshot {
+  return {
+    ...snapshot,
+    acceptingProductWork: false,
+    overall: snapshot.overall === 'failed' ? 'failed' : 'degraded',
+    subsystems: {
+      ...snapshot.subsystems,
+      scheduler: {
+        state: snapshot.subsystems.scheduler.state === 'failed' ? 'failed' : 'degraded',
+        reasons: [
+          ...snapshot.subsystems.scheduler.reasons,
+          {
+            code: 'startup.in_progress',
+            message: 'NanoCore is starting its modules.',
+            blocks: ['product_work'],
+          },
+        ],
+      },
+    },
+  };
+}
+
+/** Reports whether composed modules are still running their startup work. */
+export function isStartupInProgress(snapshot: BootReadinessSnapshot): boolean {
+  return snapshot.subsystems.scheduler.reasons.some(
+    (reason) => reason.code === 'startup.in_progress'
+  );
+}
+
+/**
  * Creates the shutdown readiness projection that stops product-work admission.
  *
  * @param snapshot Current boot readiness snapshot.

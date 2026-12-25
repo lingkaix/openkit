@@ -426,6 +426,8 @@ export interface CoreStart {
   readonly daysLater?: number;
   /** Divides every timer over this length, so that a case sees the end of a wait that takes hours. Clocks stay. */
   readonly shorterWaits?: { readonly overMs: number; readonly by: number };
+  /** Resolves once the HTTP listener is open instead of waiting for `/api/health` to answer ok. */
+  readonly waitFor?: 'healthy' | 'listening';
 }
 
 /**
@@ -589,14 +591,15 @@ export async function startCore(options: CoreStart) {
   const deadline = Date.now() + 60_000;
   for (;;) {
     // Another case can have taken the port meanwhile. Its Core answers too, and knows nobody of this one.
-    const healthy =
-      !ended &&
-      wrote.output.includes(`://127.0.0.1:${port}`) &&
-      (await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(2000) }).then(
-        (response) => response.ok,
-        () => false
-      ));
-    if (healthy) return core;
+    const listening = !ended && wrote.output.includes(`://127.0.0.1:${port}`);
+    const ready =
+      listening &&
+      (options.waitFor === 'listening' ||
+        (await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(2000) }).then(
+          (response) => response.ok,
+          () => false
+        )));
+    if (ready) return core;
     if (ended && wrote.output.includes(`EADDRINUSE: address already in use 127.0.0.1:${port}`)) {
       running.delete(core);
       return startCore(options);

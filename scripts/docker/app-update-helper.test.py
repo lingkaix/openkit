@@ -317,6 +317,10 @@ class RecordingEffects:
         self.image_env: Optional[List[str]] = None
         self.container_env_extra: List[str] = []
         self._inspect_reference: Optional[str] = None
+        self.candidate_starting_ticks = 0
+        self.candidate_unready_ticks = 0
+        self.candidate_dies_after_starting = False
+        self.sleep_calls = 0
 
     def bind(self, root: Path) -> None:
         self.root = root
@@ -331,6 +335,15 @@ class RecordingEffects:
         self.running = {CONTAINER}
 
     def sleep(self, seconds: float) -> None:
+        self.sleep_calls += 1
+        if self.replaced:
+            if self.candidate_starting_ticks > 0:
+                self.candidate_starting_ticks -= 1
+                if self.candidate_starting_ticks == 0 and self.candidate_dies_after_starting:
+                    self.container_running = False
+                    self.running.discard(CONTAINER)
+            elif self.candidate_unready_ticks > 0:
+                self.candidate_unready_ticks -= 1
         return None
 
     def _container_payload(self) -> dict:
@@ -608,6 +621,10 @@ class RecordingEffects:
             self.running.add(argv[-1])
             self.containers.add(argv[-1])
             return 0, "", ""
+        if argv[:2] == ["docker", "exec"]:
+            if self.replaced and self.container_running and self.candidate_starting_ticks > 0:
+                return 0, "starting\n", ""
+            return 1, "", ""
         if argv[:2] == ["docker", "run"] and "--detach" in argv:
             if self.fail_candidate_run:
                 return 1, "", self.candidate_run_stderr
@@ -637,6 +654,12 @@ class RecordingEffects:
                 raise AssertionError("Preflight must use its canonical empty-input binding.")
             return getattr(self, "preflight_http", (200, getattr(self, "preflight", idle_preflight())))
         if url.endswith("/api/app/operations/diagnostics.app"):
+            if self.replaced and (
+                not self.container_running
+                or self.candidate_starting_ticks > 0
+                or self.candidate_unready_ticks > 0
+            ):
+                return 0, None
             if self.diagnostics_status != 200:
                 return self.diagnostics_status, None
             if self.replaced and self.boot_payload_after is not None:
@@ -5392,6 +5415,144 @@ class PrepareBindingEligibilityTests(unittest.TestCase):
             self.assertEqual(body["stage"], "failed", body)
             self.assertIn("max-file", body["error"])
             self.assertFalse(any(call[:2] == ["docker", "stop"] for call in effects.calls))
+
+    def test_slow_starting_candidate_waits_past_ready_timeout_and_succeeds(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            config_path, effects, _code, prepared = _prepare(
+                module, root, effects=effects, readyTimeoutSeconds=2
+            )
+            invoke(
+                module,
+                {
+                    "maintenanceConsent": True,
+                    "op": "start",
+                    "requestId": prepared["requestId"],
+                },
+                config_path,
+                effects=effects,
+            )
+            effects.candidate_starting_ticks = 5
+            body = invoke(
+                module,
+                {},
+                config_path,
+                effects=effects,
+                extra_argv=["--apply", prepared["requestId"]],
+                stdin_bytes=b"",
+            )[1]
+            self.assertEqual(body["stage"], "succeeded", body)
+            self.assertEqual(body["previousAppRestored"], False, body)
+            self.assertGreaterEqual(effects.sleep_calls, 5)
+
+    def test_non_starting_candidate_still_rolls_back_after_ready_timeout(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            config_path, effects, _code, prepared = _prepare(
+                module, root, effects=effects, readyTimeoutSeconds=2
+            )
+            invoke(
+                module,
+                {
+                    "maintenanceConsent": True,
+                    "op": "start",
+                    "requestId": prepared["requestId"],
+                },
+                config_path,
+                effects=effects,
+            )
+            effects.candidate_unready_ticks = 10
+            body = invoke(
+                module,
+                {},
+                config_path,
+                effects=effects,
+                extra_argv=["--apply", prepared["requestId"]],
+                stdin_bytes=b"",
+            )[1]
+            self.assertEqual(body["stage"], "failed", body)
+            self.assertEqual(body["previousAppRestored"], True, body)
+
+    def test_candidate_that_dies_after_starting_rolls_back(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            config_path, effects, _code, prepared = _prepare(
+                module, root, effects=effects, readyTimeoutSeconds=2
+            )
+            invoke(
+                module,
+                {
+                    "maintenanceConsent": True,
+                    "op": "start",
+                    "requestId": prepared["requestId"],
+                },
+                config_path,
+                effects=effects,
+            )
+            effects.candidate_starting_ticks = 3
+            effects.candidate_dies_after_starting = True
+            body = invoke(
+                module,
+                {},
+                config_path,
+                effects=effects,
+                extra_argv=["--apply", prepared["requestId"]],
+                stdin_bytes=b"",
+            )[1]
+            self.assertEqual(body["stage"], "failed", body)
+            self.assertEqual(body["previousAppRestored"], True, body)
+
+    def test_core_starting_probe_distinguishes_starting_from_ok_and_failure(self) -> None:
+        module = load_helper()
+        scenario = {"status": 503, "body": {"status": "starting", "service": "nanocore"}}
+
+        class HealthHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                payload = json.dumps(scenario["body"]).encode("utf-8")
+                self.send_response(int(scenario["status"]))
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return None
+
+        server = HTTPServer(("127.0.0.1", 0), HealthHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            env = {**HOST_ENV, "OPENKIT_HTTP_PORT": str(server.server_port)}
+            cases = [
+                ("starting", 503, {"status": "starting", "service": "nanocore"}, 0, "starting"),
+                ("ok", 200, {"status": "ok", "service": "nanocore"}, 1, ""),
+                ("wrong-status", 200, {"status": "starting", "service": "nanocore"}, 1, ""),
+                ("wrong-service", 503, {"status": "starting", "service": "other"}, 1, ""),
+                ("failed", 503, {"status": "failed", "service": "nanocore"}, 1, ""),
+            ]
+            for label, status, body, expected_code, expected_out in cases:
+                with self.subTest(case=label):
+                    scenario["status"] = status
+                    scenario["body"] = body
+                    completed = subprocess.run(
+                        [NODE_BIN, "-e", module.CORE_STARTING_PROBE],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    self.assertEqual(completed.returncode, expected_code, completed.stderr)
+                    self.assertEqual(completed.stdout.strip(), expected_out)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

@@ -6,7 +6,9 @@ import {
   computeCurrentReadiness,
   createBootId,
   createShutdownReadinessSnapshot,
+  createStartingReadinessSnapshot,
   isScopeAdmitted,
+  isStartupInProgress,
   refuseScope,
   scopeAdmissionFailures,
   settleWorkspaceRecoveryScope,
@@ -76,6 +78,47 @@ describe('boot readiness computation', () => {
         storage: { state: 'failed' },
       },
     });
+  });
+
+  it('closes product admission while composed modules start and preserves that state across live reads and early shutdown', () => {
+    const boot = computeBootReadinessSnapshot({ bootId: 'boot_starting' });
+    expect(isStartupInProgress(boot)).toBe(false);
+
+    const starting = createStartingReadinessSnapshot(boot);
+    expect(starting).toMatchObject({
+      acceptingProductWork: false,
+      overall: 'degraded',
+      subsystems: {
+        scheduler: {
+          state: 'degraded',
+          reasons: [
+            {
+              code: 'startup.in_progress',
+              message: 'NanoCore is starting its modules.',
+              blocks: ['product_work'],
+            },
+          ],
+        },
+      },
+    });
+    expect(isStartupInProgress(starting)).toBe(true);
+
+    const live = computeCurrentReadiness({
+      snapshot: starting,
+      dataRoot: `/tmp/openkit-readiness-${randomUUID()}`,
+      vaultHealth: 'available',
+      llmGatewayAvailable: true,
+    });
+    expect(live.acceptingProductWork).toBe(false);
+    expect(isStartupInProgress(live)).toBe(true);
+
+    const stoppedDuringStart = createShutdownReadinessSnapshot(starting);
+    expect(stoppedDuringStart.acceptingProductWork).toBe(false);
+    expect(isStartupInProgress(stoppedDuringStart)).toBe(true);
+
+    const stoppedAfterStart = createShutdownReadinessSnapshot(boot);
+    expect(stoppedAfterStart.acceptingProductWork).toBe(false);
+    expect(isStartupInProgress(stoppedAfterStart)).toBe(false);
   });
 
   it('closes product admission for orderly shutdown without marking liveness failed', () => {

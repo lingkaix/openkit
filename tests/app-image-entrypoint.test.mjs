@@ -129,10 +129,16 @@ test('image healthcheck requires both the Web root and healthy API through the c
   let scenario = 'healthy';
   const server = createServer((req, res) => {
     const api = req.url === '/api/health';
-    if (scenario === (api ? 'api-down' : 'web-down')) res.statusCode = 503;
+    if (scenario === (api ? 'api-down' : 'web-down') || (api && scenario === 'api-starting')) {
+      res.statusCode = 503;
+    }
     res.end(
       api
-        ? JSON.stringify({ status: scenario === 'api-bad' ? 'failed' : 'ok' })
+        ? JSON.stringify({
+            status:
+              scenario === 'api-bad' ? 'failed' : scenario === 'api-starting' ? 'starting' : 'ok',
+            service: 'nanocore',
+          })
         : scenario === 'web-bad'
           ? 'missing Web app'
           : '<div id="root">Starting OpenKit...</div>'
@@ -140,7 +146,7 @@ test('image healthcheck requires both the Web root and healthy API through the c
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
-    for (scenario of ['healthy', 'api-down', 'web-down', 'api-bad', 'web-bad']) {
+    for (scenario of ['healthy', 'api-down', 'api-starting', 'web-down', 'api-bad', 'web-bad']) {
       const result = await new Promise((resolve, reject) => {
         const child = spawn(process.execPath, command.slice(1), {
           env: { ...process.env, CADDY_HTTP_PORT: String(server.address().port) },
@@ -244,12 +250,102 @@ for (const nodeExit of ['0', '19']) {
   });
 }
 
+test('entrypoint health probe distinguishes ok, starting, and other failures', async () => {
+  const source = await readFile(entrypoint, 'utf8');
+  const script = source.match(
+    /node -e '([^']+)' "http:\/\/127\.0\.0\.1:\$\{OPENKIT_HTTP_PORT\}\/api\/health"/u
+  )?.[1];
+  assert.ok(script, 'entrypoint must probe NanoCore health with inline node -e');
+  let scenario = 'ok';
+  const server = createServer((_req, res) => {
+    if (scenario === 'ok') {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ status: 'ok', service: 'nanocore' }));
+      return;
+    }
+    if (scenario === 'starting') {
+      res.statusCode = 503;
+      res.end(JSON.stringify({ status: 'starting', service: 'nanocore' }));
+      return;
+    }
+    if (scenario === 'starting-200') {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ status: 'starting', service: 'nanocore' }));
+      return;
+    }
+    res.statusCode = 503;
+    res.end(JSON.stringify({ status: 'failed', service: 'nanocore' }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/api/health`;
+  try {
+    for (const [name, expected] of [
+      ['ok', 0],
+      ['starting', 2],
+      ['starting-200', 1],
+      ['failed', 1],
+    ]) {
+      scenario = name;
+      const status = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['-e', script, url], { stdio: 'ignore' });
+        child.on('error', reject);
+        child.on('exit', (code) => resolve(code));
+      });
+      assert.equal(status, expected, name);
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('waits past 120 attempts while NanoCore answers starting, logs progress, and starts Caddy on ok', async () => {
+  const result = await runEntrypoint({
+    readiness: 'starting-125',
+    signal: 'SIGTERM',
+    signalAt: 'caddy',
+  });
+  assert.equal(result.close?.code, 143, result.output);
+  assert.equal(result.curlCount, '126\n', result.output);
+  assert.match(result.output, /still starting/i);
+  assert.deepEqual(result.caddyArguments, [
+    'run',
+    '--config',
+    '/etc/caddy/Caddyfile',
+    '--adapter',
+    'caddyfile',
+  ]);
+});
+
+test('ends nonzero without starting Caddy when NanoCore dies before becoming ready', async () => {
+  const result = await runEntrypoint({
+    nodeExitBeforeReady: '23',
+    readiness: 'never-ready',
+    signal: null,
+    signalAt: 'none',
+  });
+  assert.equal(result.close?.code, 23, result.output);
+  assert.equal(result.caddyArguments, null, result.output);
+});
+
+test('ends nonzero without starting Caddy after 120 unanswered health checks', async () => {
+  const result = await runEntrypoint({
+    readiness: 'never-ready',
+    signal: null,
+    signalAt: 'none',
+  });
+  assert.equal(result.close?.code, 1, result.output);
+  assert.equal(result.curlCount, '120\n', result.output);
+  assert.equal(result.caddyArguments, null, result.output);
+});
+
 /** Runs one isolated entrypoint lifecycle. */
 async function runEntrypoint({
   caddyExit = '',
   caddyBindHost = '',
   coreMode = '',
   nodeExit = '',
+  nodeExitBeforeReady = '',
   readiness,
   signal,
   signalAt = 'caddy',
@@ -280,6 +376,9 @@ fi
 printf '%s\n' "$OPENKIT_CORE_MODE" > "$OPENKIT_TEST_CORE_MODE_RECORD"
 trap 'printf "stopped\\n" > "$OPENKIT_TEST_NODE_STOP_RECORD"; exit 0' TERM INT
 printf 'ready\n' > "$OPENKIT_TEST_NODE_READY_RECORD"
+if [ -n "$OPENKIT_TEST_NODE_EXIT_BEFORE_READY" ]; then
+  exit "$OPENKIT_TEST_NODE_EXIT_BEFORE_READY"
+fi
 if [ -n "$OPENKIT_TEST_NODE_EXIT" ]; then
   while [ ! -f "$OPENKIT_TEST_CADDY_RECORD" ]; do /bin/sleep 0.01; done
   /bin/sleep 0.1
@@ -314,6 +413,16 @@ for argument in "$@"; do
   fi
 done
 [ "$OPENKIT_TEST_READINESS" = 'immediate' ] && exit 0
+if [ "$OPENKIT_TEST_READINESS" = 'starting-125' ]; then
+  if [ "$count" -le 125 ]; then
+    exit 2
+  fi
+  [ "$saw_health" -eq 1 ] && exit 0
+  exit 1
+fi
+if [ "$OPENKIT_TEST_READINESS" = 'never-ready' ]; then
+  exit 1
+fi
 [ "$count" -ge 31 ] && [ "$saw_health" -eq 1 ]
 `
     ),
@@ -356,6 +465,7 @@ done
       OPENKIT_TEST_NODE_READY_RECORD: nodeReadyRecord,
       OPENKIT_TEST_NODE_STOP_RECORD: nodeStopRecord,
       OPENKIT_TEST_NODE_EXIT: nodeExit,
+      OPENKIT_TEST_NODE_EXIT_BEFORE_READY: nodeExitBeforeReady,
       OPENKIT_TEST_READINESS: readiness,
       PATH: `${binRoot}:/usr/bin:/bin`,
       PORT: httpPort,
@@ -366,11 +476,13 @@ done
   let close = null;
 
   try {
-    await waitForFile(signalAt === 'curl' ? curlStarted : caddyRecord);
+    if (signalAt !== 'none') {
+      await waitForFile(signalAt === 'curl' ? curlStarted : caddyRecord);
+    }
     if (signal !== null) {
       child.kill(signal);
     }
-    close = await Promise.race([onceClosed(child), delay(3_000).then(() => null)]);
+    close = await Promise.race([onceClosed(child), delay(5_000).then(() => null)]);
   } finally {
     if (close === null) {
       terminateProcessGroup(child.pid, 'SIGKILL');

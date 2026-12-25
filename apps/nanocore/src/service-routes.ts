@@ -1,5 +1,5 @@
 import { MetaResponseSchema, PROTOCOL_VERSION } from '@openkit/protocol';
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 
 import type { AuthVariables } from './auth/middleware.js';
 import type { CoreMode } from './config/mode.js';
@@ -18,9 +18,11 @@ export const CORE_CAPABILITIES: readonly string[] = [
 export function registerServiceRoutes({
   app,
   mode,
+  started,
 }: {
   readonly app: Hono<{ Variables: AuthVariables }>;
   readonly mode: CoreMode;
+  readonly started: () => boolean;
 }): void {
   // This route is open to everybody, so a server deployment says nothing about itself here.
   app.get('/api/meta', (c) =>
@@ -33,6 +35,10 @@ export function registerServiceRoutes({
     )
   );
 
-  app.get('/health', (c) => c.json({ status: 'ok', service: 'nanocore' }));
-  app.get('/api/health', (c) => c.json({ status: 'ok', service: 'nanocore' }));
+  const health = (c: Context<{ Variables: AuthVariables }>) =>
+    started()
+      ? c.json({ status: 'ok', service: 'nanocore' })
+      : c.json({ status: 'starting', service: 'nanocore' }, 503);
+  app.get('/health', health);
+  app.get('/api/health', health);
 }

@@ -1,6 +1,7 @@
 import { createAppSearchOperation, type SearchSource } from '../app-search.js';
 import { type AttentionSource, createAttentionOperations } from '../attention.js';
 import { createAuditOperations } from '../audit-operations.js';
+import { isStartupInProgress } from '../bootstrap/readiness.js';
 import { createCallerOperationImplementations } from '../caller-operation-implementations.js';
 import { readOwnedWorkspace } from '../caller-workspace.js';
 import { registerRemoteMcpRoutes } from '../remote-mcp-routes.js';
@@ -25,7 +26,11 @@ export function createEntryModule(
       ),
     },
     routes: (app) => {
-      registerServiceRoutes({ app, mode });
+      registerServiceRoutes({
+        app,
+        mode,
+        started: () => !isStartupInProgress(services.readiness()),
+      });
       registerRemoteMcpRoutes(app, services);
     },
   };

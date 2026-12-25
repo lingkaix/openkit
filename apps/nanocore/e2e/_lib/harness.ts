@@ -670,8 +670,9 @@ async function waitForHealth(
       ) {
         lastHealth += ` (${error.cause.code})`;
       }
-      await sleep(100);
     }
+
+    await sleep(100);
   }
 
   throw new Error(
