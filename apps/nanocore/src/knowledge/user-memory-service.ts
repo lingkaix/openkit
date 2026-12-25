@@ -3186,10 +3186,14 @@ export function createUserMemoryOperationImplementations(dependencies: {
                 const detail = error.diagnostics?.length
                   ? ` (${error.diagnostics.join(', ')})`
                   : '';
-                throw headCheckFailedError(
+                const failure = headCheckFailedError(
                   `Proposal cannot be published on the current notebook revision${detail}.`,
                   verified.changedPageIds
                 );
+                throw new OperationError(failure.code, failure.message, failure.status, {
+                  ...(failure.details ? { details: failure.details } : {}),
+                  cause: error,
+                });
               }
               throw error;
             }

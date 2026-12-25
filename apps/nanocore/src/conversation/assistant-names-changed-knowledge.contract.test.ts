@@ -2,12 +2,14 @@
 import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { allocateEntityId } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
-import Database from 'better-sqlite3';
+import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
-import { writeRetrievalTrace } from '../storage/retrieval-traces.js';
+import { recordGivenPages } from '../knowledge/knowledge-given.js';
+import { conversationAnswerId, conversationMessageId } from '../runtime/core-run-turns.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createTurn, endTurn } from '../runtime/work-history-writes.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
@@ -759,63 +761,80 @@ it('tells the model when a Server Knowledge page behind an earlier Turn changed 
     return { response, seen: seen.join('\n') };
   };
 
-  const first = await askAdmin('Note the server lantern.', ANSWER);
-  // Stop Core briefly to attach the real Server Knowledge retrieval trace to Turn 1, then restart.
+  // Stop Core briefly to record a completed Turn with the real Server Knowledge page trace through
+  // the storage owner (`createTurn` -> `recordGivenPages` -> `endTurn`), then restart Core.
   await core.stop();
-  const traceId = allocateEntityId('krt');
-  const { contentDigest: traceDigest } = await writeRetrievalTrace(team.dataRoot, {
-    traceId,
-    queryContext: {
-      serverId: 'dep_test',
-      workspaceId: adminWorkspaceId,
-      actor: { kind: 'user', id: admin.userId },
-      threadId: adminThreadId,
-      turnId: first.response.turn.id,
-    },
-    sourceScope: hit.reference.scopeId,
-    notebookRevision: rev1,
-    caller: 'assistant',
-    requestDigest: `sha256:${sha256Hex('violet lantern')}`,
-    retrievalParameters: {
-      limit: 5,
-      states: ['active'],
-      pinnedReferences: [],
-      sourceScope: 'server',
-    },
-    createdAt: new Date().toISOString(),
-    selected: [
-      {
-        reference: { scopeId: hit.reference.scopeId, objectId: hit.reference.objectId },
-        revision: rev1,
-        contentDigest: hit.contentDigest,
-        sourceReferences: hit.sourceReferences,
-      },
-    ],
-    excluded: [],
-  });
-  const wsDb = new Database(
-    workspaceGenerationPath(
-      join(team.dataRoot, 'workspaces', adminWorkspaceId),
-      adminWorkspaceId,
-      1
-    )
-  );
   try {
-    const row = wsDb
-      .prepare('SELECT record_json FROM control_turns WHERE id = ?')
-      .get(first.response.turn.id) as { readonly record_json: string };
-    const record = JSON.parse(row.record_json) as Record<string, unknown>;
-    const existing = Array.isArray(record.knowledgeTraces) ? record.knowledgeTraces : [];
-    const features = Array.isArray(record.requiredFeatures) ? record.requiredFeatures : [];
-    record.knowledgeTraces = [...existing, { id: traceId, contentDigest: traceDigest }];
-    if (!features.includes('openkit.turn-knowledge.v1')) {
-      record.requiredFeatures = [...features, 'openkit.turn-knowledge.v1'];
-    }
-    wsDb
-      .prepare('UPDATE control_turns SET record_json = ? WHERE id = ?')
-      .run(JSON.stringify(record), first.response.turn.id);
+    const scope = workspaceHistory(team.dataRoot, adminWorkspaceId, CORE_CALLER);
+    const turnId = allocateEntityId('tu');
+    const now = new Date().toISOString();
+    await createTurn(scope, {
+      turn: {
+        id: turnId,
+        owner: scope.owner,
+        threadId: adminThreadId,
+        triggerActor: { kind: 'user', id: admin.userId },
+        error: null,
+        configVersion: null,
+        startedAt: now,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Note the server lantern.',
+      start: true,
+    });
+    await recordGivenPages(
+      {
+        scope,
+        actor: { kind: 'user', id: admin.userId },
+        caller: 'assistant',
+        serverId: 'dep_test',
+        work: { threadId: adminThreadId, turnId },
+      },
+      'violet lantern',
+      [
+        {
+          ownerKind: 'server',
+          pageScopeId: hit.reference.scopeId,
+          id: hit.reference.objectId,
+          revision: rev1,
+          contentDigest: hit.contentDigest,
+          sourceReferences: hit.sourceReferences,
+        },
+      ]
+    );
+    const userItem: Item = {
+      id: conversationMessageId(turnId),
+      owner: scope.owner,
+      threadId: adminThreadId,
+      turnId,
+      type: 'user-message',
+      status: 'completed',
+      ingress: 'api',
+      actor: { kind: 'user', id: admin.userId },
+      text: 'Note the server lantern.',
+      createdAt: now,
+      completedAt: now,
+    };
+    const answerItem: Item = {
+      id: conversationAnswerId(turnId),
+      owner: scope.owner,
+      threadId: adminThreadId,
+      turnId,
+      type: 'assistant-message',
+      status: 'completed',
+      ingress: 'provider',
+      text: ANSWER,
+      createdAt: now,
+      completedAt: now,
+    };
+    await endTurn(scope, turnId, {
+      outcome: 'completed',
+      completedAt: now,
+      items: [userItem, answerItem],
+    });
   } finally {
-    wsDb.close();
+    await shutdownAllCoreStorageClients();
   }
   core = await start();
 
