@@ -27,6 +27,24 @@ import { workspaceTarget } from './workspace-target.js';
  * backend-handle records stay hidden from unauthorized Workspace members.
  */
 
+/** Core writes to the same file while it runs, so a write here waits for its turn and does not fail at once. */
+const WAIT_FOR_CORE = 'busy_timeout = 5000';
+
+function openCoreDbBesideCore(dataRoot: string): ReturnType<typeof openCoreDb> {
+  const db = openCoreDb(dataRoot);
+  db.sqlite.pragma(WAIT_FOR_CORE);
+  return db;
+}
+
+function openWorkspaceDbBesideCore(
+  dataRoot: string,
+  workspaceId: string
+): ReturnType<typeof openWorkspaceDb> {
+  const db = openWorkspaceDb(dataRoot, workspaceId);
+  db.sqlite.pragma(WAIT_FOR_CORE);
+  return db;
+}
+
 describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 + S-2 + N1-A1)', () => {
   let provider: ModelProvider;
   let seed: WorkerSeed;
@@ -54,7 +72,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const artifactId = allocateEntityId('ar');
 
     // Seed orphan sync records with no collection, no artifact origin, and no Thread evidence.
-    const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
+    const wsDb = openWorkspaceDbBesideCore(core.dataRoot, workspaceId);
     try {
       const tx = {
         get: <T>(sql: string, ...params: unknown[]) =>
@@ -252,7 +270,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const backendHandleId = 'bwh_private_rec_01';
     const quarantineId = 'wqr_orphan_unknown_01';
 
-    const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
+    const wsDb = openWorkspaceDbBesideCore(core.dataRoot, workspaceId);
     try {
       const tx = {
         get: <T>(sql: string, ...params: unknown[]) =>
@@ -644,7 +662,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     ).review.reviewId as string;
 
     const withCoreDb = (fn: (coreDb: ReturnType<typeof openCoreDb>) => void) => {
-      const coreDb = openCoreDb(core.dataRoot);
+      const coreDb = openCoreDbBesideCore(core.dataRoot);
       try {
         fn(coreDb);
       } finally {
@@ -900,7 +918,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
       attachmentGeneration: 1,
       workSlot,
     });
-    const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
+    const wsDb = openWorkspaceDbBesideCore(core.dataRoot, workspaceId);
     try {
       const tx = {
         get: <T>(sql: string, ...params: unknown[]) =>
@@ -1146,7 +1164,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
         acceptedCommit: null,
       },
     });
-    const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
+    const wsDb = openWorkspaceDbBesideCore(core.dataRoot, workspaceId);
     try {
       const tx = {
         get: <T>(sql: string, ...params: unknown[]) =>
@@ -1258,7 +1276,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const wildcardSnap = 'wis_wildcard_trap_01';
     const wildcardMat = 'wmr_wildcard_trap_01';
 
-    const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
+    const wsDb = openWorkspaceDbBesideCore(core.dataRoot, workspaceId);
     try {
       const tx = {
         get: <T>(sql: string, ...params: unknown[]) =>
@@ -1498,7 +1516,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     // a damaged row there never blocks an unrelated place P. Seed an uncollected member inside a
     // Lost Sandbox on an Unreachable Host -> blocks; once Host is Fenced (no held answer) -> accepts.
     const turn2Launch = allocateEntityId('launch');
-    const coreDb2 = openCoreDb(core.dataRoot);
+    const coreDb2 = openCoreDbBesideCore(core.dataRoot);
     try {
       coreDb2.sqlite
         .prepare(
@@ -1736,7 +1754,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
         owner.session
       )
     ).review.reviewId as string;
-    const coreDb3 = openCoreDb(core.dataRoot);
+    const coreDb3 = openCoreDbBesideCore(core.dataRoot);
     try {
       coreDb3.sqlite
         .prepare(
@@ -2002,7 +2020,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     // Uncollected private Turn 3 in an open Sandbox on the shared slot blocks accept:
     // member gets general 409 without privTurn3; owner gets 409 naming privTurn3.
     const privTurn3Launch = allocateEntityId('launch');
-    const coreDb = openCoreDb(core.dataRoot);
+    const coreDb = openCoreDbBesideCore(core.dataRoot);
     try {
       coreDb.sqlite
         .prepare(
