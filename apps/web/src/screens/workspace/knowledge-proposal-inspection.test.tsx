@@ -15,8 +15,8 @@ const source = {
   workspaceId,
   knowledgeProposalId: 'release',
   proposalDigest: `sha256:${'a'.repeat(64)}`,
-  baseRevision: 'base',
-  candidateRevision: 'candidate',
+  baseRevision: '1'.repeat(64),
+  candidateRevision: '2'.repeat(64),
   status: 'pending',
 };
 const row: AttentionRow = {
@@ -174,8 +174,8 @@ it('requires every part and page, then checks current state after an uncertain a
       workspaceId,
       proposalId: 'release',
       proposalDigest: source.proposalDigest,
-      baseRevision: 'base',
-      candidateRevision: 'candidate',
+      baseRevision: source.baseRevision,
+      candidateRevision: source.candidateRevision,
       decision: 'accepted',
       requestId: expect.any(String),
     },
@@ -183,8 +183,8 @@ it('requires every part and page, then checks current state after an uncertain a
 });
 
 it.each([
-  { baseRevision: 'other' },
-  { candidateRevision: 'next' },
+  { baseRevision: '3'.repeat(64) },
+  { candidateRevision: '4'.repeat(64) },
   { proposalDigest: `sha256:${'b'.repeat(64)}` },
 ])('clears inspection and hides old bytes after an identity change to %o', async (change) => {
   const { user, writes, replace } = renderProposal();
@@ -209,8 +209,8 @@ it.each([
       workspaceId,
       proposalId: 'release',
       proposalDigest: source.proposalDigest,
-      baseRevision: 'base',
-      candidateRevision: 'candidate',
+      baseRevision: source.baseRevision,
+      candidateRevision: source.candidateRevision,
       decision,
       requestId: expect.any(String),
     },

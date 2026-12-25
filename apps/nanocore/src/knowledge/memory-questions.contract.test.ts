@@ -30,7 +30,6 @@ let core: Core;
 let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let conversation: string;
-let tea: string;
 
 beforeAll(async () => {
   team = await seedTeam();
@@ -38,12 +37,7 @@ beforeAll(async () => {
   await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
-  tea = await remember(
-    'tea',
-    'Tea',
-    'My favourite tea is jasmine. 我最喜欢茉莉花茶。',
-    'confidential'
-  );
+  await remember('tea', 'Tea', 'My favourite tea is jasmine. 我最喜欢茉莉花茶。', 'confidential');
 });
 beforeEach(() => {
   provider.requests.length = 0;
@@ -73,7 +67,6 @@ async function remember(
   );
   const input = { baseRevision, pageId, content, summary: `Remember ${pageId}` };
   ok(await core.call('memory.create', input, team.owner.session));
-  return content;
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: A result is read by its documented members.
@@ -131,11 +124,12 @@ it('A-POL-55: answers from the Memory of the person, in a Turn that no other mem
 });
 
 it('Retrieval And Context: finds a page of Memory by its words in either script', async () => {
+  const saved = ok(await core.call('memory.read', { pageId: 'tea' }, team.owner.session)).page;
   for (const query of ['jasmine', '茉莉花茶']) {
     const { selected, sourceScope } = ok(await call('memory.search', { query }));
     expect(selected).toHaveLength(1);
     expect(selected[0].reference.objectId).toBe('tea');
-    expect(selected[0].contentDigest).toBe(contentDigest(tea));
+    expect(selected[0].contentDigest).toBe(contentDigest(saved.content));
     expect(sourceScope).toContain(`page/user/${team.owner.userId}/`);
   }
 });
