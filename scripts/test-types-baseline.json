@@ -22,35 +22,14 @@
     "TS18048": 8
   },
   "packages/app-api-schemas": {
-    "TS2322": 1,
-    "TS2339": 3,
-    "TS2345": 4,
     "TS2352": 2,
     "TS2698": 3
   },
-  "packages/config-schema": {
-    "TS2339": 1,
-    "TS2345": 1,
-    "TS2571": 1,
-    "TS2698": 18,
-    "TS2741": 1,
-    "TS18046": 1
-  },
   "packages/core-client": {
-    "TS2322": 6,
-    "TS2339": 1,
-    "TS2345": 1,
-    "TS2493": 2,
     "TS2698": 1
   },
-  "packages/pi-runtime-host": {
-    "TS2352": 3
-  },
   "packages/protocol": {
-    "TS2339": 4,
-    "TS2345": 3,
-    "TS2351": 1,
-    "TS2769": 1
+    "TS2339": 2
   },
   "packages/worker-shim": {
     "TS2322": 23,
