@@ -5298,7 +5298,11 @@ mod tests {
         let corrupt = Fixture::new();
         fs::create_dir_all(corrupt.worktree()).unwrap();
         let mut collector = corrupt.open();
-        let fanout = collector.git.dir.join("objects").join(&EMPTY_MANIFEST_OID[..2]);
+        let fanout = collector
+            .git
+            .dir
+            .join("objects")
+            .join(&EMPTY_MANIFEST_OID[..2]);
         fs::create_dir_all(&fanout).unwrap();
         fs::write(fanout.join(&EMPTY_MANIFEST_OID[2..]), b"corrupt-object").unwrap();
         assert_outcome(
