@@ -2213,8 +2213,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         triggerActor,
         serverAdminTokenId: null,
         credentialRef: { kind: 'token', id: f.tokenA },
-        launchId,
-        packageSnapshotId,
       };
       const resolvedManifest = {
         ...manifest,
