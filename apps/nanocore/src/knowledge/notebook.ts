@@ -981,19 +981,12 @@ export class KnowledgeNotebook {
     return objects;
   }
 
-  /** Creates a Source-only candidate; native Source admission owns captured facts and publication. */
-  prepareSourcePointers(input: {
+  /** Common Source validation and native serialization, independent of scheduling. */
+  private *prepareSourcePointerSteps(input: {
     readonly baseRevision: string;
     readonly changes: Readonly<Record<string, string | null>>;
     readonly metadata: NotebookCommitMetadata;
-  }): string {
-    return this.finishPlumbing(this.prepareSourcePointerSteps(input));
-  }
-
-  /** Common Source validation and native serialization, independent of scheduling. */
-  private *prepareSourcePointerSteps(
-    input: Parameters<KnowledgeNotebook['prepareSourcePointers']>[0]
-  ): Generator<NotebookGitCommand, string, string> {
+  }): Generator<NotebookGitCommand, string, string> {
     const inspected = this.inspectRevisionTree(input.baseRevision);
     const base = inspected.record;
     const metadata = NotebookCommitMetadataSchema.parse(input.metadata);
@@ -1067,7 +1060,13 @@ export class KnowledgeNotebook {
   }
 
   /** Writes the original fixed-base candidate with prepared reads and asynchronous native effects. */
-  async prepareAsync(input: Parameters<KnowledgeNotebook['prepare']>[0]): Promise<string> {
+  async prepareAsync(input: {
+    readonly baseRevision: string;
+    readonly changes: Readonly<Record<string, string | null>>;
+    readonly metadata: NotebookCommitMetadata;
+    /** Native Source admission supplies validated additions or refreshed capture facts for the same commit. */
+    readonly sourcePointers?: Readonly<Record<string, string>>;
+  }): Promise<string> {
     const notebook = this.preparedReads
       ? this
       : await this.withPreparedReadsAsync([input.baseRevision]);
@@ -1075,29 +1074,20 @@ export class KnowledgeNotebook {
   }
 
   /** Writes the same Source-only candidate without synchronous children. */
-  async prepareSourcePointersAsync(
-    input: Parameters<KnowledgeNotebook['prepareSourcePointers']>[0]
-  ): Promise<string> {
+  async prepareSourcePointersAsync(input: {
+    readonly baseRevision: string;
+    readonly changes: Readonly<Record<string, string | null>>;
+    readonly metadata: NotebookCommitMetadata;
+  }): Promise<string> {
     const notebook = this.preparedReads
       ? this
       : await this.withPreparedReadsAsync([input.baseRevision], { paths: [], sources: false });
     return notebook.finishPlumbingAsync(notebook.prepareSourcePointerSteps(input));
   }
 
-  /** Creates an unpublished fixed-base candidate; validation/authority checks precede caller publication. */
-  prepare(input: {
-    readonly baseRevision: string;
-    readonly changes: Readonly<Record<string, string | null>>;
-    readonly metadata: NotebookCommitMetadata;
-    /** Native Source admission supplies validated additions or refreshed capture facts for the same commit. */
-    readonly sourcePointers?: Readonly<Record<string, string>>;
-  }): string {
-    return this.finishPlumbing(this.prepareSteps(input));
-  }
-
   /** Common edit validation and native serialization, independent of scheduling. */
   private *prepareSteps(
-    input: Parameters<KnowledgeNotebook['prepare']>[0]
+    input: Parameters<KnowledgeNotebook['prepareAsync']>[0]
   ): Generator<NotebookGitCommand, string, string> {
     if (Object.keys(input.changes).length > 256) throw new NotebookError('invalid_request');
     const metadata = NotebookCommitMetadataSchema.safeParse(input.metadata);
@@ -1181,30 +1171,13 @@ export class KnowledgeNotebook {
     await this.gitAsync(['fsck', '--strict', '--no-reflogs', '--no-dangling', revision]);
     await this.gitAsync(['update-ref', PUBLISHED_REF, revision]);
   }
-  /** Retains exact required-review evidence without changing the published notebook. */
-  retainCandidate(input: {
+  /** Retains exact required-review evidence without blocking Main on Git. */
+  async retainCandidateAsync(input: {
     readonly proposalId: string;
     readonly candidateRevision: string;
-  }): void {
-    if (!/^[A-Za-z0-9_-]+$/.test(input.proposalId)) throw new NotebookError('invalid_request');
-    const candidate = this.inspectRevision(input.candidateRevision);
-    if (!candidate.parentRevision) throw new NotebookError('invalid_request');
-    const ref = `refs/proposals/${input.proposalId}`;
-    this.git([
-      'update-ref',
-      ref,
-      input.candidateRevision,
-      '0'.repeat(input.candidateRevision.length),
-    ]);
-  }
-
-  /** Retains the same exact create-only Proposal ref without blocking Main on Git. */
-  async retainCandidateAsync(
-    input: Parameters<KnowledgeNotebook['retainCandidate']>[0] & {
-      revalidateInfluence?: () => Promise<void>;
-      beforeRetain?: () => void;
-    }
-  ): Promise<void> {
+    revalidateInfluence?: () => Promise<void>;
+    beforeRetain?: () => void;
+  }): Promise<void> {
     if (!/^[A-Za-z0-9_-]+$/.test(input.proposalId)) throw new NotebookError('invalid_request');
     const candidate = await this.inspectRevisionAsync(input.candidateRevision);
     if (!candidate.parentRevision) throw new NotebookError('invalid_request');
@@ -1225,32 +1198,6 @@ export class KnowledgeNotebook {
       await this.gitAsync(['rev-parse', '--verify', `refs/proposals/${proposalId}`])
     ).trim();
     return this.inspectRevisionAsync(revision);
-  }
-
-  /** Returns a bounded metadata page from published ancestry without loading page bodies. */
-  history(input: { readonly revision?: string; readonly limit?: number } = {}): {
-    readonly revisions: readonly Omit<NotebookRevision, 'files'>[];
-    readonly nextRevision: string | null;
-  } {
-    const limit = input.limit ?? 20;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100)
-      throw new NotebookError('invalid_request');
-    const publishedRecord = this.inspectPublishedRevision();
-    const published = publishedRecord.revision;
-    let revision: string | null = input.revision ?? published;
-    // Validate the cursor before ancestry; its immutable record also supplies the first row.
-    let inspected = revision === published ? publishedRecord : this.inspectRevision(revision);
-    // Normal history cannot disclose retained unpublished Proposal candidates through a cursor.
-    if (this.git(['merge-base', revision, published]).trim() !== revision)
-      throw new NotebookError('invalid_request');
-    const revisions: Omit<NotebookRevision, 'files'>[] = [];
-    while (revision && revisions.length < limit) {
-      const { entries: _entries, ...record } = inspected;
-      revisions.push(record);
-      revision = record.parentRevision;
-      if (revision && revisions.length < limit) inspected = this.inspectRevision(revision);
-    }
-    return { revisions, nextRevision: revision };
   }
 
   /** Reads the commit that gave a page the bytes that it has in this revision. */
@@ -1403,8 +1350,7 @@ export class KnowledgeNotebook {
       if (!ref || !revision || type !== 'commit' || symbolicTarget)
         throw new NotebookError('recovery_required');
       if (ref === PUBLISHED_REF) {
-        // Workspace SQL owns current selection after activation. Its Git ref is a
-        // retained projection and may lag; User and Server keep the ref as owner.
+        // SQL owns current selection; its Git ref is a retained projection and may lag.
         if (this.selectedRevision === undefined && revision !== publishedRevision)
           throw new NotebookError('recovery_required');
         continue;

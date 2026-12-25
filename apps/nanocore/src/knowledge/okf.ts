@@ -70,13 +70,11 @@ const OPENKIT_BASE_TYPES = new Set([
 const OPENKIT_DOMAIN_TYPES = new Set(['Rule', 'Effect', 'Objective']);
 /** Conflict truth is separate from freshness, Review and whole-page lifecycle. */
 const KNOWLEDGE_CONFLICT_STATES = new Set(['unresolved', 'resolved']);
-const DEFAULT_STATUS_VALUES = ['draft', 'active', 'archived', 'superseded', 'invalid', 'deleted'];
+const DEFAULT_STATUS_VALUES = ['draft', 'active', 'archived', 'superseded'];
 const STANDARD_STATUS_BY_OPENKIT_STATUS = {
   active: 'stable',
   archived: 'deprecated',
-  deleted: 'deprecated',
   draft: 'draft',
-  invalid: 'deprecated',
   superseded: 'deprecated',
 } as const;
 const YAML_ALIAS_LIMIT = 50;

@@ -133,7 +133,7 @@ function duplicateTitles(pages: readonly NotebookPage[]): RepairSuggestions {
   const byTitle = new Map<string, NotebookPage[]>();
   for (const page of pages) {
     const state = page.document && stringFrontmatterField(page.document, 'openkit_status');
-    if (!page.document || ['archived', 'superseded', 'deleted'].includes(state ?? '')) continue;
+    if (!page.document || ['archived', 'superseded'].includes(state ?? '')) continue;
     const key = collapsed(pageTitle(page)).toLowerCase();
     byTitle.set(key, [...(byTitle.get(key) ?? []), page]);
   }

@@ -54,12 +54,7 @@ export async function checkSchemaRecords(
     const state = parsed.document?.frontmatter.openkit_status;
     records.push({
       path,
-      status:
-        errors.length === 0
-          ? 'valid'
-          : state === 'draft' || state === 'invalid'
-            ? 'invalid-draft'
-            : 'needs-review',
+      status: errors.length === 0 ? 'valid' : state === 'draft' ? 'invalid-draft' : 'needs-review',
       diagnostics: schemaDiagnostics(errors),
     });
     if (records.length % FILES_PER_STEP === 0) await yieldToMain();

@@ -593,8 +593,6 @@ describe('validateOpenKitKnowledgeProfile', () => {
     ['active', 'stable'],
     ['archived', 'deprecated'],
     ['superseded', 'deprecated'],
-    ['invalid', 'deprecated'],
-    ['deleted', 'deprecated'],
   ] as const)('accepts openkit_status %s with standard status %s', (openkitStatus, status) => {
     const parsed = governedPage({ openkitStatus, status });
 
@@ -848,7 +846,7 @@ describe('validateOpenKitKnowledgeProfile', () => {
 
 function governedPage(input: {
   title?: string;
-  openkitStatus?: 'draft' | 'active' | 'archived' | 'superseded' | 'invalid' | 'deleted';
+  openkitStatus?: 'draft' | 'active' | 'archived' | 'superseded';
   status?: 'draft' | 'stable' | 'deprecated';
   sourceRefsYaml?: string;
   extra?: readonly string[];
