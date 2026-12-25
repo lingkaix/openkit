@@ -7017,6 +7017,26 @@ describe('Worker Harness resident AgentSessions', () => {
     }
   });
 
+  it('refuses a Turn whose package adapter disagrees with the opened Harness session', async () => {
+    const f = harnessFixture({ adapterId: 'codex' });
+    const launchId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
+    const turnId = 'tu_00000000-0000-7e49-8268-e35715b55d0c';
+    expect((await f.open(launchId)).disposition).toBe('succeeded');
+    f.writePackage(launchId, turnId);
+    const pkg = JSON.parse(readFileSync(f.packagePath(launchId), 'utf8'));
+    pkg.control.adapter.targetRuntime = 'pi';
+    writeFileSync(f.packagePath(launchId), JSON.stringify(pkg));
+
+    expect(await f.send('turn.start', f.startBody(launchId, turnId))).toMatchObject({
+      disposition: 'refused',
+      body: {
+        reasonCode: 'dependency_failed',
+        startupFailure: { reason: 'failed', stage: 'package_validation' },
+      },
+    });
+    expect(f.fake.residents[0]?.turns).toHaveLength(0);
+  });
+
   it('fails a Turn whose assistant output carries a session credential or runtime value', async () => {
     for (const leaked of [
       credential('capability-launch_00000000-0000-75b0-a387-3019b80ed6d1'),
