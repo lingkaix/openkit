@@ -57,7 +57,8 @@ export function withAppPublication<T>(
   path: string,
   appId: string,
   existing: () => T,
-  create: (sqlite: Database.Database, stage: string) => T
+  create: (sqlite: Database.Database, stage: string) => T,
+  onPublished?: (fileIdentity: string) => void
 ): T {
   const root = dirname(path);
   const inventory = dirname(root);
@@ -100,6 +101,8 @@ export function withAppPublication<T>(
     }
     sync(privatePath);
     sync(stage);
+    const publishedStats = lstatSync(privatePath);
+    const publishedIdentity = `${publishedStats.dev}:${publishedStats.ino}`;
     if (!directory) mkdirSync(inventory, { mode: 0o700 });
     sync(workspace);
     if (realpathSync(inventory) !== inventory || lstatSync(root, { throwIfNoEntry: false }))
@@ -107,6 +110,7 @@ export function withAppPublication<T>(
     renameSync(stage, root);
     sync(inventory);
     sync(workspace);
+    onPublished?.(publishedIdentity);
     return result;
   } catch (error) {
     if (committed)

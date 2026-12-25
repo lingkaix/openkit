@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { copyFileSync, existsSync, renameSync } from 'node:fs';
 import { appendFile, cp, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -401,4 +401,38 @@ describe('a backup of the whole deployment', () => {
       }
     }
   );
+
+  it('refuses a deployment backup when a closed User database was replaced on disk (A-STO-34, A3)', async () => {
+    const dataRoot = await copyRoot(made.dataRoot);
+    const core = await start(dataRoot);
+    try {
+      const { owner } = team;
+      expect((await core.call('memory.list', {}, owner.session)).status).toBe(200);
+      const first = ok(await call(core, 'backup.create', {}));
+      const backupsDir = `${dataRoot}.backups`;
+      const beforeBackups = (await readdir(backupsDir)).sort();
+      expect(beforeBackups).toContain(first.backupId);
+
+      // Move the closed User database aside and copy it back under the same name (new inode).
+      const userDb = join(dataRoot, 'users', owner.userId, 'db', 'user.sqlite');
+      renameSync(userDb, `${userDb}.away`);
+      copyFileSync(`${userDb}.away`, userDb);
+
+      const refusedRead = await core.call('memory.list', {}, owner.session);
+      expect(refusedRead.status).toBe(503);
+
+      const refusedBackup = await call(core, 'backup.create', {});
+      expect(refusedBackup.status).toBe(400);
+      expect(refusedBackup.body.code).toBe('data_root_backup_failed');
+      expect((await readdir(backupsDir)).sort()).toEqual(beforeBackups);
+
+      // Putting the original file back restores both memory.list and backup.create.
+      renameSync(`${userDb}.away`, userDb);
+      expect((await core.call('memory.list', {}, owner.session)).status).toBe(200);
+      const second = ok(await call(core, 'backup.create', {}));
+      expect(second.backupId).not.toBe(first.backupId);
+    } finally {
+      await core.stop();
+    }
+  });
 });

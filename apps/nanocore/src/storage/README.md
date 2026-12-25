@@ -38,6 +38,7 @@ The Host compares the files of a Worker with the accepted ones, and `workspace-c
 - Before start and during deployment backup verification or restore, Core admits an existing Core or split Server-owner database that stands at an exact contiguous prefix of its shipped Drizzle journal and matches the schema of that prefix, then brings it up to date at start. Unknown, modified, duplicated, gapped, schema-mismatched, and newer-version databases are refused before anything is written. After start, the storage worker and live backup sealing require the complete shipped schema.
 - A reader ignores an additional descriptive field in a stored record, and a rewrite keeps it.
 - A Workspace that exists and lost its database stays visible, and Core refuses to open it. Core never makes an empty database in its place.
+- The storage worker remembers the physical file identity (`dev:ino`) it last opened, cold-checkpointed, or published for each database and generation, also after closing it; a replaced or missing known file refuses reads, writes, Light App re-creation, freezes, and backup holds with `replaced` (`503 recovery_required`) without closing an open handle or publishing a copy, until the original file returns or a committed restore selects the next generation.
 - Remove the file and the row of a deleted record, so that a restart cannot bring it back.
 
 ## Life of a Workspace

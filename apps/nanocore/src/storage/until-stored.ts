@@ -29,6 +29,7 @@ const REFUSALS: Partial<Record<ControlWorkerFailureCode, StorageRefusal>> = {
   unavailable: 'passing',
   'not-open': 'database',
   precondition: 'database',
+  replaced: 'database',
 };
 
 /** Tells why the storage did not take a write, or null when it decided about the content of the write. */

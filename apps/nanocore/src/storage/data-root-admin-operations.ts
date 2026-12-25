@@ -198,12 +198,17 @@ export function createDataRootAdminOperationImplementations(
       } catch (error) {
         // Without a manifest nobody can restore this copy, also when it cannot be removed now.
         await fileWorkerRemoveDerivedTree(backupRoot).catch(() => undefined);
+        const isReplaced = error instanceof ControlStoreWorkerError && error.code === 'replaced';
         const isExplained =
           error instanceof WorkspaceNotHeldError ||
           error instanceof WritersStillBusyError ||
           (error instanceof FileWorkerError && error.code === 'recovery_required');
         return failure(
-          isExplained ? `Core made no backup. ${error.message}` : 'Core made no backup.',
+          isReplaced
+            ? 'Core made no backup. A database file is not the one that Core opened. Put the original file back.'
+            : isExplained
+              ? `Core made no backup. ${error.message}`
+              : 'Core made no backup.',
           'data_root_backup_failed',
           400,
           error

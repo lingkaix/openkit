@@ -59,6 +59,7 @@ export type ControlWorkerFailureCode =
   | 'not-open'
   | 'busy'
   | 'frozen'
+  | 'replaced'
   | 'precondition'
   | 'constraint'
   | 'sql-failed'

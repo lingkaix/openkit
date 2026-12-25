@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { copyFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -196,6 +197,17 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
         },
       ],
     });
+    // Each of these closes the database. None of them may make Core take the other file for the right one.
+    const backupId = `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
+    const refusal = { status: 503, body: { code: 'recovery_required' } };
+    for (const [operation, input] of [
+      ['workspace.backup-capture', { purpose: 'backup' }],
+      ['workspace.backup-restore', { acknowledgeLostSafety: true }],
+    ] as const) {
+      const asked = { workspaceId, backupId, ...input };
+      expect(await core.call(operation, asked, administrator.session)).toMatchObject(refusal);
+      expect(await core.call('turn.read', { ...task }, owner.session)).toMatchObject(refusal);
+    }
     renameSync(`${database}.away`, database);
     const ended = await endOfTask(core, host, task, owner);
     expect(ended).toMatchObject({ status: 'completed', error: null });

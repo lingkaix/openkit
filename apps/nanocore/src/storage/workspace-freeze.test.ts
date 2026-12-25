@@ -3,7 +3,7 @@ import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MessageChannel, type MessagePort, type Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { auditStorageOperations } from '../audit-events.js';
 import { CoreStorageClient, type StorageDbTarget } from './core-write-entry.js';
 import {
@@ -15,8 +15,17 @@ import { lightAppDbPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { wireStorageWorker } from './storage-worker.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
-import { coreTarget, lightAppTarget, workspaceGenerationTarget } from './workspace-target.js';
+import {
+  addUserDatabase,
+  createStorageFixture,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
+import {
+  coreTarget,
+  lightAppTarget,
+  userTarget,
+  workspaceGenerationTarget,
+} from './workspace-target.js';
 
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000001';
 const APP = '0190a000-0000-7000-8000-000000000001';
@@ -535,4 +544,137 @@ it('Correction A4: never reports not-committed if clean close of the held Worksp
   expect(afterName).toBe('committed-in-freeze');
   fixture.core.close();
   await reader.shutdown();
+});
+
+/** Puts a copy at the place of a database, as a person does, and gives the way back. */
+function swap(path: string): () => void {
+  renameSync(path, `${path}.away`);
+  copyFileSync(`${path}.away`, path);
+  return () => renameSync(`${path}.away`, path);
+}
+
+const freeze = (work: () => void = () => {}) =>
+  client.withWorkspaceFreeze(fixture.workspaceId, async () => work());
+
+const REPLACED = { code: 'replaced', commit: 'not-committed' };
+
+describe('a database whose file somebody replaced while Core runs', () => {
+  it('refuses a freeze without any work under it, also a second time, and serves the original when it is back', async () => {
+    await read(workspace());
+    const putBack = swap(workspace().dbPath);
+    let ran = false;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(
+        freeze(() => {
+          ran = true;
+        })
+      ).rejects.toMatchObject(REPLACED);
+      await expect(read(workspace())).rejects.toMatchObject(REPLACED);
+    }
+    expect(ran).toBe(false);
+    putBack();
+    expect(await read(workspace())).toEqual([]);
+    await freeze(() => {
+      ran = true;
+    });
+    expect(ran).toBe(true);
+  });
+
+  it('knows the file of a database also after it was closed, and keeps knowing it after a failed freeze', async () => {
+    await read(workspace());
+    let putBack = () => {};
+    await expect(
+      freeze(() => {
+        putBack = swap(workspace().dbPath);
+        throw new Error('preflight failed');
+      })
+    ).rejects.toThrow('preflight failed');
+    await expect(read(workspace())).rejects.toMatchObject(REPLACED);
+    putBack();
+    expect(await read(workspace())).toEqual([]);
+  });
+
+  it('knows the file of a cold Light App that a freeze had opened to close clean (A2.1)', async () => {
+    const path = appWithWal();
+    await freeze();
+    const putBack = swap(path);
+    await expect(read(app())).rejects.toMatchObject(REPLACED);
+    putBack();
+    expect(await read(app())).toEqual([]);
+  });
+
+  it('refuses a database hold for replaced Core and User databases, both open and already closed (A3)', async () => {
+    fixture.core.close();
+    const core = coreTarget(fixture.dataRoot);
+    const readCore = () =>
+      client.read(core, auditStorageOperations.ops.list, { dbKey: 'core', caller: CORE_CALLER });
+    await readCore();
+    const putCoreBack = swap(core.dbPath);
+    let coreRan = false;
+    await expect(
+      client.withDatabaseHold('core', async () => {
+        coreRan = true;
+      })
+    ).rejects.toMatchObject(REPLACED);
+    expect(coreRan).toBe(false);
+    putCoreBack();
+    await readCore();
+
+    const user = userTarget(fixture.dataRoot, MEMBER);
+    addUserDatabase(fixture, MEMBER);
+    const readUser = () =>
+      client.read(user, auditStorageOperations.ops.list, {
+        dbKey: user.dbKey,
+        caller: CORE_CALLER,
+      });
+    await readUser();
+    // Close cleanly first (as an earlier backup hold does), then swap the closed file.
+    await client.withDatabaseHold(user.dbKey, async () => {});
+    const putUserBack = swap(user.dbPath);
+    let userRan = false;
+    await expect(
+      client.withDatabaseHold(user.dbKey, async () => {
+        userRan = true;
+      })
+    ).rejects.toMatchObject(REPLACED);
+    expect(userRan).toBe(false);
+    await expect(readUser()).rejects.toMatchObject(REPLACED);
+    putUserBack();
+    expect(await readUser()).toEqual([]);
+    await client.withDatabaseHold(user.dbKey, async () => {
+      userRan = true;
+    });
+    expect(userRan).toBe(true);
+  });
+});
+
+describe('a restore, which replaces the files itself (A1)', () => {
+  const select = (change: string) => fixture.core.exec(`UPDATE workspace_registry SET ${change}`);
+
+  it('can be finished or abandoned after it stopped, and the abandoned one leaves the original tracked', async () => {
+    const path = appWithWal();
+    await read(app());
+    await freeze();
+    select("lifecycle_state = 'restoring'");
+    const putBack = swap(path);
+    await freeze();
+    putBack();
+    select("lifecycle_state = 'active'");
+    expect(await read(app())).toEqual([]);
+    const putBackAgain = swap(path);
+    await expect(read(app())).rejects.toMatchObject(REPLACED);
+    putBackAgain();
+    expect(await read(app())).toEqual([]);
+  });
+
+  it('gives the files of the next generation to their readers', async () => {
+    const path = appWithWal();
+    await read(app());
+    await freeze();
+    swap(path);
+    copyFileSync(workspace().dbPath, workspace(2).dbPath);
+    select('active_db_generation = 2');
+    expect(await read(workspace(2))).toEqual([]);
+    expect(await read(app(2))).toEqual([]);
+  });
 });

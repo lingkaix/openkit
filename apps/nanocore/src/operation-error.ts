@@ -53,33 +53,45 @@ export function projectOperationError(error: unknown) {
     (error instanceof ControlStoreWorkerError &&
       error.code === 'no-space' &&
       error.commit === 'not-committed');
+  const isReplaced = error instanceof ControlStoreWorkerError && error.code === 'replaced';
   // A lock refusal does not establish rollback across COMMIT or the worker reply gap.
   // The projection below keeps the fixed sentence and drops the Error object, so the chain is logged first.
-  if (noSpace || storageBusy) {
+  if (noSpace || storageBusy || isReplaced) {
     try {
       logRedactedErrorCause(
-        noSpace ? 'operation.storage_no_space' : 'operation.storage_unavailable',
+        isReplaced
+          ? 'operation.storage_file_replaced'
+          : noSpace
+            ? 'operation.storage_no_space'
+            : 'operation.storage_unavailable',
         error
       );
     } catch {
       // Optional diagnostics cannot replace the storage projection.
     }
   }
-  const failure = noSpace
+  const failure = isReplaced
     ? new OperationError(
-        'operation_storage_no_space',
-        'Storage capacity is unavailable. Free storage space before submitting new work.',
-        507,
+        'recovery_required',
+        'A database file is not the one that Core opened. Put the original file back.',
+        503,
         { cause: error }
       )
-    : storageBusy
+    : noSpace
       ? new OperationError(
-          'operation_storage_unavailable',
-          'Storage is busy. Inspect the original request outcome before retrying.',
-          503,
+          'operation_storage_no_space',
+          'Storage capacity is unavailable. Free storage space before submitting new work.',
+          507,
           { cause: error }
         )
-      : error;
+      : storageBusy
+        ? new OperationError(
+            'operation_storage_unavailable',
+            'Storage is busy. Inspect the original request outcome before retrying.',
+            503,
+            { cause: error }
+          )
+        : error;
   if (!(failure instanceof OperationError)) return undefined;
   return {
     code: failure.code,

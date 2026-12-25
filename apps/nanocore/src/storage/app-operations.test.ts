@@ -1,6 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, truncateSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  truncateSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { OperationInput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
@@ -11,6 +18,7 @@ import { MAX_RESTORE_BYTES, snapshotRoot } from '../generative-kernel/snapshots.
 import { allocateAppId } from '../generative-kernel/uuid.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { lightAppRoot } from './app-db.js';
+import { getCoreStorageClient } from './core-write-entry.js';
 import { lightAppDbPath } from './fs-layout.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { lightAppTarget, workspaceGenerationTarget } from './workspace-target.js';
@@ -596,4 +604,42 @@ it('A-GEN-19: creation cannot replace an incomplete directory', async () => {
   mkdirSync(root, { recursive: true });
   await expect(log()).rejects.toMatchObject({ code: 'recovery_required' });
   expect(readdirSync(root)).toEqual([]);
+});
+
+it('A-STO-15/19 (A2.2): tracks a Light App database immediately on publication and refuses a copy on first get', async () => {
+  const { workspaceId, dataRoot } = fixture;
+  const { appId } = await operations['kernel.apps.create'](proposal, caller);
+  const dbPath = lightAppDbPath(dataRoot, workspaceId, appId);
+  renameSync(dbPath, `${dbPath}.away`);
+  copyFileSync(`${dbPath}.away`, dbPath);
+  await expect(operations['kernel.apps.get']({ workspaceId, appId }, caller)).rejects.toMatchObject(
+    { code: 'replaced', commit: 'not-committed' }
+  );
+  renameSync(`${dbPath}.away`, dbPath);
+  expect((await operations['kernel.apps.get']({ workspaceId, appId }, caller)).appId).toBe(appId);
+});
+
+it('A-STO-15/19 (A2.3): refuses repeating kernel.apps.create when a known Light App directory was moved outside the inventory and leaves it untouched', async () => {
+  const { workspaceId, dataRoot } = fixture;
+  const { appId } = await operations['kernel.apps.create'](proposal, caller);
+  expect((await operations['kernel.apps.get']({ workspaceId, appId }, caller)).appId).toBe(appId);
+  fixture.workspace.close();
+  await getCoreStorageClient(dataRoot).withWorkspaceFreeze(workspaceId, async () => {});
+
+  const root = lightAppRoot(dataRoot, workspaceId, appId);
+  const displaced = join(dataRoot, `displaced-app-${appId}`);
+  renameSync(root, displaced);
+  expect(existsSync(root)).toBe(false);
+
+  await expect(operations['kernel.apps.create'](proposal, caller)).rejects.toMatchObject({
+    code: 'replaced',
+    commit: 'not-committed',
+  });
+  expect(existsSync(root)).toBe(false);
+
+  renameSync(displaced, root);
+  await expect(operations['kernel.apps.create'](proposal, caller)).resolves.toMatchObject({
+    appId,
+  });
+  expect((await operations['kernel.apps.get']({ workspaceId, appId }, caller)).appId).toBe(appId);
 });

@@ -368,8 +368,49 @@ export function wireStorageWorker(
 ): void {
   const configuredRoot = options.dataRoot ? resolve(options.dataRoot) : null;
   const openDbs = new Map<string, OpenDbEntry>();
+  /**
+   * The physical file that this worker last opened or published for each database and generation.
+   * It outlives a close (such as a backup hold or freeze) so a replaced file is never admitted later.
+   */
+  const knownFiles = new Map<
+    string,
+    {
+      readonly resolvedPath: string;
+      readonly generation: number | undefined;
+      readonly fileIdentity: string;
+    }
+  >();
   /** Workspaces whose databases stay closed until `thaw`, and whether their freeze is complete. */
   const frozen = new Map<string, 'closing' | 'held'>();
+
+  const recordKnownFile = (
+    dbKey: string,
+    resolvedPath: string,
+    generation: number | undefined,
+    fileIdentity: string
+  ): void => {
+    knownFiles.set(dbKey, { resolvedPath, generation, fileIdentity });
+  };
+
+  const refuseReplacedFile = (
+    dbKey: string,
+    generation: number | undefined,
+    fileIdentity: string
+  ): void => {
+    const known = knownFiles.get(dbKey);
+    if (known && known.generation === generation && known.fileIdentity !== fileIdentity) {
+      throw new ControlStoreWorkerError('replaced', 'not-committed');
+    }
+  };
+
+  const verifyKnownFile = (dbKey: string): void => {
+    const known = knownFiles.get(dbKey);
+    if (!known) return;
+    if (!existsSync(known.resolvedPath)) {
+      throw new ControlStoreWorkerError('replaced', 'not-committed');
+    }
+    refuseReplacedFile(dbKey, known.generation, readPhysicalIdentity(known.resolvedPath));
+  };
 
   const getCanonicalRoot = (): string => {
     if (!configuredRoot) {
@@ -476,16 +517,33 @@ export function wireStorageWorker(
     });
   };
 
-  /** Closes the open databases of one Workspace clean and returns the generation that Core selects. */
+  /**
+   * Closes the open databases of one Workspace clean and returns the generation that Core selects.
+   * Outside an active restore (`restoring`), it verifies every known database of that generation
+   * first and closes nothing if one was replaced or moved away: the open connection is the only
+   * way to the original file.
+   */
   const freezeWorkspace = (workspaceId: string): number | null => {
     if (!SAFE_SCOPE_ID.test(workspaceId)) {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+    }
+    const selection = readWorkspaceSelection(workspaceId);
+    const generation = selection?.generation ?? null;
+    if (selection?.state !== 'restoring') {
+      for (const [key, known] of knownFiles) {
+        if (workspaceIdOf(key) === workspaceId && known.generation === generation) {
+          if (!existsSync(known.resolvedPath)) {
+            throw new ControlStoreWorkerError('replaced', 'not-committed');
+          }
+          refuseReplacedFile(key, known.generation, readPhysicalIdentity(known.resolvedPath));
+        }
+      }
     }
     frozen.set(workspaceId, 'closing');
     for (const key of [...openDbs.keys()]) {
       if (workspaceIdOf(key) === workspaceId) closeEntry(key);
     }
-    return readWorkspaceSelection(workspaceId)?.generation ?? null;
+    return generation;
   };
 
   /**
@@ -494,7 +552,7 @@ export function wireStorageWorker(
    */
   const closeColdDatabase = (workspaceId: string, cold: ColdDatabase): void => {
     const root = getCanonicalRoot();
-    const [dbKey, path, scope] =
+    const [dbKey, path, expectedPath, scope] =
       cold.appId === undefined
         ? ([
             `workspace:${workspaceId}`,
@@ -503,17 +561,33 @@ export function wireStorageWorker(
               workspaceId,
               cold.generation
             ),
+            resolve(
+              workspaceGenerationPath(
+                join(configuredRoot!, 'workspaces', workspaceId),
+                workspaceId,
+                cold.generation
+              )
+            ),
             'workspace',
           ] as const)
         : ([
             `app:${workspaceId}:${cold.appId}`,
             lightAppDbPath(root, workspaceId, cold.appId),
+            resolve(lightAppDbPath(configuredRoot!, workspaceId, cold.appId)),
             'app',
           ] as const);
-    const { canonicalPath } = canonicalizeExistingPath(path);
+    const { canonicalPath, fileIdentity } = canonicalizeExistingPath(path);
     if (!isPathInsideRoot(root, canonicalPath))
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     assertNoPhysicalAlias(dbKey, canonicalPath);
+    const selection = readWorkspaceSelection(workspaceId);
+    const coldGeneration =
+      cold.appId === undefined ? cold.generation : (selection?.generation ?? undefined);
+    const tracksSelected =
+      selection?.state !== 'restoring' &&
+      coldGeneration !== undefined &&
+      coldGeneration === selection?.generation;
+    if (tracksSelected) refuseReplacedFile(dbKey, coldGeneration, fileIdentity);
     admitExistingFileReadOnly(canonicalPath, scope, workspaceId);
     const sqlite = new Database(canonicalPath, { fileMustExist: true });
     try {
@@ -522,6 +596,7 @@ export function wireStorageWorker(
     } finally {
       if (sqlite.open) sqlite.close();
     }
+    if (tracksSelected) recordKnownFile(dbKey, expectedPath, coldGeneration, fileIdentity);
   };
 
   /** Creates a person's database on first use, and refuses one that Core knows and that is gone. */
@@ -593,10 +668,12 @@ export function wireStorageWorker(
       }
       if (
         !isPathInsideRoot(canonicalRoot, current.canonicalPath) ||
-        current.canonicalPath !== existing.canonicalPath ||
-        current.fileIdentity !== existing.fileIdentity
+        current.canonicalPath !== existing.canonicalPath
       ) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+      if (current.fileIdentity !== existing.fileIdentity) {
+        throw new ControlStoreWorkerError('replaced', 'not-committed');
       }
       // An emptied file is a lost database. Its open connection would still accept writes, and
       // nothing could read them after it closes.
@@ -625,6 +702,7 @@ export function wireStorageWorker(
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     }
     assertNoPhysicalAlias(dbKey, existingPhysical.canonicalPath);
+    refuseReplacedFile(dbKey, normalizedGeneration, existingPhysical.fileIdentity);
 
     // Non-mutating read-only disk admission BEFORE any writable open or WAL configuration.
     admitExistingFileReadOnly(existingPhysical.canonicalPath, scope, subjectId);
@@ -660,6 +738,7 @@ export function wireStorageWorker(
         sqlite,
       };
       openDbs.set(dbKey, entry);
+      recordKnownFile(dbKey, entry.resolvedPath, normalizedGeneration, entry.fileIdentity);
       return entry;
     } catch (error) {
       if (sqlite.open) sqlite.close();
@@ -714,6 +793,7 @@ export function wireStorageWorker(
       throw new ControlStoreWorkerError('precondition', 'not-committed');
     }
     assertNoPhysicalAlias(dbKey, existingPhysical.canonicalPath);
+    refuseReplacedFile(dbKey, selection.generation, existingPhysical.fileIdentity);
     if (statSync(existingPhysical.canonicalPath).size === 0) {
       throw new ControlStoreWorkerError('not-open', 'not-committed');
     }
@@ -736,6 +816,7 @@ export function wireStorageWorker(
         throw new ControlStoreWorkerError('integrity', 'not-committed');
       }
       controlStoreFor(sqlite);
+      recordKnownFile(dbKey, expectedPath, selection.generation, reopenedPhysical.fileIdentity);
       return sqlite;
     } catch (error) {
       if (sqlite.open) sqlite.close();
@@ -962,6 +1043,9 @@ export function wireStorageWorker(
         }
         case 'close': {
           stage = 'close';
+          if (message.dbKey !== '*' && message.checkpoint !== false) {
+            verifyKnownFile(message.dbKey);
+          }
           closeEntry(message.dbKey, message.checkpoint !== false);
           postReadReply({ id, ok: true, value: undefined });
           return;
@@ -1048,7 +1132,7 @@ export function wireStorageWorker(
                 }
               };
               if (!prepared.entry.createsApp) return existing();
-              const { expectedPath, subjectId } = resolveOwnedTargetPath(
+              const { expectedPath, subjectId, normalizedGeneration } = resolveOwnedTargetPath(
                 configuredRoot!,
                 message.dbKey,
                 message.dbPath,
@@ -1056,7 +1140,18 @@ export function wireStorageWorker(
                 message.generation
               );
               if (openDbs.has(message.dbKey)) return existing();
-              return withAppPublication(expectedPath, subjectId.split(':')[1]!, existing, execute);
+              const known = knownFiles.get(message.dbKey);
+              if (known && known.generation === normalizedGeneration && !existsSync(expectedPath)) {
+                throw new ControlStoreWorkerError('replaced', 'not-committed');
+              }
+              return withAppPublication(
+                expectedPath,
+                subjectId.split(':')[1]!,
+                existing,
+                execute,
+                (fileIdentity) =>
+                  recordKnownFile(message.dbKey, expectedPath, normalizedGeneration, fileIdentity)
+              );
             },
             needed
           );
