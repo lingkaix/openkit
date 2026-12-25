@@ -194,7 +194,7 @@ function asPerson(context: AdmittedOperationContext | { readonly kind: 'bootstra
 }
 
 /** The query holds the metadata, because the body is the file. It never holds content. */
-function metadataOf(c: RouteContext): Record<string, string> {
+function metadataOf(c: RouteContext): Record<string, string | undefined> {
   if (Buffer.byteLength(new URL(c.req.url).search, 'utf8') > MAX_METADATA_BYTES)
     throw new OperationError('invalid_request', 'File metadata is too large.', 400);
   return c.req.query();

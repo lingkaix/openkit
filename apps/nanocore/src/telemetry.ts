@@ -30,6 +30,7 @@ import {
   TracerProvider,
 } from '@opentelemetry/sdk-trace';
 import type { MiddlewareHandler } from 'hono';
+import { matchedRoutes } from 'hono/route';
 import { type MainLoopObserver, startMainLoopObserver } from './main-loop-observer.js';
 import { createLocalTraceExporter } from './telemetry-local-exporter.js';
 
@@ -764,9 +765,9 @@ export function createHttpTelemetryMiddleware(): MiddlewareHandler {
     const handle = async () => {
       try {
         await next();
-        recordHttpHandoff(span, c.req.method, c.req.matchedRoutes, c.res.status);
+        recordHttpHandoff(span, c.req.method, matchedRoutes(c), c.res.status);
       } catch (error) {
-        recordHttpHandoff(span, c.req.method, c.req.matchedRoutes, c.res.status || 500);
+        recordHttpHandoff(span, c.req.method, matchedRoutes(c), c.res.status || 500);
         throw error;
       }
     };
