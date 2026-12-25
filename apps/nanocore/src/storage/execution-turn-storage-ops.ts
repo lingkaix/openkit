@@ -4672,7 +4672,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           const expectedStorageRef = attachedVolume?.storageRef ?? member.storageRef;
           const expectedAttachmentGen =
             attachedVolume?.attachmentGeneration ?? member.attachmentGeneration;
-          const expectedWorkSlot = member.workSlot ?? attachedVolume?.currentWorkSlotRef;
+          const expectedWorkSlot = member.workSlot;
           if (
             handoff.sandboxRuntimeId !== sandbox.sandboxRuntimeId ||
             handoff.sandboxBindingRef !== sandbox.sandboxBindingRef ||

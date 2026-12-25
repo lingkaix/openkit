@@ -1241,6 +1241,216 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
     expect(creatorMember?.workSlotRef).toBe(sbx.creatorSlot);
     expect(neighbourMember?.workSlotRef).toBe(neighbourSlot);
     expect(orphanMember?.workSlotRef).toBeNull();
+
+    // Whole-stop verification must NEVER substitute the creator's slot for an accepted member
+    // whose own slot is missing (A-SBX-15, A-SBX-32).
+    const stopReqId = 'stop_orphan_missing_slot';
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'begin-stop',
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      stopRequestId: stopReqId,
+      stopDeadlineAt: '2099-01-01T00:30:00.000Z',
+    });
+    for (const [member, slotRef] of [
+      [creator, sbx.creatorSlot],
+      [neighbour, neighbourSlot],
+      [orphan, sbx.creatorSlot],
+    ] as const) {
+      const colId = allocateEntityId('col');
+      writeMinimalWorkspaceReceipt(fixture.workspace, {
+        workspaceId: fixture.workspaceId,
+        storageRef: sbx.storageRef,
+        scopeDigest: sbx.scopeDigest,
+        attachmentGeneration: sbx.attachmentGeneration,
+        sandboxId: sbx.sandboxRuntimeId,
+        workSlot: slotRef,
+        collectionId: colId,
+        threadId: member.threadId,
+        turnId: member.turnId,
+        launchId: member.launchId,
+        packageSnapshotId: member.packageSnapshotId,
+      });
+      await recordSandboxReleaseHandoffOffMain(fixture.dataRoot, {
+        sandboxRuntimeId: sbx.sandboxRuntimeId,
+        sandboxBindingRef: sbx.sandboxBindingRef,
+        workspaceId: fixture.workspaceId,
+        threadId: member.threadId,
+        turnId: member.turnId,
+        attemptId: member.attemptId,
+        launchId: member.launchId,
+        packageSnapshotId: member.packageSnapshotId,
+        storageRef: sbx.storageRef,
+        scopeDigest: sbx.scopeDigest,
+        attachmentGeneration: sbx.attachmentGeneration,
+        workSlot: slotRef,
+        collectionId: colId,
+      });
+    }
+    fixture.core
+      .prepare(
+        `INSERT INTO host_desired_objects (
+           target_id, object_id, kind, want, spec_json, spec_digest,
+           desired_revision, ever_contacted, origin_epoch_id, last_status_json,
+           created_at, updated_at, schema_version
+         ) VALUES (?, ?, 'sandbox', 'absent', ?, ?, 2, 1, ?, ?, ?, ?, 1)`
+      )
+      .run(
+        sbx.targetId,
+        sbx.sandboxRuntimeId,
+        JSON.stringify({
+          incarnationId: sbx.sandboxRuntimeId,
+          sandboxId: sbx.sandboxRuntimeId,
+          createRequestId: sbx.createRequestId,
+          deleteRequestId: stopReqId,
+        }),
+        `sha256:${'e'.repeat(64)}`,
+        PHYSICAL_EPOCH,
+        JSON.stringify({
+          id: sbx.sandboxRuntimeId,
+          kind: 'sandbox',
+          phase: 'absent',
+          proof: {
+            kind: 'exact_stop',
+            incarnationId: sbx.sandboxRuntimeId,
+            sandboxId: sbx.sandboxRuntimeId,
+            originPhysicalEpoch: PHYSICAL_EPOCH,
+            observingPhysicalEpoch: PHYSICAL_EPOCH,
+            writerObservation: {},
+          },
+        }),
+        BASE_TIME,
+        BASE_TIME
+      );
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'complete-stop',
+        sandboxRuntimeId: sbx.sandboxRuntimeId,
+        physicalEpoch: PHYSICAL_EPOCH,
+        receiptStoreId: RECEIPT_STORE_ID,
+        stopProof: { kind: 'exact-stop', stopRequestId: stopReqId },
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+    const [stillHeld] = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
+    expect(stillHeld?.sandboxRuntimeId).toBe(sbx.sandboxRuntimeId);
+    expect(stillHeld?.lifecycleState).toBe('closing');
+
+    // Positive control: a sole creator on an older Sandbox without a participant row still finishes
+    // complete-stop cleanly using its own contributor reservation slot.
+    const soleCreator = await seedAdmittedAttempt(fixture, {
+      userId,
+      agentId: 'codex-sole',
+      credentialRef: { kind: 'token', id: tokenId },
+    });
+    const soleSbx = await setupOnlineHostAndReadySandbox(fixture, {
+      userId,
+      creator: soleCreator,
+      maxActiveTurns: 1,
+    });
+    await mutateWorkerBackendSessionOffMain(fixture.dataRoot, {
+      kind: 'materializing',
+      attemptId: soleCreator.attemptId,
+      identity: {
+        launchId: soleCreator.launchId,
+        backendKind: 'openshell',
+        backendSessionId: soleSbx.sandboxRuntimeId,
+        deploymentId: 'dep_s8',
+        packageSnapshotId: soleCreator.packageSnapshotId,
+        runtimeTargetId: soleSbx.targetId,
+        stagingDirectoryRef: `server/runtime/worker-backend-sessions/${soleCreator.packageSnapshotId}`,
+        transientProviderInstanceId: null,
+      },
+      backendVersion: '1.0.0',
+      backendLineage: { kind: 'reference', imageRef: `fixture@${IMAGE_DIGEST}` },
+      lineage: {
+        workspaceId: fixture.workspaceId,
+        threadId: soleCreator.threadId,
+        turnId: soleCreator.turnId,
+      },
+      sandboxBindingRef: soleSbx.sandboxBindingRef,
+      observedAt: BASE_TIME,
+    });
+    const soleStopReqId = 'stop_sole_creator_without_participant';
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'begin-stop',
+      sandboxRuntimeId: soleSbx.sandboxRuntimeId,
+      stopRequestId: soleStopReqId,
+      stopDeadlineAt: '2099-01-01T00:35:00.000Z',
+    });
+    const soleColId = allocateEntityId('col');
+    writeMinimalWorkspaceReceipt(fixture.workspace, {
+      workspaceId: fixture.workspaceId,
+      storageRef: soleSbx.storageRef,
+      scopeDigest: soleSbx.scopeDigest,
+      attachmentGeneration: soleSbx.attachmentGeneration,
+      sandboxId: soleSbx.sandboxRuntimeId,
+      workSlot: soleSbx.creatorSlot,
+      collectionId: soleColId,
+      threadId: soleCreator.threadId,
+      turnId: soleCreator.turnId,
+      launchId: soleCreator.launchId,
+      packageSnapshotId: soleCreator.packageSnapshotId,
+    });
+    await recordSandboxReleaseHandoffOffMain(fixture.dataRoot, {
+      sandboxRuntimeId: soleSbx.sandboxRuntimeId,
+      sandboxBindingRef: soleSbx.sandboxBindingRef,
+      workspaceId: fixture.workspaceId,
+      threadId: soleCreator.threadId,
+      turnId: soleCreator.turnId,
+      attemptId: soleCreator.attemptId,
+      launchId: soleCreator.launchId,
+      packageSnapshotId: soleCreator.packageSnapshotId,
+      storageRef: soleSbx.storageRef,
+      scopeDigest: soleSbx.scopeDigest,
+      attachmentGeneration: soleSbx.attachmentGeneration,
+      workSlot: soleSbx.creatorSlot,
+      collectionId: soleColId,
+    });
+    fixture.core
+      .prepare(
+        `INSERT INTO host_desired_objects (
+           target_id, object_id, kind, want, spec_json, spec_digest,
+           desired_revision, ever_contacted, origin_epoch_id, last_status_json,
+           created_at, updated_at, schema_version
+         ) VALUES (?, ?, 'sandbox', 'absent', ?, ?, 2, 1, ?, ?, ?, ?, 1)`
+      )
+      .run(
+        soleSbx.targetId,
+        soleSbx.sandboxRuntimeId,
+        JSON.stringify({
+          incarnationId: soleSbx.sandboxRuntimeId,
+          sandboxId: soleSbx.sandboxRuntimeId,
+          createRequestId: soleSbx.createRequestId,
+          deleteRequestId: soleStopReqId,
+        }),
+        `sha256:${'e'.repeat(64)}`,
+        PHYSICAL_EPOCH,
+        JSON.stringify({
+          id: soleSbx.sandboxRuntimeId,
+          kind: 'sandbox',
+          phase: 'absent',
+          proof: {
+            kind: 'exact_stop',
+            incarnationId: soleSbx.sandboxRuntimeId,
+            sandboxId: soleSbx.sandboxRuntimeId,
+            originPhysicalEpoch: PHYSICAL_EPOCH,
+            observingPhysicalEpoch: PHYSICAL_EPOCH,
+            writerObservation: {},
+          },
+        }),
+        BASE_TIME,
+        BASE_TIME
+      );
+    const soleStopped = await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'complete-stop',
+      sandboxRuntimeId: soleSbx.sandboxRuntimeId,
+      physicalEpoch: PHYSICAL_EPOCH,
+      receiptStoreId: RECEIPT_STORE_ID,
+      stopProof: { kind: 'exact-stop', stopRequestId: soleStopReqId },
+    });
+    expect(soleStopped.lifecycleState).toBe('stopped');
+    expect(
+      (await readWorkerStorageBindingOffMain(fixture.dataRoot, soleSbx.storageRef))?.state
+    ).toBe('idle');
   });
 
   it('enforces Draining monotonicity, derived cutoff without duplicate storage, restart survival, missing-deadline fallback, legacy sp-j1 decode, durable token fence, and corrupt intent fail-closed (A-SBX-34..40)', async () => {
