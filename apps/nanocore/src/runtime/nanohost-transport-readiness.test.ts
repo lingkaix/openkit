@@ -18,6 +18,7 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from '../auth/nanohost-transport-session.js';
+import { createOpenKitAccessTokenSecret } from '../auth/nanohost-transport-token.js';
 import { ControlStoreBusyError } from '../storage/control-store-config.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { type AbsoluteMonotonicDeadline, remainingTimeMs } from '../storage/core-write-time.js';
@@ -183,7 +184,7 @@ it('bounds readiness write under one 15 s deadline and returns 503 with lost pub
 it('logs the redacted storage cause without secrets when admission returns 503', async () => {
   const app = new Hono<{ Variables: AuthVariables }>();
   const sessionAuthority = createNanoHostTransportSessionAuthority();
-  const secret = 'bearer-fixture-secret-must-not-appear-in-cause-log';
+  const secret = createOpenKitAccessTokenSecret();
   const nativeStorage: AdmittedNanoHostTransportStorage = {
     owner: {
       readSnapshot: async () => ({ state: 'unavailable', owner: 'nanohost', reason: 'missing' }),
