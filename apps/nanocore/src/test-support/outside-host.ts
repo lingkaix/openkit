@@ -553,6 +553,17 @@ export class OutsideHost {
         files: new Map(sandbox.files),
         secretFiles: new Map(sandbox.secretFiles),
         secretReceipts: new Map(sandbox.secretReceipts),
+        turnsByLaunchId: new Map(sandbox.turnsByLaunchId),
+        harnesses: new Map(
+          [...sandbox.harnesses].map(([harnessInstanceId, state]) => [
+            harnessInstanceId,
+            {
+              ...state,
+              busy: Boolean(state.unsettled),
+              task: undefined,
+            },
+          ])
+        ),
       });
     for (const [storageRef, { worktrees, conversations, targets, attached }] of like.#volumes)
       this.#volumes.set(storageRef, {
@@ -996,6 +1007,8 @@ export class OutsideHost {
       files: new Map(),
       secretFiles: new Map(),
       secretReceipts: new Map(),
+      turnsByLaunchId: new Map(),
+      harnesses: new Map(),
     });
     await this.#exchange({
       id,
@@ -1108,7 +1121,14 @@ export class OutsideHost {
     }
     if (spec.operation === 'collect') return this.#collect(id, sandbox, spec);
     if (!isAdmittedExport(spec)) return undefined;
-    const bytes = sandbox?.turn ? await this.exported(spec.relativePath, sandbox.turn) : null;
+    const exportTurn =
+      sandbox &&
+      ([...sandbox.turnsByLaunchId.values()].find(
+        ({ lineage }) =>
+          spec.relativePath.includes(lineage.turnId) || spec.relativePath.includes(lineage.launchId)
+      ) ??
+        sandbox.turn);
+    const bytes = exportTurn ? await this.exported(spec.relativePath, exportTurn) : null;
     if (!bytes) return { state: 'absent' };
     const digest = sha256(bytes);
     const { status } = await this.#request(NANOHOST_OBJECT_BYTE_PATHS.exportUpload, bytes, {
@@ -1380,8 +1400,24 @@ export class OutsideHost {
     return this.conversesAtStart ? conversationOf(volume, launchId) : before;
   }
 
-  /** Lets the Harness of one Sandbox work. When it takes long, the Host goes on with its own work. */
+  /** Lets every Harness of one Sandbox work without blocking siblings or the Host loop. */
   async #attend(sandbox: Sandbox): Promise<void> {
+    const { bindings } = sandbox;
+    if (!bindings) return;
+    for (const slot of sandbox.harnesses.values()) {
+      if (slot.task || !slot.unsettled) continue;
+      const pending = slot.unsettled;
+      slot.busy = true;
+      slot.task = this.#settle(sandbox, slot, pending)
+        .catch((error) => {
+          if (!this.#stopped && [...this.#sandboxes.values()].includes(sandbox))
+            this.failure ??= error;
+        })
+        .finally(() => {
+          slot.task = undefined;
+          slot.busy = Boolean(slot.unsettled);
+        });
+    }
     if (!sandbox.harness) {
       sandbox.harness = this.#harness(sandbox);
       // Over the next connection the Harness asks again. The failure of one that is gone is none.
@@ -1401,10 +1437,20 @@ export class OutsideHost {
   async #harness(sandbox: Sandbox): Promise<void> {
     const { bindings } = sandbox;
     if (!bindings) return;
-    if (sandbox.unsettled) return this.#settle(sandbox, sandbox.unsettled);
+    const advertisedHarnesses = [...sandbox.harnesses.entries()].map(
+      ([harnessInstanceId, state]) => ({
+        harnessInstanceId,
+        nextSequence: state.nextSequence,
+        busy: state.busy || Boolean(state.unsettled),
+      })
+    );
     const poll = await this.#post(
       '/worker-control/harness/poll',
-      { report: this.report, schemaVersion: 2 },
+      {
+        report: this.report,
+        schemaVersion: 2,
+        ...(advertisedHarnesses.length > 0 ? { harnesses: advertisedHarnesses } : {}),
+      },
       bindings
     );
     if (poll.status === 204) return;
@@ -1417,7 +1463,35 @@ export class OutsideHost {
       throw new Error(`Core refused the Harness: ${poll.status} ${poll.text}`);
     const command = HarnessCommandEnvelopeReaderSchema.parse(JSON.parse(poll.text));
     this.commands.push(command);
-    const { error } = HarnessCommandBodySchemas[command.operation].safeParse(command.body);
+    let slot = sandbox.harnesses.get(command.harnessInstanceId);
+    if (!slot) {
+      slot = { nextSequence: command.sequence, busy: false };
+      sandbox.harnesses.set(command.harnessInstanceId, slot);
+    }
+    slot.busy = true;
+    const activeSlot = slot;
+    activeSlot.task = this.#executeHarnessCommand(sandbox, activeSlot, command)
+      .catch((error) => {
+        if (!this.#stopped && [...this.#sandboxes.values()].includes(sandbox))
+          this.failure ??= error;
+      })
+      .finally(() => {
+        activeSlot.task = undefined;
+        activeSlot.busy = Boolean(activeSlot.unsettled);
+      });
+    // Yield briefly so fast synchronous answers finish before the next poll while held answers
+    // never block sibling Harnesses in the same Sandbox.
+    await Promise.race([activeSlot.task, new Promise<void>((resolve) => setTimeout(resolve, 20))]);
+  }
+
+  async #executeHarnessCommand(
+    sandbox: Sandbox,
+    slot: HarnessSlot,
+    command: HarnessCommand
+  ): Promise<void> {
+    const { error } = HarnessCommandBodySchemas[
+      command.operation as keyof typeof HarnessCommandBodySchemas
+    ].safeParse(command.body);
     const { turnId, inputItemId, inputDigest } = command.body;
     const launchId = String(command.body.launchId);
     const succeeded = (body: Json) => ({ body, disposition: 'succeeded' }) as const;
@@ -1440,20 +1514,26 @@ export class OutsideHost {
     const ordinary = answers[command.operation];
     if (!ordinary) throw new Error(`The stand-in Harness has no answer for ${command.operation}.`);
     // The Worker software refuses a command that does not fit its contract, and so does the stand-in; the case then stops with the reason.
-    if (command.operation === 'session.open') sandbox.session = command.body;
+    if (command.operation === 'session.open') {
+      slot.session = command.body;
+      sandbox.session = command.body;
+    }
     const answer: HarnessAnswer = error
       ? { body: { reasonCode: 'unsupported' }, disposition: 'refused' }
       : ((await this.answer(command, ordinary)) ?? ordinary());
     if (error)
       this.failure ??= new Error(`A Worker refuses this ${command.operation}: ${error.message}`);
-    if (!isHarnessResultBodyValid(command.operation, answer))
+    if (
+      !isHarnessResultBodyValid(command.operation as keyof typeof HarnessCommandBodySchemas, answer)
+    )
       throw new Error(`No Worker gives this answer to ${command.operation}.`);
     const turn =
       command.operation === 'turn.start' && answer.disposition === 'succeeded'
-        ? this.#newTurn(sandbox, command.body)
+        ? this.#newTurn(sandbox, slot, command.body)
         : undefined;
-    sandbox.unsettled = {
+    slot.unsettled = {
       operationId: command.operationId,
+      sequence: command.sequence,
       turn,
       result: {
         ...answer,
@@ -1463,20 +1543,22 @@ export class OutsideHost {
         sequence: command.sequence,
       },
     };
-    await this.#settle(sandbox, sandbox.unsettled);
+    await this.#settle(sandbox, slot, slot.unsettled);
   }
 
   /** Reports one result. The Harness keeps it, and asks for no other command, until Core took it. */
   async #settle(
     sandbox: Sandbox,
-    { operationId, result, turn }: NonNullable<Sandbox['unsettled']>
+    slot: HarnessSlot,
+    { operationId, sequence, result, turn }: NonNullable<HarnessSlot['unsettled']>
   ): Promise<void> {
     const headers = besideResult(sandbox.bindings ?? {});
     const reply = await this.#post('/worker-control/harness/result', result, headers);
     if (reply.status === 503) return;
     if (reply.status !== 204)
       throw new Error(`Core refused a result of the Harness: ${reply.status} ${reply.text}`);
-    sandbox.unsettled = undefined;
+    slot.unsettled = undefined;
+    slot.nextSequence = Math.max(slot.nextSequence, sequence + 1);
     this.settled.push(operationId);
     if (turn) {
       this.turns.push(turn);
@@ -1486,15 +1568,24 @@ export class OutsideHost {
     }
   }
 
-  #newTurn(sandbox: Sandbox, start: Json): WorkerTurn {
-    const bytes = packageOf(sandbox, String(start.launchId));
+  #newTurn(sandbox: Sandbox, slot: HarnessSlot, start: Json): WorkerTurn {
+    const launchId = String(start.launchId);
+    const bytes = packageOf(sandbox, launchId);
     if (!bytes) throw new Error('Core started a Turn before its package arrived.');
-    const { spec, files, session } = sandbox;
-    const place = { spec, files, secretFiles: sandbox.secretFiles, session };
-    sandbox.turn = new WorkerTurn(start, bytes, place, (path, body, headers) =>
+    const { spec, files } = sandbox;
+    const place = {
+      spec,
+      files,
+      secretFiles: sandbox.secretFiles,
+      session: slot.session ?? sandbox.session,
+    };
+    const turn = new WorkerTurn(start, bytes, place, (path, body, headers) =>
       this.#post(path, body, headers as Record<string, string>)
     );
-    return sandbox.turn;
+    slot.turn = turn;
+    sandbox.turn = turn;
+    sandbox.turnsByLaunchId.set(launchId, turn);
+    return turn;
   }
 }
 
@@ -1627,6 +1718,23 @@ function packageOf({ files }: Sandbox, launchId: string): Buffer | undefined {
   )?.[1];
 }
 
+interface HarnessSlot {
+  nextSequence: number;
+  busy: boolean;
+  task?: Promise<void> | undefined;
+  session?: unknown;
+  turn?: WorkerTurn | undefined;
+  /** The result that Core did not take yet for this Harness instance. */
+  unsettled?:
+    | {
+        readonly operationId: string;
+        readonly sequence: number;
+        readonly result: Json;
+        readonly turn: WorkerTurn | undefined;
+      }
+    | undefined;
+}
+
 interface Sandbox {
   readonly sandboxId: string;
   // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
@@ -1639,16 +1747,10 @@ interface Sandbox {
   bindings?: Readonly<Record<string, string>> | undefined;
   session?: unknown;
   turn?: WorkerTurn;
-  /** What the Harness does now. */
+  readonly turnsByLaunchId: Map<string, WorkerTurn>;
+  readonly harnesses: Map<string, HarnessSlot>;
+  /** Poll task for this Sandbox. */
   harness?: Promise<void> | undefined;
-  /** The result that Core did not take yet. */
-  unsettled?:
-    | {
-        readonly operationId: string;
-        readonly result: Json;
-        readonly turn: WorkerTurn | undefined;
-      }
-    | undefined;
 }
 
 /** The Git identities of an empty tree and an empty file list. */

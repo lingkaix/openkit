@@ -18,6 +18,7 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
+import { createWorkPeerTools } from './openkit-work-peers.js';
 import { createWorkSourceTools } from './openkit-work-sources.js';
 import {
   OPENKIT_WORK_CATALOG_DIGEST,
@@ -268,12 +269,15 @@ export function createOpenkitWorkTools(
     return { run };
   };
 
+  const peers = createWorkPeerTools(services);
   const sources = createWorkSourceTools(services);
   const SOURCE_TOOLS = new Set(['work_source_read', 'work_source_search', 'work_source_view']);
 
   /** The Tools that work today. The others are not offered, so no agent plans with them. */
   const tools: ReadonlyMap<string, Tool> = new Map([
     ['work_input_request', ask],
+    ['work_peer_list', peers.list],
+    ['work_peer_read', peers.read],
     ['work_artifact_submit', submit],
     ['work_source_read', sources.read],
     ['work_source_search', sources.search],

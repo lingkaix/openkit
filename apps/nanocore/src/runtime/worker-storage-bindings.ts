@@ -349,6 +349,34 @@ export async function reserveWorkerStorageAttachment(
   );
 }
 
+/** Admits a joining Worker as a contributor on an already-attached Volume without altering its reservation. */
+export async function admitWorkerStorageContributor(
+  coreDb: Pick<CoreDb, 'dataRoot'>,
+  input: WorkerStorageAudienceSelection & {
+    readonly now?: string;
+    readonly reuseWorkSlotRef?: string;
+  },
+  owner?: AdmittedWorkerStorageAttachment
+): Promise<WorkerStorageBinding> {
+  const { authorizeContributors, ...facts } = input;
+  const snapshot = { ...structuredClone(facts), authorizeContributors };
+  const publish = prepareAttachmentPublisher(coreDb, owner);
+  const binding = await readAttachmentBinding(coreDb, snapshot.storageRef, owner);
+  const now = snapshot.now ?? new Date().toISOString();
+  const admitted = await admittedSelection(binding, snapshot, now, binding.attachmentGeneration);
+  return publish(
+    {
+      ...admitted.input,
+      storageRef: binding.storageRef,
+      expectedRevision: binding.revision,
+      kind: 'admit-contributor',
+    },
+    binding,
+    admitted.contributors,
+    admitted.proof
+  );
+}
+
 /** Publishes the exact activateWorkerStorageAttachment fact write off-Main. */
 export async function activateWorkerStorageAttachment(
   coreDb: Pick<CoreDb, 'dataRoot'>,

@@ -202,6 +202,12 @@ export type SharedSandboxCallParityDecision =
   | {
       readonly allowed: false;
       readonly fastPath: false;
+      readonly action: 'refuse-call-only';
+      readonly reason: 'missing-required-fact' | 'stored-participants-mismatch';
+    }
+  | {
+      readonly allowed: false;
+      readonly fastPath: false;
       readonly action: 'refuse-and-stop';
       readonly reason: SharingDenialReason;
       readonly neighbourMessage: typeof SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE;
@@ -551,6 +557,29 @@ function resolveLiveAgentSetupLimits(
  * `(person, agent, workspace, thread, turn)`. Statements applying identically to every Agent
  * produce equal fingerprints; statements naming one Agent, Thread, or Turn produce distinct ones.
  */
+const statementDigestCache = new WeakMap<object, string>();
+const bindingDigestCache = new WeakMap<object, string>();
+
+function cachedStatementDigest(statement: object): string {
+  const existing = statementDigestCache.get(statement);
+  if (existing !== undefined) return existing;
+  const computed = sha256CanonicalJson(statement);
+  statementDigestCache.set(statement, computed);
+  return computed;
+}
+
+function cachedBindingDigest(binding: object): string {
+  const existing = bindingDigestCache.get(binding);
+  if (existing !== undefined) return existing;
+  const computed = policyDigest(binding);
+  bindingDigestCache.set(binding, computed);
+  return computed;
+}
+
+/**
+ * Projects every active Policy statement that applies to the Worker's responsible person,
+ * Agent, or Turn process, preserving exact statement definitions and lifetimes.
+ */
 function projectEffectivePolicyStatements(
   policy: PolicyDocumentV1,
   subject: {
@@ -579,7 +608,7 @@ function projectEffectivePolicyStatements(
     }
     if (statement.kind === 'agent-principal') {
       if (statement.agentId === subject.agentId) {
-        matched.push(`ap:${statement.id}:${sha256CanonicalJson(statement)}`);
+        matched.push(`ap:${statement.id}:${cachedStatementDigest(statement)}`);
       }
       continue;
     }
@@ -603,16 +632,103 @@ function projectEffectivePolicyStatements(
             entry.turnId === subject.turnId)
       );
     if (!applies) continue;
-    matched.push(`${statement.kind}:${statement.id}:${sha256CanonicalJson(statement)}`);
+    matched.push(`${statement.kind}:${statement.id}:${cachedStatementDigest(statement)}`);
   }
   return matched.sort(compareCodeUnits);
+}
+
+type PolicyStatement = PolicyDocumentV1['statements'][number];
+
+interface IndexedServerPolicyForWorkspace {
+  readonly wildcardBindingStatements: PolicyStatement[];
+  readonly byExactTool: ReadonlyMap<string, PolicyStatement[]>;
+  readonly policyProbes: readonly { readonly serverId: string; readonly toolName: string }[];
+}
+
+const serverPolicyWorkspaceIndexCache = new WeakMap<
+  PolicyDocumentV1,
+  Map<string, IndexedServerPolicyForWorkspace>
+>();
+
+const yieldToEventLoop = (): Promise<void> =>
+  new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+
+const PROBES_PER_MAIN_LOOP_SLICE = 8;
+
+function indexServerPolicyForWorkspace(
+  serverPolicy: PolicyDocumentV1,
+  workspaceId: string
+): IndexedServerPolicyForWorkspace {
+  let byWorkspace = serverPolicyWorkspaceIndexCache.get(serverPolicy);
+  const cached = byWorkspace?.get(workspaceId);
+  if (cached) return cached;
+
+  const wildcardBindingStatements: PolicyStatement[] = [];
+  const byExactTool = new Map<string, PolicyStatement[]>();
+  const policyProbesMap = new Map<
+    string,
+    { readonly serverId: string; readonly toolName: string }
+  >();
+  const addBucket = (key: string, statement: PolicyStatement) => {
+    const existing = byExactTool.get(key);
+    if (existing) existing.push(statement);
+    else byExactTool.set(key, [statement]);
+  };
+
+  for (const statement of serverPolicy.statements) {
+    if (statement.state === 'inactive' || !('scope' in statement)) continue;
+    const isToolCondition =
+      statement.kind === 'permission' &&
+      statement.grant.kind === 'ordinary' &&
+      statement.scope.actions.includes('tool.use');
+    const isToolBinding =
+      statement.kind === 'binding' &&
+      statement.operation === 'mcp.call-tool' &&
+      statement.stage === 'decide';
+    if (!isToolCondition && !isToolBinding) continue;
+
+    if (
+      isToolBinding &&
+      (statement.scope.resources.length === 0 ||
+        statement.scope.resources.some((resource) => resource.kind !== 'mcp-tool'))
+    ) {
+      wildcardBindingStatements.push(statement);
+    }
+    const seenKeys = new Set<string>();
+    for (const resource of statement.scope.resources) {
+      if (resource.kind === 'mcp-tool' && resource.workspaceId === workspaceId) {
+        const key = `${resource.serverId}\0${resource.toolName}`;
+        policyProbesMap.set(key, { serverId: resource.serverId, toolName: resource.toolName });
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          addBucket(key, statement);
+        }
+      }
+    }
+  }
+
+  const indexed: IndexedServerPolicyForWorkspace = {
+    wildcardBindingStatements,
+    byExactTool,
+    policyProbes: [...policyProbesMap.values()],
+  };
+  if (!byWorkspace) {
+    byWorkspace = new Map();
+    serverPolicyWorkspaceIndexCache.set(serverPolicy, byWorkspace);
+  }
+  byWorkspace.set(workspaceId, indexed);
+  return indexed;
 }
 
 /**
  * Evaluates live Server Policy tool conditions and required gate bindings using the exact
  * `selectHumanToolConditions` and `selectPolicyBindings` calls that `worker-tools.ts` uses.
+ * Pre-buckets statements once per `(serverPolicy, workspaceId)` (`O(P + S)`) and yields between
+ * small probe slices so even multi-hundred-statement Policies stay within the main-loop budget.
  */
-function projectLiveServerPolicyToolDecisions(input: {
+async function projectLiveServerPolicyToolDecisions(input: {
   readonly serverPolicy: PolicyDocumentV1;
   readonly workspaceId: string;
   readonly threadId: string;
@@ -624,7 +740,12 @@ function projectLiveServerPolicyToolDecisions(input: {
   readonly liveServerIds: readonly string[];
   readonly suppliedServers: AgentEnvironmentPackage['supply']['mcpServers'];
   readonly nowMs: number;
-}): readonly string[] {
+}): Promise<readonly string[]> {
+  if (input.serverPolicy.statements.length === 0) return [];
+
+  const indexed = indexServerPolicyForWorkspace(input.serverPolicy, input.workspaceId);
+  if (indexed.wildcardBindingStatements.length === 0 && indexed.byExactTool.size === 0) return [];
+
   const probes = new Map<string, { readonly serverId: string; readonly toolName: string }>();
   const addProbe = (serverId: string, toolName: string) => {
     probes.set(`${serverId}\0${toolName}`, { serverId, toolName });
@@ -635,14 +756,7 @@ function projectLiveServerPolicyToolDecisions(input: {
     addProbe(supplied.id, '*');
     for (const toolName of supplied.allowedTools) addProbe(supplied.id, toolName);
   }
-  for (const statement of input.serverPolicy.statements) {
-    if (statement.state === 'inactive' || !('scope' in statement)) continue;
-    for (const resource of statement.scope.resources) {
-      if (resource.kind === 'mcp-tool' && resource.workspaceId === input.workspaceId) {
-        addProbe(resource.serverId, resource.toolName);
-      }
-    }
-  }
+  for (const probe of indexed.policyProbes) addProbe(probe.serverId, probe.toolName);
 
   const process = {
     workspaceId: input.workspaceId,
@@ -669,12 +783,28 @@ function projectLiveServerPolicyToolDecisions(input: {
       ? anchor.id === input.workspaceId
       : anchor.kind === 'turn' && anchor.id === input.turnId);
 
-  const decisions: string[] = [];
-  for (const { serverId, toolName } of [...probes.values()].sort(
+  const sortedProbes = [...probes.values()].sort(
     (a, b) => compareCodeUnits(a.serverId, b.serverId) || compareCodeUnits(a.toolName, b.toolName)
-  )) {
+  );
+  const decisions: string[] = [];
+  let evaluatedInSlice = 0;
+  for (const { serverId, toolName } of sortedProbes) {
+    const bucket = indexed.byExactTool.get(`${serverId}\0${toolName}`);
+    if (!bucket && indexed.wildcardBindingStatements.length === 0) continue;
+    if (evaluatedInSlice >= PROBES_PER_MAIN_LOOP_SLICE) {
+      evaluatedInSlice = 0;
+      await yieldToEventLoop();
+    }
+    evaluatedInSlice += 1;
+    const candidateDocument: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      statements:
+        bucket && indexed.wildcardBindingStatements.length > 0
+          ? [...indexed.wildcardBindingStatements, ...bucket]
+          : (bucket ?? indexed.wildcardBindingStatements),
+    };
     const conditions = selectHumanToolConditions({
-      document: input.serverPolicy,
+      document: candidateDocument,
       proposal: {
         workspaceId: input.workspaceId,
         serverId,
@@ -688,7 +818,7 @@ function projectLiveServerPolicyToolDecisions(input: {
       .sort(compareCodeUnits);
 
     const bindings = selectPolicyBindings({
-      document: input.serverPolicy,
+      document: candidateDocument,
       proposal: {
         operation: 'mcp.call-tool',
         workspaceId: input.workspaceId,
@@ -714,7 +844,7 @@ function projectLiveServerPolicyToolDecisions(input: {
       // Match worker-tools.ts: required gates survive author loss via statementAuthorApplies.
       authorCurrent: () => false,
       anchorCurrent,
-    }).map((binding) => `${binding.id}:${binding.mode}:${policyDigest(binding)}`);
+    }).map((binding) => `${binding.id}:${binding.mode}:${cachedBindingDigest(binding)}`);
 
     if (conditions.length > 0 || bindings.length > 0) {
       decisions.push(
@@ -760,8 +890,16 @@ function workerGoalKey(worker: Pick<SharingWorkerContext, 'threadId' | 'turnId'>
 }
 
 function isRestrictedPlacement(aep: AgentEnvironmentPackage): boolean {
-  if (aep.runtime.session?.reuse === 'never') return true;
+  // Harness login tokens (`llm.mode === 'harness'`) and create-time file-mounted secrets
+  // (`visibility === 'runtime-file'`, keyed to creator planId and targeted by vault.binding-replace)
+  // always use their own Sandbox. `runtime.session.reuse === 'never'` governs post-end warm reuse
+  // (set on every real package by `worker-package.ts`), not concurrent same-person sharing.
   if (aep.llm.mode === 'harness') return true;
+  if (
+    aep.credentials.declarations.some((declaration) => declaration.visibility === 'runtime-file')
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -847,20 +985,21 @@ function projectLiveTeamToolAccess(input: {
   });
 }
 
-function evaluateWorkerReachInSnapshot(input: {
+async function evaluateWorkerReachInSnapshot(input: {
   readonly owner: SharingEvaluationOwner;
   readonly worker: SharingWorkerContext;
   readonly workspacePolicy: PolicyDocumentV1;
   readonly context: SharedEvaluationContext;
   readonly closedThreadIds: readonly string[];
   readonly nowMs: number;
-}):
+}): Promise<
   | { readonly ok: true; readonly reach: EvaluatedWorkerReach }
   | {
       readonly ok: false;
       readonly reason: SharingDenialReason;
       readonly isAuthorityLoss: boolean;
-    } {
+    }
+> {
   const { owner, worker, workspacePolicy, context, nowMs } = input;
   if (!worker.admission || !worker.environmentPackage) {
     return { ok: false, reason: 'missing-required-fact', isAuthorityLoss: false };
@@ -1035,7 +1174,7 @@ function evaluateWorkerReachInSnapshot(input: {
     policySubject,
     nowMs
   );
-  const liveServerPolicyToolDecisions = projectLiveServerPolicyToolDecisions({
+  const liveServerPolicyToolDecisions = await projectLiveServerPolicyToolDecisions({
     serverPolicy: context.serverPolicy,
     workspaceId: worker.workspaceId,
     threadId: worker.threadId,
@@ -1235,7 +1374,8 @@ async function loadSharedContext(input: {
       listVaultReferencesOffMain(owner.dataRoot, { ownerScope: 'server' }),
       readAdmittedPolicyDocumentOffMain(
         owner.dataRoot,
-        owner.runtimeConfig.current().openKitConfig?.policy?.mediation
+        owner.runtimeConfig.current().openKitConfig?.policy?.mediation,
+        owner.runtimeConfig.current().compiledServerPolicy
       ),
       readToolServersOffMain(owner.dataRoot, workspaceId, CORE_CALLER),
       Promise.all(
@@ -1357,7 +1497,7 @@ async function evaluateWorkerSetParity(input: {
 
   const evaluateInCurrentSnapshot = async (
     worker: SharingWorkerContext
-  ): Promise<ReturnType<typeof evaluateWorkerReachInSnapshot>> => {
+  ): Promise<Awaited<ReturnType<typeof evaluateWorkerReachInSnapshot>>> => {
     let closed: Awaited<ReturnType<typeof closedThreadsOf>>;
     try {
       closed = await closedThreadsOf(
@@ -1395,7 +1535,10 @@ async function evaluateWorkerSetParity(input: {
   // Evaluate any worker whose initiating actor differs from workers[0] in its own authority
   // snapshot (Core's serving authority snapshot carries one presented actor at a time); the
   // common same-actor case uses a single snapshot.
-  const evaluatedByIndex = new Map<number, ReturnType<typeof evaluateWorkerReachInSnapshot>>();
+  const evaluatedByIndex = new Map<
+    number,
+    Awaited<ReturnType<typeof evaluateWorkerReachInSnapshot>>
+  >();
   for (let i = 1; i < workers.length; i += 1) {
     const worker = workers[i]!;
     const selector = workerSelectors[i]!;
@@ -1601,21 +1744,42 @@ export async function evaluateSharedSandboxCallParity(input: {
 }): Promise<SharedSandboxCallParityDecision> {
   const { owner, sandboxRuntimeId, openWorkers } = input;
   const nowMs = input.nowMs ?? Date.now();
-  const refuse = (reason: SharingDenialReason): SharedSandboxCallParityDecision => ({
+  const refuseAndStop = (reason: SharingDenialReason): SharedSandboxCallParityDecision => ({
     allowed: false,
     fastPath: false,
     action: 'refuse-and-stop',
     reason,
     neighbourMessage: SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
   });
+  const refuseCallOnly = (
+    reason: 'missing-required-fact' | 'stored-participants-mismatch'
+  ): SharedSandboxCallParityDecision => ({
+    allowed: false,
+    fastPath: false,
+    action: 'refuse-call-only',
+    reason,
+  });
 
-  const stored =
-    input.storedState ?? (await readSandboxTokenFenceOffMain(owner.dataRoot, sandboxRuntimeId));
-  if (stored.recoveryRequired) return refuse('sandbox-recovery-required');
-  if (stored.fenced) return refuse('sandbox-token-fenced');
+  let stored: {
+    readonly fenced: boolean;
+    readonly recoveryRequired?: boolean | undefined;
+    readonly openParticipants: readonly StoredOpenParticipantRef[];
+  };
+  try {
+    stored =
+      input.storedState ?? (await readSandboxTokenFenceOffMain(owner.dataRoot, sandboxRuntimeId));
+  } catch {
+    // A transient storage read error (for example a busy database) is not a proven loss of rights:
+    // refuse this single call without fencing or stopping the Sandbox (6fea68ab #13).
+    return refuseCallOnly('missing-required-fact');
+  }
+  if (stored.recoveryRequired) return refuseAndStop('sandbox-recovery-required');
+  if (stored.fenced) return refuseAndStop('sandbox-token-fenced');
 
   if (!matchWorkersToStoredParticipants(openWorkers, stored.openParticipants)) {
-    return refuse('stored-participants-mismatch');
+    // A participant may have joined or ended between the in-memory view and storage read: refuse
+    // this single call and let the next call ask again rather than stopping healthy siblings.
+    return refuseCallOnly('stored-participants-mismatch');
   }
 
   // Zero-cost fast path ONLY when the stored rows prove <= 1 unfenced open Worker.
@@ -1633,7 +1797,10 @@ export async function evaluateSharedSandboxCallParity(input: {
     nowMs,
   });
   if (!result.ok) {
-    return refuse(result.reason);
+    if (result.reason === 'missing-required-fact') {
+      return refuseCallOnly('missing-required-fact');
+    }
+    return refuseAndStop(result.reason);
   }
   return { allowed: true, fastPath: false };
 }

@@ -32,7 +32,7 @@ import type { CoreApp } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { registerWorkerInferenceRoutes } from '../llm/gateway-routes.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, WorkerControlGatewayError } from '../operation-error.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import { isRouteOn } from '../route-exposure.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -426,11 +426,29 @@ export function createWorkerHarnessBroker(deps: {
   readonly observationKeeper?: (
     scope: Pick<WorkerLineage, 'workspaceId' | 'turnId'>
   ) => WorkerObservationKeeper;
+  /**
+   * Optional shared-Sandbox call-time parity guard checked on mediated Worker-token routes
+   * (`/capabilities/*`, `/inference/*`, `/worker-control/credential-helper`, `/worker-control/login`,
+   * and live `/worker-control/*` except `/harness/poll`, `/harness/result`, and `/final-status`).
+   */
+  readonly checkSharedSandboxParity?: (input: {
+    readonly lineage: WorkerLineage;
+    readonly sandboxBindingRef: string;
+    readonly route: string;
+  }) => Promise<
+    | { readonly allowed: true }
+    | {
+        readonly allowed: false;
+        readonly status: 403 | 503;
+        readonly code: string;
+        readonly message: string;
+      }
+  >;
 }): WorkerHarnessBroker {
   const sandboxesByBinding = new Map<string, LiveSandboxHarnesses>();
   const controlBySnapshotId = new Map<string, LiveControlSession>();
   const workerControlGateway = new WorkerControlGateway({
-    resolveTokenBinding: async ({ lineage, sandboxBindingRef }) => {
+    resolveTokenBinding: async ({ lineage, sandboxBindingRef, tokenFamily }) => {
       const live = controlBySnapshotId.get(lineage.packageSnapshotId);
       if (!live || live.finalStatus !== null || live.sandboxBindingRef !== sandboxBindingRef) {
         return { status: 'rejected', reason: 'attempt-not-live' };
@@ -444,6 +462,16 @@ export function createWorkerHarnessBroker(deps: {
       });
       if (!admission) {
         return { status: 'rejected', reason: 'attempt-not-live' };
+      }
+      if (deps.checkSharedSandboxParity) {
+        const parity = await deps.checkSharedSandboxParity({
+          lineage,
+          sandboxBindingRef,
+          route: `package-token:${tokenFamily}`,
+        });
+        if (!parity.allowed) {
+          throw new WorkerControlGatewayError(parity.code, parity.message, parity.status);
+        }
       }
       return { status: 'accepted' };
     },
@@ -520,7 +548,10 @@ export function createWorkerHarnessBroker(deps: {
     return null;
   }
 
-  async function authenticateControlSession(c: Context): Promise<
+  async function authenticateControlSession(
+    c: Context,
+    options?: { readonly allowWhenFenced?: boolean | undefined }
+  ): Promise<
     | {
         readonly ok: true;
         readonly mode: 'live';
@@ -547,6 +578,26 @@ export function createWorkerHarnessBroker(deps: {
     }
     const live = findControlSessionByToken(token);
     if (live) {
+      if (!options?.allowWhenFenced && deps.checkSharedSandboxParity) {
+        const parity = await deps.checkSharedSandboxParity({
+          lineage: {
+            workspaceId: live.lineage.workspaceId,
+            threadId: live.lineage.threadId,
+            turnId: live.lineage.turnId,
+            launchId: live.lineage.launchId,
+            packageSnapshotId: live.lineage.packageSnapshotId,
+            ...(live.lineage.requestId !== null ? { requestId: live.lineage.requestId } : {}),
+          },
+          sandboxBindingRef: live.sandboxBindingRef,
+          route: c.req.path,
+        });
+        if (!parity.allowed) {
+          return {
+            ok: false,
+            response: c.json({ code: parity.code, message: parity.message }, parity.status),
+          };
+        }
+      }
       return { ok: true, mode: 'live', session: live, lineage: live.lineage };
     }
     const tokenHash = hashWorkerRouteToken(token);
@@ -1685,7 +1736,8 @@ export function createWorkerHarnessBroker(deps: {
       });
 
       app.post('/worker-control/final-status', async (c) => {
-        const auth = await authenticateControlSession(c);
+        // Keep `/final-status` open when a Sandbox is fenced so Core can still record Worker end cleanly.
+        const auth = await authenticateControlSession(c, { allowWhenFenced: true });
         if (!auth.ok) return auth.response;
         const read = await readBoundedJson(
           c,

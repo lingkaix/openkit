@@ -312,6 +312,25 @@ export interface OpenExecutionSandboxMember {
   readonly requiresCollection: boolean;
 }
 
+/** Co-resident open participant visible to `work.peer.list` / `work.peer.read` in one Sandbox incarnation. */
+export interface SandboxPeerParticipant {
+  readonly participantId: string;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly launchId: string;
+  readonly agentId: string;
+  readonly runtime: string;
+  readonly state: 'claimed' | 'closing';
+}
+
+/** Open Sandbox peer snapshot for one calling Turn. */
+export interface SandboxPeersForTurn {
+  readonly sandboxRuntimeId: string;
+  readonly callerParticipantId: string;
+  readonly peers: readonly SandboxPeerParticipant[];
+}
+
 /** Post-Stopped Sandbox tail item whose backend session or scheduler attempt still needs settlement. */
 export interface UnsettledStoppedSandboxItem {
   readonly sandboxRuntimeId: string;
@@ -5594,6 +5613,92 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
     },
   },
 
+  listSandboxPeersForTurn: {
+    kind: 'read',
+    op: 'execution.sandbox.list-peers-for-turn',
+    families: ['nanohost'],
+    validateInput: (
+      payload: unknown
+    ): {
+      readonly caller: StorageCaller;
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly launchId: string;
+    } =>
+      parseInput(
+        z.strictObject({
+          caller: z.unknown().transform(parseStorageCaller),
+          workspaceId: WorkspaceIdSchema,
+          threadId: ThreadIdSchema,
+          turnId: TurnIdSchema,
+          launchId: z.string().min(1),
+        }),
+        payload,
+        'execution.sandbox.list-peers-for-turn'
+      ),
+    bindSubject: (input: { readonly workspaceId: string; readonly turnId: string }) =>
+      `${input.workspaceId}:${input.turnId}`,
+    authorize: authorizeCoreOnly,
+    validateOutput: (value: unknown) => value as SandboxPeersForTurn | null,
+    handler: (
+      ctx,
+      input: {
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly turnId: string;
+        readonly launchId: string;
+      }
+    ): SandboxPeersForTurn | null => {
+      const selfRow = ctx.tx.get<{
+        readonly sandboxRuntimeId: string;
+        readonly participantId: string;
+      }>(
+        `SELECT p.sandbox_incarnation AS sandboxRuntimeId,
+                p.participant_id AS participantId
+         FROM sandbox_participants p
+         JOIN sandbox_runtime_records s ON s.sandbox_runtime_id = p.sandbox_incarnation
+         WHERE p.workspace_id = ?
+           AND p.thread_id = ?
+           AND p.turn_id = ?
+           AND p.original_launch_ref = ?
+           AND p.state <> 'disposed'
+           AND s.lifecycle_state <> 'stopped'
+         LIMIT 1`,
+        input.workspaceId,
+        input.threadId,
+        input.turnId,
+        input.launchId
+      );
+      if (!selfRow) return null;
+      const peers = ctx.tx.all<SandboxPeerParticipant>(
+        `SELECT p.participant_id AS participantId,
+                p.workspace_id AS workspaceId,
+                p.thread_id AS threadId,
+                p.turn_id AS turnId,
+                p.original_launch_ref AS launchId,
+                p.agent_id AS agentId,
+                h.runtime_family AS runtime,
+                p.state AS state
+         FROM sandbox_participants p
+         JOIN harness_instance_records h ON h.harness_instance_id = p.harness_instance_id
+         WHERE p.sandbox_incarnation = ?
+           AND p.workspace_id = ?
+           AND p.participant_id <> ?
+           AND p.state IN ('claimed', 'closing')
+         ORDER BY p.participant_id ASC`,
+        selfRow.sandboxRuntimeId,
+        input.workspaceId,
+        selfRow.participantId
+      );
+      return {
+        sandboxRuntimeId: selfRow.sandboxRuntimeId,
+        callerParticipantId: selfRow.participantId,
+        peers,
+      };
+    },
+  },
+
   listUnsettledStoppedSandboxes: {
     kind: 'read',
     op: 'execution.sandbox.list-unsettled-stopped',
@@ -6056,6 +6161,27 @@ export async function readSandboxTokenFenceOffMain(
       nanohostTarget(dataRoot),
       ops.readSandboxTokenFence,
       { caller: CORE_CALLER, sandboxRuntimeId },
+      { signal }
+    )
+  );
+}
+
+/** Lists co-resident open peers in the calling Turn's exact Sandbox incarnation. */
+export async function listSandboxPeersForTurnOffMain(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly launchId: string;
+  },
+  signal?: AbortSignal
+): Promise<SandboxPeersForTurn | null> {
+  return withNanoHostStore(() =>
+    getCoreStorageClient(dataRoot).read(
+      nanohostTarget(dataRoot),
+      ops.listSandboxPeersForTurn,
+      { caller: CORE_CALLER, ...input },
       { signal }
     )
   );

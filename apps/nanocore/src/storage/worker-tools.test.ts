@@ -56,13 +56,13 @@ it('A-POL-118: a Worker is offered exactly the Tools that work, and where it may
     'knowledge_tell',
     SUBMIT,
     'work_input_request',
+    'work_peer_list',
+    'work_peer_read',
   ]);
   expect(tools.find(({ name }: { name: string }) => name === SUBMIT).description).toContain(
     `/openkit/sessions/${worker.lineage.launchId}/outputs`
   );
-  expect(await use(worker, 'work_peer_list', {})).toMatchObject({
-    code: 'tool_unavailable',
-  });
+  expect(await use(worker, 'work_peer_list', {})).toEqual({ peers: [] });
   expect((await worker.tools('another-server')).status).toBe(404);
 });
 
