@@ -666,6 +666,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
       packageSnapshotId: 'pkg_open_priv',
     });
     // The Sandbox comes last, so Core never sees it without the member that keeps it open.
+    // Core asks the last member only. The members have the same time, so `att_open_priv` must sort last by name.
     seedSandbox(core.dataRoot, {
       sandboxRuntimeId,
       sandboxBindingRef,
