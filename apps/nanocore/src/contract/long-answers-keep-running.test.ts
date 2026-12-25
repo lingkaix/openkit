@@ -108,12 +108,17 @@ function patientCall(
 
 describe('long Core-answered turns return 202 and keep running', () => {
   it('returns 202 after 50s for administration and assistant submissions while fast calls and busy/replay checks overlap, then settles via turn.read', async () => {
-    const held = new Map<string, PromiseWithResolvers<ModelReply>>();
+    const held = new Map<string, Promise<ModelReply>>();
     const reached = new Set<string>();
     const registerHold = (marker: string) => {
-      const deferred = Promise.withResolvers<ModelReply>();
-      held.set(marker, deferred);
-      return deferred;
+      let resolve!: (reply: ModelReply) => void;
+      held.set(
+        marker,
+        new Promise((done) => {
+          resolve = done;
+        })
+      );
+      return { resolve };
     };
     const adminDeferred = registerHold('LONG-ADMIN-HOLD');
     const cliAdminDeferred = registerHold('LONG-CLI-HOLD');
@@ -121,10 +126,10 @@ describe('long Core-answered turns return 202 and keep running', () => {
     const failDeferred = registerHold('LONG-FAIL-HOLD');
 
     provider.answer = (request) => {
-      for (const [marker, deferred] of held) {
+      for (const [marker, answer] of held) {
         if (request.raw.includes(marker)) {
           reached.add(marker);
-          return deferred.promise;
+          return answer;
         }
       }
       return { text: 'Quick answer.' };
@@ -372,7 +377,7 @@ describe('long Core-answered turns return 202 and keep running', () => {
         receivingThreadId: string;
         turn: { id: string };
       },
-      session: string
+      session: Caller
     ) =>
       core
         .call(
