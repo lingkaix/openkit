@@ -334,7 +334,7 @@ it('A-PRT-54: a person accepts a result while the Coordinator still works in the
   expect(goal.disposition).toMatchObject({ kind: 'accepted' });
   // The Turn that handed the result in is stopped. That does not take the decision back.
   expect(requests).toContainEqual(
-    expect.objectContaining({ operation: 'goal.completion.accept', state: 'granted' })
+    expect.objectContaining({ operation: 'goal.completion.accept', resolution: 'granted' })
   );
   await expect.poll(provider.waiting, patient).toBe(0);
   expect(JSON.stringify(await items())).not.toContain('Late answer');
