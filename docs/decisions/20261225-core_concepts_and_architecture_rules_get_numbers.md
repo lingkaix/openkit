@@ -35,16 +35,17 @@ These rules are replaced by a link, because another document states them with a 
 - No projection redefines the root model: A-EVO-95.
 - A User preference does not change shared configuration: A-IDN-31.
 - Core claims no atomic completion across its store and an external effect: A-FLT-63. An outcome without proof stays explicit: A-FLT-59.
-- A report of the environment provider or of the Worker Shim decides no admission, placement or lifecycle: A-SBX-13.
+- The environment provider converges on the desired state, and a report of the provider or of the Worker Shim decides no admission or lifecycle: A-SBX-13. That Core decides placement: A-ARC-5.
+- Sign-in and Token revocation work without the communication owner and the backend owners: A-IDN-12. A-ARC-9 keeps the order of readiness, Audit and the governed repair call.
 - A product surface selects no Provider route and no part of the runtime: A-WRK-26.
 
-The rule against stale and conflicting changes stood under Thread and under Turn. One promise under Thread now names both.
+The rule against stale and conflicting changes stood under Thread and under Turn. One promise under Thread (A-CON-11) now names both. The old sentence under Thread also said that a replayed command is rejected. That was wrong for an exact replay, which returns the original result (A-PRT-57, A-STO-26); the promise now says so.
 
 A test is named only where it fails when a part of the promise is broken, and "review" stays.
 
 ## Premises
 
-1. No meaning changes. Where the statements of one rule differed in detail, the numbered promise has every detail.
+1. No meaning changes, with one exception: the correction for an exact replay in A-CON-11. Where the statements of one rule differed in detail, the numbered promise has every detail.
 2. A promise about external platforms states what is owed when one is integrated. The number does not say that it is built.
 3. Checkable sentences without a requirement word have no number yet.
 
@@ -52,6 +53,7 @@ A test is named only where it fails when a part of the promise is broken, and "r
 
 - `docs/core/core-concepts.md`: A-CON-1 to A-CON-14 are new numbers for existing rules; repeated statements are removed or replaced by a link.
 - `docs/core/architecture.md`: A-ARC-1 to A-ARC-22 are new numbers for existing rules; repeated statements are removed or replaced by a link.
+- `docs/core/sandbox.md`: A-SBX-13 also has the duty of the environment provider to converge on the desired state, which stood in the architecture document.
 - `docs/core/work-model.md`: its sentence about the backbone names A-CON-5.
 
 ## Reasoning

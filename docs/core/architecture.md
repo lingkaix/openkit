@@ -74,7 +74,7 @@ Core has three Server storage responsibility levels.
 
 A backend fact belongs in the kernel only when it has the same meaning for every integrated backend and changes a kernel decision. Declare adapter capabilities in code or configuration. Revoke the grants actually issued, including the case where a hosted Turn has no Worker token.
 
-- Kernel readiness MUST precede the recovery of services and extensions. Kernel sign-in, Audit, token revocation, and the [governed repair call](mediation.md#governed-repair-calls) MUST work without those owners. (`A-ARC-9`; tier 2; enforced by: review)
+- Kernel readiness MUST precede the recovery of services and extensions. Kernel Audit and the [governed repair call](mediation.md#governed-repair-calls) MUST work without those owners. For sign-in and Token revocation this is A-IDN-12 in [Identity](identity.md). (`A-ARC-9`; tier 1; enforced by: review)
 
 [Storage](storage.md#server-storage-owners) maps these responsibilities to the Server stores.
 
@@ -111,7 +111,7 @@ In environments that use the Worker Shim contract, the shim is the one OpenKit c
 
 - A part inside a Sandbox MUST NOT be the only proof of a stop or of an absence. (`A-ARC-15`; tier 1; enforced by: review)
 
-The environment provider and the Worker Shim converge on the desired state from Core. That their reports decide no admission, placement or lifecycle is A-SBX-13 in [Sandbox](sandbox.md#long-running-sandbox).
+The environment provider and the Worker Shim converge on the desired state from Core. The duty of the provider, and that their reports decide no admission or lifecycle, is A-SBX-13 in [Sandbox](sandbox.md#long-running-sandbox). That Core decides placement is A-ARC-5.
 
 [Runtime Model](runtime-model.md#environment-provider-and-worker-shim) owns the contracts as a model, and [Sandbox](sandbox.md#long-running-sandbox) owns the Sandbox incarnation and the Worker.
 
@@ -161,7 +161,7 @@ Product target selection and runtime placement are independent. A product surfac
 
 ## Deployment Semantics
 
-- Deployment placement, storage backend, and release artifacts MUST NOT change the Core semantics of workspace, thread, turn, item, artifact, approval, agent, Worker launch, knowledge, vault, audit, or usage. This includes their ownership, policy authority, review semantics, trust boundaries, audit meaning, and usage attribution. (`A-ARC-22`; tier 2; enforced by: review)
+- Deployment placement, storage backend, and release artifacts MUST NOT change the Core semantics of workspace, thread, turn, item, artifact, approval, agent, Worker launch, knowledge, vault, audit, or usage. This includes their ownership, policy authority, review semantics, trust boundaries, audit meaning, and usage attribution. (`A-ARC-22`; tier 1; enforced by: review)
 
 ## Boundaries And Non-Goals
 

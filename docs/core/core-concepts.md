@@ -107,7 +107,7 @@ Review, redo, refinement, retry, and recovery remain in the existing Thread only
 Thread creation fixes its owner, addressee or execution classification, and lineage before its first Turn is admitted. Later updates append ordered history. Archive is an operational admission flag outside the lifecycle contract; it prevents new Turns under its owning contract without rewriting existing history. Restart reconstructs the Thread from Core-owned records, never from a Sandbox participant or runtime-private conversation.
 
 - Thread classification, lineage, archive, retry, and recovery MUST NOT move history between owners or infer continuity from state that is private to the runtime. (`A-CON-10`; tier 1; enforced by: review)
-- A conflicting, stale, replayed, or mis-scoped mutation or command MUST be rejected before it appends history, starts a Turn, or updates a Turn. (`A-CON-11`; tier 1; enforced by: review)
+- A conflicting, stale, or mis-scoped mutation or command MUST be rejected before it appends history, starts a Turn, or updates a Turn. An exact replay MUST NOT do any of these again; it returns the original result. (`A-CON-11`; tier 1; enforced by: review)
 
 Thread is not a runtime session, workflow engine, scheduling implementation, or container for concurrent writers. Runtime and workflow owners decide how sequential work inside a Thread is admitted and coordinated.
 
@@ -119,7 +119,7 @@ A Worker Turn names its run. The original admission of that run identifies the A
 
 Turn replaces the need for default `AgentRun` or `TaskRun` objects. Runtime-private task graphs, retries, and telemetry remain private unless an owning document promotes a stable projection ([Evidence](evidence.md#telemetry)).
 
-A Turn is created inside an accepted Thread while that Thread has no Turn in flight, and its updates are its ordered Items and lifecycle changes. A command that is stale, replayed, conflicting, or for another Thread is rejected under the rule of the [Thread](#thread). Redo and refinement create a new Turn rather than modifying prior history. The lifecycle contract owns the durable lifecycle states, Core Workspace Runtime owns their transitions, and [Protocol](protocol.md#turn-semantics) owns Turn admission and dependency refusal, refusal of stale, replayed, conflicting, or wrong-owner commands that would create, retarget, duplicate, or terminalize a Turn, the no-reopen rule for terminal Turns (including retry and recovery), interruption behavior, and externally observable terminal proof.
+A Turn is created inside an accepted Thread while that Thread has no Turn in flight, and its updates are its ordered Items and lifecycle changes. A command that is stale, conflicting, or for another Thread is rejected, and an exact replay returns the original result, under the rule of the [Thread](#thread). Redo and refinement create a new Turn rather than modifying prior history. The lifecycle contract owns the durable lifecycle states, Core Workspace Runtime owns their transitions, and [Protocol](protocol.md#turn-semantics) owns Turn admission and dependency refusal, refusal of stale, conflicting, or wrong-owner commands that would create, retarget, duplicate, or terminalize a Turn, the answer to an exact replay, the no-reopen rule for terminal Turns (including retry and recovery), interruption behavior, and externally observable terminal proof.
 
 ### Cardinalities
 
