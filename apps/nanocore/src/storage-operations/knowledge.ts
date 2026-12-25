@@ -806,28 +806,31 @@ function requireExactAuditRow(
   return matching[0]!;
 }
 
-/** Indexed SQL queries for notebook head and prior-admission checks against `audit_events_notebook_admit_candidate_idx`. */
+/**
+ * Notebook head and prior-admission checks. They name their index, because the planner of SQLite
+ * can prefer `audit_events_workspace_idx`, which reads every Audit event of the Workspace.
+ */
 export const NOTEBOOK_ADMISSION_AUDIT_QUERIES = {
-  headNullWorkspace: `SELECT 1 AS ok FROM audit_events
+  headNullWorkspace: `SELECT 1 AS ok FROM audit_events INDEXED BY audit_events_notebook_admit_candidate_idx
      WHERE action = 'knowledge.notebook.admit'
        AND workspace_id IS NULL
        AND json_extract(notebook_admission_json, '$.candidateRevision') = ?
        AND outcome = 'succeeded'
        AND (resource = ? OR resource GLOB 'knowledge-source:*')
      LIMIT 1`,
-  headWorkspace: `SELECT 1 AS ok FROM audit_events
+  headWorkspace: `SELECT 1 AS ok FROM audit_events INDEXED BY audit_events_notebook_admit_candidate_idx
      WHERE action = 'knowledge.notebook.admit'
        AND workspace_id = ?
        AND json_extract(notebook_admission_json, '$.candidateRevision') = ?
        AND outcome = 'succeeded'
        AND (resource = ? OR resource GLOB 'knowledge-source:*')
      LIMIT 1`,
-  priorNullWorkspace: `SELECT 1 AS ok FROM audit_events
+  priorNullWorkspace: `SELECT 1 AS ok FROM audit_events INDEXED BY audit_events_notebook_admit_candidate_idx
      WHERE action = 'knowledge.notebook.admit'
        AND workspace_id IS NULL
        AND outcome = 'succeeded'
      LIMIT 1`,
-  priorWorkspace: `SELECT 1 AS ok FROM audit_events
+  priorWorkspace: `SELECT 1 AS ok FROM audit_events INDEXED BY audit_events_notebook_admit_candidate_idx
      WHERE action = 'knowledge.notebook.admit'
        AND workspace_id = ?
        AND outcome = 'succeeded'
