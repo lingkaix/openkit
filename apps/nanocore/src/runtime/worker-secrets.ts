@@ -18,6 +18,7 @@ import {
   WorkerCredentialHelperReplySchema,
 } from '@openkit/worker-protocol';
 import type { ResolvedAgentManifest } from '../agents/setup-resolver.js';
+import type { WorkspaceAuthorityOptions } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { OperationError } from '../operation-error.js';
@@ -25,7 +26,12 @@ import { PolicyInterception } from '../policy/interception.js';
 import {
   currentSchedulerAdmissionWorkspaceAuthority,
   selectorForSchedulerAdmission,
+  turnDecisionSubject,
 } from '../policy/worker-lineage-authorizer.js';
+import { evaluateGoalTaskAccess, evaluatePolicyKernel } from '../policy/workspace-access.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   answerCredentialHelper,
   assertCredentialHelperTarget,
@@ -45,6 +51,7 @@ import {
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import type { SecretFileReplacement } from '../vault/worker-secret-bindings.js';
 import { decideWorkspaceVaultEffect } from '../vault/workspace-vault-policy.js';
+import { goalTaskOperations } from './goal-task-operations.js';
 import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
 import { policyAuthorFacts } from './thread-access.js';
 
@@ -329,7 +336,7 @@ export async function openWorkerSecrets(
   };
 
   /** Opens one version under a plan that is stored, when the saved Policy of the Workspace allows it. */
-  function open(
+  async function open(
     declaration: RoutedSecret,
     supply: Awaited<ReturnType<typeof current>>,
     planId: string,
@@ -338,6 +345,19 @@ export async function openWorkerSecrets(
     if (!userId) throw refused('A Worker with a secret needs a person whose rights count.');
     const { grantId } = supply.grant;
     const { referenceId } = supply.reference;
+    const goal = await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+      goalTaskOperations.ops.scope,
+      { workspaceId, threadId, turnId, caller: CORE_CALLER }
+    );
+    const workspaceResource = {
+      kind: 'container' as const,
+      container: {
+        kind: 'workspace' as const,
+        id: workspaceId,
+        owner: { kind: 'workspace' as const, workspaceId },
+      },
+    };
     const person = selectorForSchedulerAdmission(authority);
     const authors = policyAuthorFacts({ runtimeConfig }, workspaceId);
     return withWorkerWorkspaceMembership(
@@ -347,18 +367,57 @@ export async function openWorkerSecrets(
         ...authors,
         extraUserIds: [...(person.extraUserIds ?? []), ...(authors.extraUserIds ?? [])],
       },
-      () =>
-        decideWorkspaceVaultEffect(
+      () => {
+        const decisionSubject = turnDecisionSubject(
+          { dataRoot },
+          { ...authority, threadId, turnId },
+          agent.agentId,
+          {
+            goalTask: goal !== null,
+            isAgentCurrent: (id) =>
+              runtimeConfig.current().agentManifests.some((manifest) => manifest.id === id),
+          }
+        );
+        if (!decisionSubject)
+          throw refused(
+            `This Agent needs the secret ${declaration.id}, and its person may not use the Vault.`
+          );
+        return decideWorkspaceVaultEffect(
           { coreDb: { dataRoot }, runtimeConfigManager: runtimeConfig, policyInterception },
           {
-            userId,
-            subject: {
-              actor: triggerActor,
-              credentialKind: 'worker-package',
-              process: { workspaceId, threadId, turnId },
+            userId: decisionSubject.responsibleHumanId,
+            subject: decisionSubject.subject,
+            restrictingPrincipals: decisionSubject.restrictingPrincipals,
+            ...(scope.delegatedBy ? { auditDelegatedBy: scope.delegatedBy } : {}),
+            decideRight: (policyContext) => {
+              if (!goal) {
+                return rightOf(declaration, {
+                  ...policyContext,
+                  subject: decisionSubject.subject,
+                });
+              }
+              const humanKernel = rightOf(declaration);
+              const goalAccess = evaluateGoalTaskAccess({
+                domain: goal.domain,
+                resources: goal.resources,
+                responsibleHumanId: goal.responsibleUserId,
+                subject: decisionSubject.subject,
+                operation: 'vault.use',
+                resource: workspaceResource,
+                humanKernel,
+              });
+              if (goalAccess.kernel.effect !== 'allow' || !goal.domain) return goalAccess;
+              const domainDecision = evaluatePolicyKernel({
+                subject: decisionSubject.subject,
+                operation: 'vault.use',
+                resource: workspaceResource,
+                domain: { id: goal.domain.id, scope: goal.domain.scope },
+                policy: policyContext,
+              });
+              return domainDecision.effect === 'allow'
+                ? goalAccess
+                : { ...goalAccess, kernel: domainDecision };
             },
-            restrictingPrincipals: [{ kind: 'agent', id: agent.agentId }],
-            decideRight: () => rightOf(declaration),
           },
           {
             operation: 'vault.binding-deliver',
@@ -383,14 +442,19 @@ export async function openWorkerSecrets(
               return value;
             },
           }
-        )
+        );
+      }
     );
   }
 
-  /** Decides whether the person of the Worker may use the Vault, and gives the decision. */
-  function rightOf({ id }: RoutedSecret): PolicyDecision {
+  /** Decides whether the person (or direct-Task Worker) may use the Vault, and gives the decision. */
+  function rightOf(
+    { id }: RoutedSecret,
+    policy?: WorkspaceAuthorityOptions['policy']
+  ): PolicyDecision {
     let decision: PolicyDecision | undefined;
     currentSchedulerAdmissionWorkspaceAuthority({ dataRoot }, authority, 'vault.use', true, {
+      ...(policy ? { policy } : {}),
       onEvaluation: (evaluation) => {
         decision = evaluation.decision;
       },

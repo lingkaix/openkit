@@ -396,7 +396,8 @@ export function evaluatePolicyKernel(
             };
       }
     | {
-        readonly subject: Pick<z.infer<typeof PolicySubjectV1Schema>, 'principal' | 'process'>;
+        readonly subject: Pick<z.infer<typeof PolicySubjectV1Schema>, 'principal' | 'process'> &
+          Partial<Pick<z.infer<typeof PolicySubjectV1Schema>, 'responsibleHumanId'>>;
         readonly operation: string;
         readonly resource: z.infer<typeof PolicyResourceV1Schema>;
         /** Already current agent declaration; this scope grants no initiating-human authority. */
@@ -982,12 +983,21 @@ export function compilePolicyGraph(
         },
       ];
     };
-    // Primary human facts cannot silently become an agent grant or another human's authority.
+    // Primary human facts apply to the human directly or to a verified direct-Task Worker acting
+    // on behalf of that exact human (never when onBehalfOf is null, keeping uninitiated agents denied).
+    const directTaskWorker =
+      principal.kind === 'agent' &&
+      primary.policy?.subject.credentialKind === 'worker-package' &&
+      primary.policy.subject.onBehalfOf === facts.userId &&
+      primary.policy.subject.responsibleHumanId === facts.userId &&
+      primary.policy.subject.actor.kind === 'agent' &&
+      primary.policy.subject.actor.id === principal.id &&
+      primary.policy.subject.actor.responsibleUserId === facts.userId &&
+      process !== null;
     if (
-      principal.kind === 'human' &&
-      principal.id === facts.userId &&
       facts.activeUser &&
-      facts.userId
+      facts.userId &&
+      ((principal.kind === 'human' && principal.id === facts.userId) || directTaskWorker)
     ) {
       if (current.kind === 'workspace') {
         if (current.deletionAccess) {
@@ -1358,6 +1368,11 @@ export function compilePolicyGraph(
         (lifetime.notAfter !== undefined && Date.parse(lifetime.notAfter) <= input.policy!.now))
     )
       continue;
+    const responsibleHumanId = primary
+      ? primary.facts.userId
+      : 'subject' in input && 'responsibleHumanId' in input.subject
+        ? input.subject.responsibleHumanId
+        : undefined;
     for (const selector of statement.scope.subjects) {
       const selectedProcess =
         selector.kind === 'process' &&
@@ -1365,8 +1380,14 @@ export function compilePolicyGraph(
         selector.workspaceId === process.workspaceId &&
         selector.threadId === process.threadId &&
         selector.turnId === process.turnId;
+      const selectedHumanForAgent =
+        principal.kind === 'agent' &&
+        responsibleHumanId !== undefined &&
+        selector.kind === 'human' &&
+        selector.id === responsibleHumanId;
       if (
         !selectedProcess &&
+        !selectedHumanForAgent &&
         canonicalIdentifierName(selector) !== canonicalIdentifierName(principal)
       )
         continue;

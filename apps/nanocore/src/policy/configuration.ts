@@ -7,6 +7,7 @@ import { OpenKitConfigSchema } from '@openkit/config-schema';
 import {
   allocateEntityId,
   PolicyDocumentV1Schema,
+  type PolicyScopeSubjectV1Schema,
   PolicyWriteProposalV1Schema,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
@@ -437,12 +438,23 @@ export async function preparePolicyConfiguration(input: {
             'MCP Tool has no admitted schema observation.',
             409
           );
+        const subjectsLabel = statement.scope.subjects
+          .map((subject: z.infer<typeof PolicyScopeSubjectV1Schema>) =>
+            subject.kind === 'human'
+              ? `User ${subject.id} (and work acting for them)`
+              : subject.kind === 'agent'
+                ? `Agent ${subject.id}`
+                : `Turn ${subject.turnId} in Thread ${subject.threadId}`
+          )
+          .join(', ');
+        const message = `MCP Tool ${resource.serverId}/${resource.toolName} has not been observed in Workspace ${resource.workspaceId}; the statement applies to ${subjectsLabel} when a Tool with this exact name is exposed.`;
         if (
           !warnings.some(
             (warning) =>
               warning.workspaceId === resource.workspaceId &&
               warning.serverId === resource.serverId &&
-              warning.toolName === resource.toolName
+              warning.toolName === resource.toolName &&
+              warning.message === message
           )
         )
           warnings.push({
@@ -450,7 +462,7 @@ export async function preparePolicyConfiguration(input: {
             workspaceId: resource.workspaceId,
             serverId: resource.serverId,
             toolName: resource.toolName,
-            message: `MCP Tool ${resource.serverId}/${resource.toolName} has not been observed in Workspace ${resource.workspaceId}; the statement applies when a Tool with this exact name is exposed.`,
+            message,
           });
       }
     }

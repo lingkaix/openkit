@@ -415,7 +415,7 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
     rows: Array<{
       result: string;
       policySnapshotId?: string;
-      subjectSummary: { responsibleUserId?: string } | null;
+      subjectSummary: { responsibleHumanId?: string } | null;
     }>,
     userId: string
   ) => {
@@ -425,7 +425,11 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
         result: 'allow',
         reasonCode: 'workspace_role_allows_tool_use',
         enforcementPoint: 'worker.tool-call',
-        subjectSummary: { responsibleUserId: userId },
+        subjectSummary: {
+          principal: { kind: 'agent', id: 'agent_codex_host' },
+          onBehalfOf: userId,
+          responsibleHumanId: userId,
+        },
         resourceSummary: { serverId: SERVER, toolName: 'echo' },
       },
     ]);
@@ -506,7 +510,11 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
       result: 'deny',
       reasonCode: 'tool_unavailable',
       enforcementPoint: 'worker.tool-call',
-      subjectSummary: { responsibleUserId: refusing.owner.userId },
+      subjectSummary: {
+        principal: { kind: 'agent', id: 'agent_codex_host' },
+        onBehalfOf: refusing.owner.userId,
+        responsibleHumanId: refusing.owner.userId,
+      },
       resourceSummary: { serverId: SERVER, toolName: 'echo' },
       contextSummary: { capabilityCallId: refusedId, refusalReason: 'tool_unavailable' },
     },
@@ -574,7 +582,11 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
     {
       result: 'deny',
       reasonCode: 'tool_unavailable',
-      subjectSummary: { responsibleUserId: changing.owner.userId },
+      subjectSummary: {
+        principal: { kind: 'agent', id: 'agent_codex_host' },
+        onBehalfOf: changing.owner.userId,
+        responsibleHumanId: changing.owner.userId,
+      },
     },
   ]);
   expect(deniedAfterChange[0]?.policySnapshotId).toEqual(expect.any(String));

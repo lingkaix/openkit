@@ -1,11 +1,23 @@
 import type { PolicyDecision } from '@openkit/policy-kernel';
-import { type ActorRef, responsibleUserIdForActor } from '@openkit/protocol';
+import {
+  type ActorRef,
+  AgentIdSchema,
+  type PolicyPrincipalV1Schema,
+  PolicySubjectV1Schema,
+  responsibleUserIdForActor,
+} from '@openkit/protocol';
+import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
+import type { z } from 'zod';
 import { accessTokenActor } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
 import {
   type AuthorityDataRoot,
+  assertAuthoritySnapshotLoaded,
   currentWorkspaceAuthority,
+  isCanonicalUserActive,
+  isUsablePresentedCredential,
   peopleBehind,
+  readCanonicalUserKind,
   readTokenFromAuthoritySnapshot,
   type WorkspaceAuthority,
   type WorkspaceAuthorityOptions,
@@ -67,6 +79,7 @@ export function selectorForSchedulerAdmission(
       actor = { kind: 'token', userId, tokenId: admission.credentialRef.id };
     }
   } else if (admission.credentialRef?.kind === 'session' && userId) {
+    if (admission.serverAdminTokenId) extraTokenIds.push(admission.serverAdminTokenId);
     actor = {
       kind: 'session',
       userId,
@@ -245,6 +258,121 @@ export function currentSchedulerAdmissionWorkspaceAuthority(
   );
 }
 
+/** The verified initiating credential of a Turn, or none when no live caller credential exists. */
+export type TurnDecisionCredential =
+  | { readonly kind: 'token'; readonly tokenId: string; readonly scope: OpenKitAccessTokenScope }
+  | { readonly kind: 'session'; readonly sessionId: string; readonly adminTokenId: string | null }
+  | { readonly kind: 'local' }
+  | { readonly kind: 'none' };
+
+/** Who decides for a Turn from the loaded authority snapshot; never says what is allowed. */
+export interface TurnDecisionSubject {
+  readonly responsibleHumanId: string;
+  readonly agentId: string;
+  readonly credential: TurnDecisionCredential;
+  readonly subject: z.infer<typeof PolicySubjectV1Schema>;
+  readonly restrictingPrincipals: readonly z.infer<typeof PolicyPrincipalV1Schema>[];
+}
+
+/** Required explicit inputs for `turnDecisionSubject` so callers cannot omit Goal or Agent checks. */
+export interface TurnDecisionSubjectOptions {
+  /** Whether the Turn runs under a Goal's standing delegation (`onBehalfOf: null`) rather than directly for a person. */
+  readonly goalTask: boolean;
+  /** Checks whether the Agent is still current in the loaded runtime configuration. */
+  readonly isAgentCurrent: (agentId: string) => boolean;
+  readonly now?: Date;
+}
+
+/**
+ * Resolves the person, Agent, initiating credential, and canonical Policy subject of one Turn strictly
+ * from the loaded authority snapshot, or returns null when any of them is missing or no longer valid.
+ * Throws typed 503 when the authority snapshot or a queried fact is absent; never evaluates what is allowed.
+ */
+export function turnDecisionSubject(
+  owner: AuthorityDataRoot,
+  admission: Pick<
+    SchedulerAdmissionAuthorityRecord,
+    'workspaceId' | 'threadId' | 'turnId' | 'triggerActor' | 'serverAdminTokenId' | 'credentialRef'
+  >,
+  agentId: string,
+  options: TurnDecisionSubjectOptions
+): TurnDecisionSubject | null {
+  assertAuthoritySnapshotLoaded(owner);
+  const userId = responsibleUserIdForActor(admission.triggerActor);
+  if (!userId) return null;
+  if (!isCanonicalUserActive(owner, userId)) return null;
+  if (!AgentIdSchema.safeParse(agentId).success || !options.isAgentCurrent(agentId)) return null;
+  const resolved = resolveSchedulerRequestActor(owner, admission);
+  if (!resolved.valid) return null;
+  const now = options.now ?? new Date();
+  let credential: TurnDecisionCredential;
+  if (resolved.requestActor?.kind === 'token') {
+    if (
+      !resolved.requestActor.tokenId ||
+      !resolved.requestActor.tokenScope ||
+      !isUsablePresentedCredential(owner, resolved.requestActor, now)
+    )
+      return null;
+    credential = {
+      kind: 'token',
+      tokenId: resolved.requestActor.tokenId,
+      scope: resolved.requestActor.tokenScope,
+    };
+  } else if (resolved.requestActor?.kind === 'session') {
+    if (
+      !resolved.requestActor.sessionId ||
+      !isUsablePresentedCredential(owner, resolved.requestActor, now)
+    )
+      return null;
+    if (
+      resolved.requestActor.adminTokenId !== undefined &&
+      !isUsablePresentedCredential(
+        owner,
+        {
+          kind: 'token',
+          userId,
+          tokenId: resolved.requestActor.adminTokenId,
+          tokenScope: 'server-admin',
+        },
+        now
+      )
+    )
+      return null;
+    credential = {
+      kind: 'session',
+      sessionId: resolved.requestActor.sessionId,
+      adminTokenId: resolved.requestActor.adminTokenId ?? null,
+    };
+  } else {
+    const userKind = readCanonicalUserKind(owner, userId);
+    credential =
+      admission.triggerActor.kind === 'user' && userKind === 'local'
+        ? { kind: 'local' }
+        : { kind: 'none' };
+  }
+  const subject = PolicySubjectV1Schema.parse({
+    principal: { kind: 'agent', id: agentId },
+    actor: { kind: 'agent', id: agentId, responsibleUserId: userId },
+    process: {
+      workspaceId: admission.workspaceId,
+      threadId: admission.threadId,
+      turnId: admission.turnId,
+    },
+    onBehalfOf: options.goalTask ? null : userId,
+    credentialKind: 'worker-package',
+    responsibleHumanId: userId,
+  });
+  const restrictingPrincipals: readonly z.infer<typeof PolicyPrincipalV1Schema>[] =
+    peopleBehindSchedulerAdmission(owner, admission).map((id) => ({ kind: 'human' as const, id }));
+  return {
+    responsibleHumanId: userId,
+    agentId,
+    credential,
+    subject,
+    restrictingPrincipals,
+  };
+}
+
 /**
  * Rechecks current authority for a Worker entry from an off-Main loaded scheduler admission record
  * and the loaded Core/Workspace authority snapshot. Performs zero synchronous SQLite reads.
@@ -274,8 +402,6 @@ export function currentWorkerLineageWorkspaceAuthority(
             ...options.policy,
             subject: {
               ...options.policy.subject,
-              principal: { kind: 'human', id: responsibleHumanId },
-              onBehalfOf: null,
               responsibleHumanId,
               process: {
                 workspaceId: admission.workspaceId,

@@ -452,12 +452,12 @@ export function currentWorkspaceAuthority(
       policySubject &&
       nativeProcess.workspaceId === workspaceId &&
       sameActorRef(nativeAdmission.triggerActor, actor) &&
-      policySubject.principal.kind === 'human' &&
-      policySubject.principal.id === responsibleUserId &&
+      policySubject.principal.kind === 'agent' &&
       policySubject.actor.kind === 'agent' &&
+      policySubject.actor.id === policySubject.principal.id &&
       policySubject.actor.responsibleUserId === responsibleUserId &&
       policySubject.responsibleHumanId === responsibleUserId &&
-      policySubject.onBehalfOf === null
+      (policySubject.onBehalfOf === responsibleUserId || policySubject.onBehalfOf === null)
     );
     if (
       options?.policy &&
@@ -930,9 +930,19 @@ export function authorizedWorkspaceSet(
   return workspaceIds;
 }
 
+/** Throws typed 503 unless the serving authority snapshot is loaded for this data root. */
+export function assertAuthoritySnapshotLoaded(owner: AuthorityDataRoot): void {
+  requireAuthoritySnapshot(owner);
+}
+
 /** Checks canonical User active state strictly from the loaded authority snapshot. */
 export function isCanonicalUserActive(owner: AuthorityDataRoot, userId: string): boolean {
   return isUserActiveFromAuthority(requireAuthoritySnapshot(owner), userId);
+}
+
+/** Reads canonical User kind strictly from the loaded authority snapshot; throws 503 if absent. */
+export function readCanonicalUserKind(owner: AuthorityDataRoot, userId: string): string | null {
+  return snapshotAuthorityReader(owner).readUserKind(userId);
 }
 
 /** No tool list, negotiation or operation dispatch precedes this decision. */

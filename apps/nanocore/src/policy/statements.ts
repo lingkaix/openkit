@@ -920,8 +920,11 @@ function isNarrowedObservation(
 export function policyScopeIncludesProposal(
   scope: PolicyBindingV1['scope'],
   proposal: PolicyProposal,
-  restrictOnly = false
+  modeOrRestrictOnly: PolicyBindingV1['mode'] | boolean = false
 ): boolean {
+  const restrictOnly = modeOrRestrictOnly === true || modeOrRestrictOnly === 'gate';
+  const observeResponsibleHuman =
+    modeOrRestrictOnly === 'observe' && proposal.subject.principal.kind === 'agent';
   return (
     scope.subjects.some(
       (principal) =>
@@ -929,7 +932,10 @@ export function policyScopeIncludesProposal(
         (restrictOnly &&
           (proposal.restrictingPrincipals ?? []).some(
             (issuer) => policyDigest(principal) === policyDigest(issuer)
-          ))
+          )) ||
+        (observeResponsibleHuman &&
+          principal.kind === 'human' &&
+          principal.id === proposal.subject.responsibleHumanId)
     ) &&
     expandRestrictedOperations(scope.actions).includes(
       policyOperationDefinition(proposal.operation).policyOperation
@@ -985,7 +991,7 @@ export function selectPolicyBindings(input: {
       if (lifetime.notAfter && Date.parse(lifetime.notAfter) <= input.now) return false;
       if (statement.author.kind !== 'human') return false;
       if (!statementAuthorApplies(statement, input.authorCurrent)) return false;
-      return policyScopeIncludesProposal(statement.scope, proposal, statement.mode === 'gate');
+      return policyScopeIncludesProposal(statement.scope, proposal, statement.mode);
     })
     .sort((a, b) => a.order - b.order || compareCodeUnits(a.id, b.id));
 }

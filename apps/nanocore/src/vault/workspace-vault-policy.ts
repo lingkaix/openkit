@@ -2,6 +2,7 @@ import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   type DelegatedBy,
   POLICY_OPERATION_REFERENCE_INPUT_V1,
+  type PolicyBindingV1,
   type PolicyDocumentV1,
   PolicySubjectV1Schema,
 } from '@openkit/protocol';
@@ -21,6 +22,7 @@ import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
 import { statementAuthorApplies } from '../policy/default-policy.js';
 import type { InterceptionInput, PolicyInterception } from '../policy/interception.js';
 import type { PolicyProposal } from '../policy/statements.js';
+import type { GoalTaskAccessResult } from '../policy/workspace-access.js';
 
 /** What the saved Policy of a Workspace needs to decide about its Vault. */
 export interface WorkspaceVaultPolicyOwner {
@@ -55,17 +57,28 @@ interface WorkspaceVaultEffect<T> {
   readonly run: (decisionId: string, beforeSubmit: () => Promise<void>) => Promise<T>;
 }
 
+/** Admitted Workspace Policy context available to `WorkspaceVaultCaller.decideRight`. */
+export interface WorkspaceVaultPolicyContext {
+  readonly document: PolicyDocumentV1;
+  readonly authorCurrent: (id: string) => boolean;
+  readonly anchorCurrent: (anchor: PolicyBindingV1['lifetime']['anchor']) => boolean;
+  readonly now: number;
+}
+
 /** Who has the effect: a person who calls an operation, or a Worker that works for a person. */
 export interface WorkspaceVaultCaller {
   /** The person whose rights decide. */
   readonly userId: string;
-  readonly subject: Pick<PolicyProposal['subject'], 'actor' | 'credentialKind' | 'process'>;
-  /** Others whose restrictions count too, for example the Agent of a Worker. */
+  readonly subject: Pick<PolicyProposal['subject'], 'actor' | 'credentialKind' | 'process'> &
+    Partial<Pick<PolicyProposal['subject'], 'principal' | 'onBehalfOf'>>;
+  /** Others whose restrictions count too, for example the responsible human and Token issuers. */
   readonly restrictingPrincipals?: PolicyProposal['restrictingPrincipals'];
   /** Evidence of who handed on the work for non-User actors; grants nothing. */
   readonly auditDelegatedBy?: DelegatedBy | undefined;
-  /** Decides the right of this person now, without the saved Policy. */
-  readonly decideRight: () => PolicyDecision;
+  /** Decides the right of this caller now, with the admitted Policy context when needed. */
+  readonly decideRight: (
+    context: WorkspaceVaultPolicyContext
+  ) => PolicyDecision | GoalTaskAccessResult;
   /** Fails when the entry of the caller does not hold any more. */
   readonly recheck?: (() => void | Promise<void>) | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -134,7 +147,18 @@ export async function decideWorkspaceVaultEffect<T>(
   const document = readPolicy();
   const policyRevision = policyDigest(document);
   const authorizationRevision = policyDigest(await readFacts());
-  if (decideRight().effect !== 'allow') throw denied();
+  const userCurrent = (id: string) => isCanonicalUserActive(coreDb, id);
+  const authorCurrent = (id: string) =>
+    userCurrent(id) && (id === userId || isCurrentServerPolicyAuthor(coreDb, id));
+  const anchorCurrent = (anchor: PolicyBindingV1['lifetime']['anchor']) =>
+    anchor.owner.kind === 'workspace' &&
+    anchor.owner.workspaceId === workspaceId &&
+    userCurrent(userId);
+  const evaluateRight = () =>
+    decideRight({ document, authorCurrent, anchorCurrent, now: Date.now() });
+  const initialDecision = evaluateRight();
+  const initialKernel = 'kernel' in initialDecision ? initialDecision.kernel : initialDecision;
+  if (initialKernel.effect !== 'allow') throw denied();
   const proposal: PolicyProposal = {
     operation,
     workspaceId,
@@ -159,9 +183,6 @@ export async function decideWorkspaceVaultEffect<T>(
       ? { restrictingPrincipals: caller.restrictingPrincipals }
       : {}),
   };
-  const userCurrent = (id: string) => isCanonicalUserActive(coreDb, id);
-  const authorCurrent = (id: string) =>
-    userCurrent(id) && (id === userId || isCurrentServerPolicyAuthor(coreDb, id));
   const stillCurrent = () =>
     !caller.signal?.aborted && policyDigest(readPolicy()) === policyRevision && userCurrent(userId);
   const input: InterceptionInput = {
@@ -173,16 +194,13 @@ export async function decideWorkspaceVaultEffect<T>(
     ...(caller.auditDelegatedBy ? { auditDelegatedBy: caller.auditDelegatedBy } : {}),
     ...lineage,
     authorCurrent,
-    anchorCurrent: (anchor) =>
-      anchor.owner.kind === 'workspace' &&
-      anchor.owner.workspaceId === workspaceId &&
-      userCurrent(userId),
+    anchorCurrent,
     participantAuthorized: (binding) =>
       binding.participant.kind === 'deterministic' &&
       binding.author.kind === 'human' &&
       statementAuthorApplies(binding, authorCurrent),
     stillCurrent,
-    finalKernel: decideRight,
+    finalKernel: evaluateRight,
   };
   const decision = await policyInterception.decide(input);
   if (decision.result !== 'allow') throw denied();

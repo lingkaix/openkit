@@ -11,6 +11,7 @@ import {
   allocateEntityId,
   canonicalJsonText,
   deriveEntityId,
+  PolicySubjectV1Schema,
   responsibleUserIdForActor,
 } from '@openkit/protocol';
 import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -46,11 +47,17 @@ import {
   type PreparedControlPermissionDecision,
   recordPermissionDecisionOffMain,
 } from '../policy/policy-storage.js';
-import { selectHumanToolConditions, selectPolicyBindings } from '../policy/statements.js';
+import {
+  type PolicyProposal,
+  selectHumanToolConditions,
+  selectPolicyBindings,
+} from '../policy/statements.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
+  type TurnDecisionSubject,
+  turnDecisionSubject,
 } from '../policy/worker-lineage-authorizer.js';
 import { evaluateGoalTaskAccess } from '../policy/workspace-access.js';
 import { requireRouteOn } from '../route-exposure.js';
@@ -61,7 +68,7 @@ import { findAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store
 import type { CapturedCall } from './approved-commands.js';
 import { OPENKIT_GENERATIVE_MCP_ID, OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
 import type { GateRecord } from './gate.js';
-import { goalTaskOperations } from './goal-task-operations.js';
+import { type GoalTaskScope, goalTaskOperations } from './goal-task-operations.js';
 import { createOpenkitGenerativeTools } from './openkit-generative-tools.js';
 import {
   type CaptureWorkerFile,
@@ -131,9 +138,11 @@ export interface WorkerToolPorts {
   readonly secretsOf: (turnId: string) => readonly string[];
 }
 
-/** A Worker with the decision about what its person may do here. */
+/** A Worker with the decision about what its person may do here and its canonical mediation subject. */
 interface PolicyWorker extends CallingWorker {
   readonly kernel: PolicyDecision;
+  readonly goal: GoalTaskScope | null;
+  readonly decisionSubject: Pick<TurnDecisionSubject, 'subject' | 'restrictingPrincipals'>;
 }
 type AuthorizeWorker = (operation?: ToolOperation) => Promise<PolicyWorker>;
 /** What a person, or the Goal of a Worker, says about one Tool. No condition means that it is free. */
@@ -219,6 +228,21 @@ export function createWorkerTools(
         operation
       );
 
+  const isAgentCurrent = (agentId: string) =>
+    runtimeConfig.current().agentManifests.some((manifest) => manifest.id === agentId);
+
+  async function readGoalScope(
+    workspaceId: string,
+    threadId: string,
+    turnId: string
+  ): Promise<GoalTaskScope | null> {
+    return getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+      goalTaskOperations.ops.scope,
+      { workspaceId, threadId, turnId, caller: CORE_CALLER }
+    );
+  }
+
   /** Proves that the person of this Worker may still act here, and that the Worker may act for them. */
   async function actingFor(
     environment: AgentEnvironmentPackage,
@@ -227,26 +251,43 @@ export function createWorkerTools(
   ): Promise<PolicyWorker> {
     await requireRouteOn(admission, 'POST /capabilities/mcp/:serverId');
     const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
-    const record = await readAdmission({
-      workspaceId,
-      threadId,
-      turnId,
-      launchId,
-      packageSnapshotId: environment.snapshotId,
-    });
+    const [record, goal] = await Promise.all([
+      readAdmission({
+        workspaceId,
+        threadId,
+        turnId,
+        launchId,
+        packageSnapshotId: environment.snapshotId,
+      }),
+      readGoalScope(workspaceId, threadId, turnId),
+    ]);
     if (!record) throw turnIsOver();
-    return callingWorker(environment, responsibleUserIdForActor(triggerActor), (options) =>
-      withWorkerWorkspaceMembership(admission, selectorForSchedulerAdmission(record), () =>
-        currentWorkerLineageWorkspaceAuthority(
-          admission,
-          record,
-          triggerActor,
-          operation,
-          true,
-          options
-        )
-      )
+    let decisionSubject: TurnDecisionSubject | null = null;
+    const worker = await callingWorker(
+      environment,
+      responsibleUserIdForActor(triggerActor),
+      (options) =>
+        withWorkerWorkspaceMembership(admission, selectorForSchedulerAdmission(record), () => {
+          decisionSubject = turnDecisionSubject(admission, record, environment.agent.agentId, {
+            goalTask: goal !== null,
+            isAgentCurrent,
+          });
+          if (!decisionSubject) return null;
+          return currentWorkerLineageWorkspaceAuthority(
+            admission,
+            record,
+            triggerActor,
+            operation,
+            true,
+            options
+          );
+        })
     );
+    if (!decisionSubject) {
+      const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+      throw new OperationError(code, message, status);
+    }
+    return { ...worker, goal, decisionSubject };
   }
 
   /**
@@ -259,8 +300,14 @@ export function createWorkerTools(
     operation: ToolOperation = 'tool.use'
   ): Promise<PolicyWorker> {
     await requireRouteOn(admission, 'POST /capabilities/mcp/:serverId');
-    const { workspaceId } = environment.scope;
-    return callingWorker(environment, userId, (options) =>
+    const { workspaceId, threadId, turnId } = environment.scope;
+    const { agentId } = environment.agent;
+    if (!isAgentCurrent(agentId)) {
+      const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+      throw new OperationError(code, message, status);
+    }
+    const goal = await readGoalScope(workspaceId, threadId, turnId);
+    const worker = await callingWorker(environment, userId, (options) =>
       withWorkerWorkspaceMembership(
         admission,
         { mode: 'workspace', workspaceId, memberUserIds: [userId], extraUserIds: [userId] },
@@ -276,24 +323,62 @@ export function createWorkerTools(
           )
       )
     );
+    const subject = PolicySubjectV1Schema.parse({
+      principal: { kind: 'agent', id: agentId },
+      actor: { kind: 'agent', id: agentId, responsibleUserId: userId },
+      process: { workspaceId, threadId, turnId },
+      onBehalfOf: goal !== null ? null : userId,
+      credentialKind: 'worker-package',
+      responsibleHumanId: userId,
+    });
+    return {
+      ...worker,
+      goal,
+      decisionSubject: {
+        subject,
+        restrictingPrincipals: [{ kind: 'human', id: userId }],
+      },
+    };
+  }
+
+  /** Builds the canonical `mcp.call-tool` mediation proposal from one resolved PolicyWorker. */
+  function workerToolProposal(
+    worker: PolicyWorker,
+    server: Pick<ToolServer, 'id' | 'catalogRevision'>,
+    toolName: string,
+    callId: string,
+    input: unknown
+  ): PolicyProposal {
+    const { workspaceId } = worker.environment.scope;
+    return {
+      operation: 'mcp.call-tool',
+      workspaceId,
+      resource: {
+        kind: 'mcp-tool',
+        workspaceId,
+        serverId: server.id,
+        toolName,
+      },
+      inputReferences: {
+        argumentsDigest: policyDigest(input),
+        catalogRevision: server.catalogRevision,
+        packageSnapshotId: worker.environment.snapshotId,
+        schemaDigest: null,
+      },
+      inputAttributes: { contract: 'mcp-tool-summary-v1' },
+      capabilityCallId: callId,
+      subject: worker.decisionSubject.subject,
+      restrictingPrincipals: worker.decisionSubject.restrictingPrincipals,
+    };
   }
 
   /** What limits the Tools of this Worker now: the Policy, and the Goal that it works for. */
-  async function readToolLimits({ environment, userId, kernel }: PolicyWorker) {
-    const { workspaceId, threadId, turnId, triggerActor } = environment.scope;
-    const { agentId } = environment.agent;
-    const process = { workspaceId, threadId, turnId };
-    const [document, goal] = await Promise.all([
-      readAdmittedPolicyDocumentOffMain(
-        dataRoot,
-        runtimeConfig.current().openKitConfig.policy?.mediation
-      ),
-      getCoreStorageClient(dataRoot).read(
-        await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
-        goalTaskOperations.ops.scope,
-        { ...process, caller: CORE_CALLER }
-      ),
-    ]);
+  async function readToolLimits({ environment, kernel, goal, decisionSubject }: PolicyWorker) {
+    const { workspaceId } = environment.scope;
+    const document = await readAdmittedPolicyDocumentOffMain(
+      dataRoot,
+      runtimeConfig.current().openKitConfig.policy?.mediation
+    );
     /** The Worker of a Task may use what its message names, and only as far as the Plan gives it. */
     const isInTask = (serverId: string, toolName: string) =>
       !goal ||
@@ -301,14 +386,7 @@ export function createWorkerTools(
         domain: goal.domain,
         resources: goal.resources,
         responsibleHumanId: goal.responsibleUserId,
-        subject: {
-          principal: { kind: 'agent', id: agentId },
-          onBehalfOf: null,
-          actor: { kind: 'agent', id: agentId, responsibleUserId: userId },
-          process,
-          credentialKind: 'worker-package',
-          responsibleHumanId: userId,
-        },
+        subject: decisionSubject.subject,
         operation: 'tool.use',
         resource: { kind: 'mcp-tool', workspaceId, serverId, toolName },
         humanKernel: kernel,
@@ -324,15 +402,8 @@ export function createWorkerTools(
               workspaceId,
               serverId,
               toolName,
-              subject: {
-                principal: { kind: 'human', id: userId },
-                onBehalfOf: null,
-                actor: triggerActor,
-                process,
-                credentialKind: 'worker-package',
-                responsibleHumanId: userId,
-              },
-              restrictingPrincipals: [{ kind: 'agent', id: agentId }],
+              subject: decisionSubject.subject,
+              restrictingPrincipals: decisionSubject.restrictingPrincipals,
             },
           }).map(({ effect }) => effect);
           return isInTask(serverId, toolName) ? conditions : [...conditions, 'prohibit'];
@@ -360,47 +431,12 @@ export function createWorkerTools(
     if (server.needsRunningTurn)
       return { recorded: false, refusal: null, policyRevision: 'unknown' };
     const worker = await authorize();
-    const { workspaceId, threadId, turnId, triggerActor } = environment.scope;
-    const { agentId } = environment.agent;
-    const process = { workspaceId, threadId, turnId };
-    const [document, goal] = await Promise.all([
-      readAdmittedPolicyDocumentOffMain(
-        dataRoot,
-        runtimeConfig.current().openKitConfig.policy?.mediation
-      ),
-      getCoreStorageClient(dataRoot).read(
-        await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
-        goalTaskOperations.ops.scope,
-        { ...process, caller: CORE_CALLER }
-      ),
-    ]);
-    const proposal = {
-      operation: 'mcp.call-tool' as const,
-      workspaceId,
-      resource: {
-        kind: 'mcp-tool' as const,
-        workspaceId,
-        serverId: server.id,
-        toolName,
-      },
-      inputReferences: {
-        argumentsDigest: policyDigest(input),
-        catalogRevision: server.catalogRevision,
-        packageSnapshotId: environment.snapshotId,
-        schemaDigest: null,
-      },
-      inputAttributes: { contract: 'mcp-tool-summary-v1' },
-      capabilityCallId: callId,
-      subject: {
-        principal: { kind: 'human' as const, id: worker.userId },
-        onBehalfOf: null,
-        actor: triggerActor,
-        process,
-        credentialKind: 'worker-package' as const,
-        responsibleHumanId: worker.userId,
-      },
-      restrictingPrincipals: [{ kind: 'agent' as const, id: agentId }],
-    };
+    const { workspaceId, threadId, turnId } = environment.scope;
+    const document = await readAdmittedPolicyDocumentOffMain(
+      dataRoot,
+      runtimeConfig.current().openKitConfig.policy?.mediation
+    );
+    const proposal = workerToolProposal(worker, server, toolName, callId, input);
     // Required gates survive author authority loss via statementAuthorApplies; any non-restriction
     // or agent accountability check fails closed here without an author snapshot.
     const authorCurrent = () => false;
@@ -446,19 +482,12 @@ export function createWorkerTools(
           binding.author.kind === 'human' && binding.participant.kind !== 'agent',
         stillCurrent: () => !signal.aborted,
         finalKernel: () =>
-          goal
+          worker.goal
             ? evaluateGoalTaskAccess({
-                domain: goal.domain,
-                resources: goal.resources,
-                responsibleHumanId: goal.responsibleUserId,
-                subject: {
-                  principal: { kind: 'agent', id: agentId },
-                  onBehalfOf: null,
-                  actor: { kind: 'agent', id: agentId, responsibleUserId: worker.userId },
-                  process,
-                  credentialKind: 'worker-package',
-                  responsibleHumanId: worker.userId,
-                },
+                domain: worker.goal.domain,
+                resources: worker.goal.resources,
+                responsibleHumanId: worker.goal.responsibleUserId,
+                subject: worker.decisionSubject.subject,
                 operation: 'tool.use',
                 resource: proposal.resource,
                 humanKernel: worker.kernel,
@@ -678,11 +707,13 @@ export function createWorkerTools(
       },
       turnMayBeOver,
     };
+    let observedSubject: PolicyProposal['subject'] | undefined;
     /** Checks what Core knows itself. No tool server is contacted. */
     const admit = async (): Promise<AdmittedCall> => {
       let policyRevision = 'unknown';
       try {
         const worker = await authorize();
+        observedSubject = worker.decisionSubject.subject;
         const limits = await readToolLimits(worker);
         policyRevision = limits.policyRevision;
         const conditions = limits.conditionsOf(server.id)(toolName);
@@ -734,6 +765,29 @@ export function createWorkerTools(
         };
       }
     };
+    const responsibleUserId = responsibleUserIdForActor(triggerActor);
+    const workerActor = responsibleUserId
+      ? ({ kind: 'agent' as const, id: agentId, responsibleUserId } as const)
+      : triggerActor;
+    const workerDelegatedBy = environment.scope.delegatedBy;
+    const subjectSummaryOf = (fallbackHumanId: string | null) =>
+      observedSubject
+        ? {
+            principal: observedSubject.principal,
+            actor: observedSubject.actor,
+            process: observedSubject.process,
+            onBehalfOf: observedSubject.onBehalfOf,
+            credentialKind: observedSubject.credentialKind,
+            responsibleHumanId: observedSubject.responsibleHumanId,
+          }
+        : {
+            principal: { kind: 'agent' as const, id: agentId },
+            actor: workerActor,
+            process: { workspaceId, threadId, turnId },
+            onBehalfOf: null,
+            credentialKind: 'worker-package' as const,
+            responsibleHumanId: fallbackHumanId,
+          };
     /** The decision about an approved call, under the identity that its approval gives it. */
     const decisionOf = (
       { policyRevision, refusal }: Checked<unknown>,
@@ -749,7 +803,7 @@ export function createWorkerTools(
       // One decision settles an approval. A later refusal only names the request.
       approvalId: isFirst ? requestId : null,
       auditActor: { kind: 'user', id: responsibleUserId },
-      subjectSummary: { responsibleUserId, agentId },
+      subjectSummary: subjectSummaryOf(responsibleUserId),
       resourceSummary: { serverId: server.id, toolName },
       contextSummary: {
         capabilityCallId: id,
@@ -764,11 +818,6 @@ export function createWorkerTools(
       policySnapshotId: policyRevision,
       now: new Date().toISOString(),
     });
-    const responsibleUserId = responsibleUserIdForActor(triggerActor);
-    const workerActor = responsibleUserId
-      ? ({ kind: 'agent' as const, id: agentId, responsibleUserId } as const)
-      : triggerActor;
-    const workerDelegatedBy = environment.scope.delegatedBy;
     /** What Policy decided about a call to a server of the team, without arguments or a secret. */
     const decidedOf = (
       { policyRevision, refusal }: Checked<unknown>,
@@ -780,7 +829,7 @@ export function createWorkerTools(
       reasonCode: refusal ? (refusal.code ?? 'mcp_call_denied') : 'workspace_role_allows_tool_use',
       auditActor: workerActor,
       ...(workerDelegatedBy ? { auditDelegatedBy: workerDelegatedBy } : {}),
-      subjectSummary: { responsibleUserId, agentId },
+      subjectSummary: subjectSummaryOf(responsibleUserId),
       resourceSummary: { serverId: server.id, toolName },
       contextSummary: {
         capabilityCallId: id,
@@ -1309,7 +1358,7 @@ async function callingWorker(
   environment: AgentEnvironmentPackage,
   userId: string | null,
   read: (options: WorkspaceAuthorityOptions) => Promise<WorkspaceAuthority | null>
-): Promise<PolicyWorker> {
+): Promise<CallingWorker & { readonly kernel: PolicyDecision }> {
   let kernel: PolicyDecision | undefined;
   const authority = await read({
     onEvaluation: ({ decision }) => {
