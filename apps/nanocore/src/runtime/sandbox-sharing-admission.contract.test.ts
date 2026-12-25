@@ -83,7 +83,7 @@ function makeManifest(workspaceId: string): SandboxStaticManifest {
     imageDigest: IMAGE_DIGEST,
     environmentClass: 'default',
     layoutDigest: LAYOUT_DIGEST,
-    targets: [{ target: '/workspace', volumeRef: 'vol_ws' }],
+    targets: [{ target: '/workspace', volumeRef: 'vol_ws', active: true, initialized: true }],
     ownerUid: 1000,
     ownerGid: 1000,
     workingDirectory: '/workspace',
