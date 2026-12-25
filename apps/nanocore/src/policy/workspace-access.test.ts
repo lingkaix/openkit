@@ -462,6 +462,91 @@ function registerServerAccessTests() {
         ).toEqual([]);
       }
     });
+
+    it.each([
+      'provider-subscription.account-use-reset',
+      'provider-subscription.codex-settings',
+    ] as const)('limits %s to human callers like its subscription siblings', (operationId) => {
+      const base = {
+        operationId,
+        policyOperation: OPERATION_DEFINITIONS[operationId].policyOperation,
+        input: {},
+        modelRole: null,
+        delegated: true,
+        principal: 'user:admin',
+      };
+      expect(
+        entryClasses({
+          ...base,
+          actor: { kind: 'token', tokenScope: 'server-admin' },
+        })
+      ).toEqual([['identity', false]]);
+      expect(
+        entryClasses({
+          ...base,
+          actor: { kind: 'session' },
+        })
+      ).toEqual([['identity', true]]);
+    });
+
+    it.each(['memory.forget', 'memory.forget.prepare'] as const)(
+      'limits %s to human confirmation callers',
+      (operationId) => {
+        const base = {
+          operationId,
+          policyOperation: OPERATION_DEFINITIONS[operationId].policyOperation,
+          input: {},
+          modelRole: null,
+          delegated: true,
+          principal: 'user:owner',
+        };
+        expect(
+          entryClasses({
+            ...base,
+            actor: { kind: 'token', tokenScope: 'server-admin' },
+          })
+        ).toEqual([['decision', false]]);
+        expect(
+          entryClasses({
+            ...base,
+            actor: { kind: 'session' },
+          })
+        ).toEqual([['decision', true]]);
+      }
+    );
+
+    it('keeps workspace.backup-remove closed to model callers while allowing non-model administrators', () => {
+      const base = {
+        operationId: 'workspace.backup-remove' as const,
+        policyOperation: OPERATION_DEFINITIONS['workspace.backup-remove'].policyOperation,
+        input: {},
+        delegated: false,
+        principal: 'user:admin',
+      };
+      for (const modelRole of ['worker', 'coordinator', 'other'] as const) {
+        expect(
+          entryClasses({
+            ...base,
+            modelRole,
+            actor: { kind: 'session' },
+          })
+        ).toEqual([['workspace-lifecycle-model', false]]);
+      }
+      expect(
+        entryClasses({
+          ...base,
+          modelRole: null,
+          actor: { kind: 'token', tokenScope: 'server-admin' },
+        })
+      ).toEqual([['workspace-lifecycle-model', true]]);
+      expect(
+        entryClasses({
+          ...base,
+          modelRole: null,
+          actor: { kind: 'session' },
+        })
+      ).toEqual([['workspace-lifecycle-model', true]]);
+    });
   });
 }
 registerServerAccessTests();
