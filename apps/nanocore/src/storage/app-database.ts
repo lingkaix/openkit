@@ -25,6 +25,7 @@ import {
   fieldColumnName,
   quoteIdent,
 } from '../generative-kernel/native.js';
+import { findChangedExport } from '../generative-kernel/schema.js';
 
 import {
   MAX_RESTORE_BYTES,
@@ -185,6 +186,7 @@ export function restoreSnapshot(
     expectedAppRevision: number;
     snapshotId: string;
     proof: SnapshotProof | null;
+    preserveExports?: boolean | undefined;
   },
   sender: { actor: ActorRef }
 ) {
@@ -226,6 +228,13 @@ export function restoreSnapshot(
       saved.lifecycle !== 'active'
     )
       damaged();
+    if (input.preserveExports && findChangedExport(parseSchema(app), parseSchema(saved))) {
+      throw new StorageOperationRefusalError('forbidden', {
+        owner: 'Light Apps',
+        check: 'preserve-exports',
+        stage: 'execute',
+      });
+    }
     publishSnapshot(dataRoot, tx, app, proof);
     copyCollections(tx, source, app, saved);
     const changed = tx.run(

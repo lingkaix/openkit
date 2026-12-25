@@ -34,6 +34,7 @@ import {
 
 import { KernelCommandError } from './errors.js';
 import { resolveLightAppMeaning } from './meaning.js';
+import { admitLightAppSchema, findChangedExport } from './schema.js';
 import { withSnapshot } from './schema-update.js';
 import type { SnapshotProof } from './snapshots.js';
 import { allocateAppId } from './uuid.js';
@@ -203,6 +204,42 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
       allocateAppId(input.workspaceId, input.requestId, operation)
     );
   };
+  const classifyProtectedExportRefusal = (
+    error: unknown,
+    current: GetLightAppResponse,
+    input?: OperationInput<'kernel.schema.update'> | OperationInput<'kernel.schema.activate'>
+  ): unknown => {
+    if (!(error instanceof OperationError) || error.code !== 'forbidden') return error;
+    const exports = current.schema?.exports ?? [];
+    if (exports.length === 0) return error;
+    let changedId: string | null = null;
+    if (input && 'schema' in input && current.schema) {
+      try {
+        const next = admitLightAppSchema(
+          input.schema,
+          current.appId,
+          current.schemaRevision + 1,
+          current.schema
+        );
+        changedId = findChangedExport(current.schema, next);
+      } catch {
+        changedId = null;
+      }
+    }
+    const namedAction =
+      changedId ??
+      (exports.length === 1 ? exports[0]!.id : exports.map((action) => action.id).join(', '));
+    const subject =
+      changedId || exports.length === 1
+        ? `This App exports the Action ${namedAction}`
+        : `This App exports the Actions ${namedAction}`;
+    return new OperationError(
+      'forbidden',
+      `${subject}, and a rule restricts Actions for you. Somebody without that restriction can make this change.`,
+      403,
+      { cause: error }
+    );
+  };
   const evolve = async (
     input: OperationInput<'kernel.schema.update'> | OperationInput<'kernel.schema.activate'>,
     context: AdmittedOperationContext
@@ -211,24 +248,29 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
     const current = await inspect(scope(workspaceId, context), appId);
     const commit = async (proof: SnapshotProof | null) => {
       const db = await app(input, context, 'write');
+      const preserveExports = restrictsActions(context, workspaceId);
       const options = { signal: context.signal };
-      return 'entryId' in input
-        ? (
-            await client().write(
-              db,
-              operations.activate,
-              command({ ...input, proof }, context),
-              options
-            )
-          ).value
-        : (
-            await client().write(
-              db,
-              operations.updateSchema,
-              command({ ...input, proof }, context),
-              options
-            )
-          ).value;
+      try {
+        return 'entryId' in input
+          ? (
+              await client().write(
+                db,
+                operations.activate,
+                command({ ...input, proof, preserveExports }, context),
+                options
+              )
+            ).value
+          : (
+              await client().write(
+                db,
+                operations.updateSchema,
+                command({ ...input, proof, preserveExports }, context),
+                options
+              )
+            ).value;
+      } catch (error) {
+        throw classifyProtectedExportRefusal(error, current, input);
+      }
     };
     if (
       current.lifecycle !== 'active' ||
@@ -365,14 +407,20 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
       const current = await inspect(scope(workspaceId, context), appId);
       const commit = async (proof: SnapshotProof | null) => {
         await context.recheckAdmission?.();
-        return (
-          await client().write(
-            await app(input, context, 'write'),
-            operations.rollback,
-            command({ ...input, proof }, context),
-            { signal: context.signal }
-          )
-        ).value;
+        const db = await app(input, context, 'write');
+        const preserveExports = restrictsActions(context, workspaceId);
+        try {
+          return (
+            await client().write(
+              db,
+              operations.rollback,
+              command({ ...input, proof, preserveExports }, context),
+              { signal: context.signal }
+            )
+          ).value;
+        } catch (error) {
+          throw classifyProtectedExportRefusal(error, current);
+        }
       };
       if (current.lifecycle !== 'active' || current.appRevision !== input.expectedAppRevision)
         return commit(null);

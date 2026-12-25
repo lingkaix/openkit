@@ -5,12 +5,15 @@ import type { ActorRef } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { lightAppRoot, writeDurableFile } from '../storage/app-db.js';
 import { changeTables } from '../storage/control-store.js';
-import type { StorageWriteContext } from '../storage/core-write-operation-table.js';
+import {
+  StorageOperationRefusalError,
+  type StorageWriteContext,
+} from '../storage/core-write-operation-table.js';
 import { type AppMetadataRow, assertWritable, requireCurrentSchema } from './app-model.js';
 import { selectedSchema } from './definition.js';
 import { KernelCommandError } from './errors.js';
 import { additiveSchemaDdl } from './native.js';
-import { admitLightAppSchema } from './schema.js';
+import { admitLightAppSchema, findChangedExport } from './schema.js';
 import { publishSnapshot, type SnapshotProof } from './snapshots.js';
 
 /** A-GEN-20: the complete pre-change copy survives even when SQLite must roll back the migration. */
@@ -19,6 +22,7 @@ export function updateSchema(
   app: AppMetadataRow,
   input: (OperationInput<'kernel.schema.update'> | OperationInput<'kernel.schema.activate'>) & {
     proof: SnapshotProof | null;
+    preserveExports?: boolean | undefined;
   },
   sender: { actor: ActorRef }
 ) {
@@ -34,6 +38,13 @@ export function updateSchema(
     'entryId' in input
       ? selectedSchema(dataRoot, input, app.appId, revision, previous)
       : { schema: admitLightAppSchema(input.schema, app.appId, revision, previous), source: null };
+  if (input.preserveExports && findChangedExport(previous, next)) {
+    throw new StorageOperationRefusalError('forbidden', {
+      owner: 'Light Apps',
+      check: 'preserve-exports',
+      stage: 'execute',
+    });
+  }
   const statements = additiveSchemaDdl(previous, next);
   const schemaJson = JSON.stringify(next);
   const digest = sha256Hex(schemaJson);
