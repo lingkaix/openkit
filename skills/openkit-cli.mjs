@@ -50,6 +50,14 @@ class CliFailure extends Error {
   }
 }
 
+const CORE_CONVERSATION_TARGETS = new Set([
+  'internal-role:administration',
+  'internal-role:assistant',
+  'internal-role:knowledge-manager',
+]);
+const LONG_WAIT_OPERATIONS =
+  /^(?:knowledge(?:\.server)?|memory)\.(?:ask|tell|maintain)$|^knowledge\.answer$/;
+
 /**
  * Runs one CLI command and writes exactly one completed JSON envelope.
  *
@@ -61,19 +69,25 @@ export async function run(argv, env = process.env) {
   const state = {
     command: commandName(argv),
     operation: undefined,
+    operationEntry: undefined,
     requestId: undefined,
+    destination: undefined,
+    endpoint: undefined,
+    explicitEndpoint: Boolean(env.OPENKIT_NANOCORE_URL?.trim()),
+    administrationThreadId: undefined,
     secrets: /** @type {string[]} */ ([]),
   };
 
   try {
     const data = await dispatch(argv, env, state);
+    const notice = envelopeNotice(state, data);
     writeEnvelope(
       {
         ok: true,
         command: state.command,
         ...(state.operation ? { operation: state.operation } : {}),
         ...(state.requestId ? { requestId: state.requestId } : {}),
-        ...(knowledgeCountUnavailable(data) ? { notice: 'The number is not available.' } : {}),
+        ...(notice ? { notice } : {}),
         data,
       },
       state.secrets
@@ -381,6 +395,11 @@ async function callOperation(operationId, env, state, destination) {
   }
 
   const endpoint = resolveEndpoint(env);
+  state.operationEntry = operation;
+  state.destination = destination;
+  state.endpoint = endpoint;
+  state.administrationThreadId =
+    typeof input.administrationThreadId === 'string' ? input.administrationThreadId : undefined;
   const credentialStore = createDefaultOpenKitCredentialStore();
   if (operation.source === 'local-only') {
     return operation.handler({ client: null, credentialStore, endpoint }, input);
@@ -395,7 +414,7 @@ async function callOperation(operationId, env, state, destination) {
   }
   state.requestId =
     typeof input.requestId === 'string' && input.requestId ? input.requestId : createRequestId();
-  if (!/^(?:knowledge(?:\.server)?|memory)\.(?:ask|tell|maintain)$/.test(operationId)) {
+  if (!LONG_WAIT_OPERATIONS.test(operationId)) {
     const client = createClient(endpoint, credential);
     return operation.handler({ client, credentialStore, endpoint }, input);
   }
@@ -575,6 +594,211 @@ function classifyFailure(error) {
     message: error instanceof Error ? error.message : 'Unexpected CLI failure.',
     exitCode: 1,
   };
+}
+
+/**
+ * Combines applicable operator notices for one successful CLI response.
+ *
+ * @param {Record<string, unknown>} state Envelope state captured during dispatch.
+ * @param {unknown} data Operation result.
+ * @returns {string | undefined} Single notice text, or undefined when none applies.
+ */
+function envelopeNotice(state, data) {
+  const notices = [];
+  const workNotice = unfinishedWorkNotice(state, data);
+  if (workNotice) notices.push(workNotice);
+  if (knowledgeCountUnavailable(data)) notices.push('The number is not available.');
+  return notices.length > 0 ? notices.join(' ') : undefined;
+}
+
+/**
+ * Reports how to read an unfinished accepted Turn without repeating the request.
+ *
+ * @param {Record<string, unknown>} state Envelope state captured during dispatch.
+ * @param {unknown} data Operation result.
+ * @returns {string | undefined} Notice text, or undefined when the result is already terminal.
+ */
+function unfinishedWorkNotice(state, data) {
+  const pending = extractUnfinishedWork(state, data);
+  if (!pending) return undefined;
+  const mayReadTurn = Boolean(
+    pending.workspaceId &&
+      pending.threadId &&
+      pending.turnId &&
+      callerMayUse(state.operationEntry, 'turn.read')
+  );
+  const mayListAttention = callerMayUse(state.operationEntry, 'attention.list');
+  const lead =
+    pending.kind === 'worker'
+      ? mayListAttention
+        ? 'The work is not finished. It may still run, or wait for an approval or an answer; attention.list shows open requests. Do not send this request again.'
+        : 'The work is not finished. It may still run, or wait for an approval or an answer. Do not send this request again.'
+      : 'Work continues on NanoCore. Do not send this request again.';
+  if (!mayReadTurn) {
+    return pending.threadId ? `${lead} Read the result in conversation ${pending.threadId}.` : lead;
+  }
+  const { command, omittedSecretUrl } = formatTurnReadCommand(state, {
+    workspaceId: pending.workspaceId,
+    threadId: pending.threadId,
+    turnId: pending.turnId,
+  });
+  return omittedSecretUrl
+    ? `${lead} Keep OPENKIT_NANOCORE_URL set as before and read the result with: ${command}`
+    : `${lead} Read the result with: ${command}`;
+}
+
+/**
+ * Extracts identifying coordinates when an operation returned non-terminal work.
+ *
+ * @param {Record<string, unknown>} state Envelope state captured during dispatch.
+ * @param {unknown} data Operation result.
+ * @returns {{kind: 'core' | 'worker', workspaceId?: string, threadId?: string, turnId: string} | null}
+ */
+function extractUnfinishedWork(state, data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const record = /** @type {Record<string, unknown>} */ (data);
+  const operation = state.operation;
+  if (operation === 'administration.conversation-submit' || operation === 'conversation.submit') {
+    const turn = asUnfinishedTurn(record.turn);
+    if (!turn) return null;
+    const isCoreTarget =
+      operation === 'administration.conversation-submit' ||
+      (typeof record.targetRef === 'string' && CORE_CONVERSATION_TARGETS.has(record.targetRef));
+    return {
+      kind: isCoreTarget ? 'core' : 'worker',
+      workspaceId: stringField(record.receivingWorkspaceId) ?? turnWorkspaceId(turn),
+      threadId: stringField(record.receivingThreadId) ?? stringField(turn.threadId),
+      turnId: turn.id,
+    };
+  }
+  if (operation === 'turn.start') {
+    const turn = asUnfinishedTurn(record);
+    if (!turn) return null;
+    return {
+      kind: 'worker',
+      workspaceId: turnWorkspaceId(turn),
+      threadId: stringField(turn.threadId),
+      turnId: turn.id,
+    };
+  }
+  if (operation === 'task.start') {
+    const turn = asUnfinishedTurn(record.turn);
+    if (!turn) return null;
+    return {
+      kind: 'worker',
+      workspaceId: turnWorkspaceId(turn),
+      threadId: stringField(turn.threadId),
+      turnId: turn.id,
+    };
+  }
+  if (operation === 'worker-environment.prepare' || operation === 'worker-environment.recover') {
+    const turnId = stringField(record.turnId);
+    if (!turnId) return null;
+    return {
+      kind: 'core',
+      workspaceId: stringField(record.workspaceId),
+      threadId: stringField(state.administrationThreadId),
+      turnId,
+    };
+  }
+  return null;
+}
+
+/** @param {unknown} value */
+function asUnfinishedTurn(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = /** @type {Record<string, unknown>} */ (value);
+  if (record.status !== 'pending' && record.status !== 'running') return null;
+  const id = stringField(record.id);
+  return id ? { ...record, id } : null;
+}
+
+/** @param {Record<string, unknown>} turn */
+function turnWorkspaceId(turn) {
+  const owner = turn.owner;
+  if (!owner || typeof owner !== 'object' || Array.isArray(owner)) return undefined;
+  const record = /** @type {Record<string, unknown>} */ (owner);
+  return record.kind === 'workspace' ? stringField(record.workspaceId) : undefined;
+}
+
+/** @param {unknown} value */
+function stringField(value) {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/**
+ * Checks whether every credential admitted for the invoked operation is also admitted for `targetId`.
+ *
+ * @param {unknown} sourceOperation Invoked catalog entry.
+ * @param {string} targetId Follow-up operation id.
+ * @returns {boolean} True when the same caller credential can invoke `targetId`.
+ */
+function callerMayUse(sourceOperation, targetId) {
+  const sourceCredentials =
+    sourceOperation && typeof sourceOperation === 'object'
+      ? /** @type {{credentials?: unknown}} */ (sourceOperation).credentials
+      : undefined;
+  const targetCredentials = operationCatalog.find((entry) => entry.id === targetId)?.credentials;
+  if (!Array.isArray(sourceCredentials) || !Array.isArray(targetCredentials)) return false;
+  return sourceCredentials.every((credential) => targetCredentials.includes(credential));
+}
+
+/**
+ * Formats a shell-safe `turn.read` command carrying every non-secret connection option used.
+ *
+ * @param {Record<string, unknown>} state Envelope state.
+ * @param {{workspaceId: string, threadId: string, turnId: string}} ids Exact Turn selector.
+ * @returns {{command: string, omittedSecretUrl: boolean}} Printable command and URL-omission flag.
+ */
+function formatTurnReadCommand(state, ids) {
+  const payload = JSON.stringify({
+    workspaceId: ids.workspaceId,
+    threadId: ids.threadId,
+    turnId: ids.turnId,
+  });
+  const { prefix, omittedSecretUrl } = endpointPrefixForCommand(
+    stringField(state.endpoint),
+    state.explicitEndpoint === true
+  );
+  const destination = stringField(state.destination);
+  const credentialPart = destination ? ` --credential ${shellSingleQuote(destination)}` : '';
+  return {
+    command: `echo ${shellSingleQuote(payload)} | ${prefix}openkit ops call turn.read --input -${credentialPart}`,
+    omittedSecretUrl,
+  };
+}
+
+/**
+ * Formats the non-secret `OPENKIT_NANOCORE_URL` prefix, omitting URLs that carry userinfo or query.
+ *
+ * @param {string | undefined} endpoint Validated endpoint URL.
+ * @param {boolean} explicitEndpoint Whether the caller set `OPENKIT_NANOCORE_URL`.
+ * @returns {{prefix: string, omittedSecretUrl: boolean}}
+ */
+function endpointPrefixForCommand(endpoint, explicitEndpoint) {
+  if (!explicitEndpoint || !endpoint) return { prefix: '', omittedSecretUrl: false };
+  try {
+    const parsed = new URL(endpoint);
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return { prefix: '', omittedSecretUrl: true };
+    }
+    return {
+      prefix: `OPENKIT_NANOCORE_URL=${shellSingleQuote(endpoint)} `,
+      omittedSecretUrl: false,
+    };
+  } catch {
+    return { prefix: '', omittedSecretUrl: true };
+  }
+}
+
+/**
+ * Wraps one value in POSIX shell single quotes.
+ *
+ * @param {string} value Raw argument value.
+ * @returns {string} Shell-safe single-quoted token.
+ */
+function shellSingleQuote(value) {
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 /**

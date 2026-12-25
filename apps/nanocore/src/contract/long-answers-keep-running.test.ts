@@ -1,5 +1,11 @@
 // openkit-test-platform: posix
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm, symlink } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -16,6 +22,32 @@ import {
   startModelProvider,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
+import { openOperator } from '../test-support/stored-credentials.js';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+const BUNDLED_CLI = join(REPO_ROOT, 'skills', 'openkit-ops', 'scripts', 'openkit');
+
+function runProcess(
+  command: string,
+  args: readonly string[],
+  options: { readonly env: NodeJS.ProcessEnv; readonly stdin?: string }
+): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string }> {
+  return new Promise((resolveDone, rejectDone) => {
+    const child = spawn(command, args, { env: options.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on('error', rejectDone);
+    child.on('close', (code) => resolveDone({ code, stdout, stderr }));
+    if (options.stdin !== undefined) child.stdin.write(options.stdin);
+    child.stdin.end();
+  });
+}
 
 /*
  * A-PRT-110, A-PRT-111, A-PRT-112, A-PRT-25:
@@ -84,6 +116,7 @@ describe('long Core-answered turns return 202 and keep running', () => {
       return deferred;
     };
     const adminDeferred = registerHold('LONG-ADMIN-HOLD');
+    const cliAdminDeferred = registerHold('LONG-CLI-HOLD');
     const assistantDeferred = registerHold('LONG-ASSISTANT-HOLD');
     const failDeferred = registerHold('LONG-FAIL-HOLD');
 
@@ -97,20 +130,38 @@ describe('long Core-answered turns return 202 and keep running', () => {
       return { text: 'Quick answer.' };
     };
 
+    const operator = await openOperator(core, team.administrator);
+    const adminToken = operator.authorization!.replace(/^Bearer\s+/u, '');
     const ownerThread = await openPrivateThread(team.owner, 'Long Assistant');
     const memberThread = await openPrivateThread(team.member, 'Long Failure');
     const quickThread = await openPrivateThread(team.administrator, 'Quick Assistant');
 
     const adminRequestId = randomUUID();
+    const cliRequestId = randomUUID();
     const assistantRequestId = randomUUID();
     const failRequestId = randomUUID();
 
-    // Start all three held submissions at t=0 so they share one 50-second wait window.
+    // Start all four held submissions (including the bundled CLI) at t=0 so they share one 50-second wait window.
     const adminPending = patientCall(
       'administration.conversation-submit',
       { input: 'LONG-ADMIN-HOLD: prepare status report.' },
       team.administrator.session,
       adminRequestId
+    );
+    const cliPending = runProcess(
+      process.execPath,
+      [BUNDLED_CLI, 'ops', 'call', 'administration.conversation-submit', '--input', '-'],
+      {
+        env: {
+          ...process.env,
+          OPENKIT_NANOCORE_URL: core.baseUrl,
+          OPENKIT_NANOCORE_TOKEN: adminToken,
+        },
+        stdin: JSON.stringify({
+          input: 'LONG-CLI-HOLD: prepare CLI status report.',
+          requestId: cliRequestId,
+        }),
+      }
     );
     const assistantPending = patientCall(
       'conversation.submit',
@@ -135,10 +186,32 @@ describe('long Core-answered turns return 202 and keep running', () => {
       failRequestId
     );
 
-    // Wait until all three held requests have reached the model provider.
-    await expect.poll(() => reached.size, { timeout: 20_000 }).toBe(3);
+    // Wait until all four held requests have reached the model provider.
+    await expect.poll(() => reached.size, { timeout: 20_000 }).toBe(4);
 
-    // Overlap fast calls, busy-thread refusal, and exact replay with the 50-second wait.
+    // Overlap fast calls, closed-port CLI failure, busy-thread refusal, and exact replay with the 50-second wait.
+    const closed = createServer();
+    await new Promise<void>((resolveListen) => closed.listen(0, '127.0.0.1', resolveListen));
+    const closedAddress = closed.address();
+    const closedPort = typeof closedAddress === 'object' && closedAddress ? closedAddress.port : 0;
+    await new Promise<void>((resolveClose) => closed.close(() => resolveClose()));
+    const cliUnreachable = await runProcess(
+      process.execPath,
+      [BUNDLED_CLI, 'ops', 'call', 'administration.conversation-submit', '--input', '-'],
+      {
+        env: {
+          ...process.env,
+          OPENKIT_NANOCORE_URL: `http://127.0.0.1:${closedPort}`,
+          OPENKIT_NANOCORE_TOKEN: adminToken,
+        },
+        stdin: JSON.stringify({ input: 'No Core here.' }),
+      }
+    );
+    expect(cliUnreachable.code, cliUnreachable.stderr).toBe(3);
+    expect(JSON.parse(cliUnreachable.stdout)).toMatchObject({
+      ok: false,
+      error: { code: 'connection_failed' },
+    });
     const quickAssistant = await core.call(
       'conversation.submit',
       {
@@ -182,9 +255,10 @@ describe('long Core-answered turns return 202 and keep running', () => {
       assistantRequestId
     );
 
-    // All three held submissions and the in-flight replay return 202 Accepted after 50 seconds.
-    const [adminReply, assistantReply, failReply, replayReply] = await Promise.all([
+    // All four held submissions and the in-flight replay return 202 Accepted after 50 seconds.
+    const [adminReply, cliResult, assistantReply, failReply, replayReply] = await Promise.all([
       adminPending,
+      cliPending,
       assistantPending,
       failPending,
       inFlightReplay,
@@ -203,10 +277,94 @@ describe('long Core-answered turns return 202 and keep running', () => {
     }
     expect(replayReply.body.turn.id).toBe(assistantReply.body.turn.id);
 
-    // Settle all three held provider calls after the 202 responses arrived.
+    expect(cliResult.code, `${cliResult.stdout}\n${cliResult.stderr}`).toBe(0);
+    const cliEnvelope = JSON.parse(cliResult.stdout) as {
+      readonly ok: boolean;
+      readonly notice?: string;
+      readonly data: {
+        readonly outcome: string;
+        readonly explanation: string;
+        readonly receivingWorkspaceId: string;
+        readonly receivingThreadId: string;
+        readonly turn: { readonly id: string; readonly status: string };
+      };
+    };
+    expect(cliEnvelope).toMatchObject({
+      ok: true,
+      data: {
+        outcome: 'accepted',
+        explanation: EXPECTED_CONTINUES_EXPLANATION,
+        turn: { status: 'running' },
+      },
+    });
+    const expectedLead =
+      'Work continues on NanoCore. Do not send this request again. Read the result with: ';
+    expect(cliEnvelope.notice?.startsWith(expectedLead)).toBe(true);
+    const printedCommand = cliEnvelope.notice!.slice(expectedLead.length);
+
+    // Settle all four held provider calls after the 202 responses arrived.
     adminDeferred.resolve({ text: 'Long administration answer complete.' });
+    cliAdminDeferred.resolve({ text: 'Long CLI administration answer complete.' });
     assistantDeferred.resolve({ text: 'Long assistant answer complete.' });
     failDeferred.resolve({ status: 500, message: 'upstream-secret-9912' });
+
+    // Execute the exact command printed in the CLI notice verbatim, without OPENKIT_NANOCORE_URL in env.
+    const binDir = await mkdtemp(join(tmpdir(), 'openkit-cli-notice-'));
+    try {
+      await symlink(BUNDLED_CLI, join(binDir, 'openkit'));
+      const { OPENKIT_NANOCORE_URL: _dropped, ...cleanEnv } = process.env;
+      const shellEnv: NodeJS.ProcessEnv = {
+        ...cleanEnv,
+        PATH: `${binDir}:${process.env.PATH ?? ''}`,
+        OPENKIT_NANOCORE_TOKEN: adminToken,
+      };
+      let readTurnEnvelope: {
+        readonly ok: boolean;
+        readonly data: {
+          readonly id: string;
+          readonly status: string;
+          readonly items: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
+        };
+      } | null = null;
+      await expect
+        .poll(
+          async () => {
+            const ran = await runProcess('/bin/sh', ['-c', printedCommand], { env: shellEnv });
+            expect(ran.code, `${ran.stdout}\n${ran.stderr}`).toBe(0);
+            readTurnEnvelope = JSON.parse(ran.stdout);
+            return readTurnEnvelope?.data.status;
+          },
+          { timeout: 20_000 }
+        )
+        .toBe('completed');
+      expect(readTurnEnvelope).toMatchObject({
+        ok: true,
+        data: {
+          id: cliEnvelope.data.turn.id,
+          status: 'completed',
+          items: expect.arrayContaining([
+            expect.objectContaining({
+              type: 'assistant-message',
+              text: 'Long CLI administration answer complete.',
+            }),
+          ]),
+        },
+      });
+      const cliThreadItems = ok(
+        await core.call(
+          'thread.items',
+          {
+            workspaceId: cliEnvelope.data.receivingWorkspaceId,
+            threadId: cliEnvelope.data.receivingThreadId,
+            limit: 100,
+          },
+          operator
+        )
+      ).items as Array<{ turnId: string }>;
+      expect(new Set(cliThreadItems.map(({ turnId }) => turnId)).size).toBe(1);
+    } finally {
+      await rm(binDir, { recursive: true, force: true });
+    }
 
     const readTurn = (
       body: {

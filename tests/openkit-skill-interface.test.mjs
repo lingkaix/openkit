@@ -4783,3 +4783,183 @@ test('API CLI catalog, search and describe carry the declared stability marker',
     );
   }
 });
+
+test('long-wait dispatcher covers knowledge.answer and omits bounded-wait conversation submissions', () => {
+  const source = readFileSync(sourceCliPath, 'utf8');
+  const match = source.match(/const LONG_WAIT_OPERATIONS =\s*(\/[^\n;]+\/);/);
+  assert.ok(match, 'LONG_WAIT_OPERATIONS regex must be declared in skills/openkit-cli.mjs');
+  const pattern = new RegExp(match[1].slice(1, -1));
+  for (const longWait of [
+    'knowledge.ask',
+    'knowledge.tell',
+    'knowledge.maintain',
+    'knowledge.answer',
+    'knowledge.server.ask',
+    'knowledge.server.tell',
+    'knowledge.server.maintain',
+    'memory.ask',
+    'memory.tell',
+    'memory.maintain',
+  ]) {
+    assert.equal(pattern.test(longWait), true, `${longWait} must keep the 660s transport limit`);
+  }
+  for (const bounded of ['administration.conversation-submit', 'conversation.submit']) {
+    assert.equal(
+      pattern.test(bounded),
+      false,
+      `${bounded} returns within Core's 50s wait and needs no 660s transport limit`
+    );
+  }
+});
+
+test('unfinished Turn notices name the exact shell-quoted turn.read command, omit secret URLs, and distinguish Worker work', async () => {
+  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  const threadId = 'th_00000000-0000-7000-8000-000000000002';
+  const turnId = 'tu_00000000-0000-7000-8000-000000000003';
+  const itemId = 'it_00000000-0000-7000-8000-000000000004';
+  const userId = 'usr_00000000-0000-7000-8000-000000000005';
+  const requestId = '019957ff-2000-7000-8000-000000000006';
+  const timestamp = '2026-12-25T00:00:00.000Z';
+  const makeTurn = (status, owner = { kind: 'workspace', workspaceId }) => ({
+    id: turnId,
+    owner,
+    threadId,
+    triggerActor: { kind: 'user', id: userId },
+    items: [],
+    error: null,
+    status,
+    configVersion: null,
+    startedAt: timestamp,
+    completedAt: status === 'completed' ? timestamp : null,
+    durationMs: status === 'completed' ? 10 : null,
+  });
+  const makeItem = (type = 'user-message') => ({
+    id: itemId,
+    owner: { kind: 'workspace', workspaceId },
+    threadId,
+    turnId,
+    type,
+    status: 'completed',
+    actor: { kind: 'user', id: userId },
+    text: 'Hello',
+    createdAt: timestamp,
+    completedAt: timestamp,
+  });
+  const makeSubmissionResponse = (status, targetRef, outcome = 'accepted') => ({
+    outcome,
+    explanation:
+      'The work continues. The answer, or the reason why there is none, will appear in this conversation.',
+    turn: makeTurn(status),
+    item: makeItem(),
+    handoff: null,
+    originatingWorkspaceId: workspaceId,
+    originatingThreadId: threadId,
+    receivingWorkspaceId: workspaceId,
+    receivingThreadId: threadId,
+    targetRef,
+    logicalModelId: null,
+  });
+  const stubResponse = (body, status = 202) =>
+    commandModule(`
+      globalThis.fetch = async () =>
+        new Response(${JSON.stringify(JSON.stringify(body))}, {
+          status: ${status},
+          headers: { 'content-type': 'application/json' },
+        });
+    `);
+  const payloadJson = JSON.stringify({ workspaceId, threadId, turnId });
+
+  // 1. Core-answered administration submission with explicit URL prints runnable command.
+  const adminAccepted = await runCli(
+    ['ops', 'call', 'administration.conversation-submit', '--input', '-'],
+    {
+      OPENKIT_NANOCORE_TOKEN: ['okt', 'administrator'].join('_'),
+      OPENKIT_NANOCORE_URL: 'http://127.0.0.1:41234',
+    },
+    JSON.stringify({ input: 'Check server', requestId }),
+    [stubResponse(makeSubmissionResponse('running', 'internal-role:administration'))]
+  );
+  assert.equal(adminAccepted.code, 0, `${adminAccepted.stdout}\n${adminAccepted.stderr}`);
+  const adminEnvelope = JSON.parse(adminAccepted.stdout);
+  assert.equal(
+    adminEnvelope.notice,
+    `Work continues on NanoCore. Do not send this request again. Read the result with: echo '${payloadJson}' | OPENKIT_NANOCORE_URL='http://127.0.0.1:41234' openkit ops call turn.read --input -`
+  );
+
+  // 2. Secret-bearing URL (userinfo or query) is omitted and never leaked into notice.
+  const userinfoUrl = new URL('http://127.0.0.1:41234');
+  userinfoUrl.username = 'alice';
+  userinfoUrl.password = 'supersecret';
+  for (const unsafeUrl of [userinfoUrl.href, 'http://127.0.0.1:41234/?apiKey=supersecret']) {
+    const omitted = await runCli(
+      ['ops', 'call', 'administration.conversation-submit', '--input', '-'],
+      {
+        OPENKIT_NANOCORE_TOKEN: ['okt', 'administrator'].join('_'),
+        OPENKIT_NANOCORE_URL: unsafeUrl,
+      },
+      JSON.stringify({ input: 'Check server', requestId }),
+      [stubResponse(makeSubmissionResponse('running', 'internal-role:administration'))]
+    );
+    assert.equal(omitted.code, 0, `${omitted.stdout}\n${omitted.stderr}`);
+    const envelope = JSON.parse(omitted.stdout);
+    assert.equal(
+      envelope.notice,
+      `Work continues on NanoCore. Do not send this request again. Keep OPENKIT_NANOCORE_URL set as before and read the result with: echo '${payloadJson}' | openkit ops call turn.read --input -`
+    );
+    assert.equal(omitted.stdout.includes('supersecret'), false);
+  }
+
+  // 3. Worker Turn uses the Worker notice text (naming attention.list, no internal jargon).
+  const workerAccepted = await runCli(
+    ['ops', 'call', 'turn.start', '--input', '-'],
+    {
+      OPENKIT_NANOCORE_TOKEN: ['okt', 'administrator'].join('_'),
+      OPENKIT_NANOCORE_URL: 'http://127.0.0.1:41234',
+    },
+    JSON.stringify({ workspaceId, threadId, input: 'Run build', requestId }),
+    [stubResponse(makeTurn('pending'))]
+  );
+  assert.equal(workerAccepted.code, 0, `${workerAccepted.stdout}\n${workerAccepted.stderr}`);
+  const workerEnvelope = JSON.parse(workerAccepted.stdout);
+  assert.equal(
+    workerEnvelope.notice,
+    `The work is not finished. It may still run, or wait for an approval or an answer; attention.list shows open requests. Do not send this request again. Read the result with: echo '${payloadJson}' | OPENKIT_NANOCORE_URL='http://127.0.0.1:41234' openkit ops call turn.read --input -`
+  );
+  assert.doesNotMatch(workerEnvelope.notice, /\b(?:Turn|Gate)\b/);
+
+  // 4. Completed Goal intent submission (outcome 'accepted', status 'completed') emits no notice.
+  const goalCompleted = await runCli(
+    ['ops', 'call', 'conversation.submit', '--input', '-'],
+    {
+      OPENKIT_NANOCORE_TOKEN: ['okt', 'administrator'].join('_'),
+      OPENKIT_NANOCORE_URL: 'http://127.0.0.1:41234',
+    },
+    JSON.stringify({
+      workspaceId,
+      threadId,
+      targetRef: 'goal-coordinator',
+      input: 'Update goal intent',
+      requestId,
+    }),
+    [stubResponse(makeSubmissionResponse('completed', 'goal-coordinator', 'accepted'), 202)]
+  );
+  assert.equal(goalCompleted.code, 0, `${goalCompleted.stdout}\n${goalCompleted.stderr}`);
+  assert.equal(JSON.parse(goalCompleted.stdout).notice, undefined);
+
+  // 5. Unreachable Core (closed loopback port) reports connection_failed with exit 3.
+  const closed = createServer();
+  await new Promise((resolve) => closed.listen(0, '127.0.0.1', resolve));
+  const { port } = closed.address();
+  await new Promise((resolve) => closed.close(resolve));
+  const unreachable = await runCli(
+    ['ops', 'call', 'administration.conversation-submit', '--input', '-'],
+    {
+      OPENKIT_NANOCORE_TOKEN: ['okt', 'administrator'].join('_'),
+      OPENKIT_NANOCORE_URL: `http://127.0.0.1:${port}`,
+    },
+    JSON.stringify({ input: 'Check server', requestId })
+  );
+  assert.equal(unreachable.code, 3, `${unreachable.stdout}\n${unreachable.stderr}`);
+  assert.equal(JSON.parse(unreachable.stdout).ok, false);
+  assert.equal(JSON.parse(unreachable.stdout).error.code, 'connection_failed');
+});
