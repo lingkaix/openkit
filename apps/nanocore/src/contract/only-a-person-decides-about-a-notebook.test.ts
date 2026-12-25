@@ -100,6 +100,9 @@ describe.each(THREE_NOTEBOOKS)('%s', (name) => {
     const agent = await connectAgent(core, token);
     const { refused, texts } = await agent.call(operation, input);
     expect(refused, texts[0]).toBe(true);
+    if (name === 'Server Knowledge')
+      for (const { session } of [team.owner, team.member])
+        expect((await notebook.call(operation, input, session)).status).toBe(403);
     expect(await notebook.holding('barley')).toEqual([]);
 
     // Nothing was published for the agent, so the revision that the person saw is still the last one.
