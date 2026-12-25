@@ -680,7 +680,7 @@ describe('S16 Material and Artifact Review schemas', () => {
   });
 });
 
-function runtimeConfigStatus(): unknown {
+function runtimeConfigStatus(): Record<string, unknown> {
   return {
     currentVersion: 1,
     loadedAt: timestamp,
@@ -2103,7 +2103,6 @@ describe('app api schemas', () => {
       AppDiagnosticsResponseSchema.safeParse({
         ...payload,
         defaults: {
-          ...payload.defaults,
           internalTasks: { providerId: null, model: null },
         },
       }).success
@@ -4085,14 +4084,9 @@ describe('app api schemas', () => {
   });
 
   it('accepts only the declared provider-subscription quota dispositions', () => {
-    const quotaSchema = Reflect.get(appApiSchemas, 'ProviderSubscriptionQuotaSchema') as
-      | typeof AppDiagnosticsResponseSchema
-      | undefined;
+    const quotaSchema = appApiSchemas.ProviderSubscriptionQuotaSchema;
 
     expect(quotaSchema).toBeDefined();
-    if (!quotaSchema) {
-      return;
-    }
 
     const available = {
       subscriptionProviderId: 'openai-codex',
@@ -4230,14 +4224,9 @@ describe('app api schemas', () => {
   });
 
   it('accepts only the xAI auto-top-up observation', () => {
-    const autoTopupSchema = Reflect.get(appApiSchemas, 'ProviderSubscriptionAutoTopupSchema') as
-      | typeof AppDiagnosticsResponseSchema
-      | undefined;
+    const autoTopupSchema = appApiSchemas.ProviderSubscriptionAutoTopupSchema;
 
     expect(autoTopupSchema).toBeDefined();
-    if (!autoTopupSchema) {
-      return;
-    }
 
     const available = {
       subscriptionProviderId: 'xai',

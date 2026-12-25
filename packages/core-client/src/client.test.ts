@@ -1541,11 +1541,9 @@ describe('createCoreClient', () => {
         client.operations['conversation.submit']({
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
-          ...({
-            input: 'Hello',
-            model: 'caller-model',
-          } as never),
-        }),
+          input: 'Hello',
+          model: 'caller-model',
+        } as unknown as Parameters<CoreClient['operations']['conversation.submit']>[0]),
     ],
   ])('rejects caller provider or model authority before %s transport', async (_name, invoke) => {
     const { client, requests } = createFakeClient({});

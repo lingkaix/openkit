@@ -1097,6 +1097,10 @@ describe('protocol schemas', () => {
       durationMs: 100,
     });
 
+    expect(parsed.type).toBe('command-execution');
+    if (parsed.type !== 'command-execution') {
+      throw new Error(`Expected command-execution item, got ${parsed.type}`);
+    }
     expect(parsed.output).toBe('');
   });
 
@@ -1200,6 +1204,13 @@ describe('protocol schemas', () => {
     });
 
     expect(parsed.type).toBe('item-completed');
+    if (parsed.type !== 'item-completed') {
+      throw new Error(`Expected item-completed event, got ${parsed.type}`);
+    }
+    expect(parsed.item.type).toBe('assistant-message');
+    if (parsed.item.type !== 'assistant-message') {
+      throw new Error(`Expected assistant-message item, got ${parsed.item.type}`);
+    }
     expect(parsed.item.text).toBe('Final assistant payload.');
   });
 
