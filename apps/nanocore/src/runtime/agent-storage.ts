@@ -3,11 +3,6 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
-  findArchiveStoppedChatAgents,
-  reopenArchiveStoppedChatAgent,
-} from '../runtime/agent-turns.js';
-import { readThreadRow } from '../runtime/history-records.js';
-import {
   ANSWERS_NO_RECORD,
   compareWithEarlier,
   defineOwnerStorageOperations,
@@ -23,6 +18,8 @@ import {
   mayReadThreadRecord,
   parseStorageCaller,
 } from '../storage/storage-caller.js';
+import { findArchiveStoppedChatAgents, reopenArchiveStoppedChatAgent } from './agent-turns.js';
+import { readThreadRow } from './history-records.js';
 
 const request = z.strictObject({
   workspaceId: WorkspaceIdSchema,

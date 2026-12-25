@@ -2,9 +2,9 @@ import type { AGENT_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { CoreServices } from '../composition/core-module.js';
 import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { agentOperations } from '../runtime/agent-storage.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { agentOperations } from './agent-storage.js';
 import { projectAgentCatalogEntries } from './catalog-projection.js';
 
 /** Only an admitted Workspace exposes the current server catalog. Pins do not filter the roster. */
