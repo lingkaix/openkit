@@ -18,7 +18,7 @@ import {
   workerEnvironmentPurgeConfirmation,
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
-import { compareCodeUnits, isRecord } from '@openkit/protocol';
+import { compareCodeUnits, isRecord, isSealedTurnTerminal } from '@openkit/protocol';
 import { useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ParseError, parse } from 'jsonc-parser';
 import { type FormEvent, useEffect, useMemo, useState } from 'react';
@@ -46,6 +46,7 @@ import {
   callerQuickChatWorkspace,
   chatKeys,
   useCurrentWorkspaceId,
+  useThreadDashboard,
   useThreadItems,
   useThreads,
   useWorkspaceSummaries,
@@ -53,6 +54,7 @@ import {
 } from '../chat/data';
 import { ThreadStream } from '../chat/ThreadStream';
 import { timelineCopy } from '../chat/timeline/copy';
+import { OwnerRunError } from '../chat/timeline/owner-error';
 import { selectAgentProfile } from '../chat/timeline/profiles';
 import { useWorkspaceStore } from '../workspace-store';
 import {
@@ -210,10 +212,26 @@ export function AdministrationScreen() {
     administrationThread.fetchStatus === 'idle';
   // Keep the admitted source key through access failures so dispatched candidate observers retain outcomes.
   // Current access and parent reads still gate private output and every new candidate effect.
-  const administrationItems = useThreadItems(
-    threadId && quickChat && access.data !== undefined ? quickChat.id : null,
-    threadId ?? ''
+  const itemsWorkspaceId = threadId && quickChat && access.data !== undefined ? quickChat.id : null;
+  const administrationItems = useThreadItems(itemsWorkspaceId, threadId ?? '');
+  const dashboard = useThreadDashboard(
+    quickChat?.id ?? null,
+    threadId ?? '',
+    Boolean(quickChat && threadId && currentAccess),
+    true
   );
+  const newestTurn = dashboard.data?.turns.at(-1);
+  const newestTurnEnded = newestTurn !== undefined && isSealedTurnTerminal(newestTurn.status);
+  const turnInProgress = newestTurn !== undefined && !newestTurnEnded;
+  const failedTurn = newestTurn?.status === 'failed' ? newestTurn : undefined;
+  const endedTurnId = newestTurnEnded ? newestTurn.id : null;
+  // A Turn can end long after Core accepted it, and what it prepared is in its last Items. So its end
+  // starts one new read, and a read that began before the page knew the end does not count.
+  useEffect(() => {
+    if (!itemsWorkspaceId || !threadId || !endedTurnId) return;
+    const items = { queryKey: chatKeys.items(itemsWorkspaceId, threadId), exact: true };
+    void queryClient.cancelQueries(items).then(() => queryClient.invalidateQueries(items));
+  }, [endedTurnId, itemsWorkspaceId, queryClient, threadId]);
   const artifactReferences = useMemo(
     () =>
       (administrationItems.data ?? []).flatMap((item) =>
@@ -277,17 +295,26 @@ export function AdministrationScreen() {
     onSuccess: (response) => {
       setSearchParams({ threadId: response.receivingThreadId }, { replace: true });
       setInput('');
-      void queryClient.invalidateQueries({
-        queryKey: chatKeys.items(response.receivingWorkspaceId, response.receivingThreadId),
-      });
+      const receiver = [response.receivingWorkspaceId, response.receivingThreadId] as const;
+      void queryClient.invalidateQueries({ queryKey: chatKeys.items(...receiver) });
+      void queryClient.invalidateQueries({ queryKey: ['thread-timeline', ...receiver] });
+      void queryClient.invalidateQueries({ queryKey: chatKeys.threads(receiver[0]) });
+      // The request stays pending until the page knows whether its Turn still runs.
+      return queryClient.invalidateQueries({ queryKey: chatKeys.dashboard(...receiver) });
     },
   });
+  // Core refuses a second request while a Turn of the same Thread runs.
+  const sendBlocked =
+    conversation.isPending ||
+    turnInProgress ||
+    connection.failed ||
+    !access.isSuccess ||
+    Boolean(threadId && !(administrationThread.isSuccess && dashboard.isFetched));
 
   function submit(event: FormEvent) {
     event.preventDefault();
     const message = input.trim();
-    if (!message || conversation.isPending || connection.failed || !access.isSuccess) return;
-    if (threadId && !administrationThread.isSuccess) return;
+    if (!message || sendBlocked) return;
     conversation.mutate({
       input: message,
       requestId: createRequestId(),
@@ -360,9 +387,22 @@ export function AdministrationScreen() {
                       workspaceId={quickChat.id}
                       threadId={threadId}
                       readOnly={connection.failed}
+                      running={newestTurn?.status === 'running'}
+                      pending={newestTurn?.status === 'pending'}
                       emptyTitle="No administration messages yet"
                     />
                   </Card>
+                ) : null}
+                {failedTurn?.error?.presentation ? (
+                  <OwnerRunError presentation={failedTurn.error.presentation} />
+                ) : failedTurn ? (
+                  <InlineAlert message={failedTurn.error?.message ?? timelineCopy.runFailed} />
+                ) : null}
+                {administrationItems.isError ? (
+                  <InlineAlert
+                    message="Couldn't check whether this conversation prepared a change."
+                    onRetry={() => void administrationItems.refetch()}
+                  />
                 ) : null}
                 {conversation.isError ? (
                   <InlineAlert message="Couldn't send that administration request." />
@@ -382,20 +422,14 @@ export function AdministrationScreen() {
                       className="w-full resize-y bg-transparent text-sm text-fg outline-none placeholder:text-fg-muted disabled:cursor-not-allowed"
                     />
                     <div className="mt-2 flex items-center justify-between gap-3">
-                      <span className="text-xs text-fg-muted">
-                        {threadId
-                          ? 'Continuing this private Thread'
-                          : 'A private Thread will be created'}
+                      <span className="text-xs text-fg-muted" role="status">
+                        {turnInProgress
+                          ? 'A request is running in this conversation. Wait for it to finish before sending another.'
+                          : threadId
+                            ? 'Continuing this private Thread'
+                            : 'A private Thread will be created'}
                       </span>
-                      <Button
-                        type="submit"
-                        isDisabled={
-                          !input.trim() ||
-                          conversation.isPending ||
-                          connection.failed ||
-                          Boolean(threadId && !administrationThread.isSuccess)
-                        }
-                      >
+                      <Button type="submit" isDisabled={!input.trim() || sendBlocked}>
                         Send to administration
                       </Button>
                     </div>

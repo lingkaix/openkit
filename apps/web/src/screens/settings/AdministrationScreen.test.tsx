@@ -2190,4 +2190,144 @@ describe('Administration', () => {
     expect(screen.queryByRole('button', { name: 'Review configuration' })).not.toBeInTheDocument();
     expect(applyAdministrationConfiguration).not.toHaveBeenCalled();
   });
+
+  describe('a request that Core still works on after it accepted it', () => {
+    const RUNNING =
+      'A request is running in this conversation. Wait for it to finish before sending another.';
+    const TURN = CANDIDATE_ITEM.turnId;
+    const MESSAGE_ITEM = {
+      id: 'it_00000000-0000-7000-8000-000000000099',
+      owner: { kind: 'workspace', workspaceId: QUICK_CHAT.id },
+      threadId: ADMIN_THREAD.id,
+      turnId: TURN,
+      status: 'completed',
+      type: 'user-message',
+      actor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+      text: 'Prepare the environment.',
+      createdAt: TIMESTAMP,
+      completedAt: TIMESTAMP,
+    } as const;
+    const PREPARED = [MESSAGE_ITEM, AUTHORED_ITEM, CANDIDATE_ITEM];
+
+    /** A Core with one conversation, whose newest Turn and Items the case sets. */
+    function workingCore() {
+      const state: { turn?: object; items: readonly object[] } = { items: [] };
+      const readItems = vi.fn(async (): Promise<object> => ({ ...state, nextCursor: null }));
+      const submit = vi.fn(async () => {
+        const turn = { id: TURN, status: 'running', items: [] };
+        Object.assign(state, { turn, items: [MESSAGE_ITEM] });
+        return {
+          outcome: 'accepted',
+          turn,
+          item: MESSAGE_ITEM,
+          receivingWorkspaceId: QUICK_CHAT.id,
+          receivingThreadId: ADMIN_THREAD.id,
+        };
+      });
+      const client = makeClient(
+        {
+          'administration.conversation-submit': submit,
+          'thread.dashboard': vi.fn(async () => ({
+            serverTime: TIMESTAMP,
+            turns: state.turn ? [state.turn] : [],
+          })),
+          'worker-environment.list': vi.fn(async () => ({
+            items: [ENVIRONMENT],
+            nextCursor: null,
+          })),
+        } as never,
+        {
+          'thread.items': readItems,
+          'artifact.read': vi.fn(async ({ artifactId }: { artifactId: string }) =>
+            artifactId === AUTHORED_CANDIDATE.artifactId ? AUTHORED_ARTIFACT : CANDIDATE_ARTIFACT
+          ),
+        } as never
+      );
+      return { client, state, readItems };
+    }
+    const ended = { id: TURN, status: 'completed', items: [] };
+    const sendButton = () => screen.getByRole('button', { name: 'Send to administration' });
+    async function send(text: string) {
+      await screen.findByText('Target Workspace: Project Atlas');
+      await userEvent.type(screen.getByLabelText('Administration message'), text);
+      await userEvent.click(sendButton());
+      expect(await screen.findByText(RUNNING)).toBeInTheDocument();
+    }
+    const pass = (milliseconds: number) =>
+      act(async () => void (await vi.advanceTimersByTimeAsync(milliseconds)));
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      return () => vi.useRealTimers();
+    });
+
+    it('shows what the request prepared when its Turn ends, after one more read of the Items', async () => {
+      const { client, state, readItems } = workingCore();
+      renderScreen(client);
+      await send('Prepare the environment.');
+      // The next request can be written, and waits until this one is done.
+      const box = screen.getByLabelText('Administration message');
+      await userEvent.type(box, 'And then the next one.');
+      expect(sendButton()).toBeDisabled();
+      const whileRunning = readItems.mock.calls.length;
+      await pass(5_000);
+      expect(readItems).toHaveBeenCalledTimes(whileRunning);
+
+      Object.assign(state, { turn: ended, items: PREPARED });
+      await pass(5_000);
+      expect(await screen.findByText('Prepared environment change')).toBeInTheDocument();
+      expect(box).toHaveValue('And then the next one.');
+      expect(sendButton()).toBeEnabled();
+      await pass(30_000);
+      expect(readItems).toHaveBeenCalledTimes(whileRunning + 1);
+
+      // The end of the next Turn is a new end.
+      const next = 'tu_00000000-0000-72c5-a55e-00fc996645c9';
+      state.turn = { ...ended, id: next, status: 'running' };
+      await pass(15_000);
+      state.turn = { ...ended, id: next };
+      await pass(5_000);
+      await waitFor(() => expect(readItems).toHaveBeenCalledTimes(whileRunning + 2));
+    });
+
+    it('says why there is no answer when its Turn fails', async () => {
+      const { client, state } = workingCore();
+      renderScreen(client);
+      await send('Prepare the environment.');
+      const error = { code: 'provider_unavailable', message: 'The model did not answer in time.' };
+      state.turn = { ...ended, status: 'failed', error };
+      await pass(5_000);
+      expect(await screen.findByText(error.message)).toBeInTheDocument();
+      expect(screen.queryByText(RUNNING)).not.toBeInTheDocument();
+    });
+
+    it('does not keep Items that were asked for before the page knew that the Turn had ended', async () => {
+      const { client, state, readItems } = workingCore();
+      Object.assign(state, { turn: ended, items: PREPARED });
+      let answerEarlyRead!: (page: object) => void;
+      readItems.mockReturnValueOnce(new Promise((resolve) => (answerEarlyRead = resolve)));
+      renderScreen(client, undefined, `/?threadId=${ADMIN_THREAD.id}`);
+      expect(await screen.findByText('Prepared environment change')).toBeInTheDocument();
+      await act(async () => answerEarlyRead({ items: [MESSAGE_ITEM], nextCursor: null }));
+      expect(screen.getByText('Prepared environment change')).toBeInTheDocument();
+      expect(readItems).toHaveBeenCalledTimes(2);
+    });
+
+    it('offers to read the Items again when the read after the end of the Turn failed', async () => {
+      const { client, state, readItems } = workingCore();
+      renderScreen(client);
+      await send('Prepare the environment.');
+      Object.assign(state, { turn: ended, items: PREPARED });
+      readItems.mockRejectedValueOnce(new ApiCallError(500, 'items-unavailable'));
+      await pass(5_000);
+      const problem = (
+        await screen.findByText("Couldn't check whether this conversation prepared a change.")
+      ).closest('[role="alert"]');
+      expect(screen.queryByText('Prepared environment change')).not.toBeInTheDocument();
+      await userEvent.click(
+        within(problem as HTMLElement).getByRole('button', { name: 'Try again' })
+      );
+      expect(await screen.findByText('Prepared environment change')).toBeInTheDocument();
+    });
+  });
 });
