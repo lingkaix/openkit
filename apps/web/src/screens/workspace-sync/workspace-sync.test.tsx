@@ -305,7 +305,7 @@ const QUARANTINE_RECORD = WorkspaceQuarantineRecordSchema.parse({
   failureKind: 'digest_mismatch',
   storageRef: 'quarantine/workspace-sync/wqr_1',
   retentionClass: 'restricted-evidence',
-  requiredHumanDecision: 'inspect_quarantined_output',
+  requiredHumanDecision: 'inspect_recovery',
   resolution: 'pending',
   createdAt: TIMESTAMP,
   updatedAt: TIMESTAMP,
@@ -779,7 +779,12 @@ describe('Workspace changes', () => {
     expect(within(recovery).getByText(EVIDENCE_BUNDLE_ID)).toBeInTheDocument();
     expect(within(recovery).getByText(MATERIALIZATION.id)).toBeInTheDocument();
     expect(within(recovery).getByText(BACKEND_HANDLE.id)).toBeInTheDocument();
-    expect(within(recovery).getByText(RECOVERY_RECORD.requiredHumanDecision!)).toBeInTheDocument();
+    expect(
+      within(recovery).getByText(
+        'Some files of a worker may not be here yet. Choose what happens with them.'
+      )
+    ).toBeInTheDocument();
+    expect(recovery).not.toHaveTextContent('inspect_recovery');
     expect(
       within(recovery).getByRole('button', {
         name: `Resume collection ${RECOVERY_RECORD.id}`,
@@ -1197,6 +1202,17 @@ describe('Workspace changes', () => {
     expect(within(recovery).queryByRole('button', { name: 'Quarantine' })).toBeNull();
   });
 
+  it('never shows a decision that it does not know as a code', async () => {
+    const unknown = { ...RECOVERY_RECORD, requiredHumanDecision: 'look_at_new_thing' };
+    renderApp(
+      '/workspace-changes',
+      makeClient({ 'sync.reconciliation-list': vi.fn().mockResolvedValue({ items: [unknown] }) })
+    );
+    const recovery = await screen.findByRole('region', { name: 'Recovery' });
+    expect(within(recovery).getByText('This needs a decision from you.')).toBeInTheDocument();
+    expect(recovery).not.toHaveTextContent('look_at_new_thing');
+  });
+
   it('withholds an over-1 MB pending patch and opens the exact review artifact version', async () => {
     const user = userEvent.setup();
     const largePatch = `diff --git a/docs/large.md b/docs/large.md\n${'+'.repeat(1_000_001)}`;
@@ -1358,7 +1374,7 @@ describe('Workspace changes', () => {
     expect(within(reviews).getByText('No text diff was recorded.')).toBeVisible();
     expect(screen.getByRole('region', { name: 'Apply results' })).toHaveTextContent(/applied/i);
     expect(screen.getByRole('region', { name: 'Recovery' })).toHaveTextContent(
-      RECOVERY_RECORD.requiredHumanDecision!
+      'Some files of a worker may not be here yet.'
     );
 
     const viewDiff = namedDisclosures('View diff', reviews)[0]!;

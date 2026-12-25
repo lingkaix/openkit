@@ -24,6 +24,7 @@ import { filesChangedLabel } from '../chat/timeline/present';
 import { useArtifact } from '../goal/data';
 import {
   isWorkspaceSyncEligible,
+  recoveryDecisionText,
   useCurrentWorkspaceId,
   useSubmitWorkspaceRecoveryDecision,
   useSubmitWorkspaceSyncReviewDecision,
@@ -507,7 +508,9 @@ function WorkspaceSyncSections({
                       </p>
                     ))}
                     {record.requiredHumanDecision ? (
-                      <p className="text-sm text-fg">{record.requiredHumanDecision}</p>
+                      <p className="text-sm text-fg">
+                        {recoveryDecisionText(record.requiredHumanDecision)}
+                      </p>
                     ) : null}
                     {record.retentionDecision ? (
                       <p className="text-xs text-fg-muted">{record.retentionDecision}</p>

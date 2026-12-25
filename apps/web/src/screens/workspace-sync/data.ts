@@ -137,6 +137,12 @@ export function workspaceSyncStatusLabel(value: string): string {
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
 }
 
+/** What a person has to decide about a recovery. The code of Core itself never reaches the screen. */
+export const recoveryDecisionText = (code: string): string =>
+  code === 'inspect_recovery'
+    ? 'Some files of a worker may not be here yet. Choose what happens with them.'
+    : 'This needs a decision from you.';
+
 /**
  * Reads every Workspace Sync collection, then authoritative pending-review and
  * apply-result rows, without copying host paths, runtime handles, or secrets.
