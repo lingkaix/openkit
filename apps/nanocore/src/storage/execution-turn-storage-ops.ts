@@ -332,6 +332,10 @@ function refuseExecution(
   throw new StorageOperationRefusalError(code, { owner: 'Execution', check, stage });
 }
 
+function isExecutionRecoveryRequiredError(error: unknown): error is StorageOperationRefusalError {
+  return error instanceof StorageOperationRefusalError && error.code === 'recovery_required';
+}
+
 function authorizeCoreOnly(
   _ctx: unknown,
   input: { readonly caller: StorageCaller }
@@ -764,11 +768,12 @@ function readParticipantCloseDeadlineInTx(
      WHERE owner_module = 'Execution'
        AND object_name = 'SandboxParticipant'
        AND edge_id = 'J1'
-       AND (original_key LIKE ? OR original_key = ?)
+       AND (original_key LIKE ? OR original_key = ? OR original_key = ?)
      ORDER BY committed_at DESC
      LIMIT 1`,
     `sp-j1:${sandboxRuntimeId}:${participantId}:%`,
-    `sp-j1-stop:${sandboxRuntimeId}:${participantId}`
+    `sp-j1-stop:${sandboxRuntimeId}:${participantId}`,
+    `sp-j1-lost:${sandboxRuntimeId}:${participantId}`
   );
   if (!row) return null;
   const decoded = parseParticipantCloseIntent(row.intentJson);
@@ -4417,8 +4422,19 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       if (input.kind === 'mark-lost') {
         if (sandbox.lifecycleState === 'stopped' || sandbox.lifecycleState === 'lost') return;
         const participants = readOpenParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId);
+        const lostCloseDeadline = sandbox.stopDeadlineAt ?? ctx.now;
+        const closeRef = `lost:${input.sandboxRuntimeId}`;
         for (const participant of participants) {
           if (participant.state !== 'claimed') continue;
+          const closeIntent: ParticipantCloseIntentV1 = {
+            schemaVersion: 1,
+            workspaceId: participant.workspaceId,
+            dbGeneration: participant.dbGeneration,
+            sandboxIncarnation: input.sandboxRuntimeId,
+            participantId: participant.participantId,
+            closeRef,
+            closeDeadlineAt: lostCloseDeadline,
+          };
           runLifecycleTransition(ctx.tx, {
             object: 'SandboxParticipant',
             ownerModule: 'Execution',
@@ -4430,8 +4446,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
               kind: 'participant-close',
               sandboxIncarnation: input.sandboxRuntimeId,
               participantId: participant.participantId,
-              closeRef: `lost:${input.sandboxRuntimeId}`,
+              closeRef,
             },
+            intent: () => closeIntent,
             committedAt: ctx.now,
             decide: () => ({
               authorized: true,
@@ -5139,9 +5156,11 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           );
           tokenFence = readSandboxTokenFenceInTx(ownerTx, row.sandboxRuntimeId);
         } catch (error) {
+          if (!isExecutionRecoveryRequiredError(error)) {
+            throw error;
+          }
           recoveryRequired = true;
-          recoveryReason =
-            error instanceof Error ? error.message : 'Sandbox drain or fence record is damaged.';
+          recoveryReason = error.message;
           drainIntent = null;
           tokenFence = null;
         }
@@ -5170,11 +5189,11 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
               validateParticipantDisposeIntentInTx(ownerTx, row.sandboxRuntimeId, p.participantId);
             }
           } catch (error) {
+            if (!isExecutionRecoveryRequiredError(error)) {
+              throw error;
+            }
             recoveryRequired = true;
-            recoveryReason ??=
-              error instanceof Error
-                ? error.message
-                : 'Sandbox participant close or dispose record is damaged.';
+            recoveryReason ??= error.message;
           }
           return {
             participantId: p.participantId,
@@ -5345,7 +5364,10 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           drainIntent,
           openParticipants,
         };
-      } catch {
+      } catch (error) {
+        if (!isExecutionRecoveryRequiredError(error)) {
+          throw error;
+        }
         return {
           fenced: true,
           recoveryRequired: true,

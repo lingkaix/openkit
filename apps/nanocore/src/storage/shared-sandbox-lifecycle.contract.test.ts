@@ -1814,6 +1814,56 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
       stopProof: { kind: 'never-admitted' },
     });
     expect(stoppedDmg.lifecycleState).toBe('stopped');
+
+    // mark-lost writes schemaVersion 1 on sp-j1-lost: and decodes cleanly without recoveryRequired (28e5fe96 R2).
+    const lostRes = await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'mark-lost',
+      sandboxRuntimeId: sbxHealthy.sandboxRuntimeId,
+      reason: 'host-loss',
+    });
+    expect(lostRes.lifecycleState).toBe('lost');
+    const [lostListed] = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).filter(
+      (row) => row.sandboxRuntimeId === sbxHealthy.sandboxRuntimeId
+    );
+    expect(lostListed).toMatchObject({
+      lifecycleState: 'lost',
+      recoveryRequired: false,
+    });
+    expect(lostListed?.participants.every((p) => p.closeDeadlineAt !== null)).toBe(true);
+    await shutdownAllCoreStorageClients();
+    const nhCheckLost = new Database(nhPath, { readonly: true });
+    try {
+      const lostIntentRows = nhCheckLost
+        .prepare(
+          `SELECT original_key AS originalKey, intent_json AS intentJson
+           FROM lifecycle_original_commits
+           WHERE original_key LIKE ?
+           ORDER BY original_key ASC`
+        )
+        .all(`sp-j1-lost:${sbxHealthy.sandboxRuntimeId}:%`) as Array<{
+        originalKey: string;
+        intentJson: string;
+      }>;
+      expect(lostIntentRows).toHaveLength(2);
+      for (const row of lostIntentRows) {
+        const parsed = parseParticipantCloseIntent(row.intentJson);
+        expect(parsed.kind).toBe('v1');
+      }
+    } finally {
+      nhCheckLost.close();
+    }
+
+    // Non-recovery_required storage errors (not a damaged record) propagate instead of reporting recoveryRequired (28e5fe96 R2).
+    const nhBreakRead = new Database(nhPath);
+    try {
+      nhBreakRead.exec(`DROP TABLE lifecycle_original_commits`);
+    } finally {
+      nhBreakRead.close();
+    }
+    await expect(listOpenExecutionSandboxesOffMain(fixture.dataRoot)).rejects.toThrow();
+    await expect(
+      readSandboxTokenFenceOffMain(fixture.dataRoot, sbxHealthy.sandboxRuntimeId)
+    ).rejects.toThrow();
   });
 
   it('refuses a neighbour on a pre-S8 legacy Sandbox (exposure_version = 1) and enforces in-tx readsCore credential parity on join-participant (F1b #5, 6fea #3)', async () => {
