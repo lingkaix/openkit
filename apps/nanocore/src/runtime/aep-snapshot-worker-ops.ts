@@ -152,6 +152,16 @@ function validateSnapshotRecord(
   }) as AgentEnvironmentPackageSnapshotReadRecord;
 }
 
+/** The Thread that a stored record names, or null when its text does not name one Thread. */
+function threadOfStoredRecord(raw: string): string | null {
+  try {
+    const { threadId, snapshot } = JSON.parse(raw);
+    return typeof threadId === 'string' && snapshot.scope.threadId === threadId ? threadId : null;
+  } catch {
+    return null;
+  }
+}
+
 async function readSnapshotFile(
   workspaceId: string,
   path: string,
@@ -317,9 +327,18 @@ export async function findAgentEnvironmentPackageSnapshotInWorker(
   return readSnapshotFile(scope.workspaceId, path, launchId, snapshotId, signal);
 }
 
-/** Lists redacted AEP snapshots inside the shared off-Main file worker in stable order. */
+/**
+ * Lists redacted AEP snapshots inside the shared off-Main file worker in stable order.
+ *
+ * `threadIds` limits the list to the records of these Threads. A record outside them, or one that
+ * names no Thread, is left out before it is checked, so it cannot fail the list.
+ */
 export async function listExportableAgentEnvironmentPackageSnapshotsInWorker(
-  scope: { readonly workspaceId: string; readonly databasePath: string },
+  scope: {
+    readonly workspaceId: string;
+    readonly databasePath: string;
+    readonly threadIds?: readonly string[] | undefined;
+  },
   signal?: AbortSignal
 ): Promise<AgentEnvironmentPackageSnapshotReadRecord[]> {
   const root = launchesRootAtDatabasePath(scope.databasePath);
@@ -328,10 +347,12 @@ export async function listExportableAgentEnvironmentPackageSnapshotsInWorker(
   if (!rootEntry.isDirectory()) {
     throw new Error('Agent environment package session root must be a directory.');
   }
+  const threads = scope.threadIds && new Set(scope.threadIds);
   const records: AgentEnvironmentPackageSnapshotReadRecord[] = [];
   for (const sessionEntry of await readdir(root, { withFileTypes: true })) {
     signal?.throwIfAborted();
     if (sessionEntry.isSymbolicLink()) {
+      if (threads) continue;
       throw new Error(`Agent environment package session path is symbolic: ${sessionEntry.name}`);
     }
     if (!sessionEntry.isDirectory()) continue;
@@ -339,6 +360,7 @@ export async function listExportableAgentEnvironmentPackageSnapshotsInWorker(
     const snapshotsEntry = await lstatOrNull(snapshotsRoot);
     if (!snapshotsEntry) continue;
     if (!snapshotsEntry.isDirectory()) {
+      if (threads) continue;
       throw new Error(
         `Agent environment package snapshot root must be a directory: ${sessionEntry.name}`
       );
@@ -346,20 +368,22 @@ export async function listExportableAgentEnvironmentPackageSnapshotsInWorker(
     for (const snapshotEntry of await readdir(snapshotsRoot, { withFileTypes: true })) {
       signal?.throwIfAborted();
       if (snapshotEntry.isSymbolicLink()) {
+        if (threads) continue;
         throw new Error(
           `Agent environment package snapshot path is symbolic: ${snapshotEntry.name}`
         );
       }
       if (!snapshotEntry.isFile() || !snapshotEntry.name.endsWith('.json')) continue;
+      const path = join(snapshotsRoot, snapshotEntry.name);
+      if (threads) {
+        const raw = await readCanonicalTextFileAsync(path, signal).catch(() => '');
+        signal?.throwIfAborted();
+        const threadId = threadOfStoredRecord(raw);
+        if (!threadId || !threads.has(threadId)) continue;
+      }
       const snapshotId = snapshotEntry.name.slice(0, -'.json'.length);
       records.push(
-        await readSnapshotFile(
-          scope.workspaceId,
-          join(snapshotsRoot, snapshotEntry.name),
-          sessionEntry.name,
-          snapshotId,
-          signal
-        )
+        await readSnapshotFile(scope.workspaceId, path, sessionEntry.name, snapshotId, signal)
       );
     }
   }
@@ -380,7 +404,11 @@ export async function listExportableAgentEnvironmentPackageSnapshotsInWorker(
 
 /** Reads a single redacted AEP snapshot by snapshotId inside the shared off-Main file worker. */
 export async function readAgentEnvironmentPackageSnapshotByIdInWorker(
-  scope: { readonly workspaceId: string; readonly databasePath: string },
+  scope: {
+    readonly workspaceId: string;
+    readonly databasePath: string;
+    readonly threadIds?: readonly string[] | undefined;
+  },
   snapshotId: string,
   signal?: AbortSignal
 ): Promise<AgentEnvironmentPackageSnapshotReadRecord | null> {

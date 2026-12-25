@@ -89,9 +89,13 @@ export async function findAgentEnvironmentPackageSnapshotOffMain(
   }
 }
 
-/** Lists redacted AEP snapshots off-Main inside the shared file worker in stable order. */
+/** Lists redacted AEP snapshots off-Main inside the shared file worker in stable order, of the given Threads or of all. */
 export async function listExportableAgentEnvironmentPackageSnapshotsOffMain(
-  scope: { readonly workspaceId: string; readonly databasePath: string },
+  scope: {
+    readonly workspaceId: string;
+    readonly databasePath: string;
+    readonly threadIds?: readonly string[] | undefined;
+  },
   signal?: AbortSignal
 ): Promise<AgentEnvironmentPackageSnapshotReadRecord[]> {
   try {
@@ -99,6 +103,7 @@ export async function listExportableAgentEnvironmentPackageSnapshotsOffMain(
       {
         workspaceId: scope.workspaceId,
         databasePath: scope.databasePath,
+        threadIds: scope.threadIds,
       },
       signal
     );
@@ -108,9 +113,13 @@ export async function listExportableAgentEnvironmentPackageSnapshotsOffMain(
   }
 }
 
-/** Reads a single redacted AEP snapshot by id off-Main inside the shared file worker. */
+/** Reads a single redacted AEP snapshot by id off-Main inside the shared file worker, of the given Threads or of all. */
 export async function readAgentEnvironmentPackageSnapshotByIdOffMain(
-  scope: { readonly workspaceId: string; readonly databasePath: string },
+  scope: {
+    readonly workspaceId: string;
+    readonly databasePath: string;
+    readonly threadIds?: readonly string[] | undefined;
+  },
   snapshotId: string,
   signal?: AbortSignal
 ): Promise<AgentEnvironmentPackageSnapshotReadRecord | null> {
@@ -119,6 +128,7 @@ export async function readAgentEnvironmentPackageSnapshotByIdOffMain(
       {
         workspaceId: scope.workspaceId,
         databasePath: scope.databasePath,
+        threadIds: scope.threadIds,
         snapshotId,
       },
       signal

@@ -533,12 +533,14 @@ export type FileWorkerRequest =
       readonly kind: 'list-aep-snapshots';
       readonly workspaceId: string;
       readonly databasePath: string;
+      readonly threadIds?: readonly string[] | undefined;
     }
   | {
       readonly id: number;
       readonly kind: 'read-aep-snapshot-by-id';
       readonly workspaceId: string;
       readonly databasePath: string;
+      readonly threadIds?: readonly string[] | undefined;
       readonly snapshotId: string;
     }
   | {

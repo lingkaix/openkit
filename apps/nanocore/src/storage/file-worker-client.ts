@@ -1338,6 +1338,7 @@ export function fileWorkerListAepSnapshots(
   input: {
     readonly workspaceId: string;
     readonly databasePath: string;
+    readonly threadIds?: readonly string[] | undefined;
   },
   signal?: AbortSignal
 ): Promise<SerializedAepSnapshotRecord[]> {
@@ -1351,6 +1352,7 @@ export function fileWorkerReadAepSnapshotById(
   input: {
     readonly workspaceId: string;
     readonly databasePath: string;
+    readonly threadIds?: readonly string[] | undefined;
     readonly snapshotId: string;
   },
   signal?: AbortSignal

@@ -1747,6 +1747,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         const records = await listExportableAgentEnvironmentPackageSnapshotsInWorker({
           workspaceId: request.workspaceId,
           databasePath: request.databasePath,
+          threadIds: request.threadIds,
         });
         return records.map(serializeAepSnapshotRecord);
       } catch (error) {
@@ -1760,7 +1761,11 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     case 'read-aep-snapshot-by-id': {
       try {
         const record = await readAgentEnvironmentPackageSnapshotByIdInWorker(
-          { workspaceId: request.workspaceId, databasePath: request.databasePath },
+          {
+            workspaceId: request.workspaceId,
+            databasePath: request.databasePath,
+            threadIds: request.threadIds,
+          },
           request.snapshotId
         );
         return record ? serializeAepSnapshotRecord(record) : null;

@@ -87,8 +87,10 @@ describe('the work of a Worker in a private Thread of a shared Workspace', () =>
     expect((await endOfTask(core, host, work, owner)).status).toBe('completed');
     const { items } = ok(await core.call('artifact.list', { workspaceId }, owner.session));
     const { id: artifactId } = items.find(({ title }: { title: string }) => title === TITLE);
+    const { launchId, packageSnapshotId } = host.turns[0]!.lineage;
+    const names = [work.threadId, work.turnId, `${launchId}`, `${packageSnapshotId}`];
 
-    /** Every read of one person that shows the file or the answer. */
+    /** Every read of one person that shows the file, the answer, or a name of the work. */
     const seenBy = async ({ session }: Person): Promise<string[]> => {
       const fixed = {
         ...work,
@@ -99,6 +101,7 @@ describe('the work of a Worker in a private Thread of a shared Workspace', () =>
         query: 'Private',
         limit: 10,
         view: 'items',
+        snapshotId: `${packageSnapshotId}`,
       };
       const replies = new Map<string, Reply>();
       for (const operation of PUBLISHED_OPERATIONS)
@@ -110,7 +113,9 @@ describe('the work of a Worker in a private Thread of a shared Workspace', () =>
       const file = { workspaceId, artifactId, artifactVersion: 1 };
       replies.set('artifact.download', await downloadFile(core, file, session));
       return [...replies]
-        .filter(([, { raw }]) => [TITLE, BYTES, ANSWER].some((text) => raw.includes(text)))
+        .filter(([, { raw }]) =>
+          [TITLE, BYTES, ANSWER, ...names].some((text) => raw.includes(text))
+        )
         .map(([operation]) => operation);
     };
     for (const crash of [false, true]) {
@@ -124,6 +129,8 @@ describe('the work of a Worker in a private Thread of a shared Workspace', () =>
           'artifact.read',
           'artifact.download',
           'thread.items',
+          'environment.snapshot-list',
+          'environment.snapshot-read',
         ])
       );
       expect(await seenBy(member)).toEqual([]);

@@ -2,12 +2,14 @@ import type { ENVIRONMENT_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas
 import { z } from 'zod';
 import type { FamilyImplementations } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   AgentEnvironmentSnapshotReadError,
   listExportableAgentEnvironmentPackageSnapshotsOffMain,
   readAgentEnvironmentPackageSnapshotByIdOffMain,
 } from './aep-snapshot-store.js';
+import { listThreads, workspaceHistory } from './work-history.js';
 
 /** Reads the existing redacted AEP snapshot ledger off-Main through the shared file worker. */
 export function createEnvironmentOperationImplementations(dependencies: {
@@ -15,34 +17,40 @@ export function createEnvironmentOperationImplementations(dependencies: {
 }) {
   const { dataRoot } = dependencies;
 
-  async function list(workspaceId: string, signal?: AbortSignal) {
+  /** The records of a Workspace that belong to the Threads of one caller. */
+  async function recordsOf(workspaceId: string, caller: StorageCaller, signal?: AbortSignal) {
     const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
-    return listExportableAgentEnvironmentPackageSnapshotsOffMain(
-      { workspaceId, databasePath: target.dbPath },
-      signal
-    );
-  }
-
-  async function readOne(workspaceId: string, snapshotId: string, signal?: AbortSignal) {
-    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
-    return readAgentEnvironmentPackageSnapshotByIdOffMain(
-      { workspaceId, databasePath: target.dbPath },
-      snapshotId,
-      signal
-    );
+    const threads = await listThreads({
+      ...workspaceHistory(dataRoot, workspaceId, caller),
+      signal,
+    });
+    return {
+      workspaceId,
+      databasePath: target.dbPath,
+      threadIds: threads.map(({ id }) => id),
+    };
   }
 
   return {
     'environment.snapshot-list': async (input, context) => {
       try {
-        return { items: await list(input.workspaceId, context.signal) };
+        const scope = await recordsOf(input.workspaceId, context.caller, context.signal);
+        const items = await listExportableAgentEnvironmentPackageSnapshotsOffMain(
+          scope,
+          context.signal
+        );
+        return { items };
       } catch (error) {
         snapshotFailure(error);
       }
     },
     'environment.snapshot-read': async (input, context) => {
       try {
-        const record = await readOne(input.workspaceId, input.snapshotId, context.signal);
+        const record = await readAgentEnvironmentPackageSnapshotByIdOffMain(
+          await recordsOf(input.workspaceId, context.caller, context.signal),
+          input.snapshotId,
+          context.signal
+        );
         if (!record || record.workspaceId !== input.workspaceId) {
           throw new OperationError('workspace_access_denied', 'Workspace access denied.', 403);
         }
