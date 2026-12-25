@@ -1661,8 +1661,6 @@ it('serves grok-4.7 (real catalog output = context) through Worker inference and
       owner: { scope: 'workspace', dataRoot: fixture.dataRoot, workspaceId },
       threadId: thread.id,
       turnId: turn.id,
-      coverage: { scope: 'server', value: 'off' },
-      captureOwner: { kind: 'workspace', workspaceId },
     },
     logicalModel: resolvedCore!,
     resolveLogicalModelSupply: (id) =>
