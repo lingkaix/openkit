@@ -17,7 +17,6 @@ import {
   LightAppSchemaInputSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { admitLightAppDefinition } from '../generative-kernel/schema.js';
 import {
   CatalogConflictError,
   CatalogInputError,
@@ -25,7 +24,8 @@ import {
   loadWorkspaceResourceCatalog,
   readWorkspaceResourceCatalog,
   validateLightAppDefinitionCatalog,
-} from './resource-catalog.js';
+} from '../catalog/resource-catalog.js';
+import { admitLightAppDefinition } from './schema.js';
 
 /** One exact definition and its immutable lineage, without business data or execution authority. */
 export interface LightAppDefinitionExport {

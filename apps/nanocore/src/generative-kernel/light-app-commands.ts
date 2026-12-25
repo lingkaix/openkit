@@ -1,11 +1,11 @@
 import type { LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import { appSender } from '../generative-kernel/commands.js';
 import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StorageWriteOperationToken } from '../storage/core-write-operation-table.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { appSender } from './commands.js';
 import type { SupplyWrite } from './light-app-operations.js';
 import { definitionOperations } from './light-app-operations.js';
 

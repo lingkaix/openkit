@@ -1,8 +1,8 @@
 import type { ActionCalls } from '../action-calls.js';
 import { createActionOperations } from '../action-operations.js';
 import { isWorkspaceOperationAuthorized } from '../auth/operation-authorizer.js';
-import { createDefinitionOperations } from '../catalog/light-app-commands.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
+import { createDefinitionOperations } from '../generative-kernel/light-app-commands.js';
 import { createPresentationOperations } from '../generative-ui/commands.js';
 import { actionConditions } from '../policy/action-conditions.js';
 import type { CoreModule, CoreServices } from './core-module.js';

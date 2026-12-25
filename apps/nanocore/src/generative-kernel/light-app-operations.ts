@@ -11,6 +11,15 @@ import { AccessTokenIdSchema, RequestIdSchema, WorkspaceIdSchema } from '@openki
 import { LightAppSchemaInputSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { publishWorkspaceResourceCatalog } from '../catalog/resource-catalog.js';
+import {
+  defineOwnerStorageOperations,
+  StorageOperationRefusalError,
+  type StorageReadContext,
+  type StorageReadTx,
+  type StorageWriteContext,
+} from '../storage/core-write-operation-table.js';
+import { authorizeServerCaller } from '../storage/storage-caller.js';
 import {
   authorize,
   executionIdentity,
@@ -20,16 +29,8 @@ import {
   type Sender,
   type Write,
   workspaceSubject,
-} from '../generative-kernel/app-operations.js';
-import { catalogCall } from '../generative-kernel/definition.js';
-import {
-  defineOwnerStorageOperations,
-  StorageOperationRefusalError,
-  type StorageReadContext,
-  type StorageReadTx,
-  type StorageWriteContext,
-} from '../storage/core-write-operation-table.js';
-import { authorizeServerCaller } from '../storage/storage-caller.js';
+} from './app-operations.js';
+import { catalogCall } from './definition.js';
 import {
   DefinitionExportSchema,
   exportWorkspaceLightAppDefinition,
@@ -40,7 +41,6 @@ import {
   prepareDefinitionPin,
   readWorkspaceLightAppDefinition,
 } from './light-app-catalog.js';
-import { publishWorkspaceResourceCatalog } from './resource-catalog.js';
 
 const workspace = { workspaceId: WorkspaceIdSchema };
 const entry = { ...workspace, entryId: ResourceCatalogIdSchema };

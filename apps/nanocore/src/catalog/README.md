@@ -34,7 +34,7 @@ After a change of an MCP entry Core loads it for the running server. The answer 
 
 ## Light Apps
 
-`light-app-catalog.ts`, `light-app-commands.ts` and `light-app-operations.ts` keep the definitions of Light Apps. A default or a pin counts for the next app that somebody creates or updates; it never changes the data of an existing app. When a write fails after the file, Core looks at the revision once: when it changed or cannot be read, the result is unknown.
+Light App definitions live with their owner in `../generative-kernel/` (`light-app-catalog.ts`, `light-app-commands.ts` and `light-app-operations.ts`) and read and publish Workspace catalog entries through `resource-catalog.ts`. A default or a pin counts for the next app that somebody creates or updates; it never changes the data of an existing app. When a write fails after the file, Core looks at the revision once: when it changed or cannot be read, the result is unknown.
 
 ## Copies
 

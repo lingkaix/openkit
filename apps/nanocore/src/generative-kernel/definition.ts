@@ -5,7 +5,6 @@ import {
   type LightAppDefinitionSource,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { resolveWorkspaceLightAppDefinition } from '../catalog/light-app-catalog.js';
 import {
   CatalogConflictError,
   CatalogInputError,
@@ -13,6 +12,7 @@ import {
   CatalogNotFoundError,
 } from '../catalog/resource-catalog.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
+import { resolveWorkspaceLightAppDefinition } from './light-app-catalog.js';
 import { assertSafeSchemaEvolution } from './schema.js';
 
 export const selection = {
