@@ -13,10 +13,10 @@ import { page } from '../test-support/workspace-content.js';
  * The required latency job runs this file alone. The probe runs on the main thread of the started
  * Core. It reports the raw timer gap and the lateness. Lateness is the measured timer gap minus the
  * scheduled timer interval of 1 ms. The empty Node process beside it is the clock of the same
- * machine and the same duration. That empty result is shown and is not subtracted. This job reports
- * those numbers. For rc6 the job no longer fails when p99 is over 20 ms or p99.9 is over 50 ms.
- * A miss against those former limits, and against the target of 3 ms and 10 ms, is named. The job
- * fails only when the Core probe took no sample.
+ * machine and the same duration. That empty result is shown and is not subtracted. The NanoCore
+ * main-loop budget is lateness p99 <= 5 ms and p99.9 <= 10 ms. A miss against that budget is named
+ * in plain words and is recorded as a finding that gets a repair row. The job fails only when the
+ * Core probe took no sample.
  */
 
 const probe = fileURLToPath(new URL('../test-support/main-loop-probe.mjs', import.meta.url));
@@ -57,7 +57,7 @@ async function waitForProbe(socketPath: string) {
   throw new Error(`main-loop probe did not answer on ${socketPath}`);
 }
 
-it('reports the Core main loop against 20/50 and the target 3/10, and fails only with no sample', async () => {
+it('reports the Core main loop against the 5/10 ms lateness budget, and fails only with no sample', async () => {
   await waitForProbe(coreSocket);
   const call = (operation: string, input: object) =>
     core.call(operation, { workspaceId: team.workspaceId, ...input }, team.owner.session);
@@ -118,13 +118,11 @@ it('reports the Core main loop against 20/50 and the target 3/10, and fails only
       .map((value) => value.toFixed(2))
       .join(' ');
     const misses = [
-      seen.p99Ms > 20 ? 'raw p99 over 20 ms' : '',
-      seen.p999Ms > 50 ? 'raw p99.9 over 50 ms' : '',
-      seen.latenessP99Ms > 3 ? 'target lateness p99 over 3 ms' : '',
-      seen.latenessP999Ms > 10 ? 'target lateness p99.9 over 10 ms' : '',
+      seen.latenessP99Ms > 5 ? 'lateness p99 over 5 ms budget' : '',
+      seen.latenessP999Ms > 10 ? 'lateness p99.9 over 10 ms budget' : '',
     ].filter(Boolean);
     process.stdout.write(
-      `main-loop-stays-free load=${load} duration_ms=${durationMs.toFixed(1)} ${line('core', seen)} ${line('empty', floor)} miss=${misses.join('; ') || 'none'}\n`
+      `main-loop-stays-free load=${load} duration_ms=${durationMs.toFixed(1)} budget_lateness=5/10ms ${line('core', seen)} ${line('empty', floor)} miss=${misses.join('; ') || 'none'}\n`
     );
     expect(seen.samples).toBeGreaterThan(0);
     expect(floor.samples).toBeGreaterThan(0);

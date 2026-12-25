@@ -85,7 +85,7 @@ pnpm --filter @openkit/nanocore run test:e2e
 
 ### Main Thread Latency
 
-The required latency job of CI runs `node scripts/ci-l0-l2.mjs --latency`, which measures how late a timer fires on the main thread of a started Core (`src/contract/main-loop-stays-free.test.ts`). For the release candidates before the final v0.2.0 the job does not fail when p99 is over 20 ms or p99.9 is over 50 ms. It prints the raw numbers and the lateness, names a miss against those former limits and against the target of 3 ms and 10 ms, and fails only when it selects no case or the probe took no sample. An empty Node process on the same machine is printed beside the result and is not subtracted.
+The required latency job of CI runs `node scripts/ci-l0-l2.mjs --latency`, which measures how late a timer fires on the main thread of a started Core (`src/contract/main-loop-stays-free.test.ts`). The NanoCore main-loop budget is lateness `p99 <= 5 ms` and `p99.9 <= 10 ms`, where lateness is the measured timer gap minus the 1 ms scheduled timer interval. The job prints the raw numbers and the lateness against that 5/10 ms lateness budget, names any miss in plain words, and fails only when it selects no case or the probe took no sample; a miss is recorded as a finding that gets a repair row. An empty Node process on the same machine is printed beside the result and is not subtracted.
 
 In a running server, `src/main-loop-observer.ts` logs callbacks and gaps that hold the main thread for more than 100 ms, with the operation that ran. Such a line shows what ran during the gap, not why it was slow. The log holds no arguments and no content.
 

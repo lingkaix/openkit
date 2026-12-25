@@ -539,7 +539,7 @@ test('CI workflow wires non-blocking quality trend steps and preserves latency f
 
     // Passing latency test captures the Core line cleanly for readLatencyLog.
     const sampleLine =
-      'main-loop-stays-free load=0.10 0.10 0.10 duration_ms=1300.0 core samples=1283 raw_p99=4.624ms raw_p99.9=8.774ms raw_max=12.943ms lateness_p99=3.624ms lateness_p99.9=7.774ms lateness_max=11.943ms over1ms=12 causes=none empty samples=1283 raw_p99=1.071ms raw_p99.9=1.078ms raw_max=1.150ms lateness_p99=0.071ms lateness_p99.9=0.078ms lateness_max=0.150ms over1ms=0 causes=none miss=none';
+      'main-loop-stays-free load=0.10 0.10 0.10 duration_ms=1300.0 budget_lateness=5/10ms core samples=1283 raw_p99=4.624ms raw_p99.9=8.774ms raw_max=12.943ms lateness_p99=3.624ms lateness_p99.9=7.774ms lateness_max=11.943ms over1ms=12 causes=none empty samples=1283 raw_p99=1.071ms raw_p99.9=1.078ms raw_max=1.150ms lateness_p99=0.071ms lateness_p99.9=0.078ms lateness_max=0.150ms over1ms=0 causes=none miss=none';
     const passed = spawnSync(
       'bash',
       ['--noprofile', '--norc', '-eo', 'pipefail', '-c', measure.run],

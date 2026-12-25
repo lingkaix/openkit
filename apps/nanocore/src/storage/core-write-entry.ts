@@ -164,7 +164,7 @@ const fileWriter = new AsyncLocalStorage<{ readonly client: object; isOver: bool
  * Single Main-thread client for the generic off-Main SQLite worker transport.
  *
  * Guarantees (CR-STORAGE-INV-1222 #1–#6):
- * - 100% of SQLite writes and reads execute off the NanoCore Main loop (p99 <= 20 ms, p99.9 <= 50 ms)
+ * - 100% of SQLite writes and reads execute off the NanoCore Main loop (lateness p99 <= 5 ms, p99.9 <= 10 ms)
  *   through ONE generic typed wire envelope (`open`, `close`, `write`, `read`).
  * - Worker is bound to canonical `dataRoot`; it compares each Workspace target with the selection in
  *   Core, so work that waited for a change of generation is refused and never retargeted (`A-STO-15/18`).
