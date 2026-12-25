@@ -19,6 +19,9 @@ import { RECURRING_DEADLINE_MS } from './storage/recurring-records.js';
 import type { StorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 
+/** Entries on one page of the history, when the caller names no number. */
+const HISTORY_PAGE = 50;
+
 /** Off-Main dependencies for Automation JSON operations. */
 export interface AutomationOperationDependencies {
   readonly automationStore?: AutomationStore | undefined;
@@ -71,7 +74,7 @@ export function createAutomationOperationImplementations(
       try {
         history = await store.listHistory(
           input.automationId,
-          input.limit,
+          input.limit ?? HISTORY_PAGE,
           input.before,
           context.resolvedLineage!.workspaceId,
           caller
@@ -194,6 +197,8 @@ export function createAutomationOperationImplementations(
       try {
         await requireAdmittedSchedule(input.automationId, context);
         const workspaceId = context.resolvedLineage!.workspaceId;
+        // Says first whether this person may know the schedule, before any answer about the new Thread.
+        await store.getAutomation(input.automationId, workspaceId, caller);
         if (input.threadId) await requireThread(workspaceId, input.threadId, caller);
         const { automationId, ...mutation } = input;
         return await store.updateAutomation(

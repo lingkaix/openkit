@@ -1,7 +1,13 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/protocol';
+import { AutomationHistoryResponseSchema } from '@openkit/app-api-schemas';
+import {
+  allocateEntityId,
+  deriveEntityId,
+  type PolicyDocumentV1,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -20,12 +26,15 @@ import {
 } from '../lib/automation-store.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
+import { compileServerPolicy } from '../policy/admitted-document.js';
 import {
+  mayPersonRunOccurrence,
   publishAutomationOccurrence,
   runAutomationScanOnce,
   submitExternalPollEvent,
 } from '../runtime/automation-admission.js';
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
+import type { ThreadAccessOwner } from '../runtime/thread-access.js';
 import { getThread, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import {
   cancelTurn,
@@ -42,7 +51,7 @@ import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-writ
 import type { CoreDb } from './db.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
-import { decideOccurrenceAdmission } from './recurring-records.js';
+import { decideOccurrenceAdmission, type RecurringOccurrence } from './recurring-records.js';
 import {
   cancelSchedulerAdmissionOffMain,
   denySchedulerAdmissionOffMain,
@@ -543,6 +552,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       { automationId: created.id, limit: 20 },
       {
         kind: 'internal',
+        caller: memberAuth.caller,
         resolvedLineage: { workspaceId, ownerUserId: userId },
       } as unknown as Parameters<(typeof operations)['automation.history']>[1]
     );
@@ -2782,5 +2792,269 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     await expect(getTurnMetadata(historyScope, occInputId.turnId)).rejects.toThrow(
       StoreRecordNotFoundError
     );
+  });
+
+  it('shows a schedule and its runs by the Thread that each belongs to, on every page of the history', async () => {
+    // A-POL-54
+    const fixture = createAutomationFixture();
+    const { workspaceId, threadId, coreDb, wsPath } = fixture;
+    const { memberCaller: author, secondMemberCaller: other, memberAuth } = fixture;
+    const administrator = { ...other, isDeploymentAdministrator: true };
+    await seedWorkspaceThread(fixture);
+    const store = new AutomationStore(coreDb, () => '2026-12-22T01:00:00.000Z');
+    const terms = { workspaceId, name: 'Knot', intervalSeconds: 300, prompt: 'Look.' };
+    const gone = allocateEntityId('th');
+    const shared = await store.createAutomation(memberAuth, { ...terms, threadId: gone });
+    const lost = await store.createAutomation(memberAuth, { ...terms, threadId: gone });
+    const runFrom = async (expectedRevision: number, hour: string, change: object = {}) => {
+      await store.updateAutomation(memberAuth, workspaceId, shared.id, {
+        ...change,
+        expectedRevision,
+        status: 'active',
+        scheduledAt: `2026-12-22T${hour}:00:00.000Z`,
+      });
+      for (const minute of ['00', '05', '10', '59'])
+        await store.collectScanCandidates(`2026-12-22T${hour}:${minute}:00.000Z`);
+    };
+    await runFrom(1, '01');
+    const old = await store.listHistory(shared.id, 128, undefined, workspaceId, author);
+    await runFrom(2, '03', { threadId });
+
+    const ids = async (caller: UserStorageCaller) =>
+      (await store.listAuthorizedAutomations([workspaceId], caller)).map(({ id }) => id);
+    const both = [shared.id, lost.id].sort();
+    const everybody = [author, administrator, other];
+    expect(await Promise.all(everybody.map(ids))).toEqual([both, both, [shared.id]]);
+
+    /** All entries that one person reaches, page by page. */
+    const reached = async (caller: UserStorageCaller, limit: number) => {
+      const found: string[] = [];
+      let before: string | undefined;
+      do {
+        const page = await store.listHistory(shared.id, limit, before, workspaceId, caller);
+        expect(page.items.length).toBeGreaterThan(0);
+        found.push(...page.items.map(({ record }) => record.id));
+        before = page.nextBefore ?? undefined;
+      } while (before);
+      return found;
+    };
+    const all = await reached(author, 128);
+    const open = all.slice(0, -old.items.length);
+    expect(all.slice(-old.items.length)).toEqual(old.items.map(({ record }) => record.id));
+    expect(old.items.map(({ kind }) => kind)).toContain('expired-range');
+    expect(open.length).toBeGreaterThan(3);
+
+    // Two runs of one instant stay on one page, which is then longer than the limit.
+    await shutdownAllCoreStorageClients();
+    const ws = new Database(wsPath);
+    ws.prepare(
+      `UPDATE recurring_occurrences SET scheduled_at =
+         (SELECT scheduled_at FROM recurring_occurrences WHERE id = ?) WHERE id = ?`
+    ).run(open[0], open[1]);
+    ws.prepare(`UPDATE recurring_schedules SET record_json = '{' WHERE id = ?`).run(lost.id);
+    ws.close();
+    const operations = createAutomationOperationImplementations({ automationStore: store, coreDb });
+    const page = await operations['automation.history']({ automationId: shared.id, limit: 1 }, {
+      caller: other,
+      resolvedLineage: { workspaceId, ownerUserId: author.userId },
+    } as unknown as Parameters<(typeof operations)['automation.history']>[1]);
+    expect(AutomationHistoryResponseSchema.parse(page).items).toHaveLength(2);
+    for (const limit of [1, 2, 128]) {
+      expect((await reached(author, limit)).sort()).toEqual([...all].sort());
+      expect((await reached(other, limit)).sort()).toEqual([...open].sort());
+    }
+    // A damaged record that a person may not read changes nothing for that person.
+    expect(await ids(other)).toEqual([shared.id]);
+    await expect(ids(author)).rejects.toThrow();
+    await expect(store.getAutomation(lost.id, workspaceId, other)).rejects.toMatchObject({
+      code: 'workspace_access_denied',
+    });
+  });
+
+  it('leaves the end of a schedule without its Thread to its author and to an administrator', async () => {
+    // A-POL-54
+    const fixture = createAutomationFixture();
+    const { workspaceId, threadId, coreDb, memberAuth, secondMemberCaller, secondMemberAuth } =
+      fixture;
+    const store = new AutomationStore(coreDb, () => '2026-12-22T01:00:00.000Z');
+    const administrator = { caller: { ...secondMemberCaller, isDeploymentAdministrator: true } };
+    const terms = { workspaceId, threadId, name: 'Knot', intervalSeconds: 300, prompt: 'Look.' };
+    const pause = { expectedRevision: 1, status: 'paused' as const };
+    const denied = { code: 'workspace_access_denied' };
+    for (const person of [memberAuth, administrator]) {
+      const { id } = await store.createAutomation(memberAuth, terms);
+      await expect(
+        store.updateAutomation(secondMemberAuth, workspaceId, id, pause)
+      ).rejects.toMatchObject(denied);
+      await expect(store.deleteAutomation(secondMemberAuth, workspaceId, id)).rejects.toMatchObject(
+        denied
+      );
+      await expect(
+        store.listHistory(id, 1, undefined, workspaceId, secondMemberCaller)
+      ).rejects.toMatchObject(denied);
+      expect(await store.listHistory(id, 1, undefined, workspaceId, person.caller)).toEqual({
+        items: [],
+        nextBefore: null,
+      });
+      expect((await store.updateAutomation(person, workspaceId, id, pause)).status).toBe('paused');
+      await store.deleteAutomation(person, workspaceId, id);
+    }
+  });
+
+  /** A Workspace whose Policy a case can change, and a shared Thread with a schedule in it. */
+  async function policyFixture() {
+    const fixture = createAutomationFixture();
+    const { dataRoot, workspaceId, userId, secondMemberUserId, threadId, coreDb } = fixture;
+    await seedWorkspaceThread(fixture);
+    const statements: PolicyDocumentV1['statements'][number][] = [];
+    const config = {
+      workspace: { id: workspaceId, policy: { mediation: { schemaVersion: 1, statements } } },
+    };
+    const runtimeConfig = {
+      current: () => ({
+        compiledServerPolicy: compileServerPolicy(undefined),
+        openKitConfig: {},
+        workspaceConfigs: [{ workspaceId, config }],
+      }),
+    } as unknown as ThreadAccessOwner['runtimeConfig'];
+    const owner = { dataRoot, runtimeConfig };
+    const workspace = { kind: 'workspace' as const, workspaceId };
+    /** Leaves the Thread open to the named people alone. */
+    const restrict = (readers: readonly string[]) => {
+      const statement = {
+        author: { kind: 'human', id: userId },
+        authority: { kind: 'human', userId },
+        authoredAt: '2026-12-22T00:00:00.000Z',
+        state: 'active',
+        lifetime: { anchor: { owner: workspace, kind: 'workspace', id: workspaceId } },
+      };
+      const resources = [
+        { kind: 'container', container: { owner: workspace, kind: 'thread', id: threadId } },
+      ];
+      const boundary = {
+        ...statement,
+        id: 'boundary',
+        kind: 'managed-boundary',
+        scope: { subjects: [], actions: [], resources },
+      };
+      const allowed = readers.map((id) => ({
+        ...statement,
+        id: `reader-${id}`,
+        kind: 'permission',
+        scope: {
+          subjects: [{ kind: 'human', id }],
+          actions: ['thread.read', 'turn.run'],
+          resources,
+        },
+        effect: 'allow',
+        grant: { kind: 'ordinary' },
+      }));
+      statements.splice(0, statements.length, ...([boundary, ...allowed] as typeof statements));
+    };
+    const store = new AutomationStore(coreDb, () => '2026-12-22T09:00:00.000Z');
+    const due = async (minute: string) => {
+      const { id } = await store.createAutomation(fixture.secondMemberAuth, {
+        workspaceId,
+        threadId,
+        name: 'Knot',
+        intervalSeconds: 3600,
+        prompt: 'Look.',
+      });
+      await store.updateAutomation(fixture.secondMemberAuth, workspaceId, id, {
+        expectedRevision: 1,
+        status: 'active',
+        scheduledAt: `2026-12-22T09:${minute}:00.000Z`,
+      });
+      const found = await store.collectScanCandidates(`2026-12-22T09:${minute}:01.000Z`);
+      return found.find(({ scheduleId }) => scheduleId === id)!;
+    };
+    const deps = (minute: string) => ({
+      schedules: store,
+      whileAdmitting: alone,
+      now: () => `2026-12-22T09:${minute}:02.000Z`,
+      resolveSelection: async (occurrence: RecurringOccurrence) =>
+        (await mayPersonRunOccurrence(owner, occurrence))
+          ? {
+              kind: 'ready' as const,
+              agentId: 'agent-default',
+              profileRef: null,
+              modelId: null,
+              captureCoverage: { scope: 'server' as const, value: 'on' as const },
+            }
+          : { kind: 'refused' as const, reason: 'authority_denied' as const, policyDenied: true },
+    });
+    return { ...fixture, author: secondMemberUserId, store, owner, restrict, due, deps };
+  }
+
+  it('starts no run in a Thread that a Policy closed to the author, also between its place in the queue and its Turn', async () => {
+    // A-POL-54, A-POL-80, A-POL-104
+    const { dataRoot, workspaceId, userId, author, store, restrict, due, deps, ...rest } =
+      await policyFixture();
+    const readTurn = (turnId: string) =>
+      getTurnMetadata(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), turnId);
+
+    // The queue holds the run, and Core stops before it wrote the Turn.
+    const queued = await due('00');
+    const lost = {
+      ...deps('00'),
+      createTurn: async () => {
+        throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      },
+    };
+    await publishAutomationOccurrence(lost, queued).catch(() => {});
+    const reservation = await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, queued);
+    expect(reservation).toMatchObject({ kind: 'one', entry: { status: 'queued' } });
+
+    restrict([userId]);
+    expect(await publishAutomationOccurrence(deps('00'), queued)).toMatchObject({
+      status: 'refused',
+    });
+    expect(await findSchedulerAdmissionForOccurrenceOffMain(dataRoot, queued)).toMatchObject({
+      kind: 'one',
+      entry: { status: 'cancelled' },
+    });
+    await expect(readTurn(queued.turnId)).rejects.toBeInstanceOf(StoreRecordNotFoundError);
+
+    const refused = await due('02');
+    expect(await publishAutomationOccurrence(deps('02'), refused)).toMatchObject({
+      status: 'refused',
+      occurrence: { outcome: { kind: 'refused', reason: 'authority_denied' } },
+    });
+    // A schedule inherits no administrator credential of its author.
+    const core = new Database(coreDbPath(rest.coreDb.dataRoot));
+    core
+      .prepare(
+        `INSERT INTO openkit_access_tokens
+           (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
+         VALUES (?, 'hash', ?, 'server-admin', '[]', 'active', ?, '2099-01-01T00:00:00.000Z')`
+      )
+      .run(allocateEntityId('tok'), author, '2026-12-22T00:00:00.000Z');
+    core.close();
+    expect(await mayPersonRunOccurrence(rest.owner, refused)).toBe(false);
+
+    restrict([userId, author]);
+    const allowed = await due('04');
+    expect((await publishAutomationOccurrence(deps('04'), allowed)).status).toBe('accepted');
+    expect((await readTurn(allowed.turnId)).threadId).toBe(rest.threadId);
+    expect(await store.occurrence(workspaceId, allowed)).toMatchObject({
+      outcome: { kind: 'accepted' },
+    });
+  });
+
+  it('decides the run of an event that has no Thread yet by the Thread of its poll', async () => {
+    // A-POL-54
+    const { userId, author, owner, restrict, due, deps } = await policyFixture();
+    const poll = await due('00');
+    expect((await publishAutomationOccurrence(deps('00'), poll)).status).toBe('accepted');
+    const event: RecurringOccurrence = {
+      ...poll,
+      source: { kind: 'event', eventKey: 'change-1', sourceTurnId: poll.turnId },
+      snapshot: { ...poll.snapshot, threadId: allocateEntityId('th') },
+    };
+    expect(await mayPersonRunOccurrence(owner, event)).toBe(true);
+    restrict([userId]);
+    expect(await mayPersonRunOccurrence(owner, event)).toBe(false);
+    restrict([userId, author]);
+    expect(await mayPersonRunOccurrence(owner, event)).toBe(true);
   });
 });

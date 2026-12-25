@@ -44,13 +44,12 @@ export {
 /** Checks off-Main whether the canonical History Turn matches its queued scheduler admission. */
 export async function scheduledHistoryPublicationIssue(
   dataRoot: string,
-  entry: CoreSchedulerQueueEntry,
-  caller: StorageCaller = CORE_CALLER
+  entry: CoreSchedulerQueueEntry
 ): Promise<AutomationOccurrence['publicationIssue']> {
   let turn: Awaited<ReturnType<typeof getTurnMetadata>> | null;
   try {
     turn = await getTurnMetadata(
-      workspaceHistory(dataRoot, entry.workspaceId, caller),
+      workspaceHistory(dataRoot, entry.workspaceId, CORE_CALLER),
       entry.turnId
     );
   } catch (error) {
@@ -166,15 +165,9 @@ export class AutomationStore {
     return lineage;
   }
 
-  private async owner(id: string): Promise<string> {
-    const lineage = await this.getAutomationLineage(id);
-    if (!lineage) throw new AutomationRecordNotFoundError(`Automation not found: ${id}`);
-    return lineage.workspaceId;
-  }
-
   async listAuthorizedAutomations(
     workspaceIds: readonly string[],
-    caller: StorageCaller = CORE_CALLER
+    caller: StorageCaller
   ): Promise<Schedule[]> {
     const ids = new Set(workspaceIds);
     const result: Schedule[] = [];
@@ -192,21 +185,16 @@ export class AutomationStore {
     return result.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   }
 
-  async getAutomation(
-    id: string,
-    workspaceId?: string,
-    caller: StorageCaller = CORE_CALLER
-  ): Promise<Schedule> {
-    const wsId = workspaceId ?? (await this.owner(id));
-    const record = await this.withWorkspaceGate(wsId, 'read', (target) =>
+  async getAutomation(id: string, workspaceId: string, caller: StorageCaller): Promise<Schedule> {
+    const record = await this.withWorkspaceGate(workspaceId, 'read', (target) =>
       getCoreStorageClient(this.coreDb.dataRoot).read(target, automationStorageOps.get, {
-        workspaceId: wsId,
+        workspaceId,
         caller,
         id,
       })
     );
     if (!record) throw new AutomationRecordNotFoundError(`Automation not found: ${id}`);
-    this.homes.set(record.id, wsId);
+    this.homes.set(record.id, workspaceId);
     return record;
   }
 
@@ -280,22 +268,21 @@ export class AutomationStore {
 
   async listHistory(
     id: string,
-    limit = 50,
-    before?: string,
-    workspaceId?: string,
-    caller: StorageCaller = CORE_CALLER
+    limit: number,
+    before: string | undefined,
+    workspaceId: string,
+    caller: StorageCaller
   ): Promise<{ readonly items: AutomationHistoryEntry[]; readonly nextBefore: string | null }> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 128) {
       throw new AutomationMutationError('History limit must be between 1 and 128.');
     }
-    const wsId = workspaceId ?? (await this.owner(id));
-    return this.withWorkspaceGate(wsId, 'read', (target) =>
+    return this.withWorkspaceGate(workspaceId, 'read', (target) =>
       getCoreStorageClient(this.coreDb.dataRoot).read(target, automationStorageOps.history, {
-        workspaceId: wsId,
+        workspaceId,
         caller,
         id,
         limit,
-        ...(before !== undefined ? { before } : {}),
+        ...(before !== undefined ? { before: Date.parse(before) } : {}),
       })
     );
   }

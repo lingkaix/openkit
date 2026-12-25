@@ -49,6 +49,7 @@ import { readSchedulerAdmissionForOccurrenceInTx } from './scheduler-storage-ops
 import {
   authorizeWorkspaceCaller,
   CORE_CALLER,
+  mayReadThreadRecord,
   parseStorageCaller,
   readActiveMemberRevision,
   type StorageCaller,
@@ -114,10 +115,34 @@ interface GetSchedulePayload extends WorkspaceScopedPayload {
   readonly id: string;
 }
 
+interface ScheduleRow {
+  readonly schemaVersion: number;
+  readonly record_json: string;
+  readonly threadId: string | null;
+  readonly responsibleUserId: string;
+}
+
+const SELECT_SCHEDULE = `
+  SELECT schema_version AS schemaVersion, record_json, responsible_user_id AS responsibleUserId,
+    CASE WHEN json_valid(record_json) THEN json_extract(record_json, '$.threadId') END AS threadId
+  FROM recurring_schedules`;
+
+/** Entries that one read of the history takes from storage at once. */
+const HISTORY_STEP = 128;
+
+interface HistoryRow {
+  readonly id: string;
+  readonly kind: string;
+  readonly scheduled_at: number;
+  readonly schemaVersion: number;
+  readonly record_json: string;
+  readonly threadId: string | null;
+}
+
 interface HistoryPayload extends WorkspaceScopedPayload {
   readonly id: string;
   readonly limit: number;
-  readonly before?: string | undefined;
+  readonly before?: number | undefined;
 }
 
 interface FindOccurrencePayload extends WorkspaceScopedPayload {
@@ -280,15 +305,63 @@ function parseWorkspaceScope(
   };
 }
 
-function readScheduleRow(tx: StorageReadTx, workspaceId: string, id: string): Schedule | null {
-  const row = tx.get<{ readonly schemaVersion: number; readonly record_json: string }>(
-    `SELECT schema_version AS schemaVersion, record_json
-     FROM recurring_schedules
-     WHERE id = ? AND workspace_id = ?`,
+/** Whether the Thread of one schedule or run, named by its id and the responsible person, is readable. */
+type MayReadScheduleThread = (threadId: string | null, responsibleUserId: string) => boolean;
+
+/**
+ * Says for each Thread whether a caller may read the schedules and runs that belong to it.
+ *
+ * A Thread without a record counts as a private Thread of the person responsible for the schedule, so
+ * that person and an administrator can still end the schedule.
+ */
+function readerOfScheduleThreads(
+  tx: StorageReadTx,
+  workspaceId: string,
+  caller: StorageCaller
+): MayReadScheduleThread {
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const answers = new Map<string, boolean>();
+  return (threadId, responsibleUserId) => {
+    if (caller.kind === 'core') return true;
+    const key = JSON.stringify([threadId, responsibleUserId]);
+    let answer = answers.get(key);
+    if (answer === undefined) {
+      const thread = (threadId === null ? null : readThreadRow(tx, owner, threadId)?.thread) ?? {
+        id: threadId ?? '',
+        owner,
+        visibility: 'private',
+        privateOwnerUserId: responsibleUserId,
+      };
+      answer = mayReadThreadRecord(thread, caller);
+      answers.set(key, answer);
+    }
+    return answer;
+  };
+}
+
+/** The answer for a schedule of an unreadable Thread. Admission gives it for an unknown schedule too. */
+function unknownSchedule(): StorageOperationRefusalError {
+  return new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+    owner: 'Execution',
+    check: 'schedule-thread',
+    stage: 'execute',
+  });
+}
+
+/** Reads one schedule. An unreadable one is refused before its record is decoded, also a damaged one. */
+function readScheduleRow(
+  tx: StorageReadTx,
+  workspaceId: string,
+  id: string,
+  mayRead: MayReadScheduleThread
+): Schedule | null {
+  const row = tx.get<ScheduleRow>(
+    `${SELECT_SCHEDULE} WHERE id = ? AND workspace_id = ?`,
     id,
     workspaceId
   );
   if (!row) return null;
+  if (!mayRead(row.threadId, row.responsibleUserId)) throw unknownSchedule();
   return readRetainedV1(row, () => readRecurringSchedule(row.record_json));
 }
 
@@ -851,7 +924,16 @@ function defineScheduleInTx(
     return schedule;
   }
 
-  const existing = readScheduleRow(tx, workspaceId, mutation.id);
+  const mayRead = readerOfScheduleThreads(tx, workspaceId, grant);
+  const existing = readScheduleRow(
+    tx,
+    workspaceId,
+    mutation.id,
+    // The responsible person can end a schedule also after a Policy closed its Thread to that person.
+    (threadId, responsibleUserId) =>
+      (mutation.action === 'delete' && responsibleUserId === actingUserId) ||
+      mayRead(threadId, responsibleUserId)
+  );
   if (!existing || existing.status === 'deleted') {
     throw new StorageOperationRefusalError('automation_not_found', {
       owner: 'Execution',
@@ -1294,7 +1376,7 @@ function recordEventOccurrenceInTx(
     });
   }
 
-  const schedule = readScheduleRow(tx, payload.workspaceId, payload.scheduleId);
+  const schedule = readScheduleRow(tx, payload.workspaceId, payload.scheduleId, () => true);
   if (!schedule || schedule.status !== 'active' || !schedule.authorization) {
     throw new StorageOperationRefusalError('automation_not_found', {
       owner: 'Execution',
@@ -1491,14 +1573,15 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
       authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
     validateOutput: (value: unknown): Schedule[] => value as Schedule[],
     handler: (ctx, p: WorkspaceScopedPayload): Schedule[] => {
-      const rows = ctx.tx.all<{ readonly schemaVersion: number; readonly record_json: string }>(
-        `SELECT schema_version AS schemaVersion, record_json
-         FROM recurring_schedules
-         WHERE workspace_id = ? AND status != 'deleted'
-         ORDER BY id`,
+      const rows = ctx.tx.all<ScheduleRow>(
+        `${SELECT_SCHEDULE} WHERE workspace_id = ? AND status != 'deleted' ORDER BY id`,
         p.workspaceId
       );
-      return rows.map((row) => readRetainedV1(row, () => readRecurringSchedule(row.record_json)));
+      const mayRead = readerOfScheduleThreads(ctx.tx, p.workspaceId, p.caller);
+      // A damaged record fails only the list of a person who may read it.
+      return rows
+        .filter(({ threadId, responsibleUserId }) => mayRead(threadId, responsibleUserId))
+        .map((row) => readRetainedV1(row, () => readRecurringSchedule(row.record_json)));
     },
   },
 
@@ -1519,7 +1602,12 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
       authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
     validateOutput: (value: unknown): Schedule | null => value as Schedule | null,
     handler: (ctx, p: GetSchedulePayload): Schedule | null =>
-      readScheduleRow(ctx.tx, p.workspaceId, p.id),
+      readScheduleRow(
+        ctx.tx,
+        p.workspaceId,
+        p.id,
+        readerOfScheduleThreads(ctx.tx, p.workspaceId, p.caller)
+      ),
   },
 
   wake: {
@@ -1573,12 +1661,20 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
           stage: 'validate',
         });
       }
+      const { before } = raw;
+      if (before !== undefined && (typeof before !== 'number' || !Number.isSafeInteger(before))) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Execution',
+          check: 'history-before',
+          stage: 'validate',
+        });
+      }
       return {
         workspaceId,
         caller,
         id: assertNonEmptyString(raw.id, 'id'),
         limit,
-        ...(typeof raw.before === 'string' && raw.before.length > 0 ? { before: raw.before } : {}),
+        ...(before === undefined ? {} : { before }),
       };
     },
     bindSubject: (p: HistoryPayload) => `workspace:${p.workspaceId}`,
@@ -1591,7 +1687,8 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
       ctx,
       p: HistoryPayload
     ): { readonly items: AutomationHistoryEntry[]; readonly nextBefore: string | null } => {
-      const schedule = readScheduleRow(ctx.tx, p.workspaceId, p.id);
+      const mayRead = readerOfScheduleThreads(ctx.tx, p.workspaceId, p.caller);
+      const schedule = readScheduleRow(ctx.tx, p.workspaceId, p.id, mayRead);
       if (!schedule) {
         throw new StorageOperationRefusalError('automation_not_found', {
           owner: 'Execution',
@@ -1599,57 +1696,37 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
           stage: 'execute',
         });
       }
-      let beforeAt: number | null = null;
-      let beforeId: string | null = null;
-      if (p.before) {
-        const sep = p.before.indexOf(':');
-        if (sep > 0) {
-          const parsedAt = Number(p.before.slice(0, sep));
-          if (Number.isSafeInteger(parsedAt)) {
-            beforeAt = parsedAt;
-            beforeId = p.before.slice(sep + 1);
+      // A schedule can move to another Thread. Each entry stays with the Thread that it was for.
+      const page: HistoryRow[] = [];
+      let nextBefore: string | null = null;
+      let position = { at: p.before ?? Number.MAX_SAFE_INTEGER, id: '' };
+      for (;;) {
+        const rows = ctx.tx.all<HistoryRow>(
+          `SELECT id, kind, scheduled_at, schema_version AS schemaVersion, record_json,
+             CASE WHEN json_valid(record_json)
+               THEN json_extract(record_json, '$.snapshot.threadId') END AS threadId
+           FROM recurring_occurrences
+           WHERE schedule_id = ? AND (scheduled_at, id) < (?, ?)
+           ORDER BY scheduled_at DESC, id DESC
+           LIMIT ${HISTORY_STEP}`,
+          p.id,
+          position.at,
+          position.id
+        );
+        for (const row of rows) {
+          if (!mayRead(row.threadId, schedule.responsibleUserId)) continue;
+          const tail = page.at(-1);
+          // The next page starts before an instant, so entries of one instant stay on one page.
+          if (tail && page.length >= p.limit && tail.scheduled_at !== row.scheduled_at) {
+            nextBefore = new Date(tail.scheduled_at).toISOString();
+            break;
           }
+          page.push(row);
         }
+        const last = rows.at(-1);
+        if (nextBefore || !last || rows.length < HISTORY_STEP) break;
+        position = { at: last.scheduled_at, id: last.id };
       }
-      const rows =
-        beforeAt !== null && beforeId !== null
-          ? ctx.tx.all<{
-              readonly id: string;
-              readonly kind: string;
-              readonly scheduled_at: number;
-              readonly schemaVersion: number;
-              readonly record_json: string;
-            }>(
-              `SELECT id, kind, scheduled_at, schema_version AS schemaVersion, record_json
-               FROM recurring_occurrences
-               WHERE schedule_id = ?
-                 AND (scheduled_at < ? OR (scheduled_at = ? AND id < ?))
-               ORDER BY scheduled_at DESC, id DESC
-               LIMIT ?`,
-              p.id,
-              beforeAt,
-              beforeAt,
-              beforeId,
-              p.limit + 1
-            )
-          : ctx.tx.all<{
-              readonly id: string;
-              readonly kind: string;
-              readonly scheduled_at: number;
-              readonly schemaVersion: number;
-              readonly record_json: string;
-            }>(
-              `SELECT id, kind, scheduled_at, schema_version AS schemaVersion, record_json
-               FROM recurring_occurrences
-               WHERE schedule_id = ?
-               ORDER BY scheduled_at DESC, id DESC
-               LIMIT ?`,
-              p.id,
-              p.limit + 1
-            );
-
-      const hasMore = rows.length > p.limit;
-      const page = hasMore ? rows.slice(0, p.limit) : rows;
       const items: AutomationHistoryEntry[] = page.map((row) => {
         if (row.kind === 'range') {
           const record = readRetainedV1(row, () =>
@@ -1673,11 +1750,7 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
           decision: evaluated.decision,
         };
       });
-      const tail = page[page.length - 1];
-      return {
-        items,
-        nextBefore: hasMore && tail ? `${tail.scheduled_at}:${tail.id}` : null,
-      };
+      return { items, nextBefore };
     },
   },
 

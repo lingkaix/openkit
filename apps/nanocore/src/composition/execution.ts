@@ -11,7 +11,6 @@ import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import {
   authorizeWorkspace,
-  currentWorkspaceAuthority,
   isCurrentDeploymentAdministrator,
   isWorkspaceOperationAuthorized,
   requireAdministratorOperation,
@@ -37,6 +36,7 @@ import {
 import type { CapturedCall } from '../runtime/approved-commands.js';
 import {
   type AutomationSelectionOutcome,
+  mayPersonRunOccurrence,
   runAutomationScanOnce,
 } from '../runtime/automation-admission.js';
 import { createDeletedWorkspaceStorageRemoval } from '../runtime/deleted-workspace-storages.js';
@@ -791,30 +791,7 @@ export function createExecutionModule(
       return { kind: 'refused', reason: 'authority_denied' };
     }
     try {
-      const allowed = await withWorkerWorkspaceMembership(
-        services.admission,
-        {
-          mode: 'workspace',
-          workspaceId: occurrence.workspaceId,
-          memberUserIds: [responsibleUserId],
-          extraUserIds: [responsibleUserId],
-        },
-        () =>
-          currentWorkspaceAuthority(
-            services.admission,
-            occurrence.workspaceId,
-            { kind: 'user', id: responsibleUserId },
-            'turn.run',
-            true
-          ) !== null &&
-          currentWorkspaceAuthority(
-            services.admission,
-            occurrence.workspaceId,
-            { kind: 'user', id: responsibleUserId },
-            'runtime.launch',
-            true
-          ) !== null
-      );
+      const allowed = await mayPersonRunOccurrence(services.admission, occurrence);
       if (!allowed) {
         return { kind: 'refused', reason: 'authority_denied', policyDenied: true };
       }
