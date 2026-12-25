@@ -1131,7 +1131,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
     // 4b-advanced. After an unrelated direct memory.create advances the head past the accepted Proposal,
     //              intact control reads cand cleanly, while removing ONLY the single knowledge.proposal.decide
     //              Audit row for that acceptance STILL refuses memory.read(cand), subsequent writes,
-    //              and replay with recovery_required (review2-n1-c3c28a922 A1, knowledge.md:193).
+    //              and replay with recovery_required (review2-n1-c3c28a922 A1, A-KNW-11).
     {
       const { userId, dataRoot, ops, ctx, drafted, decideInput } = await seedAccepted();
       const other = await ops['memory.create'](

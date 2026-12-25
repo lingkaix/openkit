@@ -389,7 +389,7 @@ describe('User Memory decisions over public HTTP operations and persisted record
     expect(contrary.body.code).toBe('conflict');
   });
 
-  it('asks for recovery without the Audit of the decision (A-STO-7, knowledge.md:193)', async () => {
+  it('asks for recovery without the Audit of the decision (A-STO-7, A-KNW-11)', async () => {
     const person = team.outsider;
     const userId = person.userId;
     const scope = { kind: 'user', userId } as const;
@@ -406,7 +406,7 @@ describe('User Memory decisions over public HTTP operations and persisted record
     );
     expect(accepted.status).toBe('accepted');
 
-    // The head moves past the candidate before the damage: the evidence must agree even then (knowledge.md:193).
+    // The head moves past the candidate before the damage: the evidence must agree even then (A-KNW-11).
     const other = ok(
       await core.call(
         'memory.create',

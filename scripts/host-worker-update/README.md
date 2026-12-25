@@ -29,7 +29,7 @@ In the parameters, `app` holds the expected current image, the checksum of the t
 - The host runs the standard systemd service of NanoHost on cgroup v2, with `/run` in memory, without drop-in files from elsewhere, without a waiting job, and without anything else that starts the service.
 - No work runs. The scripts check this again before each interruption.
 
-When one of these is not so, or cannot be read, the update stops before it interrupts anything.
+When one of these is not so, or cannot be read, the update stops before it interrupts the part concerned. The state of the NanoHost service is read only after the App has been updated, so check it yourself before you start. `components-result.json` in the evidence directory says which parts have passed.
 
 ## What It Guarantees
 

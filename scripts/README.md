@@ -47,7 +47,7 @@ Three checks compare with a file of known old cases: `structure-baseline.json`, 
 
 ### Generated App API Code
 
-`validate-openapi-codegen-imports.mjs` rejects code of this repository that imports a type, a validator or a client generated from the OpenAPI document of the App API, by a relative path or through the exports of a package. It also rejects code that reads the schemas of that document to check values. Reading the document for a diagnostic is allowed, for example to count or name its schemas, and so is code generated from the API of somebody else. The check follows a value through variables, properties and destructuring inside one file. It does not follow a value through a function call.
+`validate-openapi-codegen-imports.mjs` rejects code of this repository that imports a type, a validator or a client generated from the OpenAPI document of the App API, by a relative path or through the exports of a package, and a generated module of that kind that only lies in one of our packages. It also rejects code that reads the schemas of that document to check values. Reading the document for a diagnostic is allowed, for example to count or name its schemas, and so is code generated from the API of somebody else. The check follows a value through variables, properties and destructuring inside one file. It does not follow a value through a function call.
 
 ### Test Rules
 
@@ -55,7 +55,8 @@ Three checks compare with a file of known old cases: `structure-baseline.json`, 
 
 - a test that uses a surface of one platform and declares no platform;
 - an ordinary test that starts a container;
-- a test outside `apps/nanocore/src/storage/` and `packages/storage/` that reaches the database directly or writes raw SQL;
+- a test that skips itself for another reason than its platform or an `OPENKIT_*` switch set before the run;
+- a test outside `apps/nanocore/src/storage/` and `packages/storage/` that reaches the database directly or contains raw SQL;
 - a NanoCore test outside the storage owner that uses the test support of storage. The files that still do are a fixed list that only becomes shorter (`docs/decisions/20261224-one_storage_rule_for_tests_and_their_support.md`).
 
 Prepare the state of a test through operations of its owner or through shared builders. The check sees literal code; it does not see SQL that is built at run time. It also prints how many raw SQL writes remain and which test files are long. Both are for information.
@@ -74,7 +75,7 @@ With `--run -- <command>` it runs a test command and fails when a test was skipp
 - `check-secrets.mjs` looks for known forms of credentials. A clean result does not prove that there is no secret. Revoke or replace a leaked credential first and record it after that. The forms come from `apps/nanocore/src/knowledge/credential-patterns.mjs`; `credential-patterns.mjs` only passes them on.
 - `security-scan.mjs` reads the result of the pinned vulnerability scanner. Set `OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY` to use local data without a network. When lock files change, only new findings block.
 - `security-findings.mjs` decides whether a finding is settled: by a current mitigation, by a reviewed statement that the product is not affected, or by an acceptance of the engineer for at most 90 days. That a fix exists settles nothing.
-- `security-register.mjs` reads the private list of findings from `OPENKIT_SECURITY_FINDINGS`, as JSON or as `gzip+base64:<payload>` of at most 4 MiB. Without the list nothing is settled, so a release with a serious finding stops. No check prints the private text.
+- `security-register.mjs` reads the private list of findings from `OPENKIT_SECURITY_FINDINGS`, as JSON or as `gzip+base64:<payload>`, at most 4 MiB after decompression. Without the list nothing is settled, so a release with a serious finding stops. No check prints the private text.
 
 ## Tests In CI
 
