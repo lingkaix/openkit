@@ -7,6 +7,7 @@ import {
   assertCanonicalDirectory,
   copyFileForCut,
   createPrivateTree,
+  readCanonicalTextFileAsync,
   readLayoutDirectory,
   removePrivateTree,
 } from '@openkit/storage';
@@ -14,6 +15,7 @@ import Database from 'better-sqlite3';
 import { eq } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { parse as parseJsonc } from 'jsonc-parser';
 import { assertScopeAdmitted, isScopeAdmitted } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
 import { configureOwnedSqlite } from './control-store-config.js';
@@ -671,6 +673,123 @@ export function isFreshCoreInitializationScope(dataRoot: string): boolean {
     emptyOwnedDirectories &&
     !readLayoutDirectory(dataRoot).some((entry) => entry.name === 'core.sqlite')
   );
+}
+
+/** Read-only summary of Workspaces and Users found in one stopped Data Root. */
+export interface DataRootEntityListing {
+  readonly workspaces: readonly {
+    readonly id: string;
+    readonly name: string | null;
+    readonly lifecycleState: string;
+  }[];
+  readonly users: readonly {
+    readonly id: string;
+    readonly displayName: string;
+    readonly status: string;
+  }[];
+}
+
+/** Copies one SQLite database and any committed WAL/journal sidecars into a private inspection directory. */
+async function copySqliteFamilyForInspection(
+  sourcePath: string,
+  destinationPath: string
+): Promise<boolean> {
+  const baseStat = await lstat(sourcePath).catch(() => undefined);
+  if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isFile()) return false;
+  await copyFileForCut({ sourcePath, destinationPath, maxBytes: baseStat.size });
+  for (const suffix of ['-wal', '-journal']) {
+    const sidecarPath = `${sourcePath}${suffix}`;
+    const sidecarStat = await lstat(sidecarPath).catch(() => undefined);
+    if (!sidecarStat) continue;
+    if (sidecarStat.isSymbolicLink() || !sidecarStat.isFile()) return false;
+    await copyFileForCut({
+      sourcePath: sidecarPath,
+      destinationPath: `${destinationPath}${suffix}`,
+      maxBytes: sidecarStat.size,
+    });
+  }
+  return true;
+}
+
+/** Reads non-deleted Workspaces and Users from a private copy of a Data Root without writing to it. */
+export async function listDataRootEntitiesReadOnly(
+  dataRoot: string
+): Promise<DataRootEntityListing | null> {
+  const inspectionRoot = await createPrivateTree(tmpdir(), 'openkit-restore-inspect-');
+  let coreSqlite: Database.Database | undefined;
+  try {
+    const copiedCorePath = join(inspectionRoot, 'core.sqlite');
+    if (!(await copySqliteFamilyForInspection(coreDbPath(dataRoot), copiedCorePath))) {
+      return null;
+    }
+    coreSqlite = new Database(copiedCorePath, { fileMustExist: true, readonly: true });
+    coreSqlite.pragma('query_only = ON');
+
+    const workspaceRows = coreSqlite
+      .prepare(
+        `SELECT workspace_id AS id,
+                lifecycle_state AS lifecycleState
+         FROM workspace_registry
+         WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'
+         ORDER BY workspace_id`
+      )
+      .all() as {
+      readonly id: string;
+      readonly lifecycleState: string;
+    }[];
+
+    const userRows = coreSqlite
+      .prepare(
+        `SELECT id, display_name AS displayName, status
+         FROM users
+         ORDER BY id`
+      )
+      .all() as {
+      readonly id: string;
+      readonly displayName: string;
+      readonly status: string;
+    }[];
+
+    const workspaces: Array<{
+      readonly id: string;
+      readonly name: string | null;
+      readonly lifecycleState: string;
+    }> = [];
+    for (const row of workspaceRows) {
+      let name: string | null = null;
+      try {
+        const configPath = resolveDataRootPath(
+          dataRoot,
+          'workspaces',
+          row.id,
+          'config',
+          'workspace.jsonc'
+        );
+        const parsed = parseJsonc(await readCanonicalTextFileAsync(configPath)) as {
+          readonly workspace?: { readonly name?: unknown };
+        } | null;
+        if (
+          typeof parsed?.workspace?.name === 'string' &&
+          parsed.workspace.name.trim().length > 0
+        ) {
+          name = parsed.workspace.name.trim();
+        }
+      } catch {
+        name = null;
+      }
+      workspaces.push({ id: row.id, name, lifecycleState: row.lifecycleState });
+    }
+
+    return { workspaces, users: userRows };
+  } catch {
+    return null;
+  } finally {
+    try {
+      coreSqlite?.close();
+    } finally {
+      await removePrivateTree(inspectionRoot);
+    }
+  }
 }
 
 /** Reads the deployment ID from the existing Data Root layout. */

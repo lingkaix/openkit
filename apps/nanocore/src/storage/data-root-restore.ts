@@ -1,7 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import { existsSync, renameSync, rmSync } from 'node:fs';
-import { lstat, readlink, realpath } from 'node:fs/promises';
+import { randomBytes, randomUUID } from 'node:crypto';
+import fsSync from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import { basename, dirname, join, parse, resolve, sep } from 'node:path';
+import { compareCodeUnits } from '@openkit/protocol';
 import {
   copyBackupTree,
   ensureCanonicalDirectory,
@@ -21,11 +22,45 @@ import { shutdownCoreStorageClient } from './core-write-entry.js';
 import {
   assertDatabasesAdmitted,
   assertTargetOwnersCovered,
+  DATA_ROOT_BACKUP_MANIFEST_FILE,
   type VerifiedDataRootBackup,
   verifyDataRootInventory,
 } from './data-root-backup.js';
-import { invalidateWorkspaceLifecycleProjection } from './db.js';
+import { invalidateWorkspaceLifecycleProjection, listDataRootEntitiesReadOnly } from './db.js';
 import { readDataRootLayoutMarker } from './fs-layout.js';
+
+const STOPPED_HOLD_GUIDE = 'See Recover A Stopped Restore Hold in the NanoCore operations guide.';
+
+/** Workspace that existed in the replaced Data Root and is absent from the restored Data Root. */
+export interface ReplacedDataRootWorkspace {
+  readonly id: string;
+  readonly name: string | null;
+  readonly lifecycleState: string;
+}
+
+/** User that existed in the replaced Data Root and is absent from the restored Data Root. */
+export interface ReplacedDataRootUser {
+  readonly id: string;
+  readonly displayName: string;
+  readonly status: string;
+}
+
+/** Operator summary for the replaced Data Root kept beside the restored target. */
+export interface ReplacedDataRootInfo {
+  readonly path: string;
+  readonly sizeBytes: number | null;
+  readonly removeCommand: string;
+  readonly inventoryStatus: 'listed' | 'unreadable';
+  readonly inventoryNote: string | null;
+  readonly workspacesOnlyInReplaced: readonly ReplacedDataRootWorkspace[];
+  readonly usersOnlyInReplaced: readonly ReplacedDataRootUser[];
+}
+
+/** Verified restore result including the kept replaced Data Root when one existed. */
+export interface RestoreDataRootBackupResult extends VerifiedDataRootBackup {
+  /** Kept copy of the replaced Data Root beside the target, or null when restoring onto an empty target. */
+  readonly replacedDataRoot: ReplacedDataRootInfo | null;
+}
 
 /** Input for restoring one verified data-root backup. */
 export interface RestoreDataRootBackupInput {
@@ -37,58 +72,120 @@ export interface RestoreDataRootBackupInput {
   stagingRoot?: string;
   /** Exclusive target lock whose ownership restore extends to the staged publication inode. */
   targetLock?: DataRootLock;
+  /** Whether the target held existing deployment data before the CLI created its lock directory. */
+  replaceExistingTarget?: boolean;
+}
+
+interface RestoreInProgressMarker {
+  readonly dataRoot: string;
+  readonly replacedRoot: string | null;
+  readonly stagingRoot: string;
+  readonly backupId: string;
 }
 
 /**
- * Fails closed when an unfinished restored predecessor requires operator recovery.
+ * Returns true when `dataRoot` exists and contains entries (or cannot be proved empty).
  *
- * @param dataRoot Target data root whose predecessor entry must be absent.
- * @throws Error when the predecessor entry exists.
+ * Fail closed on permission or non-directory errors so restore never discards an existing root.
  */
-export function assertDataRootRestoreRecoveryClear(dataRoot: string): void {
-  assertNoRestorePredecessor(dirname(resolve(dataRoot)), `${dataRoot}.restore-previous`);
+export function hasExistingDataRootContent(dataRoot: string): boolean {
+  const entry = fsSync.lstatSync(dataRoot, { throwIfNoEntry: false });
+  if (!entry) return false;
+  if (!entry.isDirectory()) return true;
+  try {
+    return fsSync.readdirSync(dataRoot).length > 0;
+  } catch {
+    return true;
+  }
 }
 
-/** Fails closed when the target parent already contains the restore predecessor leaf. */
-function assertNoRestorePredecessor(targetParent: string, previousRoot: string): void {
-  if (readLayoutDirectory(targetParent).some((entry) => entry.name === basename(previousRoot))) {
+/**
+ * Fails closed when an unfinished restore hold requires operator recovery.
+ *
+ * @param dataRoot Target data root whose stopped-restore markers must be absent.
+ * @throws Error naming the kept predecessor or in-progress marker.
+ */
+export function assertDataRootRestoreRecoveryClear(dataRoot: string): void {
+  const targetParent = dirname(resolve(dataRoot));
+  assertNoRestoreHold(
+    targetParent,
+    `${dataRoot}.restore-previous`,
+    `${dataRoot}.restore-in-progress`
+  );
+}
+
+/** Fails closed when a legacy `.restore-previous` or active `.restore-in-progress` marker exists. */
+function assertNoRestoreHold(
+  targetParent: string,
+  previousRoot: string,
+  inProgressPath: string
+): void {
+  const entries = readLayoutDirectory(targetParent);
+  if (entries.some((entry) => entry.name === basename(previousRoot))) {
     throw new Error(
-      `Restore predecessor already exists at ${previousRoot}. Recovery is required. See Recover A Stopped Restore Hold in the NanoCore operations guide.`
+      `Restore predecessor already exists at ${previousRoot}. Recovery is required. ${STOPPED_HOLD_GUIDE}`
+    );
+  }
+  if (entries.some((entry) => entry.name === basename(inProgressPath))) {
+    const marker = readRestoreInProgressMarker(inProgressPath);
+    const details: string[] = [];
+    if (marker?.replacedRoot) {
+      details.push(`Replaced Data Root: ${marker.replacedRoot}.`);
+    }
+    if (marker?.stagingRoot) {
+      details.push(`Staging tree: ${marker.stagingRoot}.`);
+    }
+    const suffix = details.length > 0 ? ` ${details.join(' ')}` : '';
+    throw new Error(
+      `A previous restore did not finish (marker ${inProgressPath}).${suffix} Recovery is required. ${STOPPED_HOLD_GUIDE}`
     );
   }
 }
 
 /**
- * Restores one verified backup by replacing the target data root.
+ * Restores one verified backup by replacing the target data root and keeping any replaced root.
  *
  * @param input Backup root, target data root, optional staging root, and optional exclusive target lock.
- * @returns Parsed backup manifest plus checked inventory paths.
- * @throws Error when backup verification or staged replacement fails.
+ * @returns Parsed backup manifest, checked inventory paths, and kept replaced-root report when applicable.
+ * @throws Error when backup verification, free space, or staged replacement fails.
  */
 export async function restoreDataRootBackup(
   input: RestoreDataRootBackupInput
-): Promise<VerifiedDataRootBackup> {
-  const backupRoot = await realpath(input.backupRoot);
+): Promise<RestoreDataRootBackupResult> {
+  const backupRoot = await fsPromises.realpath(input.backupRoot);
   const verified = await verifyDataRootInventory(backupRoot);
   const stagingInput = input.stagingRoot ?? `${input.dataRoot}.restore-staging`;
   // Resolve the parent while keeping the leaf entry that removal will act on.
   const stagingRoot = join(await resolveRestorePath(dirname(stagingInput)), basename(stagingInput));
   const previousRoot = `${input.dataRoot}.restore-previous`;
+  const inProgressPath = `${input.dataRoot}.restore-in-progress`;
   const targetParent = dirname(resolve(input.dataRoot));
   const stagingParent = dirname(stagingRoot);
+  const replacedId = allocateUniqueReplacedId(targetParent, basename(input.dataRoot));
+  const replacedRoot = `${input.dataRoot}.replaced-${replacedId}`;
+  const emptyLockShell = `${input.dataRoot}.restore-empty-lock-${replacedId}`;
 
   await assertRestorePathsSeparate(
     input.backupRoot,
     backupRoot,
     stagingRoot,
     input.dataRoot,
-    previousRoot
+    previousRoot,
+    replacedRoot,
+    inProgressPath
   );
-  assertNoRestorePredecessor(targetParent, previousRoot);
+  assertNoRestoreHold(targetParent, previousRoot, inProgressPath);
+
+  const replaceExistingTarget =
+    input.replaceExistingTarget ?? hasExistingDataRootContent(input.dataRoot);
 
   let predecessor: 'original' | 'unacknowledged' | 'moved' = 'original';
+  let published = false;
   let publicationLock: DataRootLock | undefined;
   let releaseTargetLockRetention: (() => void) | undefined;
+  let targetLockReleased = false;
+  const moveAsidePath = replaceExistingTarget ? replacedRoot : emptyLockShell;
+
   try {
     if (input.targetLock) {
       const retention = retainDataRootLock(input.targetLock, input.dataRoot);
@@ -99,7 +196,10 @@ export async function restoreDataRootBackup(
     ensureCanonicalDirectory(targetParent, 0o777, 'retry-creation');
     if (stagingParent !== targetParent)
       ensureCanonicalDirectory(stagingParent, 0o777, 'retry-creation');
-    rmSync(stagingRoot, { recursive: true, force: true });
+
+    await assertRestoreFreeSpace(stagingParent, backupRoot, verified);
+
+    fsSync.rmSync(stagingRoot, { recursive: true, force: true });
     copyBackupTree(backupRoot, stagingRoot);
 
     try {
@@ -118,33 +218,99 @@ export async function restoreDataRootBackup(
       invalidateWorkspaceLifecycleProjection(input.dataRoot);
       syncCanonicalTree(stagingRoot);
       syncCanonicalDirectory(stagingParent);
-      if (existsSync(input.dataRoot)) {
-        renameSync(input.dataRoot, previousRoot);
+
+      writeRestoreInProgressMarker(inProgressPath, {
+        dataRoot: resolve(input.dataRoot),
+        replacedRoot: replaceExistingTarget ? resolve(replacedRoot) : null,
+        stagingRoot: resolve(stagingRoot),
+        backupId: verified.manifest.id,
+      });
+      syncCanonicalDirectory(targetParent);
+
+      if (fsSync.existsSync(input.dataRoot)) {
+        fsSync.renameSync(input.dataRoot, moveAsidePath);
         predecessor = 'unacknowledged';
+        if (input.targetLock) rebindDataRootLock(input.targetLock, moveAsidePath);
+        if (replaceExistingTarget) enforcePrivateDirectoryMode(replacedRoot);
         syncCanonicalDirectory(targetParent);
         predecessor = 'moved';
       }
-      renameSync(stagingRoot, input.dataRoot);
+      fsSync.renameSync(stagingRoot, input.dataRoot);
+      published = true;
       if (publicationLock) rebindDataRootLock(publicationLock, input.dataRoot);
     } catch (error) {
-      // A failed rename sync leaves both trees for stopped recovery.
-      if (predecessor === 'unacknowledged') throw error;
-      if (predecessor === 'moved') {
-        renameSync(previousRoot, input.dataRoot);
-        syncCanonicalDirectory(targetParent);
+      if (published) {
+        const keptDetail =
+          replaceExistingTarget && predecessor === 'moved'
+            ? ` and kept the replaced Data Root complete at ${resolve(replacedRoot)}`
+            : '';
+        throw new Error(
+          `Restore published ${resolve(input.dataRoot)}${keptDetail}, but finishing lock rebind failed. ${STOPPED_HOLD_GUIDE}`,
+          { cause: error }
+        );
       }
-      rmSync(stagingRoot, { recursive: true, force: true });
+      if (predecessor === 'unacknowledged') {
+        const keptTarget = resolve(moveAsidePath);
+        throw new Error(
+          `Restore stopped while moving the replaced Data Root to ${keptTarget}; staging tree remains at ${resolve(stagingRoot)}. Recovery is required. ${STOPPED_HOLD_GUIDE}`,
+          { cause: error }
+        );
+      }
+      if (predecessor === 'moved' && !published) {
+        try {
+          fsSync.renameSync(moveAsidePath, input.dataRoot);
+          if (input.targetLock) rebindDataRootLock(input.targetLock, input.dataRoot);
+          syncCanonicalDirectory(targetParent);
+          fsSync.rmSync(stagingRoot, { recursive: true, force: true });
+          removeRestoreInProgressMarker(inProgressPath, targetParent);
+        } catch (rollbackError) {
+          const keptTarget = resolve(moveAsidePath);
+          throw new Error(
+            `Restore failed before publishing ${resolve(input.dataRoot)} and rolling back failed. The replaced Data Root remains complete at ${keptTarget}; staging tree remains at ${resolve(stagingRoot)}. ${STOPPED_HOLD_GUIDE}`,
+            { cause: rollbackError }
+          );
+        }
+        throw error;
+      }
+      fsSync.rmSync(stagingRoot, { recursive: true, force: true });
+      removeRestoreInProgressMarker(inProgressPath, targetParent);
       throw error;
     }
 
-    // Either parent sync can fail after publication. Keep the predecessor until both succeed.
-    syncCanonicalDirectory(targetParent);
-    if (stagingParent !== targetParent) syncCanonicalDirectory(stagingParent);
-    if (predecessor === 'moved') {
-      rmSync(previousRoot, { recursive: true, force: true });
+    // Either parent sync can fail after publication. Keep the marker until both succeed.
+    try {
       syncCanonicalDirectory(targetParent);
+      if (stagingParent !== targetParent) syncCanonicalDirectory(stagingParent);
+    } catch (syncError) {
+      const keptDetail =
+        replaceExistingTarget && predecessor === 'moved'
+          ? ` and kept the replaced Data Root complete at ${resolve(replacedRoot)}`
+          : '';
+      throw new Error(
+        `Restore published ${resolve(input.dataRoot)}${keptDetail}, but syncing the parent directory failed. ${STOPPED_HOLD_GUIDE}`,
+        { cause: syncError }
+      );
     }
-    return verified;
+
+    // Release the lock on the moved-aside root before removing the empty shell or measuring the kept root.
+    if (input.targetLock && !targetLockReleased) {
+      releaseTargetLockRetention?.();
+      releaseTargetLockRetention = undefined;
+      releaseReplacedDataRootLock(input.targetLock);
+      targetLockReleased = true;
+    }
+
+    if (!replaceExistingTarget && predecessor === 'moved') {
+      fsSync.rmSync(emptyLockShell, { recursive: true, force: true });
+    }
+    removeRestoreInProgressMarker(inProgressPath, targetParent);
+
+    const replacedDataRoot =
+      replaceExistingTarget && predecessor === 'moved'
+        ? await buildReplacedDataRootInfo(resolve(replacedRoot), resolve(input.dataRoot))
+        : null;
+
+    return { ...verified, replacedDataRoot };
   } finally {
     try {
       if (publicationLock) releaseReplacedDataRootLock(publicationLock);
@@ -152,6 +318,235 @@ export async function restoreDataRootBackup(
       releaseTargetLockRetention?.();
     }
   }
+}
+
+/** Verifies destination free space before copying or moving any files. */
+async function assertRestoreFreeSpace(
+  stagingParent: string,
+  backupRoot: string,
+  verified: VerifiedDataRootBackup
+): Promise<void> {
+  const manifestPath = join(backupRoot, DATA_ROOT_BACKUP_MANIFEST_FILE);
+  const manifestBytes = BigInt(fsSync.lstatSync(manifestPath).size);
+  const requiredBytes = verified.manifest.contentInventory.reduce(
+    (sum, entry) => sum + BigInt(entry.bytes),
+    manifestBytes
+  );
+  const stats = await fsPromises.statfs(stagingParent, { bigint: true });
+  const availableBytes = stats.bsize > 0n && stats.bavail >= 0n ? stats.bavail * stats.bsize : 0n;
+  if (stats.bsize <= 0n || stats.bavail < 0n || availableBytes < requiredBytes) {
+    throw new Error(
+      `Not enough free disk space on ${stagingParent} to restore while keeping the replaced Data Root: ${requiredBytes} bytes required, ${availableBytes} bytes available. Free space or remove an older kept replaced Data Root, then try again.`
+    );
+  }
+}
+
+const REPLACED_STAMP_RE = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-(\d{6})(?:-.*)?|(.*))$/;
+
+/** Formats epoch milliseconds as compact UTC `YYYYMMDDTHHMMSSZ` (16-char fixed-width lexical order). */
+function formatUtcStamp(epochMs: number): string {
+  return new Date(epochMs)
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .replace(/\.\d+Z$/, 'Z');
+}
+
+/** Advances one `YYYYMMDDTHHMMSSZ` stamp by one UTC second. */
+function incrementUtcStampSecond(stamp: string): string {
+  const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(stamp);
+  if (!match) throw new Error(`Invalid UTC restore stamp: ${stamp}`);
+  const ms = Date.UTC(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4]),
+    Number(match[5]),
+    Number(match[6]) + 1
+  );
+  return formatUtcStamp(ms);
+}
+
+/**
+ * Returns the kept replaced Data Root that was replaced last beside `dataRoot`, by lexical order
+ * of its `<data-root>.replaced-<ID>` name, independent of filesystem timestamps.
+ */
+export function findLatestKeptReplacedRoot(dataRoot: string): string | null {
+  const resolved = resolve(dataRoot);
+  const targetParent = dirname(resolved);
+  const prefix = `${basename(resolved)}.replaced-`;
+  const candidates = readLayoutDirectory(targetParent)
+    .map((entry) => entry.name)
+    .filter((name) => name.startsWith(prefix) && REPLACED_STAMP_RE.test(name.slice(prefix.length)))
+    .sort(compareCodeUnits);
+  const latest = candidates.at(-1);
+  return latest ? join(targetParent, latest) : null;
+}
+
+/**
+ * Allocates a unique `<YYYYMMDDTHHMMSSZ>-<seq6>-<8hex>` suffix that always sorts strictly after
+ * every existing `<data-root>.replaced-*` sibling, even if the wall clock was set back.
+ */
+function allocateUniqueReplacedId(targetParent: string, dataRootBase: string): string {
+  const prefix = `${dataRootBase}.replaced-`;
+  const existingNames = readLayoutDirectory(targetParent).map((entry) => entry.name);
+  const existingSet = new Set(existingNames);
+  const stampedSuffixes = existingNames
+    .filter((name) => name.startsWith(prefix))
+    .map((name) => name.slice(prefix.length))
+    .filter((suffix) => REPLACED_STAMP_RE.test(suffix))
+    .sort(compareCodeUnits);
+
+  let stamp = formatUtcStamp(Date.now());
+  let seq = 0;
+
+  for (const suffix of stampedSuffixes) {
+    const match = REPLACED_STAMP_RE.exec(suffix);
+    if (!match) continue;
+    const rawStamp = `${match[1]}${match[2]}${match[3]}T${match[4]}${match[5]}${match[6]}Z`;
+    const hasSeq = match[7] !== undefined;
+    const effectiveStamp = hasSeq ? rawStamp : incrementUtcStampSecond(rawStamp);
+    const nextSeq = hasSeq ? Number.parseInt(match[7]!, 10) + 1 : 0;
+
+    if (compareCodeUnits(effectiveStamp, stamp) > 0) {
+      stamp = effectiveStamp;
+      seq = nextSeq;
+    } else if (effectiveStamp === stamp && nextSeq > seq) {
+      seq = nextSeq;
+    }
+  }
+
+  if (seq > 999_999) {
+    stamp = incrementUtcStampSecond(stamp);
+    seq = 0;
+  }
+
+  const maxStampedSuffix = stampedSuffixes.at(-1);
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const id = `${stamp}-${String(seq).padStart(6, '0')}-${randomBytes(4).toString('hex')}`;
+    if (
+      !existingSet.has(`${prefix}${id}`) &&
+      (maxStampedSuffix === undefined || compareCodeUnits(id, maxStampedSuffix) > 0)
+    ) {
+      return id;
+    }
+    seq += 1;
+    if (seq > 999_999) {
+      stamp = incrementUtcStampSecond(stamp);
+      seq = 0;
+    }
+  }
+  throw new Error('Could not allocate a unique name for the replaced Data Root.');
+}
+
+/** Strips any group or world permissions from the kept root without widening owner bits. */
+function enforcePrivateDirectoryMode(directory: string): void {
+  const mode = fsSync.lstatSync(directory).mode & 0o777;
+  if ((mode & 0o077) !== 0) {
+    fsSync.chmodSync(directory, mode & 0o700);
+  }
+}
+
+/** Writes and fsyncs the in-progress restore hold marker. */
+function writeRestoreInProgressMarker(path: string, marker: RestoreInProgressMarker): void {
+  const fd = fsSync.openSync(path, 'wx', 0o600);
+  try {
+    fsSync.writeFileSync(fd, `${JSON.stringify(marker, null, 2)}\n`, 'utf8');
+    fsSync.fsyncSync(fd);
+  } finally {
+    fsSync.closeSync(fd);
+  }
+}
+
+/** Removes the in-progress restore hold marker when present and syncs its parent directory. */
+function removeRestoreInProgressMarker(path: string, targetParent: string): void {
+  if (!fsSync.existsSync(path)) return;
+  fsSync.rmSync(path, { force: true });
+  syncCanonicalDirectory(targetParent);
+}
+
+/** Reads the in-progress marker best-effort for recovery error messages. */
+function readRestoreInProgressMarker(path: string): RestoreInProgressMarker | null {
+  try {
+    const parsed = JSON.parse(
+      fsSync.readFileSync(path, 'utf8')
+    ) as Partial<RestoreInProgressMarker>;
+    if (typeof parsed.dataRoot !== 'string' || typeof parsed.stagingRoot !== 'string') return null;
+    return {
+      dataRoot: parsed.dataRoot,
+      replacedRoot: typeof parsed.replacedRoot === 'string' ? parsed.replacedRoot : null,
+      stagingRoot: parsed.stagingRoot,
+      backupId: typeof parsed.backupId === 'string' ? parsed.backupId : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Builds the operator report for the kept replaced Data Root without ever failing the restore. */
+async function buildReplacedDataRootInfo(
+  replacedRoot: string,
+  restoredRoot: string
+): Promise<ReplacedDataRootInfo> {
+  const sizeBytes = measureRegularTreeBytes(replacedRoot);
+  const removeCommand = `rm -rf -- ${shellQuotePosix(replacedRoot)}`;
+  const [replacedEntities, restoredEntities] = await Promise.all([
+    listDataRootEntitiesReadOnly(replacedRoot),
+    listDataRootEntitiesReadOnly(restoredRoot),
+  ]);
+  if (!replacedEntities || !restoredEntities) {
+    return {
+      path: replacedRoot,
+      sizeBytes,
+      removeCommand,
+      inventoryStatus: 'unreadable',
+      inventoryNote:
+        'Could not read the replaced deployment to list its Workspaces and Users; inspect the kept directory manually before removing it.',
+      workspacesOnlyInReplaced: [],
+      usersOnlyInReplaced: [],
+    };
+  }
+  const restoredWorkspaceIds = new Set(restoredEntities.workspaces.map((entry) => entry.id));
+  const restoredUserIds = new Set(restoredEntities.users.map((entry) => entry.id));
+  return {
+    path: replacedRoot,
+    sizeBytes,
+    removeCommand,
+    inventoryStatus: 'listed',
+    inventoryNote: null,
+    workspacesOnlyInReplaced: replacedEntities.workspaces.filter(
+      (entry) => !restoredWorkspaceIds.has(entry.id)
+    ),
+    usersOnlyInReplaced: replacedEntities.users.filter((entry) => !restoredUserIds.has(entry.id)),
+  };
+}
+
+/** Sums regular-file bytes in a directory tree without following symlinks; returns null when unreadable. */
+function measureRegularTreeBytes(root: string): number | null {
+  let total = 0;
+  const pending = [root];
+  try {
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      for (const entry of fsSync.readdirSync(current, { withFileTypes: true })) {
+        const entryPath = join(current, entry.name);
+        const stat = fsSync.lstatSync(entryPath);
+        if (stat.isSymbolicLink()) continue;
+        if (stat.isDirectory()) {
+          pending.push(entryPath);
+        } else if (stat.isFile()) {
+          total += stat.size;
+        }
+      }
+    }
+    return total;
+  } catch {
+    return null;
+  }
+}
+
+/** Single-quotes a POSIX path safely for operator shell commands. */
+function shellQuotePosix(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 /**
@@ -180,28 +575,25 @@ function assertPathOutsideRoot(path: string, root: string, message: string): voi
  * component applies to the directory reached after the preceding alias, as the operating system does.
  * Publication renames staging and the target away, so no entry the supplied target traverses is
  * staging or lies inside it, and no entry its parent traverses is the target or lies inside it.
- * Every entry the derived predecessor traverses before its leaf is also a target entry, and the
- * root comparisons cover that leaf.
- *
- * @param backupInput Backup root as supplied.
- * @param backupRoot Resolved backup root.
- * @param stagingRoot Staging entry with a resolved parent.
- * @param targetRoot Target data root as supplied.
- * @param previousRoot Predecessor root derived from the supplied target.
- * @throws Error naming the first overlapping pair.
+ * Every entry the derived predecessor, replaced root, and hold marker traverse before their leaf
+ * is also a target entry, and the root comparisons cover those leaves.
  */
 async function assertRestorePathsSeparate(
   backupInput: string,
   backupRoot: string,
   stagingRoot: string,
   targetRoot: string,
-  previousRoot: string
+  previousRoot: string,
+  replacedRoot: string,
+  inProgressPath: string
 ): Promise<void> {
   const backupEntries = [...(await traversedPathEntries(backupInput)), backupRoot];
   const restoreRoots = [
     ['Restore staging root', stagingRoot],
     ['Target data root', targetRoot],
     ['Predecessor root', previousRoot],
+    ['Replaced data root', replacedRoot],
+    ['Restore hold marker', inProgressPath],
   ] as const;
   const roots: [string, string][] = [];
   for (const [name, path] of restoreRoots) {
@@ -251,7 +643,7 @@ async function traversedPathEntries(path: string): Promise<string[]> {
   for (let name = pending.shift(); name !== undefined; name = pending.shift()) {
     const entry = join(directory, name);
     entries.push(entry);
-    const stat = await lstat(entry).catch((error: NodeJS.ErrnoException) => {
+    const stat = await fsPromises.lstat(entry).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return undefined;
       throw error;
     });
@@ -261,9 +653,9 @@ async function traversedPathEntries(path: string): Promise<string[]> {
     }
     // Linux follows at most 40 links in one resolution.
     if (++links > 40) throw new Error(`Restore path follows too many aliases: ${path}`);
-    const target = await readlink(entry);
+    const target = await fsPromises.readlink(entry);
     const targetRoot = parse(target).root;
-    if (targetRoot) directory = resolve(directory, targetRoot);
+    if (targetRoot) directory = resolve(targetRoot);
     pending.unshift(...target.slice(targetRoot.length).split(separator));
   }
   return entries;
@@ -272,7 +664,7 @@ async function traversedPathEntries(path: string): Promise<string[]> {
 /** Resolves the existing portion of a restore path before appending any missing leaf entries. */
 async function resolveRestorePath(path: string): Promise<string> {
   try {
-    return await realpath(path);
+    return await fsPromises.realpath(path);
   } catch (error) {
     const parent = dirname(path);
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === path) throw error;
