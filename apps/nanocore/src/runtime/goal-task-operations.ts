@@ -22,6 +22,7 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import { type GoalRow, goalState, readGoal } from '../storage/lifecycle-bindings-agents.js';
+import { readTask } from '../storage/lifecycle-bindings-tasks.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import {
   authorizeWorkspaceCaller,
@@ -32,7 +33,7 @@ import {
 import { GOAL_COORDINATOR_AGENT_ID, isCoordinatorTurn } from './core-run-turns.js';
 import { readCard, readTaskLink, readTaskLinks, writeTaskLink } from './goal-cards.js';
 import { approvedDomain } from './goal-decisions.js';
-import { requireTaskTakesWork } from './goal-task-state.js';
+import { requireTaskTakesWork, taskKey } from './goal-task-state.js';
 import { createTask, createTaskEffects } from './goal-tasks.js';
 import { putItems } from './history-items.js';
 import {
@@ -118,7 +119,7 @@ const workerScope = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   caller,
   threadId: ThreadIdSchema,
-  turnId: TurnIdSchema,
+  turnId: TurnIdSchema.nullable(),
 });
 type WorkerScope = z.output<typeof workerScope>;
 const taskScope = z.strictObject({
@@ -131,9 +132,54 @@ const taskScope = z.strictObject({
   isGiven: z.boolean(),
   /** What is not any more as it was when the Coordinator sent the newest message to this Worker. */
   changed: z.enum(['plan', 'intent']).nullable(),
+  /** Whether the Goal Card or the Task has already started stopping or ended. */
+  ended: z.enum(['task', 'card']).nullable(),
 });
 /** What limits the Worker of a Task beside its own setup and the rights of the person. */
 export type GoalTaskScope = z.output<typeof taskScope>;
+
+/**
+ * Reads the current Goal Task scope inside an existing Workspace read transaction, or null when the
+ * Thread does not belong to a Goal Task. Pass `turnId: null` before a continuation Turn exists.
+ */
+export function readGoalTaskScopeInTx(
+  tx: StorageReadTx,
+  {
+    workspaceId,
+    threadId,
+    turnId,
+    now = Date.now(),
+  }: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string | null;
+    readonly now?: number;
+  }
+): GoalTaskScope | null {
+  const link = readTaskLink(tx, threadId);
+  if (!link) return null;
+  const row = readGoal(tx, { workspaceId, goalId: link.goalId });
+  const handoff = lastHandoff(tx, threadId, turnId);
+  const taskRow = readTask(tx, taskKey(workspaceId, threadId));
+  if (!row || !handoff || !taskRow) throw historyIntegrityError('goal-task-scope');
+  const card = readCard(tx, link.goalId, link.cardId).record;
+  const { resources } = StructuredWorkerDelegationRequestSchema.parse(
+    JSON.parse(requestText(tx, { workspaceId }, handoff))
+  );
+  const { activePlanVersionId, intentRevision } = row.goal;
+  // An older release did not record the intent. Such a Task is judged by its Plan alone.
+  const isOldIntent = ![undefined, intentRevision].includes(link.intentRevision);
+  return {
+    goalId: link.goalId,
+    responsibleUserId: row.goal.responsibleUserId,
+    domain: approvedDomain(tx, row, now),
+    resources: resources.flatMap((given) => (given.kind === 'policy' ? [given.resource] : [])),
+    isGiven: turnId !== null && handoff === turnId,
+    changed: link.planVersionId !== activePlanVersionId ? 'plan' : isOldIntent ? 'intent' : null,
+    ended:
+      card.cancelled || card.stopping ? 'card' : taskRow.fact.state !== 'Active' ? 'task' : null,
+  };
+}
 
 const ownerOf = ({ workspaceId }: { readonly workspaceId: string }) => ({
   kind: 'workspace' as const,
@@ -486,28 +532,11 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       caller.kind === 'core'
         ? { allowed: true, grant: caller }
         : { allowed: false, refusal: 'forbidden' },
-    handler: ({ tx }: StorageReadContext, input: WorkerScope): GoalTaskScope | null => {
-      const { workspaceId, threadId, turnId } = input;
-      const link = readTaskLink(tx, threadId);
-      if (!link) return null;
-      const row = readGoal(tx, { workspaceId, goalId: link.goalId });
-      const handoff = lastHandoff(tx, threadId, turnId);
-      if (!row || !handoff) throw historyIntegrityError('goal-task-scope');
-      const { resources } = StructuredWorkerDelegationRequestSchema.parse(
-        JSON.parse(requestText(tx, input, handoff))
-      );
-      const { activePlanVersionId, intentRevision } = row.goal;
-      // An older release did not record the intent. Such a Task is judged by its Plan alone.
-      const isOldIntent = ![undefined, intentRevision].includes(link.intentRevision);
-      return {
-        goalId: link.goalId,
-        responsibleUserId: row.goal.responsibleUserId,
-        domain: approvedDomain(tx, row, Date.now()),
-        resources: resources.flatMap((given) => (given.kind === 'policy' ? [given.resource] : [])),
-        isGiven: handoff === turnId,
-        changed:
-          link.planVersionId !== activePlanVersionId ? 'plan' : isOldIntent ? 'intent' : null,
-      };
-    },
+    handler: ({ tx }: StorageReadContext, input: WorkerScope): GoalTaskScope | null =>
+      readGoalTaskScopeInTx(tx, {
+        workspaceId: input.workspaceId,
+        threadId: input.threadId,
+        turnId: input.turnId,
+      }),
   },
 });

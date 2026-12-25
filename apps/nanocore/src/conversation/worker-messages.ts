@@ -79,6 +79,9 @@ export function createWorkerMessages(admission: TurnAdmission, nameNewThread: Na
       };
       const earlier = await findWorkerMessage(history, sent);
       const facts = earlier ? null : admitted();
+      if (facts && !newTask) {
+        await admission.checkGoalTaskContinuation(actor, workspaceId, thread.id, facts.agentId);
+      }
       const send: CheckedMessage['send'] = async (files) => {
         const work = facts
           ? await giveToWorker(history, { ...sent, filesPath: files?.path }, facts)

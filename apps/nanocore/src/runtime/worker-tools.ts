@@ -59,7 +59,6 @@ import {
   type TurnDecisionSubject,
   turnDecisionSubject,
 } from '../policy/worker-lineage-authorizer.js';
-import { evaluateGoalTaskAccess } from '../policy/workspace-access.js';
 import { requireRouteOn } from '../route-exposure.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -69,6 +68,7 @@ import type { CapturedCall } from './approved-commands.js';
 import { OPENKIT_GENERATIVE_MCP_ID, OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
 import type { GateRecord } from './gate.js';
 import { type GoalTaskScope, goalTaskOperations } from './goal-task-operations.js';
+import { evaluateGoalTaskEnvelopeEffect } from './goal-task-plan.js';
 import { createOpenkitGenerativeTools } from './openkit-generative-tools.js';
 import {
   type CaptureWorkerFile,
@@ -382,10 +382,7 @@ export function createWorkerTools(
     /** The Worker of a Task may use what its message names, and only as far as the Plan gives it. */
     const isInTask = (serverId: string, toolName: string) =>
       !goal ||
-      evaluateGoalTaskAccess({
-        domain: goal.domain,
-        resources: goal.resources,
-        responsibleHumanId: goal.responsibleUserId,
+      evaluateGoalTaskEnvelopeEffect(goal, {
         subject: decisionSubject.subject,
         operation: 'tool.use',
         resource: { kind: 'mcp-tool', workspaceId, serverId, toolName },
@@ -483,10 +480,7 @@ export function createWorkerTools(
         stillCurrent: () => !signal.aborted,
         finalKernel: () =>
           worker.goal
-            ? evaluateGoalTaskAccess({
-                domain: worker.goal.domain,
-                resources: worker.goal.resources,
-                responsibleHumanId: worker.goal.responsibleUserId,
+            ? evaluateGoalTaskEnvelopeEffect(worker.goal, {
                 subject: worker.decisionSubject.subject,
                 operation: 'tool.use',
                 resource: proposal.resource,

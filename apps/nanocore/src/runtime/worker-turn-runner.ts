@@ -1687,7 +1687,7 @@ export function createWorkerTurnRunner(deps: {
 
     const whyRefused = () =>
       whyLaunchIsRefused(
-        { dataRoot, automationStore },
+        { dataRoot, automationStore, runtimeConfig },
         {
           ...{ turn, storedTurn, start },
           queueEntryId: job.automationQueueEntryId ?? claim.queueEntryId,
@@ -2588,7 +2588,11 @@ export function createWorkerTurnRunner(deps: {
         }
 
         // 9. Register Worker session and wait for openkit-worker-v2 contract check (bounded by placement allowance)!
-        await planWorkerLogin(dataRoot, environmentPackage);
+        await planWorkerLogin(dataRoot, environmentPackage, {
+          admission: { dataRoot },
+          runtimeConfig,
+          record: { ...launchAuthority, threadId, turnId },
+        });
         const workerSecrets = await openWorkerSecrets(
           { dataRoot, runtimeConfig, vault },
           environmentPackage,

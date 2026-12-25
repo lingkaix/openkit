@@ -1,12 +1,21 @@
 import type { AgentEnvironmentPackage, WorkerCredentialFileBinding } from '@openkit/config-schema';
+import type { PolicyDecision } from '@openkit/policy-kernel';
 import type { Turn } from '@openkit/protocol';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { OperationError } from '../operation-error.js';
-import { selectorForSchedulerAdmission } from '../policy/worker-lineage-authorizer.js';
+import {
+  currentSchedulerAdmissionWorkspaceAuthority,
+  selectorForSchedulerAdmission,
+  turnDecisionSubject,
+} from '../policy/worker-lineage-authorizer.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
+import { goalTaskOperations } from './goal-task-operations.js';
+import { evaluateGoalTaskEnvelopeEffect, workspaceContainerResource } from './goal-task-plan.js';
 import { type ImageEnvironment, resolveNativeEnvironment } from './native-environment.js';
 import { readTeamToolSupply } from './team-tools.js';
 import { mayUseThread, policyAuthorFacts, type ThreadAccessEntry } from './thread-access.js';
@@ -70,6 +79,11 @@ export async function readWorkerSupply(
   };
   const person = selectorForSchedulerAdmission(run.authority);
   const authors = policyAuthorFacts(owner, workspaceId);
+  const goal = await getCoreStorageClient(dataRoot).read(
+    await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+    goalTaskOperations.ops.scope,
+    { workspaceId, threadId: turn.threadId, turnId: turn.id, caller: CORE_CALLER }
+  );
   const may = await withWorkerWorkspaceMembership(
     { dataRoot },
     {
@@ -81,10 +95,45 @@ export async function readWorkerSupply(
       const uses = (operation: string) =>
         audience !== null &&
         mayUseThread(owner, worker, workspaceId, audience, operation, { agentId: manifest.id });
+      const goalAllows = (operation: 'network.egress' | 'vault.use'): boolean => {
+        if (!goal) return true;
+        const decisionSubject = turnDecisionSubject(
+          { dataRoot },
+          { ...run.authority, threadId: turn.threadId, turnId: turn.id },
+          manifest.id,
+          {
+            goalTask: true,
+            isAgentCurrent: (id) =>
+              owner.runtimeConfig.current().agentManifests.some((candidate) => candidate.id === id),
+          }
+        );
+        if (!decisionSubject) return false;
+        let humanKernel: PolicyDecision | undefined;
+        const allowed = currentSchedulerAdmissionWorkspaceAuthority(
+          { dataRoot },
+          run.authority,
+          operation,
+          true,
+          {
+            onEvaluation: ({ decision }) => {
+              humanKernel = decision;
+            },
+          }
+        );
+        if (!allowed || !humanKernel) return false;
+        return (
+          evaluateGoalTaskEnvelopeEffect(goal, {
+            subject: decisionSubject.subject,
+            operation,
+            resource: workspaceContainerResource(workspaceId),
+            humanKernel,
+          }).kernel.effect === 'allow'
+        );
+      };
       return {
         write: uses('workspace.write'),
-        network: uses('network.egress'),
-        useVault: uses('vault.use'),
+        network: uses('network.egress') && goalAllows('network.egress'),
+        useVault: uses('vault.use') && goalAllows('vault.use'),
       };
     }
   );

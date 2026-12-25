@@ -6,7 +6,7 @@ import {
   ItemIdSchema,
   type UserMessageItemSchema,
 } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { commandInputHash } from '../storage/control-store-input.js';
@@ -29,6 +29,7 @@ import {
   type TaskSteerDisposition,
   type TaskSteerReport,
 } from '../storage/retained-work-items-v1.js';
+import { readGoalTaskScopeInTx } from './goal-task-operations.js';
 import { decodeStoredItem, readStoredItem } from './history-events.js';
 import { addItemEvidence, putItem, readSteerMembers } from './history-items.js';
 import { authorizeHistoryCaller, historyDbKey } from './history-operations.js';
@@ -177,10 +178,32 @@ function parseSteer(payload: unknown): SteerInput {
 
 /** Requires that this Turn still runs, and that its Agent, its Task and its Goal still want it to. */
 function requireRunningTurn(ctx: StorageReadContext, input: SteerInput): void {
-  const { state, record } = visibleTurn(ctx.tx, input, input.turnId);
+  const { state, record, turn } = visibleTurn(ctx.tx, input, input.turnId);
   if (state !== 'Running') refuse('steer_target_stale', 'steer-turn-state');
   if (agentMayRun(ctx.tx, input.turnId, input.threadId, record, ctx.generation))
     refuse('steer_target_stale', 'steer-turn-parents');
+  const goalTask = readGoalTaskScopeInTx(ctx.tx, {
+    workspaceId: input.owner.workspaceId,
+    threadId: input.threadId,
+    turnId: input.turnId,
+    now: Date.now(),
+  });
+  if (goalTask) {
+    const agentId = turn.agentId;
+    const allowed =
+      goalTask.ended === null &&
+      goalTask.domain !== null &&
+      agentId !== undefined &&
+      goalTask.domain.scope.subjects.some(
+        (subject) => subject.kind === 'agent' && subject.id === agentId
+      ) &&
+      goalTask.resources.every((resource) =>
+        goalTask.domain!.scope.resources.some(
+          (candidate) => policyDigest(candidate) === policyDigest(resource)
+        )
+      );
+    if (!allowed) refuse('steer_target_stale', 'steer-goal-envelope');
+  }
 }
 
 const SteerCommandSchema = StoredTaskSteerDeliveryV1Schema.omit({ inputDigest: true });

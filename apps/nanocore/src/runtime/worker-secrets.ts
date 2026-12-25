@@ -28,7 +28,7 @@ import {
   selectorForSchedulerAdmission,
   turnDecisionSubject,
 } from '../policy/worker-lineage-authorizer.js';
-import { evaluateGoalTaskAccess, evaluatePolicyKernel } from '../policy/workspace-access.js';
+import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -52,6 +52,7 @@ import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend
 import type { SecretFileReplacement } from '../vault/worker-secret-bindings.js';
 import { decideWorkspaceVaultEffect } from '../vault/workspace-vault-policy.js';
 import { goalTaskOperations } from './goal-task-operations.js';
+import { evaluateGoalTaskEnvelopeEffect, workspaceContainerResource } from './goal-task-plan.js';
 import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
 import { policyAuthorFacts } from './thread-access.js';
 
@@ -350,14 +351,7 @@ export async function openWorkerSecrets(
       goalTaskOperations.ops.scope,
       { workspaceId, threadId, turnId, caller: CORE_CALLER }
     );
-    const workspaceResource = {
-      kind: 'container' as const,
-      container: {
-        kind: 'workspace' as const,
-        id: workspaceId,
-        owner: { kind: 'workspace' as const, workspaceId },
-      },
-    };
+    const workspaceResource = workspaceContainerResource(workspaceId);
     const person = selectorForSchedulerAdmission(authority);
     const authors = policyAuthorFacts({ runtimeConfig }, workspaceId);
     return withWorkerWorkspaceMembership(
@@ -397,16 +391,14 @@ export async function openWorkerSecrets(
                 });
               }
               const humanKernel = rightOf(declaration);
-              const goalAccess = evaluateGoalTaskAccess({
-                domain: goal.domain,
-                resources: goal.resources,
-                responsibleHumanId: goal.responsibleUserId,
+              const goalAccess = evaluateGoalTaskEnvelopeEffect(goal, {
                 subject: decisionSubject.subject,
                 operation: 'vault.use',
                 resource: workspaceResource,
                 humanKernel,
               });
-              if (goalAccess.kernel.effect !== 'allow' || !goal.domain) return goalAccess;
+              if (goalAccess.kernel.effect !== 'allow' || !goal.domain || goal.ended !== null)
+                return goalAccess;
               const domainDecision = evaluatePolicyKernel({
                 subject: decisionSubject.subject,
                 operation: 'vault.use',

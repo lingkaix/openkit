@@ -1,8 +1,11 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { agentRequiredPlanRights } from '../agents/setup-resolver.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { withSchedulerLaunchAuthority } from '../policy/worker-lineage-authorizer.js';
-import { activeWorkspaceTargets } from '../storage/workspace-target.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import {
   deliverOutcomes,
   deliverWaitingOutcomes,
@@ -11,6 +14,8 @@ import {
   type SettledThread,
   waitingWorker,
 } from './gate-delivery.js';
+import { goalTaskOperations } from './goal-task-operations.js';
+import { whyGoalTaskEnvelopeRefuses } from './goal-task-plan.js';
 import type { TurnAdmission } from './turn-admission.js';
 import { admitOutcomeTurn } from './turn-commands.js';
 import type { TurnExecution } from './turn-execution.js';
@@ -34,10 +39,30 @@ export function createWorkerOutcomeDelivery(
     const { agentId, userId, profileId } = waiting;
     const triggerActor = { kind: 'user' as const, id: userId };
     const authority = { workspaceId, triggerActor, credentialRef: null, serverAdminTokenId: null };
-    const exists = runtimeConfig.current().agentManifests.some(({ id }) => id === agentId);
+    const snapshot = runtimeConfig.current();
+    const exists = snapshot.agentManifests.some(({ id }) => id === agentId);
+    const humanKernel = exists
+      ? await withSchedulerLaunchAuthority({ dataRoot }, authority, (allowed) => allowed)
+      : null;
+    if (!humanKernel) {
+      await deliverOutcomes(dataRoot, workspaceId, threadId, { agentId, userId });
+      return;
+    }
+    const goalTask = await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+      goalTaskOperations.ops.scope,
+      { workspaceId, threadId, turnId: null, caller: CORE_CALLER }
+    );
     if (
-      !exists ||
-      !(await withSchedulerLaunchAuthority({ dataRoot }, authority, (allowed) => allowed))
+      goalTask &&
+      whyGoalTaskEnvelopeRefuses(goalTask, {
+        workspaceId,
+        agentId,
+        responsibleUserId: userId,
+        humanKernel,
+        requiredRights: agentRequiredPlanRights(snapshot, workspaceId, agentId),
+        isGiven: false,
+      })
     ) {
       await deliverOutcomes(dataRoot, workspaceId, threadId, { agentId, userId });
       return;

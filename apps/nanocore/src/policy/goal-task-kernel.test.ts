@@ -6,6 +6,16 @@ import {
 import { policyDigest } from '@openkit/protocol/digest';
 import { describe, expect, it } from 'vitest';
 import type { z } from 'zod';
+import {
+  resolveAgentOptionalPlanRights,
+  resolveAgentRequiredPlanRights,
+} from '../agents/setup-resolver.js';
+import {
+  evaluateGoalTaskEnvelopeEffect,
+  whyGoalTaskEnvelopeRefuses,
+  whyPlanRefuses,
+  workspaceContainerResource,
+} from '../runtime/goal-task-plan.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import {
   evaluateGoalTaskAccess,
@@ -258,5 +268,266 @@ describe('Goal Task native Kernel projection', () => {
     });
     expect(humanKernel.effect).toBe('deny');
     expect(evaluateGoalTaskAccess(input({ humanKernel })).kernel).toEqual(humanKernel);
+  });
+
+  it('derives required and optional Plan setup rights from credentials, harness login, and Sandbox network', () => {
+    expect(resolveAgentRequiredPlanRights({ id: 'plain' })).toEqual([]);
+    expect(resolveAgentOptionalPlanRights({ id: 'plain' })).toEqual([]);
+    expect(
+      resolveAgentRequiredPlanRights({
+        id: 'optional-unbound',
+        sandbox: {
+          credentialDeclarations: [
+            {
+              id: 'opt',
+              requirementId: 'opt',
+              visibility: 'runtime-env',
+              targetEnvVarName: 'OPT',
+              purpose: 'Optional',
+              required: false,
+            },
+          ],
+          filesystem: [],
+          network: [],
+        },
+      })
+    ).toEqual([]);
+    expect(
+      resolveAgentRequiredPlanRights({
+        id: 'login-agent',
+        sandbox: {
+          credentialDeclarations: [
+            {
+              id: 'codex-login',
+              requirementId: 'codex-login',
+              vaultGrantId: 'grant_1',
+              visibility: 'runtime-token',
+              consumer: 'codex-login',
+            },
+          ],
+          filesystem: [],
+          network: [],
+        },
+      })
+    ).toEqual(['vault.use']);
+    const secretAndNetwork = {
+      id: 'secret-and-network',
+      sandbox: {
+        credentialDeclarations: [
+          {
+            id: 'gh',
+            requirementId: 'gh',
+            visibility: 'runtime-file' as const,
+            targetPath: '/sandbox/secrets/gh',
+            purpose: 'Secret',
+            required: true,
+          },
+        ],
+        filesystem: [],
+        network: [
+          {
+            id: 'api',
+            host: 'api.example.test',
+            port: 443,
+            protocol: 'rest' as const,
+            access: 'read-only' as const,
+            binaries: ['/usr/bin/curl'],
+            purpose: 'API',
+            scope: 'session' as const,
+          },
+        ],
+      },
+    };
+    expect(resolveAgentRequiredPlanRights(secretAndNetwork, undefined)).toEqual(['vault.use']);
+    expect(resolveAgentOptionalPlanRights(secretAndNetwork, undefined)).toEqual(['network.egress']);
+  });
+
+  it('enforces setup rights, continuation rules, and ended states in the shared Goal envelope', () => {
+    const turnKernel = evaluatePolicyKernel({
+      facts: {
+        userId: humanId,
+        activeUser: true,
+        administrator: false,
+        credential: { kind: 'session', current: true, workspaceBound: true, readOnly: false },
+      },
+      target: { kind: 'workspace', workspaceId, active: true, membership: 'member' },
+      operation: 'turn.run',
+      mutating: true,
+    });
+    const wsResource = workspaceContainerResource(workspaceId);
+    const domainWithVaultOnly = PolicyDelegationV1Schema.parse({
+      ...domain,
+      scope: {
+        ...domain.scope,
+        actions: ['tool.use', 'vault.use'],
+        resources: [resource, wsResource],
+      },
+    });
+    const domainWithBoth = PolicyDelegationV1Schema.parse({
+      ...domain,
+      scope: {
+        ...domain.scope,
+        actions: ['tool.use', 'vault.use', 'network.egress'],
+        resources: [resource, wsResource],
+      },
+    });
+
+    // Missing from Plan takes precedence even when Task also omitted the Workspace container.
+    expect(
+      whyPlanRefuses({
+        domain,
+        resources: [resource],
+        workspaceId,
+        agentId: 'design-worker',
+        humanKernel: turnKernel,
+        requiredRights: ['vault.use', 'network.egress'],
+      })
+    ).toEqual({
+      code: 'goal_task_not_allowed',
+      status: 403,
+      message:
+        'The chosen Agent needs the rights vault.use and network.egress on this Workspace, and the approved Plan does not grant them. Propose a new Plan that grants vault.use and network.egress on this Workspace container, and wait for approval.',
+    });
+    // Names only the right that is actually missing from the Plan.
+    expect(
+      whyPlanRefuses({
+        domain: domainWithVaultOnly,
+        resources: [resource],
+        workspaceId,
+        agentId: 'design-worker',
+        humanKernel: turnKernel,
+        requiredRights: ['vault.use', 'network.egress'],
+      })
+    ).toEqual({
+      code: 'goal_task_not_allowed',
+      status: 403,
+      message:
+        'The chosen Agent needs the right network.egress on this Workspace, and the approved Plan does not grant it. Propose a new Plan that grants network.egress on this Workspace container, and wait for approval.',
+    });
+    // Text 4 appears only when the Plan grants every required setup right and the Task omitted Workspace container.
+    expect(
+      whyPlanRefuses({
+        domain: domainWithBoth,
+        resources: [resource],
+        workspaceId,
+        agentId: 'design-worker',
+        humanKernel: turnKernel,
+        requiredRights: ['vault.use', 'network.egress'],
+      })
+    ).toEqual({
+      code: 'goal_task_not_allowed',
+      status: 403,
+      message:
+        'The chosen Agent needs the rights vault.use and network.egress on this Workspace, and this Task request does not name this Workspace container in its policy resources. Include this Workspace container in the Task policy resources and give the work again.',
+    });
+    expect(
+      whyPlanRefuses({
+        domain: domainWithBoth,
+        resources: [resource, wsResource],
+        workspaceId,
+        agentId: 'design-worker',
+        humanKernel: turnKernel,
+        requiredRights: ['vault.use', 'network.egress'],
+      })
+    ).toBeNull();
+
+    const baseScope = {
+      goalId: 'goal',
+      responsibleUserId: humanId,
+      domain,
+      resources: [resource],
+      isGiven: false,
+      changed: null as 'plan' | 'intent' | null,
+      ended: null as 'task' | 'card' | null,
+    };
+    // Non-responsible caller refused with exact S-8 text.
+    expect(
+      whyGoalTaskEnvelopeRefuses(baseScope, {
+        workspaceId,
+        agentId: 'design-worker',
+        responsibleUserId: testEntityId('usr', 'other-member'),
+        humanKernel: turnKernel,
+      })
+    ).toEqual({
+      code: 'goal_task_not_allowed',
+      status: 403,
+      message:
+        'Only the person responsible for this Goal can continue its Task. You can start a Task of your own.',
+    });
+    // Cancelled Card and ended Task reuse existing 409 codes and messages.
+    expect(
+      whyGoalTaskEnvelopeRefuses(
+        { ...baseScope, ended: 'card' },
+        {
+          workspaceId,
+          agentId: 'design-worker',
+          responsibleUserId: humanId,
+          humanKernel: turnKernel,
+        }
+      )
+    ).toMatchObject({ code: 'card_cancelled', status: 409 });
+    expect(
+      whyGoalTaskEnvelopeRefuses(
+        { ...baseScope, ended: 'task' },
+        {
+          workspaceId,
+          agentId: 'design-worker',
+          responsibleUserId: humanId,
+          humanKernel: turnKernel,
+        }
+      )
+    ).toMatchObject({ code: 'task_ended', status: 409 });
+    // Intent revision and Plan change refuse waiting Coordinator-given work, not continuations under a matching Plan.
+    expect(
+      whyGoalTaskEnvelopeRefuses(
+        { ...baseScope, isGiven: true, changed: 'intent' },
+        {
+          workspaceId,
+          agentId: 'design-worker',
+          responsibleUserId: humanId,
+          humanKernel: turnKernel,
+          isGiven: true,
+        }
+      )
+    ).toMatchObject({ code: 'goal_task_not_allowed', status: 403 });
+    expect(
+      whyGoalTaskEnvelopeRefuses(
+        { ...baseScope, changed: 'intent' },
+        {
+          workspaceId,
+          agentId: 'design-worker',
+          responsibleUserId: humanId,
+          humanKernel: turnKernel,
+          isGiven: false,
+        }
+      )
+    ).toBeNull();
+    expect(
+      whyGoalTaskEnvelopeRefuses(
+        { ...baseScope, domain: domainWithBoth, changed: 'plan' },
+        {
+          workspaceId,
+          agentId: 'design-worker',
+          responsibleUserId: humanId,
+          humanKernel: turnKernel,
+          isGiven: false,
+        }
+      )
+    ).toBeNull();
+    // Ended Task/Card forces canonical kernel denial even when a domain object is present.
+    expect(
+      evaluateGoalTaskEnvelopeEffect(
+        { ...baseScope, ended: 'card' },
+        { subject, operation: 'tool.use', resource, humanKernel: input().humanKernel }
+      ).kernel.effect
+    ).toBe('deny');
+    expect(
+      evaluateGoalTaskEnvelopeEffect(baseScope, {
+        subject,
+        operation: 'tool.use',
+        resource,
+        humanKernel: input().humanKernel,
+      }).kernel.effect
+    ).toBe('allow');
   });
 });

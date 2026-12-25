@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,8 +7,8 @@ import {
   type AgentEnvironmentPackage,
   AgentEnvironmentPackageSchema,
 } from '@openkit/config-schema';
-import { allocateEntityId } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { allocateEntityId, deriveEntityId, PolicyDelegationV1Schema } from '@openkit/protocol';
+import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -20,11 +20,18 @@ import {
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import {
+  createStructuredWorkerDelegationRequest,
+  serializeStructuredWorkerDelegationRequest,
+} from '../internal-agents/delegation.js';
+import { workspaceContainerResource } from '../runtime/goal-task-plan.js';
+import { workerInputId } from '../runtime/turn-command-operations.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import { createWorkerLogin, planWorkerLogin } from '../runtime/worker-login.js';
 import { closeRevokedCredentialBindings } from '../vault/vault-operation-implementations.js';
 import * as vaultStorage from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { inlineContentBody } from './content-body.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 import * as executionStorage from './execution-turn-storage-ops.js';
@@ -55,7 +62,13 @@ afterEach(async () => {
 });
 
 /** A running Worker whose package declares a login that its owner shared with the Workspace. */
-async function runningWorker(material = { access: ACCESS, account: ACCOUNT }) {
+async function runningWorker(
+  material = { access: ACCESS, account: ACCOUNT },
+  options: {
+    readonly skipPlan?: boolean;
+    readonly runtimeConfig?: Pick<RuntimeConfigManager, 'current'>;
+  } = {}
+) {
   const ownerId = allocateEntityId('usr');
   const fixture = createStorageFixture([ownerId]);
   cleanups.push(() => fixture.close());
@@ -120,7 +133,7 @@ async function runningWorker(material = { access: ACCESS, account: ACCOUNT }) {
   const { threadId, turnId, launchId } = environment.scope;
   const attemptId = allocateEntityId('attempt');
   const harnessHandleId = `handle-${launchId}`;
-  await planWorkerLogin(dataRoot, environment);
+  if (!options.skipPlan) await planWorkerLogin(dataRoot, environment);
 
   let hasOpenAttempt = true;
   let deadline = deadlineFromTimeoutMs(60_000);
@@ -154,7 +167,12 @@ async function runningWorker(material = { access: ACCESS, account: ACCOUNT }) {
   const app = new Hono() as unknown as CoreApp;
   broker.mountRoutes(app);
   createWorkerLogin(
-    { dataRoot, vault, admission: { dataRoot } as unknown as CoreServices['admission'] },
+    {
+      dataRoot,
+      vault,
+      admission: { dataRoot } as unknown as CoreServices['admission'],
+      ...(options.runtimeConfig ? { runtimeConfig: options.runtimeConfig } : {}),
+    },
     {
       gateway: broker.gateway,
       readWorkerAdmission,
@@ -584,6 +602,374 @@ it('says that a record is unknown and settles it when the Worker asks again', as
   lost.mockRestore();
   expect((await worker.send(worker.requests.complete)).status).toBe(204);
   expect(await worker.receipts()).toHaveLength(1);
+});
+
+// gh-698: Goal Task Codex Login delivery stays inside the approved Plan envelope.
+it('binds Goal Task Codex Login planning and live acquisition to vault.use inside the approved Plan', async () => {
+  const runtimeConfig = {
+    current: () => ({
+      agentManifests: [{ id: 'agent_codex_host' }],
+      workspaceConfigs: [],
+    }),
+  } as unknown as Pick<RuntimeConfigManager, 'current'>;
+  const worker = await runningWorker(undefined, { skipPlan: true, runtimeConfig });
+  const { fixture, dataRoot, environment, ownerId, workspaceId } = worker;
+  const { threadId, turnId } = environment.scope;
+  const now = new Date().toISOString();
+  const goalId = `g_${randomUUID()}`;
+  const goalThreadId = allocateEntityId('th');
+  const cardId = `gc_${randomUUID()}`;
+  const planVersionId = `gp_${randomUUID()}`;
+  const approvalRequestId = `ap_${randomUUID()}`;
+  const wsResource = workspaceContainerResource(workspaceId);
+  const goalAnchor = {
+    kind: 'goal' as const,
+    id: goalId,
+    owner: { kind: 'workspace' as const, workspaceId },
+  };
+  const commitmentBytes = JSON.stringify({
+    intentBasis: { revision: 0, intent: 'Use Codex login inside Goal' },
+    cards: [{ cardId, revision: 0, description: 'Work', priority: 1 }],
+    permittedAdjustments: 'Order',
+    completionEvidence: ['Done'],
+    boundaries: 'Workspace only',
+  });
+  const planDigest = `sha256:${sha256Hex(commitmentBytes)}`;
+
+  const writePlan = (
+    actions: readonly string[],
+    resources: readonly object[],
+    notAfter?: string
+  ) => {
+    const statement = PolicyDelegationV1Schema.parse({
+      id: 'goal-login-domain',
+      kind: 'delegation',
+      state: 'inactive',
+      purpose: 'goal-domain',
+      delegate: { kind: 'agent', id: 'goal-coordinator' },
+      author: { kind: 'human', id: ownerId },
+      authority: { kind: 'human', userId: ownerId },
+      authoredAt: now,
+      source: { workspaceId, goalId, planVersionId, planDigest, approvalRequestId },
+      scope: {
+        subjects: [{ kind: 'agent', id: 'agent_codex_host' }],
+        actions,
+        resources,
+      },
+      lifetime: { anchor: goalAnchor, ...(notAfter ? { notAfter } : {}) },
+    });
+    const governedIntent = JSON.stringify({
+      operation: 'goal.plan.approve',
+      goalId,
+      planVersionId,
+      digest: planDigest,
+      bytes: commitmentBytes,
+      goalDomain: { statement, digest: policyDigest(statement) },
+    });
+    fixture.workspace
+      .prepare(
+        `INSERT OR REPLACE INTO pending_requests (
+           request_id, workspace_id, thread_id, raising_turn_id, request_item_id, kind, state,
+           resolution, requester_kind, responsible_user_id, governed_intent_json,
+           claim, delivery, created_at, updated_at, schema_version
+         ) VALUES (?, ?, ?, ?, ?, 'approval', 'resolved', 'granted', 'coordinator', ?, ?, 'finished', 'delivered', ?, ?, 1)`
+      )
+      .run(
+        approvalRequestId,
+        workspaceId,
+        goalThreadId,
+        turnId,
+        allocateEntityId('it'),
+        ownerId,
+        governedIntent,
+        now,
+        now
+      );
+  };
+
+  const writeGoalRow = (intentRevision: number) => {
+    const goalPayload = JSON.stringify({
+      schemaVersion: 1,
+      goalId,
+      workspaceId,
+      threadId: goalThreadId,
+      responsibleUserId: ownerId,
+      responsibleActorContext: { userId: ownerId, kind: 'session' },
+      intent: 'Use Codex login inside Goal',
+      intentRevision,
+      intentHistory: [
+        { revision: 0, intent: 'Use Codex login inside Goal', actorId: ownerId, at: now },
+      ],
+      activePlanVersionId: planVersionId,
+      proposedPlanVersionId: null,
+      changeRevision: 1,
+      consideredRevision: 1,
+      stopping: null,
+      disposition: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    fixture.workspace
+      .prepare(
+        `INSERT OR REPLACE INTO goals (goal_id, thread_id, payload_json, schema_version)
+         VALUES (?, ?, ?, 1)`
+      )
+      .run(goalId, goalThreadId, goalPayload);
+  };
+
+  const writeCardRow = (cancelled: boolean) => {
+    const cardPayload = JSON.stringify({
+      schemaVersion: 1,
+      goalId,
+      cardId,
+      description: 'Work',
+      priority: 1,
+      revision: 0,
+      cancelled,
+      cancellationReason: cancelled ? 'Stopped' : null,
+      stopping: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    fixture.workspace
+      .prepare(
+        `INSERT OR REPLACE INTO goal_cards (card_id, goal_id, payload_json, schema_version)
+         VALUES (?, ?, ?, 1)`
+      )
+      .run(cardId, goalId, cardPayload);
+  };
+
+  writeGoalRow(0);
+  writeCardRow(false);
+  fixture.workspace
+    .prepare(
+      `INSERT INTO goal_plan_versions (plan_version_id, goal_id, payload_json, schema_version)
+       VALUES (?, ?, ?, 1)`
+    )
+    .run(
+      planVersionId,
+      goalId,
+      JSON.stringify({
+        schemaVersion: 1,
+        planVersionId,
+        goalId,
+        sequence: 1,
+        bytes: commitmentBytes,
+        digest: planDigest,
+        commitment: JSON.parse(commitmentBytes),
+        pendingRequestId: approvalRequestId,
+        createdAt: now,
+      })
+    );
+  fixture.workspace
+    .prepare(
+      `INSERT INTO goal_card_tasks (thread_id, goal_id, card_id, payload_json, schema_version)
+       VALUES (?, ?, ?, ?, 1)`
+    )
+    .run(
+      threadId,
+      goalId,
+      cardId,
+      JSON.stringify({
+        schemaVersion: 1,
+        goalId,
+        cardId,
+        threadId,
+        planVersionId,
+        cardRevision: 0,
+        intentRevision: 0,
+      })
+    );
+  fixture.workspace
+    .prepare(
+      `INSERT INTO control_threads (
+         id, workspace_id, status, schema_version, revision, record_json, agent_scopes_json, task_instances_json
+       ) VALUES (?, ?, 'active', 1, 1, ?, '{}', ?)`
+    )
+    .run(
+      threadId,
+      workspaceId,
+      JSON.stringify({
+        id: threadId,
+        owner: { kind: 'workspace', workspaceId },
+        entryPath: 'conversation',
+        name: 'Codex Login Task',
+        preview: 'Codex Login Task',
+        status: 'active',
+        visibility: 'workspace',
+        threadSource: 'worker',
+        parentThreadId: goalThreadId,
+        createdAt: now,
+        updatedAt: now,
+      }),
+      JSON.stringify({
+        [threadId]: {
+          taskId: threadId,
+          workspaceId,
+          dbGeneration: 1,
+          threadId,
+          agentScopeKey: `ws:${workspaceId}:1:task:${threadId}`,
+          originalKey: `task-create:${threadId}`,
+          state: 'Active',
+          revision: 1,
+          parent: { kind: 'goal', goalId, cardId },
+          target_terminal: null,
+          terminalReason: null,
+          cleanup_unresolved: false,
+          unresolvedIds: [],
+          terminalReceiptKey: null,
+        },
+      })
+    );
+  fixture.workspace
+    .prepare(
+      `INSERT INTO control_turns (
+         id, thread_id, status, schema_version, revision, record_json, admission_order, thread_read_order
+       ) VALUES (?, ?, 'Running', 1, 1, ?, 1, 1)`
+    )
+    .run(
+      turnId,
+      threadId,
+      JSON.stringify({
+        id: turnId,
+        threadId,
+        owner: { kind: 'workspace', workspaceId },
+        agentId: 'agent_codex_host',
+        triggerActor: { kind: 'user', id: ownerId },
+        error: null,
+        configVersion: null,
+        startedAt: now,
+        completedAt: null,
+        durationMs: null,
+      })
+    );
+  const handoffItemId = deriveEntityId('it', ['goal-task-handoff', turnId]);
+  const taskRequestText = serializeStructuredWorkerDelegationRequest(
+    createStructuredWorkerDelegationRequest({
+      objective: 'Work with Codex login',
+      acceptanceCriteria: ['Done'],
+      contextRefs: [{ kind: 'thread', id: goalThreadId }],
+      resources: [{ kind: 'policy', resource: wsResource, reason: 'Codex login uses Vault.' }],
+      expectedArtifacts: [],
+      verification: [{ kind: 'manual', description: 'Check' }],
+      reviewPolicy: { required: false, reviewers: ['human'], instructions: 'Check' },
+      escalationConditions: [],
+      constraints: { maxContextTokens: 4000, maxWorkerIterations: 1 },
+      reviewContext: null,
+    })
+  );
+  const inputItemId = workerInputId(turnId);
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const handoffItem = {
+    schemaVersion: 1,
+    id: handoffItemId,
+    owner,
+    threadId: goalThreadId,
+    turnId,
+    type: 'agent-handoff',
+    status: 'completed',
+    fromAgentId: 'goal-coordinator',
+    toAgentId: 'agent_codex_host',
+    reason: `Work directed to Thread ${threadId}.`,
+    createdAt: now,
+    completedAt: now,
+  };
+  const inputItem = {
+    schemaVersion: 1,
+    id: inputItemId,
+    owner,
+    threadId,
+    turnId,
+    type: 'user-message',
+    status: 'completed',
+    actor: { kind: 'user', id: ownerId },
+    text: taskRequestText,
+    createdAt: now,
+    completedAt: now,
+  };
+  fixture.workspace
+    .prepare(
+      `INSERT INTO control_product_entries (
+         kind, turn_id, sequence, id, revision, schema_version, content_json, identity_json,
+         is_current, turn_admission_order, item_order
+       ) VALUES ('item', ?, 1, ?, 1, 1, ?, ?, 1, 1, 1)`
+    )
+    .run(
+      turnId,
+      handoffItemId,
+      JSON.stringify({
+        status: 'completed',
+        ...inlineContentBody(owner, JSON.stringify(handoffItem)),
+      }),
+      JSON.stringify({ id: handoffItemId, turnId })
+    );
+  fixture.workspace
+    .prepare(
+      `INSERT INTO control_product_entries (
+         kind, turn_id, sequence, id, revision, schema_version, content_json, identity_json,
+         is_current, turn_admission_order, item_order
+       ) VALUES ('item', ?, 2, ?, 1, 1, ?, ?, 1, 1, 2)`
+    )
+    .run(
+      turnId,
+      inputItemId,
+      JSON.stringify({
+        status: 'completed',
+        ...inlineContentBody(owner, JSON.stringify(inputItem)),
+      }),
+      JSON.stringify({ id: inputItemId, turnId })
+    );
+
+  const authority = {
+    admission: { dataRoot },
+    runtimeConfig,
+    record: {
+      workspaceId,
+      threadId,
+      turnId,
+      triggerActor: { kind: 'user' as const, id: ownerId },
+      serverAdminTokenId: null,
+      credentialRef: null,
+    },
+  };
+
+  // 1. Plan WITHOUT vault.use refuses login planning.
+  writePlan(['tool.use'], [{ kind: 'container', container: goalAnchor }]);
+  await expect(planWorkerLogin(dataRoot, environment, authority)).rejects.toMatchObject({
+    code: 'worker_login_unavailable',
+  });
+
+  // 2. Plan WITH vault.use on Workspace container succeeds at planning and live acquisition.
+  writePlan(['tool.use', 'vault.use'], [{ kind: 'container', container: goalAnchor }, wsResource]);
+  await planWorkerLogin(dataRoot, environment, authority);
+  expect(await worker.send(worker.requests.acquire)).toMatchObject({
+    status: 200,
+    body: { accessToken: ACCESS, accountId: ACCOUNT },
+  });
+
+  // 3. Revising Goal intent keeps live login acquisition allowed.
+  writeGoalRow(1);
+  expect(await worker.send(worker.requests.acquire)).toMatchObject({
+    status: 200,
+    body: { accessToken: ACCESS, accountId: ACCOUNT },
+  });
+
+  // 4. Narrowing the Plan to drop vault.use immediately refuses live acquisition.
+  writePlan(['tool.use'], [{ kind: 'container', container: goalAnchor }]);
+  expect(await worker.send(worker.requests.acquire)).toMatchObject(refused);
+
+  // 5. Expiring the Plan (notAfter in the past) refuses live acquisition.
+  writePlan(
+    ['tool.use', 'vault.use'],
+    [{ kind: 'container', container: goalAnchor }, wsResource],
+    new Date(Date.now() - 60_000).toISOString()
+  );
+  expect(await worker.send(worker.requests.acquire)).toMatchObject(refused);
+
+  // 6. Cancelling the Card refuses live acquisition even while Plan domain is active.
+  writePlan(['tool.use', 'vault.use'], [{ kind: 'container', container: goalAnchor }, wsResource]);
+  writeCardRow(true);
+  expect(await worker.send(worker.requests.acquire)).toMatchObject(refused);
 });
 
 /** A token that names the second at which its own time is over. */

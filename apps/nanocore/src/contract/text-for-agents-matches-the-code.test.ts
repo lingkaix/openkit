@@ -272,10 +272,11 @@ it('rolling context summaries and built-in role prompts name only wire Tools off
   ] as const;
   expect(
     expectMessageToolsOffered(requestWithTools(goalTools), [
-      BUILT_IN_SYSTEM_PROMPTS['goal-orchestrator'],
+      assembleBuiltInSystemPrompt('goal-orchestrator'),
     ])
   ).toEqual([
     'goal_plan_propose',
+    'agent_list',
     'goal_task_dispatch',
     'knowledge_ask',
     'knowledge_tell',

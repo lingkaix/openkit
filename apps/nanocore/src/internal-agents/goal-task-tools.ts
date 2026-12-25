@@ -2,6 +2,7 @@ import type { JsonOperationId } from '@openkit/app-api-schemas';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
+import { agentOptionalPlanRights, agentRequiredPlanRights } from '../agents/setup-resolver.js';
 import type { Actor } from '../auth/identity.js';
 import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -77,7 +78,7 @@ const DispatchInputSchema = z.strictObject({
 
 /** The Tools with which the Coordinator of a Goal gives work to Workers and reads what came back. */
 export function createGoalTaskTools(
-  services: Pick<CoreServices, 'admission' | 'dataRoot' | 'invoke'>,
+  services: Pick<CoreServices, 'admission' | 'dataRoot' | 'invoke' | 'runtimeConfig'>,
   admission: TurnAdmission,
   { goal, actor, requireAuthority, requestId, asCoordinator, nameNewThread }: GoalTaskToolScope
 ): readonly AgentTool[] {
@@ -152,8 +153,13 @@ export function createGoalTaskTools(
       resources: work.resources.flatMap((given) =>
         given.kind === 'policy' ? [given.resource] : []
       ),
+      requiredRights: agentRequiredPlanRights(
+        services.runtimeConfig.current(),
+        workspaceId,
+        agentId
+      ),
     });
-    if (refusal) throw new OperationError(refusal.code, refusal.message, 403);
+    if (refusal) throw new OperationError(refusal.code, refusal.message, refusal.status);
     // A call whose answer was lost has given this Task already. It then only gets its Worker.
     let task = before;
     if (!task) {
@@ -230,7 +236,21 @@ export function createGoalTaskTools(
     createOperationTool('agent.list', {
       bound: [],
       values: () => ({}),
-      invoke: (_id, _value, signal) => asCoordinator('agent.list', signal),
+      invoke: async (_id, _value, signal) => {
+        const listed = (await asCoordinator('agent.list', signal)) as {
+          readonly items?: readonly ({ readonly id: string } & Record<string, unknown>)[];
+        };
+        if (!Array.isArray(listed?.items)) return listed;
+        const snapshot = services.runtimeConfig.current();
+        return {
+          ...listed,
+          items: listed.items.map((agent) => ({
+            ...agent,
+            requiredPlanRights: agentRequiredPlanRights(snapshot, workspaceId, agent.id),
+            optionalPlanRights: agentOptionalPlanRights(snapshot, workspaceId, agent.id),
+          })),
+        };
+      },
     }),
     ...TASK_READS.map((id) =>
       createOperationTool(id, {

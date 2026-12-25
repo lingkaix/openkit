@@ -423,6 +423,82 @@ export function resolveAgentSandboxNetwork(
   return mergeById(agentSandbox?.network ?? [], workspaceSandbox?.network ?? []);
 }
 
+/** Product operations on the Workspace container that an Agent's setup uses under a Goal Plan. */
+export type GoalPlanSetupRight = 'vault.use' | 'network.egress';
+
+/**
+ * Product operations on the Workspace container that one Agent's setup requires to start
+ * (credentials or harness login). Without these in the Plan, the Worker cannot start.
+ */
+export function resolveAgentRequiredPlanRights(
+  config: Pick<AgentManifest, 'id' | 'sandbox'>,
+  workspaceBinding?: WorkspaceConfig['workspace']['agents'][number]
+): readonly GoalPlanSetupRight[] {
+  const declarations = mergeById(
+    config.sandbox?.credentialDeclarations ?? [],
+    workspaceBinding?.sandbox?.credentialDeclarations ?? []
+  );
+  const bindingsByRequirement = new Set(
+    (workspaceBinding?.credentialBindings ?? []).map((binding) => binding.requirementId)
+  );
+  const needsVault = declarations.some((declaration) =>
+    'vaultGrantId' in declaration
+      ? true
+      : declaration.required || bindingsByRequirement.has(declaration.requirementId)
+  );
+  return needsVault ? ['vault.use'] : [];
+}
+
+/**
+ * Optional Workspace-container rights that one Agent's setup can use when granted by the Plan
+ * (`network.egress` for Sandbox egress rules; omitted rules leave the Sandbox offline).
+ */
+export function resolveAgentOptionalPlanRights(
+  config: Pick<AgentManifest, 'id' | 'sandbox'>,
+  workspaceBinding?: WorkspaceConfig['workspace']['agents'][number]
+): readonly GoalPlanSetupRight[] {
+  const usesNetwork =
+    resolveAgentSandboxNetwork(config.sandbox, workspaceBinding?.sandbox).length > 0;
+  return usesNetwork ? ['network.egress'] : [];
+}
+
+type PlanRightSnapshot = {
+  readonly agentManifests: readonly Pick<AgentManifest, 'id' | 'sandbox'>[];
+  readonly workspaceConfigs: readonly {
+    readonly workspaceId: string;
+    readonly config: Pick<WorkspaceConfig, 'workspace'>;
+  }[];
+};
+
+function findAgentSetupInputs(snapshot: PlanRightSnapshot, workspaceId: string, agentId: string) {
+  const manifest = snapshot.agentManifests.find((candidate) => candidate.id === agentId);
+  if (!manifest) return null;
+  const workspaceBinding = snapshot.workspaceConfigs
+    .find((entry) => entry.workspaceId === workspaceId)
+    ?.config.workspace.agents.find((binding) => binding.agentId === agentId);
+  return { manifest, workspaceBinding };
+}
+
+/** Resolves `resolveAgentRequiredPlanRights` from a loaded runtime configuration snapshot. */
+export function agentRequiredPlanRights(
+  snapshot: PlanRightSnapshot,
+  workspaceId: string,
+  agentId: string
+): readonly GoalPlanSetupRight[] {
+  const found = findAgentSetupInputs(snapshot, workspaceId, agentId);
+  return found ? resolveAgentRequiredPlanRights(found.manifest, found.workspaceBinding) : [];
+}
+
+/** Resolves `resolveAgentOptionalPlanRights` from a loaded runtime configuration snapshot. */
+export function agentOptionalPlanRights(
+  snapshot: PlanRightSnapshot,
+  workspaceId: string,
+  agentId: string
+): readonly GoalPlanSetupRight[] {
+  const found = findAgentSetupInputs(snapshot, workspaceId, agentId);
+  return found ? resolveAgentOptionalPlanRights(found.manifest, found.workspaceBinding) : [];
+}
+
 function resolveCredentialDeclarations(
   agentId: string,
   declarations: readonly (

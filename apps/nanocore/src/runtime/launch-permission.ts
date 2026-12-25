@@ -1,4 +1,6 @@
-import type { Turn } from '@openkit/protocol';
+import { responsibleUserIdForActor, type Turn } from '@openkit/protocol';
+import { agentRequiredPlanRights } from '../agents/setup-resolver.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
   type AutomationStore,
   verifyAutomationQueueEntryForDispatch,
@@ -9,15 +11,8 @@ import { findSchedulerAdmissionForOccurrenceOffMain } from '../storage/scheduler
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { goalTaskOperations } from './goal-task-operations.js';
-import { whyPlanRefuses } from './goal-task-plan.js';
+import { whyGoalTaskEnvelopeRefuses } from './goal-task-plan.js';
 import type { AdmittedTurn, TurnStart } from './turn-execution.js';
-
-/** Why work that waits does not start after a change of its Goal, in words for the Coordinator. */
-const CHANGED_SINCE = {
-  plan: 'The Plan under which this work was given is not the approved Plan any more. Read the Goal, and give the work again under the approved Plan.',
-  intent:
-    'The intent of the Goal has changed since this work was given. Read the Goal, and give the work again if it still serves the intent.',
-};
 
 /** A Worker Turn that has not started yet, and what admitted it. */
 export interface WaitingLaunch {
@@ -32,15 +27,21 @@ export interface WaitingLaunch {
  * Why what admitted a Worker Turn does not allow its start any more, or null while it does.
  *
  * A Turn can wait long for a Host. Everything that admitted it is asked again here and nowhere else:
- * the person that it works for, the occurrence of an Automation, and, when the Coordinator of a Goal
- * gave the work, the Plan and the intent that it was given under. After the start, the Tools of the
- * Worker have their own check.
+ * the person that it works for, the occurrence of an Automation, and, for every Turn of a Goal
+ * Task, the current approved Plan envelope (plus the exact Plan/intent basis for Coordinator-given
+ * work that has not started yet). After the start, the Tools, secrets, and login of the Worker
+ * have their own checks.
  */
 export async function whyLaunchIsRefused(
   {
     dataRoot,
     automationStore,
-  }: { readonly dataRoot: string; readonly automationStore: AutomationStore | undefined },
+    runtimeConfig,
+  }: {
+    readonly dataRoot: string;
+    readonly automationStore: AutomationStore | undefined;
+    readonly runtimeConfig: Pick<RuntimeConfigManager, 'current'>;
+  },
   { turn, storedTurn, start, queueEntryId }: WaitingLaunch
 ): Promise<{ readonly code: string; readonly message: string } | null> {
   const { workspaceId, threadId, turnId } = turn;
@@ -77,8 +78,15 @@ export async function whyLaunchIsRefused(
     goalTaskOperations.ops.scope,
     { workspaceId, threadId, turnId, caller: CORE_CALLER }
   );
-  if (!task?.isGiven) return null;
-  const { domain, resources, changed } = task;
-  if (changed) return { code: 'goal_task_not_allowed', message: CHANGED_SINCE[changed] };
-  return whyPlanRefuses({ domain, resources, workspaceId, agentId: agentId ?? '', humanKernel });
+  if (!task) return null;
+  const resolvedAgentId = agentId ?? '';
+  const refusal = whyGoalTaskEnvelopeRefuses(task, {
+    workspaceId,
+    agentId: resolvedAgentId,
+    responsibleUserId: responsibleUserIdForActor(triggerActor),
+    humanKernel,
+    requiredRights: agentRequiredPlanRights(runtimeConfig.current(), workspaceId, resolvedAgentId),
+    isGiven: task.isGiven,
+  });
+  return refusal ? { code: refusal.code, message: refusal.message } : null;
 }

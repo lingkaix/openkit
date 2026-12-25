@@ -3,7 +3,7 @@ import { expect } from 'vitest';
 import { type ModelRequest, toolNames } from './model-provider-stub.js';
 
 /* Operation-like dotted text that a prompt uses as Policy vocabulary, not as a Tool call. */
-const NOT_A_TOOL = new Set(['tool.use']);
+const NOT_A_TOOL = new Set(['tool.use', 'vault.use', 'network.egress']);
 
 /* Non-API canonical Tool names owned by NanoCore internal roles. */
 const INTERNAL_ONLY_TOOLS = [
