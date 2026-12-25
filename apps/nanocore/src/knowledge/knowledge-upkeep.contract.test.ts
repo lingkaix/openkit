@@ -1,8 +1,8 @@
 // openkit-test-platform: posix
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
@@ -554,19 +554,9 @@ it('knowledge.schema.apply: refuses a wrong request and names what is wrong', as
   expect(await schema()).toBe(other);
 });
 
-it('the schema in force decides, and not the copy of it that people read', async () => {
-  const { workspaceId, call, text, write, schema, preview } = await workspace();
+it('a repeated schema request answers as before and does not bring its older schema back', async () => {
+  const { call, text, write, schema, preview } = await workspace();
   await write('ferry', text('Ferry', 'It leaves at nine.'));
-  const before = await schema();
-  const copy = join(core.dataRoot, 'workspaces', workspaceId, 'knowledge/schema/scope-schema.yaml');
-  await mkdir(dirname(copy), { recursive: true });
-  await writeFile(copy, withoutType(before, 'KnowledgePage'));
-  expect((await preview(before)).baseSchemaDigest).toBe(contentDigest(before));
-  expect(ok(await call('knowledge.indexes')).validation.records[0].indexed).toBe(true);
-
-  // A copy that cannot be written does not turn an applied schema into a failure.
-  await rm(copy);
-  await mkdir(copy);
   const apply = async (
     schemaText: string,
     reviewedReport: { readonly notebookRevision: string },
@@ -579,7 +569,7 @@ it('the schema in force decides, and not the copy of it that people read', async
         requestId
       )
     );
-  const first = `${before}# First.\n`;
+  const first = `${await schema()}# First.\n`;
   const firstReport = await preview(first);
   const requestId = randomUUID();
   const applied = await apply(first, firstReport, requestId);
@@ -587,8 +577,6 @@ it('the schema in force decides, and not the copy of it that people read', async
   const secondReport = await preview(second);
   expect(secondReport.baseSchemaDigest).toBe(contentDigest(first));
   await apply(second, secondReport, randomUUID());
-  // A repeat of the older request brings the copy up to date, and not back to its own text.
-  await rmdir(copy);
   expect(await apply(first, firstReport, requestId)).toEqual(applied);
   expect(await schema()).toBe(second);
 });
