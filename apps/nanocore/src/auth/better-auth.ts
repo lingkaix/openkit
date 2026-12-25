@@ -10,9 +10,8 @@ import {
 import { betterAuth } from 'better-auth';
 import { APIError, createAuthEndpoint, createAuthMiddleware } from 'better-auth/api';
 
-import { resolveBindHost, resolveBindPort } from '../config/bind-host.js';
 import type { CoreMode } from '../config/mode.js';
-import type { OpenKitConfig } from '../config/openkit-config.js';
+import { type OpenKitConfig, resolveBindHost, resolveBindPort } from '../config/openkit-config.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   commitBetterAuthStage,

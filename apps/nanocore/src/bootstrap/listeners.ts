@@ -8,9 +8,8 @@ import { Server as TlsServer } from 'node:tls';
 import { type ServerType, serve } from '@hono/node-server';
 import { isLoopbackHost } from '../auth/loopback-host.js';
 import type { CoreApp } from '../composition/core-module.js';
-import { resolveBindHost, resolveBindPort } from '../config/bind-host.js';
 import type { CoreMode } from '../config/mode.js';
-import type { OpenKitConfig } from '../config/openkit-config.js';
+import { type OpenKitConfig, resolveBindHost, resolveBindPort } from '../config/openkit-config.js';
 import { NANOCORE_HTTP_SERVER_OPTIONS } from '../http-server-options.js';
 import { createListenerFetches } from '../nanohost-listener.js';
 import {
