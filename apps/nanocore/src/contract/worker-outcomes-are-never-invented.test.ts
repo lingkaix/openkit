@@ -74,34 +74,15 @@ describe('the end that a person sees of a Worker Turn', () => {
     });
   });
 
-  it.each([
-    [
-      'the record of its work',
-      (host: OutsideHost, asked: () => void) => {
-        host.exported = () => {
-          asked();
-          return null;
-        };
-      },
-    ],
-    [
-      'the files that it changed',
-      (host: OutsideHost, asked: () => void) => {
-        host.collected = (mode) => {
-          if (mode === 'baseline') return undefined;
-          asked();
-          return { outcome: 'effect_failed' };
-        };
-      },
-    ],
-  ])('is not completed when %s did not arrive', async (_what, lose) => {
+  it('is not completed when the record of its work did not arrive', async () => {
     // A-FLT-87, A-STO-44
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
     let missing = 0;
-    lose(host, () => {
+    host.exported = () => {
       missing += 1;
-    });
+      return null;
+    };
     const task = await startTask(core, workspaceId, owner);
     await eventually('the collection', async () => missing || undefined, host);
     await moment();
@@ -109,7 +90,7 @@ describe('the end that a person sees of a Worker Turn', () => {
   });
 
   it('names the part that could not be collected, and keeps the answer that arrived', async () => {
-    // A-FLT-87
+    // A-FLT-87, A-STO-44
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
     host.collected = (mode) => (mode === 'capture' ? { outcome: 'effect_failed' } : undefined);
