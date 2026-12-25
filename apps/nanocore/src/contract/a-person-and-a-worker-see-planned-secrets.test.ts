@@ -2,14 +2,13 @@
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   type Person,
   startCore,
-  stopCores,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -62,7 +61,6 @@ beforeAll(async () => {
   await writeFile(join(agents, 'other.agent.jsonc'), JSON.stringify(other));
 });
 
-afterEach(stopCores);
 afterAll(async () => {
   await disposeCores();
   await provider?.close();

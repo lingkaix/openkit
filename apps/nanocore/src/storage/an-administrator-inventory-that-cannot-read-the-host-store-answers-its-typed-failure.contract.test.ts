@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import Database from 'better-sqlite3';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, stopCores } from '../test-support/core-process.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { openBeforeTheHost, seedWorkers, type WorkerSeed } from '../test-support/outside-host.js';
 import { serverStoragePath } from './fs-layout.js';
@@ -20,7 +20,6 @@ describe('an administrator inventory that cannot read the Host store', () => {
     provider = await startModelProvider();
     seed = await seedWorkers(provider);
   }, 300_000);
-  afterEach(stopCores);
   afterAll(async () => {
     await disposeCores();
     await provider?.close();

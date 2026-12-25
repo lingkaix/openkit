@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { serverStoragePath } from '../storage/fs-layout.js';
 import {
   type Core,
@@ -12,7 +12,6 @@ import {
   type Reply,
   seedTeam,
   startCore,
-  stopCores,
 } from '../test-support/core-process.js';
 import { writeWorkspaceContent } from '../test-support/workspace-content.js';
 
@@ -36,7 +35,6 @@ beforeAll(async () => {
   await core.stop();
 });
 
-afterEach(stopCores);
 afterAll(disposeCores);
 
 const start = async () =>

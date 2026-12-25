@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
   type Core,
   copyRoot,
@@ -9,7 +9,6 @@ import {
   type Person,
   seedTeam,
   startCore,
-  stopCores,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
@@ -45,7 +44,6 @@ beforeEach(async () => {
   core = await startCore({ dataRoot, mode: 'server', identified: true });
 });
 
-afterEach(stopCores);
 afterAll(disposeCores);
 
 /** The owner of the Workspace asks for a grant, and gets what somebody can decide about. */

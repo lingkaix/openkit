@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, stopCores } from '../test-support/core-process.js';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { type Core, disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -23,10 +23,6 @@ let seed: WorkerSeed;
 beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
-});
-
-afterEach(async () => {
-  await stopCores();
 });
 
 afterAll(async () => {

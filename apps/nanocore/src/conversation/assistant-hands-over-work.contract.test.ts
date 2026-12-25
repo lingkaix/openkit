@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { handoffIds } from '../runtime/assistant-handoff.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -25,7 +25,6 @@ import {
 import {
   endOfTask,
   eventually,
-  type OutsideHost,
   openWorkers,
   seedWorkers,
   WORKER_AGENT,
@@ -54,24 +53,7 @@ afterAll(async () => {
   await provider?.close();
 });
 
-/** Every Core that a case opens ends with its case, so the cases of this file do not pile up. */
-const started: Core[] = [];
-
-afterEach(async () => {
-  for (const core of started.splice(0)) await core.kill();
-});
-
-async function open(seed: WorkerSeed): Promise<{ core: Core; host: OutsideHost }> {
-  const opened = await openWorkers(seed);
-  started.push(opened.core);
-  return opened;
-}
-
-/** Tracks one more Core that a case starts by itself. */
-function keep<T extends Core>(core: T): T {
-  started.push(core);
-  return core;
-}
+const open = openWorkers;
 
 type Call = { readonly name: string; readonly arguments: unknown };
 
@@ -528,9 +510,7 @@ describe('a confirmed proposal', () => {
     await core.kill();
     release();
     await busy;
-    const next = keep(
-      await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true })
-    );
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
     await host.connect();
     const { workspaceId, owner } = seed.team;
     const items = async () =>
@@ -609,7 +589,7 @@ it('starts nothing when nobody answered in time, and the conversation shows it',
   const item = await talking.ask();
   await host.disconnect();
   await core.stop();
-  const later = keep(await startCore({ dataRoot: core.dataRoot, mode: 'server', daysLater: 2 }));
+  const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', daysLater: 2 });
   const owner = await openSession(later, 'owner');
   const { workspaceId } = seed.team;
   const call = (operation: string, input: object) =>

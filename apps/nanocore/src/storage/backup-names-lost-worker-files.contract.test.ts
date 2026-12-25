@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Caller,
   type Core,
@@ -59,7 +59,6 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
   let reads: readonly ContentRead[];
   /** A Token of the administrator that outlives a day. */
   let nextDay: Caller;
-  const started: Core[] = [];
 
   beforeAll(async () => {
     provider = await startModelProvider();
@@ -87,19 +86,13 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
     await core.stop();
     written = core.dataRoot;
   });
-  afterEach(async () => {
-    for (const core of started.splice(0)) await core.kill();
-  });
   afterAll(async () => {
     await disposeCores();
     await provider?.close();
   });
 
-  const start = async (dataRoot: string, daysLater = 0) => {
-    const core = await startCore({ dataRoot, mode: 'server', identified: true, daysLater });
-    started.push(core);
-    return core;
-  };
+  const start = (dataRoot: string, daysLater = 0) =>
+    startCore({ dataRoot, mode: 'server', identified: true, daysLater });
 
   /** Asks as the administrator, and waits while another backup holds the Workspace. */
   const ask = async (core: Core, operation: string, input: object = {}) => {
@@ -391,7 +384,6 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
     // A-STO-30, A-STO-95
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
-    started.push(core);
     host.worker = (turn) => turn.start();
     const working = await startTask(core, workspaceId, owner);
     const turn = await workerTurn(host, working);

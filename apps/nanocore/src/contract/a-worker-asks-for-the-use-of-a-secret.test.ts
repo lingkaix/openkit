@@ -2,14 +2,13 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   type Reply,
   startCore,
-  stopCores,
 } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -85,7 +84,6 @@ beforeAll(async () => {
   await core.stop();
 });
 
-afterEach(stopCores);
 afterAll(async () => {
   await disposeCores();
   await provider?.close();

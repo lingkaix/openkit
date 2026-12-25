@@ -4,16 +4,9 @@ import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import {
-  type Core,
-  copyRoot,
-  disposeCores,
-  ok,
-  startCore,
-  stopCores,
-} from '../test-support/core-process.js';
+import { type Core, copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -53,7 +46,6 @@ beforeAll(async () => {
   config.workspace.defaultAgentId = WORKER_AGENT;
   await writeFile(path, JSON.stringify(config));
 });
-afterEach(stopCores);
 afterAll(async () => {
   await disposeCores();
   await provider?.close();

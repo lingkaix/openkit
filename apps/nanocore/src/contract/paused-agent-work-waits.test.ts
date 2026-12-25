@@ -1,8 +1,8 @@
 // openkit-test-platform: posix
 import { setTimeout } from 'node:timers/promises';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pauseAgentWork } from '../test-support/agent-work-pause.js';
-import { disposeCores, ok, startCore, stopCores } from '../test-support/core-process.js';
+import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import {
   type CoordinatorView,
   dispatchFor,
@@ -35,7 +35,6 @@ beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
 }, 300_000);
-afterEach(stopCores);
 afterAll(async () => {
   await disposeCores();
   await provider?.close();

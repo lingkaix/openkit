@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { chmod, cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Caller,
   type Core,
@@ -39,18 +39,8 @@ let written: string;
 let reads: readonly Omit<ContentRead, 'marker'>[];
 let original: ReadonlyMap<string, unknown>;
 
-const started: Core[] = [];
-
-async function start(dataRoot: string): Promise<Core> {
-  const core = await startCore({ dataRoot, mode: 'server', identified: true });
-  started.push(core);
-  return core;
-}
-
-// Every copy of the deployment listens for its Host at the same port, also after a case that failed.
-afterEach(async () => {
-  for (const core of started.splice(0)) await core.kill();
-});
+const start = (dataRoot: string): Promise<Core> =>
+  startCore({ dataRoot, mode: 'server', identified: true });
 
 /** Calls one operation, and waits while a backup that Core takes by itself holds the Workspace. */
 async function call(

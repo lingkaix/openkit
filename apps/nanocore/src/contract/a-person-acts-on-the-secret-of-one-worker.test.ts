@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeMissingCheck } from '../test-support/conversation-policy.js';
 import {
   type Core,
@@ -9,7 +9,6 @@ import {
   ok,
   type Person,
   type Reply,
-  stopCores,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -50,7 +49,6 @@ beforeAll(async () => {
     secrets.set(path, await storeSecret(seed, SECRET, path));
 });
 
-afterEach(stopCores);
 afterAll(async () => {
   await disposeCores();
   await provider?.close();

@@ -1,15 +1,8 @@
 // openkit-test-platform: posix
 import { createPublicKey, generateKeyPairSync, randomUUID, verify } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeMissingCheck } from '../test-support/conversation-policy.js';
-import {
-  type Core,
-  copyRoot,
-  disposeCores,
-  ok,
-  startCore,
-  stopCores,
-} from '../test-support/core-process.js';
+import { type Core, copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -109,7 +102,6 @@ beforeAll(async () => {
   seed = await seedWorkers(provider);
 });
 
-afterEach(stopCores);
 afterAll(async () => {
   await disposeCores();
   await provider?.close();

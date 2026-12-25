@@ -2,9 +2,9 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { type Core, disposeCores, ok, startCore, stopCores } from '../test-support/core-process.js';
+import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -47,7 +47,6 @@ beforeAll(async () => {
   config.workspace.defaultAgentId = WORKER_AGENT;
   await writeFile(path, JSON.stringify(config));
 });
-afterEach(stopCores);
 afterAll(async () => {
   await disposeCores();
   await provider?.close();

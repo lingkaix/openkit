@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { chmod, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, startCore, stopCores } from '../test-support/core-process.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -35,7 +35,6 @@ beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
 }, 300_000);
-afterEach(stopCores);
 afterAll(async () => {
   await disposeCores();
   await provider?.close();
