@@ -6497,19 +6497,25 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             )
               ? [...parsedIntent.interruptedTurnIds]
               : [];
-          const parsedSchemaChange =
-            parsedIntent.knowledgeSchemaChange !== undefined
-              ? WorkspaceRestoreKnowledgeSchemaChangeSchema.safeParse(
-                  parsedIntent.knowledgeSchemaChange
-                )
-              : null;
+          let knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChange | undefined;
+          if (parsedIntent.knowledgeSchemaChange !== undefined) {
+            const parsedSchemaChange = WorkspaceRestoreKnowledgeSchemaChangeSchema.safeParse(
+              parsedIntent.knowledgeSchemaChange
+            );
+            if (!parsedSchemaChange.success) {
+              throw refusal(
+                'recovery_required',
+                'workspace-restore-receipt-schema-change-corrupt',
+                'read'
+              );
+            }
+            knowledgeSchemaChange = parsedSchemaChange.data;
+          }
           return {
             status: 'match',
             record: projectRegistryRow(row),
             interruptedTurnIds,
-            ...(parsedSchemaChange?.success
-              ? { knowledgeSchemaChange: parsedSchemaChange.data }
-              : {}),
+            ...(knowledgeSchemaChange !== undefined ? { knowledgeSchemaChange } : {}),
           };
         }
       }
@@ -6860,15 +6866,21 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
                   )
                     ? [...w1Intent.interruptedTurnIds]
                     : [],
-                ...(w1Intent.knowledgeSchemaChange !== undefined &&
-                WorkspaceRestoreKnowledgeSchemaChangeSchema.safeParse(
-                  w1Intent.knowledgeSchemaChange
-                ).success
-                  ? {
-                      knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.parse(
-                        w1Intent.knowledgeSchemaChange
-                      ),
-                    }
+                ...(w1Intent.knowledgeSchemaChange !== undefined
+                  ? (() => {
+                      const parsedSchemaChange =
+                        WorkspaceRestoreKnowledgeSchemaChangeSchema.safeParse(
+                          w1Intent.knowledgeSchemaChange
+                        );
+                      if (!parsedSchemaChange.success) {
+                        throw refusal(
+                          'recovery_required',
+                          'workspace-restore-journal-schema-change-corrupt',
+                          'read'
+                        );
+                      }
+                      return { knowledgeSchemaChange: parsedSchemaChange.data };
+                    })()
                   : {}),
               }
             : null,

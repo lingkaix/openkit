@@ -187,6 +187,17 @@ export type FileWorkerRequest =
       readonly scopeSchemaText: string;
       /** Digest of each Source that this memory registers. Pages may cite only these. */
       readonly sourceDigests: ReadonlyMap<string, string>;
+      readonly suppressedPageIds?: readonly string[] | undefined;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'compute-suppression-impact';
+      readonly action: 'memory.forget' | 'knowledge.notebook.mask' | 'knowledge.server.mask';
+      readonly pageId: string;
+      readonly lastRevision: string;
+      readonly pageDigest: string;
+      readonly files: Readonly<Record<string, string>>;
+      readonly pageScopeId: string;
     }
   | {
       readonly id: number;
@@ -802,6 +813,19 @@ export interface FileWorkerNotebookValidation {
     readonly target?: string;
   }[];
   readonly diagnosticsTruncated: boolean;
+}
+
+/** Off-Main suppression impact analysis (citing pages, navigation rewrites, confirmation digest). */
+export interface FileWorkerSuppressionImpact {
+  readonly action: 'memory.forget' | 'knowledge.notebook.mask' | 'knowledge.server.mask';
+  readonly affected: {
+    readonly citingPageIds: readonly string[];
+    readonly overviewEntriesRemoved: number;
+    readonly logEntriesRemoved: number;
+  };
+  readonly notice: string;
+  readonly confirmationDigest: string;
+  readonly navigationChanges: Readonly<Record<string, string>>;
 }
 
 /** Content that its owner refuses. The asking thread throws the same Notebook error. */

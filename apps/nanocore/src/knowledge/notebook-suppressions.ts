@@ -1,29 +1,61 @@
-import { posix } from 'node:path';
-import type { NotebookMaskRecord } from '@openkit/app-api-schemas';
+import {
+  type KnowledgeConflictDetails,
+  KnowledgeConflictDetailsSchema,
+  type NotebookMaskRecord,
+  type SuppressionConfirmationDetails,
+  SuppressionConfirmationDetailsSchema,
+} from '@openkit/app-api-schemas';
 import { compareCodeUnits } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { z } from 'zod';
+import { decodeContinuation, encodeContinuation } from '../evidence-paging.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
-import { fileWorkerExists } from '../storage/file-worker-client.js';
-import { userDbPath } from '../storage/fs-layout.js';
-import type { StorageCaller } from '../storage/storage-caller.js';
-import { APPROVED_STORAGE_REFUSALS } from '../storage/storage-refusals.js';
-import { serverKnowledgeTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
-  serverNotebookStorageOperations,
-  userNotebookStorageOperations,
-  workspaceNotebookStorageOperations,
+  fileWorkerComputeSuppressionImpact,
+  fileWorkerSyncTree,
+} from '../storage/file-worker-client.js';
+import { APPROVED_STORAGE_REFUSALS } from '../storage/storage-refusals.js';
+import type {
+  NotebookSuppressionPageInput,
+  NotebookSuppressPagesOutput,
 } from '../storage-operations/knowledge.js';
 import { pageBytesContainCredentialPattern } from './credential-review.js';
-import type { NotebookSuppressionRecord } from './knowledge-records.js';
-import { NotebookError } from './notebook.js';
+import type { NotebookHeadRecord, NotebookSuppressionRecord } from './knowledge-records.js';
+import { type KnowledgeNotebook, NotebookError } from './notebook.js';
 import {
   extractOkfSourceReferences,
   parseKnowledgePageSourceReference,
   parseOkfDocument,
+  resolveRegisteredKnowledgeSourceReference,
 } from './okf.js';
+import {
+  type ActiveNotebookSuppressions,
+  computeSuppressionImpact,
+  emptySuppressions,
+  indexActiveSuppressions,
+  isNavigationFile,
+  navigationLinksSuppressedPage,
+  RESTORE_UNREADABLE_MASK_REASON,
+  SUPPRESSION_QUOTED_TEXT_NOTICE,
+  type SuppressionImpact,
+  type SuppressionScopeKind,
+  stripSuppressedNavigationLinks,
+} from './suppression-impact.js';
+
+export {
+  type ActiveNotebookSuppressions,
+  computeSuppressionImpact,
+  emptySuppressions,
+  indexActiveSuppressions,
+  isNavigationFile,
+  navigationLinksSuppressedPage,
+  RESTORE_UNREADABLE_MASK_REASON,
+  SUPPRESSION_QUOTED_TEXT_NOTICE,
+  type SuppressionImpact,
+  type SuppressionScopeKind,
+  stripSuppressedNavigationLinks,
+};
 
 /*
  * Single suppression gateway for forgotten (User Memory) and masked (Workspace & Server Knowledge)
@@ -36,204 +68,7 @@ import {
  *   and forces human Proposal review whenever a new agent page cites a masked page's recorded source.
  */
 
-export type SuppressionScopeKind = 'workspace' | 'user' | 'server-knowledge';
-
-/** Single constant pre-confirmation notice (`A-KNW-30`). */
-export const SUPPRESSION_QUOTED_TEXT_NOTICE =
-  'Conversations that quoted this page keep the quoted text.';
-
-/** Reason stored when Workspace restore masks backup pages because live masks were unreadable. */
-export const RESTORE_UNREADABLE_MASK_REASON =
-  'Masked at Workspace restore because the live mask records could not be read.';
-
-/** Active suppression index consulted by every Knowledge read and write path. */
-export interface ActiveNotebookSuppressions {
-  readonly scopeKind: SuppressionScopeKind;
-  readonly records: readonly NotebookSuppressionRecord[];
-  readonly byPageId: ReadonlyMap<string, NotebookSuppressionRecord>;
-  readonly suppressedPageIds: ReadonlySet<string>;
-  readonly suppressedPaths: ReadonlySet<string>;
-  readonly suppressedPageDigests: ReadonlySet<string>;
-  readonly suppressedSourceReferences: ReadonlySet<string>;
-  /** True when the page must be hidden from reads, listings, retrieval, history, and exports. */
-  hidesPage(pageId: string, content?: string, sourceReferences?: readonly string[]): boolean;
-  /** True when writing, importing, restoring, reversing, or accepting this page is refused. */
-  blocksWrite(path: string, content: string | null, sourceReferences?: readonly string[]): boolean;
-  /** True for Workspace/Server masks when a new agent page cites a masked page's source. */
-  requiresPersonForSourceRefs(sourceReferences: readonly string[]): boolean;
-  /** Filters hidden pages out of a file map and strips links to them from navigation files. */
-  filterVisibleFiles(files: Readonly<Record<string, string>>): Record<string, string>;
-}
-
 const contentDigestOf = (text: string): string => `sha256:${sha256Hex(text)}`;
-
-/** Builds the indexed view over active suppression rows (`liftedAt === null`). */
-export function indexActiveSuppressions(
-  scopeKind: SuppressionScopeKind,
-  rows: readonly NotebookSuppressionRecord[]
-): ActiveNotebookSuppressions {
-  const active = rows.filter((row) => row.liftedAt === null);
-  const byPageId = new Map<string, NotebookSuppressionRecord>();
-  const suppressedPageIds = new Set<string>();
-  const suppressedPaths = new Set<string>();
-  const suppressedPageDigests = new Set<string>();
-  const suppressedSourceReferences = new Set<string>();
-  for (const row of active) {
-    byPageId.set(row.pageId, row);
-    suppressedPageIds.add(row.pageId);
-    suppressedPaths.add(`${row.pageId}.md`);
-    suppressedPageDigests.add(row.pageDigest);
-    for (const ref of row.sourceReferences) {
-      suppressedSourceReferences.add(ref);
-    }
-  }
-
-  const hidesPage = (
-    pageId: string,
-    content?: string,
-    sourceReferences?: readonly string[]
-  ): boolean => {
-    if (active.length === 0) return false;
-    if (suppressedPageIds.has(pageId)) return true;
-    if (scopeKind === 'user') {
-      if (content !== undefined && suppressedPageDigests.has(contentDigestOf(content))) {
-        return true;
-      }
-      const refs =
-        sourceReferences ??
-        (content !== undefined ? extractSourceRefsSafely(`${pageId}.md`, content) : undefined);
-      if (refs?.some((ref) => suppressedSourceReferences.has(ref))) return true;
-    }
-    return false;
-  };
-
-  const blocksWrite = (
-    path: string,
-    content: string | null,
-    sourceReferences?: readonly string[]
-  ): boolean => {
-    if (active.length === 0) return false;
-    if (suppressedPaths.has(path)) return true;
-    if (content === null) return false;
-    if (suppressedPageDigests.has(contentDigestOf(content))) return true;
-    if (scopeKind === 'user') {
-      const refs = sourceReferences ?? extractSourceRefsSafely(path, content);
-      if (refs.some((ref) => suppressedSourceReferences.has(ref))) return true;
-    }
-    return false;
-  };
-
-  const requiresPersonForSourceRefs = (sourceReferences: readonly string[]): boolean => {
-    if (scopeKind === 'user' || suppressedSourceReferences.size === 0) return false;
-    return sourceReferences.some((ref) => suppressedSourceReferences.has(ref));
-  };
-
-  const filterVisibleFiles = (files: Readonly<Record<string, string>>): Record<string, string> => {
-    if (active.length === 0) return { ...files };
-    const visible: Record<string, string> = Object.create(null);
-    const hiddenPageIds = new Set(suppressedPageIds);
-    for (const [path, content] of Object.entries(files)) {
-      if (path.endsWith('.md') && !isNavigationFile(path)) {
-        const pageId = path.slice(0, -3);
-        if (hidesPage(pageId, content)) {
-          hiddenPageIds.add(pageId);
-          continue;
-        }
-      }
-      visible[path] = content;
-    }
-    const { changed } = stripSuppressedNavigationLinks(visible, hiddenPageIds);
-    for (const [path, updated] of Object.entries(changed)) {
-      visible[path] = updated;
-    }
-    return visible;
-  };
-
-  return {
-    scopeKind,
-    records: active,
-    byPageId,
-    suppressedPageIds,
-    suppressedPaths,
-    suppressedPageDigests,
-    suppressedSourceReferences,
-    hidesPage,
-    blocksWrite,
-    requiresPersonForSourceRefs,
-    filterVisibleFiles,
-  };
-}
-
-/** Empty suppression set for an unused notebook. */
-export function emptySuppressions(scopeKind: SuppressionScopeKind): ActiveNotebookSuppressions {
-  return indexActiveSuppressions(scopeKind, []);
-}
-
-/** Single Workspace suppression read through `workspace.sqlite`. */
-export async function readWorkspaceSuppressionsAsync(
-  dataRoot: string,
-  workspaceId: string,
-  caller: StorageCaller,
-  signal?: AbortSignal,
-  target?: StorageDbTarget<'workspace'>
-): Promise<ActiveNotebookSuppressions> {
-  const resolvedTarget =
-    target ?? (await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }));
-  const res = await getCoreStorageClient(dataRoot).read(
-    resolvedTarget,
-    workspaceNotebookStorageOperations.ops.read,
-    { workspaceId, caller },
-    { signal }
-  );
-  return indexActiveSuppressions('workspace', res.suppressions);
-}
-
-/** Single User Memory suppression read through `user.sqlite` (creates nothing when absent). */
-export async function readUserSuppressionsAsync(
-  dataRoot: string,
-  userId: string,
-  caller: StorageCaller,
-  signal?: AbortSignal
-): Promise<ActiveNotebookSuppressions> {
-  if (!(await fileWorkerExists(userDbPath(dataRoot, userId), signal))) {
-    return emptySuppressions('user');
-  }
-  const res = await getCoreStorageClient(dataRoot).read(
-    userTarget(dataRoot, userId),
-    userNotebookStorageOperations.ops.read,
-    { userId, caller },
-    { signal }
-  );
-  return indexActiveSuppressions('user', res.suppressions);
-}
-
-/** Single Server Knowledge suppression read through `server/knowledge/knowledge.sqlite` (creates nothing). */
-export async function readServerSuppressionsAsync(
-  dataRoot: string,
-  caller: StorageCaller,
-  signal?: AbortSignal
-): Promise<ActiveNotebookSuppressions> {
-  try {
-    const res = await getCoreStorageClient(dataRoot).read(
-      serverKnowledgeTarget(dataRoot),
-      serverNotebookStorageOperations.ops.read,
-      { caller },
-      { signal }
-    );
-    return indexActiveSuppressions('server-knowledge', res.suppressions);
-  } catch (error) {
-    if (error instanceof ControlStoreWorkerError && error.code === 'not-open') {
-      return emptySuppressions('server-knowledge');
-    }
-    throw error;
-  }
-}
-
-/** Whether a bundle path is a navigation page (`index.md` or `log.md`, root or nested). */
-export function isNavigationFile(path: string): boolean {
-  const base = posix.basename(path);
-  return base === 'index.md' || base === 'log.md';
-}
 
 function extractSourceRefsSafely(path: string, content: string): readonly string[] {
   const parsed = parseOkfDocument({ path, content });
@@ -241,127 +76,35 @@ function extractSourceRefsSafely(path: string, content: string): readonly string
   return extractOkfSourceReferences(parsed.document) ?? [];
 }
 
-/** Resolves a Markdown link href relative to `containingPath` to a bundle-relative `.md` path. */
-function resolveLocalMarkdownLink(containingPath: string, href: string): string | null {
-  const trimmed = href.trim();
-  if (
-    !trimmed ||
-    trimmed.startsWith('#') ||
-    trimmed.startsWith('//') ||
-    /^[a-z][a-z0-9+.-]*:/i.test(trimmed)
-  ) {
-    return null;
-  }
-  let target: string;
-  try {
-    target = decodeURIComponent(trimmed.split(/[?#]/, 1)[0]!);
-  } catch {
-    return null;
-  }
-  if (!target.endsWith('.md')) return null;
-  const resolved = target.startsWith('/')
-    ? posix.normalize(target.slice(1))
-    : posix.normalize(posix.join(posix.dirname(containingPath), target));
-  if (resolved.startsWith('../') || resolved === '..') return null;
-  return resolved;
-}
-
-const MARKDOWN_LINK_PATTERN = /(?<!!)\[[^\]]*\]\(([^)\s]+(?:\s+"[^"]*")?)\)/gu;
-const LIST_LINE_PATTERN = /^\s*(?:[-*+]|\d+[.)])\s+/u;
-
-/** Splits optional leading YAML frontmatter from Markdown body without altering frontmatter bytes. */
-function splitFrontmatterPrefix(content: string): {
-  readonly prefix: string;
-  readonly body: string;
-} {
-  const match = /^(---\r?\n[\s\S]*?\r?\n---\r?\n?)/u.exec(content);
-  if (!match) return { prefix: '', body: content };
-  return { prefix: match[1]!, body: content.slice(match[1]!.length) };
-}
-
 /**
- * Strips links and list entries pointing to suppressed pages from every `index.md` and `log.md`
- * file while preserving root `index.md` frontmatter and all unrelated entries byte-for-byte.
+ * Normalizes page `sources` references for suppression recording and matching: unpinned registered
+ * `source:<id>` citations resolve to `source:<id>@<contentDigest>` while pinned and non-source
+ * references stay exact as written.
  */
-export function stripSuppressedNavigationLinks(
-  files: Readonly<Record<string, string>>,
-  suppressedPageIds: ReadonlySet<string>
-): {
-  readonly changed: Record<string, string>;
-  readonly overviewEntriesRemoved: number;
-  readonly logEntriesRemoved: number;
-} {
-  const changed: Record<string, string> = Object.create(null);
-  let overviewEntriesRemoved = 0;
-  let logEntriesRemoved = 0;
-  if (suppressedPageIds.size === 0) {
-    return { changed, overviewEntriesRemoved, logEntriesRemoved };
-  }
-  const suppressedPaths = new Set([...suppressedPageIds].map((id) => `${id}.md`));
-
-  for (const [path, content] of Object.entries(files)) {
-    if (!isNavigationFile(path)) continue;
-    const isLog = posix.basename(path) === 'log.md';
-    const { prefix, body } = splitFrontmatterPrefix(content);
-    const hasTrailingNewline = body.endsWith('\n');
-    const rawLines = (hasTrailingNewline ? body.slice(0, -1) : body).split('\n');
-    const keptLines: string[] = [];
-    let removedHere = 0;
-
-    for (const line of rawLines) {
-      let lineMatchesSuppressed = false;
-      const rewritten = line.replace(MARKDOWN_LINK_PATTERN, (full, rawTarget: string) => {
-        const href = rawTarget.split(/\s+/, 1)[0] ?? '';
-        const resolved = resolveLocalMarkdownLink(path, href);
-        if (resolved && suppressedPaths.has(resolved)) {
-          lineMatchesSuppressed = true;
-          return '';
-        }
-        return full;
-      });
-      if (!lineMatchesSuppressed) {
-        keptLines.push(line);
-        continue;
-      }
-      removedHere += 1;
-      // Drop list items or lines whose only meaningful text was the suppressed link.
-      if (LIST_LINE_PATTERN.test(line) || rewritten.trim().length === 0) {
-        continue;
-      }
-      keptLines.push(rewritten.replace(/[ \t]{2,}/g, ' ').trimEnd());
-    }
-
-    if (removedHere === 0) continue;
-    if (isLog) logEntriesRemoved += removedHere;
-    else overviewEntriesRemoved += removedHere;
-
-    const isEmptyRootOverview =
-      path === 'index.md' &&
-      keptLines.every((line) => line.trim() === '' || /^#+\s*notebook\s*$/i.test(line.trim()));
-    const nextBody = isEmptyRootOverview
-      ? '# Notebook\n'
-      : keptLines.join('\n') + (hasTrailingNewline ? '\n' : '');
-    const nextContent = `${prefix}${nextBody}`;
-    if (nextContent !== content) {
-      changed[path] = nextContent;
-    }
-  }
-
-  return { changed, overviewEntriesRemoved, logEntriesRemoved };
-}
-
-/** True when a navigation page (`index.md` or `log.md`) links to any suppressed page. */
-export function navigationLinksSuppressedPage(
-  path: string,
-  content: string,
-  suppressedPageIds: ReadonlySet<string>
-): boolean {
-  if (suppressedPageIds.size === 0 || !isNavigationFile(path)) return false;
-  const { overviewEntriesRemoved, logEntriesRemoved } = stripSuppressedNavigationLinks(
-    { [path]: content },
-    suppressedPageIds
+export function expandSuppressionSourceRefs(
+  sourceReferences: readonly string[],
+  pointers: ReadonlyMap<
+    string,
+    { readonly source: { readonly id: string; readonly contentDigest: string } }
+  >
+): readonly string[] {
+  if (sourceReferences.length === 0) return [];
+  const digests = new Map<string, string | null>(
+    [...pointers.values()].map(({ source }) => [source.id, source.contentDigest])
   );
-  return overviewEntriesRemoved + logEntriesRemoved > 0;
+  const expanded = new Set<string>();
+  for (const reference of sourceReferences) {
+    const resolved = resolveRegisteredKnowledgeSourceReference(reference, digests);
+    if (resolved.targetId && resolved.resolved) {
+      const digest = digests.get(resolved.targetId);
+      if (digest) {
+        expanded.add(`source:${resolved.targetId}@${digest}`);
+        continue;
+      }
+    }
+    expanded.add(reference);
+  }
+  return [...expanded].sort(compareCodeUnits);
 }
 
 /** Extracts all page IDs cited in `sourceReferences` for a given `pageScopeId`. */
@@ -429,107 +172,33 @@ export function findProposalSuppressedPageIds(input: {
   return [...blocked].sort(compareCodeUnits);
 }
 
-/** Pre-confirmation impact details for forget and mask (`cascade_confirmation_required`). */
-export interface SuppressionImpact {
-  readonly action: 'memory.forget' | 'knowledge.notebook.mask' | 'knowledge.server.mask';
-  readonly affected: {
-    readonly citingPageIds: readonly string[];
-    readonly overviewEntriesRemoved: number;
-    readonly logEntriesRemoved: number;
-  };
-  readonly notice: string;
-  readonly confirmationDigest: string;
-  readonly navigationChanges: Readonly<Record<string, string>>;
-}
-
-/** Computes affected citing pages, navigation removals, and the exact confirmation digest. */
-export function computeSuppressionImpact(input: {
-  readonly action: SuppressionImpact['action'];
-  readonly pageId: string;
-  readonly lastRevision: string;
-  readonly pageDigest: string;
-  readonly files: Readonly<Record<string, string>>;
-  readonly pageScopeId: string;
-}): SuppressionImpact {
-  const { action, pageId, lastRevision, pageDigest, files, pageScopeId } = input;
-  const targetPath = `${pageId}.md`;
-  const citing = new Set<string>();
-
-  for (const [path, content] of Object.entries(files)) {
-    if (path === targetPath || !path.endsWith('.md') || isNavigationFile(path)) continue;
-    const otherId = path.slice(0, -3);
-    const refs = extractSourceRefsSafely(path, content);
-    if (
-      refs.some(
-        (ref) => parseKnowledgePageSourceReference(ref, pageScopeId)?.reference.objectId === pageId
-      )
-    ) {
-      citing.add(otherId);
-      continue;
-    }
-    const { body } = splitFrontmatterPrefix(content);
-    for (const match of body.matchAll(MARKDOWN_LINK_PATTERN)) {
-      const href = (match[1] ?? '').split(/\s+/, 1)[0] ?? '';
-      if (resolveLocalMarkdownLink(path, href) === targetPath) {
-        citing.add(otherId);
-        break;
-      }
-    }
-  }
-
-  const nav = stripSuppressedNavigationLinks(files, new Set([pageId]));
-  const citingPageIds = [...citing].sort(compareCodeUnits);
-  const affected = {
-    citingPageIds,
-    overviewEntriesRemoved: nav.overviewEntriesRemoved,
-    logEntriesRemoved: nav.logEntriesRemoved,
-  };
-  const confirmationDigest = `sha256:${sha256CanonicalJson({
-    action,
-    pageId,
-    lastRevision,
-    pageDigest,
-    affected,
-  })}`;
-
-  return {
-    action,
-    affected,
-    notice: SUPPRESSION_QUOTED_TEXT_NOTICE,
-    confirmationDigest,
-    navigationChanges: nav.changed,
-  };
-}
-
 /** Builds the `409 cascade_confirmation_required` refusal for forget and mask (`A-KNW-30`). */
 export function suppressionConfirmationRequiredError(impact: SuppressionImpact): OperationError {
+  const details: SuppressionConfirmationDetails = SuppressionConfirmationDetailsSchema.parse({
+    action: impact.action,
+    affected: impact.affected,
+    notice: impact.notice,
+    confirmationDigest: impact.confirmationDigest,
+  });
   return new OperationError(
     'cascade_confirmation_required',
     APPROVED_STORAGE_REFUSALS.cascade_confirmation_required.message,
     409,
-    {
-      details: {
-        action: impact.action,
-        affected: impact.affected,
-        notice: impact.notice,
-        confirmationDigest: impact.confirmationDigest,
-      },
-    }
+    { details }
   );
 }
 
 /** Builds the closed `409 conflict` refusal when a write/import/restore hits a suppressed page. */
 export function suppressedPageConflictError(pageIds?: readonly string[]): OperationError {
+  const details: KnowledgeConflictDetails = KnowledgeConflictDetailsSchema.parse({
+    reason: 'suppressed_page_conflict',
+    ...(pageIds && pageIds.length > 0 ? { pageIds: [...pageIds] } : {}),
+  });
   return new OperationError(
     'conflict',
     'A forgotten or masked page cannot be restored, imported, or overwritten.',
     409,
-    {
-      details: {
-        reason: 'suppressed_page_conflict',
-        ...(pageIds && pageIds.length > 0 ? { pageIds: [...pageIds] } : {}),
-      },
-    }
+    { details }
   );
 }
 
@@ -554,16 +223,20 @@ export function assertValidMaskReason(reason: string): string {
 }
 
 /**
- * Resolves the human actor for an operation already gated by Core's `decision` entry class in
- * `policy/default-policy.ts`, without duplicating a second local authorization check.
+ * Resolves the signed-in human actor for an operation gated by Core's `decision` entry class in
+ * `policy/default-policy.ts`. Never falls back to `context.caller` (which may identify a person
+ * behind an agent's Token): non-human actors are always refused.
  */
 export function decidingHumanActor(context: AdmittedOperationContext): {
   readonly kind: 'user';
   readonly id: string;
 } {
   if (context.actorRef.kind === 'user') return context.actorRef;
-  if (context.caller.kind === 'user') return { kind: 'user', id: context.caller.userId };
-  throw new NotebookError('recovery_required');
+  throw new OperationError(
+    WORKSPACE_ACCESS_DENIED.code,
+    WORKSPACE_ACCESS_DENIED.message,
+    WORKSPACE_ACCESS_DENIED.status
+  );
 }
 
 /** Projects one stored mask suppression row into the administrator-visible API shape. */
@@ -583,5 +256,234 @@ export function projectNotebookMaskRecord(row: NotebookSuppressionRecord): Noteb
     liftedAt: row.liftedAt,
     liftedBy: row.liftedBy,
     liftedRequestId: row.liftedRequestId,
+  };
+}
+
+const DEFAULT_MASKS_PAGE_LIMIT = 100;
+const MaskListContinuationSchema = z.tuple([
+  z.literal('knowledge-masks'),
+  z.string().min(1),
+  z.boolean(),
+  z.string().min(1),
+  z.string().min(1),
+]);
+
+/** Slices stored mask records into one bounded cursor-paginated administrator page. */
+export function paginateNotebookMasks(
+  records: readonly NotebookSuppressionRecord[],
+  options: {
+    readonly scopeKey: string;
+    readonly includeLifted: boolean;
+    readonly limit?: number | undefined;
+    readonly cursor?: string | undefined;
+  }
+): { readonly masks: NotebookMaskRecord[]; readonly nextCursor: string | null } {
+  const position = decodeContinuation(
+    options.cursor,
+    MaskListContinuationSchema,
+    ([, scopeKey, includeLifted]) =>
+      scopeKey === options.scopeKey && includeLifted === options.includeLifted
+  );
+  const limit = Math.min(options.limit ?? DEFAULT_MASKS_PAGE_LIMIT, 200);
+  const sorted = [...records].sort(
+    (left, right) =>
+      compareCodeUnits(left.createdAt, right.createdAt) ||
+      compareCodeUnits(left.suppressionId, right.suppressionId)
+  );
+  const after = position
+    ? sorted.filter(
+        (row) =>
+          compareCodeUnits(row.createdAt, position[3]) > 0 ||
+          (row.createdAt === position[3] && compareCodeUnits(row.suppressionId, position[4]) > 0)
+      )
+    : sorted;
+  const page = after.slice(0, limit);
+  const last = page.at(-1);
+  const nextCursor =
+    after.length > limit && last
+      ? encodeContinuation([
+          'knowledge-masks',
+          options.scopeKey,
+          options.includeLifted,
+          last.createdAt,
+          last.suppressionId,
+        ])
+      : null;
+  return { masks: page.map(projectNotebookMaskRecord), nextCursor };
+}
+
+/**
+ * Single suppression workflow shared by Workspace Knowledge masking, Server Knowledge masking, and
+ * direct User Memory forgetting: replay probe, ancestry & unchanged-page check (current head or
+ * history-only), off-Main impact & confirmation digest, optional head-advance commit, atomic SQL
+ * suppression + Admission/Completion Audit, and post-commit Git ref follow.
+ */
+export async function suppressNotebookPageAsync(input: {
+  readonly scopeKind: SuppressionScopeKind;
+  readonly action: SuppressionImpact['action'];
+  readonly pageId: string;
+  readonly baseRevision: string;
+  readonly requestId: string;
+  readonly actor: { readonly kind: 'user'; readonly id: string };
+  readonly confirmationDigest?: string | undefined;
+  readonly reason?: string | null | undefined;
+  readonly semanticInput: Readonly<Record<string, unknown>>;
+  readonly head: NotebookHeadRecord;
+  readonly notebook: KnowledgeNotebook;
+  readonly repoPath: string;
+  readonly pageScopeId: string;
+  readonly activeSuppressions: readonly NotebookSuppressionRecord[];
+  readonly commitSummary: string;
+  readonly notFoundMessage: string;
+  readonly alreadySuppressedMessage: string;
+  readonly signal?: AbortSignal | undefined;
+  readonly findReplay: () => Promise<{ readonly value: NotebookSuppressPagesOutput } | null>;
+  readonly extractSourceReferences?: (
+    path: string,
+    content: string,
+    revision: string
+  ) => Promise<readonly string[]>;
+  readonly validateCandidate?: (candidate: {
+    readonly headFiles: Readonly<Record<string, string>>;
+    readonly candidateFiles: Readonly<Record<string, string>>;
+  }) => Promise<void>;
+  readonly commit: (payload: {
+    readonly expectedHead: NotebookHeadRecord;
+    readonly nextHead: NotebookHeadRecord;
+    readonly responseId: string;
+    readonly pages: readonly NotebookSuppressionPageInput[];
+  }) => Promise<{ readonly replayed: boolean; readonly value: NotebookSuppressPagesOutput }>;
+  readonly syncPublishedRef: (commit: string) => Promise<void>;
+}): Promise<{
+  readonly notebookRevision: string;
+  readonly suppression: NotebookSuppressionRecord;
+  readonly changedPageIds: readonly string[];
+}> {
+  const pagePath = `${input.pageId}.md`;
+  const replay = await input.findReplay();
+  if (replay) {
+    const entry = replay.value.suppressions.find((row) => row.pageId === input.pageId);
+    if (!entry) throw new NotebookError('recovery_required');
+    return {
+      notebookRevision: replay.value.notebookRevision,
+      suppression: entry,
+      changedPageIds: [input.pageId],
+    };
+  }
+
+  const active = indexActiveSuppressions(input.scopeKind, input.activeSuppressions);
+  if (active.suppressedPageIds.has(input.pageId)) {
+    throw new OperationError('conflict', input.alreadySuppressedMessage, 409);
+  }
+  await input.notebook.assertPublishedAncestryAsync(input.baseRevision);
+  const [seenAtBase, headFiles] = await Promise.all([
+    input.notebook.readContentAsync(input.baseRevision),
+    input.notebook.readContentAsync(input.head.notebookCommit),
+  ]);
+  const baseBytes = seenAtBase[pagePath];
+  const headBytes = headFiles[pagePath];
+  if (baseBytes !== headBytes) {
+    throw new NotebookError('conflict', input.head.notebookCommit);
+  }
+
+  let lastRevision: string;
+  let targetContent: string;
+  let removeFromHead: boolean;
+  if (headBytes !== undefined) {
+    lastRevision = input.head.notebookCommit;
+    targetContent = headBytes;
+    removeFromHead = true;
+  } else {
+    const latest = await input.notebook.findLatestPageRevisionInHistoryAsync(
+      input.head.notebookCommit,
+      pagePath
+    );
+    if (!latest) {
+      throw new OperationError('not_found', input.notFoundMessage, 404);
+    }
+    lastRevision = latest.revision;
+    targetContent = latest.content;
+    removeFromHead = false;
+  }
+
+  const targetDigest = contentDigestOf(targetContent);
+  const impact = await fileWorkerComputeSuppressionImpact(
+    {
+      action: input.action,
+      pageId: input.pageId,
+      lastRevision,
+      pageDigest: targetDigest,
+      files: headFiles,
+      pageScopeId: input.pageScopeId,
+    },
+    input.signal
+  );
+  if (input.confirmationDigest !== impact.confirmationDigest) {
+    throw suppressionConfirmationRequiredError(impact);
+  }
+
+  const sourceReferences = input.extractSourceReferences
+    ? [...(await input.extractSourceReferences(pagePath, targetContent, lastRevision))]
+    : [...extractSourceRefsSafely(pagePath, targetContent)];
+  const changes: Record<string, string | null> = { ...impact.navigationChanges };
+  if (removeFromHead) changes[pagePath] = null;
+  const changedPaths = Object.keys(changes).sort(compareCodeUnits);
+
+  let nextCommit = input.head.notebookCommit;
+  if (changedPaths.length > 0) {
+    if (input.validateCandidate) {
+      const candidateFiles: Record<string, string> = { ...headFiles };
+      for (const [path, content] of Object.entries(changes)) {
+        if (content === null) delete candidateFiles[path];
+        else candidateFiles[path] = content;
+      }
+      await input.validateCandidate({ headFiles, candidateFiles });
+    }
+    const inputDigest = `sha256:${sha256CanonicalJson(input.semanticInput)}`;
+    const auditAction = input.scopeKind === 'user' ? 'memory.forget' : 'knowledge.notebook.mask';
+    nextCommit = await input.notebook.prepareAsync({
+      baseRevision: input.head.notebookCommit,
+      changes,
+      metadata: {
+        summary: input.commitSummary,
+        changeRequest: { requestId: input.requestId, inputDigest },
+        producer: input.actor,
+        authority: {
+          kind: 'direct',
+          instructionReference: `${auditAction}:${input.requestId}`,
+        },
+        sourceReferences: [],
+        externallyInfluenced: false,
+      },
+    });
+    await input.notebook.verifyCandidateForPublishAsync({
+      baseRevision: input.head.notebookCommit,
+      candidateRevision: nextCommit,
+    });
+    await fileWorkerSyncTree(input.repoPath, input.signal);
+  }
+
+  const committed = await input.commit({
+    expectedHead: input.head,
+    nextHead: { knowledgeBaseId: input.head.knowledgeBaseId, notebookCommit: nextCommit },
+    responseId: nextCommit,
+    pages: [
+      {
+        pageId: input.pageId,
+        lastRevision,
+        pageDigest: targetDigest,
+        sourceReferences,
+      },
+    ],
+  });
+  if (!committed.replayed && nextCommit !== input.head.notebookCommit) {
+    await input.syncPublishedRef(nextCommit).catch(() => undefined);
+  }
+  const entry = committed.value.suppressions.find((row) => row.pageId === input.pageId);
+  if (!entry) throw new NotebookError('recovery_required');
+  return {
+    notebookRevision: committed.value.notebookRevision,
+    suppression: entry,
+    changedPageIds: [input.pageId],
   };
 }

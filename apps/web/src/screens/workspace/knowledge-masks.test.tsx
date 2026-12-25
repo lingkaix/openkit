@@ -135,6 +135,7 @@ function renderScreen(options: {
         return Response.json({
           workspaceId: WORKSPACE_ID,
           masks: masks.filter((entry) => entry.liftedAt === null),
+          nextCursor: null,
         });
       case operationHttpPath('knowledge.notebook.mask'):
         maskCalls.push({ ...body, requestId });

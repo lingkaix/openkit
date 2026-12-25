@@ -66,6 +66,7 @@ import type {
   FileWorkerSealClosureInput,
   FileWorkerStageWorkspaceRestoreResult,
   FileWorkerStoredNotebook,
+  FileWorkerSuppressionImpact,
   FileWorkerSwapWorkspaceRestoreResult,
   FileWorkerSyncWorkspaceConfigNameResult,
   FileWorkerVerifyPlacedRestoreResult,
@@ -119,6 +120,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'parse-scope-schema' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-memory-candidate' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'compute-suppression-impact' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remint-knowledge-package' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-list' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'config-read' }>, 'id'>
@@ -735,6 +737,17 @@ export function fileWorkerValidateMemoryCandidate(
   signal?: AbortSignal
 ): Promise<FileWorkerNotebookValidation | FileWorkerNotebookRefusal> {
   return sharedFileWorker.call({ kind: 'validate-memory-candidate', ...input }, signal);
+}
+
+/** Parses notebook pages off-Main to compute citing pages, navigation changes, and confirmation digest. */
+export function fileWorkerComputeSuppressionImpact(
+  input: Omit<Extract<FileWorkerRequest, { kind: 'compute-suppression-impact' }>, 'id' | 'kind'>,
+  signal?: AbortSignal
+): Promise<FileWorkerSuppressionImpact> {
+  return sharedFileWorker.call<FileWorkerSuppressionImpact>(
+    { kind: 'compute-suppression-impact', ...input },
+    signal
+  );
 }
 
 /** Makes the content of a package the content of another Workspace. It writes nothing. */

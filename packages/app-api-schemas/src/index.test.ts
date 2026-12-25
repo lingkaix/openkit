@@ -5900,5 +5900,50 @@ describe('knowledge notebook list and retrieval pagination contracts', () => {
       limit: 5,
       cursor: 'opaque',
     });
+
+    const workspaceMasksDef =
+      appApiSchemas.KNOWLEDGE_NOTEBOOK_OPERATION_DEFINITIONS['knowledge.notebook.masks'];
+    expect(
+      workspaceMasksDef.inputSchema.parse({
+        workspaceId,
+        includeLifted: true,
+        limit: 25,
+        cursor: 'opaque',
+      })
+    ).toEqual({ workspaceId, includeLifted: true, limit: 25, cursor: 'opaque' });
+    expect(workspaceMasksDef.inputSchema.safeParse({ workspaceId, limit: 0 }).success).toBe(false);
+    expect(workspaceMasksDef.inputSchema.safeParse({ workspaceId, limit: 201 }).success).toBe(
+      false
+    );
+    expect(workspaceMasksDef.inputSchema.safeParse({ workspaceId, cursor: '' }).success).toBe(
+      false
+    );
+    expect(
+      workspaceMasksDef.outputSchema.parse({ workspaceId, masks: [], nextCursor: null })
+    ).toEqual({ workspaceId, masks: [], nextCursor: null });
+
+    const serverMasksDef =
+      appApiSchemas.SERVER_THREAD_OPERATION_DEFINITIONS['knowledge.server.masks'];
+    expect(
+      serverMasksDef.inputSchema.parse({ includeLifted: false, limit: 50, cursor: 'opaque' })
+    ).toEqual({ includeLifted: false, limit: 50, cursor: 'opaque' });
+    expect(serverMasksDef.inputSchema.safeParse({ limit: 201 }).success).toBe(false);
+    expect(serverMasksDef.outputSchema.parse({ masks: [], nextCursor: 'next' })).toEqual({
+      masks: [],
+      nextCursor: 'next',
+    });
+
+    expect(
+      appApiSchemas.KnowledgeConflictDetailsSchema.parse({
+        reason: 'suppressed_page_conflict',
+        pageIds: ['index', 'lessons/secret'],
+      })
+    ).toEqual({ reason: 'suppressed_page_conflict', pageIds: ['index', 'lessons/secret'] });
+    expect(
+      appApiSchemas.KnowledgeConflictDetailsSchema.safeParse({
+        reason: 'suppressed_page_conflict',
+        pageIds: [],
+      }).success
+    ).toBe(false);
   });
 });

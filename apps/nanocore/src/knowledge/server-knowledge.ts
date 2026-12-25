@@ -122,7 +122,8 @@ export function createServerKnowledgeOperations(
         mapKnowledgeError
       );
       return ListServerNotebookMasksResponseSchema.parse({
-        masks: result.masks.map(projectNotebookMaskRecord),
+        masks: result.masks,
+        nextCursor: result.nextCursor,
       });
     },
     'knowledge.server.restore': async (input, context) => {

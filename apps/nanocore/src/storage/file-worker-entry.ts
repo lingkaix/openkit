@@ -75,6 +75,7 @@ import {
   parseOkfDocument,
   parseScopeKnowledgeSchema,
 } from '../knowledge/okf.js';
+import { computeSuppressionImpact } from '../knowledge/suppression-impact.js';
 import { runSubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import {
   findAgentEnvironmentPackageSnapshotInWorker,
@@ -1277,7 +1278,20 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           scopeSchemaText,
           registeredSources,
           resolvedReferences: new Map(),
+          ...(request.suppressedPageIds?.length
+            ? { suppressedPageIds: request.suppressedPageIds }
+            : {}),
         });
+      });
+
+    case 'compute-suppression-impact':
+      return computeSuppressionImpact({
+        action: request.action,
+        pageId: request.pageId,
+        lastRevision: request.lastRevision,
+        pageDigest: request.pageDigest,
+        files: request.files,
+        pageScopeId: request.pageScopeId,
       });
 
     case 'remint-knowledge-package':

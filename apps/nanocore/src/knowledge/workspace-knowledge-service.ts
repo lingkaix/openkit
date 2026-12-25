@@ -107,15 +107,16 @@ import {
 import { withNotebookGate } from './notebook-gate.js';
 import {
   assertValidMaskReason,
-  computeSuppressionImpact,
   decidingHumanActor,
+  expandSuppressionSourceRefs,
   findProposalSuppressedPageIds,
   indexActiveSuppressions,
   isNavigationFile,
   navigationLinksSuppressedPage,
+  paginateNotebookMasks,
   projectNotebookMaskRecord,
   suppressedPageConflictError,
-  suppressionConfirmationRequiredError,
+  suppressNotebookPageAsync,
 } from './notebook-suppressions.js';
 import { pageDigest } from './notebook-validation.js';
 import { attributedNotebookPageBytes, createDefaultScopeKnowledgeSchemaText } from './okf.js';
@@ -937,12 +938,7 @@ async function prepareNotebookEdit(
     const blockedIds: string[] = [];
     for (const [path, content] of Object.entries(changes)) {
       if (path.startsWith('@sources/')) continue;
-      if (
-        suppressions.blocksWrite(path, content) ||
-        (content !== null &&
-          isNavigationFile(path) &&
-          navigationLinksSuppressedPage(path, content, suppressions.suppressedPageIds))
-      ) {
+      if (suppressions.blocksWrite(path, content)) {
         blockedIds.push(path.slice(0, -'.md'.length));
       }
     }
@@ -968,7 +964,16 @@ async function prepareNotebookEdit(
     reviewState,
     ...(stampGenerated ? { editActor: context.actorRef } : {}),
     readableWork: workReadableIn(dataRoot, workspaceId, context),
+    suppressedPageIds: [...suppressions.suppressedPageIds],
   });
+  if (
+    context.actorRef.kind !== 'user' &&
+    suppressions.requiresPersonForSourceRefs(
+      expandSuppressionSourceRefs(checked.sourceReferences, readablePointers)
+    )
+  ) {
+    throw new NotebookError('review_required');
+  }
   return { loaded, ...checked };
 }
 
@@ -2197,6 +2202,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
 
     'knowledge.notebook.restore': async (input, context) => {
       try {
+        decidingHumanActor(context);
         const result = await publishNotebookEdit(dataRoot, {
           workspaceId: input.workspaceId,
           requestId: input.requestId,
@@ -2229,17 +2235,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             );
             const blockedRestoreIds = input.pageIds.filter((id) => {
               const path = `${id}.md`;
-              const targetText = fromFiles[path];
-              return (
-                currentSuppressions.blocksWrite(path, targetText ?? null) ||
-                (targetText !== undefined &&
-                  isNavigationFile(path) &&
-                  navigationLinksSuppressedPage(
-                    path,
-                    targetText,
-                    currentSuppressions.suppressedPageIds
-                  ))
-              );
+              return currentSuppressions.blocksWrite(path, fromFiles[path] ?? null);
             });
             if (blockedRestoreIds.length > 0) {
               throw suppressedPageConflictError(blockedRestoreIds);
@@ -2310,7 +2306,8 @@ export function createKnowledgeOperationImplementations(dependencies: {
       const result = await listWorkspaceNotebookMasksAsync(dataRoot, input, context);
       return ListWorkspaceNotebookMasksResponseSchema.parse({
         workspaceId: result.workspaceId,
-        masks: result.masks.map(projectNotebookMaskRecord),
+        masks: result.masks,
+        nextCursor: result.nextCursor,
       });
     },
 
@@ -2546,6 +2543,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               scopeSchemaText: loaded.scopeSchemaText,
               registeredSources: readableSourceDigests,
               resolvedReferences: refCheck.resolvedReferences,
+              suppressedPageIds: [...suppressions.suppressedPageIds],
             },
             context.signal
           );
@@ -2832,11 +2830,15 @@ export function createKnowledgeOperationImplementations(dependencies: {
 
           let targetAbsentAtDecision: boolean | null = null;
           if (input.decision !== 'rejected' && suppressions.records.length > 0) {
+            const candidatePaths = targetInspected.changedPaths.filter(
+              (path) => !path.startsWith('@sources/')
+            );
             const afterFiles =
-              targetInspected.changedPaths.length > 0
-                ? await loaded.notebook.readContentAsync(
+              candidatePaths.length > 0
+                ? await readExistingContentAsync(
+                    loaded.notebook,
                     targetInspected.version.proposedRevision,
-                    targetInspected.changedPaths.filter((path) => !path.startsWith('@sources/'))
+                    candidatePaths
                   )
                 : {};
             const blockedIds = findProposalSuppressedPageIds({
@@ -3113,6 +3115,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               scopeSchemaText: loaded.scopeSchemaText,
               registeredSources: readableSourceDigests,
               resolvedReferences: refCheck.resolvedReferences,
+              suppressedPageIds: [...suppressions.suppressedPageIds],
             },
             context.signal
           );
@@ -3336,7 +3339,8 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
             );
             const afterFiles =
               presentPaths.length > 0
-                ? await loaded.notebook.readContentAsync(
+                ? await readExistingContentAsync(
+                    loaded.notebook,
                     entry.latestVersion.proposedRevision,
                     presentPaths
                   )
@@ -3452,6 +3456,18 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
   };
 }
 
+/** Reads only the subset of requested paths that exist in a Git notebook revision. */
+async function readExistingContentAsync(
+  notebook: KnowledgeNotebook,
+  revision: string,
+  paths: readonly string[]
+): Promise<Readonly<Record<string, string>>> {
+  if (paths.length === 0) return {};
+  const entries = (await notebook.inspectRevisionAsync(revision)).entries;
+  const existing = paths.filter((path) => Object.hasOwn(entries, path));
+  return existing.length > 0 ? notebook.readContentAsync(revision, existing) : {};
+}
+
 /**
  * Masks one Workspace Knowledge page (live or history-only) after `cascade_confirmation_required`
  * confirmation, removing the page and stripping links from `index.md` and `log.md` in one commit.
@@ -3509,150 +3525,79 @@ export async function maskWorkspaceNotebookPageAsync(
         context.signal
       );
 
-      // Replay check before live state checks so repeats return the stored result cleanly.
-      const replay = await getCoreStorageClient(dataRoot).findReplay(
-        target,
-        workspaceNotebookStorageOperations.ops.suppressPages,
-        {
-          workspaceId: input.workspaceId,
-          caller: context.caller,
-          requestId: input.requestId,
-          actor,
-          pages: [
-            {
-              pageId: input.pageId,
-              lastRevision: input.baseRevision,
-              pageDigest: pageDigest(''),
-              sourceReferences: [],
-            },
-          ],
-          reason,
-          semanticInput,
-        },
-        { signal: context.signal }
-      );
-      if (replay) {
-        const entry = replay.value.suppressions.find((row) => row.pageId === input.pageId);
-        if (!entry) throw new NotebookError('recovery_required');
-        return {
-          workspaceId: input.workspaceId,
-          notebookRevision: replay.value.notebookRevision,
-          suppression: entry,
-        };
-      }
-
-      const activeSuppressions = indexActiveSuppressions('workspace', readRes.suppressions);
-      if (activeSuppressions.suppressedPageIds.has(input.pageId)) {
-        throw new OperationError('conflict', 'Knowledge page is already masked.', 409);
-      }
-      await loaded.notebook.assertPublishedAncestryAsync(input.baseRevision);
-      const [seenAtBase, headFiles] = await Promise.all([
-        loaded.notebook.readContentAsync(input.baseRevision),
-        loaded.notebook.readContentAsync(loaded.head.notebookCommit),
-      ]);
-      const baseBytes = seenAtBase[pagePath];
-      const headBytes = headFiles[pagePath];
-      if (baseBytes !== headBytes) {
-        throw new NotebookError('conflict', loaded.head.notebookCommit);
-      }
-
-      let lastRevision: string;
-      let targetContent: string;
-      let removeFromHead: boolean;
-      if (headBytes !== undefined) {
-        lastRevision = loaded.head.notebookCommit;
-        targetContent = headBytes;
-        removeFromHead = true;
-      } else {
-        const latest = await loaded.notebook.findLatestPageRevisionInHistoryAsync(
-          loaded.head.notebookCommit,
-          pagePath
-        );
-        if (!latest) {
-          throw new OperationError('not_found', 'Knowledge page not found.', 404);
-        }
-        lastRevision = latest.revision;
-        targetContent = latest.content;
-        removeFromHead = false;
-      }
-
-      const targetDigest = pageDigest(targetContent);
-      const impact = computeSuppressionImpact({
+      const result = await suppressNotebookPageAsync({
+        scopeKind: 'workspace',
         action: 'knowledge.notebook.mask',
         pageId: input.pageId,
-        lastRevision,
-        pageDigest: targetDigest,
-        files: headFiles,
+        baseRevision: input.baseRevision,
+        requestId: input.requestId,
+        actor,
+        confirmationDigest: input.confirmationDigest,
+        reason,
+        semanticInput,
+        head: loaded.head,
+        notebook: loaded.notebook,
+        repoPath: notebookRepoPath(workspaceRoot),
         pageScopeId: pageScopeOf(
           { kind: 'workspace', workspaceId: input.workspaceId },
           loaded.head.knowledgeBaseId
         ),
-      });
-      if (input.confirmationDigest !== impact.confirmationDigest) {
-        throw suppressionConfirmationRequiredError(impact);
-      }
-
-      const sourceReferences = extractPageSourceRefs(pagePath, targetContent);
-      const changes: Record<string, string | null> = { ...impact.navigationChanges };
-      if (removeFromHead) changes[pagePath] = null;
-      let nextCommit = loaded.head.notebookCommit;
-      if (Object.keys(changes).length > 0) {
-        const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
-        nextCommit = await loaded.notebook.prepareAsync({
-          baseRevision: loaded.head.notebookCommit,
-          changes,
-          metadata: {
-            summary: 'Mask Workspace Knowledge page',
-            changeRequest: { requestId: input.requestId, inputDigest },
-            producer: actor,
-            authority: {
-              kind: 'direct',
-              instructionReference: `knowledge.notebook.mask:${input.requestId}`,
-            },
-            sourceReferences: [],
-            externallyInfluenced: false,
-          },
-        });
-        await loaded.notebook.verifyCandidateForPublishAsync({
-          baseRevision: loaded.head.notebookCommit,
-          candidateRevision: nextCommit,
-        });
-        await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), context.signal);
-      }
-
-      const committed = await getCoreStorageClient(dataRoot).write(
-        target,
-        workspaceNotebookStorageOperations.ops.suppressPages,
-        {
-          workspaceId: input.workspaceId,
-          caller: context.caller,
-          requestId: input.requestId,
-          actor,
-          expectedHead: loaded.head,
-          nextHead: { knowledgeBaseId: loaded.head.knowledgeBaseId, notebookCommit: nextCommit },
-          responseId: nextCommit,
-          pages: [
+        activeSuppressions: readRes.suppressions,
+        commitSummary: 'Mask Workspace Knowledge page',
+        notFoundMessage: 'Knowledge page not found.',
+        alreadySuppressedMessage: 'Knowledge page is already masked.',
+        signal: context.signal,
+        findReplay: () =>
+          getCoreStorageClient(dataRoot).findReplay(
+            target,
+            workspaceNotebookStorageOperations.ops.suppressPages,
             {
-              pageId: input.pageId,
-              lastRevision,
-              pageDigest: targetDigest,
-              sourceReferences,
+              workspaceId: input.workspaceId,
+              caller: context.caller,
+              requestId: input.requestId,
+              actor,
+              reason,
+              semanticInput,
             },
-          ],
-          reason,
-          semanticInput,
+            { signal: context.signal }
+          ),
+        extractSourceReferences: async (path, content, revision) => {
+          const rawRefs = extractPageSourceRefs(path, content);
+          if (rawRefs.length === 0) return [];
+          const rawSources = await loaded.notebook.readSourcePointersAsync(revision);
+          const pointers = await decodeWorkspaceSourcePointers(
+            input.workspaceId,
+            loaded.head,
+            loaded.scopeSchemaText,
+            rawSources
+          );
+          return expandSuppressionSourceRefs(rawRefs, pointers);
         },
-        { signal: context.signal }
-      );
-      if (!committed.replayed && nextCommit !== loaded.head.notebookCommit) {
-        await loaded.notebook.syncPublishedRefAsync(nextCommit).catch(() => undefined);
-      }
-      const entry = committed.value.suppressions.find((row) => row.pageId === input.pageId);
-      if (!entry) throw new NotebookError('recovery_required');
+        commit: ({ expectedHead, nextHead, responseId, pages }) =>
+          getCoreStorageClient(dataRoot).write(
+            target,
+            workspaceNotebookStorageOperations.ops.suppressPages,
+            {
+              workspaceId: input.workspaceId,
+              caller: context.caller,
+              requestId: input.requestId,
+              actor,
+              expectedHead,
+              nextHead,
+              responseId,
+              pages,
+              reason,
+              semanticInput,
+            },
+            { signal: context.signal }
+          ),
+        syncPublishedRef: (commit) => loaded.notebook.syncPublishedRefAsync(commit),
+      });
+
       return {
         workspaceId: input.workspaceId,
-        notebookRevision: committed.value.notebookRevision,
-        suppression: entry,
+        notebookRevision: result.notebookRevision,
+        suppression: result.suppression,
       };
     });
   } catch (error) {
@@ -3710,30 +3655,42 @@ export async function unmaskWorkspaceNotebookPagesAsync(
 /** Lists active (or all) masks for a Workspace notebook without exposing page text. */
 export async function listWorkspaceNotebookMasksAsync(
   dataRoot: string,
-  input: { readonly workspaceId: string; readonly includeLifted?: boolean | undefined },
+  input: {
+    readonly workspaceId: string;
+    readonly includeLifted?: boolean | undefined;
+    readonly limit?: number | undefined;
+    readonly cursor?: string | undefined;
+  },
   context: AdmittedOperationContext
 ): Promise<{
   readonly workspaceId: string;
-  readonly masks: readonly NotebookSuppressionRecord[];
+  readonly masks: ReturnType<typeof paginateNotebookMasks>['masks'];
+  readonly nextCursor: string | null;
 }> {
   try {
     const target = await workspaceTarget(dataRoot, input.workspaceId, {
       access: 'read',
       signal: context.signal,
     });
+    const includeLifted = input.includeLifted === true;
     const res = await getCoreStorageClient(dataRoot).read(
       target,
       workspaceNotebookStorageOperations.ops.read,
       {
         workspaceId: input.workspaceId,
         caller: context.caller,
-        includeAllSuppressions: input.includeLifted === true,
+        includeAllSuppressions: includeLifted,
       },
       { signal: context.signal }
     );
     return {
       workspaceId: input.workspaceId,
-      masks: res.suppressions,
+      ...paginateNotebookMasks(res.suppressions, {
+        scopeKey: `workspace:${input.workspaceId}`,
+        includeLifted,
+        limit: input.limit,
+        cursor: input.cursor,
+      }),
     };
   } catch (error) {
     mapKnowledgeError(error);

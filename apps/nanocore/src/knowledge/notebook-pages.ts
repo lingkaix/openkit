@@ -370,7 +370,7 @@ export function openNotebook(
   for (const page of stored.read) {
     if (
       !stored.navigationIds.includes(page.id) &&
-      suppressions.hidesPage(page.id, page.content, page.sourceReferences)
+      suppressions.hidesPage(page.id, page.content, page.sourceReferences, page.contentDigest)
     ) {
       hiddenIds.add(page.id);
       continue;

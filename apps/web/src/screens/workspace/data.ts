@@ -640,6 +640,7 @@ export function useWorkspaceNotebookMasks(workspaceId: string | null) {
       operation({
         workspaceId: workspaceId as string,
         includeLifted: false,
+        limit: 200,
       }),
     enabled: Boolean(workspaceId && typeof operation === 'function'),
     ...knowledgeListQuery,
