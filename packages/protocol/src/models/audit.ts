@@ -17,7 +17,10 @@ import {
 } from '../common/ids.js';
 import { TimestampSchema } from '../common/timestamps.js';
 import { ActorRefSchema } from './actor.js';
-import { KnowledgeNotebookAdmissionSchema } from './knowledge-notebook.js';
+import {
+  KnowledgeNotebookAdmissionSchema,
+  RetainedKnowledgeNotebookAdmissionSchema,
+} from './knowledge-notebook.js';
 import {
   PolicyDigestV1Schema,
   PolicyInvocationV1Schema,
@@ -177,7 +180,7 @@ export const AuditEventSchema = z
     action: z.string().min(1),
     resource: z.string().min(1).nullable().default(null),
     resourceRevision: z.number().int().positive().nullable().default(null),
-    notebookAdmission: KnowledgeNotebookAdmissionSchema.optional(),
+    notebookAdmission: RetainedKnowledgeNotebookAdmissionSchema.optional(),
     policyInvocation: PolicyInvocationV1Schema.optional(),
     policyWriteOutcome: PolicyWriteOutcomeV1Schema.optional(),
     outcome: z.enum(['succeeded', 'failed', 'denied', 'cancelled', 'unknown']),
@@ -277,6 +280,7 @@ export type SupplyPublicationEvidenceV1 = z.infer<typeof SupplyPublicationEviden
 
 /** Native Audit carriage for required kernel lifecycle facts, independent of the App read contract. */
 export const KernelAuditEventSchema = AuditEventSchema.extend({
+  notebookAdmission: KnowledgeNotebookAdmissionSchema.optional(),
   kernelEvidence: KernelAuditEvidenceSchema.optional(),
   supplyPublication: SupplyPublicationEvidenceV1Schema.optional(),
 });

@@ -1,6 +1,8 @@
+import { AuditEventSchema, KernelAuditEventSchema } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 
 import {
+  NotebookAdmissionRetainedV1Schema,
   projectPermissionDecision,
   readAuditEventRowV1,
   readPermissionDecisionRowV1,
@@ -233,5 +235,68 @@ describe('independent version-one Policy and Audit decoders', () => {
         })
       ).toThrow('Unsupported retained record format.');
     }
+  });
+
+  it('keeps historical 40-hex notebook admissions readable, preserves decidedRevision, ignores additive fields, and refuses 40-hex on new writes', () => {
+    const sha1Base = 'a'.repeat(40);
+    const sha1Head = 'b'.repeat(40);
+    const sha256Head = 'c'.repeat(64);
+    const sha256Decided = 'd'.repeat(64);
+    const digest = `sha256:${'e'.repeat(64)}`;
+    const userActor = { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' };
+
+    const oldAdmission = {
+      ownerScope: { kind: 'server' },
+      requestId: '00000000-0000-7000-8000-000000000001',
+      inputDigest: digest,
+      baseRevision: sha1Base,
+      candidateRevision: sha1Head,
+      producer: userActor,
+      authority: { kind: 'direct', instructionReference: 'knowledge.notebook.update:old' },
+      sourceReferences: [],
+      futureAnnotation: 'retained-ok',
+    };
+    const readOld = readAuditEventRowV1({
+      ...auditRow,
+      category: 'knowledge',
+      action: 'knowledge.notebook.admit',
+      resource: `knowledge-notebook:${sha1Head}`,
+      notebook_admission_json: JSON.stringify(oldAdmission),
+    });
+    expect(readOld.notebookAdmission).toEqual({
+      ownerScope: { kind: 'server' },
+      requestId: oldAdmission.requestId,
+      inputDigest: digest,
+      baseRevision: sha1Base,
+      candidateRevision: sha1Head,
+      producer: userActor,
+      authority: { kind: 'direct', instructionReference: 'knowledge.notebook.update:old' },
+      sourceReferences: [],
+    });
+    // Public Audit read contract keeps historical 40-hex rows readable.
+    expect(AuditEventSchema.parse(readOld).notebookAdmission?.candidateRevision).toBe(sha1Head);
+    // Strict kernel write contract still refuses writing 40-hex revisions.
+    expect(KernelAuditEventSchema.safeParse(readOld).success).toBe(false);
+
+    // Rebased 64-hex admission preserves decidedRevision and authority.versionNumber while stripping unknown fields.
+    const rebased = NotebookAdmissionRetainedV1Schema.parse({
+      ownerScope: { kind: 'server' },
+      requestId: '00000000-0000-7000-8000-000000000002',
+      inputDigest: digest,
+      baseRevision: sha256Head,
+      candidateRevision: sha256Head,
+      decidedRevision: sha256Decided,
+      producer: userActor,
+      authority: { kind: 'proposal', proposalId: `kp_${'1'.repeat(64)}`, versionNumber: 2 },
+      sourceReferences: [],
+      additiveField: true,
+    });
+    expect(rebased.decidedRevision).toBe(sha256Decided);
+    expect(rebased.authority).toEqual({
+      kind: 'proposal',
+      proposalId: `kp_${'1'.repeat(64)}`,
+      versionNumber: 2,
+    });
+    expect(rebased).not.toHaveProperty('additiveField');
   });
 });

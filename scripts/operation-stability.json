@@ -228,12 +228,12 @@
     "audit.server-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:7254c9f1c8b47eed5ec9bdf6b09aa36397b9df2a19dc0f402af676871c29b7c1"
+      "digest": "sha256:5f5bf489894aa787525cf3b96c2e432f862fc62e80d979d91503e7b0f4a3166b"
     },
     "audit.workspace-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:3c9e9fbceabbad0ff2c911acd0abe6e269644c8daaca831de1412c8cd7fb1499"
+      "digest": "sha256:828041603861a406db77343f9cddf6fcca515021e8e5498ffafb5ce418f97466"
     },
     "automation.create": {
       "stability": "release-coupled",

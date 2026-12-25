@@ -6,7 +6,6 @@ import {
   KernelAuditEventSchema,
   KnowledgeBaseIdSchema,
   type KnowledgeNotebookAdmission,
-  KnowledgeNotebookAdmissionSchema,
   KnowledgeNotebookRevisionSchema,
   type KnowledgeOwnerScope,
   KnowledgeSourceIdSchema,
@@ -42,6 +41,7 @@ import {
   validateUserMemoryProposalReviews,
 } from '../knowledge/knowledge-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { NotebookAdmissionRetainedV1Schema } from '../policy/retained-records-v1.js';
 import { readThreadRow } from '../runtime/history-records.js';
 import { MAINTENANCE_ADMITTED } from '../runtime/knowledge-work-operations.js';
 import {
@@ -674,7 +674,7 @@ function parseVerifiedNotebookAdmission(
       { cause: error }
     );
   }
-  const checked = KnowledgeNotebookAdmissionSchema.safeParse(parsed);
+  const checked = NotebookAdmissionRetainedV1Schema.safeParse(parsed);
   if (!checked.success) {
     throw new StorageOperationRefusalError('recovery_required', {
       owner: 'Knowledge',
@@ -876,7 +876,7 @@ function collectScopedWorkspaceAuditRows(
         }
         continue;
       }
-      const checked = KnowledgeNotebookAdmissionSchema.safeParse(parsed);
+      const checked = NotebookAdmissionRetainedV1Schema.safeParse(parsed);
       if (!checked.success) {
         if (
           input.corruptAdmitResourcePrefix === undefined ||
@@ -3278,7 +3278,7 @@ function collectScopedUserDirectAuditRows(
         }
         continue;
       }
-      const checked = KnowledgeNotebookAdmissionSchema.safeParse(parsed);
+      const checked = NotebookAdmissionRetainedV1Schema.safeParse(parsed);
       if (!checked.success) {
         if (row.resource?.startsWith(input.corruptAdmitResourcePrefix)) {
           throw new StorageOperationRefusalError('recovery_required', {

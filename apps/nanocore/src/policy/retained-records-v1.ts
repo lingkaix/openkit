@@ -56,7 +56,8 @@ const actorV1 = z.union([
   }),
 ]);
 const digestV1 = z.string().regex(/^sha256:[a-f0-9]{64}$/);
-const notebookAdmissionV1 = z.object({
+/** Frozen version-one notebook admission core for native Audit and storage readers. */
+export const NotebookAdmissionRetainedV1Schema = z.object({
   ownerScope: z.union([
     z.object({ kind: z.literal('user'), userId: UserIdSchema }),
     z.object({ kind: z.literal('workspace'), workspaceId: WorkspaceIdSchema }),
@@ -66,10 +67,15 @@ const notebookAdmissionV1 = z.object({
   inputDigest: digestV1,
   baseRevision: z.string().min(1).nullable(),
   candidateRevision: z.string().min(1),
+  decidedRevision: z.string().min(1).optional(),
   producer: actorV1,
   authority: z.union([
     z.object({ kind: z.literal('direct'), instructionReference: z.string().min(1) }),
-    z.object({ kind: z.literal('proposal'), proposalId: z.string().min(1) }),
+    z.object({
+      kind: z.literal('proposal'),
+      proposalId: z.string().min(1),
+      versionNumber: z.number().int().positive().optional(),
+    }),
     z.object({
       kind: z.literal('delegated'),
       settingReference: z.string().min(1),
@@ -78,6 +84,7 @@ const notebookAdmissionV1 = z.object({
   ]),
   sourceReferences: z.array(z.string().min(1)),
 });
+const notebookAdmissionV1 = NotebookAdmissionRetainedV1Schema;
 /** Frozen version-one Audit core for native and portable retained readers. */
 const AuditEventRetainedV1Schema = z.object({
   id: AuditEventIdSchema,

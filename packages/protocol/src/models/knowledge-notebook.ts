@@ -28,6 +28,11 @@ export type KnowledgeOwnerScope = z.infer<typeof KnowledgeOwnerScopeSchema>;
 /** Strict lowercase 64-hex SHA-256 Git commit identity for a Knowledge notebook revision. */
 export const KnowledgeNotebookRevisionSchema = z.string().regex(/^[a-f0-9]{64}$/);
 
+/** Retained Git commit identity for reading historical Audit events written before SHA-256 notebooks. */
+export const RetainedKnowledgeNotebookRevisionSchema = z
+  .string()
+  .regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+
 /** The native maintenance outcome retained on its existing terminal Status Item and returned on command replay. */
 export const KnowledgeMaintenanceOutcomeSchema = z
   .object({
@@ -77,6 +82,8 @@ export const KnowledgeNotebookCommitMetadataSchema = z
       .strict(),
     producer: ActorRefSchema,
     authority: KnowledgeNotebookAuthoritySchema,
+    /** When mechanical rebase published a different commit than the decided Proposal version. */
+    decidedRevision: KnowledgeNotebookRevisionSchema.optional(),
     sourceReferences: z.array(z.string().min(1)),
     /** Reserved E9 revision provenance; absence means not marked, not proof of a clear context. */
     externallyInfluenced: z.boolean().optional(),
@@ -84,7 +91,7 @@ export const KnowledgeNotebookCommitMetadataSchema = z
   .strict()
   .transform(({ schemaVersion: _schemaVersion, ...metadata }) => metadata);
 
-/** Specific existing-Audit facts that must persist before the notebook ref can advance. */
+/** Specific existing-Audit facts that must persist before the notebook ref can advance (strict write contract). */
 export const KnowledgeNotebookAdmissionSchema = z
   .object({
     ownerScope: KnowledgeOwnerScopeSchema,
@@ -94,6 +101,21 @@ export const KnowledgeNotebookAdmissionSchema = z
     candidateRevision: KnowledgeNotebookRevisionSchema,
     /** When mechanical rebase published a different commit than the decided Proposal version. */
     decidedRevision: KnowledgeNotebookRevisionSchema.optional(),
+    producer: ActorRefSchema,
+    authority: KnowledgeNotebookAuthoritySchema,
+    sourceReferences: z.array(z.string().min(1)),
+  })
+  .strict();
+
+/** Retained Audit read shape that keeps historical 40-hex notebook revisions readable alongside 64-hex revisions. */
+export const RetainedKnowledgeNotebookAdmissionSchema = z
+  .object({
+    ownerScope: KnowledgeOwnerScopeSchema,
+    requestId: RequestIdSchema,
+    inputDigest: KnowledgeContentDigestSchema,
+    baseRevision: RetainedKnowledgeNotebookRevisionSchema.nullable(),
+    candidateRevision: RetainedKnowledgeNotebookRevisionSchema,
+    decidedRevision: RetainedKnowledgeNotebookRevisionSchema.optional(),
     producer: ActorRefSchema,
     authority: KnowledgeNotebookAuthoritySchema,
     sourceReferences: z.array(z.string().min(1)),
