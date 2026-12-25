@@ -646,7 +646,7 @@ fn harness_bridge_is_live(
     bridge: Option<&OpenSandboxBridge>,
     bootstrap_monitor: Option<&WorkerBootstrapMonitor>,
 ) -> bool {
-    bridge.is_some_and(OpenSandboxBridge::harness_ready)
+    bridge.is_some_and(OpenSandboxBridge::shim_control_ready)
         && bootstrap_monitor.is_some_and(WorkerBootstrapMonitor::is_live)
 }
 
@@ -3390,11 +3390,11 @@ impl EpochCoordinator {
                         .expect("retained response monitor"),
                 );
                 self.settle(watched)?;
-                let harness_ready = self
+                let shim_control_ready = self
                     .bridge
                     .as_ref()
-                    .is_some_and(OpenSandboxBridge::harness_ready);
-                if !harness_ready {
+                    .is_some_and(OpenSandboxBridge::shim_control_ready);
+                if !shim_control_ready {
                     return self
                         .settle(Err(EpochFault::MemberExited(None)))
                         .map_err(Into::into);
@@ -4625,7 +4625,10 @@ mod tests {
             route,
         );
         wait_for_liveness_test_bootstrap(&bootstrap).await;
-        assert!(bridge.harness_ready(), "the route itself is still live");
+        assert!(
+            bridge.shim_control_ready(),
+            "the route itself is still live"
+        );
         assert!(
             !super::harness_bridge_is_live(Some(&bridge), Some(&bootstrap)),
             "a retained completed bootstrap is not a live Harness"
@@ -4853,7 +4856,7 @@ mod tests {
             "completion before close cannot settle as explicit close"
         );
         assert!(
-            bridge.harness_ready(),
+            bridge.shim_control_ready(),
             "close rejection retains bridge ownership"
         );
     }
@@ -7558,7 +7561,7 @@ mod tests {
             export.matches("stop_after_file_failure(&sandbox)").count(),
             "every export failure must clean up the exact resident"
         );
-        for bootstrap_rule in ["harness_ready", "final_status"] {
+        for bootstrap_rule in ["shim_control_ready", "final_status"] {
             assert!(
                 source.contains(bootstrap_rule),
                 "missing worker bootstrap lifecycle rule {bootstrap_rule}"
@@ -7572,7 +7575,7 @@ mod tests {
             .1;
         assert!(bridge_open.contains("exec_sandbox_interactive"));
         assert!(bridge_open.contains("open_sandbox_bridge"));
-        assert!(bridge_open.contains("harness_ready"));
+        assert!(bridge_open.contains("shim_control_ready"));
         let client_source = include_str!("openshell_client.rs")
             .split_once("\n#[cfg(test)]\nimpl NanoHostOpenShellClient {")
             .expect("OpenShell client production section")

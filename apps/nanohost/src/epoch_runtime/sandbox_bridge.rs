@@ -248,10 +248,12 @@ pub struct OpenSandboxBridge {
     bootstrap: WorkerBootstrapBinding,
 }
 
-/// Static Harness binding and readiness state retained beside one `ForwardTcp` pair.
+/// Static Sandbox Shim-bridge binding and readiness state retained beside one `ForwardTcp` pair.
+/// One `OpenSandboxBridge` carries multiplexed control, inference, and capability streams for all
+/// concurrent Harnesses running inside the Sandbox.
 struct WorkerBootstrapBinding {
     sandbox_integration_binding_ref: String,
-    harness_ready: bool,
+    shim_control_ready: bool,
     exec_monitor_live: bool,
 }
 
@@ -346,14 +348,14 @@ impl OpenSandboxBridge {
         route_server: JoinHandle<Result<(), h2::Error>>,
         authorization_token: String,
         sandbox_integration_binding_ref: String,
-        harness_ready: bool,
+        shim_control_ready: bool,
     ) -> Self {
         Self {
             route_server: WatchedTask::new(route_server),
             authorization_token,
             bootstrap: WorkerBootstrapBinding {
                 sandbox_integration_binding_ref,
-                harness_ready,
+                shim_control_ready,
                 exec_monitor_live: true,
             },
         }
@@ -364,9 +366,9 @@ impl OpenSandboxBridge {
         self.route_server.clone()
     }
 
-    /// Returns whether the fixed bootstrap remains live at the starting latch.
-    pub fn harness_ready(&self) -> bool {
-        self.bootstrap.harness_ready
+    /// Returns whether the Sandbox's shared `worker-shim` control bridge remains live.
+    pub fn shim_control_ready(&self) -> bool {
+        self.bootstrap.shim_control_ready
             && !self.bootstrap.sandbox_integration_binding_ref.is_empty()
             && self.bootstrap.exec_monitor_live
             && !self.route_server.is_finished()
@@ -374,7 +376,7 @@ impl OpenSandboxBridge {
 
     /// Returns a lock-free liveness probe for `StandingCustodyHandle`.
     pub(super) fn liveness_probe(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
-        let ready = self.bootstrap.harness_ready
+        let ready = self.bootstrap.shim_control_ready
             && !self.bootstrap.sandbox_integration_binding_ref.is_empty()
             && self.bootstrap.exec_monitor_live;
         let route = self.route_server.abort_handle();
@@ -2063,7 +2065,7 @@ mod tests {
         assert!(stage.contains("hash.update(&buffer[..count])"));
         for bootstrap_rule in [
             "sandbox_integration_binding_ref",
-            "harness_ready",
+            "shim_control_ready",
             "exec_monitor",
             "ForwardTcp",
         ] {
@@ -2074,5 +2076,155 @@ mod tests {
         }
         assert!(!source.contains("worker_control_token"));
         assert!(!source.contains("worker_inference_token"));
+    }
+
+    #[tokio::test]
+    async fn shared_sandbox_bridge_multiplexes_concurrent_harnesses_across_control_and_inference() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (inbound_tx, inbound_rx) = mpsc::channel(32);
+            let (outbound_tx, mut outbound_rx) = mpsc::channel::<TcpForwardFrame>(32);
+            let (client_io, wire_io) = tokio::io::duplex(256 * 1024);
+            let (mut wire_read, mut wire_write) = tokio::io::split(wire_io);
+
+            let inbound_pump = tokio::spawn(async move {
+                let mut buffer = vec![0_u8; 64 * 1024];
+                loop {
+                    let count = wire_read
+                        .read(&mut buffer)
+                        .await
+                        .expect("read client h2 bytes");
+                    if count == 0 {
+                        break;
+                    }
+                    let _ = inbound_tx
+                        .send(Ok(TcpForwardFrame {
+                            payload: Some(tcp_forward_frame::Payload::Data(
+                                buffer[..count].to_vec(),
+                            )),
+                        }))
+                        .await;
+                }
+            });
+            let outbound_pump = tokio::spawn(async move {
+                while let Some(frame) = outbound_rx.recv().await {
+                    if let Some(tcp_forward_frame::Payload::Data(chunk)) = frame.payload
+                        && wire_write.write_all(&chunk).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            // Barrier ensures both Harnesses' control streams and both inference streams are active
+            // concurrently on the exact same OpenSandboxBridge HTTP/2 session.
+            let concurrent_barrier = Arc::new(tokio::sync::Barrier::new(4));
+            let route_server = tokio::spawn(async move {
+                let mut stream = TcpForwardByteStream::new(inbound_rx, outbound_tx);
+                serve_sandbox_http2(
+                    &mut stream,
+                    "sibind_shared_two_harnesses",
+                    move |family, request, mut respond| {
+                        let barrier = Arc::clone(&concurrent_barrier);
+                        async move {
+                            let harness_id = request
+                                .headers()
+                                .get("x-openkit-harness-instance-id")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("none")
+                                .to_owned();
+                            if matches!(family, RouteFamily::WorkerControl | RouteFamily::Inference)
+                            {
+                                barrier.wait().await;
+                            }
+                            let family_tag = match family {
+                                RouteFamily::WorkerControl => "control",
+                                RouteFamily::Inference => "inference",
+                                RouteFamily::Capabilities => "capabilities",
+                            };
+                            let response = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("x-echo-harness", &harness_id)
+                                .header("x-echo-family", family_tag)
+                                .body(())
+                                .unwrap();
+                            let mut body = respond.send_response(response, false).unwrap();
+                            body.send_data(
+                                bytes::Bytes::from(format!("{family_tag}:{harness_id}")),
+                                true,
+                            )
+                            .unwrap();
+                        }
+                    },
+                )
+                .await
+            });
+            let bridge = super::OpenSandboxBridge::new(
+                route_server,
+                "auth_shared".to_string(),
+                "sibind_shared_two_harnesses".to_string(),
+                true,
+            );
+            assert!(bridge.shim_control_ready());
+
+            let (client, connection) = h2::client::handshake(client_io).await.unwrap();
+            let client_driver = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+
+            let send_one = |mut client: h2::client::SendRequest<bytes::Bytes>,
+                            path: &'static str,
+                            harness_id: &'static str| async move {
+                let request = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://sandbox-integration:80{path}"))
+                    .header("x-openkit-harness-instance-id", harness_id)
+                    .body(())
+                    .unwrap();
+                let (response_fut, _send_stream) = client.send_request(request, true).unwrap();
+                let response = response_fut.await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let mut body = response.into_body();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk.unwrap();
+                    bytes.extend_from_slice(&chunk);
+                    body.flow_control().release_capacity(chunk.len()).unwrap();
+                }
+                String::from_utf8(bytes).unwrap()
+            };
+
+            let (ctrl_a, ctrl_b, inf_a, inf_b, cap_b) = tokio::join!(
+                send_one(
+                    client.clone(),
+                    "/worker-control/harness/poll",
+                    "hinst_codex_1"
+                ),
+                send_one(client.clone(), "/worker-control/harness/poll", "hinst_pi_2"),
+                send_one(client.clone(), "/inference/v1/responses", "hinst_codex_1"),
+                send_one(client.clone(), "/inference/v1/responses", "hinst_pi_2"),
+                send_one(
+                    client.clone(),
+                    "/capabilities/mcp/openkit-work",
+                    "hinst_pi_2"
+                ),
+            );
+
+            assert_eq!(ctrl_a, "control:hinst_codex_1");
+            assert_eq!(ctrl_b, "control:hinst_pi_2");
+            assert_eq!(inf_a, "inference:hinst_codex_1");
+            assert_eq!(inf_b, "inference:hinst_pi_2");
+            assert_eq!(cap_b, "capabilities:hinst_pi_2");
+            assert!(bridge.shim_control_ready());
+
+            drop(client);
+            client_driver.abort();
+            inbound_pump.abort();
+            outbound_pump.abort();
+            let _ = bridge
+                .abort_and_join(std::time::Instant::now() + Duration::from_secs(1))
+                .await;
+        })
+        .await
+        .expect("multi-Harness shared Sandbox bridge multiplexing must settle cleanly");
     }
 }

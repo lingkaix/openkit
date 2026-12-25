@@ -570,6 +570,103 @@ pub(super) enum GatewayHealthProbeOutcome {
     NotHealthy,
 }
 
+/// Exact loopback target accepted by the private-namespace Gateway connector.
+const GATEWAY_CONNECTOR_HOST: &str = "127.0.0.1";
+const GATEWAY_CONNECTOR_PORT: u16 = 17670;
+
+/// Enforces the single Gateway target rule (`127.0.0.1:17670`) before entering any namespace.
+fn validate_gateway_connector_uri(uri: &http::Uri) -> io::Result<(String, u16)> {
+    let host = uri
+        .host()
+        .filter(|host| *host == GATEWAY_CONNECTOR_HOST)
+        .ok_or_else(|| io::Error::other("Gateway connector host rejected"))?
+        .to_string();
+    let port = uri
+        .port_u16()
+        .filter(|port| *port == GATEWAY_CONNECTOR_PORT)
+        .ok_or_else(|| io::Error::other("Gateway connector port rejected"))?;
+    Ok((host, port))
+}
+
+/// Runs one blocking private-namespace dial step on a dedicated epoch thread and awaits its
+/// completion over a `tokio::sync::oneshot` channel without blocking any Tokio worker thread.
+async fn run_on_gateway_connector_thread<F, T>(thread_name: &'static str, work: F) -> io::Result<T>
+where
+    F: FnOnce() -> io::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    let _worker = crate::exec_core::ExecCtx::spawn_epoch_thread(thread_name, move || {
+        let _ = tx.send(work());
+    })?;
+    rx.await
+        .map_err(|_| io::Error::other("Gateway connector thread panicked"))?
+}
+
+/// Enters the Epoch's retained network namespace on one dedicated connector thread and opens one
+/// non-blocking TCP socket to `127.0.0.1:17670`.
+async fn open_gateway_netns_stream(
+    uri: http::Uri,
+    namespace_descriptor: Arc<OwnedFd>,
+    thread_name: &'static str,
+) -> io::Result<TokioIo<tokio::net::TcpStream>> {
+    let (host, port) = validate_gateway_connector_uri(&uri)?;
+    let stream = run_on_gateway_connector_thread(thread_name, move || {
+        // SAFETY: this dedicated connector thread changes only its own network namespace
+        // and exits after producing one socket.
+        if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stream = TcpStream::connect((host.as_str(), port))?;
+        stream.set_nonblocking(true)?;
+        Ok(stream)
+    })
+    .await?;
+    tokio::net::TcpStream::from_std(stream).map(TokioIo::new)
+}
+
+/// Single owner for connecting a mTLS gRPC `Channel` to the Epoch Gateway inside its private
+/// network namespace. Used by both `NanoHostOpenShellClient::connect_with_deadline` and
+/// `GatewayHealthTarget::connect_fresh_channel`.
+async fn connect_gateway_netns_channel(
+    endpoint_uri: &str,
+    auth_path: &Path,
+    namespace_descriptor: Arc<OwnedFd>,
+    thread_name: &'static str,
+    deadline: Option<&ExecDeadline>,
+) -> Result<Channel, EpochFault> {
+    if let Some(deadline) = deadline {
+        deadline.check().map_err(|_| EpochFault::PartialStart)?;
+    }
+    let ca = fs::read(auth_path.join("ca.crt")).map_err(|_| EpochFault::PartialStart)?;
+    let cert = fs::read(auth_path.join("client/tls.crt")).map_err(|_| EpochFault::PartialStart)?;
+    let key = fs::read(auth_path.join("client/tls.key")).map_err(|_| EpochFault::PartialStart)?;
+    let tls = ClientTlsConfig::new()
+        .domain_name(GATEWAY_CONNECTOR_HOST)
+        .ca_certificate(Certificate::from_pem(ca))
+        .identity(Identity::from_pem(cert, key));
+    // D5: no client-local connect or request timeout on the channel;
+    // every caller bounds the dial solely through `deadline` / `ExecCtx` or its health timeout.
+    let endpoint = Endpoint::from_shared(endpoint_uri.to_string())
+        .map_err(|_| EpochFault::PartialStart)?
+        .tls_config(tls)
+        .map_err(|_| EpochFault::PartialStart)?;
+    let connector = service_fn(move |uri: http::Uri| {
+        let namespace_descriptor = Arc::clone(&namespace_descriptor);
+        async move { open_gateway_netns_stream(uri, namespace_descriptor, thread_name).await }
+    });
+    let connect_fut = endpoint.connect_with_connector(connector);
+    if let Some(deadline) = deadline {
+        deadline
+            .run_cancellable(connect_fut)
+            .await
+            .map_err(|_| EpochFault::PartialStart)?
+            .map_err(|_| EpochFault::PartialStart)
+    } else {
+        connect_fut.await.map_err(|_| EpochFault::PartialStart)
+    }
+}
+
 /// Owned connection inputs for fresh-connection Gateway health probes outside the shared channel.
 #[derive(Clone)]
 pub(super) struct GatewayHealthTarget {
@@ -612,54 +709,15 @@ impl GatewayHealthTarget {
 
     async fn connect_fresh_channel(&self) -> Result<Channel, ()> {
         if let Some(namespace_descriptor) = self.network_namespace.as_ref() {
-            let namespace_descriptor = Arc::clone(namespace_descriptor);
-            let ca = fs::read(self.auth_path.join("ca.crt")).map_err(|_| ())?;
-            let cert = fs::read(self.auth_path.join("client/tls.crt")).map_err(|_| ())?;
-            let key = fs::read(self.auth_path.join("client/tls.key")).map_err(|_| ())?;
-            let tls = ClientTlsConfig::new()
-                .domain_name("127.0.0.1")
-                .ca_certificate(Certificate::from_pem(ca))
-                .identity(Identity::from_pem(cert, key));
-            let endpoint = Endpoint::from_shared(self.endpoint.clone())
-                .map_err(|_| ())?
-                .tls_config(tls)
-                .map_err(|_| ())?;
-            let connector = service_fn(move |uri: http::Uri| {
-                let namespace_descriptor = Arc::clone(&namespace_descriptor);
-                async move {
-                    let host = uri
-                        .host()
-                        .filter(|host| *host == "127.0.0.1")
-                        .ok_or_else(|| io::Error::other("Gateway connector host rejected"))?
-                        .to_string();
-                    let port = uri
-                        .port_u16()
-                        .filter(|port| *port == 17670)
-                        .ok_or_else(|| io::Error::other("Gateway connector port rejected"))?;
-                    let worker = crate::exec_core::ExecCtx::spawn_epoch_thread(
-                        "gateway-health-connect",
-                        move || {
-                            // SAFETY: this dedicated connector thread changes only its own
-                            // network namespace and exits after producing one socket.
-                            if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0
-                            {
-                                return Err(io::Error::last_os_error());
-                            }
-                            let stream = TcpStream::connect((host.as_str(), port))?;
-                            stream.set_nonblocking(true)?;
-                            Ok(stream)
-                        },
-                    )?;
-                    let stream = worker
-                        .join()
-                        .map_err(|_| io::Error::other("Gateway connector thread panicked"))??;
-                    tokio::net::TcpStream::from_std(stream).map(TokioIo::new)
-                }
-            });
-            endpoint
-                .connect_with_connector(connector)
-                .await
-                .map_err(|_| ())
+            connect_gateway_netns_channel(
+                &self.endpoint,
+                &self.auth_path,
+                Arc::clone(namespace_descriptor),
+                "gateway-health-connect",
+                None,
+            )
+            .await
+            .map_err(|_| ())
         } else {
             #[cfg(test)]
             {
@@ -760,72 +818,19 @@ impl NanoHostOpenShellClient {
         &mut self,
         deadline: Option<&ExecDeadline>,
     ) -> Result<(), EpochFault> {
-        if let Some(deadline) = deadline {
-            deadline.check().map_err(|_| EpochFault::PartialStart)?;
-        }
         let namespace_descriptor = Arc::clone(
             self.network_namespace
                 .as_ref()
                 .ok_or(EpochFault::PartialStart)?,
         );
-        let ca = fs::read(self.auth_path.join("ca.crt")).map_err(|_| EpochFault::PartialStart)?;
-        let cert = fs::read(self.auth_path.join("client/tls.crt"))
-            .map_err(|_| EpochFault::PartialStart)?;
-        let key = fs::read(self.auth_path.join("client/tls.key"))
-            .map_err(|_| EpochFault::PartialStart)?;
-        let tls = ClientTlsConfig::new()
-            .domain_name("127.0.0.1")
-            .ca_certificate(Certificate::from_pem(ca))
-            .identity(Identity::from_pem(cert, key));
-        // D5: no client-local connect or request timeout on the shared channel;
-        // every RPC derives its bound solely from the caller's `ExecCtx`.
-        let endpoint = Endpoint::from_shared(self.endpoint.clone())
-            .map_err(|_| EpochFault::PartialStart)?
-            .tls_config(tls)
-            .map_err(|_| EpochFault::PartialStart)?;
-        let connector = service_fn(move |uri: http::Uri| {
-            let namespace_descriptor = Arc::clone(&namespace_descriptor);
-            async move {
-                let host = uri
-                    .host()
-                    .filter(|host| *host == "127.0.0.1")
-                    .ok_or_else(|| io::Error::other("Gateway connector host rejected"))?
-                    .to_string();
-                let port = uri
-                    .port_u16()
-                    .filter(|port| *port == 17670)
-                    .ok_or_else(|| io::Error::other("Gateway connector port rejected"))?;
-                let worker = crate::exec_core::ExecCtx::spawn_epoch_thread(
-                    "gateway-netns-connect",
-                    move || {
-                        // SAFETY: this dedicated connector thread changes only its
-                        // own namespace and terminates after producing one socket.
-                        if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0 {
-                            return Err(io::Error::last_os_error());
-                        }
-                        let stream = TcpStream::connect((host.as_str(), port))?;
-                        stream.set_nonblocking(true)?;
-                        Ok(stream)
-                    },
-                )?;
-                let stream = worker
-                    .join()
-                    .map_err(|_| io::Error::other("Gateway connector thread panicked"))??;
-                tokio::net::TcpStream::from_std(stream).map(TokioIo::new)
-            }
-        });
-        let channel: Channel = {
-            let connect_fut = endpoint.connect_with_connector(connector);
-            if let Some(deadline) = deadline {
-                deadline
-                    .run_cancellable(connect_fut)
-                    .await
-                    .map_err(|_| EpochFault::PartialStart)?
-                    .map_err(|_| EpochFault::PartialStart)?
-            } else {
-                connect_fut.await.map_err(|_| EpochFault::PartialStart)?
-            }
-        };
+        let channel = connect_gateway_netns_channel(
+            &self.endpoint,
+            &self.auth_path,
+            namespace_descriptor,
+            "gateway-netns-connect",
+            deadline,
+        )
+        .await?;
         self.client = Some(Arc::new(OpenShellClient::from_parts(
             channel,
             EdgeAuthInterceptor::noop(),
@@ -1600,7 +1605,7 @@ impl NanoHostOpenShellClient {
             };
 
             let mut stream = TcpForwardByteStream::from_grpc(response.into_inner(), outbound);
-            let (harness_ready, mut harness_ready_rx) = mpsc::channel(1);
+            let (shim_control_ready, mut shim_control_ready_rx) = mpsc::channel(1);
             let projection = route_projection.clone();
             let route_sandbox_integration_binding_ref = sandbox_integration_binding_ref.clone();
             let route_sandbox_binding_ref = sandbox_binding_ref.clone();
@@ -1614,7 +1619,7 @@ impl NanoHostOpenShellClient {
                             &admission_binding_ref,
                             move |family, request, respond| {
                                 let projection = projection.clone();
-                                let harness_ready = harness_ready.clone();
+                                let shim_control_ready = shim_control_ready.clone();
                                 let sandbox_integration_binding_ref =
                                     route_sandbox_integration_binding_ref.clone();
                                 let sandbox_binding_ref = route_sandbox_binding_ref.clone();
@@ -1629,7 +1634,7 @@ impl NanoHostOpenShellClient {
                                         )
                                         .await
                                     {
-                                        let _ = harness_ready.try_send(());
+                                        let _ = shim_control_ready.try_send(());
                                     }
                                 }
                             },
@@ -1653,7 +1658,7 @@ impl NanoHostOpenShellClient {
             let aborted = tokio::select! {
                 biased;
                 _ = deadline.wait_until_aborted() => true,
-                readiness = harness_ready_rx.recv() => {
+                readiness = shim_control_ready_rx.recv() => {
                     if readiness.is_some() && !route_server.is_finished() {
                         let bridge = OpenSandboxBridge::new(
                             route_server.disarm(),
@@ -1792,7 +1797,7 @@ impl NanoHostOpenShellClient {
                     _ = &mut exec_monitor.response => return Err(EpochFault::MemberExited(None)),
                 };
                 exec_monitor.bridge_route = Some(route_monitor);
-                if !bridge.harness_ready() || !exec_monitor.is_live() {
+                if !bridge.shim_control_ready() || !exec_monitor.is_live() {
                     return Err(EpochFault::MemberExited(None));
                 }
                 Ok(LifecycleEffectResult::BridgeOpened {
@@ -2852,8 +2857,8 @@ impl EnvironmentProvider for NanoHostOpenShellClient {
                     _ = &mut exec_monitor.response => return Err(EpochFault::MemberExited(None).into()),
                 };
                 exec_monitor.bridge_route = Some(route_monitor);
-                let harness_ready = bridge.harness_ready();
-                if !harness_ready || !exec_monitor.is_live() {
+                let shim_control_ready = bridge.shim_control_ready();
+                if !shim_control_ready || !exec_monitor.is_live() {
                     return Err(EpochFault::MemberExited(None).into());
                 }
                 Ok(Present::Carried {
@@ -2923,7 +2928,11 @@ mod fixtures;
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    use std::os::fd::OwnedFd;
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
 
     use openshell_sdk::SandboxPhase;
     use openshell_sdk::raw::proto::{
@@ -2942,7 +2951,8 @@ mod tests {
         AbortOnDropJoin, CompiledOpenShellClient, CreateCertaintyLossPoint, LifecycleEffectKind,
         LifecycleEffectRequest, ReadinessFailure, StorageMount, TypedOpenShellLifecycleClient,
         WorkerBootstrapMonitor, classify_ready_observation, monitor_worker_bootstrap,
-        storage_driver_config,
+        open_gateway_netns_stream, run_on_gateway_connector_thread, storage_driver_config,
+        validate_gateway_connector_uri,
     };
 
     /// Exact fixed worker-entry vocabulary accepted from stdout.
@@ -3282,96 +3292,104 @@ mod tests {
     }
 
     #[test]
-    fn nhc_imp_5o_connects_only_through_one_namespace_entering_thread() {
-        let production = include_str!("openshell_client.rs")
-            .split_once("\n#[cfg(test)]\nimpl NanoHostOpenShellClient {")
-            .expect("OpenShell client production section")
-            .0;
-        let setns_declaration = production
-            .split_once("unsafe extern \"C\" {")
-            .expect("Linux setns declaration")
-            .1
-            .split_once("/// Calls Linux `setns`")
-            .expect("end of Linux setns declaration")
-            .0;
-        assert_eq!(
-            setns_declaration
-                .matches("#[link_name = \"setns\"]")
-                .count(),
-            1
-        );
-        assert_eq!(
-            setns_declaration
-                .matches("fn linux_setns(fd: i32, namespace_type: i32) -> i32;")
-                .count(),
-            1
-        );
-        let setns_wrapper = production
-            .split_once("unsafe fn setns(fd: i32, namespace_type: i32) -> i32 {")
-            .expect("setns wrapper")
-            .1
-            .split_once("/// The compiled stock OpenShell SDK client")
-            .expect("end of setns wrapper")
-            .0;
-        assert_eq!(
-            setns_wrapper
-                .matches("linux_setns(fd, namespace_type)")
-                .count(),
-            1
-        );
-        assert_eq!(setns_wrapper.matches("\n        -1\n").count(), 1);
+    fn gateway_connector_accepts_only_loopback_17670_uris() {
+        for accepted in [
+            "https://127.0.0.1:17670",
+            "http://127.0.0.1:17670/openshell.v1.OpenShell/Health",
+        ] {
+            let uri: http::Uri = accepted.parse().expect("valid URI");
+            assert_eq!(
+                validate_gateway_connector_uri(&uri).expect("loopback 17670 accepted"),
+                ("127.0.0.1".to_string(), 17670)
+            );
+        }
+        for rejected in [
+            "https://localhost:17670",
+            "https://127.0.0.2:17670",
+            "https://[::1]:17670",
+            "https://127.0.0.1:17671",
+            "https://127.0.0.1",
+            "https://example.com:17670",
+        ] {
+            let uri: http::Uri = rejected.parse().expect("valid URI");
+            assert!(
+                validate_gateway_connector_uri(&uri).is_err(),
+                "gateway connector must reject {rejected}"
+            );
+        }
+    }
 
-        let connect = production
-            .split_once("pub async fn connect(&mut self)")
-            .expect("Gateway connect owner")
-            .1
-            .split_once("/// Proves the connected Gateway")
-            .expect("end of Gateway connect owner")
-            .0;
-        let connector_start = connect
-            .find("let connector = service_fn")
-            .expect("dedicated connector owner");
-        let connector_end = connect
-            .find("let channel: Channel")
-            .expect("end of dedicated connector owner");
-        let connector = &connect[connector_start..connector_end];
-        let exact_host = connector
-            .find("filter(|host| *host == \"127.0.0.1\")")
-            .expect("exact Gateway connector host");
-        let exact_port = connector
-            .find("filter(|port| *port == 17670)")
-            .expect("exact Gateway connector port");
-        let dedicated_thread = connector
-            .find("let worker = crate::exec_core::ExecCtx::spawn_epoch_thread")
-            .expect("dedicated connector thread");
-        let namespace_entry = connector
-            .find("if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0")
-            .expect("setns failure polarity");
-        let namespace_failure = connector[namespace_entry..]
-            .find("return Err(io::Error::last_os_error())")
-            .map(|offset| namespace_entry + offset)
-            .expect("setns fail-closed result");
-        let socket_connect = connector
-            .find("TcpStream::connect((host.as_str(), port))")
-            .expect("post-setns Gateway socket");
+    #[tokio::test]
+    async fn gateway_connector_runs_setns_on_dedicated_thread_and_fails_closed() {
+        let caller_tid = std::thread::current().id();
+        let worker_tid =
+            run_on_gateway_connector_thread("test-gateway-tid", || Ok(std::thread::current().id()))
+                .await
+                .expect("connector thread returns its thread id");
+        assert_ne!(
+            worker_tid, caller_tid,
+            "namespace entry must run on a dedicated connector thread, never on the Tokio worker"
+        );
+
+        // Passing a real non-netns descriptor (/dev/null) forces setns(..., CLONE_NEWNET) to fail
+        // closed with an OS error before opening any socket.
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let non_netns_fd = Arc::new(OwnedFd::from(dev_null));
+        let uri: http::Uri = "https://127.0.0.1:17670".parse().expect("valid URI");
+        let err = open_gateway_netns_stream(uri, non_netns_fd, "test-gateway-setns-fail")
+            .await
+            .expect_err("invalid netns fd must fail closed in setns");
         assert!(
-            exact_host < exact_port
-                && exact_port < dedicated_thread
-                && dedicated_thread < namespace_entry
-                && namespace_entry < namespace_failure
-                && namespace_failure < socket_connect
+            err.raw_os_error().is_some(),
+            "expected OS error from setns fail-closed path, got: {err:?}"
         );
-        assert_eq!(connector.matches("spawn_epoch_thread").count(), 1);
-        assert_eq!(connector.matches("setns(").count(), 1);
-        assert_eq!(connector.matches("TcpStream::connect").count(), 1);
+    }
 
-        let typed_connect = connect
-            .find(".connect_with_connector(connector)")
-            .expect("typed dedicated connector consumption");
-        assert!(connector_end < typed_connect);
-        assert_eq!(connect.matches("connect_with_connector(").count(), 1);
-        assert!(!connect.contains("endpoint.connect("));
-        assert!(!connect.contains(".connect().await"));
+    #[tokio::test(flavor = "current_thread")]
+    async fn gateway_connector_wait_does_not_block_tokio_runtime_and_honors_deadline() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_task = Arc::clone(&ticks);
+
+        // On a single-threaded Tokio runtime, any blocking `.join()` inside the connector would
+        // starve both the timeout timer and this sibling task.
+        let sibling = tokio::spawn(async move {
+            for _ in 0..12 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                ticks_task.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let start = Instant::now();
+        let dial_result = tokio::time::timeout(
+            Duration::from_millis(60),
+            run_on_gateway_connector_thread("test-gateway-hung-connect", move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok(())
+            }),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(
+            dial_result.is_err(),
+            "hung connector thread must time out promptly under caller deadline"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout must not wait for hung connector thread (elapsed={elapsed:?})"
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("dedicated connector thread started");
+        assert!(
+            ticks.load(Ordering::Relaxed) >= 3,
+            "single-threaded Tokio runtime must keep scheduling sibling tasks while connector thread blocks"
+        );
+        let _ = release_tx.send(());
+        sibling.await.expect("sibling task completes");
     }
 
     #[tokio::test]
@@ -3779,10 +3797,10 @@ mod tests {
         let select = bridge
             .find("tokio::select!")
             .expect("Harness readiness and route completion race");
-        let harness_ready = bridge[select..]
-            .find("harness_ready_rx.recv()")
+        let shim_control_ready = bridge[select..]
+            .find("shim_control_ready_rx.recv()")
             .map(|position| select + position)
-            .expect("exact Harness readiness observation");
+            .expect("exact Shim control bridge readiness observation");
         let success = bridge
             .find("OpenSandboxBridge::new")
             .expect("one authenticated current pair");
@@ -3824,8 +3842,8 @@ mod tests {
                 && fixed_target < attempt_loop
                 && attempt_loop < forward
                 && forward < select
-                && select < harness_ready
-                && harness_ready < success
+                && select < shim_control_ready
+                && shim_control_ready < success
                 && select < route_completion
                 && finished_state < select
                 && route_completion < completion_record
@@ -3979,9 +3997,9 @@ mod tests {
                 "monitor-first OpenBridge failure must not wait or expose {forbidden}"
             );
         }
-        let harness_ready = open_bridge
-            .find("bridge.harness_ready()")
-            .expect("exact private-poll Harness readiness proof");
+        let shim_control_ready = open_bridge
+            .find("bridge.shim_control_ready()")
+            .expect("exact private-poll Shim control readiness proof");
         let live_check = open_bridge
             .find("exec_monitor.is_live()")
             .expect("existing post-race monitor liveness proof");
@@ -3990,11 +4008,11 @@ mod tests {
             .expect("same bootstrap monitor retained on bridge success");
         assert!(
             mutable_monitor < select
-                && select < harness_ready
+                && select < shim_control_ready
                 && select < live_check
-                && harness_ready < retained
+                && shim_control_ready < retained
                 && live_check < retained,
-            "OpenBridge must race the mutable monitor before retaining one ready live Harness pair"
+            "OpenBridge must race the mutable monitor before retaining one ready live Shim control bridge pair"
         );
         assert_eq!(open_bridge.matches("tokio::select!").count(), 1);
         assert_eq!(open_bridge.matches("exec_monitor.is_live()").count(), 1);
@@ -4254,13 +4272,13 @@ mod tests {
         };
         use std::sync::Arc;
 
-        // Verify connect() no longer installs client-local 10s/120s timeouts on the channel.
+        // Verify the shared Gateway connector installs no client-local 10s/120s channel timeouts.
         let connect_src = include_str!("openshell_client.rs")
-            .split_once("async fn connect_with_deadline(")
-            .expect("connect_with_deadline")
+            .split_once("async fn connect_gateway_netns_channel(")
+            .expect("connect_gateway_netns_channel")
             .1
-            .split_once("pub(crate) async fn health_with_ctx(")
-            .expect("end of connect_with_deadline")
+            .split_once("pub(super) struct GatewayHealthTarget")
+            .expect("end of connect_gateway_netns_channel")
             .0;
         assert!(!connect_src.contains(".timeout("));
         assert!(!connect_src.contains(".connect_timeout("));

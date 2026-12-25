@@ -100,7 +100,7 @@ impl StandingResourceVault {
         let id = StandingCustodyId::allocate();
         let handle = StandingCustodyHandle::with_probe(id, bridge.liveness_probe());
         let alive = handle.alive_flag();
-        alive.store(bridge.harness_ready(), Ordering::Release);
+        alive.store(bridge.shim_control_ready(), Ordering::Release);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.bridges.insert(id, (bridge, alive));
         handle
@@ -115,7 +115,7 @@ impl StandingResourceVault {
     /// Restores an unclosed `OpenSandboxBridge` back under its custody handle.
     pub fn restore_bridge(&self, handle: &StandingCustodyHandle, bridge: OpenSandboxBridge) {
         let alive = handle.alive_flag();
-        alive.store(bridge.harness_ready(), Ordering::Release);
+        alive.store(bridge.shim_control_ready(), Ordering::Release);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.bridges.insert(handle.id(), (bridge, alive));
     }
@@ -200,7 +200,7 @@ impl StandingResourceVault {
                 bridge,
                 exec_monitor,
             } => {
-                if !bridge.harness_ready() || !exec_monitor.is_live() {
+                if !bridge.shim_control_ready() || !exec_monitor.is_live() {
                     let deadline =
                         crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
                             + std::time::Duration::from_millis(
