@@ -1,19 +1,14 @@
 // openkit-test-platform: posix
 // Internal fault-injection and draft-owner suite for CR-MEMORY-DECISION-1222 (V-9 companion to user-memory-decision.contract.test.ts).
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import {
-  type ActorRef,
-  allocateEntityId,
-  deriveEntityId,
-  formatReferenceUri,
-} from '@openkit/protocol';
+import { type ActorRef, allocateEntityId, formatReferenceUri } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import { knowledgeProposalId } from '../knowledge/knowledge-records.js';
+import { knowledgeProposalId, proposalVersionDigest } from '../knowledge/knowledge-records.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
   createUserMemoryOperationImplementations,
@@ -24,7 +19,7 @@ import { createKnowledgeOperationImplementations } from '../knowledge/workspace-
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import {
   knowledgeStorageBundles,
-  userMemoryStorageOperations,
+  userNotebookStorageOperations,
 } from '../storage-operations/knowledge.js';
 import {
   CoreStorageClient,
@@ -110,6 +105,18 @@ function sha256(content: string): string {
   return `sha256:${createHash('sha256').update(content, 'utf8').digest('hex')}`;
 }
 
+function runWithoutUpdateTrigger(db: Database.Database, triggerName: string, mutate: () => void) {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?")
+    .get(triggerName) as { sql: string };
+  db.exec(`DROP TRIGGER ${triggerName}`);
+  try {
+    mutate();
+  } finally {
+    db.exec(row.sql);
+  }
+}
+
 function ageCommittedDecisionPastSevenDays(input: {
   readonly dbPath: string;
   readonly userId: string;
@@ -129,26 +136,11 @@ function ageCommittedDecisionPastSevenDays(input: {
       oldCreated,
       input.requestId
     );
-    const propRow = db
-      .prepare('SELECT reviews_json, updated_at FROM user_memory_proposals WHERE proposal_id = ?')
-      .get(input.proposalId) as { reviews_json: string; updated_at: string };
-    const reviews = JSON.parse(propRow.reviews_json) as Array<Record<string, unknown>>;
-    let latestTime = propRow.updated_at;
-    for (let i = 0; i < reviews.length; i += 1) {
-      if (reviews[i]!.requestId === input.requestId) {
-        reviews[i]!.decidedAt = oldCreated;
-        if (i === reviews.length - 1) latestTime = oldCreated;
-      }
-    }
-    db.prepare(
-      'UPDATE user_memory_proposals SET reviews_json = ?, updated_at = ? WHERE proposal_id = ?'
-    ).run(JSON.stringify(reviews), latestTime, input.proposalId);
-    if (input.updateHead) {
-      db.prepare('UPDATE user_memory_heads SET updated_at = ? WHERE user_id = ?').run(
-        oldCreated,
-        input.userId
-      );
-    }
+    runWithoutUpdateTrigger(db, 'notebook_decisions_no_update', () => {
+      db.prepare(
+        'UPDATE notebook_decisions SET decided_at = ? WHERE proposal_id = ? AND request_id = ?'
+      ).run(oldCreated, input.proposalId, input.requestId);
+    });
     if (input.prune) {
       db.prepare('DELETE FROM idempotency_requests WHERE request_id = ?').run(input.requestId);
       db.prepare(
@@ -272,17 +264,23 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       await expect(
         getCoreStorageClient(dataRoot).write(
           userTarget(dataRoot, userId),
-          userMemoryStorageOperations.ops.proposalDecideCommit,
+          userNotebookStorageOperations.ops.decideProposal,
           {
             userId,
             caller: ctx.caller,
             requestId: randomUUID(),
             actor: { kind: 'user', id: userId },
             proposalId: drafted.proposalId,
-            decision: winner.status === 'accepted' ? 'rejected' : 'accepted',
-            proposalDigest: drafted.proposalDigest,
+            versionNumber: 1,
             baseRevision: drafted.baseRevision,
-            candidateRevision: drafted.candidateRevision,
+            proposedRevision: drafted.candidateRevision,
+            decision: winner.status === 'accepted' ? 'rejected' : 'accepted',
+            semanticInput: {
+              userId,
+              proposalId: drafted.proposalId,
+              versionNumber: 1,
+              decision: winner.status === 'accepted' ? 'rejected' : 'accepted',
+            },
           }
         )
       ).rejects.toMatchObject({ code: 'conflict' });
@@ -311,9 +309,9 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
           .get(winner.review.requestId) as { created_at: string };
         expect(receipt.created_at).toBe(winner.review.decidedAt);
 
-        const headRow = db
-          .prepare('SELECT notebook_commit FROM user_memory_heads WHERE user_id = ?')
-          .get(userId) as { notebook_commit: string };
+        const headRow = db.prepare('SELECT notebook_commit FROM notebook_heads').get() as {
+          notebook_commit: string;
+        };
         if (winner.status === 'accepted') {
           expect(headRow.notebook_commit).toBe(drafted.candidateRevision);
           expect((await ops['memory.read']({ pageId: 'proposed' }, ctx)).page?.content).toContain(
@@ -430,19 +428,19 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         .status
     ).toBe('pending');
 
-    // Cuts 2-5: Fault inside SQLite transaction at each table write (user_memory_heads,
-    // user_memory_proposals, audit_events admit, audit_events decide, idempotency_requests)
+    // Cuts 2-5: Fault inside SQLite transaction at each table write (notebook_heads,
+    // notebook_decisions, audit_events admit, audit_events decide, idempotency_requests)
     // rolls back the ENTIRE transaction cleanly.
     const triggerCuts: ReadonlyArray<{ readonly name: string; readonly sql: string }> = [
       {
         name: 'abort_head_update',
-        sql: `CREATE TRIGGER abort_head_update BEFORE UPDATE ON user_memory_heads
+        sql: `CREATE TRIGGER abort_head_update BEFORE UPDATE ON notebook_heads
               BEGIN SELECT RAISE(ABORT, 'inject-head-fault'); END`,
       },
       {
-        name: 'abort_proposal_update',
-        sql: `CREATE TRIGGER abort_proposal_update BEFORE UPDATE ON user_memory_proposals
-              BEGIN SELECT RAISE(ABORT, 'inject-proposal-fault'); END`,
+        name: 'abort_decision_insert',
+        sql: `CREATE TRIGGER abort_decision_insert BEFORE INSERT ON notebook_decisions
+              BEGIN SELECT RAISE(ABORT, 'inject-decision-fault'); END`,
       },
       {
         name: 'abort_admit_audit',
@@ -497,7 +495,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       .spyOn(CoreStorageClient.prototype, 'write')
       .mockImplementation(async function (this: CoreStorageClient, target, op, payload, options) {
         const res = await origWrite.call(this, target, op, payload, options);
-        if (!lostReply && op.op === 'knowledge.memory.proposal-decide-commit') {
+        if (!lostReply && op.op === userNotebookStorageOperations.ops.decideProposal.op) {
           lostReply = true;
           throw new Error('Simulated lost commit reply after SQLite commit');
         }
@@ -545,8 +543,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
     expect(replayed.application?.notebookRevision).toBe(drafted.candidateRevision);
     expect(existsSync(reviewFilePath)).toBe(false);
 
-    // Cut 7: Failure of BOTH syncPublishedRefAsync and Review file write after SQLite commit
-    // still returns 200 with exact committed facts.
+    // Cut 7: Failure of syncPublishedRefAsync after SQLite commit still returns 200 with exact committed facts.
     const drafted2 = await draftUserMemoryProposalAsync({
       dataRoot,
       userId,
@@ -560,15 +557,6 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
     const refSpy = vi
       .spyOn(KnowledgeNotebook.prototype, 'syncPublishedRefAsync')
       .mockRejectedValueOnce(new Error('Simulated ref update failure'));
-    const origAtomic = fileWorkerClient.fileWorkerWriteAtomic;
-    const fileSpy = vi
-      .spyOn(fileWorkerClient, 'fileWorkerWriteAtomic')
-      .mockImplementation((path, bytes, options) => {
-        if (path.endsWith(`${drafted2.proposalId}.json`)) {
-          return Promise.reject(new fileWorkerClient.FileWorkerError('io_error', 'Review IO fail'));
-        }
-        return origAtomic(path, bytes, options);
-      });
     const accept2Input = {
       proposalId: drafted2.proposalId,
       requestId: randomUUID(),
@@ -579,9 +567,8 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
     };
     const accepted2 = await reopenedOps['memory.proposal.decide'](accept2Input, ctx);
     refSpy.mockRestore();
-    fileSpy.mockRestore();
     expect(accepted2.status).toBe('accepted');
-    expect(existsSync(join(memoryRoot, 'reviews', `${drafted2.proposalId}.json`))).toBe(false);
+    expect(existsSync(join(memoryRoot, 'reviews'))).toBe(false);
     expect((await reopenedOps['memory.read']({ pageId: 'fault2' }, ctx)).page?.content).toContain(
       'Second page.'
     );
@@ -670,7 +657,6 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
 
     // Test BOTH retained expired AND normally pruned receipts for defer, accept, reject, and direct update.
     const dbFile = userDbPath(dataRoot, userId);
-    const memoryRoot = userMemoryRoot(dataRoot, userId);
     for (const prune of [false, true]) {
       const deferOld = '2019-12-20T00:00:00.000Z';
       const acceptOld = '2019-12-21T00:00:00.000Z';
@@ -708,10 +694,6 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         db.prepare(
           'UPDATE audit_events SET created_at = ?, occurred_at = ? WHERE request_id = ?'
         ).run(directOld, directOld, directInput.requestId);
-        db.prepare('UPDATE user_memory_heads SET updated_at = ? WHERE user_id = ?').run(
-          directOld,
-          userId
-        );
         if (prune) {
           db.prepare('DELETE FROM idempotency_requests WHERE request_id = ?').run(
             directInput.requestId
@@ -729,9 +711,6 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       } finally {
         db.close();
       }
-      // Remove Review projection files so replay is proved purely from SQLite + Git.
-      rmSync(join(memoryRoot, 'reviews', `${prop1.proposalId}.json`), { force: true });
-      rmSync(join(memoryRoot, 'reviews', `${prop2.proposalId}.json`), { force: true });
 
       // Count Audits before replays so we assert ZERO new writes!
       const auditCountBefore = () => {
@@ -790,7 +769,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         caller: ctx.caller,
       });
       expect(
-        listedAfter.proposals.find((p) => p.proposal.proposalId === prop1.proposalId)?.status
+        listedAfter.proposals.find((p) => p.proposalState.proposalId === prop1.proposalId)?.status
       ).toBe('accepted');
       expect(auditCountBefore()).toBe(beforeAudits);
     }
@@ -829,12 +808,21 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         userId: clockFixture.userId,
         caller: clockFixture.ctx.caller,
         requestId: clockReqId,
-        actor: { kind: 'user', id: clockFixture.userId },
+        actor: { kind: 'user' as const, id: clockFixture.userId },
         proposalId: clockProp.proposalId,
-        decision: 'accepted' as const,
-        proposalDigest: clockProp.proposalDigest,
+        versionNumber: 1,
         baseRevision: clockProp.baseRevision,
-        candidateRevision: clockProp.candidateRevision,
+        proposedRevision: clockProp.candidateRevision,
+        decision: 'accepted' as const,
+        expectedHeadRevision: clockProp.baseRevision,
+        publishedRevision: clockProp.candidateRevision,
+        sourceReferences: [] as readonly string[],
+        semanticInput: {
+          userId: clockFixture.userId,
+          proposalId: clockProp.proposalId,
+          versionNumber: 1,
+          decision: 'accepted',
+        },
       };
       const firstRun = executeRegisteredStorageWrite(
         registry,
@@ -842,7 +830,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         `user:${clockFixture.userId}`,
         'user',
         undefined,
-        userMemoryStorageOperations.ops.proposalDecideCommit.op,
+        userNotebookStorageOperations.ops.decideProposal.op,
         clockPayload
       );
       expect(firstRun.replayed).toBe(false);
@@ -855,7 +843,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         `user:${clockFixture.userId}`,
         'user',
         undefined,
-        userMemoryStorageOperations.ops.proposalDecideCommit.op,
+        userNotebookStorageOperations.ops.decideProposal.op,
         clockPayload
       );
       expect(retainedExpiredReplay.replayed).toBe(true);
@@ -867,8 +855,12 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
           `user:${clockFixture.userId}`,
           'user',
           undefined,
-          userMemoryStorageOperations.ops.proposalDecideCommit.op,
-          { ...clockPayload, decision: 'rejected' }
+          userNotebookStorageOperations.ops.decideProposal.op,
+          {
+            ...clockPayload,
+            decision: 'rejected',
+            semanticInput: { ...clockPayload.semanticInput, decision: 'rejected' },
+          }
         )
       ).toThrow(expect.objectContaining({ code: 'idempotency_key_conflict' }));
 
@@ -891,7 +883,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         `user:${clockFixture.userId}`,
         'user',
         undefined,
-        userMemoryStorageOperations.ops.proposalDecideCommit.op,
+        userNotebookStorageOperations.ops.decideProposal.op,
         clockPayload
       );
       expect(prunedReplay.replayed).toBe(true);
@@ -903,8 +895,12 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
           `user:${clockFixture.userId}`,
           'user',
           undefined,
-          userMemoryStorageOperations.ops.proposalDecideCommit.op,
-          { ...clockPayload, decision: 'rejected' }
+          userNotebookStorageOperations.ops.decideProposal.op,
+          {
+            ...clockPayload,
+            decision: 'rejected',
+            semanticInput: { ...clockPayload.semanticInput, decision: 'rejected' },
+          }
         )
       ).toThrow(expect.objectContaining({ code: 'idempotency_key_conflict' }));
     } finally {
@@ -996,14 +992,14 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
 
     // Now age the Workspace review past 7 days with receipt pruned + prune horizon -> exact repeat replays, changed conflicts!
     const wsOld = '2019-12-25T00:00:00.000Z';
-    const wsRow = wsFixture.workspace
-      .prepare('SELECT reviews_json FROM knowledge_notebook_proposals WHERE proposal_id = ?')
-      .get(wsDraft.proposal.id) as { reviews_json: string };
-    const wsReviews = JSON.parse(wsRow.reviews_json) as Array<Record<string, unknown>>;
-    wsReviews[0]!.decidedAt = wsOld;
+    runWithoutUpdateTrigger(wsFixture.workspace, 'notebook_decisions_no_update', () => {
+      wsFixture.workspace
+        .prepare('UPDATE notebook_decisions SET decided_at = ? WHERE proposal_id = ?')
+        .run(wsOld, wsDraft.proposal.id);
+    });
     wsFixture.workspace
-      .prepare('UPDATE knowledge_notebook_proposals SET reviews_json = ? WHERE proposal_id = ?')
-      .run(JSON.stringify(wsReviews), wsDraft.proposal.id);
+      .prepare('UPDATE audit_events SET created_at = ?, occurred_at = ? WHERE request_id = ?')
+      .run(wsOld, wsOld, wsDecideInput.requestId);
     wsFixture.workspace
       .prepare(
         `INSERT INTO receipt_prune_horizon (id, pruned_through_seq, pruned_through_ms, prune_generation)
@@ -1223,15 +1219,12 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       const { userId, dataRoot, ops, ctx, drafted, decideInput } = await seedAccepted();
       const db = new Database(userDbPath(dataRoot, userId));
       try {
-        const row = db
-          .prepare('SELECT reviews_json FROM user_memory_proposals WHERE proposal_id = ?')
-          .get(drafted.proposalId) as { reviews_json: string };
-        const reviews = JSON.parse(row.reviews_json) as Array<Record<string, unknown>>;
-        reviews[0]!.decidedAt = '2025-01-01T00:00:00.000Z';
-        db.prepare('UPDATE user_memory_proposals SET reviews_json = ? WHERE proposal_id = ?').run(
-          JSON.stringify(reviews),
-          drafted.proposalId
-        );
+        runWithoutUpdateTrigger(db, 'notebook_decisions_no_update', () => {
+          db.prepare('UPDATE notebook_decisions SET decided_at = ? WHERE proposal_id = ?').run(
+            '2025-01-01T00:00:00.000Z',
+            drafted.proposalId
+          );
+        });
       } finally {
         db.close();
       }
@@ -1249,9 +1242,9 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       ).rejects.toMatchObject({ code: 'recovery_required' });
     }
 
-    // 4e. Removing or tampering original proposals/<id>.md -> read, list, exact repeat,
-    //     AND changed resend (both live AND after expiry/pruning!) refuse recovery_required
-    //     instead of masking missing evidence as idempotency_key_conflict (review2-n1-386e45297 A2).
+    // 4e. Corrupting stored Proposal commit revision -> read, exact repeat, AND changed resend
+    //     (both live AND after expiry/pruning!) refuse recovery_required instead of masking missing
+    //     evidence as idempotency_key_conflict.
     {
       const { userId, dataRoot, ops, ctx, drafted, decideInput } = await seedAccepted();
       // Genuine changed resend while evidence is intact still returns 409 idempotency_key_conflict.
@@ -1259,16 +1252,16 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         ops['memory.proposal.decide']({ ...decideInput, decision: 'rejected' }, ctx)
       ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
 
-      const proposalFile = join(
-        userMemoryRoot(dataRoot, userId),
-        'proposals',
-        `${drafted.proposalId}.md`
-      );
-      writeFileSync(
-        proposalFile,
-        '---\ntype: "proposal"\nreview_required: true\n---\ntampered\n',
-        'utf8'
-      );
+      const db = new Database(userDbPath(dataRoot, userId));
+      try {
+        runWithoutUpdateTrigger(db, 'notebook_proposals_no_update', () => {
+          db.prepare(
+            'UPDATE notebook_proposals SET proposed_revision = ? WHERE proposal_id = ?'
+          ).run('f'.repeat(64), drafted.proposalId);
+        });
+      } finally {
+        db.close();
+      }
       await expect(
         ops['memory.proposal.read']({ proposalId: drafted.proposalId, offset: 0 }, ctx)
       ).rejects.toMatchObject({ code: 'recovery_required' });
@@ -1279,18 +1272,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         ops['memory.proposal.decide']({ ...decideInput, decision: 'rejected' }, ctx)
       ).rejects.toMatchObject({ code: 'recovery_required' });
 
-      rmSync(proposalFile);
-      await expect(
-        listUserMemoryProposalsAsync({ dataRoot, userId, caller: ctx.caller })
-      ).rejects.toMatchObject({ code: 'recovery_required' });
-      await expect(ops['memory.proposal.decide'](decideInput, ctx)).rejects.toMatchObject({
-        code: 'recovery_required',
-      });
-      await expect(
-        ops['memory.proposal.decide']({ ...decideInput, decision: 'rejected' }, ctx)
-      ).rejects.toMatchObject({ code: 'recovery_required' });
-
-      // After 7-day expiry (retained AND pruned), missing Proposal Markdown STILL fails recovery_required on changed resend.
+      // After 7-day expiry (retained AND pruned), damaged Proposal commit STILL fails recovery_required on changed resend.
       for (const prune of [false, true]) {
         await shutdownAllCoreStorageClients();
         ageCommittedDecisionPastSevenDays({
@@ -1307,22 +1289,13 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       }
     }
 
-    // 4e-2. Rolling back user_memory_heads so accepted candidate is no longer in head ancestry -> recovery_required.
+    // 4e-2. Rolling back notebook_heads so accepted candidate is no longer in head ancestry -> recovery_required.
     {
       const { userId, dataRoot, ops, ctx, base, drafted, decideInput } = await seedAccepted();
       await shutdownAllCoreStorageClients();
       const db = new Database(userDbPath(dataRoot, userId));
       try {
-        const baseAdmit = db
-          .prepare(
-            `SELECT created_at FROM audit_events
-             WHERE workspace_id IS NULL AND action = 'knowledge.notebook.admit'
-               AND json_extract(notebook_admission_json, '$.candidateRevision') = ?`
-          )
-          .get(base.notebookRevision) as { created_at: string };
-        db.prepare(
-          'UPDATE user_memory_heads SET notebook_commit = ?, updated_at = ? WHERE user_id = ?'
-        ).run(base.notebookRevision, baseAdmit.created_at, userId);
+        db.prepare('UPDATE notebook_heads SET notebook_commit = ?').run(base.notebookRevision);
       } finally {
         db.close();
       }
@@ -1334,8 +1307,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       });
     }
 
-    // 4f. Isolated legacy/unregistered Proposal + Review files without user_memory_proposals row
-    //     cannot prove publication and refuse with recovery_required.
+    // 4f. Orphan Git proposal ref without a notebook_proposals row holds no authority and never publishes.
     {
       const { userId, dataRoot, ops, ctx } = setupUserMemory();
       const base = await ops['memory.create'](
@@ -1348,8 +1320,25 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         },
         ctx
       );
+      const dbHead = new Database(userDbPath(dataRoot, userId));
+      const knowledgeBaseId = (
+        dbHead.prepare('SELECT knowledge_base_id FROM notebook_heads').get() as {
+          knowledge_base_id: string;
+        }
+      ).knowledge_base_id;
+      dbHead.close();
       const orphanDraftId = randomUUID();
-      const orphanProposalId = knowledgeProposalId({ kind: 'user', userId }, orphanDraftId);
+      const orphanProducer: ActorRef = {
+        kind: 'agent',
+        id: 'memory-agent',
+        responsibleUserId: userId,
+      };
+      const orphanProposalId = knowledgeProposalId(
+        { kind: 'user', userId },
+        knowledgeBaseId,
+        orphanProducer,
+        orphanDraftId
+      );
       const memoryRoot = userMemoryRoot(dataRoot, userId);
       const nb = new KnowledgeNotebook({
         repositoryPath: join(memoryRoot, 'notebook.git'),
@@ -1361,69 +1350,40 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         changes: { 'orphan.md': orphanBytes },
         metadata: {
           summary: 'Orphan',
-          producer: { kind: 'agent', id: 'memory-agent', responsibleUserId: userId },
+          producer: orphanProducer,
           authority: { kind: 'proposal', proposalId: orphanProposalId },
           changeRequest: { requestId: orphanDraftId, inputDigest: sha256(orphanBytes) },
           sourceReferences: [],
           externallyInfluenced: false,
         },
       });
-      await nb.retainCandidateAsync({
+      await nb.syncProposalRefAsync({
         proposalId: orphanProposalId,
-        candidateRevision: orphanCand,
+        versionNumber: 1,
+        proposedRevision: orphanCand,
       });
-      mkdirSync(join(memoryRoot, 'proposals'), { recursive: true });
-      const orphanDoc =
-        '---\ntype: "proposal"\nreview_required: true\ncreated_at: "2026-12-22T00:00:00.000Z"\n---\nOrphan\n';
-      writeFileSync(join(memoryRoot, 'proposals', `${orphanProposalId}.md`), orphanDoc, 'utf8');
-      mkdirSync(join(memoryRoot, 'reviews'), { recursive: true });
-      const fakeDecideReqId = randomUUID();
-      writeFileSync(
-        join(memoryRoot, 'reviews', `${orphanProposalId}.json`),
-        JSON.stringify({
-          ownerScope: { kind: 'user', userId },
-          proposalId: orphanProposalId,
-          decisions: [
-            {
-              reviewId: deriveEntityId('kr', {
-                ownerScope: { kind: 'user', userId },
-                proposalId: orphanProposalId,
-                requestId: fakeDecideReqId,
-              }),
-              proposalId: orphanProposalId,
-              ownerScope: { kind: 'user', userId },
-              requestId: fakeDecideReqId,
-              decision: 'accepted',
-              actor: { kind: 'user', id: userId },
-              proposalDigest: sha256(orphanDoc),
-              baseRevision: base.notebookRevision,
-              candidateRevision: orphanCand,
-              changedPageIds: ['orphan'],
-              contentDigest: sha256(JSON.stringify([{ path: 'orphan.md', content: orphanBytes }])),
-              targetAbsentAtDecision: true,
-              decidedAt: '2026-12-22T00:01:00.000Z',
-            },
-          ],
-        }),
-        'utf8'
-      );
       expect((await ops['memory.read']({ pageId: 'orphan' }, ctx)).page).toBeNull();
       await expect(
         ops['memory.proposal.read']({ proposalId: orphanProposalId, offset: 0 }, ctx)
-      ).rejects.toMatchObject({ code: 'recovery_required' });
+      ).rejects.toMatchObject({ code: 'not_found' });
       await expect(
         ops['memory.proposal.decide'](
           {
             proposalId: orphanProposalId,
-            requestId: fakeDecideReqId,
+            requestId: randomUUID(),
             decision: 'accepted',
-            proposalDigest: sha256(orphanDoc),
+            proposalDigest: proposalVersionDigest({
+              proposalId: orphanProposalId,
+              versionNumber: 1,
+              baseRevision: base.notebookRevision,
+              proposedRevision: orphanCand,
+            }),
             baseRevision: base.notebookRevision,
             candidateRevision: orphanCand,
           },
           ctx
         )
-      ).rejects.toMatchObject({ code: 'recovery_required' });
+      ).rejects.toMatchObject({ code: 'not_found' });
     }
   });
 
@@ -1490,7 +1450,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       producer,
     };
     const drafted1 = await draftUserMemoryProposalAsync(draftPayload);
-    expect(drafted1.proposalState.proposal.changedPageIds).toEqual(['added']);
+    expect(drafted1.proposalState.proposalId).toBe(drafted1.proposalId);
     const preview = await ops['memory.proposal.read'](
       { proposalId: drafted1.proposalId, offset: 0 },
       ctx
@@ -1533,8 +1493,20 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
     ).rejects.toMatchObject({ code: 'invalid_request' });
 
     // B1b (accept-time schema check): even if a persisted Proposal holds type UndefinedType, memory.proposal.decide (accepted) refuses without advancing head or serving it.
+    const dbKb = new Database(userDbPath(dataRoot, userId));
+    const kbId = (
+      dbKb.prepare('SELECT knowledge_base_id FROM notebook_heads').get() as {
+        knowledge_base_id: string;
+      }
+    ).knowledge_base_id;
+    dbKb.close();
     const badDraftReqId = randomUUID();
-    const badProposalId = knowledgeProposalId({ kind: 'user', userId }, badDraftReqId);
+    const badProposalId = knowledgeProposalId(
+      { kind: 'user', userId },
+      kbId,
+      producer,
+      badDraftReqId
+    );
     const nb = new KnowledgeNotebook({
       repositoryPath: join(userMemoryRoot(dataRoot, userId), 'notebook.git'),
       selectedRevision: firstNoop.notebookRevision,
@@ -1553,54 +1525,31 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         externallyInfluenced: false,
       },
     });
-    await nb.retainCandidateAsync({ proposalId: badProposalId, candidateRevision: badCandRev });
-    const badCreatedAt = '2026-12-22T12:00:00.000Z';
-    const badDoc = [
-      '---',
-      'type: "proposal"',
-      'review_required: true',
-      `created_at: ${JSON.stringify(badCreatedAt)}`,
-      '---',
-      'Persisted invalid type',
-      '',
-    ].join('\n');
-    const badProposalDigest = sha256(badDoc);
-    mkdirSync(join(userMemoryRoot(dataRoot, userId), 'proposals'), { recursive: true });
-    writeFileSync(
-      join(userMemoryRoot(dataRoot, userId), 'proposals', `${badProposalId}.md`),
-      badDoc,
-      'utf8'
-    );
+    const badProposalDigest = proposalVersionDigest({
+      proposalId: badProposalId,
+      versionNumber: 1,
+      baseRevision: firstNoop.notebookRevision,
+      proposedRevision: badCandRev,
+    });
     await getCoreStorageClient(dataRoot).write(
       userTarget(dataRoot, userId),
-      userMemoryStorageOperations.ops.proposalDraftCommit,
+      userNotebookStorageOperations.ops.draftProposal,
       {
         userId,
         caller: ctx.caller,
         requestId: badDraftReqId,
-        actor: { kind: 'user', id: userId },
+        actor: producer,
         proposalId: badProposalId,
-        proposal: {
-          userId,
-          proposalId: badProposalId,
-          draftRequestId: badDraftReqId,
-          proposalDigest: badProposalDigest,
-          baseRevision: firstNoop.notebookRevision,
-          candidateRevision: badCandRev,
-          contentDigest: badContentDigest,
-          changedPageIds: ['badtype'],
-          targetAbsentAtDecision: true,
-          producer,
-          sourceReferences: [],
-          rationale: 'Persisted invalid type',
-          createdAt: badCreatedAt,
-        },
+        versionNumber: 1,
+        knowledgeBaseId: kbId,
+        baseRevision: firstNoop.notebookRevision,
+        proposedRevision: badCandRev,
+        kind: 'edit',
+        requireHeadMatchesBase: true,
         semanticInput: {
           userId,
           proposalId: badProposalId,
-          proposalDigest: badProposalDigest,
           baseRevision: firstNoop.notebookRevision,
-          candidateRevision: badCandRev,
           contentDigest: badContentDigest,
           producer,
           sourceReferences: [],

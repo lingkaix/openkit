@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isMainThread } from 'node:worker_threads';
 import {
+  compareCodeUnits,
   KNOWLEDGE_NOTEBOOK_COMMIT_SCHEMA_VERSION,
   KnowledgeNotebookCommitMetadataSchema,
   KnowledgeSourceIdSchema,
@@ -1330,32 +1331,47 @@ export class KnowledgeNotebook {
     await this.gitAsync(['update-ref', PUBLISHED_REF, revision]);
   }
   /** Retains exact required-review evidence without blocking Main on Git. */
-  async retainCandidateAsync(input: {
+  /**
+   * Projects an already-committed SQL Proposal version onto `refs/proposals/<proposalId>/v<versionNumber>`.
+   * Never authority: SQL `notebook_proposals.proposed_revision` decides, and an orphan ref from an
+   * earlier crashed draft is overwritten cleanly.
+   */
+  async syncProposalRefAsync(input: {
     readonly proposalId: string;
-    readonly candidateRevision: string;
-    revalidateInfluence?: () => Promise<void>;
-    beforeRetain?: () => void;
+    readonly versionNumber: number;
+    readonly proposedRevision: string;
   }): Promise<void> {
-    if (!/^[A-Za-z0-9_-]+$/.test(input.proposalId)) throw new NotebookError('invalid_request');
-    const candidate = await this.inspectRevisionAsync(input.candidateRevision);
+    if (
+      !/^[A-Za-z0-9_-]+$/.test(input.proposalId) ||
+      !Number.isSafeInteger(input.versionNumber) ||
+      input.versionNumber < 1
+    ) {
+      throw new NotebookError('invalid_request');
+    }
+    const candidate = await this.inspectRevisionAsync(input.proposedRevision);
     if (!candidate.parentRevision) throw new NotebookError('invalid_request');
-    if (input.revalidateInfluence) await input.revalidateInfluence();
-    input.beforeRetain?.();
     await this.gitAsync([
       'update-ref',
-      `refs/proposals/${input.proposalId}`,
-      input.candidateRevision,
-      '0'.repeat(input.candidateRevision.length),
+      `refs/proposals/${input.proposalId}/v${input.versionNumber}`,
+      input.proposedRevision,
     ]);
   }
 
-  /** Reads the service-owned ref asynchronously, then verifies its exact immutable candidate. */
-  async retainedCandidateAsync(proposalId: string): Promise<Omit<NotebookRevision, 'files'>> {
-    if (!/^[A-Za-z0-9_-]+$/.test(proposalId)) throw new NotebookError('invalid_request');
-    const revision = (
-      await this.gitAsync(['rev-parse', '--verify', `refs/proposals/${proposalId}`])
-    ).trim();
-    return this.inspectRevisionAsync(revision);
+  /**
+   * Computes sorted changed page paths between `baseRevision` and `targetRevision` from tree
+   * entries alone (no blob reads).
+   */
+  async changedPagePathsAsync(
+    baseRevision: string,
+    targetRevision: string
+  ): Promise<readonly string[]> {
+    const [base, target] = await Promise.all([
+      this.inspectRevisionAsync(baseRevision),
+      this.inspectRevisionAsync(targetRevision),
+    ]);
+    return [...new Set([...Object.keys(base.entries), ...Object.keys(target.entries)])]
+      .filter((path) => base.entries[path] !== target.entries[path])
+      .sort(compareCodeUnits);
   }
 
   /** Reads the commit that gave a page the bytes that it has in this revision. */

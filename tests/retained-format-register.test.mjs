@@ -147,6 +147,7 @@ function tablesOf(directory) {
 
 const databases = {
   NanoHost: tablesOf('extensions/nanohost'),
+  ServerKnowledge: tablesOf('services/server-knowledge'),
   Core: tablesOf('core'),
   Workspace: tablesOf('workspace'),
   User: tablesOf('user'),
@@ -154,6 +155,7 @@ const databases = {
 };
 const files = {
   'server/extensions/nanohost/state.sqlite': 'NanoHost',
+  'server/knowledge/knowledge.sqlite': 'ServerKnowledge',
   'server/db/core.sqlite': 'Core',
   'W/db/workspace.sqlite': 'Workspace',
   'users/<userId>/db/user.sqlite': 'User',

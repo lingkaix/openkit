@@ -20,6 +20,7 @@ import {
   syncCanonicalTreeAsync,
 } from '@openkit/storage';
 import type Database from 'better-sqlite3';
+import { BootConfigError } from '../config/mode.js';
 import { writeFileAtomic } from './atomic-file-write.js';
 import type { CapturedDataRoot } from './data-root-capture.js';
 import {
@@ -29,9 +30,10 @@ import {
   verifyServerOwnerRestoreCopy,
 } from './db.js';
 import { WorkerTaskError } from './file-worker-error.js';
-import { readDataRootLayoutMarker } from './fs-layout.js';
+import { readDataRootLayoutMarker, serverOwnerRelativePath } from './fs-layout.js';
 import {
   assertNativeBaseline,
+  ServerOwnerAdmissionError,
   SPLIT_STORAGE_JOURNALS,
   type SplitStorageOwner,
   type StorageMigrationScope,
@@ -57,16 +59,34 @@ export interface SealDataRootBackupInput {
   readonly captured: CapturedDataRoot;
 }
 
+const EARLIER_VERSION_BACKUP_MESSAGE =
+  'This backup was made by an earlier version of OpenKit and this version cannot restore it.';
+
+function isEarlierVersionLedgerError(error: unknown): boolean {
+  return (
+    (error instanceof BootConfigError &&
+      (error.code.startsWith('migration_unsupported_') || error.code === 'migration_failed')) ||
+    (error instanceof ServerOwnerAdmissionError && error.reason === 'unsupported')
+  );
+}
+
 /** This release cannot read a database of the copy. */
 class DatabaseNotAdmittedError extends Error {
+  readonly earlierVersion: boolean;
   constructor(
     readonly path: string,
-    options: { cause: unknown }
+    options: { cause: unknown; earlierVersion?: boolean }
   ) {
+    const earlierVersion = options.earlierVersion ?? isEarlierVersionLedgerError(options.cause);
     super(
-      options.cause instanceof Error ? options.cause.message : 'The database is not admitted.',
+      earlierVersion
+        ? EARLIER_VERSION_BACKUP_MESSAGE
+        : options.cause instanceof Error
+          ? options.cause.message
+          : 'The database is not admitted.',
       options
     );
+    this.earlierVersion = earlierVersion;
   }
 }
 
@@ -86,7 +106,9 @@ export async function sealDataRootBackup({
     await assertDatabasesAdmitted(backupRoot, contentInventory, { requireCurrent: true });
   } catch (cause) {
     if (!(cause instanceof DatabaseNotAdmittedError)) throw cause;
-    const message = `Core cannot read the database ${cause.path} of the copy.`;
+    const message = cause.earlierVersion
+      ? cause.message
+      : `Core cannot read the database ${cause.path} of the copy.`;
     throw new WorkerTaskError('recovery_required', message, { cause });
   }
   // The thread also serves secrets, so it does other work between two files.
@@ -222,6 +244,16 @@ export async function assertDatabasesAdmitted(
       }
       if (binding.scope === 'core') {
         verifyCoreRestoreCopy(dbPath, options);
+        sqlite = openSupportedScopeReadOnlySqlite(dbPath, binding.scope);
+        for (const owner of Object.keys(SPLIT_STORAGE_JOURNALS) as SplitStorageOwner[]) {
+          const recorded = sqlite
+            .prepare('SELECT 1 FROM server_settings WHERE key = ?')
+            .get(`storage.server-owner:${owner}`);
+          const ownerPath = serverOwnerRelativePath(owner);
+          if (recorded && !entries.has(ownerPath)) {
+            throw new Error(`Restore backup is missing its recorded Server owner: ${ownerPath}.`);
+          }
+        }
         continue;
       }
       sqlite = openSupportedScopeReadOnlySqlite(dbPath, binding.scope);
@@ -251,7 +283,10 @@ export async function assertTargetOwnersCovered(
 ): Promise<void> {
   const entries = new Set(inventory.map(({ path }) => path));
   for (const owner of Object.keys(SPLIT_STORAGE_JOURNALS) as SplitStorageOwner[]) {
-    const path = `server/${SPLIT_STORAGE_JOURNALS[owner]}/state.sqlite`;
+    // For Server Knowledge, the backup's Core database records whether the store existed then;
+    // restoring a backup taken before first use cleanly restores it as unused.
+    if (owner === 'server-knowledge') continue;
+    const path = serverOwnerRelativePath(owner);
     if (!entries.has(path) && (await inspectServerOwnerFile(targetRoot, owner)))
       throw new Error(`Restore backup is missing the target's existing Server owner: ${path}.`);
   }
@@ -279,6 +314,7 @@ function databaseBinding(
   location: 'backup' | 'target' = 'backup'
 ): { scope: StorageMigrationScope } | { owner: SplitStorageOwner } | undefined {
   if (path === 'server/db/core.sqlite') return { scope: 'core' };
+  if (path === 'server/knowledge/knowledge.sqlite') return { owner: 'server-knowledge' };
   if (/^users\/[^/]+\/db\/user\.sqlite$/.test(path)) return { scope: 'user' };
   if (/^workspaces\/([^/]+)\/db\/ws_\1\.gen_[1-9]\d*\.sqlite$/.test(path))
     return { scope: 'workspace' };
@@ -288,7 +324,7 @@ function databaseBinding(
     return { scope: 'app' };
   if (!/^server\/(?:services|extensions)\/[^/]+\/state\.sqlite$/.test(path)) return undefined;
   const owner = (Object.keys(SPLIT_STORAGE_JOURNALS) as SplitStorageOwner[]).find(
-    (id) => path === `server/${SPLIT_STORAGE_JOURNALS[id]}/state.sqlite`
+    (id) => path === serverOwnerRelativePath(id)
   );
   if (!owner) throw new Error(`Restore ${location} has an unsupported Server owner: ${path}.`);
   return { owner };

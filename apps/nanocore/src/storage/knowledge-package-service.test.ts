@@ -572,7 +572,7 @@ describe('knowledge package off-Main export and import', () => {
     const rawDirB = join(fixtureB.dataRoot, 'workspaces', fixtureB.workspaceId, 'knowledge', 'raw');
     expect(!existsSync(rawDirB) || readdirSync(rawDirB).length === 0).toBe(true);
 
-    // 2. Also fail BETWEEN scope-schema.yaml and workspace.jsonc projection writes -> restores schema + removes originals!
+    // 2. Also fail on workspace.jsonc projection write -> restores config + removes originals (no disk scope-schema.yaml written).
     const origWriteAtomic = fileWorkerClient.fileWorkerWriteAtomic;
     let failedSecondProjection = false;
     const writeSpy = vi
@@ -583,7 +583,7 @@ describe('knowledge package off-Main export and import', () => {
           return Promise.reject(
             new fileWorkerClient.FileWorkerError(
               'io_error',
-              'Simulated failure between projections'
+              'Simulated failure on config projection'
             )
           );
         }
@@ -596,16 +596,7 @@ describe('knowledge package off-Main export and import', () => {
       'config',
       'workspace.jsonc'
     );
-    const schemaPathB = join(
-      fixtureB.dataRoot,
-      'workspaces',
-      fixtureB.workspaceId,
-      'knowledge',
-      'schema',
-      'scope-schema.yaml'
-    );
     const configBefore = readFileSync(configPathB, 'utf8');
-    const schemaBefore = readFileSync(schemaPathB, 'utf8');
     await expect(
       importKnowledgePackageOffMain({
         reviewRequiredPageIds: () => [],
@@ -621,7 +612,6 @@ describe('knowledge package off-Main export and import', () => {
     writeSpy.mockRestore();
     expect(failedSecondProjection).toBe(true);
     expect(readFileSync(configPathB, 'utf8')).toBe(configBefore);
-    expect(readFileSync(schemaPathB, 'utf8')).toBe(schemaBefore);
     expect(!existsSync(rawDirB) || readdirSync(rawDirB).length === 0).toBe(true);
 
     // 3. Clean retry with the SAME requestId and a fresh signal MUST succeed cleanly!
@@ -1140,16 +1130,16 @@ describe('knowledge package off-Main export and import', () => {
     const rawDirB = join(fixtureB.dataRoot, 'workspaces', fixtureB.workspaceId, 'knowledge', 'raw');
     expect(!existsSync(rawDirB) || readdirSync(rawDirB).length === 0).toBe(true);
 
-    // 5. R2-A3 (case 1): Failed schema projection read leaves ZERO stranded reservation on tightAdmission.
-    const realReadText = fileWorkerClient.fileWorkerReadText;
-    const readTextSpy = vi
-      .spyOn(fileWorkerClient, 'fileWorkerReadText')
-      .mockImplementation(async (path, opts) => {
-        if (path.endsWith('scope-schema.yaml') && path.includes(fixtureB.workspaceId)) {
-          readTextSpy.mockRestore();
-          throw new fileWorkerClient.FileWorkerError('io_error', 'Simulated schema read failure');
+    // 5. R2-A3 (case 1): Failed workspace.jsonc projection write after reserve leaves ZERO stranded reservation on tightAdmission.
+    const realWriteAtomic = fileWorkerClient.fileWorkerWriteAtomic;
+    const writeAtomicSpy = vi
+      .spyOn(fileWorkerClient, 'fileWorkerWriteAtomic')
+      .mockImplementation(async (path, bytes, opts) => {
+        if (path.endsWith('workspace.jsonc') && path.includes(fixtureB.workspaceId)) {
+          writeAtomicSpy.mockRestore();
+          throw new fileWorkerClient.FileWorkerError('io_error', 'Simulated config write failure');
         }
-        return realReadText(path, opts);
+        return realWriteAtomic(path, bytes, opts);
       });
     await expect(
       importKnowledgePackageOffMain({
@@ -1162,8 +1152,8 @@ describe('knowledge package off-Main export and import', () => {
         directory: importDir,
         fileAdmission: tightAdmission,
       })
-    ).rejects.toThrow('Simulated schema read failure');
-    readTextSpy.mockRestore();
+    ).rejects.toThrow('Simulated config write failure');
+    writeAtomicSpy.mockRestore();
 
     // 6. R2-A3 (case 2, exact reviewer probe): Abort immediately upon return from real reserveAsync.
     const abortController = new AbortController();
@@ -1674,7 +1664,8 @@ describe('knowledge package off-Main export and import', () => {
       );
       expect(untouched.pages).toEqual([]);
 
-      // 2. Same Agent Token + semantically default schema (different created_at & comment) -> succeeds.
+      // 2. Same Agent Token + semantically default schema (different created_at & comment) -> succeeds
+      //    and keeps the target notebook's own schema bytes (§8.21 point 3).
       const agentDefaultOk = await core.send(
         `${routeDef.path}?workspaceId=${encodeURIComponent(targetForAgentDefault)}`,
         {
@@ -1688,6 +1679,18 @@ describe('knowledge package off-Main export and import', () => {
         agentHeaders
       );
       expect(agentDefaultOk.status).toBe(200);
+      const agentDefaultBody = (await agentDefaultOk.json()) as { notebookRevision: string };
+      const agentSchema = await new KnowledgeNotebook({
+        repositoryPath: join(
+          team.dataRoot,
+          'workspaces',
+          targetForAgentDefault,
+          'knowledge',
+          'notebook.git'
+        ),
+        selectedRevision: agentDefaultBody.notebookRevision,
+      }).readScopeSchemaAsync(agentDefaultBody.notebookRevision);
+      expect(agentSchema).not.toContain('# Exported default schema variant');
       const listedAgentDefault = ok(
         await core.call(
           'knowledge.notebook.list',

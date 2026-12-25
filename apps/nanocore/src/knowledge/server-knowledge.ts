@@ -14,7 +14,7 @@ import type {
   MaintainNotebook,
   MaintenanceTask,
 } from './knowledge-maintenance.js';
-import { SERVER_SCOPE } from './server-knowledge-records.js';
+import { SERVER_SCOPE } from './knowledge-records.js';
 import {
   decideServerProposal,
   keepServerSource,

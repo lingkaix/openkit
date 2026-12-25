@@ -14,8 +14,10 @@ import {
   SupplyPublicationEvidenceV1Schema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { OperationError } from './operation-error-core.js';
 import { readAuditEventRowV1 } from './policy/retained-records-v1.js';
 import { readThreadRow } from './runtime/history-records.js';
+import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from './storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -31,7 +33,12 @@ import {
   parseStorageCaller,
   type StorageCaller,
 } from './storage/storage-caller.js';
-import { coreTarget, userTarget, workspaceTarget } from './storage/workspace-target.js';
+import {
+  coreTarget,
+  serverKnowledgeTarget,
+  userTarget,
+  workspaceTarget,
+} from './storage/workspace-target.js';
 
 /** Attribution and facts of one audit event. */
 export interface AuditEventInput {
@@ -392,7 +399,7 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
   list: {
     kind: 'read',
     op: 'audit.list',
-    families: ['core', 'workspace', 'user', 'app'],
+    families: ['core', 'workspace', 'user', 'app', 'server-knowledge'],
     validateInput: (value: unknown): AuditListPayload => {
       const payload = value as AuditListPayload;
       return {
@@ -412,7 +419,7 @@ export const auditStorageOperations = defineOwnerStorageOperations('Entry', {
   page: {
     kind: 'read',
     op: 'audit.page',
-    families: ['core', 'workspace'],
+    families: ['core', 'workspace', 'server-knowledge'],
     validateInput: (value: unknown): AuditPagePayload => {
       const payload = value as AuditPagePayload;
       const { limit } = payload;
@@ -527,17 +534,65 @@ export async function recordUserAuditEvent(
   return await recordStandalone(dataRoot, userTarget(dataRoot, userId), prepareAuditEvent(input));
 }
 
-/** Lists server audit events, or the Core-owned events of one Workspace. */
+/**
+ * Reads from the Server Knowledge Audit store when it exists, creating nothing when never created,
+ * and failing closed with `recovery_required` when damaged, lost, or quarantined (Committee K8).
+ */
+async function readServerKnowledgeAuditOrAbsent<T>(
+  work: () => Promise<T>,
+  whenAbsent: T
+): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.code === 'not-open') {
+      return whenAbsent;
+    }
+    if (error instanceof OperationError) throw error;
+    throw new OperationError(
+      'recovery_required',
+      'Server Knowledge audit store requires recovery.',
+      503,
+      { cause: error }
+    );
+  }
+}
+
+/** Lists server audit events (merged with Server Knowledge when present), or the Core-owned events of one Workspace. */
 export async function listServerAuditEvents(
   dataRoot: string,
   caller: StorageCaller,
   workspaceId?: string
 ): Promise<KernelAuditEvent[]> {
-  return await getCoreStorageClient(dataRoot).read(
-    coreTarget(dataRoot),
-    auditStorageOperations.ops.list,
-    { dbKey: 'core', workspaceId, caller }
+  const client = getCoreStorageClient(dataRoot);
+  const coreEvents = await client.read(coreTarget(dataRoot), auditStorageOperations.ops.list, {
+    dbKey: 'core',
+    workspaceId,
+    caller,
+  });
+  if (workspaceId !== undefined) return coreEvents;
+  const skTarget = serverKnowledgeTarget(dataRoot);
+  const skEvents = await readServerKnowledgeAuditOrAbsent(
+    () =>
+      client.read(skTarget, auditStorageOperations.ops.list, {
+        dbKey: skTarget.dbKey,
+        caller,
+      }),
+    []
   );
+  if (skEvents.length === 0) return coreEvents;
+  const seen = new Set<string>();
+  return [...coreEvents, ...skEvents]
+    .sort(
+      (one, other) =>
+        compareCodeUnits(one.createdAt ?? '', other.createdAt ?? '') ||
+        compareCodeUnits(one.id, other.id)
+    )
+    .filter((event) => {
+      if (seen.has(event.id)) return false;
+      seen.add(event.id);
+      return true;
+    });
 }
 
 /** Lists the audit events that one Workspace database owns; this is the portable set. */
@@ -585,12 +640,25 @@ export async function readAuditPage(
   const client = getCoreStorageClient(dataRoot);
   if (workspaceId === null) {
     const target = coreTarget(dataRoot);
-    return await client.read(target, auditStorageOperations.ops.page, {
+    const corePage = await client.read(target, auditStorageOperations.ops.page, {
       ...request,
       dbKey: target.dbKey,
       workspaceId,
       caller,
     });
+    const skTarget = serverKnowledgeTarget(dataRoot);
+    const skPage = await readServerKnowledgeAuditOrAbsent(
+      () =>
+        client.read(skTarget, auditStorageOperations.ops.page, {
+          ...request,
+          dbKey: skTarget.dbKey,
+          workspaceId,
+          caller,
+        }),
+      { events: [], more: false }
+    );
+    if (skPage.events.length === 0 && !skPage.more) return corePage;
+    return mergeAuditPages(corePage, skPage, request.limit ?? Number.POSITIVE_INFINITY);
   }
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
   const workspace = await client.read(target, auditStorageOperations.ops.page, {

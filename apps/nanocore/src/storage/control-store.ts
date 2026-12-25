@@ -83,10 +83,13 @@ export interface StorageWriteTx extends StorageReadTx {
   readonly run: (sql: string, ...params: unknown[]) => StorageStatementRunResult;
 }
 
+/** Closed set of SQLite database ownership scopes served by the single storage worker. */
+export type StorageScope = 'core' | 'workspace' | 'user' | 'app' | 'nanohost' | 'server-knowledge';
+
 /** Owner and object binding attached by the sealed registry to an active write transaction. */
 export interface StorageTxBinding {
   readonly ownerModule: CoreOwnerModuleId;
-  readonly scope: 'core' | 'workspace' | 'user' | 'app' | 'nanohost';
+  readonly scope: StorageScope;
   readonly allowedObjects?: readonly CoreObjectName[] | undefined;
   /** The operation may change the tables of its database with `changeTables`. */
   readonly changesTables?: boolean | undefined;

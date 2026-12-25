@@ -49,7 +49,7 @@ import {
   readNotebookPages,
 } from './notebook-pages.js';
 import { OKF_PROFILE_KEYS, stringFrontmatterField, stringListFrontmatterField } from './okf.js';
-import { readServerNotebookPages } from './server-knowledge-service.js';
+import { findServerNotebookPages } from './server-knowledge-service.js';
 import { mapKnowledgeError } from './workspace-knowledge-service.js';
 
 /*
@@ -451,13 +451,13 @@ export const searchForModel = (
     ? retrieveKnowledge(asker, request, notebook)
     : selectPages(asker, request, notebook);
 
-/** Reads the notebook that a request in a Workspace names. */
+/** Reads the notebook that a request in a Workspace names, or null for an unused Server notebook. */
 async function requestedNotebook(
   { scope, work }: WorkspaceKnowledgeAsker,
   { sourceScope }: RetrieveKnowledgeRequest
-): Promise<NotebookPages> {
+): Promise<NotebookPages | null> {
   return sourceScope === 'server'
-    ? readServerNotebookPages(scope)
+    ? findServerNotebookPages(scope)
     : readNotebookPages(scope, work?.threadId ?? null);
 }
 
@@ -546,6 +546,36 @@ export async function retrieveKnowledge(
   if (notebook && request.sourceScope === 'server')
     throw invalid('This operation searches one notebook. It has no other source.');
   const pinned = notebook ?? (await requestedNotebook(asker, request));
+  if (pinned === null) {
+    // Server Knowledge has never been written to; answer empty without creating files or a DB.
+    const unusedScopeId = 'page/server/kb_00000000-0000-7000-8000-000000000000';
+    if (request.cursor !== undefined) decodeCursor(request.cursor, unusedScopeId);
+    if (request.pinnedReferences.length > 0)
+      throw invalid('A pinned page is outside this notebook.');
+    const facts = {
+      ...selectionFacts(
+        asker,
+        {
+          ownerKind: 'server',
+          pageScopeId: unusedScopeId,
+          revision: null,
+        },
+        request
+      ),
+      excluded: [],
+    };
+    const response = { ...facts, workspaceId, selected: [], nextCursor: null };
+    if (!work) return KnowledgeRetrievalResponseSchema.parse(response);
+    const reference = await keepTrace(scope, {
+      ...facts,
+      traceId: allocateEntityId('krt'),
+      selected: [],
+    });
+    return KnowledgeRetrievalResponseSchema.parse({
+      ...response,
+      retrievalTraceRef: RetrievalTraceReferenceSchema.parse(reference),
+    });
+  }
   const { selected, excluded, nextCursor } = await selectPages(asker, request, pinned);
   const facts = {
     ...selectionFacts(

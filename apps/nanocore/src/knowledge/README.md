@@ -20,7 +20,7 @@ A run of the Knowledge Manager may take 300 seconds unless its Turn has another 
 
 - `user-memory-service.ts` serves personal Memory, including `memory.forget.prepare` and `memory.forget`. The confirmation names the page, the notebook revision and the digest of the page. It does not store the page text. The person reads the exact page from their own notebook under their present right. Confirm refuses when that page is no longer the one that was named. An approval that still holds the old shape, with the page text, is refused; there is no compatibility path.
 
-- `server-knowledge.ts` serves the operations on the notebook of the server, for people who administer the deployment. `server-knowledge-service.ts` reads and changes its files, and `../storage-operations/server-knowledge.ts` keeps the published head, the Proposals and the decisions in the Core database. Maintenance is the same as for a Workspace (`MaintainedNotebook`), but only a person asks for it, because every administrator reads its Thread. `knowledge.retrieval` reads this notebook when the request names it.
+- `server-knowledge.ts` serves the operations on the notebook of the server, for people who administer the deployment. `server-knowledge-service.ts` reads and changes its files, and `../storage-operations/knowledge.ts` keeps the published head, the Proposals, the decisions, the suppressions, and its own Audit events in `server/knowledge/knowledge.sqlite` (created on first write; read-only callers create nothing). Maintenance is the same as for a Workspace (`MaintainedNotebook`), but only a person asks for it, because every administrator reads its Thread. `knowledge.retrieval` reads this notebook when the request names it.
 
 ## Verification
 

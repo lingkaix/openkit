@@ -119,6 +119,21 @@ it('Server Knowledge: is closed to everybody who does not administer the server'
   expect(existsSync(join(team.dataRoot, 'server', 'knowledge'))).toBe(false);
 });
 
+it('Server Knowledge: read-only calls on an unused deployment create no database or repository', async () => {
+  const proposalId = `kp_${'0'.repeat(64)}`;
+  const retrieval = ok(await search('ferry'));
+  expect(retrieval.selected).toEqual([]);
+  expect(retrieval.notebookRevision).toBeNull();
+  expect(await call('knowledge.server.proposal.read', { proposalId })).toMatchObject({
+    status: 404,
+  });
+  const auditBefore = ok(await call('audit.server-list', { limit: 20 }));
+  expect(Array.isArray(auditBefore.auditEvents)).toBe(true);
+  expect(existsSync(join(team.dataRoot, 'server', 'knowledge', 'knowledge.sqlite'))).toBe(false);
+  expect(existsSync(join(team.dataRoot, 'server', 'knowledge', 'notebook.git'))).toBe(false);
+  expect(existsSync(join(team.dataRoot, 'server', 'knowledge'))).toBe(false);
+});
+
 it('Server Knowledge: what an administrator tells waits for a decision, and is then found', async () => {
   let task: Any;
   play(
@@ -226,7 +241,7 @@ it('Server Knowledge: a request id belongs to the administrator who used it, als
   // The same holds when the notebook has moved on and the stored answers have expired.
   const next = await add('raft.md', 'Raft', 'The raft is brown.');
   ok(await decide(await decisionOn(next.proposalId, 'accepted')));
-  const database = new Database(join(team.dataRoot, 'server', 'db', 'core.sqlite'));
+  const database = new Database(join(team.dataRoot, 'server', 'knowledge', 'knowledge.sqlite'));
   const { changes } = database
     .prepare(
       `UPDATE idempotency_requests
@@ -311,4 +326,37 @@ it('Server Knowledge: publishes on the authority that the server gave, except pr
   );
   expect(ok(await maintain())).toMatchObject({ outcome: 'review-required' });
   expect(await found('plane')).toEqual(['plane']);
+});
+
+it('Server Knowledge: audit.server-list merges Server Knowledge Audit events with Core events across pages', async () => {
+  const seenIds = new Set<string>();
+  const allActions: string[] = [];
+  let cursor: string | undefined;
+  let prevKey: { createdAt: string; id: string } | undefined;
+  for (;;) {
+    const pageResult = ok(
+      await call('audit.server-list', { limit: 5, ...(cursor ? { cursor } : {}) })
+    );
+    for (const event of pageResult.auditEvents as Array<{
+      id: string;
+      action: string;
+      createdAt: string;
+    }>) {
+      expect(seenIds.has(event.id)).toBe(false);
+      seenIds.add(event.id);
+      allActions.push(event.action);
+      if (prevKey) {
+        const ordered =
+          prevKey.createdAt > event.createdAt ||
+          (prevKey.createdAt === event.createdAt && prevKey.id > event.id);
+        expect(ordered).toBe(true);
+      }
+      prevKey = { createdAt: event.createdAt, id: event.id };
+    }
+    if (!pageResult.nextCursor) break;
+    cursor = pageResult.nextCursor;
+  }
+  expect(allActions).toContain('knowledge.notebook.admit');
+  expect(allActions).toContain('knowledge.proposal.draft');
+  expect(allActions).toContain('knowledge.proposal.decide');
 });

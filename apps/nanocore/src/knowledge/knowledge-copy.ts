@@ -1,42 +1,26 @@
 import { join } from 'node:path';
 import { compareCodeUnits } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { readImmutableContentBytes } from '../storage/immutable-content-read.js';
 import type {
   WorkspaceCopy,
   WorkspaceExportWriter,
   WorkspaceRecords,
 } from '../storage/workspace-copy.js';
-import { decodeRawProposalRow } from '../storage-operations/knowledge.js';
-import { type ControlKnowledgeHead, decodeControlKnowledgeHeadRow } from './knowledge-records.js';
+import {
+  decodeNotebookDecisionRow,
+  decodeNotebookHeadRow,
+  decodeNotebookProposalVersionRow,
+  decodeNotebookSuppressionRow,
+} from '../storage-operations/knowledge.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { NotebookError } from './notebook-error.js';
 import { parseScopeKnowledgeSchema } from './okf.js';
 import { decodeSourcePointer, type SourcePointer } from './source-pointers.js';
 
-type HeadRow = NonNullable<Parameters<typeof decodeControlKnowledgeHeadRow>[2]>;
-const HEAD = `workspace_id AS workspaceId, knowledge_base_id AS knowledgeBaseId,
-  record_json AS recordJson, 1 AS unambiguous`;
-
-/** Reads the exact text that a head or a Proposal names. */
-function readContent(
-  copy: WorkspaceCopy,
-  knowledgeBaseId: string,
-  content: ControlKnowledgeHead['schemaContent']
-): string {
-  return new TextDecoder('utf-8', { fatal: true }).decode(
-    readImmutableContentBytes(
-      {
-        root: join(copy.root, 'knowledge', 'content'),
-        knowledgeBaseId,
-        mount: content.reference.locator.mount,
-      },
-      copy.owner,
-      content,
-      content.byteLength
-    )
-  );
-}
+type RawHeadRow = Parameters<typeof decodeNotebookHeadRow>[0];
+type RawProposalRow = Parameters<typeof decodeNotebookProposalVersionRow>[0];
+type RawDecisionRow = Parameters<typeof decodeNotebookDecisionRow>[0];
+type RawSuppressionRow = Parameters<typeof decodeNotebookSuppressionRow>[0];
 
 type SourceContent = SourcePointer['fields']['contentRef'];
 
@@ -47,10 +31,10 @@ const hasOriginal = ({ availability, locator }: SourceContent) =>
 /** The pages and Sources of the Notebook as people accepted them last, with their originals. */
 async function exportNotebook(copy: WorkspaceCopy, out: WorkspaceExportWriter): Promise<void> {
   const { workspaceId } = copy;
-  const [row] = [...copy.rows<HeadRow>('knowledge_notebook_heads', HEAD)];
-  if (!row) return;
-  const head = decodeControlKnowledgeHeadRow(workspaceId, undefined, row)!;
-  const { knowledgeBaseId, notebookCommit } = head;
+  const rows = [...copy.rows<RawHeadRow>('notebook_heads')];
+  if (rows.length === 0) return;
+  if (rows.length > 1) throw new NotebookError('recovery_required');
+  const { knowledgeBaseId, notebookCommit } = decodeNotebookHeadRow(rows[0]!);
   const notebook = new KnowledgeNotebook({
     repositoryPath: join(copy.root, 'knowledge', 'notebook.git'),
     selectedRevision: notebookCommit,
@@ -92,16 +76,19 @@ async function exportNotebook(copy: WorkspaceCopy, out: WorkspaceExportWriter): 
   out.knowledgeNotebookRevision = notebookCommit;
 }
 
-/** The Notebook with its history, its Sources, and the Proposals that wait for a decision. */
+/** The Notebook with its history, Sources, open Proposals, decisions, and active masks. */
 const notebooks: WorkspaceRecords = {
   name: 'Knowledge',
-  tables: ['knowledge_notebook_heads', 'knowledge_notebook_proposals'],
+  tables: ['notebook_heads', 'notebook_proposals', 'notebook_decisions', 'notebook_suppressions'],
   paths: ['knowledge'],
   verify: (copy) => {
     const { workspaceId } = copy;
     const repositoryPath = join(copy.root, 'knowledge', 'notebook.git');
-    for (const row of copy.rows<HeadRow>('knowledge_notebook_heads', HEAD)) {
-      const head = decodeControlKnowledgeHeadRow(workspaceId, undefined, row)!;
+    const heads = [...copy.rows<RawHeadRow>('notebook_heads')].map((row) =>
+      decodeNotebookHeadRow(row)
+    );
+    if (heads.length > 1) throw new NotebookError('recovery_required');
+    for (const head of heads) {
       const notebook = new KnowledgeNotebook({
         repositoryPath,
         selectedRevision: head.notebookCommit,
@@ -126,21 +113,40 @@ const notebooks: WorkspaceRecords = {
           });
       }
     }
-    for (const row of copy.rows<Parameters<typeof decodeRawProposalRow>[1]>(
-      'knowledge_notebook_proposals'
-    )) {
-      const { proposal } = decodeRawProposalRow(workspaceId, row).state;
-      readContent(copy, proposal.knowledgeBaseId, proposal.documentContent);
+    const proposalRevisions = new Map<string, Set<number>>();
+    for (const row of copy.rows<RawProposalRow>('notebook_proposals')) {
+      const version = decodeNotebookProposalVersionRow(row, 'workspace');
       const notebook = new KnowledgeNotebook({ repositoryPath });
-      notebook.readRevision(proposal.baseRevision);
-      notebook.readRevision(proposal.candidateRevision);
+      notebook.readRevision(version.baseRevision);
+      notebook.readRevision(version.proposedRevision);
+      const set = proposalRevisions.get(version.proposalId) ?? new Set<number>();
+      set.add(version.versionNumber);
+      proposalRevisions.set(version.proposalId, set);
+    }
+    for (const row of copy.rows<RawDecisionRow>('notebook_decisions')) {
+      const decision = decodeNotebookDecisionRow(row);
+      if (!proposalRevisions.get(decision.proposalId)?.has(decision.versionNumber)) {
+        throw new NotebookError('recovery_required');
+      }
+      if (decision.publishedRevision) {
+        const notebook = new KnowledgeNotebook({ repositoryPath });
+        notebook.readRevision(decision.publishedRevision);
+      }
+    }
+    for (const row of copy.rows<RawSuppressionRow>('notebook_suppressions')) {
+      // last_revision may name a pre-restore commit not present in the restored Git graph;
+      // validating the structured suppression row itself proves storage integrity.
+      decodeNotebookSuppressionRow(row, 'workspace');
     }
   },
   exports: {
-    written: ['knowledge_notebook_heads', 'knowledge'],
+    written: ['notebook_heads', 'knowledge'],
     write: exportNotebook,
     leftOut: {
-      knowledge_notebook_proposals: 'An export holds the Knowledge that people accepted.',
+      notebook_proposals: 'An export holds the Knowledge that people accepted.',
+      notebook_decisions: 'An export holds the Knowledge that people accepted.',
+      notebook_suppressions:
+        'Masks name hidden pages and administrator reasons, which stay out of exports.',
     },
   },
 };

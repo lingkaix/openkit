@@ -24,6 +24,7 @@ import {
   markStorageTxAborted,
   type RejectAsync,
   type StorageReadTx,
+  type StorageScope,
   type StorageWriteTx,
   type SyncValue,
 } from './control-store.js';
@@ -41,10 +42,7 @@ import {
 } from './storage-operation-refusal.js';
 import { APPROVED_STORAGE_REFUSALS, type ApprovedStorageRefusalCode } from './storage-refusals.js';
 
-export type { StorageReadTx, StorageWriteTx, SyncValue };
-
-/** Closed set of SQLite database ownership scopes served by the single storage worker. */
-export type StorageScope = 'core' | 'workspace' | 'user' | 'app' | 'nanohost';
+export type { StorageReadTx, StorageScope, StorageWriteTx, SyncValue };
 
 /** Default command-receipt retention window (7 days, A-PRT-102). */
 export const DEFAULT_IDEMPOTENCY_TTL_MS = 7 * 24 * 60 * 60 * 1000;

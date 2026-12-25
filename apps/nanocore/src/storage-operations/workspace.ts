@@ -8197,10 +8197,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           knowledgeBaseIds = wsTx
             .all<{ readonly knowledge_base_id: string }>(
               `SELECT knowledge_base_id
-               FROM knowledge_notebook_heads
-               WHERE workspace_id = ?
-               ORDER BY knowledge_base_id ASC`,
-              workspaceId
+               FROM notebook_heads
+               ORDER BY knowledge_base_id ASC`
             )
             .map((entry) => entry.knowledge_base_id);
         });

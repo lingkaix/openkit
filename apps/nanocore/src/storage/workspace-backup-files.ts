@@ -10,6 +10,7 @@ import {
   syncCanonicalDirectory,
   verifyPrivateFileCopy,
 } from '@openkit/storage';
+import { BootConfigError } from '../config/mode.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
@@ -383,20 +384,34 @@ export async function requireReadableCopy(
 export async function verifyReadableBackup(
   input: Omit<Parameters<typeof verifyServerWorkspaceBackupBundleSync>[0], 'verifySqlite'>
 ): Promise<ReturnType<typeof verifyServerWorkspaceBackupBundleSync>> {
-  const verified = verifyServerWorkspaceBackupBundleSync({
-    ...input,
-    verifySqlite: verifyPortableSqliteIntegrity,
-  });
-  const { inventory, omissions } = verified.manifest;
-  await requireReadableCopy(
-    portableCopy(
-      input.expectedWorkspaceId,
-      verified.bundleDir,
-      inventory.map(({ path }) => path)
-    ),
-    omissions
-  );
-  return verified;
+  try {
+    const verified = verifyServerWorkspaceBackupBundleSync({
+      ...input,
+      verifySqlite: verifyPortableSqliteIntegrity,
+    });
+    const { inventory, omissions } = verified.manifest;
+    await requireReadableCopy(
+      portableCopy(
+        input.expectedWorkspaceId,
+        verified.bundleDir,
+        inventory.map(({ path }) => path)
+      ),
+      omissions
+    );
+    return verified;
+  } catch (error) {
+    if (
+      error instanceof BootConfigError &&
+      (error.code.startsWith('migration_unsupported_') || error.code === 'migration_failed')
+    ) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'This backup was made by an earlier version of OpenKit and this version cannot restore it.',
+        { cause: error }
+      );
+    }
+    throw error;
+  }
 }
 
 /** What identifies a copy in its manifest. */

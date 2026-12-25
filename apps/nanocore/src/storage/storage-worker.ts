@@ -40,9 +40,12 @@ import {
   assertSupportedNativeLedger,
 } from './migrate.js';
 import {
+  createServerKnowledgeDatabase,
   createUserDatabase,
   nanoHostDatabaseState,
+  recordServerKnowledgeDatabase,
   recordUserDatabase,
+  serverKnowledgeDatabaseState,
   userDatabaseState,
 } from './user-database.js';
 
@@ -245,6 +248,14 @@ function resolveOwnedTargetPath(
       expectedPath = resolve(serverStoragePath(dataRoot, 'nanohost'));
       break;
     }
+    case 'server-knowledge': {
+      if (dbKey !== 'server-knowledge' || generation !== undefined) {
+        throw new ControlStoreWorkerError('invalid-request', 'not-committed');
+      }
+      subjectId = 'server-knowledge';
+      expectedPath = resolve(serverStoragePath(dataRoot, 'server-knowledge'));
+      break;
+    }
     case 'app': {
       const match = /^app:([A-Za-z0-9_-]{1,128}):([A-Za-z0-9_-]{1,128})$/.exec(dbKey);
       if (
@@ -269,7 +280,9 @@ function resolveOwnedTargetPath(
 }
 
 function migrationScopeFor(scope: StorageScope) {
-  return scope === 'nanohost' ? ('extensions/nanohost' as const) : scope;
+  if (scope === 'nanohost') return 'extensions/nanohost' as const;
+  if (scope === 'server-knowledge') return 'services/server-knowledge' as const;
+  return scope;
 }
 
 /**
@@ -310,13 +323,13 @@ function admitExistingFileReadOnly(
           { cause: error }
         );
       }
-    } else if (scope === 'nanohost') {
+    } else if (scope === 'nanohost' || scope === 'server-knowledge') {
       const integrity = inspect.pragma('integrity_check', { simple: true });
       if (String(integrity).toLowerCase() !== 'ok') {
         throw new ControlStoreWorkerError('integrity', 'not-committed');
       }
       try {
-        assertCurrentServerOwnerSchema(inspect, 'nanohost', () => new Database(':memory:'));
+        assertCurrentServerOwnerSchema(inspect, scope, () => new Database(':memory:'));
       } catch (error) {
         throw new ControlStoreWorkerError(
           'owner-unsupported',
@@ -620,6 +633,34 @@ export function wireStorageWorker(
     }
   };
 
+  /**
+   * Creates the Server Knowledge store atomically on first write, leaves it absent on read when
+   * never created (so audit.server-list creates nothing), and refuses with integrity when lost.
+   */
+  const admitServerKnowledgeDatabase = (access: Access): void => {
+    const corePath = coreDbPath(configuredRoot!);
+    if (!existsSync(corePath)) return;
+    const core = ensureOpen(
+      'core',
+      corePath,
+      'core',
+      undefined,
+      access === 'read' ? 'read' : 'write'
+    ).sqlite;
+    const state = serverKnowledgeDatabaseState(core, configuredRoot!);
+    if (state === 'present') {
+      recordServerKnowledgeDatabase(core);
+      return;
+    }
+    if (state === 'lost') {
+      throw new ControlStoreWorkerError('integrity', 'not-committed');
+    }
+    if (access === 'read') {
+      throw new ControlStoreWorkerError('not-open', 'not-committed');
+    }
+    createServerKnowledgeDatabase(core, configuredRoot!);
+  };
+
   const ensureOpen = (
     dbKey: string,
     dbPath: string,
@@ -678,7 +719,10 @@ export function wireStorageWorker(
       // An emptied file is a lost database. Its open connection would still accept writes, and
       // nothing could read them after it closes.
       if (statSync(current.canonicalPath).size === 0) {
-        throw new ControlStoreWorkerError('not-open', 'not-committed');
+        throw new ControlStoreWorkerError(
+          scope === 'server-knowledge' ? 'integrity' : 'not-open',
+          'not-committed'
+        );
       }
       return existing;
     }
@@ -689,6 +733,7 @@ export function wireStorageWorker(
 
     if (scope === 'user') admitUserDatabase(subjectId);
     if (scope === 'nanohost') admitNanoHostDatabase();
+    if (scope === 'server-knowledge') admitServerKnowledgeDatabase(access);
 
     let existingPhysical: { readonly canonicalPath: string; readonly fileIdentity: string };
     try {

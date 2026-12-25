@@ -33,11 +33,23 @@ export type SplitStorageOwner = Exclude<StorageOwner, 'control-kernel'> | 'disco
 /** The deployed journal and Data Root directory use the same flat owner path. */
 export const SPLIT_STORAGE_JOURNALS = {
   'server-work': 'services/server-work',
+  'server-knowledge': 'services/server-knowledge',
   communication: 'services/communication',
   'security-trigger': 'services/security-trigger',
   nanohost: 'extensions/nanohost',
   'openai-agents': 'extensions/openai-agents',
   discord: 'extensions/discord',
+} as const satisfies Record<SplitStorageOwner, string>;
+
+/** Relative path under `dataRoot` for each split Server owner's SQLite database. */
+export const SPLIT_STORAGE_DB_PATHS = {
+  'server-work': 'server/services/server-work/state.sqlite',
+  'server-knowledge': 'server/knowledge/knowledge.sqlite',
+  communication: 'server/services/communication/state.sqlite',
+  'security-trigger': 'server/services/security-trigger/state.sqlite',
+  nanohost: 'server/extensions/nanohost/state.sqlite',
+  'openai-agents': 'server/extensions/openai-agents/state.sqlite',
+  discord: 'server/extensions/discord/state.sqlite',
 } as const satisfies Record<SplitStorageOwner, string>;
 
 type NativeMigrationScope =
