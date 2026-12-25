@@ -299,10 +299,16 @@ it('A-PRT-27: accepts no stop that nothing on this server can carry out', async 
 
 it('stops the Worker once for a request, and answers its repeat without a Worker', async () => {
   const stopped: string[] = [];
-  const execution = {
+  const execution: TurnExecution = {
     supportedFeatures: [],
+    canWait: () => true,
+    whileAdmitting: (store) => store(0),
     begin: async () => {},
-    stop: async ({ turnId }: { turnId: string }) => void stopped.push(turnId),
+    stop: async ({ turnId }) => void stopped.push(turnId),
+    steerability: () => 'unavailable',
+    endedAt: () => null,
+    startWait: () => null,
+    steer: async () => {},
   };
   const threadId = await open();
   const running = await runTool(threadId);

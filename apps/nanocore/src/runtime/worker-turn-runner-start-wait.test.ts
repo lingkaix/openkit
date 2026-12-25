@@ -18,6 +18,7 @@ import { workerInputId } from './turn-command-operations.js';
 import { workspaceHistory } from './work-history.js';
 import { createThread, createTurn, recordTurn } from './work-history-writes.js';
 import { createWorkerHarnessBroker } from './worker-harness-broker.js';
+import { workerStorageLayoutDigest } from './worker-storage-binding-records.js';
 import { createWorkerTurnRunner } from './worker-turn-runner.js';
 
 let provider: ModelProvider;
@@ -37,7 +38,7 @@ afterAll(async () => {
 async function setupSeededRunner(options: {
   readonly waitForSessionReady: (signal?: AbortSignal) => Promise<void>;
   readonly inspectImage: () => Promise<void>;
-  readonly slotCount?: number;
+  readonly slotCount?: 1 | 2;
 }) {
   seed.needHost();
   const dataRoot = await copyRoot(seed.team.dataRoot);
@@ -161,8 +162,8 @@ async function setupSeededRunner(options: {
     await options.inspectImage();
     return {
       imageDigest,
-      platform: SAMPLE_LAYOUT.platform,
       layout: SAMPLE_LAYOUT,
+      layoutDigest: workerStorageLayoutDigest(SAMPLE_LAYOUT),
       environmentDefaults: {
         defaultsDigest,
         values: environmentValues,

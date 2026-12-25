@@ -23,6 +23,7 @@ import { workerInputId } from './turn-command-operations.js';
 import { getTurnMetadata, workspaceHistory } from './work-history.js';
 import { createThread, createTurn, recordTurn } from './work-history-writes.js';
 import { createWorkerHarnessBroker } from './worker-harness-broker.js';
+import { workerStorageLayoutDigest } from './worker-storage-binding-records.js';
 import { createWorkerTurnRunner } from './worker-turn-runner.js';
 
 let provider: ModelProvider;
@@ -206,8 +207,8 @@ async function runCreateFailureCase(mode: 'not-enqueued' | 'uncertain-error'): P
     runtimeEffects: {
       inspectImage: async () => ({
         imageDigest,
-        platform: SAMPLE_LAYOUT.platform,
         layout: SAMPLE_LAYOUT,
+        layoutDigest: workerStorageLayoutDigest(SAMPLE_LAYOUT),
         environmentDefaults: {
           defaultsDigest,
           values: environmentValues,
