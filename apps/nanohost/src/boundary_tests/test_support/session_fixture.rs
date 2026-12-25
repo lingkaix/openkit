@@ -286,7 +286,8 @@ pub(crate) fn sandbox(id: &str, want: HostObjectWant) -> HostDesiredObject {
                 "scopeDigest": format!("sha256:{}", "b".repeat(64)),
                 "storageRef": if first { "storage-one" } else { "storage-two" },
                 "targets": [{"target": "/workspace", "volumeRef": if first { "storage-one-volume" } else { "storage-two-volume" }}]
-            }
+            },
+            "createInput": {}
         }),
     }
 }
@@ -563,6 +564,10 @@ type HostFuture = Pin<Box<dyn Future<Output = Result<(), crate::NanoHostRunFailu
 pub(crate) fn sandbox_object(mut input: Value, origin: &str) -> Value {
     let q = input.as_object_mut().unwrap().remove("requestId").unwrap();
     let mut spec = input.clone();
+    if let Some(obj) = spec.as_object_mut() {
+        obj.remove("credentialBindings");
+        obj.remove("environment");
+    }
     spec["createInput"] = input.clone();
     spec["createRequestId"] = q;
     spec["deleteRequestId"] = stop_command(&input)["requestId"].clone();

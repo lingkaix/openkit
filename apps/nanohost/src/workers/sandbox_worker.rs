@@ -488,32 +488,9 @@ fn abort_outcome(
     }
 }
 
-/// Canonical create command JSON reconstructed from `HostSandboxObjectSpec` for `ReceiptStore`.
+/// Canonical create command JSON preserved verbatim inside `HostSandboxObjectSpec` for `ReceiptStore`.
 pub fn canonical_create_input(spec: &HostSandboxObjectSpec) -> Value {
-    if let Some(input) = &spec.create_input {
-        return input.clone();
-    }
-    let mut obj = json!({
-        "backendSessionId": spec.backend_session_id,
-        "environment": spec.environment.clone().unwrap_or_default(),
-        "imageDigest": spec.image_digest,
-        "incarnationId": spec.incarnation_id,
-        "leaseId": spec.lease_id,
-        "packageSnapshotId": spec.package_snapshot_id,
-        "policyIntent": spec.policy_intent,
-        "sandboxId": spec.sandbox_id,
-        "storage": {
-            "attachmentGeneration": spec.storage.attachment_generation,
-            "layoutDigest": spec.storage.layout_digest,
-            "scopeDigest": spec.storage.scope_digest,
-            "storageRef": spec.storage.storage_ref,
-            "targets": spec.storage.targets,
-        },
-    });
-    if let Some(bindings) = &spec.credential_bindings {
-        obj["credentialBindings"] = Value::Array(bindings.clone());
-    }
-    obj
+    spec.create_input.clone()
 }
 
 /// Parses bounded non-secret environment variables for Sandbox creation.

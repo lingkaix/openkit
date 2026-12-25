@@ -60,6 +60,7 @@ const sandboxSpec = {
     storageRef: 'storage-1',
     targets: [{ target: '/work', volumeRef: 'volume-1' }],
   },
+  createInput: {},
 };
 const ready = {
   targetId: 'host-1',

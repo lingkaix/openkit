@@ -1,4 +1,4 @@
-import { nanoHostIncarnationIdFromBackendSessionId } from '@openkit/protocol';
+import { compareCodeUnits, nanoHostIncarnationIdFromBackendSessionId } from '@openkit/protocol';
 import {
   HostTransferCollectSpecSchema,
   HostTransferExportSpecSchema,
@@ -159,7 +159,14 @@ export function buildTurnTransferObjectInput(
     'packageSnapshotId',
     'leaseId',
   ]);
-  const extraEntries = Object.entries(raw).filter(([key]) => !knownCollectKeys.has(key));
+  const extraKeys = Object.keys(raw)
+    .filter((key) => !knownCollectKeys.has(key))
+    .sort(compareCodeUnits);
+  if (extraKeys.length > 0) {
+    throw new Error(
+      `workspace.collect carriage contains unsupported keys: ${extraKeys.join(', ')}.`
+    );
+  }
   const spec = HostTransferCollectSpecSchema.parse({
     operation: 'collect',
     incarnationId,
@@ -184,7 +191,6 @@ export function buildTurnTransferObjectInput(
       typeof raw.attemptNonce === 'string' && raw.attemptNonce.length > 0
         ? raw.attemptNonce
         : input.attemptId,
-    ...(extraEntries.length > 0 ? { extraCommand: Object.fromEntries(extraEntries) } : {}),
   });
   return { spec, ...(collectChecks ? { collectChecks } : {}) };
 }

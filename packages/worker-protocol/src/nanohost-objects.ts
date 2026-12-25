@@ -125,13 +125,6 @@ export const HostSandboxStorageSpecSchema = z
     scopeDigest: Sha256DigestSchema,
     storageRef: NonEmptyBoundedStringSchema,
     targets: z.array(HostSandboxStorageTargetSpecSchema).min(1),
-    ownerUid: z.number().int().nonnegative().optional(),
-    ownerGid: z.number().int().nonnegative().optional(),
-    workingDirectory: NonEmptyBoundedStringSchema.optional(),
-    platformOs: NonEmptyBoundedStringSchema.optional(),
-    platformArchitecture: NonEmptyBoundedStringSchema.optional(),
-    layoutFamily: NonEmptyBoundedStringSchema.nullable().optional(),
-    layoutVersion: NonEmptyBoundedStringSchema.nullable().optional(),
   })
   .strict();
 
@@ -153,12 +146,8 @@ export const HostSandboxObjectSpecSchema = z
     sandboxIntegrationBindingRef: NonEmptyBoundedStringSchema,
     policyIntent: z.record(z.string(), z.unknown()),
     storage: HostSandboxStorageSpecSchema,
-    /** Non-secret runtime credential file mount declarations (R6: never secret bytes). */
-    credentialBindings: z.array(z.record(z.string(), z.unknown())).optional(),
-    /** Non-secret static environment pairs (R6: never secret values). */
-    environment: z.record(z.string(), z.string()).optional(),
-    /** Additional static non-secret create inputs preserved verbatim for ReceiptStore verification. */
-    createInput: z.record(z.string(), z.unknown()).optional(),
+    /** Complete static non-secret create input preserved verbatim for ReceiptStore verification. */
+    createInput: z.record(z.string(), z.unknown()),
   })
   .strict();
 export type HostSandboxObjectSpec = z.infer<typeof HostSandboxObjectSpecSchema>;
@@ -228,7 +217,6 @@ export const HostTransferCollectSpecSchema = z
     lastCaptured: z.record(z.string(), z.unknown()).nullable(),
     hasCredentialChecks: z.boolean(),
     attemptNonce: NonEmptyBoundedStringSchema,
-    extraCommand: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
 

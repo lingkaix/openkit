@@ -2452,7 +2452,8 @@ mod tests {
                         "scopeDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                         "storageRef": "storage-1",
                         "targets": [{ "target": "/workspace", "volumeRef": "vol-1" }]
-                    }
+                    },
+                    "createInput": {}
                 }),
             }],
         }
@@ -2919,7 +2920,8 @@ mod tests {
                 "scopeDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "storageRef": "vol-1",
                 "targets": [{ "target": "/openkit/threads", "volumeRef": "vol-1" }]
-            }
+            },
+            "createInput": {}
         });
         let desired = HostDesiredSet {
             schema_version: 1,
@@ -3018,7 +3020,8 @@ mod tests {
                 "scopeDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "storageRef": "vol-o3",
                 "targets": [{ "target": "/openkit/threads", "volumeRef": "vol-o3" }]
-            }
+            },
+            "createInput": {}
         });
         let desired = HostDesiredSet {
             schema_version: 1,

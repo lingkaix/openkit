@@ -29,17 +29,6 @@ import { materializeRuntimeImage } from '../worker-environments/worker-environme
  * Host in the next run. The script fails when a field or a fixed value of the wire has no command here.
  */
 
-/** What the wire has and Core never sends. A field that Core starts to send leaves this list. */
-const NEVER_SENT = [
-  ...['ownerUid', 'ownerGid', 'workingDirectory', 'platformOs', 'platformArchitecture'].map(
-    (field) => `sandbox.spec.storage.${field}`
-  ),
-  ...['storage.layoutFamily', 'storage.layoutVersion', 'credentialBindings', 'environment'].map(
-    (field) => `sandbox.spec.${field}`
-  ),
-  'transfer.spec.collect.extraCommand',
-];
-
 const sha256 = (text: string) => `sha256:${createHash('sha256').update(text).digest('hex')}`;
 const sandboxId = 'sbxi_00000000-0000-7000-8000-000000000001';
 const attemptId = 'attempt_00000000-0000-7000-8000-000000000001';
@@ -222,9 +211,9 @@ const withoutCommand = [
   ...unused(z.toJSONSchema(WorkerCredentialFileBindingSchema), credentialBindings, 'secretFile'),
 ];
 deepStrictEqual(
-  new Set(withoutCommand),
-  new Set(NEVER_SENT),
-  'A field or value of the wire has no command here, or one in NEVER_SENT has. Give each one that Core sends a command.'
+  withoutCommand,
+  [],
+  'A field or value of the wire has no command here. Give each one that Core sends a command.'
 );
 
 process.stdout.write(

@@ -7695,7 +7695,8 @@ mod tests {
                         "attachmentGeneration": 1,
                         "layoutDigest": format!("sha256:{}", "c".repeat(64)),
                         "targets": [{ "target": "/workspace", "volumeRef": "vol-one" }]
-                    }
+                    },
+                    "createInput": {}
                 }),
             }],
         };

@@ -335,7 +335,6 @@ pub async fn run_transfer_collect_attempt(
         accepted_base,
         last_captured,
         has_credential_checks,
-        extra_command,
     ) = match crate::contract::Contract::parse_transfer_spec(&grant.spec) {
         Ok(HostTransferObjectSpec::Collect {
             incarnation_id: _,
@@ -350,7 +349,6 @@ pub async fn run_transfer_collect_attempt(
             last_captured,
             has_credential_checks,
             attempt_nonce: _,
-            extra_command,
         }) => (
             sandbox_id,
             mode,
@@ -362,7 +360,6 @@ pub async fn run_transfer_collect_attempt(
             accepted_base,
             last_captured,
             has_credential_checks,
-            extra_command,
         ),
         Ok(_) => {
             return AttemptWorkResult {
@@ -429,7 +426,7 @@ pub async fn run_transfer_collect_attempt(
         json!({ "runtimeEnv": [], "loopbackDigests": [] })
     };
 
-    let mut collect_input = json!({
+    let collect_input = json!({
         "requestId": object_id,
         "storageRef": storage_ref,
         "scopeDigest": scope_digest,
@@ -445,13 +442,6 @@ pub async fn run_transfer_collect_attempt(
         "previousHead": last_captured.unwrap_or(Value::Null),
         "checkValues": check_values,
     });
-    if let Some(Value::Object(extra)) = extra_command
-        && let Value::Object(map) = &mut collect_input
-    {
-        for (k, v) in extra {
-            map.entry(k).or_insert(v);
-        }
-    }
     let validated_input = match serde_json::to_vec(&collect_input)
         .map_err(|_| "workspace.collect command serialization failed")
         .and_then(|bytes| CollectCommand::validate(&bytes))

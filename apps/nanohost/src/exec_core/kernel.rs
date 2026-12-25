@@ -4696,7 +4696,8 @@ mod tests {
                     "scopeDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                     "storageRef": storage_ref,
                     "targets": [{ "target": "/openkit/threads", "volumeRef": "vol-1" }]
-                }
+                },
+                "createInput": {}
             }),
         }
     }

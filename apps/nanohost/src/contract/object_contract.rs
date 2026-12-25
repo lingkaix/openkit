@@ -156,20 +156,6 @@ pub struct HostSandboxStorageSpec {
     pub scope_digest: String,
     pub storage_ref: String,
     pub targets: Vec<HostSandboxStorageTargetSpec>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub owner_uid: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub owner_gid: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub working_directory: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub platform_os: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub platform_architecture: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub layout_family: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub layout_version: Option<String>,
 }
 
 /// Strictly typed immutable specification for `kind == "sandbox"` (compare.md Correction 1).
@@ -194,12 +180,7 @@ pub struct HostSandboxObjectSpec {
     pub sandbox_integration_binding_ref: String,
     pub policy_intent: Value,
     pub storage: HostSandboxStorageSpec,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub credential_bindings: Option<Vec<Value>>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub environment: Option<BTreeMap<String, String>>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub create_input: Option<Value>,
+    pub create_input: Value,
 }
 
 /// Closed operation set for `kind == "storage"`.
@@ -363,12 +344,6 @@ pub enum HostTransferObjectSpec {
         has_credential_checks: bool,
         #[serde(rename = "attemptNonce")]
         attempt_nonce: String,
-        #[serde(
-            rename = "extraCommand",
-            skip_serializing_if = "Option::is_none",
-            default
-        )]
-        extra_command: Option<Value>,
     },
 }
 
@@ -616,6 +591,7 @@ pub fn parse_sandbox_spec(value: &Value) -> Result<HostSandboxObjectSpec, &'stat
         || !bounded(&spec.sandbox_binding_ref)
         || !bounded(&spec.sandbox_integration_binding_ref)
         || !spec.policy_intent.is_object()
+        || !spec.create_input.is_object()
         || spec.storage.attachment_generation == 0
         || !is_sha256_digest(&spec.storage.layout_digest)
         || !is_sha256_digest(&spec.storage.scope_digest)
