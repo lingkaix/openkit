@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "152c59d3178039e3fbb4a5595f9fff7216a6be92",
+  "scope": "Pinned OpenShell policy evaluation clauses relied on by NanoHost's Sandbox network endpoint contract (`advisor_proposed = true` selecting `DefaultPublicOnly` destination validation). Rebind and review on every OpenShell release change.",
+  "sources": [
+    {
+      "path": "crates/openshell-supervisor-network/data/sandbox-policy.rego",
+      "sha256": "sha256:210891ac81ee20e66e02f8149c760349cf4042ff3ac6713d3456b3223b2ee481"
+    },
+    {
+      "path": "crates/openshell-supervisor-network/src/proxy/destination.rs",
+      "sha256": "sha256:1089d5796164e1dd490c56be398cd2463fbd392666b95bd672c6071e0210315d"
+    }
+  ],
+  "assumptions": [
+    {
+      "name": "sandbox-network-endpoint-public-only",
+      "sourceLocations": [
+        "crates/openshell-supervisor-network/data/sandbox-policy.rego:1058-1072",
+        "crates/openshell-supervisor-network/src/proxy/destination.rs:104-165"
+      ],
+      "requiredClauses": [
+        {
+          "location": "crates/openshell-supervisor-network/data/sandbox-policy.rego:1058-1072",
+          "contains": "not object.get(ep, \"advisor_proposed\", false)"
+        },
+        {
+          "location": "crates/openshell-supervisor-network/src/proxy/destination.rs:104-165",
+          "contains": "AddressAuthorization::DefaultPublicOnly"
+        }
+      ],
+      "reason": "NanoHost sets `advisor_proposed = true` on every rendered Sandbox network endpoint so `_policy_has_exact_declared_endpoint` evaluates false and `build_validation_plan` routes connections to `AddressAuthorization::DefaultPublicOnly` (supervisor DNS resolution rejecting internal addresses)."
+    }
+  ]
+}

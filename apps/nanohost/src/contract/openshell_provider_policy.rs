@@ -96,6 +96,7 @@ pub fn endpoint_document(endpoint: &NetworkEndpoint) -> Result<Value, ProviderRe
         access: endpoint.access,
         rules: endpoint.rules.clone(),
         allow_encoded_slash: endpoint.allow_encoded_slash,
+        advisor_proposed: true,
         ..Default::default()
     };
     let access = match NetworkAccessPreset::try_from(endpoint.access) {
@@ -105,11 +106,13 @@ pub fn endpoint_document(endpoint: &NetworkEndpoint) -> Result<Value, ProviderRe
         _ => return Err(invalid),
     };
     if *endpoint != understood
+        || !endpoint.advisor_proposed
         || endpoint.host.is_empty()
         || endpoint
             .host
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || "/@?#\\".contains(c))
+        || super::openshell_policy::is_disallowed_network_host(&endpoint.host)
         || endpoint.port == 0
         || endpoint.port > 65535
         || endpoint.protocol != "rest"
@@ -144,7 +147,8 @@ pub fn endpoint_document(endpoint: &NetworkEndpoint) -> Result<Value, ProviderRe
     Ok(
         json!({"host":endpoint.host,"port":endpoint.port,"protocol":endpoint.protocol,
         "tls":"","enforcement":"enforce","access":access,
-        "rules":rules,"allowEncodedSlash":endpoint.allow_encoded_slash}),
+        "rules":rules,"allowEncodedSlash":endpoint.allow_encoded_slash,
+        "advisorProposed":endpoint.advisor_proposed}),
     )
 }
 

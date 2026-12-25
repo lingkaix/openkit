@@ -73,6 +73,66 @@ function verifyAssumptions(evidence, release, readSource) {
   assert.equal(pairing.totalBytes, pairing.bytesPerDirection * pairing.directions);
 }
 
+/** Verifies pinned OpenShell network endpoint policy clauses relied on by NanoHost. */
+function verifyNetworkEndpointAssumptions(evidence, release, readSource) {
+  assert.equal(evidence.schemaVersion, 1);
+  assert.equal(
+    evidence.sourceCommit,
+    release.source.commit,
+    'network-endpoint-assumptions: candidate commit changed; review and rebind the retained source slice'
+  );
+  assert.deepEqual(
+    evidence.assumptions.map((entry) => entry.name),
+    ['sandbox-network-endpoint-public-only']
+  );
+  const sources = new Map();
+  for (const source of evidence.sources) {
+    assert.match(source.path, /^crates\/[a-z0-9_./-]+\.(?:rs|rego)$/u);
+    assert.ok(!source.path.split('/').includes('..'));
+    assert.ok(!sources.has(source.path), 'duplicate source identity');
+    const bytes = readSource(evidence.sourceCommit, source.path);
+    assert.equal(
+      `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+      source.sha256,
+      `network-endpoint-assumptions: source identity mismatch at ${source.path}`
+    );
+    sources.set(source.path, bytes.toString('utf8').split('\n'));
+  }
+  const used = new Set();
+  for (const entry of evidence.assumptions) {
+    assert.ok(entry.reason.length > 0);
+    assert.ok(entry.sourceLocations.length > 0);
+    assert.ok(Array.isArray(entry.requiredClauses) && entry.requiredClauses.length > 0);
+    for (const location of entry.sourceLocations) {
+      const match = /^([^:]+):(\d+)(?:-(\d+))?$/u.exec(location);
+      assert.ok(match, 'invalid source citation');
+      const [, path, first, last = first] = match;
+      const lines = sources.get(path);
+      assert.ok(
+        lines &&
+          Number(first) >= 1 &&
+          Number(last) >= Number(first) &&
+          Number(last) <= lines.length,
+        `network-endpoint-assumptions: stale citation ${location}`
+      );
+      used.add(path);
+    }
+    for (const clause of entry.requiredClauses) {
+      const match = /^([^:]+):(\d+)(?:-(\d+))?$/u.exec(clause.location);
+      assert.ok(match, 'invalid clause location');
+      const [, path, first, last = first] = match;
+      const lines = sources.get(path);
+      assert.ok(lines, `network-endpoint-assumptions: missing source ${path}`);
+      const slice = lines.slice(Number(first) - 1, Number(last)).join('\n');
+      assert.ok(
+        slice.includes(clause.contains),
+        `network-endpoint-assumptions: expected clause missing at ${clause.location}`
+      );
+    }
+  }
+  assert.equal(used.size, sources.size, 'unused source evidence');
+}
+
 test('OpenShell transport source evidence detects stale or corrupt release assumptions', () => {
   const release = JSON.parse(readFileSync(join(root, 'release.json'), 'utf8'));
   const evidence = JSON.parse(readFileSync(join(root, 'transport-assumptions.json'), 'utf8'));
@@ -125,6 +185,55 @@ test('OpenShell transport source evidence detects stale or corrupt release assum
     assert.throws(
       () => objectType(evidence.sourceCommit, Buffer.from('corrupt')),
       /corrupt Git object/u
+    );
+  } finally {
+    rmSync(gitDir, { recursive: true, force: true });
+  }
+});
+
+test('OpenShell network endpoint source evidence detects stale, corrupt, or changed policy clauses', () => {
+  const release = JSON.parse(readFileSync(join(root, 'release.json'), 'utf8'));
+  const evidence = JSON.parse(
+    readFileSync(join(root, 'network-endpoint-assumptions.json'), 'utf8')
+  );
+  const gitDir = mkdtempSync(join(tmpdir(), 'openkit-network-endpoint-source-'));
+  const env = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_NO_REPLACE_OBJECTS: '1' };
+  const git = (args, input) =>
+    execFileSync('git', ['--git-dir', gitDir, ...args], {
+      env,
+      input,
+      killSignal: 'SIGKILL',
+      maxBuffer: 2 * 1024 * 1024,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: transportSourceGitDeadlineMs,
+    });
+  try {
+    git(['init', '--bare', '--template=']);
+    for (const id of readdirSync(join(root, 'git-objects'))) {
+      assert.match(id, /^[0-9a-f]{40}$/u);
+      const bytes = readFileSync(join(root, 'git-objects', id));
+      const type = objectType(id, bytes);
+      assert.equal(git(['hash-object', '-w', '-t', type, '--stdin'], bytes).toString().trim(), id);
+    }
+    const readSource = (commit, path) => git(['cat-file', 'blob', `${commit}:${path}`]);
+    verifyNetworkEndpointAssumptions(evidence, release, readSource);
+    const stale = structuredClone(evidence);
+    stale.sourceCommit = '0'.repeat(40);
+    assert.throws(
+      () => verifyNetworkEndpointAssumptions(stale, release, readSource),
+      /candidate commit changed/u
+    );
+    const corrupt = structuredClone(evidence);
+    corrupt.sources[0].sha256 = `sha256:${'0'.repeat(64)}`;
+    assert.throws(
+      () => verifyNetworkEndpointAssumptions(corrupt, release, readSource),
+      /source identity mismatch/u
+    );
+    const missingClause = structuredClone(evidence);
+    missingClause.assumptions[0].requiredClauses[0].contains = 'nonexistent_policy_clause';
+    assert.throws(
+      () => verifyNetworkEndpointAssumptions(missingClause, release, readSource),
+      /expected clause missing/u
     );
   } finally {
     rmSync(gitDir, { recursive: true, force: true });
