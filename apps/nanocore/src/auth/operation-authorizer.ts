@@ -1,4 +1,3 @@
-import type { ProductOperation } from '@openkit/config-schema';
 import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
@@ -16,18 +15,32 @@ import { HTTPException } from 'hono/http-exception';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
-  evaluatePolicyKernel,
-  type ProductAccessTarget,
-  type ProductPolicyInput,
-} from '../policy/workspace-access.js';
+  credentialLimits,
+  credentialPresets,
+  type PublicOperationAccess,
+} from '../policy/default-policy.js';
+import { evaluatePolicyKernel, type ProductPolicyInput } from '../policy/workspace-access.js';
 import type { CoreDb } from '../storage/db.js';
-import { evaluateOpenKitAccessTokenUsability } from './access-token.js';
 import {
-  accessTokenActor,
   type CurrentDeploymentAdminAuthority,
   DeploymentAdminRequiredError,
   type OpenKitAccessTokenRecord,
 } from './access-token-store.js';
+import {
+  type AuthorityEvaluationTarget,
+  type AuthorityFactReader,
+  evaluateWithClientAuthority,
+  isCredentialUsable,
+  isDeploymentAdministrator,
+  isServerPolicyAuthorEligible,
+  permitsCredentialCeilings,
+  permitsEntry,
+  readAccessTokenActor,
+  readClientAuthorityInputs,
+  readProductAuthInput,
+  readTokenLineage,
+  requireDeploymentAdmin,
+} from './authority-evaluator.js';
 import type { Actor } from './identity.js';
 import {
   listLoadedWorkspaceMembershipSnapshots,
@@ -38,21 +51,14 @@ import {
   type WorkspaceAuthorityCoreSnapshot,
   type WorkspaceAuthorityRegistryFact,
 } from './identity-port.js';
-import {
-  credentialLimits,
-  credentialPresets,
-  type EntryFacts,
-  entryClasses,
-  type PublicOperationAccess,
-} from './operation-access.js';
 
 /** Narrow owner accepted by every serving authorization helper: decisions use only the loaded authority snapshot. */
 export type AuthorityDataRoot = Pick<CoreDb, 'dataRoot'>;
 
-export type { ProductAccessTarget } from '../policy/workspace-access.js';
 /** Canonical target of the existing product-authorization entry, also used by credential adapters. */
-export { credentialLimits } from './operation-access.js';
-export { type CurrentDeploymentAdminAuthority, DeploymentAdminRequiredError };
+export { credentialLimits } from '../policy/default-policy.js';
+export type { ProductAccessTarget } from '../policy/workspace-access.js';
+export { type CurrentDeploymentAdminAuthority, DeploymentAdminRequiredError, permitsEntry };
 
 /** Current eligibility cause; ownership remains a separate registry identity. */
 export type WorkspaceAuthority = 'member' | 'administrator';
@@ -63,19 +69,12 @@ export interface WorkspaceAuthorityEvaluation {
   readonly decision: PolicyDecision;
   /** Current canonical facts supplied only when evaluation capture is requested. */
   readonly facts: {
-    /** Canonical addressed Workspace. */
     readonly workspaceId: string;
-    /** Concrete requested product operation. */
     readonly operation: string;
-    /** Canonical user responsible for this effect. */
     readonly responsibleUserId: string;
-    /** Eligibility cause; this does not grant registry ownership. */
     readonly relation: WorkspaceAuthority;
-    /** Exact presented bearer identity, absent for actors without a bearer. */
     readonly presentedTokenId: string | null;
-    /** Current canonical membership revision, absent for administrator eligibility. */
     readonly membershipRevision: number | null;
-    /** Safe presented Token lifecycle facts; never Token material or hashes. */
     readonly presentedTokenState: Pick<
       OpenKitAccessTokenRecord,
       | 'tokenId'
@@ -114,9 +113,7 @@ export interface WorkspaceAuthorityOptions {
 
 /** One successful single-Workspace policy result. */
 interface AuthorizedWorkspace {
-  /** Actual ownership identity; this does not grant a permission tier. */
   readonly isOwner: boolean;
-  /** Canonical Workspace id. */
   readonly workspaceId: string;
 }
 
@@ -144,9 +141,7 @@ function isUserActiveFromAuthority(
   authority: WorkspaceAuthorityCoreSnapshot,
   userId: string
 ): boolean {
-  if (!Object.hasOwn(authority.users, userId)) {
-    throw authoritySnapshotUnavailable();
-  }
+  if (!Object.hasOwn(authority.users, userId)) throw authoritySnapshotUnavailable();
   return authority.users[userId]!.active;
 }
 
@@ -154,110 +149,13 @@ function readTokenFromAuthority(
   authority: WorkspaceAuthorityCoreSnapshot,
   tokenId: string
 ): OpenKitAccessTokenRecord | null {
-  if (Object.hasOwn(authority.tokensById, tokenId)) {
-    return authority.tokensById[tokenId]!;
-  }
+  if (Object.hasOwn(authority.tokensById, tokenId)) return authority.tokensById[tokenId]!;
   if (
     (authority.actor?.kind === 'token' && authority.actor.tokenId === tokenId) ||
     authority.queriedTokenIds?.includes(tokenId)
-  ) {
+  )
     return null;
-  }
   throw authoritySnapshotUnavailable();
-}
-
-/** Reads one access token strictly from the loaded Core authority snapshot; throws 503 if absent from the snapshot. */
-export function readTokenFromAuthoritySnapshot(
-  owner: AuthorityDataRoot,
-  tokenId: string
-): OpenKitAccessTokenRecord | null {
-  return readTokenFromAuthority(requireAuthoritySnapshot(owner), tokenId);
-}
-
-function readTokenLineageFromAuthority(
-  authority: WorkspaceAuthorityCoreSnapshot,
-  token: OpenKitAccessTokenRecord,
-  now: Date
-): { issuers: OpenKitAccessTokenRecord[]; terminalUserId: string | null } | null {
-  if (!Object.hasOwn(authority.tokensById, token.tokenId)) {
-    throw authoritySnapshotUnavailable();
-  }
-  if (token.runSubject || (token.scope === 'user' && !token.principalRef)) return null;
-  if (token.principalRef?.delegation) {
-    if (token.scope !== 'server-admin' || token.principalRef.id !== token.tokenId) return null;
-  } else if (token.principalRef) {
-    const root = authority.tokensById[token.principalRef.id] ?? null;
-    if (
-      token.scope === 'server-admin' ||
-      !root ||
-      root.principalRef?.id !== token.principalRef.id ||
-      root.ownerUserId !== token.ownerUserId
-    )
-      return null;
-  }
-  const issuers: OpenKitAccessTokenRecord[] = [];
-  const visited = new Set<string>();
-  let current = token;
-  let delegatedOwner: string | null = null;
-  for (let depth = 0; depth < 64; depth += 1) {
-    if (
-      visited.has(current.tokenId) ||
-      !isUserActiveFromAuthority(authority, current.ownerUserId) ||
-      !evaluateOpenKitAccessTokenUsability(current, now).usable
-    )
-      return null;
-    visited.add(current.tokenId);
-    if (current.principalRef?.delegation === 'operations') {
-      if (current.scope !== 'server-admin' || current.principalRef.id !== current.tokenId)
-        return null;
-      delegatedOwner = current.ownerUserId;
-    }
-    const issuer = current.issuerRef;
-    if (!issuer) {
-      if (delegatedOwner) return { issuers, terminalUserId: delegatedOwner };
-      return token.principalRef ? null : { issuers, terminalUserId: null };
-    }
-    if (issuer.kind === 'user')
-      return isUserActiveFromAuthority(authority, issuer.id)
-        ? { issuers, terminalUserId: issuer.id }
-        : null;
-    const next = authority.tokensById[issuer.id] ?? null;
-    if (!next) return null;
-    issuers.push(next);
-    current = next;
-  }
-  return null;
-}
-
-function resolveSessionAdminTokenFromAuthority(
-  authority: WorkspaceAuthorityCoreSnapshot,
-  ownerUserId: string,
-  now: Date
-): string | null {
-  const user = Object.hasOwn(authority.users, ownerUserId)
-    ? authority.users[ownerUserId]
-    : undefined;
-  if (
-    !user ||
-    user.defaultServerAdminTokenUnsupported ||
-    user.ownedServerAdminTokens === undefined
-  ) {
-    throw authoritySnapshotUnavailable();
-  }
-  if (!user.active) return null;
-  const usable = user.ownedServerAdminTokens.filter(
-    (token) =>
-      evaluateOpenKitAccessTokenUsability(token, now).usable &&
-      readTokenLineageFromAuthority(authority, token, now) !== null
-  );
-  if (usable.length === 0) return null;
-  if (
-    user.defaultServerAdminTokenId &&
-    usable.some((token) => token.tokenId === user.defaultServerAdminTokenId)
-  ) {
-    return user.defaultServerAdminTokenId;
-  }
-  return usable[0]?.tokenId ?? null;
 }
 
 function readPresentedAuthSession(
@@ -268,9 +166,8 @@ function readPresentedAuthSession(
     authority.actor?.kind === 'session' &&
     authority.actor.sessionId === sessionId &&
     authority.presentedSession !== undefined
-  ) {
+  )
     return authority.presentedSession ?? undefined;
-  }
   throw authoritySnapshotUnavailable();
 }
 
@@ -281,9 +178,8 @@ function workspaceRegistryRowFromAuthority(
   if (
     !authority.workspacesComplete ||
     (authority.mode !== 'all' && authority.targetWorkspaceId !== workspaceId)
-  ) {
+  )
     throw authoritySnapshotUnavailable();
-  }
   return authority.workspaces[workspaceId] ?? null;
 }
 
@@ -301,9 +197,7 @@ function resolveMembershipRelationFromAuthority(
   workspaceId: string,
   userId: string
 ): 'owner' | 'member' | null {
-  if (!isUserActiveFromAuthority(authority, userId)) {
-    return null;
-  }
+  if (!isUserActiveFromAuthority(authority, userId)) return null;
   const row = workspaceRegistryRowFromAuthority(authority, workspaceId);
   if (
     !row ||
@@ -311,21 +205,17 @@ function resolveMembershipRelationFromAuthority(
     row.lifecycleState === 'deleted' ||
     row.lifecycleState === 'restoring' ||
     row.generation === null
-  ) {
+  )
     return null;
-  }
   const snapshot = resolveWorkspaceMembershipSnapshot(owner.dataRoot, workspaceId, row.generation);
   if (!snapshot) {
-    if (authority.mode === 'workspace' && row.lifecycleState === 'active') {
+    if (authority.mode === 'workspace' && row.lifecycleState === 'active')
       throw authoritySnapshotUnavailable();
-    }
     return null;
   }
   const member = snapshot.members.find((entry) => entry.user_id === userId);
   const ownerMember = snapshot.members.find((entry) => entry.user_id === row.ownerUserId);
-  if (member?.status !== 'active' || ownerMember?.status !== 'active') {
-    return null;
-  }
+  if (member?.status !== 'active' || ownerMember?.status !== 'active') return null;
   return row.ownerUserId === userId ? 'owner' : 'member';
 }
 
@@ -341,9 +231,8 @@ function getWorkspaceMemberFromAuthority(
     row.lifecycleState === 'deleted' ||
     row.lifecycleState === 'restoring' ||
     row.generation === null
-  ) {
+  )
     return null;
-  }
   const snapshot = resolveWorkspaceMembershipSnapshot(owner.dataRoot, workspaceId, row.generation);
   if (!snapshot) return null;
   const member = snapshot.members.find((entry) => entry.user_id === userId);
@@ -362,6 +251,82 @@ function getWorkspaceInvitationFromAuthority(
   return null;
 }
 
+/** Main-thread snapshot adapter for `AuthorityFactReader`; throws 503 on any unloaded fact. */
+function snapshotAuthorityReader(
+  owner: AuthorityDataRoot,
+  authority = requireAuthoritySnapshot(owner)
+): AuthorityFactReader {
+  return {
+    isUserActive: (userId) => isUserActiveFromAuthority(authority, userId),
+    readUserKind: (userId) => {
+      if (!Object.hasOwn(authority.users, userId)) throw authoritySnapshotUnavailable();
+      return authority.users[userId]!.kind;
+    },
+    readOwnedServerAdminTokens: (userId) => {
+      const user = Object.hasOwn(authority.users, userId) ? authority.users[userId] : undefined;
+      if (
+        !user ||
+        user.defaultServerAdminTokenUnsupported ||
+        user.ownedServerAdminTokens === undefined
+      )
+        throw authoritySnapshotUnavailable();
+      return {
+        active: user.active,
+        tokens: user.ownedServerAdminTokens,
+        defaultTokenId: user.defaultServerAdminTokenId ?? null,
+      };
+    },
+    readToken: (tokenId) => readTokenFromAuthority(authority, tokenId),
+    readLineageToken: (tokenId) => authority.tokensById[tokenId] ?? null,
+    assertLineageRoot: (tokenId) => {
+      if (!Object.hasOwn(authority.tokensById, tokenId)) throw authoritySnapshotUnavailable();
+    },
+    readSession: (sessionId) => readPresentedAuthSession(authority, sessionId),
+    readWorkspaceTarget: (workspaceId, actorUserId, deletionAccess) => ({
+      kind: 'workspace',
+      workspaceId,
+      active: isActiveRegisteredWorkspace(authority, workspaceId),
+      membership: resolveMembershipRelationFromAuthority(
+        owner,
+        authority,
+        workspaceId,
+        actorUserId
+      ),
+      ...(deletionAccess
+        ? {
+            deletionAccess: (() => {
+              const row = workspaceRegistryRowFromAuthority(authority, workspaceId);
+              const pending = row?.status === 'deleting' && row.lifecycleState === 'archived';
+              const terminal = row?.lifecycleState === 'deleted';
+              const drainingDelete =
+                row?.status === 'deleting' &&
+                row.lifecycleState === 'archiving' &&
+                row.deleteAfter === 1;
+              return {
+                eligible:
+                  !!row &&
+                  (pending || terminal || drainingDelete) &&
+                  isUserActiveFromAuthority(authority, row.ownerUserId),
+                owner: row?.ownerUserId === actorUserId,
+                pending,
+              };
+            })(),
+          }
+        : {}),
+    }),
+    readInvitationInvitee: (invitationId, now) =>
+      getWorkspaceInvitationFromAuthority(owner, invitationId, now)?.inviteeUserId ?? null,
+  };
+}
+
+/** Reads one access token strictly from the loaded Core authority snapshot; throws 503 if absent from the snapshot. */
+export function readTokenFromAuthoritySnapshot(
+  owner: AuthorityDataRoot,
+  tokenId: string
+): OpenKitAccessTokenRecord | null {
+  return readTokenFromAuthority(requireAuthoritySnapshot(owner), tokenId);
+}
+
 /** Compares immutable ActorRef fields without relying on JSON key order. */
 function sameActorRef(left: ActorRef, right: ActorRef): boolean {
   return (
@@ -372,9 +337,7 @@ function sameActorRef(left: ActorRef, right: ActorRef): boolean {
   );
 }
 
-/**
- * Evaluates an additional Workspace through the same actor and policy intersection as a guarded request.
- */
+/** Evaluates an additional Workspace through the same actor and policy intersection as a guarded request. */
 export function isWorkspaceOperationAuthorized(
   owner: AuthorityDataRoot,
   actor: Actor,
@@ -384,25 +347,6 @@ export function isWorkspaceOperationAuthorized(
   return authorizeWorkspace(owner, actor, workspaceId, access) !== null;
 }
 
-/** Reads retained human eligibility facts without presenting a credential for a live effect. */
-function currentServerPolicyAuthorEligibility(
-  authority: WorkspaceAuthorityCoreSnapshot,
-  humanId: string,
-  now = Date.now()
-): boolean {
-  if (!Number.isFinite(now)) return false;
-  if (!Object.hasOwn(authority.users, humanId)) {
-    throw authoritySnapshotUnavailable();
-  }
-  const userFact = authority.users[humanId]!;
-  if (!userFact.kind || !['local', 'human'].includes(userFact.kind)) return false;
-  return (
-    userFact.active &&
-    (userFact.kind === 'local' ||
-      resolveSessionAdminTokenFromAuthority(authority, humanId, new Date(now)) !== null)
-  );
-}
-
 /** Evaluates current retained-human Server authority; it cannot supply a live caller credential. */
 export function isCurrentServerPolicyAuthor(
   owner: AuthorityDataRoot,
@@ -410,13 +354,13 @@ export function isCurrentServerPolicyAuthor(
   now = Date.now()
 ): boolean {
   if (!Number.isFinite(now)) return false;
-  const authority = requireAuthoritySnapshot(owner);
+  const reader = snapshotAuthorityReader(owner);
   return (
     evaluatePolicyKernel({
       facts: {
         userId: humanId,
-        activeUser: isUserActiveFromAuthority(authority, humanId),
-        administrator: currentServerPolicyAuthorEligibility(authority, humanId, now),
+        activeUser: reader.isUserActive(humanId),
+        administrator: isServerPolicyAuthorEligible(reader, humanId, new Date(now)),
         credential: {
           kind: 'retained-author',
           current: true,
@@ -457,9 +401,7 @@ export function readCurrentWorkspacePolicy(input: {
   return document;
 }
 
-/**
- * Composes current Workspace authority from one actor, active membership, policy operation, and caller-owned effect authority.
- */
+/** Composes current Workspace authority from one actor, active membership, policy operation, and caller-owned effect authority. */
 export function currentWorkspaceAuthority(
   owner: AuthorityDataRoot,
   workspaceId: string,
@@ -470,10 +412,9 @@ export function currentWorkspaceAuthority(
   options?: WorkspaceAuthorityOptions
 ): WorkspaceAuthority | null {
   try {
-    if (!effectAuthority) {
-      return null;
-    }
+    if (!effectAuthority) return null;
     const authority = requireAuthoritySnapshot(owner);
+    const reader = snapshotAuthorityReader(owner, authority);
     const presentedActor = requestActor;
     if (requestActor?.kind === 'session' && requestActor.adminTokenId !== undefined)
       requestActor = {
@@ -483,8 +424,8 @@ export function currentWorkspaceAuthority(
         tokenScope: 'server-admin',
       };
     const responsibleUserId = responsibleUserIdForActor(actor);
-    if (!responsibleUserId) return null;
-    if (requestActor && requestActor.userId !== responsibleUserId) return null;
+    if (!responsibleUserId || (requestActor && requestActor.userId !== responsibleUserId))
+      return null;
     const policySubject = options?.policy?.subject;
     const nativeProcess =
       policySubject?.credentialKind === 'worker-package' ? policySubject.process : null;
@@ -528,14 +469,15 @@ export function currentWorkspaceAuthority(
       )
     )
       return null;
+    const now = new Date();
     const administrator = requestActor
       ? requestActor.kind === 'token' &&
         requestActor.tokenScope === 'server-admin' &&
-        isCurrentDeploymentAdministrator(owner, requestActor)
+        isDeploymentAdministrator(reader, requestActor, now)
       : !!(
           options?.retainedPolicyAuthor &&
           actor.kind === 'user' &&
-          currentServerPolicyAuthorEligibility(authority, actor.id)
+          isServerPolicyAuthorEligible(reader, actor.id, now)
         );
     const membership = resolveMembershipRelationFromAuthority(
       owner,
@@ -543,82 +485,64 @@ export function currentWorkspaceAuthority(
       workspaceId,
       responsibleUserId
     );
-    const activeUser = isUserActiveFromAuthority(authority, responsibleUserId);
+    const activeUser = reader.isUserActive(responsibleUserId);
     const activeWorkspace = isActiveRegisteredWorkspace(authority, workspaceId);
     const credentialCurrent =
-      (!presentedActor || isUsablePresentedCredential(owner, presentedActor)) &&
-      (!requestActor || isUsablePresentedCredential(owner, requestActor));
+      (!presentedActor || isCredentialUsable(reader, presentedActor, now)) &&
+      (!requestActor || isCredentialUsable(reader, requestActor, now));
     const limits = requestActor
       ? credentialLimits(requestActor, workspaceId)
       : { workspaceBound: true, readOnly: false };
-    const credentialBound = limits.workspaceBound;
+    const mutating = options?.mutating ?? true;
     const clientAuthority = requestActor
-      ? readCurrentClientAuthorityInputs(
-          owner,
+      ? readClientAuthorityInputs(
+          reader,
           requestActor,
           { kind: 'workspace', workspaceId },
           operation,
-          options?.mutating ?? true,
-          new Date()
+          mutating,
+          now
         )
       : null;
-    let decision = evaluatePolicyKernel({
-      facts: {
-        userId: responsibleUserId,
-        activeUser,
-        administrator,
-        credential: {
-          kind: requestActor?.kind ?? 'retained-author',
-          current: credentialCurrent,
-          ...limits,
+    const decision = evaluateWithClientAuthority(
+      {
+        facts: {
+          userId: responsibleUserId,
+          activeUser,
+          administrator,
+          credential: {
+            kind: requestActor?.kind ?? 'retained-author',
+            current: credentialCurrent,
+            ...limits,
+          },
         },
+        target: { kind: 'workspace', workspaceId, active: activeWorkspace, membership },
+        operation,
+        mutating,
+        ...(options?.policy ? { policy: options.policy } : {}),
       },
-      target: {
-        kind: 'workspace',
-        workspaceId,
-        active: activeWorkspace,
-        membership,
-      },
-      operation,
-      mutating: options?.mutating ?? true,
-      ...(options?.policy ? { policy: options.policy } : {}),
-      ...(options?.delegatedRefresh ? { delegatedRefresh: options.delegatedRefresh } : {}),
-    });
-    if (clientAuthority)
-      decision = evaluatePolicyKernel({
-        ...clientAuthority,
-        userKernel: decision,
-        issuerChain:
-          clientAuthority.issuerChain?.map(({ input: issuerInput, ...issuer }) => ({
-            ...issuer,
-            kernel: evaluatePolicyKernel({
-              ...issuerInput,
-              ...(options?.delegatedRefresh ? { delegatedRefresh: options.delegatedRefresh } : {}),
-            }),
-          })) ?? null,
-      });
+      clientAuthority,
+      options?.delegatedRefresh ? { delegatedRefresh: options.delegatedRefresh } : undefined
+    );
     if (
       !activeUser ||
       !activeWorkspace ||
       !credentialCurrent ||
-      (!administrator && (!membership || !credentialBound))
+      (!administrator && (!membership || !limits.workspaceBound))
     )
       return null;
     const relation: WorkspaceAuthority = administrator ? 'administrator' : 'member';
-    const effect = decision.effect;
     if (options?.onEvaluation) {
       const member =
         relation === 'member'
           ? getWorkspaceMemberFromAuthority(owner, authority, workspaceId, responsibleUserId)
           : null;
-      if (relation === 'member' && !member) {
+      if (relation === 'member' && !member)
         throw new Error('Workspace authority evaluation lost its canonical membership facts.');
-      }
       const tokenId = requestActor?.kind === 'token' ? requestActor.tokenId : null;
       const token = tokenId ? readTokenFromAuthority(authority, tokenId) : null;
-      if (requestActor?.kind === 'token' && !token) {
+      if (requestActor?.kind === 'token' && !token)
         throw new Error('Workspace authority evaluation lost its presented Token facts.');
-      }
       options.onEvaluation({
         decision,
         facts: {
@@ -644,11 +568,10 @@ export function currentWorkspaceAuthority(
         },
       });
     }
-    return effect === 'allow' ? relation : null;
+    return decision.effect === 'allow' ? relation : null;
   } catch (error) {
-    if (options?.dependencyFailure === 'throw' || isAuthoritySnapshotUnavailable(error)) {
+    if (options?.dependencyFailure === 'throw' || isAuthoritySnapshotUnavailable(error))
       throw error;
-    }
     return null;
   }
 }
@@ -657,15 +580,7 @@ export function currentWorkspaceAuthority(
 export function evaluateProductAuthorization(
   owner: AuthorityDataRoot | undefined,
   actor: Actor,
-  target:
-    | { readonly kind: 'user'; readonly userId?: string }
-    | { readonly kind: 'invitation'; readonly invitationId: string }
-    | { readonly kind: 'server'; readonly family?: string | undefined }
-    | {
-        readonly kind: 'workspace';
-        readonly workspaceId: string;
-        readonly deletionAccess?: true;
-      },
+  target: AuthorityEvaluationTarget,
   operation: string,
   mutating = false,
   now = new Date(),
@@ -673,8 +588,9 @@ export function evaluateProductAuthorization(
 ): PolicyDecision {
   if (!owner && (actor.kind !== 'local' || target.kind !== 'server'))
     throw new HTTPException(503, { message: 'Operation authority storage is unavailable.' });
-  const input = owner
-    ? readProductAuthorizationInput(owner, actor, target, operation, mutating, now)
+  const reader = owner ? snapshotAuthorityReader(owner) : null;
+  const input: ProductPolicyInput = reader
+    ? readProductAuthInput(reader, actor, target, operation, mutating, now)
     : {
         facts: {
           userId: actor.userId,
@@ -688,18 +604,22 @@ export function evaluateProductAuthorization(
           },
         },
         target: {
-          kind: 'server' as const,
+          kind: 'server',
           family: target.kind === 'server' ? target.family : undefined,
         },
         operation,
         mutating,
       };
-  const clientAuthority = owner
-    ? readCurrentClientAuthorityInputs(owner, actor, target, operation, mutating, now)
+  const clientAuthority = reader
+    ? readClientAuthorityInputs(reader, actor, target, operation, mutating, now)
     : null;
   let decision: PolicyDecision;
   try {
-    decision = evaluateCurrentAuthority(input, clientAuthority, context);
+    decision = evaluateWithClientAuthority(
+      input,
+      clientAuthority,
+      context ? { context } : undefined
+    );
   } catch (error) {
     if (target.kind !== 'server') throw error;
     throw new HTTPException(403, { res: workspaceAccessDenied(), cause: error });
@@ -707,201 +627,6 @@ export function evaluateProductAuthorization(
   if (target.kind === 'server' && decision.effect !== 'allow' && !input.facts.administrator)
     throw new DeploymentAdminRequiredError();
   return decision;
-}
-
-function evaluateCurrentAuthority(
-  input: ProductPolicyInput,
-  clientAuthority: ReturnType<typeof readCurrentClientAuthorityInputs>,
-  context?: ProductPolicyInput['context']
-) {
-  const userKernel = evaluatePolicyKernel({ ...input, ...(context ? { context } : {}) });
-  if (!clientAuthority) return userKernel;
-  return evaluatePolicyKernel({
-    ...clientAuthority,
-    userKernel,
-    issuerChain:
-      clientAuthority.issuerChain?.map(({ input: issuerInput, ...issuer }) => ({
-        ...issuer,
-        kernel: evaluatePolicyKernel({ ...issuerInput, ...(context ? { context } : {}) }),
-      })) ?? null,
-  });
-}
-
-/** Reads actual client and issuer facts before the evaluator-only refusal boundary. */
-function readCurrentClientAuthorityInputs(
-  owner: AuthorityDataRoot,
-  actor: Actor,
-  target: Parameters<typeof evaluateProductAuthorization>[2],
-  operation: string,
-  mutating: boolean,
-  now: Date
-) {
-  const authority = requireAuthoritySnapshot(owner);
-  const token =
-    actor.kind === 'token' && actor.tokenId
-      ? readTokenFromAuthority(authority, actor.tokenId)
-      : null;
-  if (!token?.principalRef || token.principalRef.delegation) return null;
-  const lineage = readTokenLineageFromAuthority(authority, token, now);
-  const issuerChain = lineage?.terminalUserId
-    ? [
-        ...lineage.issuers.map((issuer) => ({
-          principal: accessTokenActor(issuer),
-          active:
-            isUserActiveFromAuthority(authority, issuer.ownerUserId) &&
-            evaluateOpenKitAccessTokenUsability(issuer, now).usable,
-          input: readProductAuthorizationInput(
-            owner,
-            {
-              kind: 'token',
-              userId: issuer.ownerUserId,
-              tokenId: issuer.tokenId,
-              tokenScope: issuer.scope,
-              tokenWorkspaceIds: issuer.workspaceIds,
-            },
-            target,
-            operation,
-            mutating,
-            now
-          ),
-        })),
-        (() => {
-          const issuerUserId = lineage.terminalUserId!;
-          const current = readProductAuthorizationInput(
-            owner,
-            { kind: 'session', userId: issuerUserId },
-            target,
-            operation,
-            mutating,
-            now
-          );
-          return {
-            principal: { kind: 'user' as const, id: issuerUserId },
-            active: isUserActiveFromAuthority(authority, issuerUserId),
-            input: {
-              ...current,
-              facts: {
-                ...current.facts,
-                administrator: currentServerPolicyAuthorEligibility(
-                  authority,
-                  issuerUserId,
-                  now.getTime()
-                ),
-                credential: {
-                  kind: 'retained-author' as const,
-                  current: isUserActiveFromAuthority(authority, issuerUserId),
-                  workspaceBound: true,
-                  readOnly: false,
-                },
-              },
-            },
-          };
-        })(),
-      ]
-    : null;
-  const current = readProductAuthorizationInput(owner, actor, target, operation, mutating, now);
-  return {
-    binding: {
-      principal: {
-        kind: 'integration' as const,
-        id: token.principalRef.id,
-        responsibleUserId: token.ownerUserId,
-      },
-      principalOwnerUserId: token.ownerUserId,
-      token,
-    },
-    operation,
-    target: current.target,
-    native: { workspaceScoped: target.kind === 'workspace', mutating },
-    issuerChain,
-  };
-}
-
-/** Keeps current authority-read failures outside the caller's evaluator-only refusal boundary. */
-function readProductAuthorizationInput(
-  owner: AuthorityDataRoot,
-  actor: Actor,
-  target:
-    | { readonly kind: 'user'; readonly userId?: string }
-    | { readonly kind: 'invitation'; readonly invitationId: string }
-    | { readonly kind: 'server'; readonly family?: string | undefined }
-    | {
-        readonly kind: 'workspace';
-        readonly workspaceId: string;
-        readonly deletionAccess?: true;
-      },
-  operation: string,
-  mutating = false,
-  now = new Date()
-): ProductPolicyInput {
-  const authority = requireAuthoritySnapshot(owner);
-  const administrator = isCurrentDeploymentAdministrator(owner, actor, now);
-  const currentTarget: ProductAccessTarget =
-    target.kind === 'workspace'
-      ? {
-          kind: 'workspace',
-          workspaceId: target.workspaceId,
-          active: isActiveRegisteredWorkspace(authority, target.workspaceId),
-          membership: resolveMembershipRelationFromAuthority(
-            owner,
-            authority,
-            target.workspaceId,
-            actor.userId
-          ),
-          ...(target.deletionAccess
-            ? {
-                deletionAccess: (() => {
-                  const row = workspaceRegistryRowFromAuthority(authority, target.workspaceId);
-                  const pending = row?.status === 'deleting' && row.lifecycleState === 'archived';
-                  const terminal = row?.lifecycleState === 'deleted';
-                  const drainingDelete =
-                    row?.status === 'deleting' &&
-                    row.lifecycleState === 'archiving' &&
-                    row.deleteAfter === 1;
-                  return {
-                    eligible:
-                      !!row &&
-                      (pending || terminal || drainingDelete) &&
-                      isUserActiveFromAuthority(authority, row.ownerUserId),
-                    owner: row?.ownerUserId === actor.userId,
-                    pending,
-                  };
-                })(),
-              }
-            : {}),
-        }
-      : target.kind === 'user'
-        ? {
-            kind: 'user',
-            ...(target.userId !== undefined ? { userId: target.userId } : {}),
-            active: isUserActiveFromAuthority(authority, target.userId ?? actor.userId),
-            ...(target.userId === undefined && actor.selfMemoryAccess
-              ? { memory: actor.selfMemoryAccess }
-              : {}),
-          }
-        : target.kind === 'invitation'
-          ? {
-              ...target,
-              inviteeUserId:
-                getWorkspaceInvitationFromAuthority(owner, target.invitationId, now)
-                  ?.inviteeUserId ?? null,
-            }
-          : target;
-  return {
-    facts: {
-      userId: actor.userId,
-      activeUser: isUserActiveFromAuthority(authority, actor.userId),
-      administrator,
-      credential: {
-        kind: actor.kind,
-        current: isUsablePresentedCredential(owner, actor, now),
-        ...credentialLimits(actor, target.kind === 'workspace' ? target.workspaceId : undefined),
-      },
-    },
-    target: currentTarget,
-    operation,
-    mutating,
-  };
 }
 
 /** Requires the current administrator Kernel association; callers retain their dependency-error mapping. */
@@ -944,32 +669,25 @@ export function isCanonicalUserOperationAuthorized(
   operation: string = 'api.call',
   mutating = false
 ): boolean {
-  const input = readProductAuthorizationInput(
-    owner,
+  const reader = snapshotAuthorityReader(owner);
+  const now = new Date();
+  const input = readProductAuthInput(reader, actor, { kind: 'user' }, operation, mutating, now);
+  const client = readClientAuthorityInputs(
+    reader,
     actor,
     { kind: 'user' },
     operation,
     mutating,
-    new Date()
-  );
-  const authority = readCurrentClientAuthorityInputs(
-    owner,
-    actor,
-    { kind: 'user' },
-    operation,
-    mutating,
-    new Date()
+    now
   );
   try {
-    return evaluateCurrentAuthority(input, authority).effect === 'allow';
+    return evaluateWithClientAuthority(input, client).effect === 'allow';
   } catch {
     return false;
   }
 }
 
-/**
- * Authorizes one Workspace against current membership, credential, and policy facts.
- */
+/** Authorizes one Workspace against current membership, credential, and policy facts. */
 export function authorizeWorkspace(
   owner: AuthorityDataRoot,
   actor: Actor,
@@ -981,30 +699,31 @@ export function authorizeWorkspace(
     };
   }
 ): AuthorizedWorkspace | null {
-  const input = readProductAuthorizationInput(
-    owner,
+  const reader = snapshotAuthorityReader(owner);
+  const now = new Date();
+  const target = { kind: 'workspace' as const, workspaceId };
+  const input = readProductAuthInput(
+    reader,
     actor,
-    { kind: 'workspace', workspaceId },
+    target,
     access.policyOperation,
     access.mutating,
-    new Date()
+    now
   );
-  const authority = readCurrentClientAuthorityInputs(
-    owner,
+  const client = readClientAuthorityInputs(
+    reader,
     actor,
-    { kind: 'workspace', workspaceId },
+    target,
     access.policyOperation,
     access.mutating,
-    new Date()
+    now
   );
   try {
-    const decision = evaluateCurrentAuthority(input, authority);
-    if (decision.effect === 'allow') {
+    if (evaluateWithClientAuthority(input, client).effect === 'allow')
       return {
         workspaceId,
         isOwner: input.target.kind === 'workspace' && input.target.membership === 'owner',
       };
-    }
   } catch {
     return null;
   }
@@ -1022,40 +741,13 @@ export function authorizeWorkspace(
   return null;
 }
 
-/**
- * Rechecks current presented Token and AuthSession usability strictly from the loaded authority snapshot.
- */
+/** Rechecks current presented Token and AuthSession usability strictly from the loaded authority snapshot. */
 export function isUsablePresentedCredential(
   owner: AuthorityDataRoot,
   actor: Actor,
   now = new Date()
 ): boolean {
-  const authority = requireAuthoritySnapshot(owner);
-  if (actor.kind === 'session' && actor.sessionId) {
-    const session = readPresentedAuthSession(authority, actor.sessionId);
-    return (
-      session?.userId === actor.userId &&
-      session.expiresAt > now.getTime() &&
-      isUserActiveFromAuthority(authority, actor.userId)
-    );
-  }
-  if (actor.kind !== 'token') {
-    return true;
-  }
-  if (!actor.tokenId || !actor.tokenScope) {
-    return false;
-  }
-  if (!isUserActiveFromAuthority(authority, actor.userId)) {
-    return false;
-  }
-  const token = readTokenFromAuthority(authority, actor.tokenId);
-  return (
-    token?.ownerUserId === actor.userId &&
-    token.scope === actor.tokenScope &&
-    (actor.tokenWorkspaceIds ?? []).every((id) => token.workspaceIds.includes(id)) &&
-    evaluateOpenKitAccessTokenUsability(token, now).usable &&
-    readTokenLineageFromAuthority(authority, token, now) !== null
-  );
+  return isCredentialUsable(snapshotAuthorityReader(owner), actor, now);
 }
 
 /** Returns the uniform non-enumerating Workspace access failure. */
@@ -1076,39 +768,8 @@ export function requireCurrentDeploymentAdmin(
   actor: Actor | undefined,
   now = new Date()
 ): CurrentDeploymentAdminAuthority {
-  if (!actor) {
-    throw new DeploymentAdminRequiredError();
-  }
-  const authority = requireAuthoritySnapshot(owner);
-  if (!isUserActiveFromAuthority(authority, actor.userId)) {
-    throw new DeploymentAdminRequiredError();
-  }
-  if (actor.kind === 'local') {
-    return { tokenId: null, userId: actor.userId };
-  }
-  if (actor.kind === 'session') {
-    if (!actor.adminTokenId) {
-      throw new DeploymentAdminRequiredError();
-    }
-    const tokenId = resolveSessionAdminTokenFromAuthority(authority, actor.userId, now);
-    if (tokenId) {
-      return { tokenId, userId: actor.userId };
-    }
-    throw new DeploymentAdminRequiredError();
-  }
-  if (!actor.tokenId || actor.tokenScope !== 'server-admin') {
-    throw new DeploymentAdminRequiredError();
-  }
-  const token = readTokenFromAuthority(authority, actor.tokenId);
-  if (
-    token?.ownerUserId === actor.userId &&
-    token.scope === 'server-admin' &&
-    evaluateOpenKitAccessTokenUsability(token, now).usable &&
-    readTokenLineageFromAuthority(authority, token, now) !== null
-  ) {
-    return { tokenId: token.tokenId, userId: actor.userId };
-  }
-  throw new DeploymentAdminRequiredError();
+  if (!actor) throw new DeploymentAdminRequiredError();
+  return requireDeploymentAdmin(snapshotAuthorityReader(owner), actor, now);
 }
 
 /** Checks the existing current-administrator owner without treating unpresented Tokens as authority. */
@@ -1117,13 +778,7 @@ export function isCurrentDeploymentAdministrator(
   actor: Actor,
   now = new Date()
 ): boolean {
-  try {
-    requireCurrentDeploymentAdmin(owner, actor, now);
-    return true;
-  } catch (error) {
-    if (error instanceof DeploymentAdminRequiredError) return false;
-    throw error;
-  }
+  return isDeploymentAdministrator(snapshotAuthorityReader(owner), actor, now);
 }
 
 /** Returns the unauthenticated failure when a denied presented credential no longer selects a principal. */
@@ -1132,8 +787,7 @@ export function unusablePresentedCredentialError(
   actor: Actor
 ): OperationError | null {
   if (!owner || actor.kind !== 'session' || !actor.sessionId) return null;
-  const authority = requireAuthoritySnapshot(owner);
-  const session = readPresentedAuthSession(authority, actor.sessionId);
+  const session = readPresentedAuthSession(requireAuthoritySnapshot(owner), actor.sessionId);
   if (session?.userId === actor.userId && session.expiresAt > Date.now()) return null;
   return new OperationError('core.auth.unauthenticated', 'Authentication required.', 401);
 }
@@ -1154,12 +808,9 @@ export function classifyUnusableCredentialDenial(
 
 /** The person who acts, and everybody who issued the presented credential or one that it came from. */
 export function peopleBehind(owner: AuthorityDataRoot, actor: Actor): string[] {
-  const authority = requireAuthoritySnapshot(owner);
-  const token =
-    actor.kind === 'token' && actor.tokenId
-      ? readTokenFromAuthority(authority, actor.tokenId)
-      : null;
-  const lineage = token && readTokenLineageFromAuthority(authority, token, new Date());
+  const reader = snapshotAuthorityReader(owner);
+  const token = actor.kind === 'token' && actor.tokenId ? reader.readToken(actor.tokenId) : null;
+  const lineage = token && readTokenLineage(reader, token, new Date());
   return [
     ...new Set([
       actor.userId,
@@ -1180,10 +831,9 @@ export function authorizedWorkspaceSet(
     authority.mode !== 'all' ||
     !authority.workspacesComplete ||
     authority.activeWorkspaceIds === undefined
-  ) {
+  )
     throw authoritySnapshotUnavailable();
-  }
-  const administrator = isCurrentDeploymentAdministrator(owner, actor);
+  const administrator = isDeploymentAdministrator(snapshotAuthorityReader(owner, authority), actor);
   const candidates = administrator
     ? authority.activeWorkspaceIds
     : authority.activeWorkspaceIds.filter(
@@ -1213,39 +863,14 @@ export function isCanonicalUserActive(owner: AuthorityDataRoot, userId: string):
   return isUserActiveFromAuthority(requireAuthoritySnapshot(owner), userId);
 }
 
-function permitsCredential(
-  principal: string,
-  operation: ProductOperation,
-  ceilings: readonly (readonly [string, boolean])[]
-) {
-  try {
-    return evaluatePolicyKernel({ principal, operation, ceilings }).effect === 'allow';
-  } catch {
-    return false;
-  }
-}
-
-/** An unclassified entry still requires its ordinary resource decision. */
-export function permitsEntry(facts: EntryFacts) {
-  const ceilings = entryClasses(facts);
-  return !ceilings.length || permitsCredential(facts.principal, facts.policyOperation, ceilings);
-}
-
 /** No tool list, negotiation or operation dispatch precedes this decision. */
 export function permitsRemoteMcp(scope: OpenKitAccessTokenScope | undefined) {
-  return permitsCredential('presented-credential', 'api.call', [
+  return permitsCredentialCeilings('presented-credential', 'api.call', [
     ['remote', !!scope && credentialPresets[scope]?.remote === true],
   ]);
 }
 
 /** Only disclose attribution for the caller whose current credential the writer is settling. */
 export function currentAccessTokenActor(owner: AuthorityDataRoot, actor: Actor) {
-  const authority = requireAuthoritySnapshot(owner);
-  const token =
-    actor.kind === 'token' && actor.tokenId
-      ? readTokenFromAuthority(authority, actor.tokenId)
-      : null;
-  if (!token || token.ownerUserId !== actor.userId)
-    throw new Error('Access-token attribution requires the current owner.');
-  return accessTokenActor(token);
+  return readAccessTokenActor(snapshotAuthorityReader(owner), actor);
 }

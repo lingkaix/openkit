@@ -1,4 +1,3 @@
-import type { ProductOperation } from '@openkit/config-schema';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import {
@@ -9,7 +8,6 @@ import {
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { evaluatePolicyKernel, type ProductPolicyInput } from '../policy/workspace-access.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import {
   type ControlAccessTokenIssuerRef,
@@ -28,8 +26,6 @@ import type {
   ControlAccessTokenLifecycleResult,
 } from './access-token-lifecycle-codecs.js';
 import {
-  accessTokenActor,
-  type CurrentDeploymentAdminAuthority,
   DeploymentAdminRequiredError,
   type InsertOpenKitAccessTokenRecordInput,
   type OpenKitAccessTokenRecord,
@@ -38,9 +34,19 @@ import {
   type VerifiedOpenKitAccessTokenRecord,
 } from './access-token-store.js';
 import { auditAuthenticationFromActor } from './audit-attribution.js';
+import {
+  type AuthorityFactReader,
+  evaluateWithClientAuthority,
+  isDeploymentAdministrator,
+  permitsEntry,
+  readAccessTokenActor,
+  readClientAuthorityInputs,
+  readProductAuthInput,
+  readTokenLineage,
+  resolveSessionAdminToken,
+} from './authority-evaluator.js';
 import { isCanonicalUserActiveInTx } from './canonical-user-records.js';
 import type { Actor } from './identity.js';
-import { credentialLimits, entryClasses } from './operation-access.js';
 
 const DEFAULT_SERVER_ADMIN_TOKEN_SETTING_KEY_PREFIX = 'auth.default_server_admin_token.';
 const DefaultServerAdminTokenV1Schema = z.object({ tokenId: z.string().min(1) }).strip();
@@ -196,61 +202,30 @@ export function readDefaultServerAdminTokenIdInTx(
   });
 }
 
-/** Walks current native token lineage inside an off-Main storage transaction. */
-export function readCurrentOpenKitAccessTokenLineageInTx(
-  tx: StorageReadTx,
-  token: OpenKitAccessTokenRecord,
-  now = new Date()
-): { issuers: OpenKitAccessTokenRecord[]; terminalUserId: string | null } | null {
-  if (token.runSubject || (token.scope === 'user' && !token.principalRef)) return null;
-  if (token.principalRef?.delegation) {
-    if (token.scope !== 'server-admin' || token.principalRef.id !== token.tokenId) return null;
-  } else if (token.principalRef) {
-    const root = getOpenKitAccessTokenRecordInTx(tx, token.principalRef.id);
-    if (
-      token.scope === 'server-admin' ||
-      !root ||
-      root.principalRef?.id !== token.principalRef.id ||
-      root.ownerUserId !== token.ownerUserId
-    ) {
-      return null;
-    }
-  }
-  const issuers: OpenKitAccessTokenRecord[] = [];
-  const visited = new Set<string>();
-  let current = token;
-  let delegatedOwner: string | null = null;
-  for (let depth = 0; depth < 64; depth++) {
-    if (
-      visited.has(current.tokenId) ||
-      !isCanonicalUserActiveInTx(tx, current.ownerUserId) ||
-      !evaluateOpenKitAccessTokenUsability(current, now).usable
-    ) {
-      return null;
-    }
-    visited.add(current.tokenId);
-    if (current.principalRef?.delegation === 'operations') {
-      if (current.scope !== 'server-admin' || current.principalRef.id !== current.tokenId) {
-        return null;
-      }
-      delegatedOwner = current.ownerUserId;
-    }
-    const issuer = current.issuerRef;
-    if (!issuer) {
-      if (delegatedOwner) return { issuers, terminalUserId: delegatedOwner };
-      return token.principalRef ? null : { issuers, terminalUserId: null };
-    }
-    if (issuer.kind === 'user') {
-      return isCanonicalUserActiveInTx(tx, issuer.id)
-        ? { issuers, terminalUserId: issuer.id }
-        : null;
-    }
-    const next = getOpenKitAccessTokenRecordInTx(tx, issuer.id);
-    if (!next) return null;
-    issuers.push(next);
-    current = next;
-  }
-  return null;
+/** Storage-transaction adapter for `AuthorityFactReader`; reads strictly inside `tx`. */
+function txAuthorityReader(tx: StorageReadTx): AuthorityFactReader {
+  const readToken = (tokenId: string) => getOpenKitAccessTokenRecordInTx(tx, tokenId);
+  return {
+    isUserActive: (userId) => isCanonicalUserActiveInTx(tx, userId),
+    readUserKind: (userId) =>
+      tx.get<{ kind: string }>('SELECT kind FROM users WHERE id = ?', userId)?.kind ?? null,
+    readOwnedServerAdminTokens: (userId) => {
+      if (!isCanonicalUserActiveInTx(tx, userId))
+        return { active: false, tokens: [], defaultTokenId: null };
+      return {
+        active: true,
+        tokens: listOwnedServerAdminTokenRecordsInTx(tx, userId),
+        defaultTokenId: readDefaultServerAdminTokenIdInTx(tx, userId),
+      };
+    },
+    readToken,
+    readLineageToken: readToken,
+    readSession: (sessionId) =>
+      tx.get<{ userId: string; expiresAt: number }>(
+        'SELECT user_id AS userId, expires_at AS expiresAt FROM session WHERE id = ?',
+        sessionId
+      ),
+  };
 }
 
 /** Resolves the non-secret server-admin token id granting session derived admin authority in tx. */
@@ -259,109 +234,21 @@ export function resolveSessionDeploymentAdminTokenIdInTx(
   ownerUserId: string,
   now = new Date()
 ): string | null {
-  if (!isCanonicalUserActiveInTx(tx, ownerUserId)) return null;
-  const usable = listOwnedServerAdminTokenRecordsInTx(tx, ownerUserId).filter(
-    (token) =>
-      evaluateOpenKitAccessTokenUsability(token, now).usable &&
-      readCurrentOpenKitAccessTokenLineageInTx(tx, token, now) !== null
-  );
-  if (usable.length === 0) return null;
-  const stored = readDefaultServerAdminTokenIdInTx(tx, ownerUserId);
-  if (stored && usable.some((token) => token.tokenId === stored)) {
-    return stored;
-  }
-  return usable[0]?.tokenId ?? null;
+  return resolveSessionAdminToken(txAuthorityReader(tx), ownerUserId, now);
 }
 
-/** Rechecks current deployment-administrator authority inside an off-Main storage transaction. */
-export function requireCurrentDeploymentAdminInTx(
-  tx: StorageReadTx,
-  actor: Actor | undefined,
-  now = new Date()
-): CurrentDeploymentAdminAuthority {
-  if (!actor || !isCanonicalUserActiveInTx(tx, actor.userId)) {
-    throw new DeploymentAdminRequiredError();
-  }
-  if (actor.kind === 'local') {
-    return { tokenId: null, userId: actor.userId };
-  }
-  if (actor.kind === 'session') {
-    const tokenId = actor.adminTokenId
-      ? resolveSessionDeploymentAdminTokenIdInTx(tx, actor.userId, now)
-      : null;
-    if (tokenId) {
-      return { tokenId, userId: actor.userId };
-    }
-    throw new DeploymentAdminRequiredError();
-  }
-  const token = actor.tokenId ? getOpenKitAccessTokenRecordInTx(tx, actor.tokenId) : null;
-  if (
-    token?.ownerUserId === actor.userId &&
-    token.scope === 'server-admin' &&
-    actor.tokenScope === 'server-admin' &&
-    evaluateOpenKitAccessTokenUsability(token, now).usable &&
-    readCurrentOpenKitAccessTokenLineageInTx(tx, token, now) !== null
-  ) {
-    return { tokenId: token.tokenId, userId: actor.userId };
-  }
-  throw new DeploymentAdminRequiredError();
-}
-
-/** Boolean wrapper over `requireCurrentDeploymentAdminInTx`. */
+/** Checks current deployment-administrator authority inside an off-Main storage transaction. */
 export function isCurrentDeploymentAdministratorInTx(
   tx: StorageReadTx,
   actor: Actor,
   now = new Date()
 ): boolean {
-  try {
-    requireCurrentDeploymentAdminInTx(tx, actor, now);
-    return true;
-  } catch (error) {
-    if (error instanceof DeploymentAdminRequiredError) return false;
-    throw error;
-  }
-}
-
-/** Rechecks current presented session or bearer token usability inside a storage transaction. */
-export function isUsablePresentedCredentialInTx(
-  tx: StorageReadTx,
-  actor: Actor,
-  now = new Date()
-): boolean {
-  if (actor.kind === 'session' && actor.sessionId) {
-    const row = tx.get<{ userId: string; expiresAt: number }>(
-      'SELECT user_id AS userId, expires_at AS expiresAt FROM session WHERE id = ?',
-      actor.sessionId
-    );
-    return (
-      row?.userId === actor.userId &&
-      row.expiresAt > now.getTime() &&
-      isCanonicalUserActiveInTx(tx, actor.userId)
-    );
-  }
-  if (actor.kind !== 'token') return true;
-  if (!actor.tokenId || !actor.tokenScope) return false;
-  if (!isCanonicalUserActiveInTx(tx, actor.userId)) return false;
-  const token = getOpenKitAccessTokenRecordInTx(tx, actor.tokenId);
-  return (
-    token?.ownerUserId === actor.userId &&
-    token.scope === actor.tokenScope &&
-    (actor.tokenWorkspaceIds ?? []).every((id) => token.workspaceIds.includes(id)) &&
-    evaluateOpenKitAccessTokenUsability(token, now).usable &&
-    readCurrentOpenKitAccessTokenLineageInTx(tx, token, now) !== null
-  );
+  return isDeploymentAdministrator(txAuthorityReader(tx), actor, now);
 }
 
 /** Resolves current access-token actor attribution inside an off-Main storage transaction. */
 export function currentAccessTokenActorInTx(tx: StorageReadTx, actor: Actor) {
-  const token =
-    actor.kind === 'token' && actor.tokenId
-      ? getOpenKitAccessTokenRecordInTx(tx, actor.tokenId)
-      : null;
-  if (!token || token.ownerUserId !== actor.userId) {
-    throw new Error('Access-token attribution requires the current owner.');
-  }
-  return accessTokenActor(token);
+  return readAccessTokenActor(txAuthorityReader(tx), actor);
 }
 
 /** Inserts and reads back one hash-only access-token record inside an off-Main write transaction. */
@@ -539,7 +426,7 @@ export function setDefaultServerAdminTokenIdInTx(
     token.ownerUserId !== ownerUserId ||
     token.scope !== 'server-admin' ||
     !evaluateOpenKitAccessTokenUsability(token, now).usable ||
-    !readCurrentOpenKitAccessTokenLineageInTx(tx, token, now)
+    !readTokenLineage(txAuthorityReader(tx), token, now)
   ) {
     return false;
   }
@@ -624,7 +511,7 @@ export function verifyAndRecordOpenKitAccessTokenUseInTx(
       revokeOpenKitAccessTokenRecordInTx(tx, record.tokenId, now);
       return null;
     }
-    if (!readCurrentOpenKitAccessTokenLineageInTx(tx, record, now)) return null;
+    if (!readTokenLineage(txAuthorityReader(tx), record, now)) return null;
     tx.run(
       `UPDATE openkit_access_tokens
        SET last_used_at = ?, last_used_channel = ?, last_used_source = ?
@@ -665,8 +552,7 @@ export function eligibleDelegationTargetInTx(
     !target.runSubject &&
     (!target.principalRef || target.principalRef.delegation === 'operations') &&
     (!enabled ||
-      (target.status === 'active' &&
-        Boolean(readCurrentOpenKitAccessTokenLineageInTx(tx, target, now))))
+      (target.status === 'active' && Boolean(readTokenLineage(txAuthorityReader(tx), target, now))))
   );
 }
 
@@ -707,7 +593,7 @@ export function permitsNativeEntryInTx(
     actor.kind === 'token' && actor.tokenId
       ? getOpenKitAccessTokenRecordInTx(tx, actor.tokenId)
       : null;
-  const ceilings = entryClasses({
+  return permitsEntry({
     operationId: operation,
     policyOperation: metadata.policyOperation,
     input,
@@ -718,70 +604,6 @@ export function permitsNativeEntryInTx(
       source?.principalRef?.delegation === 'operations' && source.ownerUserId === actor.userId,
     ...(ceremony ? { ceremony } : {}),
   });
-  if (ceilings.length === 0) return true;
-  try {
-    return (
-      evaluatePolicyKernel({
-        principal: actor.tokenId ?? actor.userId,
-        operation: metadata.policyOperation as ProductOperation,
-        ceilings,
-      }).effect === 'allow'
-    );
-  } catch {
-    return false;
-  }
-}
-
-function currentServerAuthorEligibilityInTx(
-  tx: StorageReadTx,
-  humanId: string,
-  now: Date
-): boolean {
-  const row = tx.get<{ kind: string }>('SELECT kind FROM users WHERE id = ?', humanId);
-  if (!row || !['local', 'human'].includes(row.kind)) return false;
-  return (
-    isCanonicalUserActiveInTx(tx, humanId) &&
-    (row.kind === 'local' || resolveSessionDeploymentAdminTokenIdInTx(tx, humanId, now) !== null)
-  );
-}
-
-function buildCoreAuthInputInTx(
-  tx: StorageReadTx,
-  actor: Actor,
-  target:
-    | { readonly kind: 'user'; readonly userId?: string }
-    | { readonly kind: 'server'; readonly family?: string | undefined },
-  operation: string,
-  mutating: boolean,
-  now: Date
-): ProductPolicyInput {
-  const administrator = isCurrentDeploymentAdministratorInTx(tx, actor, now);
-  const currentTarget =
-    target.kind === 'user'
-      ? {
-          kind: 'user' as const,
-          ...(target.userId !== undefined ? { userId: target.userId } : {}),
-          active: isCanonicalUserActiveInTx(tx, target.userId ?? actor.userId),
-          ...(target.userId === undefined && actor.selfMemoryAccess
-            ? { memory: actor.selfMemoryAccess }
-            : {}),
-        }
-      : target;
-  return {
-    facts: {
-      userId: actor.userId,
-      activeUser: isCanonicalUserActiveInTx(tx, actor.userId),
-      administrator,
-      credential: {
-        kind: actor.kind,
-        current: isUsablePresentedCredentialInTx(tx, actor, now),
-        ...credentialLimits(actor),
-      },
-    },
-    target: currentTarget,
-    operation,
-    mutating,
-  };
 }
 
 /** Evaluates current server- or user-scoped Policy Kernel authorization inside an off-Main Core tx. */
@@ -795,93 +617,12 @@ export function evaluateCoreAuthorizationInTx(
   mutating = false,
   now = new Date()
 ): PolicyDecision {
-  const input = buildCoreAuthInputInTx(tx, actor, target, operation, mutating, now);
-  const token =
-    actor.kind === 'token' && actor.tokenId
-      ? getOpenKitAccessTokenRecordInTx(tx, actor.tokenId)
-      : null;
-
-  const userKernel = evaluatePolicyKernel(input);
-  let decision: PolicyDecision = userKernel;
-
-  if (token?.principalRef && !token.principalRef.delegation) {
-    const lineage = readCurrentOpenKitAccessTokenLineageInTx(tx, token, now);
-    const issuerChain = lineage?.terminalUserId
-      ? [
-          ...lineage.issuers.map((issuer) => ({
-            principal: accessTokenActor(issuer),
-            active:
-              isCanonicalUserActiveInTx(tx, issuer.ownerUserId) &&
-              evaluateOpenKitAccessTokenUsability(issuer, now).usable,
-            kernel: evaluatePolicyKernel(
-              buildCoreAuthInputInTx(
-                tx,
-                {
-                  kind: 'token',
-                  userId: issuer.ownerUserId,
-                  tokenId: issuer.tokenId,
-                  tokenScope: issuer.scope,
-                  tokenWorkspaceIds: issuer.workspaceIds,
-                },
-                target,
-                operation,
-                mutating,
-                now
-              )
-            ),
-          })),
-          (() => {
-            const issuerUserId = lineage.terminalUserId!;
-            const current = buildCoreAuthInputInTx(
-              tx,
-              { kind: 'session', userId: issuerUserId },
-              target,
-              operation,
-              mutating,
-              now
-            );
-            return {
-              principal: { kind: 'user' as const, id: issuerUserId },
-              active: isCanonicalUserActiveInTx(tx, issuerUserId),
-              kernel: evaluatePolicyKernel({
-                ...current,
-                facts: {
-                  ...current.facts,
-                  administrator: currentServerAuthorEligibilityInTx(tx, issuerUserId, now),
-                  credential: {
-                    kind: 'retained-author' as const,
-                    current: isCanonicalUserActiveInTx(tx, issuerUserId),
-                    workspaceBound: true,
-                    readOnly: false,
-                  },
-                },
-              }),
-            };
-          })(),
-        ]
-      : null;
-
-    decision = evaluatePolicyKernel({
-      binding: {
-        principal: {
-          kind: 'integration',
-          id: token.principalRef.id,
-          responsibleUserId: token.ownerUserId,
-        },
-        principalOwnerUserId: token.ownerUserId,
-        token,
-      },
-      operation,
-      target: input.target,
-      native: { workspaceScoped: false, mutating },
-      userKernel,
-      issuerChain,
-    });
-  }
-
-  if (target.kind === 'server' && decision.effect !== 'allow' && !input.facts.administrator) {
+  const reader = txAuthorityReader(tx);
+  const input = readProductAuthInput(reader, actor, target, operation, mutating, now);
+  const client = readClientAuthorityInputs(reader, actor, target, operation, mutating, now);
+  const decision = evaluateWithClientAuthority(input, client);
+  if (target.kind === 'server' && decision.effect !== 'allow' && !input.facts.administrator)
     throw new DeploymentAdminRequiredError();
-  }
   return decision;
 }
 

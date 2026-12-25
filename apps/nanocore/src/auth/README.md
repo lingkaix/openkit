@@ -15,7 +15,7 @@ This directory finds out who calls, and whether that caller may do what they ask
 
 ## What a Token may do
 
-`credentialPresets` in `operation-access.ts` is the list of Token scopes:
+`credentialPresets` in `../policy/default-policy.ts` is the list of Token scopes:
 
 | Scope | Workspaces | Writes | Outside agents (`/mcp`) |
 | --- | --- | --- | --- |
@@ -28,7 +28,8 @@ A Token never does more than its person may do now, and every issuer before it m
 
 ## What a caller may do
 
-- `operation-access.ts` says for each operation what kind of caller it takes.
+- `../policy/default-policy.ts` holds the shipped credential presets, baselines, and entry ceilings for operations.
+- `authority-evaluator.ts` holds the single lineage, administrator, credential, and Policy Kernel evaluator shared by `operation-authorizer.ts` (Main snapshot) and `identity-tx.ts` (off-Main SQLite transactions).
 - `operation-authorizer.ts` decides for each request with the current facts: Token, membership, Policy, and the audience of the Thread. The rules are in `../policy/`.
 - An administrator can work in an active Workspace without a membership. The answer still shows the real membership.
 - A caller who may not see a Workspace or a Thread gets the same answer as for one that does not exist.

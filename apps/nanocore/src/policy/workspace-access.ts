@@ -25,12 +25,20 @@ import {
   UserIdSchema,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import { OPERATION_METADATA, type OperationTarget } from '@openkit/protocol/operations';
+import { OPERATION_METADATA } from '@openkit/protocol/operations';
 import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { ThreadPolicyActor } from '../auth/identity.js';
-import { credentialPresets } from '../auth/operation-access.js';
+import {
+  credentialPresets,
+  IDENTITY_OPERATIONS,
+  SERVER_FAMILY_OPERATIONS,
+  userTokenBaselineOperations,
+  WORKSPACE_MEMBER_OPERATIONS,
+} from './default-policy.js';
+
+export { WORKSPACE_MEMBER_OPERATIONS };
 
 /** Existing Goal-domain delegation statement shape consumed by Goal/Task access compilation. */
 export type GoalDomainStatement = z.infer<typeof PolicyDelegationV1Schema>;
@@ -207,49 +215,6 @@ export function evaluateGoalTaskAccess(input: GoalTaskAccessInput): GoalTaskAcce
     }),
   };
 }
-
-/** Ordinary membership never supplies Server, delegated-maintenance or Workspace export authority. */
-export const WORKSPACE_MEMBER_OPERATIONS = [
-  'action.discover',
-  'action.execute',
-  'action.read',
-  'approval.respond',
-  'artifact.read',
-  'artifact.write',
-  'audit.read',
-  'knowledge.propose',
-  'knowledge.read',
-  'knowledge.write',
-  'llm.gateway.use',
-  'membership.manage',
-  'network.egress',
-  'review.apply',
-  'runtime.launch',
-  'thread.read',
-  'tool.grant',
-  'tool.use',
-  'turn.run',
-  'vault.admin',
-  'vault.use',
-  'workspace.configure',
-  'workspace.leave',
-  'workspace.lifecycle',
-  'workspace.read',
-  'workspace.write',
-] satisfies readonly ProductOperation[];
-
-/** Finite delegated maintenance retains its separate assignment and effect owner. */
-const IDENTITY_OPERATIONS = (
-  Object.keys(PRODUCT_OPERATION_ACCESS_RIGHTS) as ProductOperation[]
-).filter((operation) => operation !== 'administration.configuration.apply');
-const SERVER_FAMILY_OPERATIONS = {
-  administration: IDENTITY_OPERATIONS,
-  mcp: ['api.call'],
-  knowledge: ['knowledge.read', 'knowledge.write', 'review.apply', 'thread.read', 'turn.run'],
-} satisfies Record<
-  NonNullable<Extract<OperationTarget, { kind: 'server' }>['family']>,
-  readonly ProductOperation[]
->;
 
 /** Exact primary target; an explicit User id selects administrative inspection, while self omits it. */
 export type ProductAccessTarget =
@@ -1065,11 +1030,7 @@ export function compilePolicyGraph(
           bind(
             member,
             facts.credential.scope === 'user'
-              ? current.memory === 'create'
-                ? ['knowledge.read', 'knowledge.write']
-                : current.memory === 'read'
-                  ? ['knowledge.read']
-                  : ['workspace.write', 'invitation.respond']
+              ? userTokenBaselineOperations(current.memory)
               : IDENTITY_OPERATIONS,
             'assoc:user-authenticated'
           );
