@@ -1,0 +1,200 @@
+// openkit-test-platform: posix
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, expect, it, onTestFinished } from 'vitest';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  type Person,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
+import { page } from '../test-support/workspace-content.js';
+import { NOTEBOOK_GIT_OBJECT_FORMAT, NOTEBOOK_GIT_REF_FORMAT } from './notebook.js';
+
+/*
+ * ENG-KNOWLEDGE-GIT-FORMAT-1224 (Cases 17 & 18): every new notebook uses SHA-256 and the
+ * configured ref format, carries schema/scope-schema.yaml in its commit tree, answers with
+ * 64-hex revision IDs, refuses 40-hex revision IDs, and Core fails boot in plain words when
+ * Git is older than 2.45 without creating any notebook in another format.
+ */
+
+const HEX_64 = /^[a-f0-9]{64}$/;
+const OLD_SHA1 = 'a'.repeat(40);
+
+let core: Core;
+let team: Awaited<ReturnType<typeof seedTeam>>;
+const call = (operation: string, input: object, person: Person) =>
+  core.call(operation, input as Readonly<Record<string, unknown>>, person.session);
+
+beforeAll(async () => {
+  team = await seedTeam();
+  core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+});
+afterAll(disposeCores);
+
+function gitConfig(repoPath: string, args: readonly string[]): string {
+  return execFileSync('git', [`--git-dir=${repoPath}`, ...args], { encoding: 'utf8' }).trim();
+}
+
+it('Case 17: new notebooks use SHA-256 with schema in the Git tree, return 64-hex IDs, and refuse 40-hex IDs across Workspace, User, and Server', async () => {
+  // 1. Workspace scope
+  const wsList = ok(
+    await call('knowledge.notebook.list', { workspaceId: team.workspaceId }, team.owner)
+  );
+  expect(wsList.notebookRevision).toMatch(HEX_64);
+  const wsRepo = join(team.dataRoot, 'workspaces', team.workspaceId, 'knowledge', 'notebook.git');
+  expect(gitConfig(wsRepo, ['rev-parse', '--show-object-format'])).toBe(NOTEBOOK_GIT_OBJECT_FORMAT);
+  expect(gitConfig(wsRepo, ['rev-parse', '--show-ref-format'])).toBe(NOTEBOOK_GIT_REF_FORMAT);
+  expect(
+    gitConfig(wsRepo, ['cat-file', '-p', `${wsList.notebookRevision}:schema/scope-schema.yaml`])
+  ).toContain('schema_version:');
+
+  // Refuses 40-hex baseRevision on Workspace edits and history
+  const wsPage = page('Harbour', 'Boats dock at six.', {
+    kind: 'workspace',
+    workspaceId: team.workspaceId,
+  });
+  expect(
+    await call(
+      'knowledge.notebook.create',
+      {
+        workspaceId: team.workspaceId,
+        baseRevision: OLD_SHA1,
+        path: 'harbour.md',
+        summary: 'Add harbour',
+        content: wsPage,
+      },
+      team.owner
+    )
+  ).toMatchObject({ status: 400 });
+  expect(
+    await call(
+      'knowledge.notebook.history',
+      { workspaceId: team.workspaceId, revision: OLD_SHA1 },
+      team.owner
+    )
+  ).toMatchObject({ status: 400 });
+
+  // Refuses editing schema/scope-schema.yaml through notebook edit operations
+  expect(
+    await call(
+      'knowledge.notebook.update',
+      {
+        workspaceId: team.workspaceId,
+        baseRevision: wsList.notebookRevision,
+        changes: [{ path: 'schema/scope-schema.yaml', content: 'schema_version: hacked\n' }],
+        summary: 'Attempt direct schema edit',
+      },
+      team.owner
+    )
+  ).toMatchObject({ status: 400 });
+
+  // 2. User Memory scope
+  const memCreated = ok(
+    await call(
+      'memory.create',
+      {
+        baseRevision: null,
+        pageId: 'tea',
+        summary: 'Add tea',
+        content: page('Tea', 'Jasmine.', { kind: 'user', userId: team.owner.userId }),
+      },
+      team.owner
+    )
+  );
+  expect(memCreated.notebookRevision).toMatch(HEX_64);
+  const memRepo = join(team.dataRoot, 'users', team.owner.userId, 'memory', 'notebook.git');
+  expect(gitConfig(memRepo, ['rev-parse', '--show-object-format'])).toBe(
+    NOTEBOOK_GIT_OBJECT_FORMAT
+  );
+  expect(gitConfig(memRepo, ['rev-parse', '--show-ref-format'])).toBe(NOTEBOOK_GIT_REF_FORMAT);
+  expect(
+    gitConfig(memRepo, [
+      'cat-file',
+      '-p',
+      `${memCreated.notebookRevision}:schema/scope-schema.yaml`,
+    ])
+  ).toContain('schema_version:');
+
+  // Refuses 40-hex baseRevision on User Memory
+  expect(
+    await call(
+      'memory.update',
+      {
+        baseRevision: OLD_SHA1,
+        pageId: 'tea',
+        summary: 'Old sha1 update',
+        content: page('Tea', 'Oolong.', { kind: 'user', userId: team.owner.userId }),
+      },
+      team.owner
+    )
+  ).toMatchObject({ status: 400 });
+
+  // 3. Server Knowledge scope
+  const administered = ok(await call('workspace.list', {}, team.administrator)).items[0].workspace
+    .id;
+  const srvRetrieval = ok(
+    await call(
+      'knowledge.retrieval',
+      {
+        workspaceId: administered,
+        query: 'runbook',
+        sourceScope: 'server',
+      },
+      team.administrator
+    )
+  );
+  expect(srvRetrieval.notebookRevision).toMatch(HEX_64);
+  const srvRepo = join(team.dataRoot, 'server', 'knowledge', 'notebook.git');
+  expect(gitConfig(srvRepo, ['rev-parse', '--show-object-format'])).toBe(
+    NOTEBOOK_GIT_OBJECT_FORMAT
+  );
+  expect(gitConfig(srvRepo, ['rev-parse', '--show-ref-format'])).toBe(NOTEBOOK_GIT_REF_FORMAT);
+  expect(
+    gitConfig(srvRepo, [
+      'cat-file',
+      '-p',
+      `${srvRetrieval.notebookRevision}:schema/scope-schema.yaml`,
+    ])
+  ).toContain('schema_version:');
+
+  // Refuses 40-hex revision on Server Knowledge Proposal decision
+  expect(
+    await call(
+      'knowledge.server.proposal.decide',
+      {
+        proposalId: `kp_${'1'.repeat(64)}`,
+        proposalDigest: `sha256:${'2'.repeat(64)}`,
+        baseRevision: OLD_SHA1,
+        candidateRevision: 'b'.repeat(64),
+        decision: 'rejected',
+      },
+      team.administrator
+    )
+  ).toMatchObject({ status: 400 });
+});
+
+it('Case 18: Core started with Git older than 2.45 fails boot in plain words and creates no notebook', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'old-git-boot-'));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const fakeBin = join(dir, 'bin');
+  const dataRoot = join(dir, 'data-root');
+  const fakeGit = join(fakeBin, 'git');
+  execFileSync('mkdir', ['-p', fakeBin, dataRoot]);
+  writeFileSync(fakeGit, '#!/bin/sh\necho "git version 2.39.5"\n', 'utf8');
+  chmodSync(fakeGit, 0o755);
+
+  await expect(
+    startCore({
+      dataRoot,
+      mode: 'local',
+      env: { PATH: `${fakeBin}:${process.env.PATH ?? ''}` },
+    })
+  ).rejects.toThrow(/Git 2\.45 or newer is required for Knowledge notebooks, found Git 2\.39/);
+
+  expect(existsSync(join(dataRoot, 'server', 'knowledge', 'notebook.git'))).toBe(false);
+});

@@ -3137,11 +3137,11 @@
                               },
                               "notebookRevision": {
                                 "type": "string",
-                                "minLength": 1
+                                "pattern": "^[a-f0-9]{64}$"
                               },
                               "candidateRevision": {
                                 "type": "string",
-                                "minLength": 1
+                                "pattern": "^[a-f0-9]{64}$"
                               },
                               "proposalId": {
                                 "type": "string",
@@ -4093,7 +4093,7 @@
                         },
                         "baseRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^[a-f0-9]{64}$"
                         },
                         "trigger": {
                           "type": "string",
@@ -6681,11 +6681,11 @@
                         },
                         "notebookRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^[a-f0-9]{64}$"
                         },
                         "candidateRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^[a-f0-9]{64}$"
                         },
                         "proposalId": {
                           "type": "string",
@@ -10214,11 +10214,11 @@
                         },
                         "notebookRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^[a-f0-9]{64}$"
                         },
                         "candidateRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^[a-f0-9]{64}$"
                         },
                         "proposalId": {
                           "type": "string",
@@ -14194,11 +14194,11 @@
                               },
                               "notebookRevision": {
                                 "type": "string",
-                                "minLength": 1
+                                "pattern": "^[a-f0-9]{64}$"
                               },
                               "candidateRevision": {
                                 "type": "string",
-                                "minLength": 1
+                                "pattern": "^[a-f0-9]{64}$"
                               },
                               "proposalId": {
                                 "type": "string",
@@ -15150,7 +15150,7 @@
                         },
                         "baseRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^[a-f0-9]{64}$"
                         },
                         "trigger": {
                           "type": "string",

@@ -1,6 +1,7 @@
 import {
   KnowledgeBaseIdSchema,
   KnowledgeNotebookPageSchema,
+  KnowledgeNotebookRevisionSchema,
   KnowledgeSourceIdSchema,
   KnowledgeWorkspaceOwnerScopeSchema,
   RequestIdSchema,
@@ -35,7 +36,7 @@ export const KnowledgeNotebookEditPathSchema = z.union([
 export const UpdateKnowledgeNotebookRequestSchema = z
   .object({
     requestId: RequestIdSchema,
-    baseRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema,
     changes: z
       .array(
         z
@@ -86,8 +87,8 @@ export const UpdateKnowledgeNotebookResponseSchema = z
   .object({
     outcome: z.literal('published'),
     ownerScope: WorkspaceNotebookOwnerSchema,
-    baseRevision: z.string().min(1),
-    notebookRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema,
+    notebookRevision: KnowledgeNotebookRevisionSchema,
     changedPageIds: z.array(KnowledgeNotebookPageIdSchema).max(256),
     receiptRef: z
       .object({
@@ -106,7 +107,7 @@ export const UpdateKnowledgeNotebookResponseSchema = z
 /** One authorized snapshot; page content is complete OKF Markdown, never an entry projection. */
 export const ListKnowledgeNotebookResponseSchema = z.object({
   knowledgeBaseId: KnowledgeBaseIdSchema,
-  notebookRevision: z.string().min(1),
+  notebookRevision: KnowledgeNotebookRevisionSchema,
   pages: z.array(
     KnowledgeNotebookPageSchema.extend({
       updatedAt: z.string().min(1).nullable().optional(),

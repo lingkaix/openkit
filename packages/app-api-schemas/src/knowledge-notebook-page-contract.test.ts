@@ -20,7 +20,7 @@ function createInput() {
   return {
     workspaceId,
     requestId: randomUUID(),
-    baseRevision: 'opaque-base',
+    baseRevision: '1'.repeat(64),
     path: 'notes/human.md',
     content,
     summary: 'Save human note',
@@ -80,7 +80,7 @@ describe('one public OKF Notebook page contract', () => {
         outcome: 'published',
         ownerScope,
         baseRevision: input.baseRevision,
-        notebookRevision: 'opaque-published',
+        notebookRevision: '2'.repeat(64),
         changedPageIds: ['notes/human'],
         receiptRef: { operation: name, requestId: input.requestId, ownerScope },
       };
@@ -91,7 +91,7 @@ describe('one public OKF Notebook page contract', () => {
   it('lists canonical bytes and their digest without a parallel entry DTO', () => {
     const result = {
       knowledgeBaseId: 'kb_00000000-0000-7000-8000-000000000001',
-      notebookRevision: 'opaque-published',
+      notebookRevision: '2'.repeat(64),
       pages: [
         {
           id: 'notes/human',

@@ -219,8 +219,8 @@ const knowledgeContentDigest = `sha256:${createHash('sha256')
   .update(canonicalKnowledgePageBytes)
   .digest('hex')}`;
 const knowledgeProposalDigest = `sha256:${'2'.repeat(64)}`;
-const knowledgeBaseRevision = 'a'.repeat(40);
-const knowledgeCandidateRevision = 'b'.repeat(40);
+const knowledgeBaseRevision = 'a'.repeat(64);
+const knowledgeCandidateRevision = 'b'.repeat(64);
 const knowledgeProposalDraftRequest = {
   requestId: '00000000-0000-4000-8000-000000000601',
   baseRevision: knowledgeBaseRevision,
@@ -854,7 +854,7 @@ describe('app api schemas', () => {
   it('keeps scored Knowledge retrieval responses distinct from persisted evidence', () => {
     const selected = {
       reference: { scopeId: knowledgePageScopeId, objectId: 'release-plan' },
-      revision: `sha256:${'b'.repeat(64)}`,
+      revision: 'b'.repeat(64),
       contentDigest: `sha256:${'b'.repeat(64)}`,
       score: 4,
       sourceReferences: ['source:ks_00000000-0000-7ef0-a551-80b39073108f'],
@@ -1122,7 +1122,7 @@ describe('app api schemas', () => {
       selected: [
         {
           reference: { scopeId: knowledgePageScopeId, objectId: 'kn_demo' },
-          revision: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+          revision: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
           contentDigest: 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
           score: 3,
           sourceReferences: ['source:ks_00000000-0000-7b52-90c5-8003864b63f9'],
@@ -1131,7 +1131,7 @@ describe('app api schemas', () => {
       excluded: [
         {
           reference: { scopeId: knowledgePageScopeId, objectId: 'kn_expired' },
-          revision: 'sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+          revision: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
           contentDigest: 'sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
           reason: 'freshness_expired' as const,
           sourceReferences: [],
@@ -1513,7 +1513,7 @@ describe('app api schemas', () => {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         exportCreatedAt: timestamp,
         exportFormatVersion: 1,
-        knowledgeNotebookRevision: 'a'.repeat(40),
+        knowledgeNotebookRevision: 'a'.repeat(64),
         contentInventory: [
           {
             path: 'records/workspace-record.json',
@@ -1531,7 +1531,7 @@ describe('app api schemas', () => {
       exportId: 'wsexp_00000000-0000-7693-ae39-6c3f6020c3c4',
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       fileCount: 1,
-      manifest: { knowledgeNotebookRevision: 'a'.repeat(40) },
+      manifest: { knowledgeNotebookRevision: 'a'.repeat(64) },
     });
 
     expect(() =>
@@ -5277,7 +5277,7 @@ describe('app api schemas', () => {
         knowledgePageId: request.knowledgePageId,
         contentDigest: request.expectedContentDigest,
         present: false as const,
-        notebookRevision: 'c'.repeat(40),
+        notebookRevision: 'c'.repeat(64),
       },
     };
 

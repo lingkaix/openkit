@@ -25,26 +25,35 @@ export const KnowledgeOwnerScopeSchema = z.union([
 /** Existing notebook owner resolved by current operation admission, never a model-supplied root. */
 export type KnowledgeOwnerScope = z.infer<typeof KnowledgeOwnerScopeSchema>;
 
+/** Strict lowercase 64-hex SHA-256 Git commit identity for a Knowledge notebook revision. */
+export const KnowledgeNotebookRevisionSchema = z.string().regex(/^[a-f0-9]{64}$/);
+
 /** The native maintenance outcome retained on its existing terminal Status Item and returned on command replay. */
 export const KnowledgeMaintenanceOutcomeSchema = z
   .object({
     threadId: ThreadIdSchema,
     turnId: TurnIdSchema,
     outcome: z.enum(['published', 'review-required', 'no-change', 'skipped', 'failed']),
-    notebookRevision: z.string().min(1),
-    candidateRevision: z.string().min(1).optional(),
+    notebookRevision: KnowledgeNotebookRevisionSchema,
+    candidateRevision: KnowledgeNotebookRevisionSchema.optional(),
     proposalId: z.string().min(1).optional(),
     summary: z.string().min(1),
   })
   .strict();
 
-/** Exact SHA-256 content identity, distinct from an opaque Git notebook revision. */
+/** Exact SHA-256 content identity, distinct from a Git notebook revision. */
 export const KnowledgeContentDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 
 /** Historical direct instruction or exact required-review candidate; neither is a reusable permission. */
 export const KnowledgeNotebookAuthoritySchema = z.union([
   z.object({ kind: z.literal('direct'), instructionReference: z.string().min(1) }).strict(),
-  z.object({ kind: z.literal('proposal'), proposalId: z.string().min(1) }).strict(),
+  z
+    .object({
+      kind: z.literal('proposal'),
+      proposalId: z.string().min(1),
+      versionNumber: z.number().int().positive().optional(),
+    })
+    .strict(),
   z
     .object({
       kind: z.literal('delegated'),
@@ -81,8 +90,10 @@ export const KnowledgeNotebookAdmissionSchema = z
     ownerScope: KnowledgeOwnerScopeSchema,
     requestId: RequestIdSchema,
     inputDigest: KnowledgeContentDigestSchema,
-    baseRevision: z.string().min(1).nullable(),
-    candidateRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema.nullable(),
+    candidateRevision: KnowledgeNotebookRevisionSchema,
+    /** When mechanical rebase published a different commit than the decided Proposal version. */
+    decidedRevision: KnowledgeNotebookRevisionSchema.optional(),
     producer: ActorRefSchema,
     authority: KnowledgeNotebookAuthoritySchema,
     sourceReferences: z.array(z.string().min(1)),

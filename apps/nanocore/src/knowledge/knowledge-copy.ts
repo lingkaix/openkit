@@ -51,12 +51,12 @@ async function exportNotebook(copy: WorkspaceCopy, out: WorkspaceExportWriter): 
   if (!row) return;
   const head = decodeControlKnowledgeHeadRow(workspaceId, undefined, row)!;
   const { knowledgeBaseId, notebookCommit } = head;
-  const scopeSchemaText = readContent(copy, knowledgeBaseId, head.schemaContent);
-  await out.text('workspace-files/knowledge/schema/scope-schema.yaml', scopeSchemaText);
   const notebook = new KnowledgeNotebook({
     repositoryPath: join(copy.root, 'knowledge', 'notebook.git'),
     selectedRevision: notebookCommit,
   });
+  const scopeSchemaText = await notebook.readScopeSchemaAsync(notebookCommit);
+  await out.text('workspace-files/knowledge/schema/scope-schema.yaml', scopeSchemaText);
   const { files } = await notebook.readRevisionAsync(notebookCommit);
   const pages: unknown[] = [];
   for (const path of Object.keys(files).sort(compareCodeUnits)) {
@@ -102,14 +102,14 @@ const notebooks: WorkspaceRecords = {
     const repositoryPath = join(copy.root, 'knowledge', 'notebook.git');
     for (const row of copy.rows<HeadRow>('knowledge_notebook_heads', HEAD)) {
       const head = decodeControlKnowledgeHeadRow(workspaceId, undefined, row)!;
-      const scopeSchemaText = readContent(copy, head.knowledgeBaseId, head.schemaContent);
-      if (!parseScopeKnowledgeSchema(scopeSchemaText).ok)
-        throw new NotebookError('recovery_required');
       const notebook = new KnowledgeNotebook({
         repositoryPath,
         selectedRevision: head.notebookCommit,
       });
       notebook.validateRetainedGraph();
+      const scopeSchemaText = notebook.readScopeSchema(head.notebookCommit);
+      if (!parseScopeKnowledgeSchema(scopeSchemaText).ok)
+        throw new NotebookError('recovery_required');
       const pointers = notebook.readSourcePointers(head.notebookCommit);
       for (const [id, content] of Object.entries(pointers)) {
         const { contentRef, byteLength } = decodeSourcePointer({

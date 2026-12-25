@@ -130,6 +130,7 @@ async function start(scope: ServerKnowledgeScope): Promise<ServerKnowledgeHead> 
   const candidateRevision = await existing.prepareInitialRevision(
     {
       files,
+      scopeSchemaText,
       metadata: {
         ...facts,
         summary: 'Initialize server notebook',
@@ -177,13 +178,16 @@ async function load(scope: ServerKnowledgeScope, isInGate = false): Promise<Load
   const head =
     (await current()) ??
     (isInGate ? await first() : await withNotebookGate(dataRoot, SERVER_SCOPE, first));
-  const scopeSchemaText = await readScopeSchema(scope);
-  if (digestOf(scopeSchemaText) !== head.scopeSchemaDigest)
-    throw new NotebookError('recovery_required');
   const notebook = new KnowledgeNotebook({
     repositoryPath: repositoryOf(dataRoot),
     selectedRevision: head.notebookCommit,
   });
+  const scopeSchemaText = await notebook.readScopeSchemaAsync(head.notebookCommit);
+  if (
+    !parseScopeKnowledgeSchema(scopeSchemaText).ok ||
+    digestOf(scopeSchemaText) !== head.scopeSchemaDigest
+  )
+    throw new NotebookError('recovery_required');
   return { head, notebook, scopeSchemaText };
 }
 

@@ -598,6 +598,8 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
       }).id
     ).toBe(ksId);
 
+    const rev1 = '1'.repeat(64);
+    const rev2 = '2'.repeat(64);
     const trace = {
       traceId: krtId,
       queryContext: {
@@ -606,7 +608,7 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
         actor: { kind: 'user' as const, id: usrId },
       },
       sourceScope: `page/workspace/${wsId}/${kbId}`,
-      notebookRevision: 'rev-1',
+      notebookRevision: rev1,
       caller: 'app-api' as const,
       requestDigest: digest,
       retrievalParameters: {
@@ -626,7 +628,7 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
 
     // Work can be given the overview, but nobody can ask for it as a page of a search.
     const overview = { scopeId: trace.sourceScope, objectId: 'index' };
-    const page = { revision: 'rev-1', contentDigest: digest, sourceReferences: [] };
+    const page = { revision: rev1, contentDigest: digest, sourceReferences: [] };
     const given = { ...trace, selected: [{ reference: overview, ...page }] };
     expect(KnowledgeRetrievalTraceSchema.parse(given)).toEqual(given);
     expect(KnowledgeRetrievalTraceReaderSchema.parse(given)).toEqual(given);
@@ -657,8 +659,8 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
         workspaceId: wsId,
         operation: 'notebook-change',
         ownerScope: { kind: 'workspace', workspaceId: wsId },
-        baseRevision: 'rev-1',
-        candidateRevision: 'rev-2',
+        baseRevision: rev1,
+        candidateRevision: rev2,
         changes: [{ path: 'notes.md', content: '# Notes' }],
         contentDigest: digest,
         sourceReferences: [],
@@ -673,8 +675,8 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
         proposalId: 'prop-1',
         workspaceId: wsId,
         ownerScope: { kind: 'workspace', workspaceId: wsId },
-        baseRevision: 'rev-1',
-        candidateRevision: 'rev-2',
+        baseRevision: rev1,
+        candidateRevision: rev2,
         reviewId: krId,
         requestId: reqId,
         decision: 'accepted',
@@ -689,7 +691,7 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
 
     const report = {
       workspaceId: wsId,
-      notebookRevision: 'rev-1',
+      notebookRevision: rev1,
       baseSchemaDigest: digest,
       candidateSchemaDigest: digest,
       coverage: 'workspace' as const,
@@ -712,7 +714,7 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
       ApplyKnowledgeSchemaRequestSchema.parse({
         workspaceId: wsId,
         requestId: reqId,
-        baseRevision: 'rev-1',
+        baseRevision: rev1,
         schemaText: 'types: {}',
         reviewedReport: report,
       }).reviewedReport

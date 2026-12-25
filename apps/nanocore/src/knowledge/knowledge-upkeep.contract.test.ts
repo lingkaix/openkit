@@ -375,7 +375,7 @@ it('knowledge.schema.preview: checks pages, Sources, indexes and pending Proposa
   // A preview changes nothing.
   expect(await schema()).toBe(current);
   const old = await call('knowledge.schema.preview', {
-    baseRevision: '0'.repeat(40),
+    baseRevision: '0'.repeat(64),
     schemaText: current,
   });
   expect(old).toMatchObject({
@@ -469,7 +469,7 @@ it('knowledge.schema.apply: refuses a wrong request and names what is wrong', as
   expect(await apply({ ...request, schemaText: before })).toMatchObject(
     refusal(400, 'another schema text')
   );
-  expect(await apply({ ...request, baseRevision: '0'.repeat(40) })).toMatchObject(
+  expect(await apply({ ...request, baseRevision: '0'.repeat(64) })).toMatchObject(
     refusal(400, 'another revision')
   );
   const breaking = withoutType(before, 'KnowledgePage');
@@ -540,11 +540,15 @@ it('the schema in force decides, and not the copy of it that people read', async
   // A copy that cannot be written does not turn an applied schema into a failure.
   await rm(copy);
   await mkdir(copy);
-  const apply = async (schemaText: string, reviewedReport: object, requestId: string) =>
+  const apply = async (
+    schemaText: string,
+    reviewedReport: { readonly notebookRevision: string },
+    requestId: string
+  ) =>
     ok(
       await call(
         'knowledge.schema.apply',
-        { baseRevision: await revision(), schemaText, reviewedReport },
+        { baseRevision: reviewedReport.notebookRevision, schemaText, reviewedReport },
         requestId
       )
     );

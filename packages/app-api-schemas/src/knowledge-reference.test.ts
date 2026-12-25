@@ -17,7 +17,7 @@ const trace = {
   traceId: 'krt_00000000-0000-7000-8000-000000000001',
   queryContext: { serverId: 'server', workspaceId, actor: { kind: 'user', id: userId } },
   sourceScope: scopeId,
-  notebookRevision: 'notebook-commit',
+  notebookRevision: '1'.repeat(64),
   caller: 'app-api',
   requestDigest: `sha256:${'a'.repeat(64)}`,
   retrievalParameters: {
@@ -29,7 +29,7 @@ const trace = {
   selected: [
     {
       reference,
-      revision: 'page-revision',
+      revision: '2'.repeat(64),
       contentDigest: `sha256:${'b'.repeat(64)}`,
       sourceReferences: [],
     },
@@ -138,7 +138,7 @@ describe('Knowledge Proposal page proof references', () => {
   const pageUri = `openkit:${scopeId}/notes/release`;
   const request = {
     requestId: '00000000-0000-4000-8000-000000000001',
-    baseRevision: 'notebook-commit',
+    baseRevision: '1'.repeat(64),
     knowledgePageId: 'notes/release',
     canonicalPageBytes: '# Release\n',
     contentDigest: digest,

@@ -1,5 +1,6 @@
 import {
   KnowledgeContentDigestSchema,
+  KnowledgeNotebookRevisionSchema,
   KnowledgeOwnerScopeSchema,
   KnowledgeSourceIdSchema,
   RequestIdSchema,
@@ -199,7 +200,7 @@ export const KnowledgeManagerPrepareContextResponseSchema = z
 export const KnowledgeManagerDraftProposalRequestSchema = z
   .object({
     requestId: RequestIdSchema,
-    baseRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema,
     knowledgePageId: KnowledgeProposalPageIdSchema,
     canonicalPageBytes: KnowledgeProposalSafeTextSchema,
     contentDigest: KnowledgeProposalContentDigestSchema,

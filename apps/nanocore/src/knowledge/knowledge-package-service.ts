@@ -826,6 +826,7 @@ export async function importKnowledgePackageOffMain(input: {
         changes,
         metadata,
         sourcePointers: reminted.pointers,
+        scopeSchemaText: schema,
       });
       await loaded.notebook.verifyCandidateForPublishAsync({
         baseRevision: seed.revision,

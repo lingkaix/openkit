@@ -8,6 +8,7 @@ import type {
 import {
   canonicalJsonText,
   compareCodeUnits,
+  type KnowledgeNotebookAdmission,
   readRetainedV1,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -20,6 +21,7 @@ import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   fileWorkerReadVerifiedText,
+  fileWorkerSyncTree,
   fileWorkerWriteAtomic,
 } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
@@ -574,14 +576,52 @@ export function createKnowledgeUpkeepOperations({
             signal
           );
         const schemaContent = await store(schemaText, 'text/yaml');
+        const ownerScope = { kind: 'workspace' as const, workspaceId };
+        const authority = {
+          kind: 'direct' as const,
+          instructionReference: `knowledge.schema.apply:${requestId}`,
+        };
+        const inputDigest = `sha256:${sha256CanonicalJson(command.semanticInput)}`;
+        const candidateRevision = await notebook.notebook.prepareSchemaUpdateAsync({
+          baseRevision: head.notebookCommit,
+          scopeSchemaText: schemaText,
+          metadata: {
+            summary: 'Apply reviewed Scope Schema',
+            changeRequest: { requestId, inputDigest },
+            producer: actor,
+            authority,
+            sourceReferences: [],
+            externallyInfluenced: false,
+          },
+        });
+        await notebook.notebook.verifyCandidateForPublishAsync({
+          baseRevision: head.notebookCommit,
+          candidateRevision,
+        });
+        await fileWorkerSyncTree(notebook.notebook.path, signal);
+        const committedReport = { ...actualReport, notebookRevision: candidateRevision };
         // The earlier schema stays where it is: content is never removed or replaced.
         const report = await store(
           canonicalJsonText(
-            writeRetainedV1({ requiredFeatures: [], reviewedReport, actualReport })
+            writeRetainedV1({
+              requiredFeatures: [],
+              reviewedReport,
+              actualReport: committedReport,
+            })
           ),
           'application/json'
         );
         const reportDigest = report.reference.contentDigest;
+        const admission: KnowledgeNotebookAdmission = {
+          ownerScope,
+          requestId,
+          inputDigest,
+          baseRevision: head.notebookCommit,
+          candidateRevision,
+          producer: actor,
+          authority,
+          sourceReferences: [],
+        };
         const { value } = await storage.write(
           target,
           schemaApplyCommit,
@@ -589,8 +629,19 @@ export function createKnowledgeUpkeepOperations({
             ...command,
             reportDigest,
             expectedHead: head,
-            nextHead: { ...head, schemaContent },
+            nextHead: { ...head, notebookCommit: candidateRevision, schemaContent },
             audits: [
+              prepareAuditEvent({
+                workspaceId,
+                requestId,
+                actor,
+                category: 'knowledge',
+                action: 'knowledge.notebook.admit',
+                outcome: 'succeeded',
+                resource: `knowledge-notebook:${candidateRevision}`,
+                notebookAdmission: admission,
+                summary: 'Admitted Knowledge notebook revision.',
+              }),
               prepareAuditEvent({
                 workspaceId,
                 requestId,
@@ -605,6 +656,7 @@ export function createKnowledgeUpkeepOperations({
           },
           { signal }
         );
+        await notebook.notebook.syncPublishedRefAsync(value.head.notebookCommit).catch(() => {});
         return value;
       }
 

@@ -1,5 +1,6 @@
 import {
   KnowledgeMaintenanceOutcomeSchema,
+  KnowledgeNotebookRevisionSchema,
   KnowledgeServerOwnerScopeSchema,
   RequestIdSchema,
   ThreadIdSchema,
@@ -79,15 +80,15 @@ export const DecideServerKnowledgeProposalRequestSchema = z
     proposalId: z.string().regex(/^kp_[a-f0-9]{64}$/),
     requestId: RequestIdSchema,
     proposalDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    baseRevision: z.string().min(1),
-    candidateRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema,
+    candidateRevision: KnowledgeNotebookRevisionSchema,
     decision: z.enum(['accepted', 'rejected', 'deferred']),
   })
   .strict();
 export const DecideServerKnowledgeProposalResponseSchema = z
   .object({
     review: ServerKnowledgeReviewSchema,
-    notebookRevision: z.string().min(1).nullable(),
+    notebookRevision: KnowledgeNotebookRevisionSchema.nullable(),
   })
   .strict();
 

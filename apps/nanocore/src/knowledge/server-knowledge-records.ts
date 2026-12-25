@@ -1,6 +1,7 @@
 import {
   ActorRefSchema,
   KnowledgeBaseIdSchema,
+  KnowledgeNotebookRevisionSchema,
   KnowledgeServerOwnerScopeSchema,
 } from '@openkit/protocol';
 import { KnowledgeProposalReviewSchema } from '@openkit/protocol/retained';
@@ -28,8 +29,8 @@ export interface ServerKnowledgeHead {
 export const ServerKnowledgeProposalRecordSchema = z.object({
   proposalId: z.string().regex(/^kp_[a-f0-9]{64}$/),
   knowledgeBaseId: KnowledgeBaseIdSchema,
-  baseRevision: z.string().min(1),
-  candidateRevision: z.string().min(1),
+  baseRevision: KnowledgeNotebookRevisionSchema,
+  candidateRevision: KnowledgeNotebookRevisionSchema,
   changedPageIds: z.array(z.string().min(1)).min(1).max(256),
   contentDigest: digest,
   sourceReferences: z.array(z.string().min(1)),

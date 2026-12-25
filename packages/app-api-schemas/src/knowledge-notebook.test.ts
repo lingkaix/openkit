@@ -10,7 +10,7 @@ import { KNOWLEDGE_NOTEBOOK_OPERATION_DEFINITIONS } from './knowledge-operation-
 function request() {
   return {
     requestId: randomUUID(),
-    baseRevision: 'opaque-retained-revision',
+    baseRevision: '1'.repeat(64),
     changes: [{ path: 'index.md', content: '# Notebook' }],
     summary: 'Update navigation',
   };
@@ -72,6 +72,10 @@ describe('Fixed-base notebook publication contract', () => {
       UpdateKnowledgeNotebookRequestSchema.safeParse({ ...value, baseRevision: '' }).success
     ).toBe(false);
     expect(
+      UpdateKnowledgeNotebookRequestSchema.safeParse({ ...value, baseRevision: '1'.repeat(40) })
+        .success
+    ).toBe(false);
+    expect(
       UpdateKnowledgeNotebookRequestSchema.safeParse({
         ...value,
         actor: { kind: 'user', id: 'another-owner' },
@@ -92,7 +96,7 @@ describe('Fixed-base notebook publication contract', () => {
 describe('Workspace Knowledge collection identity', () => {
   it('exposes the exact selected Knowledge Base even for an empty collection', () => {
     const knowledgeBaseId = 'kb_0190f4c8-0000-7000-8000-000000000001';
-    const response = { knowledgeBaseId, notebookRevision: '1'.repeat(40), pages: [] };
+    const response = { knowledgeBaseId, notebookRevision: '1'.repeat(64), pages: [] };
     expect(ListKnowledgeNotebookResponseSchema.parse(response)).toEqual(response);
     expect(
       ListKnowledgeNotebookResponseSchema.safeParse({

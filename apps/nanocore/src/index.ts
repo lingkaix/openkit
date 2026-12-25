@@ -35,6 +35,7 @@ import {
   type RuntimeConfigManager,
 } from './config/runtime-config.js';
 import { readReleaseIdentity } from './diagnostics/release-identity.js';
+import { assertSupportedNotebookGitVersion } from './knowledge/notebook.js';
 import { loadRequestServingApis } from './llm/load-request-apis.js';
 import { OperationError } from './operation-error.js';
 import { unexpectedUnavailableOperations } from './operation-invocation.js';
@@ -132,6 +133,15 @@ const boot = await runBootPhases({
           },
         });
         for (const { message } of initialSnapshot.diagnostics) console.warn(message);
+        return { status: 'ok' };
+      },
+    },
+    {
+      name: 'knowledge-git',
+      subsystem: 'storage',
+      critical: true,
+      run: () => {
+        assertSupportedNotebookGitVersion();
         return { status: 'ok' };
       },
     },

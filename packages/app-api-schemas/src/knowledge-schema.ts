@@ -1,4 +1,4 @@
-import { WorkspaceIdSchema } from '@openkit/protocol';
+import { KnowledgeNotebookRevisionSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import {
   type KnowledgeSchemaReviewReport,
   KnowledgeSchemaReviewReportSchema,
@@ -15,7 +15,7 @@ export type PreviewKnowledgeSchemaResponse = KnowledgeSchemaReviewReport;
 export const ApplyKnowledgeSchemaResponseSchema = z
   .object({
     workspaceId: WorkspaceIdSchema,
-    notebookRevision: z.string().min(1),
+    notebookRevision: KnowledgeNotebookRevisionSchema,
     baseSchemaDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     candidateSchemaDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     reportDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),

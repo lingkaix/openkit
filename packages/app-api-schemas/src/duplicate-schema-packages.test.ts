@@ -39,11 +39,13 @@ describe('GB-DUP1-02 agent health', () => {
 });
 
 describe('GB-DUP1-09 notebook publication page ids', () => {
+  const rev1 = '1'.repeat(64);
+  const rev2 = '2'.repeat(64);
   const notebook = {
     outcome: 'published' as const,
     ownerScope: { kind: 'workspace' as const, workspaceId },
-    baseRevision: 'abc',
-    notebookRevision: 'def',
+    baseRevision: rev1,
+    notebookRevision: rev2,
     changedPageIds: ['plans/release'],
     receiptRef: {
       operation: 'knowledge.notebook.update' as const,
@@ -54,8 +56,8 @@ describe('GB-DUP1-09 notebook publication page ids', () => {
   const memory = {
     outcome: 'published' as const,
     ownerScope: { kind: 'user' as const, userId },
-    baseRevision: 'abc',
-    notebookRevision: 'def',
+    baseRevision: rev1,
+    notebookRevision: rev2,
     changedPageIds: ['plans/release'],
     receiptRef: {
       operation: 'knowledge.notebook.restore' as const,

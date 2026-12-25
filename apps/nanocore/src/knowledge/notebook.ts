@@ -14,6 +14,7 @@ import type { z } from 'zod';
 import { fileWorkerExecNotebookGit } from '../storage/file-worker-client.js';
 import { NotebookError } from './notebook-error.js';
 import { readNotebookInventory } from './notebook-inventory.js';
+import { DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT, parseScopeKnowledgeSchema } from './okf.js';
 import { assertSourcePointerEdit } from './source-pointer-codecs.js';
 
 export { NotebookError, type NotebookLinkDiagnostic } from './notebook-error.js';
@@ -22,8 +23,66 @@ const PUBLISHED_REF = 'refs/heads/published';
 const FILE_BYTES = 2 * 1024 * 1024;
 const EDITING_BYTES = 32 * 1024 * 1024;
 const GIT_OUTPUT_BYTES = EDITING_BYTES + 1024 * 1024;
+const HEX_64_PATTERN = /^[a-f0-9]{64}$/;
+/** Single place controlling the Git object format of every new Knowledge notebook. */
+export const NOTEBOOK_GIT_OBJECT_FORMAT = 'sha256' as const;
+/** Single place controlling the Git ref format of every new Knowledge notebook. */
+export const NOTEBOOK_GIT_REF_FORMAT: 'reftable' | 'files' = 'reftable';
+/** Minimum Git version required for SHA-256 + reftable notebooks. */
+export const MINIMUM_NOTEBOOK_GIT_VERSION = [2, 45] as const;
+/** Canonical tree path of the Scope Schema inside every notebook commit. */
+export const NOTEBOOK_SCHEMA_TREE_PATH = 'schema/scope-schema.yaml' as const;
 /** Exact initial reserved navigation bytes used by fresh notebooks. */
 export const DEFAULT_NOTEBOOK_INDEX = '---\nokf_version: "0.2"\n---\n# Notebook\n';
+
+/** Parses a `git --version` output string into `[major, minor]`, or null when unreadable. */
+export function parseNotebookGitVersion(output: string): readonly [number, number] | null {
+  const match = /\bgit version (\d+)\.(\d+)/i.exec(output);
+  if (!match) return null;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return Number.isSafeInteger(major) && Number.isSafeInteger(minor) ? [major, minor] : null;
+}
+
+/** Verifies that the installed Git meets the minimum version required for Knowledge notebooks. */
+export function assertSupportedNotebookGitVersion(
+  readVersion: () => string = () =>
+    execFileSync('git', ['--version'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        PATH: process.env.PATH,
+        LANG: 'C',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_TERMINAL_PROMPT: '0',
+      },
+    })
+): readonly [number, number] {
+  const [minMajor, minMinor] = MINIMUM_NOTEBOOK_GIT_VERSION;
+  let output: string;
+  try {
+    output = readVersion().trim();
+  } catch (error) {
+    throw new Error(
+      `Git ${minMajor}.${minMinor} or newer is required for Knowledge notebooks, but git could not be executed.`,
+      { cause: error }
+    );
+  }
+  const parsed = parseNotebookGitVersion(output);
+  if (!parsed) {
+    throw new Error(
+      `Git ${minMajor}.${minMinor} or newer is required for Knowledge notebooks, but git version output was unreadable.`
+    );
+  }
+  const [major, minor] = parsed;
+  if (major < minMajor || (major === minMajor && minor < minMinor)) {
+    throw new Error(
+      `Git ${minMajor}.${minMinor} or newer is required for Knowledge notebooks, found Git ${major}.${minor}.`
+    );
+  }
+  return parsed;
+}
 /** The shared typed commit facts also supply the existing Audit owner's pre-publication projection. */
 export const NotebookCommitMetadataSchema = KnowledgeNotebookCommitMetadataSchema;
 
@@ -46,7 +105,7 @@ function serializeCommitMetadata(metadata: NotebookCommitMetadata, marked: boole
 }
 
 /** One changed page in the raw log of Git: its new object and its path. */
-const CHANGED_FILE = /:\d+ \d+ [a-f0-9]+ ([a-f0-9]+) [A-Z]\d*\0pages\/([^\0]+)\0/g;
+const CHANGED_FILE = /:\d+ \d+ [a-f0-9]{64} ([a-f0-9]{64}) [A-Z]\d*\0pages\/([^\0]+)\0/g;
 
 /** One change of a page: the commit that made it, and its text from then on. Null means removed. */
 export interface PageChange {
@@ -64,6 +123,7 @@ export interface PageHistories {
 export interface InitialNotebookRevision {
   readonly files?: Readonly<Record<string, string>>;
   readonly sourcePointers?: Readonly<Record<string, string>>;
+  readonly scopeSchemaText?: string;
   readonly metadata: NotebookCommitMetadata;
 }
 
@@ -129,6 +189,7 @@ export function validateNotebookFiles(
 interface NotebookInspection {
   readonly record: Omit<NotebookRevision, 'files'> & {
     readonly entries: Readonly<Record<string, string>>;
+    readonly schemaObject: string;
   };
   readonly tree: string;
   readonly blobs: readonly string[];
@@ -328,7 +389,7 @@ export class KnowledgeNotebook {
   private readObjectsBatch(
     objects: readonly { readonly id: string; readonly type: 'commit' | 'blob' }[]
   ): Buffer[] {
-    if (objects.some(({ id }) => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id)))
+    if (objects.some(({ id }) => !HEX_64_PATTERN.test(id)))
       throw new NotebookError('recovery_required');
     // A batch must not turn the old per-object bound into a smaller whole-notebook limit.
     // The extra 128 bytes cover each strict header and its terminating newline.
@@ -351,7 +412,7 @@ export class KnowledgeNotebook {
     for (const object of objects) {
       const lineEnd = bytes.indexOf(10, offset);
       if (lineEnd < offset || lineEnd - offset > 127) throw new NotebookError('recovery_required');
-      const header = /^([a-f0-9]{40}|[a-f0-9]{64}) (commit|blob) (0|[1-9][0-9]*)$/.exec(
+      const header = /^([a-f0-9]{64}) (commit|blob) (0|[1-9][0-9]*)$/.exec(
         bytes.toString('latin1', offset, lineEnd)
       );
       const size = header ? Number(header[3]) : NaN;
@@ -374,7 +435,7 @@ export class KnowledgeNotebook {
 
   /** Shares exact Git blob identity and strict content decoding across both read paths. */
   private decodeBlob(object: string, bytes: Buffer): string {
-    const observed = createHash(object.length === 40 ? 'sha1' : 'sha256')
+    const observed = createHash('sha256')
       .update(`blob ${bytes.length}\0`)
       .update(bytes)
       .digest('hex');
@@ -390,6 +451,7 @@ export class KnowledgeNotebook {
   initialize(input: {
     readonly files?: Readonly<Record<string, string>>;
     readonly sourcePointers?: Readonly<Record<string, string>>;
+    readonly scopeSchemaText?: string;
     readonly metadata: NotebookCommitMetadata;
     readonly beforePublish?: (candidateRevision: string) => void;
   }): string {
@@ -406,7 +468,14 @@ export class KnowledgeNotebook {
   prepareInitialRevision(input: InitialNotebookRevision, mode?: 'async'): string | Promise<string> {
     const metadata = NotebookCommitMetadataSchema.safeParse(input.metadata);
     const files = { 'index.md': DEFAULT_NOTEBOOK_INDEX, ...input.files };
+    const scopeSchemaText = input.scopeSchemaText ?? DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT;
     if (!metadata.success) throw new NotebookError('invalid_request');
+    if (
+      typeof scopeSchemaText !== 'string' ||
+      Buffer.byteLength(scopeSchemaText) > FILE_BYTES ||
+      Buffer.from(scopeSchemaText).toString('utf8') !== scopeSchemaText
+    )
+      throw new NotebookError('invalid_request');
     validateNotebookFiles(files);
     if (mode === 'async') {
       return (async () => {
@@ -417,7 +486,7 @@ export class KnowledgeNotebook {
         await mkdir(dirname(this.repositoryPath), { recursive: true });
         await rm(path, { recursive: true, force: true });
         const revision = await building.finishPlumbingAsync(
-          building.initialRevisionSteps(files, input.sourcePointers, metadata.data)
+          building.initialRevisionSteps(files, input.sourcePointers, scopeSchemaText, metadata.data)
         );
         await rm(this.repositoryPath, { recursive: true, force: true });
         await rename(path, this.repositoryPath);
@@ -427,7 +496,12 @@ export class KnowledgeNotebook {
     if (lstatSync(this.repositoryPath, { throwIfNoEntry: false }))
       throw new NotebookError('recovery_required');
     mkdirSync(dirname(this.repositoryPath), { recursive: true });
-    const steps = this.initialRevisionSteps(files, input.sourcePointers, metadata.data);
+    const steps = this.initialRevisionSteps(
+      files,
+      input.sourcePointers,
+      scopeSchemaText,
+      metadata.data
+    );
     return this.finishPlumbing(steps);
   }
 
@@ -451,9 +525,20 @@ export class KnowledgeNotebook {
   private *initialRevisionSteps(
     files: Readonly<Record<string, string>>,
     sourcePointers: InitialNotebookRevision['sourcePointers'],
+    scopeSchemaText: string,
     metadata: NotebookCommitMetadata
   ): Generator<NotebookGitCommand, string, string> {
-    yield { args: ['init', '--bare', '--initial-branch=published', this.repositoryPath] };
+    assertSupportedNotebookGitVersion();
+    yield {
+      args: [
+        'init',
+        '--bare',
+        `--object-format=${NOTEBOOK_GIT_OBJECT_FORMAT}`,
+        `--ref-format=${NOTEBOOK_GIT_REF_FORMAT}`,
+        '--initial-branch=published',
+        this.repositoryPath,
+      ],
+    };
     const entries: Record<string, string> = Object.create(null);
     for (const [path, content] of Object.entries(files))
       entries[path] = (yield { args: ['hash-object', '-w', '--stdin'], input: content }).trim();
@@ -462,7 +547,11 @@ export class KnowledgeNotebook {
       KnowledgeSourceIdSchema.parse(id);
       sources[id] = (yield { args: ['hash-object', '-w', '--stdin'], input: content }).trim();
     }
-    return yield* this.createCommitSteps(entries, metadata, null, sources);
+    const schemaObject = (yield {
+      args: ['hash-object', '-w', '--stdin'],
+      input: scopeSchemaText,
+    }).trim();
+    return yield* this.createCommitSteps(entries, metadata, null, sources, schemaObject);
   }
 
   /** Publishes one validated parentless initial revision into a still-fresh repository. */
@@ -486,9 +575,7 @@ export class KnowledgeNotebook {
   }
 
   /** Pins strict metadata and immutable tree identities without loading omitted page bodies. */
-  inspectRevision(
-    revision: string
-  ): Omit<NotebookRevision, 'files'> & { readonly entries: Readonly<Record<string, string>> } {
+  inspectRevision(revision: string): NotebookInspection['record'] {
     return this.inspectRevisionTree(revision).record;
   }
 
@@ -497,18 +584,20 @@ export class KnowledgeNotebook {
     revision: string,
     select?: (
       entries: Readonly<Record<string, string>>,
-      tree: string
+      tree: string,
+      schemaObject: string
     ) => {
       readonly objects: readonly string[];
       readonly missing?: boolean;
     }
   ): NotebookInspection {
-    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision))
-      throw new NotebookError('recovery_required');
+    if (!HEX_64_PATTERN.test(revision)) throw new NotebookError('recovery_required');
     this.assertPreparedRoot();
     const prepared = this.preparedReads?.revisions.get(revision);
     const cachedSelection = prepared
-      ? (select?.(prepared.record.entries, prepared.tree) ?? { objects: [] })
+      ? (select?.(prepared.record.entries, prepared.tree, prepared.record.schemaObject) ?? {
+          objects: [],
+        })
       : undefined;
     if (
       prepared &&
@@ -532,8 +621,8 @@ export class KnowledgeNotebook {
       };
     }
     const tree = this.git(['ls-tree', '-r', '-z', '--full-tree', revision]);
-    const entries = this.decodeTree(tree);
-    const selected = select?.(entries, tree) ?? { objects: [] };
+    const { entries, schemaObject } = this.decodeTree(tree);
+    const selected = select?.(entries, tree, schemaObject) ?? { objects: [] };
     const [commit, ...objects] = this.readObjectsBatch([
       { id: revision, type: 'commit' },
       ...selected.objects.map((id) => ({ id, type: 'blob' as const })),
@@ -551,6 +640,7 @@ export class KnowledgeNotebook {
       revision,
       parentRevision: record.parentRevision,
       entries,
+      schemaObject,
       metadata: record.metadata,
     };
     // A prepared reader is request-local immutable storage: retain exact objects it has
@@ -607,20 +697,48 @@ export class KnowledgeNotebook {
     }
   }
 
-  /** Validates Page and Source tree entries and requires the reserved index. */
-  private decodeTree(tree: string): Readonly<Record<string, string>> {
+  /** Validates Page, Source and Scope Schema tree entries and requires index.md and schema/scope-schema.yaml. */
+  private decodeTree(tree: string): {
+    readonly entries: Readonly<Record<string, string>>;
+    readonly schemaObject: string;
+  } {
     const entries: Record<string, string> = Object.create(null);
+    let schemaObject: string | null = null;
     for (const row of tree.split('\0')) {
       if (!row) continue;
-      const match = /^100644 blob ([a-f0-9]+)\t(pages|sources)\/(.+)$/.exec(row);
+      const schemaMatch = /^100644 blob ([a-f0-9]{64})\tschema\/scope-schema\.yaml$/.exec(row);
+      if (schemaMatch) {
+        if (schemaObject !== null) throw new NotebookError('recovery_required');
+        schemaObject = schemaMatch[1]!;
+        continue;
+      }
+      const match = /^100644 blob ([a-f0-9]{64})\t(pages|sources)\/(.+)$/.exec(row);
       if (!match || !validPath(match[3]!)) throw new NotebookError('recovery_required');
       if (match[2] === 'sources') {
         if (!KnowledgeSourceIdSchema.safeParse(match[3]!.slice(0, -3)).success)
           throw new NotebookError('recovery_required');
       } else entries[match[3]!] = match[1]!;
     }
-    if (!Object.hasOwn(entries, 'index.md')) throw new NotebookError('recovery_required');
-    return entries;
+    if (!Object.hasOwn(entries, 'index.md') || schemaObject === null)
+      throw new NotebookError('recovery_required');
+    return { entries, schemaObject };
+  }
+
+  /** Reads the Scope Schema retained inside one immutable Git commit. */
+  readScopeSchema(revision: string): string {
+    const { blobs } = this.inspectRevisionTree(revision, (_entries, _tree, schemaObject) => ({
+      objects: [schemaObject],
+    }));
+    return blobs[0]!;
+  }
+
+  /** Reads the Scope Schema retained inside one immutable Git commit asynchronously. */
+  async readScopeSchemaAsync(revision: string): Promise<string> {
+    const { blobs } = await this.inspectRevisionTreeAsync(
+      revision,
+      (_entries, _tree, schemaObject) => ({ objects: [schemaObject] })
+    );
+    return blobs[0]!;
   }
 
   /** Reads selected exact immutable page bytes; no omitted page enters the editing workspace. */
@@ -810,12 +928,13 @@ export class KnowledgeNotebook {
     select?: Parameters<KnowledgeNotebook['inspectRevisionTree']>[1],
     fresh = false
   ): Promise<NotebookInspection> {
-    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision))
-      throw new NotebookError('recovery_required');
+    if (!HEX_64_PATTERN.test(revision)) throw new NotebookError('recovery_required');
     this.assertPreparedRoot();
     const cached = this.preparedReads?.revisions.get(revision);
     const chosen = cached
-      ? (select?.(cached.record.entries, cached.tree) ?? { objects: [] })
+      ? (select?.(cached.record.entries, cached.tree, cached.record.schemaObject) ?? {
+          objects: [],
+        })
       : undefined;
     if (
       !fresh &&
@@ -824,13 +943,13 @@ export class KnowledgeNotebook {
     )
       return this.inspectRevisionTree(revision, select);
     const tree = await this.gitAsync(['ls-tree', '-r', '-z', '--full-tree', revision]);
-    const entries = this.decodeTree(tree);
-    const selected = select?.(entries, tree) ?? { objects: [] };
+    const { entries, schemaObject } = this.decodeTree(tree);
+    const selected = select?.(entries, tree, schemaObject) ?? { objects: [] };
     const objects = [
       { id: revision, type: 'commit' as const },
       ...selected.objects.map((id) => ({ id, type: 'blob' as const })),
     ];
-    if (objects.some(({ id }) => !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id)))
+    if (objects.some(({ id }) => !HEX_64_PATTERN.test(id)))
       throw new NotebookError('recovery_required');
     const bytes = await this.gitBytesAsync(
       ['cat-file', '--batch'],
@@ -855,7 +974,7 @@ export class KnowledgeNotebook {
     }
     if (selected.missing) throw new NotebookError('invalid_request');
     this.assertPreparedRoot();
-    const inspectedRecord = { ...record, entries };
+    const inspectedRecord = { ...record, entries, schemaObject };
     if (this.preparedReads) {
       this.preparedReads.revisions.set(revision, { tree, record: inspectedRecord });
       selected.objects.forEach((object, index) => {
@@ -1003,7 +1122,13 @@ export class KnowledgeNotebook {
       if (content === null) delete sources[id];
       else sources[id] = (yield { args: ['hash-object', '-w', '--stdin'], input: content }).trim();
     }
-    return yield* this.createCommitSteps(base.entries, metadata, input.baseRevision, sources);
+    return yield* this.createCommitSteps(
+      base.entries,
+      metadata,
+      input.baseRevision,
+      sources,
+      base.schemaObject
+    );
   }
 
   /** Gets immutable Source objects without loading raw originals or admitting metadata for disclosure. */
@@ -1029,7 +1154,7 @@ export class KnowledgeNotebook {
     const sources: Record<string, string> = Object.create(null);
     for (const row of tree.split('\0')) {
       if (!row) continue;
-      const match = /^100644 blob ([a-f0-9]+)\tsources\/([^/]+)\.md$/.exec(row);
+      const match = /^100644 blob ([a-f0-9]{64})\tsources\/([^/]+)\.md$/.exec(row);
       if (!match || !KnowledgeSourceIdSchema.safeParse(match[2]).success)
         throw new NotebookError('recovery_required');
       sources[match[2]!] = match[1]!;
@@ -1066,11 +1191,39 @@ export class KnowledgeNotebook {
     readonly metadata: NotebookCommitMetadata;
     /** Native Source admission supplies validated additions or refreshed capture facts for the same commit. */
     readonly sourcePointers?: Readonly<Record<string, string>>;
+    /** Only trusted schema application / package import may replace schema/scope-schema.yaml. */
+    readonly scopeSchemaText?: string;
   }): Promise<string> {
     const notebook = this.preparedReads
       ? this
       : await this.withPreparedReadsAsync([input.baseRevision]);
     return notebook.finishPlumbingAsync(notebook.prepareSteps(input));
+  }
+
+  /** Creates a commit that updates only schema/scope-schema.yaml under human schema-apply authority. */
+  async prepareSchemaUpdateAsync(input: {
+    readonly baseRevision: string;
+    readonly scopeSchemaText: string;
+    readonly metadata: NotebookCommitMetadata;
+  }): Promise<string> {
+    if (
+      typeof input.scopeSchemaText !== 'string' ||
+      Buffer.byteLength(input.scopeSchemaText) > FILE_BYTES ||
+      Buffer.from(input.scopeSchemaText).toString('utf8') !== input.scopeSchemaText ||
+      !parseScopeKnowledgeSchema(input.scopeSchemaText).ok
+    )
+      throw new NotebookError('invalid_request');
+    const notebook = this.preparedReads
+      ? this
+      : await this.withPreparedReadsAsync([input.baseRevision], { paths: [], sources: false });
+    return notebook.finishPlumbingAsync(
+      notebook.prepareSteps({
+        baseRevision: input.baseRevision,
+        changes: {},
+        metadata: input.metadata,
+        scopeSchemaText: input.scopeSchemaText,
+      })
+    );
   }
 
   /** Writes the same Source-only candidate without synchronous children. */
@@ -1105,6 +1258,7 @@ export class KnowledgeNotebook {
     const sources = { ...this.sourceObjects(input.baseRevision, inspected.tree) };
     for (const [path, value] of Object.entries(input.changes)) {
       if (
+        path.startsWith('schema/') ||
         (!validPath(path) && !path.startsWith('@sources/')) ||
         (value !== null && typeof value !== 'string')
       )
@@ -1124,29 +1278,26 @@ export class KnowledgeNotebook {
       if (Buffer.byteLength(content) > FILE_BYTES) throw new NotebookError('invalid_request');
       sources[id] = (yield { args: ['hash-object', '-w', '--stdin'], input: content }).trim();
     }
-    return yield* this.createCommitSteps(entries, metadata.data, input.baseRevision, sources);
-  }
-
-  /** Compares and sets the sole publication ref after the caller's final admission and Audit boundary. */
-  publish(input: { readonly baseRevision: string; readonly candidateRevision: string }): {
-    revision: string;
-  } {
-    const candidate = this.inspectRevision(input.candidateRevision);
-    if (candidate.parentRevision !== input.baseRevision) throw new NotebookError('invalid_request');
-    // Verify omitted retained blobs as well as edited files without admitting their bodies to the model workspace.
-    this.git(['fsck', '--strict', '--no-reflogs', '--no-dangling', input.candidateRevision]);
-    const current = this.publishedRevision();
-    if (current !== input.baseRevision) throw new NotebookError('conflict', current);
-    try {
-      this.git(['update-ref', PUBLISHED_REF, input.candidateRevision, input.baseRevision]);
-    } catch {
-      const observed = this.publishedRevision();
-      if (observed !== input.baseRevision && observed !== input.candidateRevision)
-        throw new NotebookError('conflict', observed);
-      // A missing or uncertain ref result cannot supply completed command evidence.
-      throw new NotebookError('recovery_required');
+    let schemaObject = inspected.record.schemaObject;
+    if (input.scopeSchemaText !== undefined) {
+      if (
+        typeof input.scopeSchemaText !== 'string' ||
+        Buffer.byteLength(input.scopeSchemaText) > FILE_BYTES ||
+        Buffer.from(input.scopeSchemaText).toString('utf8') !== input.scopeSchemaText
+      )
+        throw new NotebookError('invalid_request');
+      schemaObject = (yield {
+        args: ['hash-object', '-w', '--stdin'],
+        input: input.scopeSchemaText,
+      }).trim();
     }
-    return { revision: input.candidateRevision };
+    return yield* this.createCommitSteps(
+      entries,
+      metadata.data,
+      input.baseRevision,
+      sources,
+      schemaObject
+    );
   }
 
   /** Verifies a prepared candidate's exact parent and Git object integrity before SQLite commits it. */
@@ -1378,6 +1529,7 @@ export class KnowledgeNotebook {
       // Existing tree, metadata and fatal UTF-8 boundaries also cover unreferenced commits.
       // Release each page collection immediately; the result carries object identities only.
       this.readRevision(revision);
+      this.readScopeSchema(revision);
       revisions.push(revision);
     }
     return { publishedRevision, revisions: revisions.sort() };
@@ -1388,8 +1540,12 @@ export class KnowledgeNotebook {
     objects: Readonly<Record<string, string>>,
     metadata: NotebookCommitMetadata,
     parent: string | null,
-    sourceObjects?: Readonly<Record<string, string>>
+    sourceObjects?: Readonly<Record<string, string>>,
+    schemaObject?: string
   ): Generator<NotebookGitCommand, string, string> {
+    const resolvedSchemaObject =
+      schemaObject ?? (parent ? this.inspectRevision(parent).schemaObject : undefined);
+    if (!resolvedSchemaObject) throw new NotebookError('invalid_request');
     const tree = new Map<string, string | Map<string, unknown>>();
     const paths = {
       ...Object.fromEntries(
@@ -1400,6 +1556,7 @@ export class KnowledgeNotebook {
           ([id, object]) => [`sources/${id}.md`, object]
         )
       ),
+      [NOTEBOOK_SCHEMA_TREE_PATH]: resolvedSchemaObject,
     };
     for (const [path, object] of Object.entries(paths)) {
       let entries = tree;

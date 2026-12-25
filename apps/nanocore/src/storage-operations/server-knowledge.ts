@@ -5,6 +5,7 @@ import {
   KnowledgeBaseIdSchema,
   type KnowledgeNotebookAdmission,
   KnowledgeNotebookAdmissionSchema,
+  KnowledgeNotebookRevisionSchema,
   RequestIdSchema,
   readRetainedV1,
   writeRetainedV1,
@@ -177,7 +178,7 @@ const PUBLICATIONS = `FROM audit_events
 const admissionOf = KnowledgeNotebookAdmissionSchema.refine(
   ({ ownerScope }) => ownerScope.kind === 'server'
 );
-const revision = z.string().min(1);
+const revision = KnowledgeNotebookRevisionSchema;
 const proposalId = ServerKnowledgeProposalRecordSchema.shape.proposalId;
 
 const startOf = requestOf({

@@ -1873,7 +1873,7 @@ describe('protocol schemas', () => {
       knowledge: {
         purpose: 'maintenance' as const,
         ownerScope: { kind: 'server' as const },
-        baseRevision: 'rev_1',
+        baseRevision: '1'.repeat(64),
         trigger: 'schedule' as const,
         instructions: 'Consolidate notes.',
         sourceRange: [
@@ -2002,6 +2002,8 @@ describe('protocol schemas', () => {
       kind: 'user' as const,
       id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
     };
+    const revBase = '1'.repeat(64);
+    const revCand = '2'.repeat(64);
     const admission = {
       ownerScope: {
         kind: 'workspace' as const,
@@ -2010,7 +2012,7 @@ describe('protocol schemas', () => {
       requestId: '0190f4c8-0000-7000-8000-000000000201',
       inputDigest: digest,
       baseRevision: null,
-      candidateRevision: 'commit_abc',
+      candidateRevision: revCand,
       producer,
       authority: { kind: 'direct' as const, instructionReference: 'turn_1' },
       sourceReferences: ['ref_1'],
@@ -2019,13 +2021,19 @@ describe('protocol schemas', () => {
     expect(KnowledgeNotebookAdmissionSchema.safeParse({ ...admission, extra: true }).success).toBe(
       false
     );
+    expect(
+      KnowledgeNotebookAdmissionSchema.safeParse({
+        ...admission,
+        candidateRevision: 'a'.repeat(40),
+      }).success
+    ).toBe(false);
 
     const outcome = {
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
       outcome: 'review-required' as const,
-      notebookRevision: 'rev_base',
-      candidateRevision: 'rev_cand',
+      notebookRevision: revBase,
+      candidateRevision: revCand,
       proposalId: 'kr_00000000-0000-7000-8000-000000000001',
       summary: 'Proposed 1 page update.',
     };
@@ -2033,6 +2041,10 @@ describe('protocol schemas', () => {
     expect(KnowledgeMaintenanceOutcomeSchema.safeParse({ ...outcome, extra: true }).success).toBe(
       false
     );
+    expect(
+      KnowledgeMaintenanceOutcomeSchema.safeParse({ ...outcome, notebookRevision: 'a'.repeat(40) })
+        .success
+    ).toBe(false);
   });
 
   it('enforces strict fields on CreateWorkspaceRequestSchema', () => {

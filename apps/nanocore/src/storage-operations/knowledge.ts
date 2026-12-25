@@ -7,6 +7,7 @@ import {
   KnowledgeBaseIdSchema,
   type KnowledgeNotebookAdmission,
   KnowledgeNotebookAdmissionSchema,
+  KnowledgeNotebookRevisionSchema,
   type KnowledgeOwnerScope,
   KnowledgeSourceIdSchema,
   RequestIdSchema,
@@ -119,7 +120,7 @@ const HeadPublishPayloadSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   requestId: RequestIdSchema,
   actor: ActorRefSchema,
-  committedRevision: z.string().min(1).optional(),
+  committedRevision: KnowledgeNotebookRevisionSchema.optional(),
   semanticInput: z.record(z.string(), z.unknown()),
   audits: z.array(KernelAuditEventSchema).min(1).max(8).optional(),
 });
@@ -173,7 +174,7 @@ const SchemaApplyPayloadSchema = z.strictObject({
     .regex(/^sha256:[a-f0-9]{64}$/)
     .optional(),
   semanticInput: z.record(z.string(), z.unknown()),
-  audits: z.array(KernelAuditEventSchema).length(1).optional(),
+  audits: z.array(KernelAuditEventSchema).min(1).max(2).optional(),
 });
 
 interface SchemaApplyInput extends z.infer<typeof SchemaApplyPayloadSchema> {
@@ -1621,9 +1622,9 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
       if (
         expected.workspaceId !== workspaceId ||
         next.workspaceId !== workspaceId ||
-        expected.notebookCommit !== next.notebookCommit
+        expected.notebookCommit === next.notebookCommit
       )
-        invalidRequest('schema-apply-head-changes-notebook');
+        invalidRequest('schema-apply-head-must-advance-notebook');
       return { ...parsed.data, caller, expectedHead: expected, nextHead: next };
     },
     bindSubject: (input: SchemaApplyInput) => `workspace:${input.workspaceId}`,
@@ -2478,7 +2479,7 @@ const UserMemoryHeadInitPayloadSchema = z.strictObject({
   userId: UserIdSchema,
   knowledgeBaseId: KnowledgeBaseIdSchema,
   requestId: RequestIdSchema,
-  notebookCommit: z.string().min(1),
+  notebookCommit: KnowledgeNotebookRevisionSchema,
   instructionReference: z.string().min(1),
   inputDigest: z.string().regex(DigestPattern),
 });
@@ -2507,8 +2508,8 @@ const UserMemoryProposalDecidePayloadSchema = z.strictObject({
   proposalId: z.string().regex(ProposalIdPattern),
   decision: z.enum(['accepted', 'rejected', 'deferred']),
   proposalDigest: z.string().regex(DigestPattern),
-  baseRevision: z.string().min(1),
-  candidateRevision: z.string().min(1),
+  baseRevision: KnowledgeNotebookRevisionSchema,
+  candidateRevision: KnowledgeNotebookRevisionSchema,
 });
 
 const UserMemoryDirectCommitPayloadSchema = z.strictObject({
@@ -2516,9 +2517,9 @@ const UserMemoryDirectCommitPayloadSchema = z.strictObject({
   requestId: RequestIdSchema,
   actor: ActorRefSchema,
   responseId: z.string().min(1).optional(),
-  committedRevision: z.string().min(1).optional(),
+  committedRevision: KnowledgeNotebookRevisionSchema.optional(),
   knowledgeBaseId: KnowledgeBaseIdSchema.optional(),
-  expectedBaseRevision: z.string().min(1).nullable().optional(),
+  expectedBaseRevision: KnowledgeNotebookRevisionSchema.nullable().optional(),
   sourceReferences: z.array(z.string().min(1)).optional(),
   summary: z.string().min(1).optional(),
   semanticInput: z.record(z.string(), z.unknown()),

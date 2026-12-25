@@ -156,7 +156,7 @@ context/vision-view-child.ts d6cdf406e1c44e16 d6cdf406e1c44e16 | The vision chil
 context/weavon-document-text.ts 20505bb98ea25afb | The document processor exposes closed dependency and cleanup classifications across the processing boundary.
 generative-ui/internal-tools.ts 0f75a990ae4d4ffe | Cancellation propagates the exact abort reason from the context signal.
 internal-agents/gateway-provider.ts 9ff5d646137b2d2c | The internal provider maps a gateway failure to the existing agent code and message.
-knowledge/notebook.ts 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 685bc64ecac32d7a 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
+knowledge/notebook.ts 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
 knowledge/source-pointers.ts 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
 llm/gateway-execution.ts d71cfb3baed437aa | Route exhaustion reports the final provider failure kind across multiple attempts.
 llm/gateway-execution.ts 58985da8dedf34ec bd12a92b3502315d 32a0a85af8a53db9 d32cdcc330ad84e1 | The gateway constructor takes the original error directly and installs its own cause.

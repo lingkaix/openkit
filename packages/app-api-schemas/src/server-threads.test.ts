@@ -48,10 +48,13 @@ const serverTurn = {
   status: 'completed' as const,
 };
 
+const rev1 = '1'.repeat(64);
+const rev2 = '2'.repeat(64);
+
 const baseReview = {
   proposalId,
-  baseRevision: 'rev-1',
-  candidateRevision: 'rev-2',
+  baseRevision: rev1,
+  candidateRevision: rev2,
   reviewId: 'kr_00000000-0000-7000-8000-000000000001',
   requestId,
   decision: 'accepted' as const,
@@ -136,8 +139,8 @@ describe('server thread and server knowledge schemas', () => {
       id: proposalId,
       operation: 'notebook-change' as const,
       ownerScope: { kind: 'server' as const },
-      baseRevision: 'rev-1',
-      candidateRevision: 'rev-2',
+      baseRevision: rev1,
+      candidateRevision: rev2,
       changes: [{ path: 'ops/runbook.md', content: '# Runbook\n' }],
       contentDigest: digest,
       sourceReferences: [`turn:${turnId}`],
@@ -169,7 +172,7 @@ describe('server thread and server knowledge schemas', () => {
     expect(
       DecideServerKnowledgeProposalResponseSchema.parse({
         review: baseReview,
-        notebookRevision: 'rev-2',
+        notebookRevision: rev2,
       }).review.ownerScope
     ).toEqual({ kind: 'server' });
 
@@ -212,8 +215,8 @@ describe('server thread and server knowledge schemas', () => {
         proposalId,
         requestId,
         proposalDigest: digest,
-        baseRevision: 'rev-1',
-        candidateRevision: 'rev-2',
+        baseRevision: rev1,
+        candidateRevision: rev2,
         decision: 'rejected',
       }).decision
     ).toBe('rejected');
@@ -223,8 +226,8 @@ describe('server thread and server knowledge schemas', () => {
         proposalId,
         requestId,
         proposalDigest: 'sha256:not-hex',
-        baseRevision: 'rev-1',
-        candidateRevision: 'rev-2',
+        baseRevision: rev1,
+        candidateRevision: rev2,
         decision: 'rejected',
       }).success
     ).toBe(false);

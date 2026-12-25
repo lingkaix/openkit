@@ -14,15 +14,22 @@ const workspaceId = allocateEntityId('ws');
 const userId = allocateEntityId('usr');
 const requestId = '11111111-1111-4111-8111-111111111111';
 
+const rev1 = '1'.repeat(64);
+const rev2 = '2'.repeat(64);
+const rev3 = '3'.repeat(64);
+const rev10 = 'a'.repeat(64);
+
 describe('knowledge notebook history, diff, and restore schemas', () => {
   it('bounds KnowledgeNotebookHistoryRequestSchema pagination limit and rejects unknown fields', () => {
     expect(KnowledgeNotebookHistoryRequestSchema.parse({})).toEqual({});
-    expect(KnowledgeNotebookHistoryRequestSchema.parse({ revision: 'rev-10', limit: 100 })).toEqual(
-      { revision: 'rev-10', limit: 100 }
-    );
+    expect(KnowledgeNotebookHistoryRequestSchema.parse({ revision: rev10, limit: 100 })).toEqual({
+      revision: rev10,
+      limit: 100,
+    });
 
     for (const invalid of [
       { revision: '' },
+      { revision: 'a'.repeat(40) },
       { limit: 0 },
       { limit: 101 },
       { limit: 1.5 },
@@ -34,18 +41,18 @@ describe('knowledge notebook history, diff, and restore schemas', () => {
 
   it('Separates available and unavailable rows in KnowledgeNotebookHistoryResponseSchema without leaking denied fields', () => {
     const valid = {
-      notebookRevision: 'rev-2',
+      notebookRevision: rev2,
       revisions: [
         {
-          revision: 'rev-2',
-          parentRevision: 'rev-1',
+          revision: rev2,
+          parentRevision: rev1,
           availability: 'available' as const,
           summary: 'Update architecture overview',
           producer: { kind: 'user' as const, id: userId },
           changedPaths: ['architecture/overview.md'],
         },
         {
-          revision: 'rev-1',
+          revision: rev1,
           parentRevision: null,
           availability: 'unavailable' as const,
         },
@@ -59,7 +66,7 @@ describe('knowledge notebook history, diff, and restore schemas', () => {
         ...valid,
         revisions: [
           {
-            revision: 'rev-1',
+            revision: rev1,
             parentRevision: null,
             availability: 'unavailable',
             summary: 'leaked summary',
@@ -72,19 +79,19 @@ describe('knowledge notebook history, diff, and restore schemas', () => {
   it('requires unique valid notebook page IDs and literal forRestore in KnowledgeNotebookDiffRequestSchema', () => {
     expect(
       KnowledgeNotebookDiffRequestSchema.parse({
-        baseRevision: 'rev-1',
-        fromRevision: 'rev-2',
+        baseRevision: rev1,
+        fromRevision: rev2,
         pageIds: ['architecture/overview', 'ops/runbook'],
         forRestore: true,
       }).pageIds
     ).toEqual(['architecture/overview', 'ops/runbook']);
 
     for (const invalid of [
-      { baseRevision: 'rev-1', fromRevision: 'rev-2', pageIds: [] },
-      { baseRevision: 'rev-1', fromRevision: 'rev-2', pageIds: ['ops/runbook', 'ops/runbook'] },
-      { baseRevision: 'rev-1', fromRevision: 'rev-2', pageIds: ['../traversal'] },
-      { baseRevision: 'rev-1', fromRevision: 'rev-2', pageIds: ['already.md'] },
-      { baseRevision: 'rev-1', fromRevision: 'rev-2', forRestore: false },
+      { baseRevision: rev1, fromRevision: rev2, pageIds: [] },
+      { baseRevision: rev1, fromRevision: rev2, pageIds: ['ops/runbook', 'ops/runbook'] },
+      { baseRevision: rev1, fromRevision: rev2, pageIds: ['../traversal'] },
+      { baseRevision: rev1, fromRevision: rev2, pageIds: ['already.md'] },
+      { baseRevision: rev1, fromRevision: rev2, forRestore: false },
     ]) {
       expect(KnowledgeNotebookDiffRequestSchema.safeParse(invalid).success).toBe(false);
     }
@@ -93,8 +100,8 @@ describe('knowledge notebook history, diff, and restore schemas', () => {
   it('enforces the combined UTF-8 byte budget across before and after text in KnowledgeNotebookDiffResponseSchema', () => {
     const halfLimit = 'a'.repeat(KNOWLEDGE_NOTEBOOK_DIFF_TEXT_LIMIT_BYTES / 2);
     const baseDiff = {
-      baseRevision: 'rev-1',
-      fromRevision: 'rev-2',
+      baseRevision: rev1,
+      fromRevision: rev2,
       forRestore: true,
       truncated: false,
       changes: [
@@ -125,8 +132,8 @@ describe('knowledge notebook history, diff, and restore schemas', () => {
     expect(
       RestoreKnowledgeNotebookRequestSchema.parse({
         requestId,
-        baseRevision: 'rev-2',
-        fromRevision: 'rev-1',
+        baseRevision: rev2,
+        fromRevision: rev1,
         pageIds: ['ops/runbook'],
         summary: 'Restore runbook to rev-1',
         confirmRemoval: true,
@@ -136,8 +143,8 @@ describe('knowledge notebook history, diff, and restore schemas', () => {
     expect(
       RestoreKnowledgeNotebookRequestSchema.safeParse({
         requestId,
-        baseRevision: 'rev-2',
-        fromRevision: 'rev-1',
+        baseRevision: rev2,
+        fromRevision: rev1,
         pageIds: ['ops/runbook'],
         summary: 'x'.repeat(4097),
       }).success
@@ -146,8 +153,8 @@ describe('knowledge notebook history, diff, and restore schemas', () => {
     const validResponse = {
       outcome: 'published' as const,
       ownerScope: { kind: 'workspace' as const, workspaceId },
-      baseRevision: 'rev-2',
-      notebookRevision: 'rev-3',
+      baseRevision: rev2,
+      notebookRevision: rev3,
       changedPageIds: ['ops/runbook'],
       receiptRef: {
         operation: 'knowledge.notebook.restore' as const,

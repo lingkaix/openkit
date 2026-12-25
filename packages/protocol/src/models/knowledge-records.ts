@@ -17,7 +17,10 @@ import {
 } from '../common/object-reference.js';
 import { TimestampSchema } from '../common/timestamps.js';
 import { ActorRefSchema } from './actor.js';
-import { KnowledgeOwnerScopeSchema } from './knowledge-notebook.js';
+import {
+  KnowledgeNotebookRevisionSchema,
+  KnowledgeOwnerScopeSchema,
+} from './knowledge-notebook.js';
 
 const sha256DigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 
@@ -134,7 +137,7 @@ export const KnowledgeQueryContextSchema = z
 export const KnowledgeRetrievalCandidateSchema = z
   .object({
     reference: KnowledgePageReferenceSchema,
-    revision: z.string().min(1),
+    revision: KnowledgeNotebookRevisionSchema,
     contentDigest: sha256DigestSchema,
     score: z.number().finite().nonnegative(),
     sourceReferences: z.array(z.string().min(1)),
@@ -147,7 +150,7 @@ export const KnowledgeRetrievalCandidateSchema = z
 export const KnowledgeRetrievalExclusionSchema = z
   .object({
     reference: KnowledgePageReferenceSchema,
-    revision: z.string().min(1).nullable(),
+    revision: KnowledgeNotebookRevisionSchema.nullable(),
     contentDigest: sha256DigestSchema.nullable(),
     sourceReferences: z.array(z.string().min(1)),
     reason: z.enum([
@@ -176,7 +179,7 @@ export const KnowledgeRetrievalExclusionSchema = z
 const RetrievalSelectionMetadataSchema = z.object({
   queryContext: KnowledgeQueryContextSchema,
   sourceScope: PageReferenceSchema.shape.scopeId,
-  notebookRevision: z.string().min(1).nullable(),
+  notebookRevision: KnowledgeNotebookRevisionSchema.nullable(),
   caller: KnowledgeManagerCallerSchema,
   requestDigest: sha256DigestSchema,
   retrievalParameters: z
@@ -306,8 +309,8 @@ export const KnowledgeManagerDraftedProposalSchema = z
     workspaceId: WorkspaceIdSchema,
     operation: z.literal('notebook-change'),
     ownerScope: KnowledgeOwnerScopeSchema,
-    baseRevision: z.string().min(1),
-    candidateRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema,
+    candidateRevision: KnowledgeNotebookRevisionSchema,
     knowledgePageId: KnowledgeProposalPageIdSchema.optional(),
     canonicalPageBytes: KnowledgeProposalSafeTextSchema.optional(),
     changes: KnowledgeNotebookProposalChangesSchema.optional(),
@@ -334,8 +337,8 @@ export const KnowledgeProposalReviewSchema = z
     proposalId: z.string().min(1),
     workspaceId: WorkspaceIdSchema,
     ownerScope: KnowledgeOwnerScopeSchema,
-    baseRevision: z.string().min(1),
-    candidateRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema,
+    candidateRevision: KnowledgeNotebookRevisionSchema,
     reviewId: KnowledgeReviewIdSchema,
     requestId: RequestIdSchema,
     decision: KnowledgeProposalDecisionSchema,
@@ -472,7 +475,7 @@ export const PreviewKnowledgeSchemaRequestSchema = z
   .object({
     workspaceId: WorkspaceIdSchema,
     requestId: RequestIdSchema,
-    baseRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema,
     schemaText: z.string().refine((text) => {
       const bytes = new TextEncoder().encode(text);
       return bytes.length <= 2 * 1024 * 1024 && new TextDecoder().decode(bytes) === text;
@@ -507,7 +510,7 @@ const KnowledgeSchemaDependencyInventorySchema = z
 export const KnowledgeSchemaReviewReportSchema = z
   .object({
     workspaceId: WorkspaceIdSchema,
-    notebookRevision: z.string().min(1),
+    notebookRevision: KnowledgeNotebookRevisionSchema,
     baseSchemaDigest: sha256DigestSchema,
     candidateSchemaDigest: sha256DigestSchema,
     coverage: z.literal('workspace'),

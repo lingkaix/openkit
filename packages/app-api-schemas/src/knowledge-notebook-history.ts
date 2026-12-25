@@ -1,4 +1,4 @@
-import { ActorRefSchema } from '@openkit/protocol';
+import { ActorRefSchema, KnowledgeNotebookRevisionSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import {
   KnowledgeNotebookEditPathSchema,
@@ -10,7 +10,7 @@ import {
 /** Total UTF-8 before/after text returned by one Notebook diff. */
 export const KNOWLEDGE_NOTEBOOK_DIFF_TEXT_LIMIT_BYTES = 64 * 1024;
 
-const RevisionSchema = z.string().min(1);
+const RevisionSchema = KnowledgeNotebookRevisionSchema;
 const PageIdsSchema = z
   .array(KnowledgeNotebookPageIdSchema)
   .min(1)

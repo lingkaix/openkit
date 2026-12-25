@@ -1,4 +1,5 @@
 import {
+  KnowledgeNotebookRevisionSchema,
   KnowledgeSourceIdSchema,
   KnowledgeUserOwnerScopeSchema,
   RequestIdSchema,
@@ -88,8 +89,8 @@ export const MemoryPublicationSchema = z
   .object({
     outcome: z.literal('published'),
     ownerScope: MemoryOwnerSchema,
-    baseRevision: z.string().min(1).nullable(),
-    notebookRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema.nullable(),
+    notebookRevision: KnowledgeNotebookRevisionSchema,
     changedPageIds: z.array(PageIdSchema).max(256),
     receiptRef: z
       .object({
@@ -110,7 +111,7 @@ export const MemoryPublicationSchema = z
 export const ChangeMemoryPageRequestSchema = z
   .object({
     requestId: RequestIdSchema,
-    baseRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema,
     pageId: PageIdSchema,
     content: z.string().refine((text) => new TextEncoder().encode(text).length <= 2 * 1024 * 1024),
     summary: UpdateKnowledgeNotebookRequestSchema.shape.summary,
@@ -128,7 +129,7 @@ export const PrepareMemoryForgetRequestSchema = z
     requestId: RequestIdSchema,
     workspaceId: WorkspaceIdSchema,
     pageId: PageIdSchema,
-    notebookRevision: z.string().min(1),
+    notebookRevision: KnowledgeNotebookRevisionSchema,
     digest: DigestSchema,
   })
   .strict();
@@ -267,7 +268,7 @@ export const MEMORY_OPERATION_DEFINITIONS = {
     description: 'List current admitted Memory without disclosing suppressed entries.',
     inputSchema: z.object({}).strict(),
     outputSchema: z.object({
-      notebookRevision: z.string().min(1),
+      notebookRevision: KnowledgeNotebookRevisionSchema,
       pages: z.array(PageFactsSchema),
     }),
     mutating: false,
@@ -279,7 +280,7 @@ export const MEMORY_OPERATION_DEFINITIONS = {
     inputSchema: z.object({ pageId: PageIdSchema }).strict(),
     outputSchema: z.object({
       page: PageFactsSchema.extend({
-        notebookRevision: z.string().min(1),
+        notebookRevision: KnowledgeNotebookRevisionSchema,
         content: z.string(),
       }).nullable(),
     }),
@@ -342,7 +343,7 @@ export const MEMORY_OPERATION_DEFINITIONS = {
       itemId: z.string().min(1),
       ownerScope: MemoryOwnerSchema,
       pageId: PageIdSchema,
-      notebookRevision: z.string().min(1),
+      notebookRevision: KnowledgeNotebookRevisionSchema,
       digest: DigestSchema,
     }),
     mutating: true,

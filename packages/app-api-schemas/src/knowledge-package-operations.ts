@@ -1,4 +1,9 @@
-import { KnowledgeBaseIdSchema, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import {
+  KnowledgeBaseIdSchema,
+  KnowledgeNotebookRevisionSchema,
+  RequestIdSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 
@@ -6,7 +11,7 @@ import type { OperationDefinition } from './operation-contract.js';
 export const KnowledgePackageImportResponseSchema = z.object({
   workspaceId: WorkspaceIdSchema,
   knowledgeBaseId: KnowledgeBaseIdSchema,
-  notebookRevision: z.string().min(1),
+  notebookRevision: KnowledgeNotebookRevisionSchema,
 });
 
 const credentials = [

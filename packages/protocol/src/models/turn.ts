@@ -15,7 +15,10 @@ import { GitFailureExplanationSchema } from '../errors/failure-explanation.js';
 import { ActorRefSchema, responsibleUserIdForActor } from './actor.js';
 import { ArtifactMediaTypeSchema, MAX_ARTIFACT_FILE_BYTES } from './artifact.js';
 import { ItemSchema } from './item.js';
-import { KnowledgeOwnerScopeSchema } from './knowledge-notebook.js';
+import {
+  KnowledgeNotebookRevisionSchema,
+  KnowledgeOwnerScopeSchema,
+} from './knowledge-notebook.js';
 import { WorkOwnerSchema } from './work-owner.js';
 
 /** Pinned choices and admitted inputs of an existing internal-role Turn, never an execution store. */
@@ -39,7 +42,7 @@ const InternalAgentExecutionSchema = z.object({
     .object({
       purpose: z.enum(['query', 'maintenance']),
       ownerScope: KnowledgeOwnerScopeSchema,
-      baseRevision: z.string().min(1),
+      baseRevision: KnowledgeNotebookRevisionSchema,
       trigger: z.enum(['schedule', 'request']),
       instructions: z.string().min(1),
       sourceRange: z.array(

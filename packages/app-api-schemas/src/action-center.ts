@@ -4,6 +4,7 @@ import {
   ArtifactReviewIdSchema,
   ExecutionAttemptIdSchema,
   ItemIdSchema,
+  KnowledgeNotebookRevisionSchema,
   KnowledgeReviewIdSchema,
   RequestIdSchema,
   ThreadIdSchema,
@@ -196,8 +197,8 @@ export const KnowledgeHumanAttentionSourceSchema = z
     type: z.literal('knowledge'),
     knowledgeProposalId: z.string().min(1),
     proposalDigest: KnowledgeProposalContentDigestSchema,
-    baseRevision: z.string().min(1),
-    candidateRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema,
+    candidateRevision: KnowledgeNotebookRevisionSchema,
     workspaceId: WorkspaceIdSchema,
     status: z.string().min(1),
   })
@@ -361,8 +362,8 @@ export const SubmitKnowledgeProposalDecisionRequestSchema = z
     requestId: RequestIdSchema,
     decision: KnowledgeProposalDecisionSchema,
     proposalDigest: KnowledgeProposalContentDigestSchema,
-    baseRevision: z.string().min(1),
-    candidateRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema,
+    candidateRevision: KnowledgeNotebookRevisionSchema,
   })
   .strict();
 
@@ -373,7 +374,7 @@ export const KnowledgeProposalApplicationSchema = z
     changedPageIds: z.array(z.string().min(1)).min(1).max(256).optional(),
     contentDigest: KnowledgeProposalContentDigestSchema,
     present: z.boolean(),
-    notebookRevision: z.string().min(1),
+    notebookRevision: KnowledgeNotebookRevisionSchema,
   })
   .strict()
   .refine(
@@ -419,7 +420,7 @@ export const SubmitKnowledgeProposalDecisionResponseSchema = z
 export const ReverseKnowledgeProposalRequestSchema = z
   .object({
     requestId: RequestIdSchema,
-    baseRevision: z.string().min(1),
+    baseRevision: KnowledgeNotebookRevisionSchema,
     confirmRemoval: z.literal(true).optional(),
     reviewId: KnowledgeReviewIdSchema,
     knowledgePageId: KnowledgeProposalPageIdSchema,

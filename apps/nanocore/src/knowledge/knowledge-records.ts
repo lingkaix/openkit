@@ -5,6 +5,7 @@ import {
   entityIdPattern,
   KnowledgeBaseIdSchema,
   KnowledgeContentReferenceSchema,
+  KnowledgeNotebookRevisionSchema,
   type KnowledgeOwnerScope,
   KnowledgeSourceIdSchema,
   RequestIdSchema,
@@ -46,7 +47,7 @@ const headSchema = z.object({
   workspaceId: WorkspaceIdSchema,
   knowledgeBaseId: KnowledgeBaseIdSchema,
   // Notebook commit IDs are opaque retained Git identities, not content digests.
-  notebookCommit: z.string().min(1),
+  notebookCommit: KnowledgeNotebookRevisionSchema,
   schemaContent: controlKnowledgeContentSchema,
   requiredFeatures: requiredKnowledgeFeaturesSchema,
 });
@@ -245,8 +246,8 @@ const controlProposalSchema = z.object({
   workspaceId: WorkspaceIdSchema,
   knowledgeBaseId: KnowledgeBaseIdSchema,
   proposalId: z.string().regex(/^kp_[a-f0-9]{64}$/),
-  baseRevision: z.string().min(1),
-  candidateRevision: z.string().min(1),
+  baseRevision: KnowledgeNotebookRevisionSchema,
+  candidateRevision: KnowledgeNotebookRevisionSchema,
   contentDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
   documentContent: controlKnowledgeContentSchema,
   target: z
@@ -476,8 +477,8 @@ const controlUserMemoryProposalSchema = z.object({
   proposalId: z.string().regex(/^kp_[a-f0-9]{64}$/),
   draftRequestId: RequestIdSchema,
   proposalDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-  baseRevision: z.string().min(1),
-  candidateRevision: z.string().min(1),
+  baseRevision: KnowledgeNotebookRevisionSchema,
+  candidateRevision: KnowledgeNotebookRevisionSchema,
   contentDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
   changedPageIds: z.array(z.string().min(1)).min(1).max(256),
   targetAbsentAtDecision: z.boolean().nullable(),

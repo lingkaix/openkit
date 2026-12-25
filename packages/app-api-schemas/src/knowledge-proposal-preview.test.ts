@@ -7,8 +7,8 @@ import {
 const tuple = {
   proposalId: `kp_${'a'.repeat(64)}`,
   proposalDigest: `sha256:${'b'.repeat(64)}`,
-  baseRevision: 'base',
-  candidateRevision: 'candidate',
+  baseRevision: '1'.repeat(64),
+  candidateRevision: '2'.repeat(64),
   paths: ['note.md'],
 };
 

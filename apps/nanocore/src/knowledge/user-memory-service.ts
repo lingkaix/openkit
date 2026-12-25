@@ -98,6 +98,7 @@ import {
   createDefaultScopeKnowledgeSchemaText,
   KnowledgePageValidationError,
   parseOkfDocument,
+  parseScopeKnowledgeSchema,
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
   stringListFrontmatterField,
@@ -150,7 +151,7 @@ const MemorySourceFingerprintSchema = z
 
 const SuppressionPayloadSchema = z.object({
   pageId: z.string().min(1),
-  lastRevision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  lastRevision: z.string().regex(/^[a-f0-9]{64}$/),
   digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
   sourceFingerprints: z.array(MemorySourceFingerprintSchema),
   actorId: UserIdSchema,
@@ -182,7 +183,7 @@ const MemoryForgetIntentSchema = z
     requestId: z.uuid(),
     ownerScope: z.object({ kind: z.literal('user'), userId: z.string() }),
     pageId: z.string().min(1),
-    notebookRevision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+    notebookRevision: z.string().regex(/^[a-f0-9]{64}$/),
     digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     sourceFingerprints: z.array(MemorySourceFingerprintSchema),
     disclosure: z.object({
@@ -900,12 +901,15 @@ async function loadExistingUserMemoryAsync(
   if (!knowledgeBaseId || evidence.head.knowledgeBaseId !== knowledgeBaseId) {
     throw new NotebookError('recovery_required');
   }
-  const scopeSchemaText = await readUserScopeSchemaAsync(dataRoot, userId, signal);
   const notebookRevision = evidence.headRevision;
   const notebook = new KnowledgeNotebook({
     repositoryPath: repoPath,
     selectedRevision: notebookRevision,
   });
+  const scopeSchemaText = await notebook.readScopeSchemaAsync(notebookRevision);
+  if (!parseScopeKnowledgeSchema(scopeSchemaText).ok) {
+    throw new NotebookError('recovery_required');
+  }
   for (const acceptedRevision of evidence.acceptedProposalRevisions) {
     await assertRevisionInHeadAncestryAsync(notebook, acceptedRevision);
   }
@@ -959,7 +963,7 @@ async function initializeUserMemoryInsideGate(
     sourceReferences: [],
     externallyInfluenced: false,
   };
-  const revision = await notebook.prepareInitialRevision({ metadata }, 'async');
+  const revision = await notebook.prepareInitialRevision({ scopeSchemaText, metadata }, 'async');
   await fileWorkerSyncTree(repoPath, signal);
 
   const target = userTarget(dataRoot, userId);
@@ -2521,7 +2525,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
             externallyInfluenced: false,
           };
           const revision = await notebook.prepareInitialRevision(
-            { files: { [path]: normalized }, metadata },
+            { files: { [path]: normalized }, scopeSchemaText, metadata },
             'async'
           );
           await fileWorkerSyncTree(repoPath, context.signal);

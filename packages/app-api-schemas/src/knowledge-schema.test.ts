@@ -5,7 +5,7 @@ it('reports complete observed Workspace families without claiming migration or e
   const families = ['maintenance', 'proposals', 'indexes', 'trace-references'] as const;
   const report = {
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    notebookRevision: 'a'.repeat(40),
+    notebookRevision: 'a'.repeat(64),
     baseSchemaDigest: `sha256:${'b'.repeat(64)}`,
     candidateSchemaDigest: `sha256:${'c'.repeat(64)}`,
     coverage: 'workspace',

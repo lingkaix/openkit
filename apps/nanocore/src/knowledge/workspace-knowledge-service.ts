@@ -536,6 +536,7 @@ async function initializeWorkspaceKnowledgeInsideWrite(
   const initialRevision = await notebook.prepareInitialRevision(
     {
       files,
+      scopeSchemaText,
       metadata: {
         summary: 'Initialize Workspace notebook',
         changeRequest: { requestId, inputDigest },
@@ -639,17 +640,13 @@ export async function loadNotebookForHead(
   head: ControlKnowledgeHead,
   signal?: AbortSignal
 ): Promise<LoadedWorkspaceNotebook> {
-  const scopeSchemaText = await readVerifiedContentFileAsync(
-    workspaceRoot,
-    head.schemaContent,
-    signal
-  );
-  const parsedSchema = await fileWorkerParseScopeSchema(scopeSchemaText, signal);
-  if (!parsedSchema.ok) throw new NotebookError('recovery_required');
   const notebook = new KnowledgeNotebook({
     repositoryPath: notebookRepoPath(workspaceRoot),
     selectedRevision: head.notebookCommit,
   });
+  const scopeSchemaText = await notebook.readScopeSchemaAsync(head.notebookCommit);
+  const parsedSchema = await fileWorkerParseScopeSchema(scopeSchemaText, signal);
+  if (!parsedSchema.ok) throw new NotebookError('recovery_required');
   return { workspaceRoot, head, scopeSchemaText, notebook };
 }
 
