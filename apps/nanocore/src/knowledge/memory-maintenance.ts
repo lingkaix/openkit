@@ -25,6 +25,7 @@ import {
   mapMemoryError,
   proposeMaintainedMemory,
   publishMaintainedMemory,
+  readUserProposalForRevisionAsync,
 } from './user-memory-service.js';
 
 /*
@@ -124,6 +125,8 @@ export function createMemoryMaintenanceOperations(
       publish: (copy, delegation) =>
         publishMaintainedMemory(dataRoot, { ...copy, userId }, delegation),
       propose: (copy) => proposeMaintainedMemory(dataRoot, { ...copy, userId }),
+      readProposal: (proposalId, during) =>
+        readUserProposalForRevisionAsync(dataRoot, userId, proposalId, caller, during),
       effect: async (requestId) => {
         const storage = getCoreStorageClient(dataRoot);
         const left = await storage.read(

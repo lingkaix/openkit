@@ -117,7 +117,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     expect(listed0.pages).toEqual([]);
     expect(listed0.knowledgeBaseId).toMatch(/^kb_/);
 
-    // Concurrent creates from the same baseRevision: exactly one succeeds and one conflicts (A-FLT-58).
+    // Concurrent creates of the same page from the same baseRevision: exactly one succeeds and one conflicts (A-FLT-58, A-KNW-4).
     const settled = await Promise.allSettled([
       ops['knowledge.notebook.create'](
         {
@@ -135,9 +135,9 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
           baseRevision: listed0.notebookRevision,
-          path: 'second.md',
-          summary: 'Add second page',
-          content: makePage('Second', 'Body second', fixture.workspaceId),
+          path: 'first.md',
+          summary: 'Add conflicting first page',
+          content: makePage('First conflicting', 'Body second', fixture.workspaceId),
         },
         ctx
       ),

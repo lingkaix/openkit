@@ -52,8 +52,11 @@ import { withNotebookGate } from './notebook-gate.js';
 import { type NotebookPages, openNotebook, readStoredNotebook } from './notebook-pages.js';
 import {
   assertTouchedPathsUnchanged,
+  filterStaleOpenProposalsAsync,
   headCheckFailedError,
+  type RevisingProposalContext,
   resolveEditBaseAsync,
+  resolveProposalDraftTarget,
 } from './notebook-rebase.js';
 import {
   assertValidMaskReason,
@@ -728,18 +731,32 @@ export async function publishMaintainedServerNotebook(
 export async function proposeMaintainedServerNotebook(
   dataRoot: string,
   edit: NotebookCopy
-): Promise<{ readonly proposalId: string; readonly candidateRevision: string }> {
+): Promise<{
+  readonly proposalId: string;
+  readonly versionNumber: number;
+  readonly candidateRevision: string;
+}> {
   const { baseRevision, context, requestId, summary } = edit;
   return withNotebookGate(dataRoot, SERVER_SCOPE, async () => {
     const scope = scopeOf(dataRoot, context);
     const loaded = await loadForWrite(scope, true);
-    const proposalId = knowledgeProposalId(
-      SERVER_SCOPE,
-      loaded.head.knowledgeBaseId,
-      context.actorRef,
-      requestId
-    );
+    const existingRow = await readRow(scope, edit.proposalId);
+    const { proposalId, versionNumber } = resolveProposalDraftTarget({
+      requestedProposalId: edit.proposalId,
+      derivedProposalId: knowledgeProposalId(
+        SERVER_SCOPE,
+        loaded.head.knowledgeBaseId,
+        context.actorRef,
+        requestId
+      ),
+      existing: existingRow.proposal,
+      knowledgeBaseId: loaded.head.knowledgeBaseId,
+      kind: 'edit',
+      actor: context.actorRef,
+      requestId,
+    });
     const semanticInput = {
+      ...(edit.proposalId ? { proposalId: edit.proposalId } : {}),
       baseRevision,
       summary,
       changes: edit.changes,
@@ -754,7 +771,7 @@ export async function proposeMaintainedServerNotebook(
         requestId,
         actor: context.actorRef,
         proposalId,
-        versionNumber: 1,
+        versionNumber,
         baseRevision,
         kind: 'edit',
         requireHeadMatchesBase: true,
@@ -765,21 +782,23 @@ export async function proposeMaintainedServerNotebook(
     if (earlier) {
       return {
         proposalId: earlier.value.version.proposalId,
+        versionNumber: earlier.value.version.versionNumber,
         candidateRevision: earlier.value.version.proposedRevision,
       };
     }
-    const currentSuppressions = (await readRow(scope)).suppressions;
-    const { candidateRevision } = await prepareEdit(
+    const { commitBaseRevision, candidateRevision } = await prepareEdit(
       loaded,
       edit,
       {
         kind: 'proposal',
         proposalId,
       },
-      currentSuppressions
+      existingRow.suppressions,
+      { allowRebase: true }
     );
     if (
-      (await loaded.notebook.changedPagePathsAsync(baseRevision, candidateRevision)).length === 0
+      (await loaded.notebook.changedPagePathsAsync(commitBaseRevision, candidateRevision))
+        .length === 0
     ) {
       throw new OperationError(
         'invalid_request',
@@ -796,9 +815,9 @@ export async function proposeMaintainedServerNotebook(
         requestId,
         actor: context.actorRef,
         proposalId,
-        versionNumber: 1,
+        versionNumber,
         knowledgeBaseId: loaded.head.knowledgeBaseId,
-        baseRevision,
+        baseRevision: commitBaseRevision,
         proposedRevision: candidateRevision,
         kind: 'edit',
         requireHeadMatchesBase: true,
@@ -811,16 +830,93 @@ export async function proposeMaintainedServerNotebook(
       await loaded.notebook
         .syncProposalRefAsync({
           proposalId,
-          versionNumber: 1,
+          versionNumber: committed.value.version.versionNumber,
           proposedRevision: candidateRevision,
         })
         .catch(() => undefined);
     }
     return {
       proposalId: committed.value.version.proposalId,
+      versionNumber: committed.value.version.versionNumber,
       candidateRevision: committed.value.version.proposedRevision,
     };
   });
+}
+
+/** Reads an open Server Knowledge Proposal for revision onto the current head. */
+export async function readServerProposalForRevisionAsync(
+  scope: ServerKnowledgeScope,
+  proposalId: string
+): Promise<RevisingProposalContext> {
+  const { loaded, proposal } = await loadProposal(scope, proposalId);
+  if (
+    proposal.status === 'accepted' ||
+    proposal.status === 'rejected' ||
+    proposal.status === 'reversed'
+  ) {
+    throw new OperationError(
+      'conflict',
+      'Cannot revise a Server Knowledge Proposal that is already decided.',
+      409
+    );
+  }
+  const version = proposal.latestVersion;
+  const { paths, before, after, sourceReferences } = await readProposedVersionPages(
+    loaded,
+    version
+  );
+  const suppressions = indexActiveSuppressions(
+    'server-knowledge',
+    (await readRow(scope)).suppressions
+  );
+  if (
+    findProposalSuppressedPageIds({
+      suppressions,
+      pageScopeId: pageScopeOf(SERVER_SCOPE, loaded.head.knowledgeBaseId),
+      changedPaths: paths,
+      afterFiles: after,
+      sourceReferences,
+    }).length > 0
+  ) {
+    throw new OperationError('not_found', 'Knowledge Proposal was not found.', 404);
+  }
+  const inspected = await loaded.notebook.inspectRevisionAsync(version.proposedRevision);
+  return {
+    proposalId: version.proposalId,
+    versionNumber: version.versionNumber,
+    baseRevision: version.baseRevision,
+    candidateRevision: version.proposedRevision,
+    summary: inspected.metadata.summary,
+    changedPaths: [...paths],
+    changes: paths.map((path) => ({
+      path,
+      previousBase: before[path] ?? null,
+      proposed: after[path] ?? null,
+    })),
+  };
+}
+
+/** Lists open Server Knowledge Proposals whose touched pages moved since their latest version's base. */
+export async function listStaleOpenServerProposalsAsync(
+  scope: ServerKnowledgeScope
+): Promise<readonly { readonly proposalId: string; readonly versionNumber: number }[]> {
+  const { caller, client, options, target } = connect(scope);
+  let row: Awaited<ReturnType<typeof readRow>>;
+  try {
+    row = await client.read(target, ops.read, { caller, includeProposals: true }, options);
+  } catch (error) {
+    if (error instanceof ControlStoreWorkerError && error.code === 'not-open') return [];
+    throw error;
+  }
+  if (!row.head) return [];
+  const loaded = await openLoadedHead(scope.dataRoot, row.head);
+  const suppressions = indexActiveSuppressions('server-knowledge', row.suppressions);
+  return filterStaleOpenProposalsAsync(
+    loaded.notebook,
+    row.head.notebookCommit,
+    row.proposals,
+    suppressions
+  );
 }
 
 /** What the run with this request id has left in the notebook. */

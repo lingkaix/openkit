@@ -110,6 +110,7 @@ export interface MaintenanceEffect {
   /** The revision that the request published. */
   readonly notebookRevision: string | null;
   readonly proposalId: string | null;
+  readonly versionNumber?: number | null | undefined;
   readonly sourceId: string | null;
 }
 
@@ -3657,13 +3658,20 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           return row?.resource.startsWith(prefix) ? row.resource.slice(prefix.length) : null;
         };
         const proposalId = named('knowledge.proposal.draft', 'knowledge-proposal:');
+        const proposalState = proposalId
+          ? readNotebookProposalInTx(ctx.tx, proposalId, scopeKind, 'read', workspaceId)
+          : null;
+        const matchedVersion =
+          proposalState?.versions.find((entry) => entry.requestId === input.requestId) ??
+          proposalState?.latestVersion ??
+          null;
         return {
           baseRevision: proposalId
-            ? (readNotebookProposalInTx(ctx.tx, proposalId, scopeKind, 'read', workspaceId)
-                ?.latestVersion.baseRevision ?? null)
+            ? (matchedVersion?.baseRevision ?? null)
             : named(MAINTENANCE_ADMITTED, 'knowledge-notebook:'),
           notebookRevision: named('knowledge.notebook.maintain', 'knowledge-notebook:'),
           proposalId,
+          versionNumber: matchedVersion?.versionNumber ?? null,
           sourceId: named('knowledge.source.register', 'knowledge-source:'),
         };
       },

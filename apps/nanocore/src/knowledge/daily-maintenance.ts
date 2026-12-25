@@ -40,6 +40,13 @@ import {
   type KnowledgeMaintenanceScheduleTurn,
   scanDailyKnowledgeMaintenance,
 } from './knowledge-maintenance-schedule.js';
+import { listStaleOpenServerProposalsAsync } from './server-knowledge-service.js';
+import { listStaleOpenUserProposalsAsync } from './user-memory-service.js';
+import { listStaleOpenWorkspaceProposalsAsync } from './workspace-knowledge-service.js';
+
+const STALE_PROPOSAL_INSTRUCTION =
+  'Revise this open Proposal against the current notebook revision so a person can review the updated version.';
+const MAX_DAILY_STALE_PROPOSALS = 5;
 
 /**
  * Keeps one notebook current. It does not ask the run to learn from recent conversations.
@@ -448,6 +455,67 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
     return turns;
   }
 
+  /** Revises open Proposals whose touched pages moved on head, sequentially after the daily pass. */
+  async function reviseStaleProposals(due: Due): Promise<void> {
+    if (shutdown.aborted) return;
+    let stale: readonly { readonly proposalId: string; readonly versionNumber: number }[];
+    try {
+      stale =
+        due.ownerScope.kind === 'workspace'
+          ? await listStaleOpenWorkspaceProposalsAsync(
+              dataRoot,
+              due.ownerScope.workspaceId,
+              due.caller,
+              shutdown
+            )
+          : due.ownerScope.kind === 'user'
+            ? await listStaleOpenUserProposalsAsync(
+                dataRoot,
+                due.ownerScope.userId,
+                due.caller,
+                shutdown
+              )
+            : await listStaleOpenServerProposalsAsync({
+                dataRoot,
+                caller: due.caller,
+                signal: shutdown,
+              });
+    } catch (error) {
+      if (!shutdown.aborted) logRedactedErrorCause('knowledge_daily_maintenance_failed', error);
+      return;
+    }
+    for (const item of stale.slice(0, MAX_DAILY_STALE_PROPOSALS)) {
+      if (shutdown.aborted) return;
+      const requestId = uuidv5(
+        JSON.stringify([
+          due.command,
+          due.ownerScope,
+          dayOf(),
+          'proposal',
+          item.proposalId,
+          item.versionNumber,
+        ])
+      );
+      try {
+        await services.invoke(
+          due.command,
+          {
+            requestId,
+            proposalId: item.proposalId,
+            instruction: STALE_PROPOSAL_INSTRUCTION,
+            ...(due.inputWorkspaceId ? { workspaceId: due.inputWorkspaceId } : {}),
+          },
+          { kind: 'public', actor: due.actor, signal: shutdown }
+        );
+      } catch (error) {
+        if (shutdown.aborted) return;
+        const code = codeOf(error);
+        if (code === 'conflict' || code === 'not_found' || code === 'thread_busy') continue;
+        logRedactedErrorCause('knowledge_daily_maintenance_failed', error);
+      }
+    }
+  }
+
   /**
    * Retains the Turn, then hands back the model work.
    * The scan does not wait for that work. A skip leaves no Turn.
@@ -485,7 +553,9 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
         const start = takeScheduledModelStart(requestId);
         return {
           execute: () => {
-            const pending = (start?.() ?? Promise.resolve()).finally(release);
+            const pending = (start?.() ?? Promise.resolve())
+              .finally(release)
+              .then(() => reviseStaleProposals(due));
             const settled = pending.catch((caught) => {
               if (!shutdown.aborted)
                 logRedactedErrorCause('knowledge_daily_maintenance_failed', caught);

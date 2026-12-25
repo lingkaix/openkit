@@ -107,8 +107,11 @@ import {
 import { withNotebookGate } from './notebook-gate.js';
 import {
   assertTouchedPathsUnchanged,
+  filterStaleOpenProposalsAsync,
   headCheckFailedError,
+  type RevisingProposalContext,
   resolveEditBaseAsync,
+  resolveProposalDraftTarget,
 } from './notebook-rebase.js';
 import {
   assertValidMaskReason,
@@ -379,6 +382,8 @@ export async function readHeadOffMain(
   options?: {
     readonly target?: StorageDbTarget<'workspace'> | undefined;
     readonly knowledgeBaseId?: string | undefined;
+    readonly proposalId?: string | undefined;
+    readonly includeProposals?: boolean | undefined;
     readonly checkThreadIds?: readonly string[] | undefined;
     readonly checkTurnIds?: readonly string[] | undefined;
     readonly checkItemIds?: readonly string[] | undefined;
@@ -398,6 +403,8 @@ export async function readHeadOffMain(
       workspaceId,
       caller,
       ...(options?.knowledgeBaseId ? { knowledgeBaseId: options.knowledgeBaseId } : {}),
+      ...(options?.proposalId ? { proposalId: options.proposalId } : {}),
+      ...(options?.includeProposals ? { includeProposals: true } : {}),
       ...(options?.checkThreadIds?.length ? { checkThreadIds: [...options.checkThreadIds] } : {}),
       ...(options?.checkTurnIds?.length ? { checkTurnIds: [...options.checkTurnIds] } : {}),
       ...(options?.checkItemIds?.length ? { checkItemIds: [...options.checkItemIds] } : {}),
@@ -1194,6 +1201,7 @@ export interface MaintainedNotebookEdit {
   readonly workspaceId: string;
   /** The same for each attempt of one run, so that the run changes the notebook at most once. */
   readonly requestId: string;
+  readonly proposalId?: string | undefined;
   readonly baseRevision: string;
   readonly summary: string;
   readonly changes: Readonly<Record<string, string | null>>;
@@ -1234,19 +1242,36 @@ const inPathOrder = (changes: Readonly<Record<string, string | null>>) =>
 export async function proposeMaintainedNotebook(
   dataRoot: string,
   edit: MaintainedNotebookEdit
-): Promise<{ readonly proposalId: string; readonly candidateRevision: string }> {
+): Promise<{
+  readonly proposalId: string;
+  readonly versionNumber: number;
+  readonly candidateRevision: string;
+}> {
   const { workspaceId, requestId, baseRevision, summary, context } = edit;
   const { actorRef: actor, caller, signal } = context;
   const ownerScope = { kind: 'workspace' as const, workspaceId };
   return withWorkspaceKnowledgeWrite(dataRoot, workspaceId, async () => {
     const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
-    const headRow = await readHeadOffMain(dataRoot, workspaceId, caller, { target, signal });
+    const headRow = await readHeadOffMain(dataRoot, workspaceId, caller, {
+      target,
+      ...(edit.proposalId ? { proposalId: edit.proposalId } : {}),
+      signal,
+    });
     if (!headRow.head) throw new NotebookError('conflict');
     const { knowledgeBaseId } = headRow.head;
-    const proposalId = knowledgeProposalId(ownerScope, knowledgeBaseId, actor, requestId);
+    const { proposalId, versionNumber } = resolveProposalDraftTarget({
+      requestedProposalId: edit.proposalId,
+      derivedProposalId: knowledgeProposalId(ownerScope, knowledgeBaseId, actor, requestId),
+      existing: headRow.proposal,
+      knowledgeBaseId,
+      kind: 'edit',
+      actor,
+      requestId,
+    });
     const submittedContentDigest = pageDigest(JSON.stringify(inPathOrder(edit.changes)));
     const semanticInput = {
       workspaceId,
+      ...(edit.proposalId ? { proposalId: edit.proposalId } : {}),
       baseRevision,
       knowledgePageId: null,
       contentDigest: submittedContentDigest,
@@ -1261,7 +1286,7 @@ export async function proposeMaintainedNotebook(
         requestId,
         actor,
         proposalId,
-        versionNumber: 1,
+        versionNumber,
         baseRevision,
         kind: 'edit',
         requireHeadMatchesBase: true,
@@ -1272,19 +1297,23 @@ export async function proposeMaintainedNotebook(
     if (replay) {
       return {
         proposalId: replay.value.version.proposalId,
+        versionNumber: replay.value.version.versionNumber,
         candidateRevision: replay.value.version.proposedRevision,
       };
     }
 
-    const { loaded, changes, sourceReferences } = await prepareNotebookEdit(dataRoot, {
-      ...edit,
-      target,
-      reviewState: 'delegated',
-      requireExactHead: true,
-      computeChanges: async () => edit.changes,
-    });
+    const { loaded, commitBaseRevision, changes, sourceReferences } = await prepareNotebookEdit(
+      dataRoot,
+      {
+        ...edit,
+        target,
+        reviewState: 'delegated',
+        requireExactHead: false,
+        computeChanges: async () => edit.changes,
+      }
+    );
     const candidateRevision = await loaded.notebook.prepareAsync({
-      baseRevision,
+      baseRevision: commitBaseRevision,
       changes,
       metadata: {
         summary,
@@ -1294,13 +1323,15 @@ export async function proposeMaintainedNotebook(
         sourceReferences: [...sourceReferences],
         externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
           loaded.notebook,
-          baseRevision,
-          context
+          commitBaseRevision,
+          context,
+          commitBaseRevision === baseRevision ? [] : [baseRevision]
         ),
       },
     });
     if (
-      (await loaded.notebook.changedPagePathsAsync(baseRevision, candidateRevision)).length === 0
+      (await loaded.notebook.changedPagePathsAsync(commitBaseRevision, candidateRevision))
+        .length === 0
     ) {
       throw new OperationError(
         'invalid_request',
@@ -1319,9 +1350,9 @@ export async function proposeMaintainedNotebook(
         requestId,
         actor,
         proposalId,
-        versionNumber: 1,
+        versionNumber,
         knowledgeBaseId: loaded.head.knowledgeBaseId,
-        baseRevision,
+        baseRevision: commitBaseRevision,
         proposedRevision: candidateRevision,
         kind: 'edit',
         requireHeadMatchesBase: true,
@@ -1334,16 +1365,104 @@ export async function proposeMaintainedNotebook(
       await loaded.notebook
         .syncProposalRefAsync({
           proposalId,
-          versionNumber: 1,
+          versionNumber: committed.value.version.versionNumber,
           proposedRevision: candidateRevision,
         })
         .catch(() => undefined);
     }
     return {
       proposalId: committed.value.version.proposalId,
+      versionNumber: committed.value.version.versionNumber,
       candidateRevision: committed.value.version.proposedRevision,
     };
   });
+}
+
+/** Reads an open Workspace Proposal for revision onto the current head. */
+export async function readWorkspaceProposalForRevisionAsync(
+  dataRoot: string,
+  workspaceId: string,
+  proposalId: string,
+  context: AdmittedOperationContext
+): Promise<RevisingProposalContext> {
+  const target = await workspaceTarget(dataRoot, workspaceId, {
+    access: 'read',
+    signal: context.signal,
+  });
+  const opened = await openProposal(dataRoot, { workspaceId, proposalId }, context, target);
+  if (!opened) throw unknownProposal();
+  const { loaded, proposal, suppressions } = opened;
+  if (
+    proposal.status === 'accepted' ||
+    proposal.status === 'rejected' ||
+    proposal.status === 'reversed'
+  ) {
+    throw new OperationError(
+      'conflict',
+      'Cannot revise a Knowledge Proposal that is already decided.',
+      409
+    );
+  }
+  const version = proposal.latestVersion;
+  const inspected = await inspectProposalVersionInGit(loaded.notebook, version);
+  await assertVisible(viewOf(dataRoot, loaded, context), inspected.comparison);
+  const [beforeAll, afterAll] = await Promise.all([
+    loaded.notebook.readContentAsync(version.baseRevision),
+    loaded.notebook.readContentAsync(version.proposedRevision),
+  ]);
+  const pageScopeId = pageScopeOf({ kind: 'workspace', workspaceId }, loaded.head.knowledgeBaseId);
+  if (
+    suppressions.records.length > 0 &&
+    findProposalSuppressedPageIds({
+      suppressions,
+      pageScopeId,
+      changedPaths: inspected.changedPaths,
+      afterFiles: afterAll,
+      sourceReferences: inspected.metadata.sourceReferences,
+    }).length > 0
+  ) {
+    throw unknownProposal();
+  }
+  return {
+    proposalId: version.proposalId,
+    versionNumber: version.versionNumber,
+    baseRevision: version.baseRevision,
+    candidateRevision: version.proposedRevision,
+    summary: inspected.metadata.summary,
+    changedPaths: [...inspected.changedPaths],
+    changes: inspected.changedPaths.map((path) => ({
+      path,
+      previousBase: beforeAll[path] ?? null,
+      proposed: afterAll[path] ?? null,
+    })),
+  };
+}
+
+/** Lists open Workspace Proposals whose touched pages moved since their latest version's base. */
+export async function listStaleOpenWorkspaceProposalsAsync(
+  dataRoot: string,
+  workspaceId: string,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<readonly { readonly proposalId: string; readonly versionNumber: number }[]> {
+  const readRes = await readHeadOffMain(dataRoot, workspaceId, caller, {
+    includeProposals: true,
+    signal,
+  });
+  if (!readRes.head) return [];
+  const loaded = await loadNotebookForHead(
+    workspaceId,
+    workspaceRootPath(dataRoot, workspaceId),
+    readRes.head,
+    signal
+  );
+  const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+  return filterStaleOpenProposalsAsync(
+    loaded.notebook,
+    readRes.head.notebookCommit,
+    readRes.proposals,
+    suppressions
+  );
 }
 
 interface InspectedProposalVersion {
@@ -2373,6 +2492,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
         }
         const semanticInput: Record<string, unknown> = {
           workspaceId,
+          ...(input.proposalId === undefined ? {} : { proposalId: input.proposalId }),
           baseRevision: input.baseRevision,
           knowledgePageId: input.knowledgePageId,
           contentDigest: input.contentDigest,
@@ -2388,17 +2508,28 @@ export function createKnowledgeOperationImplementations(dependencies: {
           const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
           const readRes = await readHeadOffMain(dataRoot, workspaceId, context.caller, {
             target: writeTarget,
+            ...(input.proposalId ? { proposalId: input.proposalId } : {}),
             signal: context.signal,
           });
           if (!readRes.head) {
             throw new NotebookError('conflict');
           }
-          const proposalId = knowledgeProposalId(
-            ownerScope,
-            readRes.head.knowledgeBaseId,
+          const { proposalId, versionNumber } = resolveProposalDraftTarget({
+            requestedProposalId: input.proposalId,
+            derivedProposalId: knowledgeProposalId(
+              ownerScope,
+              readRes.head.knowledgeBaseId,
+              actor,
+              requestId
+            ),
+            existing: readRes.proposal,
+            knowledgeBaseId: readRes.head.knowledgeBaseId,
+            kind: 'edit',
             actor,
-            requestId
-          );
+            requestId,
+          });
+          const draftOperationId = (ver: number) =>
+            `kmop_${sha256Hex(JSON.stringify([workspaceId, proposalId, ver, requestId])).slice(0, 32)}`;
           const replay = await getCoreStorageClient(dataRoot).findReplay(
             writeTarget,
             workspaceNotebookStorageOperations.ops.draftProposal,
@@ -2408,7 +2539,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               requestId,
               actor,
               proposalId,
-              versionNumber: 1,
+              versionNumber,
               baseRevision: input.baseRevision,
               kind: 'edit',
               requireHeadMatchesBase: true,
@@ -2449,7 +2580,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               throw new NotebookError('recovery_required');
             }
             return KnowledgeManagerDraftProposalResponseSchema.parse({
-              operationId: `kmop_${randomUUID()}`,
+              operationId: draftOperationId(version.versionNumber),
               operation: 'draft-proposal',
               workspaceId,
               caller: managerCallerKind(context),
@@ -2636,7 +2767,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               requestId,
               actor,
               proposalId,
-              versionNumber: 1,
+              versionNumber,
               knowledgeBaseId: loaded.head.knowledgeBaseId,
               baseRevision: input.baseRevision,
               proposedRevision: candidateRevision,
@@ -2651,7 +2782,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             await loaded.notebook
               .syncProposalRefAsync({
                 proposalId,
-                versionNumber: 1,
+                versionNumber: committed.value.version.versionNumber,
                 proposedRevision: candidateRevision,
               })
               .catch(() => undefined);
@@ -2675,7 +2806,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             createdAt: committed.value.version.createdAt,
           };
           return KnowledgeManagerDraftProposalResponseSchema.parse({
-            operationId: `kmop_${randomUUID()}`,
+            operationId: draftOperationId(committed.value.version.versionNumber),
             operation: 'draft-proposal',
             workspaceId,
             caller: managerCallerKind(context),
