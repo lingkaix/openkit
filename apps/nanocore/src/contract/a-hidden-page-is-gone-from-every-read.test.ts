@@ -287,6 +287,33 @@ describe.each(THREE_NOTEBOOKS)('%s', (name) => {
     ok(await notebook.decide(open, 'rejected'));
   });
 
+  it('is not described by an open Proposal that changes the overview', async () => {
+    // A-KNW-27
+    const notebook = notebooks[name];
+    await notebook.publish({ weir: 'The weir is closed.' });
+    const listed = '# Overview\n\n- [Weir](weir.md) - where the dipper nests';
+    const base = await notebook.publish({ index: listed });
+    const open = await notebook.propose({ index: '# Overview\n\nNothing is listed.' });
+    const [operation, { decision: _, candidateRevision: __, ...named }] = notebook.decisionOn(
+      open,
+      'rejected'
+    );
+    const read = () =>
+      notebook.call(operation.replace(/decide$/, 'read'), { ...named, path: 'index.md' });
+    expect(ok(await read()).before).toContain('dipper');
+
+    await notebook.hide(base, 'weir');
+    expect((await read()).raw).not.toContain('dipper');
+
+    // The next version is made without it too, when there can be one.
+    provider.requests.length = 0;
+    await notebook
+      .maintain({ index: '# Overview\n\nNothing is listed now.' }, 'Say it anew', open.proposalId)
+      .catch((error: Error) => expect(error.message).toMatch(/not[ _]found|unavailable|40[349]/));
+    expect(JSON.stringify(provider.requests)).not.toContain('dipper');
+    expect((await read()).raw).not.toContain('dipper');
+  });
+
   it('does not stop the work on a page that has a link to it', async () => {
     const notebook = notebooks[name];
     await notebook.publish({ cellar: 'The cellar is dry.' });

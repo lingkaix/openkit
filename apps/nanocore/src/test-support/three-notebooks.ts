@@ -100,11 +100,20 @@ export function openThreeNotebooks({ core, provider, team }: Arranged) {
     };
     return {
       person,
-      /** Lets the Knowledge Manager hand in these changes, and answers what became of the run. */
-      async maintain(changes: PageChanges, summary = `Change ${Object.keys(changes)}`) {
-        const refusal = playEdit(provider, changes, (id, body) => page(id, body, of), summary);
+      /**
+       * Lets the Knowledge Manager hand in these changes, and answers what became of the run. With a
+       * Proposal, they are its next version.
+       */
+      async maintain(
+        changes: PageChanges,
+        summary = `Change ${Object.keys(changes)}`,
+        proposalId?: string
+      ) {
+        const textOf = (id: string, body: string) =>
+          id === 'index' ? `---\nokf_version: "0.3"\n---\n${body}\n` : page(id, body, of);
+        const refusal = playEdit(provider, changes, textOf, summary);
         const [operation, input] = kind.maintain;
-        const reply = await call(operation, { ...input, instruction: summary });
+        const reply = await call(operation, { ...input, instruction: summary, proposalId });
         if (refusal()) throw new Error(refusal());
         return ok(reply);
       },
