@@ -1292,7 +1292,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
           ],
         })
       )
-    ).toThrow(/recovery_required|sandbox-drain-intent-schema/u);
+    ).toThrow(/Recovery is required/u);
 
     // Pre-S8 sp-j1: row without schemaVersion and closeDeadlineAt decodes as not recorded.
     expect(parseParticipantCloseIntent(JSON.stringify({ kind: 'legacy' }))).toEqual({
