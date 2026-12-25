@@ -105,6 +105,7 @@ async function withDatabasesHeld<T>(
     ]);
     const holds = [
       (next: () => Promise<T>) => client.withDatabaseHold('nanohost', next),
+      (next: () => Promise<T>) => client.withDatabaseHold('server-knowledge', next),
       ...userIds.map(
         (id) => (next: () => Promise<T>) => client.withDatabaseHold(`user:${id}`, next)
       ),

@@ -6,8 +6,8 @@ import { getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
-  knowledgeStorageOperations,
-  userMemoryStorageOperations,
+  userNotebookStorageOperations,
+  workspaceNotebookStorageOperations,
 } from '../storage-operations/knowledge.js';
 import type {
   Copy,
@@ -128,14 +128,14 @@ export function createMemoryMaintenanceOperations(
         const storage = getCoreStorageClient(dataRoot);
         const left = await storage.read(
           userTarget(dataRoot, userId),
-          userMemoryStorageOperations.ops.maintenanceEffect,
+          userNotebookStorageOperations.ops.maintenanceEffect,
           { userId, caller, requestId }
         );
         if (left.baseRevision) return left;
         // The revision that the request met is with its Turn, in the personal Workspace.
         const { baseRevision } = await storage.read(
           await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
-          knowledgeStorageOperations.ops.maintenanceEffect,
+          workspaceNotebookStorageOperations.ops.maintenanceEffect,
           { workspaceId, caller, requestId }
         );
         return { ...left, baseRevision };

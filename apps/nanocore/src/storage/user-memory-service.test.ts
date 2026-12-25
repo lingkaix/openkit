@@ -1,11 +1,12 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { type ActorRef, allocateEntityId, deriveEntityId } from '@openkit/protocol';
+import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
   checkMemoryForgetCommandIntent,
   createUserMemoryOperationImplementations,
@@ -15,14 +16,13 @@ import {
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { createPendingRequestOperationImplementations } from '../pending-request-operations.js';
-import { userMemoryStorageOperations } from '../storage-operations/knowledge.js';
+import { userNotebookStorageOperations } from '../storage-operations/knowledge.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   CoreStorageClient,
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
 } from './core-write-entry.js';
-import * as fileWorkerClient from './file-worker-client.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { userDbPath, userMemoryRoot, workspaceDbPath } from './fs-layout.js';
 import {
@@ -83,10 +83,6 @@ function makeUserContext(
     requestId: randomUUID(),
     signal: new AbortController().signal,
   };
-}
-
-function sha256(text: string): string {
-  return `sha256:${createHash('sha256').update(text).digest('hex')}`;
 }
 
 describe('user-memory-service (off-Main User Memory operations)', () => {
@@ -406,9 +402,6 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       userDbSrc
         .prepare('UPDATE audit_events SET created_at = ?, occurred_at = ? WHERE request_id = ?')
         .run(oldSrcCreated, oldSrcCreated, firstSourceReqId);
-      userDbSrc
-        .prepare('UPDATE user_memory_heads SET updated_at = ? WHERE user_id = ?')
-        .run(oldSrcCreated, aliceId);
     } finally {
       userDbSrc.close();
     }
@@ -477,7 +470,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       payload,
       options
     ) {
-      if (!failedOnce && operation.op === 'knowledge.memory.update-commit') {
+      if (!failedOnce && operation.op === userNotebookStorageOperations.ops.publish.op) {
         failedOnce = true;
         return Promise.reject(new ControlStoreWorkerError('unavailable', 'not-committed'));
       }
@@ -510,9 +503,6 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
           'UPDATE audit_events SET created_at = ?, occurred_at = ? WHERE request_id IN (?, ?)'
         )
         .run(pastCreated, pastCreated, reqCreate, reqV2);
-      userDb
-        .prepare('UPDATE user_memory_heads SET created_at = ?, updated_at = ? WHERE user_id = ?')
-        .run(pastCreated, pastCreated, aliceId);
     } finally {
       userDb.close();
     }
@@ -674,7 +664,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     });
   });
 
-  it('A3: refuses an uncommitted accepted Review file on read and decide, and commits user.sqlite before review persistence on real acceptance', async () => {
+  it('A3: commits User Memory Proposal decisions in user.sqlite without writing Review files and replays aged decisions cleanly', async () => {
     const aliceId = allocateEntityId('usr');
     const fixture = createStorageFixture([aliceId]);
     fixtures.push(fixture);
@@ -696,9 +686,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       aliceCtx
     );
 
-    // Stage and register a valid Agent Proposal in user_memory_proposals + Git + Markdown.
     const draftReqId = randomUUID();
-    const ownerScope = { kind: 'user' as const, userId: aliceId };
     const proposedBytes = makeUserMemoryPage(aliceId, 'Proposed', 'Agent suggested preference.');
     const memoryRoot = userMemoryRoot(dataRoot, aliceId);
     const drafted = await draftUserMemoryProposalAsync({
@@ -715,66 +703,6 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     const { proposalId, candidateRevision } = drafted;
     const preview = await ops['memory.proposal.read']({ proposalId, offset: 0 }, aliceCtx);
 
-    // Simulate an isolated uncommitted accepted Review file WITHOUT committing user.sqlite or publishing Git.
-    const decideReqId = randomUUID();
-    const reviewsDir = join(memoryRoot, 'reviews');
-    mkdirSync(reviewsDir, { recursive: true });
-    const reviewFilePath = join(reviewsDir, `${proposalId}.json`);
-    writeFileSync(
-      reviewFilePath,
-      JSON.stringify({
-        ownerScope,
-        proposalId,
-        decisions: [
-          {
-            reviewId: deriveEntityId('kr', {
-              ownerScope,
-              proposalId,
-              requestId: decideReqId,
-            }),
-            proposalId,
-            ownerScope,
-            requestId: decideReqId,
-            decision: 'accepted',
-            actor: { kind: 'user', id: aliceId },
-            proposalDigest: preview.proposalDigest,
-            baseRevision: preview.baseRevision,
-            candidateRevision: preview.candidateRevision,
-            changedPageIds: ['proposed'],
-            contentDigest: sha256(
-              JSON.stringify([{ path: 'proposed.md', content: proposedBytes }])
-            ),
-            targetAbsentAtDecision: true,
-            decidedAt: '2026-12-22T00:01:00.000Z',
-          },
-        ],
-      }),
-      'utf8'
-    );
-
-    // Read path and repeat decide MUST both fail closed with recovery_required (never report applied!).
-    await expect(
-      ops['memory.proposal.read']({ proposalId, offset: 0 }, aliceCtx)
-    ).rejects.toMatchObject({
-      code: 'recovery_required',
-    });
-    await expect(
-      ops['memory.proposal.decide'](
-        {
-          proposalId,
-          requestId: decideReqId,
-          decision: 'accepted',
-          proposalDigest: preview.proposalDigest,
-          baseRevision: preview.baseRevision,
-          candidateRevision: preview.candidateRevision,
-        },
-        aliceCtx
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required' });
-    expect((await ops['memory.read']({ pageId: 'proposed' }, aliceCtx)).page).toBeNull();
-
-    // Remove the uncommitted Review file and run a real acceptance -> commits user.sqlite, publishes, replays cleanly.
-    rmSync(reviewFilePath);
     const decideInput = {
       proposalId,
       requestId: randomUUID(),
@@ -786,6 +714,8 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     const accepted = await ops['memory.proposal.decide'](decideInput, aliceCtx);
     expect(accepted.status).toBe('accepted');
     expect(accepted.application?.notebookRevision).toBe(candidateRevision);
+    expect(existsSync(join(memoryRoot, 'proposals'))).toBe(false);
+    expect(existsSync(join(memoryRoot, 'reviews'))).toBe(false);
     expect((await ops['memory.read']({ pageId: 'proposed' }, aliceCtx)).page?.content).toContain(
       'Agent suggested preference.'
     );
@@ -805,19 +735,20 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       userDbProp
         .prepare('UPDATE audit_events SET created_at = ?, occurred_at = ? WHERE request_id = ?')
         .run(oldCreated, oldCreated, decideInput.requestId);
-      const propRow = userDbProp
-        .prepare('SELECT reviews_json FROM user_memory_proposals WHERE proposal_id = ?')
-        .get(proposalId) as { reviews_json: string };
-      const reviews = JSON.parse(propRow.reviews_json) as Array<Record<string, unknown>>;
-      reviews[0]!.decidedAt = oldCreated;
+      const triggerSql = (
+        userDbProp
+          .prepare(
+            "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'notebook_decisions_no_update'"
+          )
+          .get() as { sql: string }
+      ).sql;
+      userDbProp.exec('DROP TRIGGER notebook_decisions_no_update');
       userDbProp
         .prepare(
-          'UPDATE user_memory_proposals SET reviews_json = ?, updated_at = ? WHERE proposal_id = ?'
+          'UPDATE notebook_decisions SET decided_at = ? WHERE proposal_id = ? AND request_id = ?'
         )
-        .run(JSON.stringify(reviews), oldCreated, proposalId);
-      userDbProp
-        .prepare('UPDATE user_memory_heads SET updated_at = ? WHERE user_id = ?')
-        .run(oldCreated, aliceId);
+        .run(oldCreated, proposalId, decideInput.requestId);
+      userDbProp.exec(triggerSql);
     } finally {
       userDbProp.close();
     }
@@ -825,15 +756,13 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       ...accepted,
       review: { ...accepted.review, decidedAt: oldCreated },
     };
-    // Remove the stale Review projection file so replay proves SQLite alone returns exact decidedAt.
-    rmSync(reviewFilePath);
     expect(await ops['memory.proposal.decide'](decideInput, aliceCtx)).toEqual(agedAccepted);
     await expect(
       ops['memory.proposal.decide']({ ...decideInput, decision: 'rejected' }, aliceCtx)
     ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
   });
 
-  it('A3-cut2 (CR-MEMORY-DECISION-1222): commits final decision in user.sqlite, succeeds when post-commit Review file write fails, and reads exact original decidedAt + blocks contrary decisions without a Review file after reopen', async () => {
+  it('Case 8 / A3-cut2: commits final decision in user.sqlite, succeeds when post-commit refs/heads/published sync fails, returns the exact published revision on repeat, and blocks contrary decisions after reopen', async () => {
     const aliceId = allocateEntityId('usr');
     const fixture = createStorageFixture([aliceId]);
     fixtures.push(fixture);
@@ -872,20 +801,10 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     const { proposalId } = drafted;
     const preview = await ops['memory.proposal.read']({ proposalId, offset: 0 }, aliceCtx);
 
-    // Fail fileWorkerWriteAtomic ONCE when writing the rebuildable reviews/<proposalId>.json projection after SQLite commit.
-    const origWriteAtomic = fileWorkerClient.fileWorkerWriteAtomic;
-    let failedReviewWrite = false;
-    const writeSpy = vi
-      .spyOn(fileWorkerClient, 'fileWorkerWriteAtomic')
-      .mockImplementation((path, bytes, options) => {
-        if (!failedReviewWrite && path.endsWith(`${proposalId}.json`)) {
-          failedReviewWrite = true;
-          return Promise.reject(
-            new fileWorkerClient.FileWorkerError('io_error', 'Simulated Review file write failure')
-          );
-        }
-        return origWriteAtomic(path, bytes, options);
-      });
+    // Simulate a crash between SQLite commit and refs/heads/published update.
+    const refSpy = vi
+      .spyOn(KnowledgeNotebook.prototype, 'syncPublishedRefAsync')
+      .mockRejectedValueOnce(new Error('Simulated post-SQL ref sync failure'));
 
     const acceptInput = {
       proposalId,
@@ -896,21 +815,20 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       candidateRevision: preview.candidateRevision,
     };
     const accepted = await ops['memory.proposal.decide'](acceptInput, aliceCtx);
-    writeSpy.mockRestore();
-    expect(failedReviewWrite).toBe(true);
+    refSpy.mockRestore();
     expect(accepted.status).toBe('accepted');
     expect(accepted.review.decidedAt).not.toBe('1970-01-01T00:00:00.000Z');
-    expect(existsSync(join(memoryRoot, 'reviews', `${proposalId}.json`))).toBe(false);
+    expect(existsSync(join(memoryRoot, 'reviews'))).toBe(false);
 
-    const assertTruthWithoutReviewFile = async (
+    const assertTruthAfterLaggingRef = async (
       currentOps: ReturnType<typeof createUserMemoryOperationImplementations>
     ) => {
-      // 1. memory.read shows the accepted page.
+      // 1. memory.read shows the accepted page from SQL head even while refs/heads/published lags.
       expect(
         (await currentOps['memory.read']({ pageId: 'proposed2' }, aliceCtx)).page?.content
       ).toContain('Agent suggested preference 2.');
 
-      // 2. memory.proposal.read returns the verified preview cleanly with zero Review file.
+      // 2. memory.proposal.read returns the verified preview cleanly.
       const readBack = await currentOps['memory.proposal.read'](
         { proposalId, offset: 0 },
         aliceCtx
@@ -927,7 +845,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       expect(listed.proposals[0]!.status).toBe('accepted');
       expect(listed.proposals[0]!.reviews).toEqual([accepted.review]);
 
-      // 4. Exact retry returns the EXACT original committed Review (same reviewId and decidedAt).
+      // 4. Case 8: Accepting the exact same version again returns the exact same published revision once.
       expect(await currentOps['memory.proposal.decide'](acceptInput, aliceCtx)).toEqual(accepted);
 
       // 5. Contrary decision with a fresh requestId MUST return 409 conflict and NEVER commit rejection.
@@ -948,17 +866,23 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       await expect(
         getCoreStorageClient(dataRoot).write(
           userTarget(dataRoot, aliceId),
-          userMemoryStorageOperations.ops.proposalDecideCommit,
+          userNotebookStorageOperations.ops.decideProposal,
           {
             userId: aliceId,
             caller: aliceCtx.caller,
             requestId: directReqId,
             actor: { kind: 'user', id: aliceId },
             proposalId,
-            decision: 'rejected',
-            proposalDigest: preview.proposalDigest,
+            versionNumber: 1,
             baseRevision: preview.baseRevision,
-            candidateRevision: preview.candidateRevision,
+            proposedRevision: preview.candidateRevision,
+            decision: 'rejected',
+            semanticInput: {
+              userId: aliceId,
+              proposalId,
+              versionNumber: 1,
+              decision: 'rejected',
+            },
           }
         )
       ).rejects.toMatchObject({ code: 'conflict' });
@@ -979,7 +903,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     };
 
     // Verify before reopen.
-    await assertTruthWithoutReviewFile(ops);
+    await assertTruthAfterLaggingRef(ops);
 
     // Reopen fresh storage clients and file worker on the same dataRoot and re-verify.
     fixture.workspace.close();
@@ -990,7 +914,7 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       dataRoot,
       runtimeConfig: createRuntimeConfigManager({ dataRoot }),
     });
-    await assertTruthWithoutReviewFile(reopenedOps);
+    await assertTruthAfterLaggingRef(reopenedOps);
   });
 
   it('refuses a retained forget intent that still holds the page text', async () => {

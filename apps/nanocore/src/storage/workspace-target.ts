@@ -92,6 +92,15 @@ export function nanohostTarget(dataRoot: string): StorageDbTarget<'nanohost'> {
   };
 }
 
+/** Server Knowledge database target (`server/knowledge/knowledge.sqlite`). */
+export function serverKnowledgeTarget(dataRoot: string): StorageDbTarget<'server-knowledge'> {
+  return {
+    dbKey: 'server-knowledge',
+    dbPath: serverStoragePath(dataRoot, 'server-knowledge'),
+    scope: 'server-knowledge',
+  };
+}
+
 /**
  * One Light App's database target. It carries the generation of its Workspace, so that a request made
  * before a restore cannot reach the app of the same name that the restore brought back.

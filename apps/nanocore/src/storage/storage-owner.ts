@@ -5,6 +5,7 @@ import { uuidv5 } from '../generative-kernel/uuid.js';
 export type StorageOwner =
   | 'control-kernel'
   | 'server-work'
+  | 'server-knowledge'
   | 'communication'
   | 'security-trigger'
   | 'nanohost'

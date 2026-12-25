@@ -8,7 +8,8 @@ After the start, Main does no database work and no file work. One storage worker
 
 | Records | Home in the Data Root |
 | --- | --- |
-| Accounts, sessions, Tokens, the registry of Workspaces, server settings, scheduling and Automations, conversations without a Workspace, Channels, notifications, Server Knowledge, orders to a Host, server audit | `server/db/core.sqlite` |
+| Accounts, sessions, Tokens, the registry of Workspaces, server settings, scheduling and Automations, conversations without a Workspace, Channels, notifications, orders to a Host, server audit | `server/db/core.sqlite` |
+| Server Knowledge published head, Proposals, decisions, masks, receipts and audit | `server/knowledge/knowledge.sqlite` |
 | What belongs to one person: personal Memory, read marks of Threads, personal Vault references, receipts and audit | `users/<userId>/db/user.sqlite` |
 | Work in a Workspace: Threads, Turns, Goals, Materials, Reviews, model and tool calls, usage, evidence records, memberships, the accepted versions of Artifacts and Knowledge, audit | `workspaces/<workspaceId>/db/ws_<workspaceId>.gen_<generation>.sqlite` |
 | Data, receipts and audit of one Light App | `workspaces/<workspaceId>/light-apps/<appId>/data.sqlite` |

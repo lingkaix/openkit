@@ -42,7 +42,17 @@ export const controlThreads = sqliteTable(
     status: text('status').notNull(),
     ...metadata(),
   },
-  (table) => [index('control_threads_workspace_idx').on(table.workspaceId, table.id)]
+  (table) => [
+    index('control_threads_workspace_idx').on(table.workspaceId, table.id),
+    index('control_threads_private_conversation_idx')
+      .on(sql`json_extract(${table.recordJson}, '$.privateOwnerUserId')`, table.id)
+      .where(
+        sql`json_extract(${table.recordJson}, '$.entryPath') = 'conversation' AND json_extract(${table.recordJson}, '$.visibility') = 'private'`
+      ),
+    index('control_threads_parent_segment_idx')
+      .on(sql`json_extract(${table.recordJson}, '$.parentThreadId')`, table.id)
+      .where(sql`json_extract(${table.recordJson}, '$.parentThreadId') IS NOT NULL`),
+  ]
 );
 
 /** Turn metadata and native single-flight constraints; payload bytes remain immutable content. */

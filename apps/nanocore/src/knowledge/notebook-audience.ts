@@ -6,7 +6,6 @@ import {
 } from '../runtime/source-lineage-read.js';
 import type { WorkspaceHistoryScope } from '../runtime/work-history.js';
 import { fileWorkerReadNotebookOrigins } from '../storage/file-worker-client.js';
-import type { ControlKnowledgeProposal } from './knowledge-records.js';
 import type { NotebookComparison, NotebookIdentity } from './notebook-origins.js';
 
 /*
@@ -106,13 +105,19 @@ export async function compareForReader(
  * about, also one whose text it leaves as it is, and everything that it names.
  */
 export function comparisonOfProposal(
-  { baseRevision, candidateRevision, target }: ControlKnowledgeProposal,
+  {
+    baseRevision,
+    proposedRevision,
+    changedPaths,
+  }: {
+    readonly baseRevision: string;
+    readonly proposedRevision: string;
+    readonly changedPaths: readonly string[];
+  },
   { sourceReferences }: { readonly sourceReferences: readonly string[] }
 ) {
-  const pageIds = 'knowledgePageId' in target ? [target.knowledgePageId] : target.changedPageIds;
-  const paths = pageIds.map((id) => `${id}.md`);
   return {
-    ...{ before: baseRevision, after: candidateRevision, paths },
+    ...{ before: baseRevision, after: proposedRevision, paths: [...changedPaths] },
     references: sourceReferences,
   } satisfies NotebookComparison;
 }

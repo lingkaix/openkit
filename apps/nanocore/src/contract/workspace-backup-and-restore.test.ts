@@ -1,7 +1,11 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
-import { open, readdir, rm, stat } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Caller,
@@ -386,6 +390,79 @@ describe('a Workspace backup', () => {
       expect(await readContent(core)).toEqual(original);
     }
   );
+
+  it('refuses a backup made by an earlier version with a plain message before any change, keeping the backup intact (§8.23)', async () => {
+    const { workspaceId, administrator, owner } = team;
+    const { backupId, later } = captured;
+    const core = await resume(false);
+    const backupsDir = join(core.dataRoot, 'server', 'backups', 'workspaces', workspaceId);
+    const bundleDir = join(backupsDir, backupId);
+    const dbPath = join(bundleDir, 'db', 'workspace.sqlite');
+    const archive = fileURLToPath(
+      new URL('../test-support/older-data-roots/v0.2.0-rc.4.tar.gz', import.meta.url)
+    );
+    const { stdout: dbBytes } = await promisify(execFile)(
+      'tar',
+      [
+        '-xOzf',
+        archive,
+        './workspaces/ws_01a29d52-7d12-7481-8082-ddd55d5d2e5b/db/ws_ws_01a29d52-7d12-7481-8082-ddd55d5d2e5b.gen_1.sqlite',
+      ],
+      { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 }
+    );
+    // A portable backup created via VACUUM INTO uses rollback journal mode (SQLite header bytes
+    // 18-19 = 1) rather than WAL (2), so readonly verification never creates a -shm sidecar.
+    const portableDbBytes = Buffer.from(dbBytes);
+    portableDbBytes[18] = 1;
+    portableDbBytes[19] = 1;
+    await writeFile(dbPath, portableDbBytes);
+    const dbSha = `sha256:${createHash('sha256').update(portableDbBytes).digest('hex')}`;
+    const manifestPath = join(bundleDir, 'manifest.json');
+    const sealPath = join(bundleDir, 'seal.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      inventory: Array<{ path: string; bytes: number; sha256: string }>;
+    };
+    const dbEntry = manifest.inventory.find((entry) => entry.path === 'db/workspace.sqlite');
+    expect(dbEntry).toBeDefined();
+    dbEntry!.bytes = portableDbBytes.byteLength;
+    dbEntry!.sha256 = dbSha;
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    const seal = JSON.parse(await readFile(sealPath, 'utf8')) as { manifestDigest: string };
+    seal.manifestDigest = `sha256:${sha256CanonicalJson(manifest)}`;
+    await writeFile(sealPath, `${JSON.stringify(seal, null, 2)}\n`, 'utf8');
+
+    const manifestBefore = await readFile(manifestPath);
+    const dbBefore = await readFile(dbPath);
+
+    const verified = await call(
+      core,
+      'workspace.backup-verify',
+      { workspaceId, backupId },
+      administrator.session
+    );
+    expect(verified.status).toBe(409);
+    expect(verified.body.code).toBe('recovery_required');
+    expect(verified.body.message).toBe(
+      'This backup was made by an earlier version of OpenKit and this version cannot restore it.'
+    );
+    expect(verified.body.message).not.toContain('The Knowledge of this Workspace cannot be read');
+
+    ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
+    const backupsBefore = await readdir(backupsDir);
+    const refused = await restore(core);
+    expect(refused.status, refused.raw).toBe(409);
+    expect(refused.body.code).toBe('recovery_required');
+    expect(refused.body.message).toBe(
+      'This backup was made by an earlier version of OpenKit and this version cannot restore it.'
+    );
+    // Refusal happened before preservation capture or any change; backup files stay intact.
+    expect(await readdir(backupsDir)).toEqual(backupsBefore);
+    expect((await readFile(manifestPath)).equals(manifestBefore)).toBe(true);
+    expect((await readFile(dbPath)).equals(dbBefore)).toBe(true);
+    ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
+    expect(await threadNames(core)).toContain(later);
+    expect(await readContent(core)).toEqual(original);
+  });
 });
 
 /** The largest file that this backup keeps on disk. */

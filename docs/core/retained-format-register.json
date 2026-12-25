@@ -75,7 +75,7 @@
     },
     {
       "family": "Work observations",
-      "predecessorLocation": "Core/Workspace SQLite: `control_work_observations` (column `content` from core `0002_observation_content` and workspace `0003_observation_content`)",
+      "predecessorLocation": "Core/Workspace SQLite: `control_work_observations` (column `content` folded into `0000_baseline` of `core` and `workspace`)",
       "predecessorOwner": "D; X",
       "class": "retained evidence",
       "versionMarkerOrIdentity": "SQL schema_version 1; row v=1; openkit.work-observations.v1 Turn feature; J(scope)",
@@ -114,14 +114,14 @@
       "gapOrLimit": "No predecessor table, fallback or temporary proof-file codec; bundle presence alone grants no authority. Current restart tests do not qualify a release pair."
     },
     {
-      "family": "Workspace Knowledge published heads, Proposals and ordered Reviews",
-      "predecessorLocation": "`W/db/workspace.sqlite`: `knowledge_notebook_heads`, `knowledge_notebook_proposals`; the notebook `W/knowledge/notebook.git` and the schema bytes that a head names",
-      "predecessorOwner": "G; X; pre-reset knowledge notebook editing owner",
-      "class": "canonical publication selection and exact candidate/review history",
-      "versionMarkerOrIdentity": "record_json schemaVersion 1; Review entry schemaVersion 1; J(workspace) current baseline. Notebook: bare Git repository with SHA-256 objects and the reftable ref format; a revision is 64 lowercase hexadecimal digits; its tree holds `index.md`, `pages/`, `sources/` and `schema/scope-schema.yaml`; a page is OKF 0.3 with `x-openkit-schema-version` `openkit-scope-knowledge-schema-v2`",
-      "readerBoundary": "C/knowledge/knowledge-records.ts and C/storage-operations/knowledge.ts check markers and exact publication/candidate identity; ordered Reviews preserve their original bytes. C/knowledge/notebook.ts reads the tree of the named revision; the schema in that tree decides, and `W/knowledge/schema/scope-schema.yaml` is a copy. An unknown page key that starts with `x-openkit-` is kept.",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
-      "gapOrLimit": "Proposal remains distinct from a published Page; its `kp_` id hashes the canonical `{ownerScope,requestId}` tuple with the complete scope object. Candidate Git refs and exact schema bytes remain evidence. Files and Git refs alone never select publication or provide fallback authority. A notebook with SHA-1 objects, which only builds before v0.2.0 made, is not converted here: its operations answer `recovery_required`, its bytes stay, and every other scope opens."
+      "family": "Workspace Knowledge published heads, Proposals, decisions and masks",
+      "predecessorLocation": "`W/db/workspace.sqlite`: `notebook_heads`, `notebook_proposals`, `notebook_decisions`, `notebook_suppressions`; referenced SHA-256 Git notebook commits (`index.md`, `pages/*.md` in OKF 0.3, `schema/scope-schema.yaml` in tree, `sources/*.md` pointers)",
+      "predecessorOwner": "docs/core/knowledge.md; docs/core/storage.md",
+      "class": "canonical publication selection, immutable Proposal versions, append-only human decisions and active masks",
+      "versionMarkerOrIdentity": "SQL schema_version = 1; J(workspace) single `0000_baseline`. Notebook: bare Git repository with SHA-256 objects and the reftable ref format; a revision is 64 lowercase hexadecimal digits; pages are OKF 0.3 with `x-openkit-schema-version` `openkit-scope-knowledge-schema-v2`; `notebook_proposals` `kind = 'edit'`; `notebook_suppressions` `kind = 'mask'` with required `reason` (1..2048 chars)",
+      "readerBoundary": "C/knowledge/knowledge-records.ts and C/storage-operations/knowledge.ts verify schema_version = 1, strict 64-hex revisions, full `ActorRef` JSON in `notebook_proposals.actor_json`, and human-only `usr_` actors in `notebook_decisions` and `notebook_suppressions`. C/knowledge/notebook.ts reads the tree of the named revision; the schema in that tree decides and an unknown page key starting with `x-openkit-` is kept. `notebook_suppressions` intentionally carries no foreign key to `notebook_heads` so restoring a backup made before the first notebook still carries over live masks; `last_revision` may name a pre-restore commit. `notebook_suppressions` stays out of `workspace.export`. Historical Audit, Turn, Status Item, Event, and retrieval-trace read models still read retained 40-hex revision IDs alongside 64-hex IDs.",
+      "fixtureSources": "C/storage/workspace-knowledge-service.test.ts; C/storage/first-use-of-a-notebook.contract.test.ts; C/storage/retained-notebook-revisions-readback.contract.test.ts",
+      "gapOrLimit": "Proposal ID `kp_` hashes `{ownerScope, knowledgeBaseId, actor, requestId}`; decision ID `kr_` includes `command` (`decide` | `reverse`) so reversing with the same requestId never collides. Proposal Markdown files, `record_json`, `reviews_json`, `schemaContent`, and on-disk `schema/scope-schema.yaml` copies are removed; Git refs (`refs/heads/published`, `refs/proposals/<id>/v<v>`) are rebuildable projections only. A notebook with SHA-1 objects is not converted here: its operations answer `recovery_required`, its bytes stay, and every other scope opens."
     },
     {
       "family": "Workspace capture protection",
@@ -168,7 +168,7 @@
       "predecessorLocation": "`server/db/core.sqlite`",
       "predecessorOwner": "pre-reset audit usage and evidence owner",
       "class": "retained evidence",
-      "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in J(core) through 0001_supply_publication_audit (nullable supply_publication_json with version 1); boot and Vault Audit retain their separate marker boundaries",
+      "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in J(core) single `0000_baseline` (including nullable `supply_publication_json` with version 1); boot and Vault Audit retain their separate marker boundaries",
       "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook, mediated, and Supply publication v1 semantics stay closed. Containment Audit records use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`",
       "fixtureSources": "C/bootstrap/audit.test.ts; C/knowledge/notebook-audit.test.ts; C/storage/supply-storage.contract.test.ts",
       "gapOrLimit": "Ordinary Audit markers do not qualify the separate boot/Vault Audit families or a release pair."
@@ -348,7 +348,7 @@
       "predecessorLocation": "Core SQLite: `scheduler_execution_attempts`",
       "predecessorOwner": "docs/core/fault-tolerance.md, A-FLT-75 and A-FLT-76",
       "class": "canonical execution state",
-      "versionMarkerOrIdentity": "J(core) `0004_attempt_input_obligations`, column input_obligations_json; version 1 inside the JSON, also checked by SQL; each input is identified by its Item and by the SHA-256 of the exact bytes for the Worker",
+      "versionMarkerOrIdentity": "J(core) single `0000_baseline`, column `input_obligations_json`; version 1 inside the JSON, also checked by SQL; each input is identified by its Item and by the SHA-256 of the exact bytes for the Worker",
       "readerBoundary": "C/runtime/turn-steer-obligation-operations.ts reads inputs, in the order in which they were sent. Each one names the Item, the request, the Turn, the digest, the command, the Harness instance and the sequence, and its evidence: null while nothing is proved, consumed when the Worker reported that its native work processes these bytes, or not-delivered with who decided it and why. Null in the column means that no instruction was sent. A record that does not parse is recovery_required. Members that it does not know are kept.",
       "fixtureSources": "C/storage/turn-steer-obligations.test.ts",
       "gapOrLimit": "An instruction that was sent before this column existed has no obligation. No operation settles an open one by a decision of a person yet; the abandonment of the attempt names it and leaves it open."
@@ -358,7 +358,7 @@
       "predecessorLocation": "Core SQLite: `scheduler_execution_attempts`",
       "predecessorOwner": "docs/core/vault.md; docs/core/runtime-model.md",
       "class": "canonical execution state; no credential value",
-      "versionMarkerOrIdentity": "J(core) `0005_attempt_loopback_digests`, column loopback_digests_json; the attempt and its package identify the Worker",
+      "versionMarkerOrIdentity": "J(core) single `0000_baseline`, column `loopback_digests_json`; the attempt and its package identify the Worker",
       "readerBoundary": "C/storage/execution-turn-storage-ops.ts reads a JSON array of exactly two different lowercase SHA-256 digests: the credential for tools, then the credential for models, each over the characters that the Worker gets. The value is written once, before the Worker gets the credentials. Null means that no Worker of this attempt got any. A value that does not parse is recovery_required.",
       "fixtureSources": "C/runtime/worker-files-credentials.contract.test.ts",
       "gapOrLimit": "An attempt from before this column has no digests, so Core cannot check files of its Worker that it did not collect yet, and its Sandbox stays held."
@@ -665,13 +665,13 @@
     },
     {
       "family": "Native migration journals",
-      "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App database",
+      "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App/Server Knowledge database",
       "predecessorOwner": "L",
       "class": "canonical setup metadata",
-      "versionMarkerOrIdentity": "J(core): 0000_baseline..0006_audit_delegated_by; J(workspace): 0000_baseline..0004_audit_delegated_by; J(user): 0000_baseline..0002_audit_delegated_by; J(app): 0000_baseline..0001_audit_delegated_by",
+      "versionMarkerOrIdentity": "J(core): single `0000_baseline`; J(workspace): single `0000_baseline`; J(user): single `0000_baseline`; J(services/server-knowledge): single `0000_baseline`; J(app): `0000_baseline`..`0001_audit_delegated_by`; J(extensions/nanohost): unchanged",
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
-      "gapOrLimit": "The v0.2.0 fresh-root cutover uses one baseline in each native journal. SQL hashes remain informational; journal identity does not version every JSON payload. No automatic reset or old-file authority conversion."
+      "fixtureSources": "C/storage/layout-report.test.ts",
+      "gapOrLimit": "Last baseline reset before v0.2.0 across `core`, `user`, and `workspace` alongside the new `services/server-knowledge` journal; NanoHost and Light App journals stay unchanged. Core refuses older prerelease Data Roots at `core.sqlite` before any write. SQL hashes remain informational; journal identity does not version every JSON payload."
     }
   ],
   "workspaceRepositorySupply": [
@@ -689,7 +689,7 @@
   "supplyCatalogPublication": [
     {
       "family": "Supply catalog per-target publication markers and completion lineage",
-      "predecessorLocation": "`server/catalog/catalog.json` and `W/catalog/catalog.json` (`publicationAuditRefs`); Core/Workspace SQLite: `audit_events.supply_publication_json` (`0001_supply_publication_audit` in Core, `0002_supply_publication_audit` in Workspace)",
+      "predecessorLocation": "`server/catalog/catalog.json` and `W/catalog/catalog.json` (`publicationAuditRefs`); Core/Workspace SQLite: `audit_events.supply_publication_json` (folded into `0000_baseline` of `core` and `workspace`)",
       "predecessorOwner": "docs/core/agent-supply.md; docs/core/protocol.md",
       "class": "additive retained catalog marker and completion Audit lineage evidence",
       "versionMarkerOrIdentity": "ResourceCatalogDocument schemaVersion 1 optional `publicationAuditRefs` map (`<targetKind>:<targetId>` -> admission Audit ID); `audit_events.supply_publication_json` version 1 (`scope`, `admissionAuditEventId`, `commandInputDigest`, `baseRevision`, `publishedRevision`, per-target `previousCompletionAuditEventId` and canonical `postPublicationDigest`)",
@@ -700,26 +700,26 @@
   ],
   "userMemoryProposalControl": [
     {
-      "family": "User Memory published head, immutable Proposals and ordered Reviews",
-      "predecessorLocation": "`users/<userId>/db/user.sqlite`: `user_memory_heads`, `user_memory_proposals` (`0001_user_memory_control`); the notebook `users/<userId>/memory/notebook.git` and Proposal Markdown",
+      "family": "User Memory published head, Proposals, decisions and forgotten pages",
+      "predecessorLocation": "`users/<userId>/db/user.sqlite`: `notebook_heads`, `notebook_proposals`, `notebook_decisions`, `notebook_suppressions`; referenced SHA-256 Git notebook commits (`index.md`, `pages/*.md` in OKF 0.3, `schema/scope-schema.yaml` in tree, `sources/*.md` pointers)",
       "predecessorOwner": "docs/core/knowledge.md; docs/core/storage.md",
-      "class": "additive canonical User Memory publication pointer and append-only Proposal/Review control state",
-      "versionMarkerOrIdentity": "J(user) `0001_user_memory_control`; `schema_version = 1`; `record_json` schemaVersion 1 and ordered `reviews_json` schemaVersion 1 entries matching existing `MemoryNotebookReview`. Notebook: the format of the family \"Workspace Knowledge published heads, Proposals and ordered Reviews\"",
-      "readerBoundary": "C/knowledge/knowledge-records.ts and C/storage-operations/knowledge.ts verify owner scope, immutable Proposal identity, append-only Review sequence, exact ctx.now timestamp parity with Audit and receipt, and Git ancestry; post-commit Review files and refs/heads/published are rebuildable projections only. The schema in the tree of the named revision decides.",
-      "fixtureSources": "C/storage/user-memory-service.test.ts; C/storage/user-memory-decision.contract.test.ts",
-      "gapOrLimit": "Unregistered pre-migration Proposal or isolated Review files without matching user_memory_proposals and Audit rows refuse with recovery_required instead of inferring state. A notebook with SHA-1 objects is treated as in the Workspace Knowledge family."
+      "class": "canonical User Memory publication pointer, immutable Proposal versions, append-only human decisions and permanent forget records",
+      "versionMarkerOrIdentity": "J(user) single `0000_baseline`; `schema_version = 1`; SHA-256 64-hex Git revisions with reftable ref format; `notebook_proposals` `kind IN ('edit', 'forget')`; `notebook_suppressions` `kind = 'forget'`, `reason IS NULL`, `lifted_at IS NULL`, `lifted_by IS NULL`, `lifted_request_id IS NULL`. Notebook: the format of the family \"Workspace Knowledge published heads, Proposals, decisions and masks\"",
+      "readerBoundary": "C/knowledge/knowledge-records.ts and C/storage-operations/knowledge.ts share one unified reader across Workspace, User, and Server Knowledge. Forgetting in User Memory is permanent and stored atomically with the head advance in `notebook_suppressions`; no JSONL suppression file, no Proposal Markdown file, no Review JSON file, and no on-disk `schema/scope-schema.yaml` copy exist.",
+      "fixtureSources": "C/storage/user-memory-service.test.ts; C/storage/user-memory-decision.contract.test.ts; C/storage/first-use-of-a-notebook.contract.test.ts",
+      "gapOrLimit": "Fresh-install / one-time offline conversion format; `refs/heads/published` and `refs/proposals/<id>/v<v>` are rebuildable projections only. A notebook with SHA-1 objects is treated as in the Workspace Knowledge family."
     }
   ],
   "serverKnowledgeControl": [
     {
-      "family": "Server Knowledge published head, immutable Proposals and ordered Reviews",
-      "predecessorLocation": "Core SQLite: `server_knowledge_heads`, `server_knowledge_proposals` (`0003_server_knowledge`); files `server/knowledge/notebook.git`, the copy `server/knowledge/schema/scope-schema.yaml` and `server/knowledge/raw/sources/<sourceId>/original`; `defaultKnowledgeBaseId` in `config/server.jsonc` names the Knowledge Base of a notebook that an earlier release made",
+      "family": "Server Knowledge store (published head, Proposals, decisions, masks, Audit and receipts)",
+      "predecessorLocation": "`server/knowledge/knowledge.sqlite`: `idempotency_requests`, `receipt_prune_horizon`, `audit_events`, `notebook_heads`, `notebook_proposals`, `notebook_decisions`, `notebook_suppressions`; files `server/knowledge/notebook.git` (SHA-256 + reftable, `index.md`, `pages/*.md` in OKF 0.3, `schema/scope-schema.yaml` in tree) and `server/knowledge/raw/sources/<sourceId>/original`; existence recorded in `server/db/core.sqlite`: `server_settings` (key `storage.server-owner:server-knowledge`)",
       "predecessorOwner": "docs/core/knowledge.md; docs/core/storage.md",
-      "class": "additive canonical Server Knowledge publication pointer and append-only Proposal/Review control state",
-      "versionMarkerOrIdentity": "J(core) `0003_server_knowledge`; `schema_version = 1`; `record_json` schemaVersion 1 with `requiredFeatures`; `proposal_digest` is the SHA-256 of the stored `record_json` text; ordered `reviews_json` entries that name that digest. Notebook: the format of the family \"Workspace Knowledge published heads, Proposals and ordered Reviews\"",
-      "readerBoundary": "C/storage-operations/server-knowledge.ts reads the head and the Proposals, compares each stored digest and refuses an unknown required feature; the head moves only in the transaction that keeps its admission Audit. C/knowledge/server-knowledge-service.ts reads the exact commit of the head and compares the digest of the schema in its tree. `refs/heads/published` is a projection.",
-      "fixtureSources": "C/storage/server-knowledge.contract.test.ts",
-      "gapOrLimit": "A notebook that an earlier release published gets its head from the published ref, and only when an admission Audit names that revision as candidate and none names it as base; otherwise `recovery_required`. A notebook with SHA-1 objects is treated as in the Workspace Knowledge family. Proposals of an earlier release that no person had decided have no row here and are asked for again."
+      "class": "canonical Server Knowledge database, Audit and receipt store, publication pointer, immutable Proposal versions, append-only human decisions and active masks",
+      "versionMarkerOrIdentity": "J(services/server-knowledge) single `0000_baseline`; `schema_version = 1`; `audit_events` `CHECK (workspace_id IS NULL)`; `notebook_proposals` `kind = 'edit'`; `notebook_suppressions` `kind = 'mask'` with required `reason` (1..2048 chars). Notebook: the format of the family \"Workspace Knowledge published heads, Proposals, decisions and masks\"",
+      "readerBoundary": "C/storage/storage-worker.ts creates the Server Knowledge database atomically on first write and records `storage.server-owner:server-knowledge` in Core; a read never creates it. A missing, emptied, or damaged recorded file closes only `service:server-knowledge` while sign-in, Workspaces, and Memory continue. C/storage-operations/knowledge.ts shares one unified reader across Workspace, User, and Server Knowledge. C/audit-events.ts merges Server Knowledge Audit into `audit.server-list` (returning Core alone when never created, failing closed with `recovery_required` when damaged or lost).",
+      "fixtureSources": "C/storage/server-knowledge.contract.test.ts; C/storage/first-use-of-a-notebook.contract.test.ts; C/contract/deployment-backup-and-restore.test.ts",
+      "gapOrLimit": "Deployment backup and restore carry `server/knowledge/knowledge.sqlite`; `core.sqlite` inside the backup decides whether the file must exist. No earlier-release ref adoption. A notebook with SHA-1 objects is treated as in the Workspace Knowledge family."
     }
   ],
   "auditDelegationChain": [

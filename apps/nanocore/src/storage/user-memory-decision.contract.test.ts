@@ -6,12 +6,11 @@
 // Anchors: A-PRT-103, A-PRT-104, A-PRT-105, A-PRT-106, A-PRT-109, A-STO-7, A-KNW-4, A-KNW-11.
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { KNOWLEDGE_NOTEBOOK_COMMIT_SCHEMA_VERSION } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { knowledgeProposalId, proposalVersionDigest } from '../knowledge/knowledge-records.js';
 import {
   type Core,
   disposeCores,
@@ -46,8 +45,8 @@ function runGit(repoPath: string, args: readonly string[], input?: string): stri
 
 /**
  * Seeds a retained User Memory Proposal directly in persisted storage (`notebook.git`,
- * `proposals/<proposalId>.md`, `user_memory_proposals`, and `knowledge.proposal.draft` Audit)
- * because no public HTTP operation drafts User Memory Proposals yet.
+ * `notebook_proposals`, and `knowledge.proposal.draft` Audit) because no public HTTP operation
+ * drafts User Memory Proposals yet.
  */
 function seedPersistedUserProposal(input: {
   readonly dataRoot: string;
@@ -61,123 +60,102 @@ function seedPersistedUserProposal(input: {
   readonly proposalDigest: string;
   readonly baseRevision: string;
   readonly candidateRevision: string;
-  readonly proposalFile: string;
 } {
   const { dataRoot, userId, baseRevision, pageId, pageBytes, rationale } = input;
   const memoryRoot = join(dataRoot, 'users', userId, 'memory');
   const repoPath = join(memoryRoot, 'notebook.git');
   const dbPath = join(dataRoot, 'users', userId, 'db', 'user.sqlite');
 
-  const draftRequestId = randomUUID();
-  const proposalId = `kp_${sha256CanonicalJson({
-    ownerScope: { kind: 'user', userId },
-    requestId: draftRequestId,
-  })}`;
-  const path = `${pageId}.md`;
-  const contentDigest = sha256(JSON.stringify([{ path, content: pageBytes }]));
-  const producer = { kind: 'agent', id: 'memory-agent', responsibleUserId: userId };
-
-  const blobHash = runGit(repoPath, ['hash-object', '-w', '--stdin'], pageBytes);
-  const pagesLines = runGit(repoPath, ['ls-tree', `${baseRevision}:pages`])
-    .split('\n')
-    .filter((line) => line.length > 0 && !line.endsWith(`\t${path}`));
-  pagesLines.push(`100644 blob ${blobHash}\t${path}`);
-  const pagesTreeHash = runGit(repoPath, ['mktree'], `${pagesLines.join('\n')}\n`);
-  const rootLines = runGit(repoPath, ['ls-tree', baseRevision])
-    .split('\n')
-    .filter((line) => line.length > 0 && !line.endsWith('\tpages'));
-  rootLines.push(`040000 tree ${pagesTreeHash}\tpages`);
-  const treeHash = runGit(repoPath, ['mktree'], `${rootLines.join('\n')}\n`);
-  const commitMessage = `${JSON.stringify({
-    schemaVersion: KNOWLEDGE_NOTEBOOK_COMMIT_SCHEMA_VERSION,
-    summary: rationale,
-    changeRequest: { requestId: draftRequestId, inputDigest: contentDigest },
-    producer,
-    authority: { kind: 'proposal', proposalId },
-    sourceReferences: [],
-    externallyInfluenced: false,
-  })}\n`;
-  const candidateRevision = runGit(
-    repoPath,
-    ['commit-tree', treeHash, '-p', baseRevision],
-    commitMessage
-  );
-  runGit(repoPath, [
-    'update-ref',
-    `refs/proposals/${proposalId}`,
-    candidateRevision,
-    '0'.repeat(candidateRevision.length),
-  ]);
-
-  const createdAt = '2026-12-22T12:00:00.000Z';
-  const proposalDoc = [
-    '---',
-    'type: "proposal"',
-    'review_required: true',
-    `created_at: ${JSON.stringify(createdAt)}`,
-    '---',
-    rationale,
-    '',
-  ].join('\n');
-  const proposalDigest = sha256(proposalDoc);
-  mkdirSync(join(memoryRoot, 'proposals'), { recursive: true });
-  const proposalFile = join(memoryRoot, 'proposals', `${proposalId}.md`);
-  writeFileSync(proposalFile, proposalDoc, 'utf8');
-
-  const recordJson = JSON.stringify({
-    schemaVersion: 1,
-    requiredFeatures: [],
-    userId,
-    proposalId,
-    draftRequestId,
-    proposalDigest,
-    baseRevision,
-    candidateRevision,
-    contentDigest,
-    changedPageIds: [pageId],
-    targetAbsentAtDecision: true,
-    producer,
-    sourceReferences: [],
-    rationale,
-    createdAt,
-  });
   const db = new Database(dbPath);
   try {
-    db.prepare(
-      `INSERT INTO user_memory_proposals
-         (user_id, proposal_id, proposal_digest, base_revision, candidate_revision,
-          content_digest, record_json, reviews_json, schema_version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 1, ?, ?)`
-    ).run(
-      userId,
+    const headRow = db.prepare('SELECT knowledge_base_id FROM notebook_heads').get() as {
+      knowledge_base_id: string;
+    };
+    const knowledgeBaseId = headRow.knowledge_base_id;
+    const draftRequestId = randomUUID();
+    const producer = { kind: 'agent' as const, id: 'memory-agent', responsibleUserId: userId };
+    const proposalId = knowledgeProposalId(
+      { kind: 'user', userId },
+      knowledgeBaseId,
+      producer,
+      draftRequestId
+    );
+    const path = `${pageId}.md`;
+    const contentDigest = sha256(JSON.stringify([{ path, content: pageBytes }]));
+
+    const blobHash = runGit(repoPath, ['hash-object', '-w', '--stdin'], pageBytes);
+    const pagesLines = runGit(repoPath, ['ls-tree', `${baseRevision}:pages`])
+      .split('\n')
+      .filter((line) => line.length > 0 && !line.endsWith(`\t${path}`));
+    pagesLines.push(`100644 blob ${blobHash}\t${path}`);
+    const pagesTreeHash = runGit(repoPath, ['mktree'], `${pagesLines.join('\n')}\n`);
+    const rootLines = runGit(repoPath, ['ls-tree', baseRevision])
+      .split('\n')
+      .filter((line) => line.length > 0 && !line.endsWith('\tpages'));
+    rootLines.push(`040000 tree ${pagesTreeHash}\tpages`);
+    const treeHash = runGit(repoPath, ['mktree'], `${rootLines.join('\n')}\n`);
+    const commitMessage = `${JSON.stringify({
+      schemaVersion: KNOWLEDGE_NOTEBOOK_COMMIT_SCHEMA_VERSION,
+      summary: rationale,
+      changeRequest: { requestId: draftRequestId, inputDigest: contentDigest },
+      producer,
+      authority: { kind: 'proposal', proposalId },
+      sourceReferences: [],
+      externallyInfluenced: false,
+    })}\n`;
+    const candidateRevision = runGit(
+      repoPath,
+      ['commit-tree', treeHash, '-p', baseRevision],
+      commitMessage
+    );
+    runGit(repoPath, [
+      'update-ref',
+      `refs/proposals/${proposalId}/v1`,
+      candidateRevision,
+      '0'.repeat(candidateRevision.length),
+    ]);
+
+    const createdAt = '2026-12-22T12:00:00.000Z';
+    const proposalDigest = proposalVersionDigest({
       proposalId,
-      proposalDigest,
+      versionNumber: 1,
+      baseRevision,
+      proposedRevision: candidateRevision,
+    });
+    db.prepare(
+      `INSERT INTO notebook_proposals
+         (proposal_id, version_number, knowledge_base_id, actor_json, request_id,
+          base_revision, proposed_revision, kind, schema_version, created_at)
+       VALUES (?, 1, ?, ?, ?, ?, ?, 'edit', 1, ?)`
+    ).run(
+      proposalId,
+      knowledgeBaseId,
+      JSON.stringify(producer),
+      draftRequestId,
       baseRevision,
       candidateRevision,
-      contentDigest,
-      recordJson,
-      createdAt,
       createdAt
     );
     db.prepare(
       `INSERT INTO audit_events
          (audit_event_id, workspace_id, request_id, actor_json, category, action, resource,
-          outcome, severity, summary, notebook_admission_json, schema_version, created_at, occurred_at)
+          resource_revision, outcome, severity, summary, notebook_admission_json, schema_version,
+          created_at, occurred_at)
        VALUES (?, NULL, ?, ?, 'knowledge', 'knowledge.proposal.draft', ?,
-               'succeeded', 'info', 'User Memory Proposal drafted.', NULL, 1, ?, ?)`
+               1, 'succeeded', 'info', 'User Memory Proposal drafted.', NULL, 1, ?, ?)`
     ).run(
       `ae_${randomUUID()}`,
       draftRequestId,
-      JSON.stringify({ kind: 'user', id: userId }),
+      JSON.stringify(producer),
       `knowledge-proposal:${proposalId}`,
       createdAt,
       createdAt
     );
+
+    return { proposalId, proposalDigest, baseRevision, candidateRevision };
   } finally {
     db.close();
   }
-
-  return { proposalId, proposalDigest, baseRevision, candidateRevision, proposalFile };
 }
 
 describe('User Memory decisions over public HTTP operations and persisted records (CR-MEMORY-DECISION-1222)', () => {
@@ -208,7 +186,6 @@ describe('User Memory decisions over public HTTP operations and persisted record
     readonly proposalDigest: string;
     readonly baseRevision: string;
     readonly candidateRevision: string;
-    readonly proposalFile: string;
   }> {
     const userId = person.userId;
     const scope = { kind: 'user', userId } as const;
@@ -450,7 +427,7 @@ describe('User Memory decisions over public HTTP operations and persisted record
     expect(decideWithoutAudit.body.code).toBe('recovery_required');
   });
 
-  it('asks for recovery without the text of the Proposal, also for a changed resend (A-STO-7)', async () => {
+  it('asks for recovery when the stored Proposal commit is damaged, also for a changed resend (A-STO-7)', async () => {
     const person = extra1;
     const userId = person.userId;
     const scope = { kind: 'user', userId } as const;
@@ -481,21 +458,41 @@ describe('User Memory decisions over public HTTP operations and persisted record
     );
     expect(other.outcome).toBe('published');
 
-    rmSync(proposal.proposalFile);
-    const exactMissingMd = await core.call(
+    const dbPath = join(team.dataRoot, 'users', userId, 'db', 'user.sqlite');
+    {
+      const db = new Database(dbPath);
+      try {
+        const triggerSql = (
+          db
+            .prepare(
+              "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'notebook_proposals_no_update'"
+            )
+            .get() as { sql: string }
+        ).sql;
+        db.exec('DROP TRIGGER notebook_proposals_no_update');
+        db.prepare('UPDATE notebook_proposals SET proposed_revision = ? WHERE proposal_id = ?').run(
+          'f'.repeat(64),
+          proposal.proposalId
+        );
+        db.exec(triggerSql);
+      } finally {
+        db.close();
+      }
+    }
+    const exactMissingCommit = await core.call(
       'memory.proposal.decide',
       decideBody,
       person.session,
       decideRequestId
     );
-    expect(exactMissingMd.body.code).toBe('recovery_required');
-    const changedMissingMd = await core.call(
+    expect(exactMissingCommit.body.code).toBe('recovery_required');
+    const changedMissingCommit = await core.call(
       'memory.proposal.decide',
       { ...decideBody, decision: 'rejected' },
       person.session,
       decideRequestId
     );
-    expect(changedMissingMd.body.code).toBe('recovery_required');
+    expect(changedMissingCommit.body.code).toBe('recovery_required');
   });
   it('keeps the page of an accepted candidate readable after a later change and a restart (A-PRT-106)', async () => {
     const person = team.member;

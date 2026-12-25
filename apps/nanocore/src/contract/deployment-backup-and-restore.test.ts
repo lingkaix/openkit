@@ -1,8 +1,11 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, renameSync } from 'node:fs';
 import { appendFile, cp, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -434,5 +437,136 @@ describe('a backup of the whole deployment', () => {
     } finally {
       await core.stop();
     }
+  });
+
+  it('restores a pre-Server-Knowledge backup over a deployment that used Server Knowledge, and refuses a backup missing a recorded Server Knowledge store even on an empty target', async () => {
+    // §8.22 point 4, Case 16
+    const dataRoot = await copyRoot(made.dataRoot);
+    await useModelProvider(dataRoot, provider);
+    await arrangeConversationPolicy(dataRoot, team.administrator.userId);
+    let core = await start(dataRoot);
+    const adminWorkspaceId = ok(await call(core, 'workspace.list', {})).items[0].workspace.id;
+    provider.answer = (request) => ({
+      toolCalls: [
+        lastToolResult(request) === undefined
+          ? {
+              name: 'knowledge_notebook_edit',
+              arguments: {
+                changes: [
+                  {
+                    path: 'beacon.md',
+                    content: page('Beacon', 'The beacon flashes twice.', { kind: 'server' }),
+                  },
+                ],
+              },
+            }
+          : { name: 'knowledge_notebook_update', arguments: { summary: 'Add beacon.' } },
+      ],
+    });
+    const maintained = ok(
+      await call(core, 'knowledge.server.maintain', { instruction: 'Add beacon.' })
+    );
+    const proposal = ok(
+      await call(core, 'knowledge.server.proposal.read', { proposalId: maintained.proposalId })
+    );
+    ok(
+      await call(core, 'knowledge.server.proposal.decide', {
+        proposalId: maintained.proposalId,
+        proposalDigest: proposal.proposalDigest,
+        baseRevision: proposal.baseRevision,
+        candidateRevision: proposal.candidateRevision,
+        decision: 'accepted',
+      })
+    );
+    const { backupId: postUseBackupId } = ok(await call(core, 'backup.create', {}));
+    await core.stop();
+    expect(existsSync(join(dataRoot, 'server', 'knowledge', 'knowledge.sqlite'))).toBe(true);
+
+    // 1. Restoring the earlier backup (taken before Server Knowledge was ever used) over the
+    //    live deployment that used Server Knowledge succeeds and leaves Server Knowledge unused.
+    const preUseRestore = await restore({ backupRoot: made.backupRoot, dataRoot });
+    expect(preUseRestore.code, preUseRestore.output).toBe(0);
+    expect(existsSync(join(dataRoot, 'server', 'knowledge', 'knowledge.sqlite'))).toBe(false);
+    core = await start(dataRoot);
+    const retrieval = ok(
+      await call(core, 'knowledge.retrieval', {
+        workspaceId: adminWorkspaceId,
+        query: 'beacon',
+        sourceScope: 'server',
+      })
+    );
+    expect(retrieval.selected).toEqual([]);
+    expect(retrieval.notebookRevision).toBeNull();
+    ok(await call(core, 'audit.server-list', { limit: 10 }));
+    expect(existsSync(join(dataRoot, 'server', 'knowledge', 'knowledge.sqlite'))).toBe(false);
+    await core.stop();
+
+    // 2. A backup whose core.sqlite records Server Knowledge but whose tree omits
+    //    server/knowledge/knowledge.sqlite is refused even when restoring onto an empty target.
+    const postUseBackupCopy = await copyRoot(join(`${dataRoot}.backups`, postUseBackupId));
+    const manifestPath = join(postUseBackupCopy, 'openkit-data-root-backup.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      contentInventory: Array<{ path: string; bytes: number; digest: string }>;
+      contentDigest: string;
+    };
+    const dropped = manifest.contentInventory.filter((entry) =>
+      entry.path.startsWith('server/knowledge/knowledge.sqlite')
+    );
+    expect(dropped.length).toBeGreaterThan(0);
+    for (const entry of dropped) {
+      await unlink(join(postUseBackupCopy, entry.path));
+    }
+    manifest.contentInventory = manifest.contentInventory.filter(
+      (entry) => !entry.path.startsWith('server/knowledge/knowledge.sqlite')
+    );
+    manifest.contentDigest = `sha256:${createHash('sha256')
+      .update(JSON.stringify(manifest.contentInventory))
+      .digest('hex')}`;
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+
+    const emptyTarget = join(dirname(postUseBackupCopy), 'restored-missing-sk');
+    const refused = await restore({ backupRoot: postUseBackupCopy, dataRoot: emptyTarget });
+    expect(refused.code, refused.output).not.toBe(0);
+    expect(await filesIn(emptyTarget)).toEqual([]);
+  });
+
+  it('refuses a deployment backup made by an earlier version with a plain message before any change, keeping the backup intact (§8.23)', async () => {
+    const target = await workCopy();
+    const archive = fileURLToPath(
+      new URL('../test-support/older-data-roots/v0.2.0-rc.4.tar.gz', import.meta.url)
+    );
+    const { stdout: coreBytes } = await promisify(execFile)(
+      'tar',
+      ['-xOzf', archive, './server/db/core.sqlite'],
+      { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 }
+    );
+    const coreDbFile = join(target.backupRoot, 'server', 'db', 'core.sqlite');
+    await writeFile(coreDbFile, coreBytes);
+    const coreDigest = `sha256:${createHash('sha256').update(coreBytes).digest('hex')}`;
+    const manifestPath = join(target.backupRoot, 'openkit-data-root-backup.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      contentInventory: Array<{ path: string; bytes: number; digest: string }>;
+      contentDigest: string;
+    };
+    const coreEntry = manifest.contentInventory.find(
+      (entry) => entry.path === 'server/db/core.sqlite'
+    );
+    expect(coreEntry).toBeDefined();
+    coreEntry!.bytes = coreBytes.byteLength;
+    coreEntry!.digest = coreDigest;
+    manifest.contentDigest = `sha256:${createHash('sha256')
+      .update(JSON.stringify(manifest.contentInventory))
+      .digest('hex')}`;
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    const manifestBefore = await readFile(manifestPath);
+
+    const refused = await restore(target);
+    expect(refused.code, refused.output).not.toBe(0);
+    expect(refused.output).toContain(
+      'This backup was made by an earlier version of OpenKit and this version cannot restore it.'
+    );
+    expect(await filesIn(target.dataRoot)).toEqual([]);
+    expect((await readFile(manifestPath)).equals(manifestBefore)).toBe(true);
+    expect((await readFile(coreDbFile)).equals(coreBytes)).toBe(true);
   });
 });

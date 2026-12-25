@@ -52,8 +52,8 @@ import { type ContentOwner, contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
-  knowledgeStorageOperations,
   type MaintenanceEffect,
+  workspaceNotebookStorageOperations,
 } from '../storage-operations/knowledge.js';
 import {
   agentTool,
@@ -802,7 +802,7 @@ export function createKnowledgeMaintenanceOperations(
       effect: async (requestId) =>
         getCoreStorageClient(dataRoot).read(
           await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
-          knowledgeStorageOperations.ops.maintenanceEffect,
+          workspaceNotebookStorageOperations.ops.maintenanceEffect,
           { workspaceId, caller, requestId }
         ),
       mapError: mapKnowledgeError,

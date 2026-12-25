@@ -148,6 +148,10 @@ function assertTargetNotHeld(dataRoot: string, target: StorageDbTarget): void {
     assertScopeAdmitted(dataRoot, 'extension', 'nanohost');
     return;
   }
+  if (target.scope === 'server-knowledge') {
+    assertScopeAdmitted(dataRoot, 'service', 'server-knowledge');
+    return;
+  }
   const [kind, id] = target.dbKey.split(':') as [string, string | undefined];
   if (id === undefined) return;
   assertScopeAdmitted(dataRoot, kind === 'user' ? 'user' : 'workspace', id);

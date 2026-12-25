@@ -30,7 +30,9 @@ import {
   createNanoHostDatabase,
   nanoHostDatabaseState,
   recordNanoHostDatabase,
+  recordServerKnowledgeDatabase,
   recordUserDatabase,
+  serverKnowledgeDatabaseState,
   userDatabaseState,
 } from './user-database.js';
 import { removeUnacceptedFiles } from './workspace-copy.js';
@@ -54,6 +56,7 @@ export async function prepareDatabases(
     applyMigrations(core);
     assertCurrentCoreSchema(core.sqlite, () => new Database(':memory:'));
     prepareNanoHostDatabase(core, options);
+    prepareServerKnowledgeDatabase(core);
     holdUnusableWorkspaces(core);
     for (const userId of knownUsers(core)) {
       const state = userDatabaseState(core.sqlite, dataRoot, userId);
@@ -160,6 +163,60 @@ function prepareNanoHostDatabase(
     refuseScope(dataRoot, {
       scope: 'extension',
       id: 'nanohost',
+      check: 'database',
+      reasonCategory: classifyExtensionFailure(error),
+      cause: error,
+    });
+  }
+}
+
+/**
+ * Prepares the Server Knowledge database when present, holds only Server Knowledge on loss or
+ * damage (Case 15, A-STO-25), and leaves an unused deployment without creating the file.
+ */
+function prepareServerKnowledgeDatabase(core: CoreDb): void {
+  const { dataRoot } = core;
+  const state = serverKnowledgeDatabaseState(core.sqlite, dataRoot);
+  if (state === 'lost') {
+    refuseScope(dataRoot, {
+      scope: 'service',
+      id: 'server-knowledge',
+      check: 'database',
+      reasonCategory: 'missing',
+    });
+    return;
+  }
+  if (state === 'never-created') return;
+  const path = serverStoragePath(dataRoot, 'server-knowledge');
+  try {
+    assertSqliteIntegrity(path);
+    let journalCurrent = false;
+    const inspect = new Database(path, { fileMustExist: true, readonly: true, timeout: 5 });
+    try {
+      inspect.pragma('query_only = ON');
+      journalCurrent = readServerOwnerJournal(
+        inspect,
+        'server-knowledge',
+        () => new Database(':memory:')
+      ).current;
+    } finally {
+      inspect.close();
+    }
+    if (!journalCurrent) {
+      const sqlite = new Database(path, { fileMustExist: true, timeout: 5 });
+      try {
+        applyNativeScopeMigrations(sqlite, 'services/server-knowledge');
+        assertCurrentServerOwnerSchema(sqlite, 'server-knowledge', () => new Database(':memory:'));
+        sqlite.pragma('wal_checkpoint(TRUNCATE)');
+      } finally {
+        sqlite.close();
+      }
+    }
+    recordServerKnowledgeDatabase(core.sqlite);
+  } catch (error) {
+    refuseScope(dataRoot, {
+      scope: 'service',
+      id: 'server-knowledge',
       check: 'database',
       reasonCategory: classifyExtensionFailure(error),
       cause: error,

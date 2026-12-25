@@ -18,7 +18,7 @@ export type ScopeFailureDetail = 'unpublished-candidate-kept';
 
 /** A refused authority or unavailable projection; never persisted or used as replacement truth. */
 export interface ScopeAdmissionFailure {
-  readonly scope: 'workspace' | 'user' | 'extension';
+  readonly scope: 'workspace' | 'user' | 'extension' | 'service';
   readonly id: string;
   readonly check: 'layout' | 'database' | 'records' | 'recovery' | 'index' | 'retired';
   /** Closed safe refusal category for A-STO-25 route and readiness distinction. */

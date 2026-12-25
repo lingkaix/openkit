@@ -1,7 +1,8 @@
 // openkit-test-platform: posix
-import { open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { open, readdir, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
   copyRoot,
@@ -15,17 +16,25 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  lastToolResult,
+  type ModelProvider,
+  startModelProvider,
+  useModelProvider,
+} from '../test-support/model-provider-stub.js';
+import {
   type ContentRead,
   page,
   writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
 
+let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let otherId: string;
 let content: readonly ContentRead[];
 
 beforeAll(async () => {
+  provider = await startModelProvider();
   team = await seedTeam();
   const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   const { workspaceId, owner } = team;
@@ -35,7 +44,10 @@ beforeAll(async () => {
   await core.stop();
 });
 
-afterAll(disposeCores);
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
 
 /** The databases of a stopped deployment under one part of its Data Root. */
 async function databases(dataRoot: string, part: string): Promise<string[]> {
@@ -60,10 +72,17 @@ async function damage(path: string): Promise<void> {
 }
 
 const remove = (path: string) => rm(path);
+const empty = (path: string) => truncate(path, 0);
 
 const FAULTS = [
   ['damaged', damage],
   ['missing', remove],
+] as const;
+
+const SERVER_KNOWLEDGE_FAULTS = [
+  ['damaged', damage],
+  ['missing', remove],
+  ['emptied', empty],
 ] as const;
 
 /** Nobody reads the affected Workspace, and no reply presents it as an empty one. */
@@ -265,6 +284,134 @@ describe('storage that is lost or unreadable', () => {
       );
       const names = await readdir(join(dataRoot, 'workspaces'));
       expect(names).toEqual(expect.arrayContaining([team.workspaceId, otherId]));
+    }
+  );
+
+  it.each(SERVER_KNOWLEDGE_FAULTS)(
+    'closes only Server Knowledge and server Audit when server/knowledge/knowledge.sqlite is %s, and keeps sign-in, Workspaces, and Memory working',
+    async (fault, harm) => {
+      // Case 15, A-STO-25, Committee Point 13 (K8)
+      const dataRoot = await copyRoot(team.dataRoot);
+      await useModelProvider(dataRoot, provider);
+      await arrangeConversationPolicy(dataRoot, team.administrator.userId);
+      let core = await startCore({ dataRoot, mode: 'server' });
+      const adminWorkspaceId = ok(await core.call('workspace.list', {}, team.administrator.session))
+        .items[0].workspace.id;
+      ok(await remember(core, team.owner, 'first', null));
+      provider.answer = (request) => ({
+        toolCalls: [
+          lastToolResult(request) === undefined
+            ? {
+                name: 'knowledge_notebook_edit',
+                arguments: {
+                  changes: [
+                    {
+                      path: 'harbour.md',
+                      content: page('Harbour', 'The harbour gate opens at dawn.', {
+                        kind: 'server',
+                      }),
+                    },
+                  ],
+                },
+              }
+            : { name: 'knowledge_notebook_update', arguments: { summary: 'Add harbour.' } },
+        ],
+      });
+      const maintained = ok(
+        await core.call(
+          'knowledge.server.maintain',
+          { instruction: 'Add harbour.' },
+          team.administrator.session
+        )
+      );
+      const proposal = ok(
+        await core.call(
+          'knowledge.server.proposal.read',
+          { proposalId: maintained.proposalId },
+          team.administrator.session
+        )
+      );
+      ok(
+        await core.call(
+          'knowledge.server.proposal.decide',
+          {
+            proposalId: maintained.proposalId,
+            proposalDigest: proposal.proposalDigest,
+            baseRevision: proposal.baseRevision,
+            candidateRevision: proposal.candidateRevision,
+            decision: 'accepted',
+          },
+          team.administrator.session
+        )
+      );
+      await core.stop();
+
+      const paths = await databases(dataRoot, join('server', 'knowledge'));
+      const originals = await Promise.all(paths.map((path) => readFile(path)));
+      for (const path of paths) await harm(path);
+      const harmed = await Promise.all(paths.map((path) => readFile(path).catch(() => undefined)));
+
+      for (const round of ['First', 'Second']) {
+        core = await startCore({ dataRoot, mode: 'server' });
+        for (const [operation, input] of [
+          [
+            'knowledge.retrieval',
+            { workspaceId: adminWorkspaceId, query: 'harbour', sourceScope: 'server' },
+          ],
+          ['knowledge.server.maintain', { instruction: 'Check again.' }],
+          ['knowledge.server.proposal.read', { proposalId: maintained.proposalId }],
+          ['audit.server-list', { limit: 10 }],
+        ] as const) {
+          const reply = await core.call(operation, input, team.administrator.session);
+          expect(reply.status, `${operation}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
+          expect(reply.body?.code, `${operation}: ${reply.raw}`).toBe('recovery_required');
+        }
+        // Sign-in, Workspaces, and User Memory keep working.
+        await openSession(core, 'owner');
+        await expectOtherWorks(core, `${round} after server-knowledge ${fault}`);
+        for (const [name, { status, raw }] of await useMemory(
+          core,
+          team.owner,
+          round === 'First' ? 'second' : 'third'
+        ))
+          expect(status, `${name}: ${raw}`).toBe(200);
+        await core.stop();
+
+        // The harmed file is never replaced with an empty database.
+        for (const [index, path] of paths.entries()) {
+          const now = await readFile(path).catch(() => undefined);
+          if (fault === 'missing') {
+            expect(now, relative(dataRoot, path)).toBeUndefined();
+          } else {
+            expect(now?.equals(harmed[index]!), relative(dataRoot, path)).toBe(true);
+          }
+        }
+      }
+
+      // Putting the original bytes back restores Server Knowledge and server Audit cleanly.
+      for (const [index, path] of paths.entries()) await writeFile(path, originals[index]!);
+      core = await startCore({ dataRoot, mode: 'server' });
+      const retrieved = ok(
+        await core.call(
+          'knowledge.retrieval',
+          { workspaceId: adminWorkspaceId, query: 'harbour', sourceScope: 'server' },
+          team.administrator.session
+        )
+      );
+      expect(
+        retrieved.selected.map(
+          ({ reference }: { reference: { objectId: string } }) => reference.objectId
+        )
+      ).toEqual(['harbour']);
+      const audit = ok(
+        await core.call('audit.server-list', { limit: 20 }, team.administrator.session)
+      );
+      expect(
+        audit.auditEvents.some(
+          (event: { action: string }) => event.action === 'knowledge.proposal.decide'
+        )
+      ).toBe(true);
+      await core.stop();
     }
   );
 });

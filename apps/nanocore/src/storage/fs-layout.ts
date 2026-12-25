@@ -35,7 +35,7 @@ import { BootConfigError } from '../config/mode.js';
 import { ensureEncryptedFileVaultStoreDirectory } from '../vault/vault-store-directory.js';
 import {
   ServerOwnerAdmissionError,
-  SPLIT_STORAGE_JOURNALS,
+  SPLIT_STORAGE_DB_PATHS,
   type SplitStorageOwner,
 } from './migrate.js';
 
@@ -1074,6 +1074,11 @@ function findConfigTemplateFile(fileName: string): string | null {
   return candidates.find((path) => existsSync(path)) ?? null;
 }
 
+/** Relative path under `dataRoot` for one split Server owner's SQLite database. */
+export function serverOwnerRelativePath(owner: SplitStorageOwner): string {
+  return SPLIT_STORAGE_DB_PATHS[owner];
+}
+
 /** Resolves an installed Server owner to its canonical SQLite path. */
 export function serverStoragePath(
   dataRoot: string,
@@ -1081,7 +1086,7 @@ export function serverStoragePath(
 ): string {
   return owner === 'control-kernel'
     ? coreDbPath(dataRoot)
-    : resolveDataRootPath(dataRoot, 'server', SPLIT_STORAGE_JOURNALS[owner], 'state.sqlite');
+    : resolveDataRootPath(dataRoot, ...serverOwnerRelativePath(owner).split('/'));
 }
 
 /** Returns absent only for a missing filesystem entry. */
