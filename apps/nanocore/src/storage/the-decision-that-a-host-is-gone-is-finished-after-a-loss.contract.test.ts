@@ -13,7 +13,9 @@ import {
   fixtureRoot,
   ok,
   type Person,
+  type Reply,
   startCore,
+  unknownErrorOf,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -79,7 +81,11 @@ function change(path: string, sql: string): void {
 }
 
 /** Waits until nothing speaks against the decision, and sends it. */
-async function decide(core: Core, requestId?: string) {
+async function decide(
+  core: Core,
+  requestId?: string,
+  ask = (request: () => Promise<Reply>) => request()
+) {
   const { session } = seed.team.administrator;
   const read = async () => ok(await core.call('nanohost.fence-read', { hostId: HOST }, session));
   await expect
@@ -89,7 +95,7 @@ async function decide(core: Core, requestId?: string) {
   const { expectedRevision } = view;
   const input = { hostId: HOST, expectedRevision, machineCannotRunAgain: true };
   const send = () => core.call('nanohost.fence', input, session, requestId);
-  return { view, send, reply: await send() };
+  return { view, send, reply: await ask(send) };
 }
 
 /** Every request of the decision and every outcome, the oldest first, with the name that it gives its counts. */
@@ -220,9 +226,9 @@ it('carries out the same request when the store of the Host refused it, and clos
     `CREATE TRIGGER refuse_fence BEFORE UPDATE ON nanohost_runtime_targets
      WHEN NEW.lifecycle_state = 'Fenced' BEGIN SELECT RAISE(ABORT, 'full'); END;`
   );
-  expect((await decide(core, randomUUID())).reply.status).toBeGreaterThanOrEqual(500);
-  const { send, reply } = await decide(core, randomUUID());
-  expect(reply.status).toBeGreaterThanOrEqual(500);
+  const refusedByStore = (request: () => Promise<Reply>) => unknownErrorOf(core, request);
+  await decide(core, randomUUID(), refusedByStore);
+  const { send } = await decide(core, randomUUID(), refusedByStore);
   // The new request and the end of the older one have the same time, because one commit writes both.
   const sorted = (events: readonly unknown[][]) => events.map((event) => event.join()).sort();
   const superseded = [
