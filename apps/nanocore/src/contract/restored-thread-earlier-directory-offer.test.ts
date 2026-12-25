@@ -1,11 +1,11 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { cp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { workerEnvironmentPurgeConfirmation } from '@openkit/app-api-schemas';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { EMPTY_DIRECTORY, sameWorkspaceSnapshot } from '../runtime/workspace-collect-wire.js';
-import { serverStoragePath } from '../storage/fs-layout.js';
+import { serverStoragePath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import {
   type Core,
   disposeCores,
@@ -268,6 +268,11 @@ describe('earlierDirectory on thread.read and /mcp thread_read', () => {
     const offeredMcp = await mcp.use('thread_read', { workspaceId, threadId });
     expect(offeredMcp.refused).toBe(false);
     expect(offeredMcp.answer.earlierDirectory).toEqual(offeredApi.earlierDirectory);
+    const threadReadTool = (await mcp.client.listTools()).tools.find(
+      ({ name }) => name === 'thread_read'
+    );
+    expect(threadReadTool?.description).toContain('earlierDirectory');
+    expect(threadReadTool?.description).toContain('workerStorageChoice');
 
     // A start that fails before the Worker starts must NOT consume the offer.
     let failOnce = true;
@@ -730,4 +735,60 @@ describe('earlierDirectory on thread.read and /mcp thread_read', () => {
       expect(withoutHostStore.body.earlierDirectory).toBeUndefined();
     }
   }, 240_000);
+
+  it('keeps thread.read open when a record behind earlierDirectory is damaged, omits available, and logs the redacted cause', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const first = await runAndLeave(core, host, hostPatch('first'));
+    expect(first.end.status).toBe('completed');
+    const threadId = first.task.threadId;
+    const backup = await sealBackup(core);
+    await restoreBackup(core, backup);
+
+    const healthy = ok(await core.call('thread.read', { workspaceId, threadId }, owner.session));
+    expect(healthy.earlierDirectory?.status).toBe('available');
+
+    const dataRoot = core.dataRoot;
+    await host.disconnect();
+    await core.stop();
+
+    // Damage the stored snapshot pair JSON bytes on disk so reading the cursor behind earlierDirectory fails with sandbox-capture-state-invalid while control_threads stays intact.
+    const wsDbPath = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', workspaceId),
+      workspaceId,
+      2
+    );
+    const marker = Buffer.from('{"tree":"', 'utf8');
+    const replacement = Buffer.from('{damaged"', 'utf8');
+    let replaced = 0;
+    for (const candidatePath of [wsDbPath, `${wsDbPath}-wal`]) {
+      let bytes: Buffer;
+      try {
+        bytes = await readFile(candidatePath);
+      } catch {
+        continue;
+      }
+      let fileReplaced = 0;
+      let offset = 0;
+      while (offset < bytes.length) {
+        const idx = bytes.indexOf(marker, offset);
+        if (idx === -1) break;
+        replacement.copy(bytes, idx);
+        fileReplaced += 1;
+        offset = idx + marker.length;
+      }
+      if (fileReplaced > 0) {
+        await writeFile(candidatePath, bytes);
+        replaced += fileReplaced;
+      }
+    }
+    expect(replaced).toBeGreaterThanOrEqual(1);
+
+    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+    const reply = await restarted.call('thread.read', { workspaceId, threadId }, owner.session);
+    expect(reply.status).toBe(200);
+    expect(reply.body.id).toBe(threadId);
+    expect(reply.body.earlierDirectory).toBeUndefined();
+    expect(restarted.output()).toContain('thread_earlier_directory_unavailable');
+  }, 180_000);
 });

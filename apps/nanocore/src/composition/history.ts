@@ -113,29 +113,15 @@ export function createHistoryModule(
           permits(context, workspaceId, policyOperation, false),
         readEarlierDirectory: async (context, workspaceId, thread) => {
           if (context.caller.kind !== 'user' || thread.status !== 'active') return undefined;
+          const workspace = resolveWorkspaceAuthoritySnapshot(dataRoot)?.workspaces[workspaceId];
+          if (
+            workspace?.lifecycleState !== 'active' ||
+            workspace.generation === null ||
+            workspace.generation <= 1
+          ) {
+            return undefined;
+          }
           if (!permits(context, workspaceId, 'turn.run', true)) return undefined;
-          if (
-            resolveWorkspaceAuthoritySnapshot(dataRoot)?.workspaces[workspaceId]?.lifecycleState !==
-            'active'
-          ) {
-            return undefined;
-          }
-          const audience = await getThreadAudience(
-            workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
-            thread.id
-          );
-          if (
-            !audience ||
-            !mayUseThread(
-              { dataRoot, runtimeConfig: services.runtimeConfig },
-              { kind: 'public', actor: publicOperationActor(context) },
-              workspaceId,
-              audience,
-              'turn.run'
-            )
-          ) {
-            return undefined;
-          }
           return readRestoredEarlierDirectory(
             services,
             {
@@ -145,6 +131,22 @@ export function createHistoryModule(
               history: {
                 ...workspaceHistory(dataRoot, workspaceId, context.caller),
                 signal: context.signal,
+              },
+              mayStartInThread: async () => {
+                const audience = await getThreadAudience(
+                  workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
+                  thread.id
+                );
+                return (
+                  audience !== null &&
+                  mayUseThread(
+                    { dataRoot, runtimeConfig: services.runtimeConfig },
+                    { kind: 'public', actor: publicOperationActor(context) },
+                    workspaceId,
+                    audience,
+                    'turn.run'
+                  )
+                );
               },
             },
             context.signal

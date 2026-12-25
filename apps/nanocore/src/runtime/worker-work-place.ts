@@ -158,21 +158,6 @@ export const workerPlaceStorageOperations = defineOwnerStorageOperations('Execut
       );
       const generation = registry?.generation ?? null;
       if (generation === null || generation <= 1) return null;
-      // Read the restore fact directly from the W1 backup-restore commit rather than guessing from generation > 1.
-      const restored = ctx.coreTx.get(
-        `SELECT 1 FROM lifecycle_original_commits
-         WHERE owner_module = 'Workspace'
-           AND object_name = 'Workspace'
-           AND edge_id = 'W1'
-           AND committed_state = 'Active'
-           AND json_extract(intent_json, '$.subjectId') = ?
-           AND json_extract(intent_json, '$.command') = 'workspace.backup-restore'
-           AND json_extract(intent_json, '$.toGeneration') = ?
-         LIMIT 1`,
-        workspaceId,
-        generation
-      );
-      if (!restored) return null;
       const currentGenParticipants = ctx.nanohostTx.all<{ readonly attemptId: string }>(
         `SELECT attempt_id AS attemptId
          FROM sandbox_participants
@@ -204,12 +189,29 @@ export const workerPlaceStorageOperations = defineOwnerStorageOperations('Execut
         generation,
         threadId
       );
+      let candidate: RestoredEarlierPlace | null = null;
       for (const participant of priorParticipants) {
         if (participantMayHaveWorked(ctx.coreTx, participant.attemptId)) {
-          return { storageRef: participant.storageRef, workSlotRef: participant.workSlotRef };
+          candidate = { storageRef: participant.storageRef, workSlotRef: participant.workSlotRef };
+          break;
         }
       }
-      return null;
+      if (!candidate) return null;
+      // Only search lifecycle_original_commits when this Thread actually has a prior-generation directory to offer.
+      const restored = ctx.coreTx.get(
+        `SELECT 1 FROM lifecycle_original_commits
+         WHERE owner_module = 'Workspace'
+           AND object_name = 'Workspace'
+           AND edge_id = 'W1'
+           AND committed_state = 'Active'
+           AND json_extract(intent_json, '$.subjectId') = ?
+           AND json_extract(intent_json, '$.command') = 'workspace.backup-restore'
+           AND json_extract(intent_json, '$.toGeneration') = ?
+         LIMIT 1`,
+        workspaceId,
+        generation
+      );
+      return restored ? candidate : null;
     },
   },
   recordConversation: {

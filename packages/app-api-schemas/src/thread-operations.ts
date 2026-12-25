@@ -223,7 +223,8 @@ export const THREAD_OPERATION_DEFINITIONS = {
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
-    description: 'Read one visible Thread.',
+    description:
+      'Read one visible Thread. After a Workspace restore, earlierDirectory offers the Thread directory from before the restore for the next Task only; pass its choice unchanged as workerStorageChoice to task.start (task_start) to continue there, or omit it to start in a new directory.',
     inputSchema: z.object(threadSelector).strict(),
     outputSchema: ThreadReadResponseSchema,
     credentials: publicCredentials,
