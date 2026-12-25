@@ -63412,7 +63412,7 @@
                         "callsWithFallback": {
                           "type": "integer",
                           "minimum": 0,
-                          "maximum": 16
+                          "maximum": 9007199254740991
                         },
                         "coverage": {
                           "type": "string",
@@ -194075,5 +194075,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:42fcf0c57493e879178c7fdbfcd81d8a27e426537aea34fce0973e519f270087"
+  "x-openkit-source-digest": "sha256:44d6991ba2aeeb7d10d878eefc240fb80c3b119b525ba2301eb27895794d7041"
 }
