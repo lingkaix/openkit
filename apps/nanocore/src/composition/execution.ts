@@ -28,6 +28,7 @@ import { workspaceAuthority } from '../operation-admission.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import {
+  admissionOfApprovedCall,
   currentWorkerLineageWorkspaceAuthority,
   peopleBehindSchedulerAdmission,
   selectorForSchedulerAdmission,
@@ -70,6 +71,7 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { cancelMonotonicTimer, scheduleMonotonicTimer } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
 import {
+  findAdmissionOfWorkerRequestOffMain,
   findWorkerAdmissionForInferenceOffMain,
   listOpenExecutionSandboxesOffMain,
 } from '../storage/execution-turn-storage-ops.js';
@@ -696,6 +698,12 @@ export function createExecutionModule(
   });
   const readWorkerAdmission: WorkerToolPorts['readWorkerAdmission'] = (scope) =>
     findWorkerAdmissionForInferenceOffMain(dataRoot, scope, shutdown);
+  const readAdmissionOfApprovedCall: WorkerToolPorts['readAdmissionOfApprovedCall'] = async (
+    scope
+  ) => {
+    const record = await findAdmissionOfWorkerRequestOffMain(dataRoot, scope);
+    return record && admissionOfApprovedCall(record);
+  };
   const stoppedWork = createStoppedWorkOperations(dataRoot, hosts.readCurrentReadiness);
   const workerHarnessBroker = createWorkerHarnessBroker({
     dataRoot,
@@ -752,6 +760,7 @@ export function createExecutionModule(
   const workerTools = createWorkerTools(services, {
     gateway: workerHarnessBroker.gateway,
     readWorkerAdmission,
+    readAdmissionOfApprovedCall,
     captureFile: turnRunner.captureFile,
     secretsOf: turnRunner.secretsOf,
     teamServer: createTeamToolServers(services, gateway.workerMcpGateway, turnRunner.toolGrantOf),
@@ -1011,8 +1020,10 @@ export function createExecutionModule(
       }),
     },
     readers: {
-      worker: async ({ actor, lineage }, operation) => {
-        const record = await readWorkerAdmission(lineage);
+      worker: async ({ actor, lineage, turnMayBeOver }, operation) => {
+        const record = turnMayBeOver
+          ? await readAdmissionOfApprovedCall(lineage)
+          : await readWorkerAdmission(lineage);
         if (!record) return null;
         const { workspaceId, turnId } = lineage;
         const { agentId } = await getTurnMetadata(

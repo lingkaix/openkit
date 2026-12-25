@@ -32,6 +32,15 @@ export interface SchedulerAdmissionAuthorityRecord {
     | undefined;
 }
 
+/**
+ * What still decides about an approved call when its Turn can be over. A browser session ends by
+ * itself, so the person decides then. A Token ends because somebody withdrew it, so it still counts.
+ */
+export const admissionOfApprovedCall = (
+  admission: SchedulerAdmissionAuthorityRecord
+): SchedulerAdmissionAuthorityRecord =>
+  admission.credentialRef?.kind === 'session' ? { ...admission, credentialRef: null } : admission;
+
 /** Compares immutable ActorRef fields without relying on JSON key order. */
 function sameActorRef(left: ActorRef, right: ActorRef): boolean {
   return (

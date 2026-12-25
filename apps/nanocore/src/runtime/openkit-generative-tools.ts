@@ -38,6 +38,12 @@ const AFTER_THE_EFFECT: ReadonlySet<string> = new Set([
   'recovery_required',
 ]);
 
+/**
+ * The operations whose approved call also runs when its Turn is over. An Action adds an entry to its
+ * App, and nothing to the Turn that asked for it.
+ */
+const WORKS_AFTER_ITS_TURN: ReadonlySet<string> = new Set(['action.call']);
+
 type Tool = (typeof OPENKIT_GENERATIVE_TOOLS)[number];
 
 const operationOf = ({ name }: Pick<Tool, 'name'>) => OPENKIT_GENERATIVE_TOOL_OPERATIONS[name]!;
@@ -69,6 +75,10 @@ export function createOpenkitGenerativeTools(
       id: OPENKIT_GENERATIVE_MCP_ID,
       catalogRevision: OPENKIT_GENERATIVE_CATALOG_DIGEST,
       needsRunningTurn: true,
+      worksAfterTurn: (toolName) => {
+        const tool = tools.get(toolName);
+        return tool !== undefined && WORKS_AFTER_ITS_TURN.has(operationOf(tool));
+      },
       givesMcpResults: true,
       supplies,
       describe: async () => ({

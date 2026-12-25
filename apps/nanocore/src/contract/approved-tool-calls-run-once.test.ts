@@ -4,20 +4,34 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { BirdApp } from '../test-support/app-actions.js';
 import {
+  type Caller,
   type Core,
   disposeCores,
   ok,
   type Person,
   removeMember,
   startCore,
+  WEB_ORIGIN,
 } from '../test-support/core-process.js';
+import {
+  dispatchFor,
+  ended,
+  type OpenGoal,
+  openGoal,
+  planFirst,
+  proposal,
+  toolResource,
+  whenIdle,
+} from '../test-support/goal-work.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
   type ModelProvider,
   proposePolicy,
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
+import { issueToken } from '../test-support/outside-agent.js';
 import {
   accepted,
   endOfTask,
@@ -42,6 +56,9 @@ let beforeConnection: (() => Promise<void>) | undefined;
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
+/** An App of the Workspace, and what a call of its Action names. */
+let birds: BirdApp;
+let countBirds: Readonly<Record<string, unknown>>;
 
 /** One Tool that a Worker can call, and what everybody can see of its effect. */
 interface GovernedTool {
@@ -54,7 +71,11 @@ interface GovernedTool {
   readonly effect: (mark: string) => unknown;
 }
 
-const TOOLS: readonly [readonly [string, GovernedTool], readonly [string, GovernedTool]] = [
+const TOOLS: readonly [
+  readonly [string, GovernedTool],
+  readonly [string, GovernedTool],
+  readonly [string, GovernedTool],
+] = [
   [
     'hands in a file',
     {
@@ -86,6 +107,19 @@ const TOOLS: readonly [readonly [string, GovernedTool], readonly [string, Govern
       effects: async (_core, _person, mark) =>
         received.filter(({ arguments: { message } }) => message === mark),
       effect: (mark) => ({ name: 'echo', arguments: { message: mark } }),
+    },
+  ],
+  [
+    'adds an entry to an App',
+    {
+      server: 'openkit-generative',
+      name: 'action_call',
+      input: (_turn, mark) => ({ ...countBirds, arguments: { kind: mark } }),
+      effects: async (core, _person, mark) =>
+        (await birds.in(core).records())
+          .map(({ data }) => data.kind)
+          .filter((kind) => kind === mark),
+      effect: (mark) => mark,
     },
   ],
 ];
@@ -199,6 +233,12 @@ beforeAll(async () => {
   await writeFile(agent, text.replace(/"mcp":\s*\[\]/, '"mcp": [{ "id": "team-tool" }]'));
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   await supplyTool(core);
+  const { workspaceId, owner } = seed.team;
+  birds = await BirdApp.create(core, workspaceId, owner);
+  const wanted = { workspaceId, query: 'birds', limit: 5 };
+  const { items } = ok(await core.call('action.search', wanted, owner.session));
+  const [{ key, version, bindingRevision }] = items;
+  countBirds = { key, version, bindingRevision };
   await rule(core, 'require_approval');
   await core.stop();
 });
@@ -231,13 +271,18 @@ function decide(
 }
 
 /** A running Worker of one person that called one Tool, which a person has to approve. */
-async function waitingCall(tool: GovernedTool, person: Person) {
+async function waitingCall(
+  tool: GovernedTool,
+  person: Person,
+  signIn: (core: Core) => Promise<Caller> = async () => person.session
+) {
   const { core, host } = await openWorkers(seed);
   const mark = randomUUID();
   host.exported = (path, turn) =>
     path.endsWith('report.md') ? Buffer.from('Report') : turn.transcript(path);
   host.worker = (turn) => turn.start();
-  const task = await startTask(core, seed.team.workspaceId, person);
+  const starter = { ...person, session: await signIn(core) };
+  const task = await startTask(core, seed.team.workspaceId, starter);
   const turn = await workerTurn(host, task);
   // An agent reads which Tools it has before it calls one.
   accepted(await turn.tools(tool.server));
@@ -253,6 +298,14 @@ async function waitingCall(tool: GovernedTool, person: Person) {
     throw new Error(`The call raised no request, or several. The Worker was told: ${text}`);
   const seen = (now = core) => tool.effects(now, seed.team.owner, mark);
   return { core, host, task, turn, mark, call, seen, approvalRequestId };
+}
+
+/** The same call when the Turn of its Worker is over and still nobody has decided. */
+async function callOfEndedTurn(...[tool, person, signIn]: Parameters<typeof waitingCall>) {
+  const waiting = await waitingCall(tool, person, signIn);
+  accepted(await waiting.turn.finish());
+  await endOfTask(waiting.core, waiting.host, waiting.task, person);
+  return waiting;
 }
 
 const restarted = ({ dataRoot }: Core) => startCore({ dataRoot, mode: 'server', identified: true });
@@ -351,31 +404,31 @@ describe('a Tool call that reaches a tool server of the team and needs approval'
     expect(await seen(later)).toEqual([]);
   });
 
-  it('runs once when it is approved after the Turn that asked has ended, and a later Turn learns the result', async () => {
-    // A-PRT-73
-    const { owner } = seed.team;
-    const waiting = await waitingCall(tool, owner);
-    const { core, host, task, turn, mark, seen, approvalRequestId } = waiting;
-    accepted(await turn.finish());
-    await endOfTask(core, host, task, owner);
-    expect(await seen()).toEqual([]);
-    ok(await decide(core, task, approvalRequestId, owner, 'granted'));
-    const next = await eventually(
-      'the Turn that learns the result',
-      async () => host.turns.find(({ lineage }) => lineage.turnId !== task.turnId),
-      host
-    );
-    expect(next.input).toContain(mark);
-    expect(await seen()).toEqual([tool.effect(mark)]);
-  });
+  it.each(TOOLS.slice(1))(
+    'runs once when it %s and is approved after the Turn that asked has ended, and a later Turn learns the result',
+    async (_what, tool) => {
+      // A-PRT-73, A-POL-104
+      const { owner } = seed.team;
+      const waiting = await callOfEndedTurn(tool, owner);
+      const { core, host, task, mark, seen, approvalRequestId } = waiting;
+      expect(await seen()).toEqual([]);
+      const requestId = randomUUID();
+      ok(await decide(core, task, approvalRequestId, owner, 'granted', requestId));
+      ok(await decide(core, task, approvalRequestId, owner, 'granted', requestId));
+      const next = await eventually(
+        'the Turn that learns the result',
+        async () => host.turns.find(({ lineage }) => lineage.turnId !== task.turnId),
+        host
+      );
+      expect(next.input).toContain(mark);
+      expect(await seen()).toEqual([tool.effect(mark)]);
+    }
+  );
 
   it('does not run when the person of the Worker leaves the Workspace after the approval and before the call', async () => {
     // A-PRT-73, A-POL-104
     const { workspaceId, owner, member, administrator } = seed.team;
-    const waiting = await waitingCall(tool, member);
-    const { core, host, task, turn, seen, approvalRequestId } = waiting;
-    accepted(await turn.finish());
-    await endOfTask(core, host, task, member);
+    const { core, task, seen, approvalRequestId } = await callOfEndedTurn(tool, member);
     await core.stop();
     // A new process has to connect to the tool server before it sends the approved call.
     const later = await restarted(core);
@@ -421,5 +474,269 @@ describe('a Tool call that reaches a tool server of the team and needs approval'
     // Core settles what the process left open soon after its start.
     await setTimeout(3_000);
     expect(await seen(later)).toEqual([tool.effect(mark)]);
+  });
+});
+
+it.each(TOOLS.slice(1))(
+  'does not run a Tool call that %s when a person stopped its Turn before the approval',
+  async (_what, tool) => {
+    // A-POL-104
+    const { owner } = seed.team;
+    const { core, host, task, seen, approvalRequestId } = await waitingCall(tool, owner);
+    ok(await core.call('turn.interrupt', { ...task }, owner.session));
+    expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');
+    const reply = await decide(core, task, approvalRequestId, owner, 'granted');
+    expect(reply.status).toBe(409);
+    expect(reply.raw).toContain('pending_request_already_decided');
+    expect(await seen()).toEqual([]);
+  }
+);
+
+const PLAN = 'goal.plan.approve';
+const ACTION_TOOL = (workspaceId: string) =>
+  toolResource(workspaceId, 'action_call', 'openkit-generative');
+
+/** A Plan that also gives the Tool with which a Worker calls the Actions of Apps. */
+function planWithAction(record: Parameters<typeof proposal>[0]) {
+  const { goalDomain, ...plan } = proposal(record);
+  const { scope } = goalDomain;
+  const resources = [...scope.resources, ACTION_TOOL(record.goal.workspaceId)];
+  return { ...plan, goalDomain: { ...goalDomain, scope: { ...scope, resources } } };
+}
+
+/** Puts another Plan in the place of the approved one, while the Coordinator does nothing else. */
+async function approveOther(goal: OpenGoal, planOf: typeof planWithAction | typeof proposal) {
+  const propose = async () => {
+    const { commitment, ...plan } = planOf(await goal.read());
+    const other = { ...plan, commitment: { ...commitment, boundaries: 'Two birds' } };
+    return goal.call('goal.plan.propose', { ...goal.address, ...other });
+  };
+  ok(await whenIdle(propose));
+  await goal.decide(PLAN);
+}
+
+describe('a call that adds an entry to an App and is approved after its Turn', () => {
+  const [, , [, tool]] = TOOLS;
+
+  /** Prohibits one thing that people may do in the Workspace, or lets it wait for an approval. */
+  const actionRule = (core: Core, effect: 'require_approval' | 'prohibit') => {
+    const { workspaceId, administrator, owner } = seed.team;
+    const anchor = {
+      owner: { kind: 'workspace', workspaceId },
+      kind: 'workspace',
+      id: workspaceId,
+    };
+    return writePolicy(core, {
+      id: `${effect}-actions`,
+      kind: 'permission',
+      state: 'active',
+      effect,
+      grant: { kind: 'ordinary' },
+      author: { kind: 'human', id: administrator.userId },
+      authority: { kind: 'human', userId: administrator.userId },
+      authoredAt: '2026-12-22T00:00:00.000Z',
+      scope: {
+        subjects: [{ kind: 'human', id: owner.userId }],
+        actions: ['action.execute'],
+        resources: [{ kind: 'container', container: anchor }],
+      },
+      lifetime: { anchor },
+    });
+  };
+
+  it.each<readonly [string, string, (core: Core) => Promise<void>]>([
+    [
+      'the Tool was prohibited',
+      'The rules or the Plan do not allow this Tool any more.',
+      (core) => rule(core, 'prohibit'),
+    ],
+    [
+      'the Tools of Workers were turned off',
+      'An administrator turned off the use of this Tool.',
+      turnWorkerToolsOff,
+    ],
+    [
+      'a rule prohibited Actions',
+      'The access that it needs is gone.',
+      (core) => actionRule(core, 'prohibit'),
+    ],
+    [
+      'a rule let Actions wait for an approval',
+      'The rules about Actions have changed since it was asked for.',
+      (core) => actionRule(core, 'require_approval'),
+    ],
+    [
+      'the App changed the Action',
+      'What it names has changed or is gone since it was asked for.',
+      (core) => birds.in(core).redefine('Count other birds.'),
+    ],
+  ])(
+    'does not run when %s before the decision, and the person reads why',
+    async (_what, why, change) => {
+      // A-MED-12, A-MED-27, A-POL-104
+      const { owner } = seed.team;
+      const { core, host, task, approvalRequestId } = await callOfEndedTurn(tool, owner);
+      await change(core);
+      ok(await decide(core, task, approvalRequestId, owner, 'granted'));
+      const next = await eventually(
+        'the Turn that learns the result',
+        async () => host.turns.find(({ lineage }) => lineage.turnId !== task.turnId),
+        host
+      );
+      expect(next.input).toContain('"disposition":"execution-error"');
+      const { workspaceId, threadId } = task;
+      const { items } = ok(
+        await core.call('thread.items', { workspaceId, threadId }, owner.session)
+      );
+      expect(items.find(({ type }: { type: string }) => type === 'tool-call')).toMatchObject({
+        status: 'failed',
+        error: `The approved call did not run. ${why}`,
+      });
+      const app = { workspaceId, appId: birds.appId };
+      const { schemaRevision } = ok(await core.call('kernel.apps.get', app, owner.session));
+      const all = { ...app, collection: 'birds', schemaRevision };
+      expect(ok(await core.call('kernel.records.list', all, owner.session)).items).toEqual([]);
+    }
+  );
+
+  it('does not run when the person of the Worker left the Workspace before the decision', async () => {
+    // A-POL-104
+    const { workspaceId, owner, member, administrator } = seed.team;
+    const { core, task, seen, approvalRequestId } = await callOfEndedTurn(tool, member);
+    await removeMember(core, workspaceId, owner, member);
+    const reply = await decide(core, task, approvalRequestId, administrator, 'granted');
+    expect(reply.status, reply.raw).toBe(409);
+    expect(await seen()).toEqual([]);
+  });
+
+  it('runs after the person of the Worker signed out', async () => {
+    // A-POL-104: the membership of the person decides, and a browser session ends by itself.
+    const { member, administrator } = seed.team;
+    const { core, task, mark, seen, approvalRequestId } = await callOfEndedTurn(tool, member);
+    const headers = { 'content-type': 'application/json', origin: WEB_ORIGIN };
+    const signOut = { method: 'POST', headers, body: '{}' };
+    expect((await core.request('/api/auth/sign-out', signOut, member.session)).status).toBe(200);
+    ok(await decide(core, task, approvalRequestId, administrator, 'granted'));
+    expect(await seen()).toEqual([tool.effect(mark)]);
+  });
+
+  it('does not run after the Token that started the Turn was withdrawn', async () => {
+    // A-POL-104
+    const { administrator, member } = seed.team;
+    let tokenId = '';
+    const waiting = await callOfEndedTurn(tool, member, async (core) => {
+      const issued = await issueToken(core, administrator, member, { scope: 'user' });
+      tokenId = issued.tokenId;
+      return { authorization: `Bearer ${issued.token}` };
+    });
+    const { core, task, seen, approvalRequestId } = waiting;
+    ok(await core.call('credential.revoke', { kind: 'access-token', id: tokenId }, member.session));
+    await decide(core, task, approvalRequestId, member, 'granted');
+    expect(await seen()).toEqual([]);
+  });
+
+  it.each<readonly [string, number, (goal: OpenGoal) => Promise<void>]>([
+    ['is still the approved one', 1, async () => {}],
+    [
+      'ended with its Goal',
+      0,
+      async (goal) => {
+        const { changeRevision: expectedRevision } = (await goal.read()).goal;
+        const cancel = { ...goal.address, reason: 'Not needed.', expectedRevision };
+        const preview = { ...goal.address, action: 'goal.cancel' };
+        const { confirmationDigest } = ok(await goal.call('work.cascade-preview', preview));
+        ok(await goal.call('goal.cancel', { ...cancel, confirmCascadeDigest: confirmationDigest }));
+      },
+    ],
+    [
+      'gave way to another one that gives the same Tool',
+      1,
+      (goal) => approveOther(goal, planWithAction),
+    ],
+    ['gave way to another one without the Tool', 0, (goal) => approveOther(goal, proposal)],
+    [
+      'is still the approved one after a change of the intent',
+      1,
+      async (goal) => {
+        const intent = 'Count the birds of one garden';
+        ok(await goal.call('goal.intent.revise', { ...goal.address, intent, expectedRevision: 0 }));
+      },
+    ],
+  ])(
+    'follows the Plan of a Goal, which %s',
+    async (_what, entries, change) => {
+      // A-MED-27, A-PRT-59
+      const { workspaceId, owner } = seed.team;
+      const goal = await openGoal(seed, provider, (view) => {
+        const { record, results } = view;
+        if (record.goal.activePlanVersionId === null && record.cards.length === 0)
+          if (results.length === 1) {
+            const plan = planWithAction(results[0]);
+            return { toolCalls: [{ name: 'goal_plan_propose', arguments: plan }] };
+          }
+        return (
+          planFirst(view) ??
+          (record.tasks.length + results.length === 0
+            ? dispatchFor(record, 'Count the birds.', {}, [ACTION_TOOL(workspaceId)])
+            : { text: 'Given.' })
+        );
+      });
+      await goal.decide(PLAN);
+      const worker = await goal.worker();
+      const mark = randomUUID();
+      accepted(await worker.tool(tool.server, tool.name, tool.input(worker, mark), 'first'));
+      const { threadId, turnId } = worker.lineage;
+      const task = { workspaceId, threadId, turnId };
+      const [approvalRequestId] = await requestsIn(goal.core(), task, owner);
+      if (!approvalRequestId) throw new Error('The call raised no request.');
+      accepted(await worker.finish());
+      await ended(goal, worker);
+      await change(goal);
+      await decide(goal.core(), task, approvalRequestId, owner, 'granted');
+      expect(await tool.effects(goal.core(), owner, mark)).toHaveLength(entries);
+    },
+    240_000
+  );
+
+  it('is not run by a Worker whose Turn is over', async () => {
+    // A-POL-118
+    const { owner } = seed.team;
+    const { turn, mark, seen } = await callOfEndedTurn(tool, owner);
+    const reply = await turn.tool(tool.server, tool.name, tool.input(turn, mark), 'later');
+    expect(reply.status, reply.text).toBeGreaterThanOrEqual(400);
+    expect(await seen()).toEqual([]);
+  });
+
+  it('runs at most once when Core stops before the decision or dies while the person decides', async () => {
+    // A-PRT-60, A-FLT-60
+    const { owner } = seed.team;
+    const waiting = await callOfEndedTurn(tool, owner);
+    const { task, mark, seen, approvalRequestId } = waiting;
+    await waiting.core.stop();
+    let core = await restarted(waiting.core);
+    ok(await decide(core, task, approvalRequestId, owner, 'granted'));
+    expect(await seen(core)).toEqual([tool.effect(mark)]);
+    await core.kill();
+
+    for (const wait of [0, 15, 40]) {
+      const other = await callOfEndedTurn(tool, owner);
+      const requestId = randomUUID();
+      const answer = () =>
+        decide(core, other.task, other.approvalRequestId, owner, 'granted', requestId);
+      core = other.core;
+      const lost = answer().catch(() => null);
+      await setTimeout(wait);
+      await core.kill();
+      await lost;
+      core = await restarted(core);
+      const before = await other.seen(core);
+      // When Core never had the decision, the call runs now. Otherwise nothing more happens.
+      await answer();
+      const after = await other.seen(core);
+      expect([before, [tool.effect(other.mark)]]).toContainEqual(after);
+      await answer();
+      expect(await other.seen(core)).toEqual(after);
+      await core.stop();
+    }
   });
 });

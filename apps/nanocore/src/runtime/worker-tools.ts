@@ -118,6 +118,8 @@ export interface WorkerToolPorts {
     readonly launchId: string;
     readonly packageSnapshotId: string;
   }) => Promise<SchedulerAdmissionAuthorityRecord | null>;
+  /** The same for a call that a person approved. It also answers when the Turn is over. */
+  readonly readAdmissionOfApprovedCall: WorkerToolPorts['readWorkerAdmission'];
   readonly captureFile: CaptureWorkerFile;
   /** Opens one tool server that the team registered, for a Worker whose package has it. */
   readonly teamServer: (
@@ -219,11 +221,12 @@ export function createWorkerTools(
   /** Proves that the person of this Worker may still act here, and that the Worker may act for them. */
   async function actingFor(
     environment: AgentEnvironmentPackage,
-    operation: ToolOperation = 'tool.use'
+    operation: ToolOperation = 'tool.use',
+    readAdmission = ports.readWorkerAdmission
   ): Promise<PolicyWorker> {
     await requireRouteOn(admission, 'POST /capabilities/mcp/:serverId');
     const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
-    const record = await ports.readWorkerAdmission({
+    const record = await readAdmission({
       workspaceId,
       threadId,
       turnId,
@@ -600,6 +603,7 @@ export function createWorkerTools(
       error && typeof error === 'object' && decidedRevision in error
         ? String((error as Record<symbol, unknown>)[decidedRevision])
         : fallback;
+    const turnMayBeOver = Boolean(approval && server.worksAfterTurn?.(toolName));
     const use: ToolUse = {
       signal,
       authorize: async (operation) => {
@@ -666,6 +670,7 @@ export function createWorkerTools(
         kind: 'user',
         id: approval.decidingActorId ?? approval.responsibleUserId,
       },
+      turnMayBeOver,
     };
     /** Checks what Core knows itself. No tool server is contacted. */
     const admit = async (): Promise<AdmittedCall> => {
@@ -990,8 +995,8 @@ export function createWorkerTools(
   }
 
   /**
-   * Runs a call that a person approved, with the package that its Worker had. A Tool of OpenKit adds to
-   * the running Turn, so when that Turn is over the call ends without an effect.
+   * Runs a call that a person approved, with the package that its Worker had. When the Turn is over, a
+   * Tool of OpenKit that adds to it ends without an effect.
    */
   const capturedCall: CapturedCall = async (request) => {
     const { workspaceId, serverId, launchId, packageDigest, executionCallId, toolName } = request;
@@ -1011,13 +1016,16 @@ export function createWorkerTools(
       const server = serverOf(environment, serverId);
       if (!server) return leftSupply();
       const input: unknown = JSON.parse(request.canonicalArgumentsJson);
+      const readAdmission = server.worksAfterTurn?.(toolName)
+        ? ports.readAdmissionOfApprovedCall
+        : ports.readWorkerAdmission;
       return callTool(
         environment,
         server,
         { id: executionCallId, toolName, input },
         (operation) =>
           server.needsRunningTurn
-            ? actingFor(environment, operation)
+            ? actingFor(environment, operation, readAdmission)
             : approvedFor(environment, request.responsibleUserId, operation),
         request,
         shutdown
@@ -1045,7 +1053,7 @@ export function createWorkerTools(
   /** The Tools of a server that this Worker may use now, without what Policy prohibits. */
   async function toolsOf({ worker, ...use }: Connection, server: ToolServer): Promise<Tool[]> {
     const conditionsOf = (await readToolLimits(worker)).conditionsOf(server.id);
-    const offered = await server.list({ ...use, approvedBy: null });
+    const offered = await server.list({ ...use, approvedBy: null, turnMayBeOver: false });
     return offered.filter(({ name }) => !conditionsOf(name).includes('prohibit')).map(asTool);
   }
 
@@ -1091,6 +1099,7 @@ export function createWorkerTools(
             signal,
             authorize,
             approvedBy: null,
+            turnMayBeOver: false,
           });
           if (!summary) return [];
           const { transport, health, toolNames } = summary;

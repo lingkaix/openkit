@@ -97,12 +97,33 @@ const ENDING_TEXT: Readonly<Record<string, string>> = {
   'responsible-user-lost': 'The person responsible for it left the Workspace.',
 };
 
-const DISPOSITION_TEXT: Readonly<Record<NonNullable<StoredGateRow['disposition']>, string>> = {
+type Disposition = NonNullable<StoredGateRow['disposition']>;
+const DISPOSITION_TEXT: Readonly<Record<Disposition, string>> = {
   'approved-executed': 'The approved call ran.',
   'denied-not-executed': 'The call did not run.',
   'execution-error': 'The approved call failed.',
   'outcome-unknown': 'It is not known whether the approved call took effect.',
 };
+
+/**
+ * Why an approved call did not run, in the words of a person. After each of these codes nothing
+ * happened. Other codes are told to the agent only.
+ */
+const FAILURE_TEXT: Readonly<Record<string, string>> = {
+  not_found: 'What it names has changed or is gone since it was asked for.',
+  tool_unavailable: 'The rules or the Plan do not allow this Tool any more.',
+  'tool-left-supply': 'This Tool is not available any more.',
+  approval_unavailable: 'The rules about Actions have changed since it was asked for.',
+  workspace_access_denied: 'The access that it needs is gone.',
+  turn_not_active: 'The run that asked for it was over.',
+  route_group_unavailable: 'An administrator turned off the use of this Tool.',
+};
+
+/** What became of an approved call, and why, when a person can use the reason. */
+function dispositionText({ disposition_reason: reason }: StoredGateRow, disposition: Disposition) {
+  const why = disposition === 'execution-error' && reason ? FAILURE_TEXT[reason] : undefined;
+  return why ? `The approved call did not run. ${why}` : DISPOSITION_TEXT[disposition];
+}
 
 /** What the Item of an ended request says: what ended it, who did that, and when. */
 export function endingFields(
@@ -206,7 +227,7 @@ export function outcomeItems(
     items.push(
       gate.execution_call_id
         ? item('disposition', calledTool(gate, gate.disposition))
-        : status('disposition', 'Result of the approval', DISPOSITION_TEXT[gate.disposition])
+        : status('disposition', 'Result of the approval', dispositionText(gate, gate.disposition))
     );
   }
   if (unusedBecause !== null) {
@@ -293,9 +314,9 @@ export function decidedGateEffect(gate: StoredGateRow): LifecycleEffect {
 }
 
 /** The approved call that Core made for an agent. Its arguments stay on the request. */
-function calledTool(gate: StoredGateRow, disposition: NonNullable<StoredGateRow['disposition']>) {
+function calledTool(gate: StoredGateRow, disposition: Disposition) {
   const ran = disposition === 'approved-executed';
-  const text = DISPOSITION_TEXT[disposition];
+  const text = dispositionText(gate, disposition);
   return {
     type: 'tool-call',
     status: ran ? 'completed' : 'failed',

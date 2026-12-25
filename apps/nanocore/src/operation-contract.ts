@@ -54,6 +54,8 @@ export type OperationInvocationContext = OperationRequestFacts &
         readonly kind: 'worker';
         readonly actor: ActorRef;
         readonly lineage: SchedulerExecutionLineage;
+        /** Set by Core alone, for a call that a person approved and whose Turn can be over. */
+        readonly turnMayBeOver?: boolean;
         readonly requestId: string;
         readonly bindings: Readonly<
           Partial<Record<'workspaceId' | 'threadId' | 'turnId' | 'requestId', string>>

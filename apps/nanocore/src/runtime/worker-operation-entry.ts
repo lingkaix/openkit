@@ -14,7 +14,7 @@ export function workerEntry(
   { scope, snapshotId }: AgentEnvironmentPackage,
   definition: OperationDefinition,
   requestId: string,
-  { authorize, signal }: ToolUse
+  { authorize, signal, turnMayBeOver }: ToolUse
 ): OperationInvocationContext {
   const { workspaceId, threadId, turnId, launchId, triggerActor } = scope;
   const place = { workspaceId, threadId, turnId };
@@ -23,6 +23,7 @@ export function workerEntry(
     kind: 'worker',
     actor: triggerActor,
     lineage: { ...place, launchId, packageSnapshotId: snapshotId },
+    turnMayBeOver,
     requestId,
     bindings: Object.fromEntries(
       Object.entries(bindings).filter(([field]) =>

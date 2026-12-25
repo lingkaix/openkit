@@ -26,6 +26,8 @@ export interface ToolUse {
   readonly authorize: (operation?: ToolOperation) => Promise<CallingWorker>;
   /** The person who approved the call that runs now, or null for a call of the running Worker. */
   readonly approvedBy: ActorRef | null;
+  /** Whether the approved call that runs now may do so although the Turn of its Worker is over. */
+  readonly turnMayBeOver: boolean;
 }
 
 export type ToolResult = Readonly<Record<string, unknown>>;
@@ -91,6 +93,11 @@ export interface ToolServer {
   readonly catalogRevision: string;
   /** A Tool of OpenKit adds to the running Turn. A server of the team works without it. */
   readonly needsRunningTurn: boolean;
+  /**
+   * Whether an approved call of this Tool of OpenKit runs also when its Turn is over, because it adds
+   * nothing to that Turn. Without an answer, no Tool of the server does.
+   */
+  readonly worksAfterTurn?: (toolName: string) => boolean;
   /** Whether a result is already a complete result of MCP. Otherwise it is a set of facts. */
   readonly givesMcpResults: boolean;
   /** Why no call can run, when a Worker named a server that its Turn does not have. */
