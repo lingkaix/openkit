@@ -5823,8 +5823,14 @@ mod tests {
                 arrived.expect("gen 3 exchange").unwrap()
             }
         };
-        assert!(!signal.is_failed(), "readiness 503 must not fence the Epoch");
-        assert!(!marker.exists(), "readiness 503 must not write fence-started");
+        assert!(
+            !signal.is_failed(),
+            "readiness 503 must not fence the Epoch"
+        );
+        assert!(
+            !marker.exists(),
+            "readiness 503 must not write fence-started"
+        );
         member.assert_alive("after-readiness-503-reconnect").await;
         assert!(seq2.load(Ordering::SeqCst) > seq1.load(Ordering::SeqCst));
         assert!(seq3.load(Ordering::SeqCst) > seq2.load(Ordering::SeqCst));
@@ -5873,7 +5879,6 @@ mod tests {
         let boot_inputs = loopback_session_inputs(&boot_root.0, &format!("http://{boot_addr}"));
         let (mut boot_coordinator, _) = EpochCoordinator::collection_fixture(&boot_root.0);
         let boot_epoch = boot_coordinator.physical_epoch().to_string();
-        let boot_marker = boot_root.0.join("fence-started");
         boot_coordinator.fixture_invalidation_reports(&boot_root.0);
         let boot_server = tokio::spawn(async move {
             let mut gen_n = 0_u64;
@@ -5907,12 +5912,14 @@ mod tests {
         let super::NanoHostRunFailure::OuterSession(boot_failure) = boot_err else {
             panic!("expected outer-session startup bound failure");
         };
-        assert_eq!(boot_failure.disposition(), OuterSessionDisposition::Terminal);
+        assert_eq!(
+            boot_failure.disposition(),
+            OuterSessionDisposition::Terminal
+        );
         assert_eq!(
             boot_failure.reason(),
             "outer-session startup hard bound exceeded"
         );
-        let _ = boot_marker;
 
         // Case 3: Expired rebuild hard bound stays terminal even when readiness returns 503.
         let rebuild_root = fresh_root("rebuild-503-bound");

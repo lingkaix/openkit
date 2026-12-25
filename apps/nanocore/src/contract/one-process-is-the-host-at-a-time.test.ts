@@ -39,6 +39,8 @@ afterAll(async () => {
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const refused = /Core did not (accept|admit) the Host/;
+/** A Host ends on 409. On 503 it connects again, so a replaced process would never end. */
+const replaced = /Core did not accept the Host: 409/;
 
 /** Starts a Task on one process of the Host, and waits until a person sees that its Worker works. */
 async function workingTask(core: Core, host: OutsideHost, threadId?: string) {
@@ -171,7 +173,7 @@ describe('a second process with the credential of the Host', () => {
     const { task, worker } = await workingTask(core, second, lost.threadId);
     await isRefusedAgainAndAgain(second, first);
     await second.disconnect();
-    await expect(first.connect()).rejects.toThrow(refused);
+    await expect(first.connect()).rejects.toThrow(replaced);
     await second.connect();
 
     worker.say('The work is done.');
@@ -247,7 +249,7 @@ describe('a second process with the credential of the Host', () => {
       .toBeNull();
 
     // The replaced first process must still be refused when it returns on a fresh connection.
-    await expect(first.connect()).rejects.toThrow(refused);
+    await expect(first.connect()).rejects.toThrow(replaced);
 
     // A third fresh process succeeds on the same Thread.
     const third = second.another();
