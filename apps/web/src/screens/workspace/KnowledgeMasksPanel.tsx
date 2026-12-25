@@ -213,8 +213,8 @@ export function MaskKnowledgePageModal({
         ) : (
           <div className="flex flex-col gap-3">
             <p className="text-sm text-fg">
-              Review what masking <span className="font-semibold">{page?.id ?? pageTitle}</span>{' '}
-              affects before confirming.
+              Review what masking <span className="font-bold">{page?.id ?? pageTitle}</span> affects
+              before confirming.
             </p>
             <div className="flex flex-col gap-1 rounded border border-separator p-3 text-sm text-fg">
               {confirmation.affected.citingPageIds.length > 0 ? (
@@ -629,7 +629,7 @@ export function KnowledgeMasksPanel({
                 className="flex items-start gap-2 rounded border border-separator p-2"
               >
                 <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="text-sm font-semibold text-fg-strong">{entry.pageId}</span>
+                  <span className="text-sm font-bold text-fg-strong">{entry.pageId}</span>
                   {entry.reason ? <span className="text-xs text-fg">{entry.reason}</span> : null}
                   <span className="text-xs text-fg-muted">
                     Masked by {entry.actorId} · <MaskTimestamp value={entry.createdAt} /> · Revision{' '}
@@ -674,7 +674,7 @@ export function KnowledgeMasksPanel({
                 className="flex flex-wrap items-center justify-between gap-2 rounded border border-separator p-2"
               >
                 <div className="flex min-w-0 flex-col gap-0.5">
-                  <span className="text-sm font-semibold text-fg-strong">{entry.pageId}</span>
+                  <span className="text-sm font-bold text-fg-strong">{entry.pageId}</span>
                   <span className="text-xs text-fg-muted">
                     Unmasked by {entry.liftedBy ?? entry.actorId} ·{' '}
                     <MaskTimestamp value={entry.liftedAt ?? entry.createdAt} /> · Revision{' '}
