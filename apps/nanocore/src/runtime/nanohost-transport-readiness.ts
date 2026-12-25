@@ -23,9 +23,10 @@ import {
 } from './nanohost-runtime-target.js';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
-/** How long Core waits for a silent Host. The Host has its own limit; a test of the Host compares the two. */
+/** How long Core waits for a silent Host. The Host has its own limit; `tests/nanohost-core-time-limits.test.mjs` compares the two. */
 export const DEFAULT_HOST_LEASE_TTL_MS = 60_000;
 const HOST_LEASE_FAILURE_RETRY_MS = 1_000;
+const READINESS_VERIFY_READ_TIMEOUT_MS = 15_000;
 
 /** Live authenticated NanoHost readiness snapshot held for the active physical HTTP/2 session. */
 export interface NanoHostLiveReadiness {
@@ -164,7 +165,7 @@ export function registerNanoHostTransportReadinessRoute(input: {
     let target: NanoHostRuntimeTargetRecord | null;
     try {
       target = await readNanoHostRuntimeTargetOffMain(input.dataRoot, readiness.targetId, {
-        timeoutMs: 10_000,
+        timeoutMs: READINESS_VERIFY_READ_TIMEOUT_MS,
       });
     } catch (cause) {
       throw new ReadinessRouteError(

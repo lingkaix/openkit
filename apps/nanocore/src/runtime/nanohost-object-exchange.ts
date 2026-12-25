@@ -79,7 +79,7 @@ const inFlightExchangeByTarget = new Map<string, Promise<void>>();
 const inFlightExchangeByConnection = new WeakMap<object, Promise<void>>();
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
-const EXCHANGE_WRITE_TIMEOUT_MS = 10_000;
+const EXCHANGE_WRITE_TIMEOUT_MS = 15_000;
 const EXCHANGE_TEMPORARY_RETRY_DELAY_MS = 25;
 
 /**

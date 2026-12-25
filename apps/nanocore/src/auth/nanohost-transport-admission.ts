@@ -11,7 +11,7 @@ import type {
   RecordNanoHostRuntimeTargetConnectionCloseInput,
 } from '../runtime/nanohost-runtime-target.js';
 import { projectOutcomeForRoute } from '../storage/core-write-outcomes.js';
-import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
+import { deadlineFromTimeoutMs, remainingTimeMs } from '../storage/core-write-time.js';
 import {
   type AdmittedNanoHostTransportStorage,
   NanoHostClassifiedWriteError,
@@ -134,7 +134,8 @@ type TransportAdmissionStorage = {
   ): Promise<unknown>;
 };
 
-const ADMISSION_READ_TIMEOUT_MS = 10_000;
+// Shared budget across verify, readCurrent, and allocate barrier waits (14 s + 2 s predecessor check < 20 s Host CORE_ANSWER_LIMIT).
+const ADMISSION_STORAGE_TIMEOUT_MS = 14_000;
 const ADMISSION_CLOSE_TIMEOUT_MS = 10_000;
 
 class NanoHostTransportStorageUnavailable extends Error {}
@@ -157,6 +158,7 @@ export async function admitNativeNanoHostTransportConnection(
   const { owner, v2 } = storage;
   const barrier = resolveTargetPublicationBarrier(storage);
   const tracker = createAdmissionPublicationTracker(barrier, input.signal);
+  const admissionDeadline = deadlineFromTimeoutMs(ADMISSION_STORAGE_TIMEOUT_MS);
   const transition = async (
     target: Parameters<typeof transitionAdmittedNanoHostRuntimeTarget>[1],
     closeIdentity?: ExactCloseIdentity
@@ -174,13 +176,17 @@ export async function admitNativeNanoHostTransportConnection(
     return await admitTransportConnection(
       {
         async verify(secret, options) {
+          let budgetMs = Math.ceil(remainingTimeMs(admissionDeadline));
+          if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable();
           await tracker.waitBeforeNativeRead(
-            ADMISSION_READ_TIMEOUT_MS,
+            budgetMs,
             () => new NanoHostTransportStorageUnavailable()
           );
           const request = prepareNanoHostTransportVerification(secret, options);
           if (!request) return null;
           if (storage.dataRoot) {
+            budgetMs = Math.ceil(remainingTimeMs(admissionDeadline));
+            if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable();
             // Also a Host that Core refuses now still runs. Only a withdrawn Token does not count, so that
             // a machine that nobody can switch off cannot hold up the decision about it for ever.
             const tokenId = await findNanoHostTransportTokenOffMain(
@@ -188,29 +194,35 @@ export async function admitNativeNanoHostTransportConnection(
               request.tokenHash,
               {
                 ...(input.signal ? { signal: input.signal } : {}),
-                timeoutMs: ADMISSION_READ_TIMEOUT_MS,
+                timeoutMs: budgetMs,
               }
             );
             if (tokenId) calls.record(tokenId);
           }
+          budgetMs = Math.ceil(remainingTimeMs(admissionDeadline));
+          if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable();
           const result = storage.dataRoot
             ? await mutateNanoHostTransportOffMain(storage.dataRoot, request, {
                 ...(input.signal ? { signal: input.signal } : {}),
-                timeoutMs: ADMISSION_READ_TIMEOUT_MS,
+                timeoutMs: budgetMs,
               })
             : await owner.transport(request);
           if (result.kind !== 'record') throw new NanoHostTransportStorageUnavailable();
           return result.record;
         },
         async readCurrent(tokenId, now) {
+          let budgetMs = Math.ceil(remainingTimeMs(admissionDeadline));
+          if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable();
           await tracker.waitBeforeNativeRead(
-            ADMISSION_READ_TIMEOUT_MS,
+            budgetMs,
             () => new NanoHostTransportStorageUnavailable()
           );
           if (!storage.dataRoot) throw new NanoHostTransportStorageUnavailable();
+          budgetMs = Math.ceil(remainingTimeMs(admissionDeadline));
+          if (budgetMs <= 0) throw new NanoHostTransportStorageUnavailable();
           const observed = await getNanoHostTransportDeliveryOffMain(storage.dataRoot, tokenId, {
             ...(input.signal ? { signal: input.signal } : {}),
-            timeoutMs: ADMISSION_READ_TIMEOUT_MS,
+            timeoutMs: budgetMs,
           });
           return observed && evaluateNanoHostTransportTokenUsability(observed.token, now).usable
             ? observed.token
@@ -221,7 +233,7 @@ export async function admitNativeNanoHostTransportConnection(
           if (barrier && barrier.activeStage(target.targetId) !== null) {
             const waited = await barrier.awaitPublished(
               target.targetId,
-              deadlineFromTimeoutMs(ADMISSION_CLOSE_TIMEOUT_MS),
+              admissionDeadline,
               input.signal
             );
             if (waited.state !== 'published') throw new NanoHostTransportStorageUnavailable();

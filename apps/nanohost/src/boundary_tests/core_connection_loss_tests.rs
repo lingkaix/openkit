@@ -101,28 +101,6 @@ fn an_idle_worker_keeps_its_sandbox_when_core_leaves_the_new_connection_without_
     on_a_wide_stack(|| lose_the_connection_under_an_idle_worker(1, || Reply::Pending));
 }
 
-/// The longest loss that the Host has to survive: Core renewed the lease just before the link went silent, the
-/// next exchange gets no answer, and one step of the new connection gets none either. Core and the Host each keep
-/// their own limit, and the shared contract holds the time that Core waits.
-#[test]
-fn the_host_is_back_before_core_gives_it_up_after_two_waits_without_an_answer() {
-    let contract: Value = serde_json::from_str(include_str!(
-        "../../../../docs/core/nanohost-object-contract.json"
-    ))
-    .unwrap();
-    let bound = |name: &str| Duration::from_millis(contract["bounds"][name].as_u64().unwrap());
-    let renewal = Duration::from_millis(crate::contract::Contract::EXCHANGE_INTERVAL_MS);
-    assert_eq!(renewal, bound("exchangeIntervalMs"));
-
-    let silent_exchange = crate::session::CORE_ANSWER_LIMIT;
-    let silent_step = crate::session::CORE_ANSWER_LIMIT;
-    let longest = renewal + silent_exchange + crate::OUTER_SESSION_RECONNECT_DELAY + silent_step;
-    assert!(
-        longest < bound("leaseTtlMs"),
-        "the Host can be silent for {longest:?}"
-    );
-}
-
 /// An answer for another Host or another deployment is no question of time.
 #[tokio::test]
 async fn the_host_ends_when_core_takes_it_for_another_host() {
