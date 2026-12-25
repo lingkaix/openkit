@@ -1377,6 +1377,19 @@ function asWorkerInferenceError(error: unknown): Response {
   }
 
   if (error instanceof WorkerControlGatewayError) {
+    if (error.status === 503) {
+      return Response.json(
+        {
+          error: {
+            code: 'worker_inference_unavailable',
+            message:
+              'Worker inference authorization is temporarily unavailable. Retry the request.',
+            type: 'service_unavailable',
+          },
+        },
+        { status: 503 }
+      );
+    }
     return Response.json(
       {
         error: {

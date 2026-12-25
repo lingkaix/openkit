@@ -14,6 +14,7 @@ import {
 } from '@openkit/config-schema';
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
 import type { ProviderProfile } from '../config/providers-loader.js';
+import { modelOutputReserveTokens } from '../context/model-request-admission.js';
 import { type LocalBackendId, probeLocalSupply } from '../local-ai/supply.js';
 import {
   gatewayCapabilitiesForProfile,
@@ -273,14 +274,8 @@ export function collectEmptyShippedReasons(
 }
 
 /**
- * Checks whether a logical model's compaction threshold fits inside a leaf's context limits.
- *
- * When a catalog reports an output limit strictly smaller than the context window, the model
- * carries a separate max-output budget (`compactThreshold + outputLimit <= contextLimit`).
- * When a catalog reports an output limit equal to or larger than the total context window
- * (a shared window ceiling such as xAI grok-4.7 500k/500k or Moonshot Kimi), that value is the
- * maximum output the model may write rather than a permanently reserved slice, so compaction only
- * requires positive headroom inside the context window (`compactThreshold < contextLimit`).
+ * Checks whether a logical model's compaction threshold fits inside a leaf's context limits,
+ * sharing the single output-reserve rule owned by `modelOutputReserveTokens`.
  */
 function fitsContextManagement(
   limit: {
@@ -291,13 +286,8 @@ function fitsContextManagement(
 ): boolean {
   const contextLimit = limit.context ?? null;
   if (contextLimit === null) return true;
-  if (compactThreshold > contextLimit) return false;
-  const outputLimit = limit.output ?? null;
-  if (outputLimit === null) return true;
-  if (outputLimit >= contextLimit) {
-    return compactThreshold < contextLimit;
-  }
-  return compactThreshold + outputLimit <= contextLimit;
+  const reserve = modelOutputReserveTokens(contextLimit, limit.output) ?? 0;
+  return compactThreshold + reserve <= contextLimit;
 }
 
 /** Resolves retained logical IDs, authored contracts, ordered supply and the available-member effort intersection. */

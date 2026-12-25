@@ -9,29 +9,8 @@ import {
   readProviderAdapterId,
 } from '../providers/profile-capabilities.js';
 import type { ProviderRegistry } from '../providers/registry.js';
+import { SHIPPED_MODEL_TIERS } from './shipped-model-tiers.js';
 import { matchesOfficialProviderBaseUrl } from './stock-providers.js';
-
-/** One ordered shipped-tier candidate entry (`apps/nanocore/src/llm/shipped-model-tiers.ts` shape). */
-export interface ShippedTierEntry {
-  readonly provider: string;
-  readonly model: string;
-}
-
-/** Complete ordered shipped-tier table keyed by the four closed shipped tier IDs. */
-export type ShippedModelTierTable = Readonly<
-  Record<GatewayShippedTierId, readonly ShippedTierEntry[]>
->;
-
-/**
- * Fallback empty shipped-tier table used until `apps/nanocore/src/llm/shipped-model-tiers.ts`
- * (owned by first-run-defaults-1218) lands on dev.
- */
-export const EMPTY_SHIPPED_MODEL_TIERS: ShippedModelTierTable = {
-  pro: [],
-  core: [],
-  flash: [],
-  lite: [],
-};
 
 /** One concrete route member computed on read for `routes: "shipped"`. */
 export interface ShippedExpandedMember {
@@ -125,20 +104,17 @@ export function matchShippedProfileModel(
  * Computes the read-time ordered concrete routes for a `routes: "shipped"` logical model
  * without rewriting authored configuration.
  */
-export function expandShippedTierRoutes(
-  input: {
-    readonly tierId: GatewayShippedTierId;
-    readonly providers: ProviderRegistry;
-    readonly isProfileConnected: (profile: ProviderProfile) => boolean;
-    readonly isModelDispatchable: (profile: ProviderProfile, providerModel: string) => boolean;
-    readonly doesModelFit?:
-      | ((profile: ProviderProfile, providerModel: string) => boolean)
-      | undefined;
-    readonly requireSubscriptionAccountSlot?: boolean | undefined;
-  },
-  table: ShippedModelTierTable = EMPTY_SHIPPED_MODEL_TIERS
-): ShippedTierExpansion {
-  const entries = table[input.tierId];
+export function expandShippedTierRoutes(input: {
+  readonly tierId: GatewayShippedTierId;
+  readonly providers: ProviderRegistry;
+  readonly isProfileConnected: (profile: ProviderProfile) => boolean;
+  readonly isModelDispatchable: (profile: ProviderProfile, providerModel: string) => boolean;
+  readonly doesModelFit?:
+    | ((profile: ProviderProfile, providerModel: string) => boolean)
+    | undefined;
+  readonly requireSubscriptionAccountSlot?: boolean | undefined;
+}): ShippedTierExpansion {
+  const entries = SHIPPED_MODEL_TIERS[input.tierId];
   const lookedForProviders: string[] = [];
   const seenProviders = new Set<string>();
   for (const entry of entries) {
@@ -224,7 +200,7 @@ export function expandShippedTierRoutes(
     members.length > 0
       ? undefined
       : skippedForContextLimits.length > 0
-        ? `Connected official provider candidates (${skippedForContextLimits.join(', ')}) do not fit the context compaction threshold for shipped ${input.tierId}; no other connected official provider among ${lookedForProviders.join(', ')} lists a usable shipped ${input.tierId} model.`
+        ? `The connected models (${skippedForContextLimits.join(', ')}) have too small a context for ${input.tierId}. Connect another provider among ${lookedForProviders.join(', ')}, or lower the compaction threshold of this model.`
         : lookedForProviders.length > 0
           ? `No connected official provider among ${lookedForProviders.join(', ')} lists a shipped ${input.tierId} model.`
           : `No shipped tier entries are defined for ${input.tierId}.`;

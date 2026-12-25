@@ -1,5 +1,33 @@
 import { Buffer } from 'node:buffer';
 
+/**
+ * Minimum answer headroom reserved when a model declares a shared context/output ceiling
+ * (`outputLimit >= contextWindowTokens`, such as xAI `grok-4.7` 500,000 / 500,000) rather than
+ * a separate output cap smaller than the context window.
+ */
+export const SHARED_WINDOW_OUTPUT_HEADROOM_TOKENS = 4_096;
+
+/**
+ * Returns the output tokens reserved from `contextWindowTokens` for a model's declared limits.
+ *
+ * Models with an output limit strictly below their context window reserve that limit in full.
+ * Models whose output limit equals or exceeds their context window treat that number as a
+ * shared ceiling across input and output rather than a permanently reserved slice, reserving
+ * bounded answer headroom so admitted requests leave real room for a reply while context-filling
+ * inputs are still refused.
+ */
+export function modelOutputReserveTokens(
+  contextWindowTokens: number,
+  outputLimit: number | null | undefined
+): number | undefined {
+  if (outputLimit === null || outputLimit === undefined) return undefined;
+  if (outputLimit < contextWindowTokens) return outputLimit;
+  return Math.min(
+    SHARED_WINDOW_OUTPUT_HEADROOM_TOKENS,
+    Math.max(1, Math.floor(contextWindowTokens / 4))
+  );
+}
+
 /** Complete serialized request, native continuity, and existing model capacity. */
 export interface ModelRequestAdmissionInput {
   readonly payload: unknown;

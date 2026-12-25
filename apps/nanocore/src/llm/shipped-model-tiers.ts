@@ -1,5 +1,5 @@
 /** One model that OpenKit offers without configuration. */
-interface ShippedModel {
+export interface ShippedModel {
   /** The subscription family for a subscription, and the vendor for every other Provider profile. */
   readonly provider: string;
   /** The name at that provider, without a prefix. At OpenRouter the maker is part of the name. */

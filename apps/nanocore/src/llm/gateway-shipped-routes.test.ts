@@ -1,7 +1,8 @@
 // Contract & format-condition proofs for routes: "shipped" (A-MED-41 and Format Conditions 1-4, 6).
 import { randomUUID } from 'node:crypto';
+import { createServer, type Server } from 'node:http';
 import type { GatewayConfig, ProviderProfile } from '@openkit/config-schema';
-import { GATEWAY_ROUTING_FEATURE } from '@openkit/config-schema';
+import { GATEWAY_ROUTING_FEATURE, GATEWAY_SHIPPED_TIER_IDS } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { Hono } from 'hono';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
@@ -19,6 +20,8 @@ import {
 } from '../capability/gateway-storage.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { createDiagnosticsOperationImplementations } from '../diagnostics/diagnostics-operations.js';
+import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
+import { prepareInternalAgentContext } from '../internal-agents/rolling-context.js';
 import { compileServerPolicy, registerLoadedServerPolicy } from '../policy/admitted-document.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
@@ -36,42 +39,24 @@ import {
   isResolvedLogicalModelConcreteRoute,
   resolveHarnessLogicalModelCatalog,
   resolveLogicalModelCatalog,
+  resolveLogicalModelSupply,
   summarizeGatewayModelSupply,
 } from './logical-models.js';
+import { PiAiGatewayClient } from './pi-ai-client.js';
 import { LLMGatewayProviderDispatcher } from './provider-dispatcher.js';
-import type { ShippedModelTierTable } from './shipped-tier-expansion.js';
+import { SHIPPED_MODEL_TIERS } from './shipped-model-tiers.js';
 
-const { SAMPLE_SHIPPED_TIERS, activeTierTable } = vi.hoisted(() => {
-  const sample: ShippedModelTierTable = {
-    pro: [
-      { provider: 'openai-codex', model: 'gpt-5.4' },
-      { provider: 'openai', model: 'gpt-5.4' },
-      { provider: 'anthropic', model: 'claude-opus-4.6' },
-    ],
-    core: [
-      { provider: 'openai-codex', model: 'gpt-5.4' },
-      { provider: 'openai', model: 'gpt-5.4' },
-      { provider: 'xai', model: 'grok-4.7' },
-      { provider: 'anthropic', model: 'claude-sonnet-4.6' },
-      { provider: 'openrouter', model: 'anthropic/claude-sonnet-4.6' },
-    ],
-    flash: [{ provider: 'google', model: 'gemini-2.5-flash' }],
-    lite: [{ provider: 'openai', model: 'gpt-5-mini' }],
-  };
-  return { SAMPLE_SHIPPED_TIERS: sample, activeTierTable: { current: sample } };
-});
-
-vi.mock('./shipped-tier-expansion.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./shipped-tier-expansion.js')>();
-  return {
-    ...actual,
-    expandShippedTierRoutes: (input: Parameters<typeof actual.expandShippedTierRoutes>[0]) =>
-      actual.expandShippedTierRoutes(input, activeTierTable.current),
-  };
-});
+const CORE_CODEX_MODEL = SHIPPED_MODEL_TIERS.core.find((e) => e.provider === 'openai-codex')!.model;
+const CORE_OPENAI_MODEL = SHIPPED_MODEL_TIERS.core.find((e) => e.provider === 'openai')!.model;
+const CORE_XAI_MODEL = SHIPPED_MODEL_TIERS.core.find((e) => e.provider === 'xai')!.model;
+const CORE_ANTHROPIC_MODEL = SHIPPED_MODEL_TIERS.core.find(
+  (e) => e.provider === 'anthropic'
+)!.model;
+const CORE_OPENROUTER_ANTHROPIC_MODEL = SHIPPED_MODEL_TIERS.core.find(
+  (e) => e.provider === 'openrouter' && e.model.startsWith('anthropic/')
+)!.model;
 
 afterEach(() => {
-  activeTierTable.current = SAMPLE_SHIPPED_TIERS;
   vi.restoreAllMocks();
 });
 
@@ -103,7 +88,7 @@ function directProfile(
     readonly secretRef?: string;
   } = {}
 ): ProviderProfile {
-  const models = options.models ?? ['gpt-5.4'];
+  const models = options.models ?? [CORE_OPENAI_MODEL];
   return {
     id,
     displayName: id,
@@ -183,60 +168,60 @@ it('never expands a custom, local, or non-official baseUrl profile into a shippe
     kind: 'custom',
     vendor: 'openai',
     baseUrl: 'https://proxy.example.invalid/v1',
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
   });
   const localEndpoint = directProfile('local-endpoint', {
     kind: 'local',
     vendor: 'openai',
     baseUrl: 'http://127.0.0.1:11434/v1',
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
   });
   const nonOfficialProxy = directProfile('openai-proxy', {
     kind: 'direct',
     vendor: 'openai',
     baseUrl: 'https://evil-proxy.example.invalid/v1',
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
   });
   const httpDowngrade = directProfile('openai-http', {
     kind: 'direct',
     vendor: 'openai',
     baseUrl: 'http://api.openai.com/v1',
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
   });
   const queryTampered = directProfile('openai-query', {
     kind: 'direct',
     vendor: 'openai',
     baseUrl: 'https://api.openai.com/v1?route=proxy',
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
   });
   const unknownVendor = directProfile('custom-vendor', {
     kind: 'direct',
     vendor: 'my-custom-vendor',
     baseUrl: 'https://custom-vendor.example.invalid/v1',
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
   });
   const localBackendProfile: ProviderProfile = {
     ...directProfile('local-llama-spoof', {
       kind: 'direct',
       vendor: 'openai',
-      models: ['gpt-5.4'],
+      models: [CORE_OPENAI_MODEL],
     }),
     extensions: { openkit: { localBackend: { backendId: 'llama-cpp' } } },
   };
   const oauthCustomBaseUrl: ProviderProfile = {
-    ...subProfile('codex-custom-url', 'openai-codex', 'codex-custom-slot', ['gpt-5.4']),
+    ...subProfile('codex-custom-url', 'openai-codex', 'codex-custom-slot', [CORE_CODEX_MODEL]),
     baseUrl: 'https://proxy.example.invalid/codex',
   };
   const officialExplicit = directProfile('openai-official', {
     kind: 'direct',
     vendor: 'openai',
     baseUrl: 'https://api.openai.com/v1/',
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
   });
   const officialDefault = directProfile('anthropic-official', {
     kind: 'direct',
     vendor: 'anthropic',
-    models: ['claude-sonnet-4.6'],
+    models: [CORE_ANTHROPIC_MODEL],
   });
 
   const registry = new ProviderRegistry([
@@ -254,14 +239,16 @@ it('never expands a custom, local, or non-official baseUrl profile into a shippe
   const [core] = resolveLogicalModelCatalog(shippedGateway(), registry, undefined, () => true);
   const concrete = core!.routes.filter(isResolvedLogicalModelConcreteRoute);
   expect(concrete.map((r) => [r.providerProfileId, r.providerModel])).toEqual([
-    ['openai-official', 'gpt-5.4'],
-    ['anthropic-official', 'claude-sonnet-4.6'],
+    ['openai-official', CORE_OPENAI_MODEL],
+    ['anthropic-official', CORE_ANTHROPIC_MODEL],
   ]);
 
   // When only custom/non-official profiles exist, a shipped tier call fails 503 with zero Provider contact,
   // while an explicit authored route member can still reach the custom profile.
   const onlyCustomRegistry = new ProviderRegistry([customProxy, nonOfficialProxy]);
-  const config = shippedGateway(model('explicit-custom', [leaf('custom-proxy', 'c', 'gpt-5.4')]));
+  const config = shippedGateway(
+    model('explicit-custom', [leaf('custom-proxy', 'c', CORE_OPENAI_MODEL)])
+  );
   const userId = allocateEntityId('usr');
   const fixture = await createWorkspaceFixture([userId]);
   onTestFinished(fixture.close);
@@ -274,7 +261,7 @@ it('never expands a custom, local, or non-official baseUrl profile into a shippe
   const spy = vi.spyOn(dispatcher, 'createResponses').mockResolvedValue({
     id: 'resp-custom',
     object: 'response',
-    model: 'gpt-5.4',
+    model: CORE_OPENAI_MODEL,
     status: 'completed',
     output: [
       {
@@ -332,28 +319,28 @@ it('orders subscription accounts before API keys across codex/openai and within 
   await subs.login('xai-slot-a', 'xai');
   await subs.manager.createAccount({ subscriptionProviderId: 'xai', accountSlotId: 'xai-offline' });
 
-  const codexSub = subProfile('codex-sub', 'openai-codex', 'codex-slot', ['gpt-5.4']);
+  const codexSub = subProfile('codex-sub', 'openai-codex', 'codex-slot', [CORE_CODEX_MODEL]);
   const openaiKey = directProfile('openai-key', {
     vendor: 'openai',
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
     secretRef: 'vault_openai',
   });
-  const xaiSubB = subProfile('xai-sub-b', 'xai', 'xai-slot-b', ['grok-4.7']);
-  const xaiSubA = subProfile('xai-sub-a', 'xai', 'xai-slot-a', ['grok-4.7']);
-  const xaiSubOffline = subProfile('xai-sub-offline', 'xai', 'xai-offline', ['grok-4.7']);
+  const xaiSubB = subProfile('xai-sub-b', 'xai', 'xai-slot-b', [CORE_XAI_MODEL]);
+  const xaiSubA = subProfile('xai-sub-a', 'xai', 'xai-slot-a', [CORE_XAI_MODEL]);
+  const xaiSubOffline = subProfile('xai-sub-offline', 'xai', 'xai-offline', [CORE_XAI_MODEL]);
   const xaiKeyZ = directProfile('xai-key-z', {
     vendor: 'xai',
-    models: ['grok-4.7'],
+    models: [CORE_XAI_MODEL],
     secretRef: 'vault_xai_z',
   });
   const xaiKeyA = directProfile('xai-key-a', {
     vendor: 'xai',
-    models: ['grok-4.7'],
+    models: [CORE_XAI_MODEL],
     secretRef: 'vault_xai_a',
   });
   const xaiKeyMissing = directProfile('xai-key-missing', {
     vendor: 'xai',
-    models: ['grok-4.7'],
+    models: [CORE_XAI_MODEL],
     secretRef: 'vault_missing',
   });
 
@@ -387,7 +374,7 @@ it('orders subscription accounts before API keys across codex/openai and within 
   expect(concrete.every((r) => r.available && r.unavailableReason === null)).toBe(true);
 
   // Format Condition 1 table-order invariant: for every tier and shared model, openai-codex precedes openai.
-  for (const [tier, entries] of Object.entries(SAMPLE_SHIPPED_TIERS)) {
+  for (const [tier, entries] of Object.entries(SHIPPED_MODEL_TIERS)) {
     const firstCodexByModel = new Map<string, number>();
     const firstOpenAiByModel = new Map<string, number>();
     entries.forEach((entry, index) => {
@@ -474,18 +461,18 @@ it('matches vendorless profiles by id via readProviderAdapterId, prefixed models
 
   const vendorlessOpenAi = directProfile('openai', {
     // No vendor field: must match "openai" via readProviderAdapterId.
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
   });
   const prefixedCodex = subProfile('codex-prefixed', 'openai-codex', 'codex-prefixed', [
-    'openai-codex/gpt-5.4',
+    `openai-codex/${CORE_CODEX_MODEL}`,
   ]);
   const openrouter = directProfile('openrouter-main', {
     vendor: 'openrouter',
-    models: ['anthropic/claude-sonnet-4.6'],
+    models: [CORE_OPENROUTER_ANTHROPIC_MODEL],
   });
   const anthropicUnlisted = directProfile('anthropic-other', {
     vendor: 'anthropic',
-    models: ['claude-haiku-4.5'],
+    models: ['not-a-shipped-model'],
   });
 
   const registry = new ProviderRegistry([
@@ -497,12 +484,16 @@ it('matches vendorless profiles by id via readProviderAdapterId, prefixed models
   const [core] = resolveLogicalModelCatalog(shippedGateway(), registry, subs.manager, () => true);
   const concrete = core!.routes.filter(isResolvedLogicalModelConcreteRoute);
   expect(concrete.map((r) => [r.id, r.providerProfileId, r.providerModel])).toEqual([
-    ['shipped:codex-prefixed:openai-codex/gpt-5.4', 'codex-prefixed', 'openai-codex/gpt-5.4'],
-    ['shipped:openai:gpt-5.4', 'openai', 'gpt-5.4'],
     [
-      'shipped:openrouter-main:anthropic/claude-sonnet-4.6',
+      `shipped:codex-prefixed:openai-codex/${CORE_CODEX_MODEL}`,
+      'codex-prefixed',
+      `openai-codex/${CORE_CODEX_MODEL}`,
+    ],
+    [`shipped:openai:${CORE_OPENAI_MODEL}`, 'openai', CORE_OPENAI_MODEL],
+    [
+      `shipped:openrouter-main:${CORE_OPENROUTER_ANTHROPIC_MODEL}`,
       'openrouter-main',
-      'anthropic/claude-sonnet-4.6',
+      CORE_OPENROUTER_ANTHROPIC_MODEL,
     ],
   ]);
 });
@@ -615,7 +606,7 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
 
   // Once an official profile connects, diagnostics.app exposes the present shipped tier members.
   const connectedRegistry = new ProviderRegistry([
-    directProfile('openai-main', { vendor: 'openai', models: ['gpt-5.4'] }),
+    directProfile('openai-main', { vendor: 'openai', models: [CORE_OPENAI_MODEL] }),
   ]);
   const connectedSnapshot = {
     gatewayConfig: emptyConfig,
@@ -654,9 +645,9 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
   const coreDiag = appDiag.gateway.models.find((m) => m.id === 'core');
   expect(coreDiag?.routes).toEqual([
     {
-      id: 'shipped:openai-main:gpt-5.4',
+      id: `shipped:openai-main:${CORE_OPENAI_MODEL}`,
       providerProfileId: 'openai-main',
-      providerModel: 'gpt-5.4',
+      providerModel: CORE_OPENAI_MODEL,
       available: true,
       unavailableReason: null,
     },
@@ -669,7 +660,7 @@ it('enforces Policy and Agent allowlists on expanded shipped members at call tim
   onTestFinished(fixture.close);
   const openaiOfficial = directProfile('openai-official', {
     vendor: 'openai',
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
   });
   const registry = new ProviderRegistry([openaiOfficial]);
   const config = shippedGateway(model('team-wrapper', [link('core')]));
@@ -754,7 +745,7 @@ it('enforces Policy and Agent allowlists on expanded shipped members at call tim
   expect(inputRow).toMatchObject({
     modelId: 'core',
     providerRef: 'openai-official',
-    providerModel: 'gpt-5.4',
+    providerModel: CORE_OPENAI_MODEL,
     quantity: 120,
   });
   const calls = await listCapabilityCallsOffMain({
@@ -767,9 +758,9 @@ it('enforces Policy and Agent allowlists on expanded shipped members at call tim
     expect.arrayContaining([
       expect.objectContaining({
         kind: 'attempt',
-        routeMemberId: 'shipped:openai-official:gpt-5.4',
+        routeMemberId: `shipped:openai-official:${CORE_OPENAI_MODEL}`,
         providerProfileId: 'openai-official',
-        providerModel: 'gpt-5.4',
+        providerModel: CORE_OPENAI_MODEL,
       }),
     ])
   );
@@ -853,13 +844,15 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
     displayName: 'xAI',
     kind: 'direct',
     vendor: 'xai',
-    models: ['grok-4.7'],
+    models: [CORE_XAI_MODEL],
   };
   const authoredBackup = directProfile('openai-authored', {
     vendor: 'openai',
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
   });
-  const config = shippedGateway(model('second-model', [leaf('openai-authored', 'o', 'gpt-5.4')]));
+  const config = shippedGateway(
+    model('second-model', [leaf('openai-authored', 'o', CORE_OPENAI_MODEL)])
+  );
   const registry = new ProviderRegistry([xaiRealCatalog, authoredBackup]);
 
   const resolved = resolveLogicalModelCatalog(config, registry, undefined, () => true);
@@ -869,8 +862,8 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
       .filter(isResolvedLogicalModelConcreteRoute)
       .map((r) => [r.providerProfileId, r.providerModel])
   ).toEqual([
-    ['openai-authored', 'gpt-5.4'],
-    ['xai-official', 'grok-4.7'],
+    ['openai-authored', CORE_OPENAI_MODEL],
+    ['xai-official', CORE_XAI_MODEL],
   ]);
 
   // With only xai connected (real catalog 500k/500k) plus a second authored model on another provider:
@@ -880,11 +873,11 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
       kind: 'custom',
       vendor: 'openai',
       baseUrl: 'https://custom.example.invalid/v1',
-      models: ['gpt-5.4'],
+      models: [CORE_OPENAI_MODEL],
     }),
   ]);
   const xaiOnlyConfig = shippedGateway(
-    model('second-model', [leaf('custom-second', 'c', 'gpt-5.4')])
+    model('second-model', [leaf('custom-second', 'c', CORE_OPENAI_MODEL)])
   );
   const dispatcher = new LLMGatewayProviderDispatcher({});
   const asked: Array<[string, string]> = [];
@@ -947,8 +940,8 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
   });
   expect(secondRes.status).toBe(200);
   expect(asked).toEqual([
-    ['xai-official', 'grok-4.7'],
-    ['custom-second', 'gpt-5.4'],
+    ['xai-official', CORE_XAI_MODEL],
+    ['custom-second', CORE_OPENAI_MODEL],
   ]);
 
   // An unfit shipped candidate (32k context < 48k compactThreshold) is skipped without taking down
@@ -958,9 +951,9 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
     displayName: 'Tiny OpenAI',
     kind: 'direct',
     vendor: 'openai',
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
     modelMetadata: {
-      'gpt-5.4': {
+      [CORE_OPENAI_MODEL]: {
         limit: { context: 32_000, output: 4_096 },
         modalities: { input: ['text'], output: ['text'] },
       },
@@ -977,7 +970,7 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
     mixedCore!.routes
       .filter(isResolvedLogicalModelConcreteRoute)
       .map((r) => [r.providerProfileId, r.providerModel])
-  ).toEqual([['xai-official', 'grok-4.7']]);
+  ).toEqual([['xai-official', CORE_XAI_MODEL]]);
 
   activeSnapshot = {
     gatewayConfig: xaiOnlyConfig,
@@ -987,7 +980,7 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
         kind: 'custom',
         vendor: 'openai',
         baseUrl: 'https://custom.example.invalid/v1',
-        models: ['gpt-5.4'],
+        models: [CORE_OPENAI_MODEL],
       }),
     ]),
     openKitConfig: { schemaVersion: 1 },
@@ -1004,8 +997,9 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
   });
   expect(unfitCoreRes.status).toBe(503);
   const unfitBody = (await unfitCoreRes.json()) as { error: { message: string } };
-  expect(unfitBody.error.message).toContain('openai-tiny/gpt-5.4');
-  expect(unfitBody.error.message).toContain('compaction threshold');
+  expect(unfitBody.error.message).toContain(`openai-tiny/${CORE_OPENAI_MODEL}`);
+  expect(unfitBody.error.message).toContain('have too small a context for core');
+  expect(unfitBody.error.message).toContain('lower the compaction threshold');
 
   const secondStillWorks = await app.request('/v1/responses', {
     method: 'POST',
@@ -1065,9 +1059,9 @@ it('keeps a running Worker Turn on its started capability contract when a smalle
     displayName: 'OpenAI Large',
     kind: 'direct',
     vendor: 'openai',
-    models: ['gpt-5.4'],
+    models: [CORE_OPENAI_MODEL],
     modelMetadata: {
-      'gpt-5.4': {
+      [CORE_OPENAI_MODEL]: {
         limit: { context: 256_000, output: 16_000 },
         modalities: { input: ['text'], output: ['text'] },
         reasoning: true,
@@ -1080,10 +1074,10 @@ it('keeps a running Worker Turn on its started capability contract when a smalle
     displayName: 'Codex Small',
     kind: 'oauth',
     vendor: 'openai-codex',
-    models: ['gpt-5.4'],
+    models: [CORE_CODEX_MODEL],
     extensions: { openkit: { subscriptionAccount: { accountSlotId: 'codex-small-slot' } } },
     modelMetadata: {
-      'gpt-5.4': {
+      [CORE_CODEX_MODEL]: {
         limit: { context: 64_000, output: 4_096 },
         modalities: { input: ['text'], output: ['text'] },
         reasoning: true,
@@ -1262,9 +1256,9 @@ it('resolves a shipped tier for a Codex-login Agent using only the Codex member 
     displayName: 'OpenAI Codex',
     kind: 'oauth',
     vendor: 'openai-codex',
-    models: ['gpt-5.4'],
+    models: [CORE_CODEX_MODEL],
     modelMetadata: {
-      'gpt-5.4': {
+      [CORE_CODEX_MODEL]: {
         limit: { context: 128_000, output: 16_000 },
         modalities: { input: ['text', 'image'], output: ['text'] },
         reasoning: true,
@@ -1274,7 +1268,7 @@ it('resolves a shipped tier for a Codex-login Agent using only the Codex member 
   };
   const anthropicProfile = directProfile('anthropic-main', {
     vendor: 'anthropic',
-    models: ['claude-sonnet-4.6'],
+    models: [CORE_ANTHROPIC_MODEL],
   });
   const config = shippedGateway();
 
@@ -1286,7 +1280,7 @@ it('resolves a shipped tier for a Codex-login Agent using only the Codex member 
     explicit[0]!.routes
       .filter(isResolvedLogicalModelConcreteRoute)
       .map((r) => [r.providerProfileId, r.providerModel])
-  ).toEqual([['codex-harness', 'gpt-5.4']]);
+  ).toEqual([['codex-harness', CORE_CODEX_MODEL]]);
   expect(resolveHarnessLogicalModelCatalog(config, mixedRegistry, 'all').map((m) => m.id)).toEqual([
     'core',
   ]);
@@ -1297,4 +1291,477 @@ it('resolves a shipped tier for a Codex-login Agent using only the Codex member 
     /Shipped logical model core has no OpenAI Codex profile/
   );
   expect(resolveHarnessLogicalModelCatalog(config, anthropicOnlyRegistry, 'all')).toEqual([]);
+});
+
+it('expands every shipped tier to the real first choice from SHIPPED_MODEL_TIERS for a single connected provider', () => {
+  const allTiersConfig: GatewayConfig = {
+    schemaVersion: 1,
+    enabled: true,
+    requiredFeatures: [GATEWAY_ROUTING_FEATURE],
+    defaultLogicalModelId: 'core',
+    logicalModels: GATEWAY_SHIPPED_TIER_IDS.map((id) => ({
+      id,
+      displayName: id,
+      contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+      routes: 'shipped',
+    })),
+  };
+
+  for (const vendor of ['openai', 'anthropic', 'google', 'xai', 'openrouter'] as const) {
+    const models = [
+      ...new Set(
+        GATEWAY_SHIPPED_TIER_IDS.flatMap((tier) =>
+          SHIPPED_MODEL_TIERS[tier]
+            .filter((entry) => entry.provider === vendor)
+            .map((entry) => entry.model)
+        )
+      ),
+    ];
+    // Real catalog limits (no modelMetadata override).
+    const profile: ProviderProfile = {
+      id: `${vendor}-official`,
+      displayName: vendor,
+      kind: 'direct',
+      vendor,
+      models,
+    };
+    const resolved = resolveLogicalModelCatalog(
+      allTiersConfig,
+      new ProviderRegistry([profile]),
+      undefined,
+      () => true
+    );
+    for (const tier of GATEWAY_SHIPPED_TIER_IDS) {
+      const expectedFirst = SHIPPED_MODEL_TIERS[tier].find((entry) => entry.provider === vendor);
+      expect(expectedFirst, `${vendor} in ${tier}`).toBeDefined();
+      const logical = resolved.find((m) => m.id === tier)!;
+      const concrete = logical.routes.filter(isResolvedLogicalModelConcreteRoute);
+      expect(concrete[0]).toMatchObject({
+        providerProfileId: `${vendor}-official`,
+        providerModel: expectedFirst!.model,
+        available: true,
+        unavailableReason: null,
+      });
+    }
+  }
+});
+
+it('serves grok-4.7 (real catalog output = context) through Worker inference and internal Agents without impossible max_output_tokens, while refusing explicit full-window reserves and context-filling inputs', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+
+  const capturedPayloads: Array<Record<string, unknown>> = [];
+  const stubServer: Server = createServer((req, res) => {
+    void (async () => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      capturedPayloads.push(payload);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (req.url?.includes('/responses')) {
+        const events = [
+          {
+            type: 'response.created',
+            response: { id: 'resp_xai_local', status: 'in_progress' },
+          },
+          {
+            type: 'response.output_item.added',
+            output_index: 0,
+            item: {
+              id: 'msg_xai_local',
+              type: 'message',
+              role: 'assistant',
+              status: 'in_progress',
+              content: [],
+            },
+          },
+          {
+            type: 'response.output_text.delta',
+            output_index: 0,
+            content_index: 0,
+            delta: 'xai ok',
+          },
+          {
+            type: 'response.output_item.done',
+            output_index: 0,
+            item: {
+              id: 'msg_xai_local',
+              type: 'message',
+              role: 'assistant',
+              status: 'completed',
+              content: [{ type: 'output_text', text: 'xai ok' }],
+            },
+          },
+          {
+            type: 'response.completed',
+            response: {
+              id: 'resp_xai_local',
+              status: 'completed',
+              output: [
+                {
+                  id: 'msg_xai_local',
+                  type: 'message',
+                  role: 'assistant',
+                  status: 'completed',
+                  content: [{ type: 'output_text', text: 'xai ok' }],
+                },
+              ],
+              usage: { input_tokens: 12, output_tokens: 4, total_tokens: 16 },
+            },
+          },
+        ];
+        res.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''));
+      } else {
+        const event = {
+          id: 'chatcmpl_xai_local',
+          object: 'chat.completion.chunk',
+          created: 1,
+          choices: [
+            {
+              index: 0,
+              delta: { role: 'assistant', content: 'xai ok' },
+              finish_reason: 'stop',
+            },
+          ],
+          usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+        };
+        res.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
+      }
+    })().catch((error: unknown) => res.destroy(error as Error));
+  });
+  onTestFinished(async () => {
+    stubServer.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      stubServer.close((error) => (error ? reject(error) : resolve()))
+    );
+  });
+  await new Promise<void>((resolve) => stubServer.listen(0, '127.0.0.1', resolve));
+  const address = stubServer.address();
+  if (!address || typeof address === 'string') throw new Error('Stub server unavailable.');
+  const stubBaseUrl = `http://127.0.0.1:${address.port}/v1`;
+
+  // Real catalog limits (no modelMetadata): xai grok-4.7 has context = 500,000, output = 500,000.
+  const xaiProfile: ProviderProfile = {
+    id: 'xai-official',
+    displayName: 'xAI',
+    kind: 'direct',
+    vendor: 'xai',
+    secretRef: 'vault_xai',
+    models: [CORE_XAI_MODEL],
+  };
+  const config = shippedGateway();
+  const registry = new ProviderRegistry([xaiProfile]);
+  const [resolvedCore] = resolveLogicalModelCatalog(config, registry, undefined, () => true);
+  expect(resolvedCore?.contract).toMatchObject({ context: 500_000, output: 500_000 });
+
+  const workspaceId = fixture.workspaceId;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const actor = { kind: 'user' as const, id: userId };
+  const nowIso = new Date().toISOString();
+  const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+    id: allocateEntityId('th'),
+    owner,
+    name: 'xAI Shared Ceiling',
+    preview: 'xAI Shared Ceiling',
+    status: 'active',
+    entryPath: 'conversation',
+    visibility: 'workspace',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  const turn = await createTurn(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+    turn: {
+      id: allocateEntityId('tu'),
+      owner,
+      threadId: thread.id,
+      triggerActor: actor,
+      error: null,
+      configVersion: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: 'Run xai grok-4.7',
+    start: true,
+    captureCoverage: { scope: 'server', value: 'off' },
+  });
+
+  const piClient = new PiAiGatewayClient();
+  const dispatcher = new LLMGatewayProviderDispatcher({ piAiClient: piClient });
+  const resolveToStub = async (
+    id: string,
+    nativeModel: string,
+    _ctx: unknown,
+    reg: ProviderRegistry
+  ) => {
+    const resolved = await resolveProviderProfileToLLMConfig(
+      reg.get(id)!,
+      () => 'test-xai-key',
+      nativeModel
+    );
+    return { ...resolved, baseUrl: stubBaseUrl };
+  };
+
+  // 1. Worker inference path (real PiAiGatewayClient + bindFinalRequestAdmission + admitModelRequest).
+  const manifest = agentManifest({
+    models: { preferredLogicalModelId: 'core', allowedLogicalModelIds: ['core'] },
+  });
+  const setupResult = resolveAgentSetup(manifest, {
+    gatewayConfig: config,
+    providerRegistry: registry,
+    providerCredentialConfigured: () => true,
+  });
+  expect(setupResult.diagnostics).toEqual([]);
+  const aep = buildWorkerEnvironmentPackage({
+    snapshotId: `snap_${randomUUID()}`,
+    launchId: allocateEntityId('launch'),
+    requestId: randomUUID(),
+    turn: { ...turn, items: [] },
+    inputText: 'Test xai worker',
+    setup: setupResult.setup!,
+    supply: {
+      environment: {
+        imageDigest: `sha256:${'a'.repeat(64)}`,
+        defaultsDigest: `sha256:${'b'.repeat(64)}`,
+        values: {},
+      },
+      skills: { skills: [], files: [] },
+      teamServers: [],
+      secrets: {
+        credentials: { declarations: [] },
+        vault: { grants: [], references: [] },
+      },
+      secretFiles: [],
+      policy: {
+        rules: {
+          filesystem: { default: 'deny', enforcement: 'openshell', rules: [] },
+          network: { default: 'deny', enforcement: 'openshell', rules: [] },
+        },
+        intent: {
+          additionalFilesystemGrants: [],
+          additionalNetworkEndpoints: [],
+        },
+      },
+      observability: {
+        captureCoverage: { scope: 'server', value: 'off' },
+        audit: { required: true, formats: { preferred: 'ocsf-json' } },
+        evidence: { collectBackendLogs: true, collectSessionFiles: true },
+      },
+    },
+    imageDigest: `sha256:${'a'.repeat(64)}`,
+    workSlotRef: 'slot-1',
+    source: null,
+    context: {
+      id: `context_${turn.id}`,
+      kind: 'generated',
+      access: 'read-only',
+      source: { kind: 'generated', pathRef: 'context/test' },
+      target: '/workspace/context',
+      materialization: {
+        strategy: 'filesystem',
+        slotId: 'context',
+        contentDigest: `sha256:${'c'.repeat(64)}`,
+      },
+    },
+    now: nowIso,
+  });
+
+  const controlGateway = new WorkerControlGateway({
+    resolveTokenBinding: async () => ({ status: 'accepted' }),
+  });
+  const { workerInferenceToken } = controlGateway.registerSession(aep, {
+    sandboxBindingRef: 'sbx-xai-ceiling',
+  });
+  const liveSnapshot = {
+    gatewayConfig: config,
+    providerRegistry: registry,
+    openKitConfig: { schemaVersion: 1 },
+    agentManifests: [manifest],
+    workspaceConfigs: [
+      {
+        workspaceId,
+        path: 'workspace.jsonc',
+        config: {
+          schemaVersion: 1,
+          workspace: { id: workspaceId, displayName: 'Test', agents: [] },
+        },
+      },
+    ],
+  } as unknown as RuntimeConfigSnapshot;
+
+  const app = new Hono<{ Variables: AuthVariables }>();
+  registerWorkerInferenceRoutes({
+    app,
+    coreDb: { dataRoot: fixture.dataRoot },
+    isOn: async () => true,
+    llmGatewayDispatcher: dispatcher,
+    providerCredentialConfigured: () => true,
+    workerControlGateway: controlGateway,
+    runtimeConfig: () => liveSnapshot,
+    resolveGatewayProvider: resolveToStub,
+    readWorkerAdmission: async () => ({
+      workspaceId,
+      threadId: thread.id,
+      turnId: turn.id,
+      triggerActor: actor,
+      serverAdminTokenId: null,
+      credentialRef: null,
+    }),
+    onRawOutputStop: async () => {},
+  });
+
+  // 1a. Worker inference WITHOUT max_output_tokens succeeds and sends no impossible max_tokens/max_output_tokens.
+  const workerOk = await app.request('/api/worker-inference/v1/responses', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${workerInferenceToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ model: 'core', input: 'Hello grok-4.7 from Worker' }),
+  });
+  expect(workerOk.status, await workerOk.clone().text()).toBe(200);
+  expect(capturedPayloads).toHaveLength(1);
+  expect(capturedPayloads[0]).not.toHaveProperty('max_tokens');
+  expect(capturedPayloads[0]).not.toHaveProperty('max_completion_tokens');
+  expect(capturedPayloads[0]).not.toHaveProperty('max_output_tokens');
+
+  // 1b. Worker inference WITH explicit max_output_tokens = 500,000 keeps that reserve in full and refuses before HTTP.
+  const workerExplicitFull = await app.request('/api/worker-inference/v1/responses', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${workerInferenceToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: 'core',
+      input: 'Explicit full reserve must fail',
+      max_output_tokens: 500_000,
+    }),
+  });
+  expect(workerExplicitFull.status).toBe(400);
+  expect(capturedPayloads).toHaveLength(1);
+
+  // 1c. Worker inference whose input fills the 500,000 context window is still refused before HTTP.
+  const workerOverflow = await app.request('/api/worker-inference/v1/responses', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${workerInferenceToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ model: 'core', input: 'x'.repeat(1_500_000) }),
+  });
+  expect(workerOverflow.status).toBe(400);
+  expect(capturedPayloads).toHaveLength(1);
+
+  // 2. Internal Agent rolling-context + gateway-provider path on real-catalog grok-4.7.
+  const internalCall = createInternalAgentGatewayProvider({
+    capture: {
+      owner: { scope: 'workspace', dataRoot: fixture.dataRoot, workspaceId },
+      threadId: thread.id,
+      turnId: turn.id,
+      coverage: { scope: 'server', value: 'off' },
+      captureOwner: { kind: 'workspace', workspaceId },
+    },
+    logicalModel: resolvedCore!,
+    resolveLogicalModelSupply: (id) =>
+      resolveLogicalModelSupply(
+        { gatewayConfig: config, providerRegistry: registry },
+        id,
+        undefined,
+        () => true
+      ),
+    dispatcher,
+    resolveGatewayProvider: resolveToStub,
+    promptCacheScope: { sessionId: `sess_${randomUUID()}`, workspaceId },
+    usageEndpoint: 'responses',
+    singleAttempt: true,
+  });
+
+  // 2a. Rolling context preparation succeeds with positive threshold (500,000 - 4,096 = 495,904).
+  const internalThread = await createThread(
+    workspaceHistory(fixture.dataRoot, workspaceId, caller),
+    {
+      id: allocateEntityId('th'),
+      owner,
+      name: 'Internal xAI Thread',
+      preview: 'Internal xAI Thread',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+  );
+  const internalTurn = await createTurn(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+    turn: {
+      id: allocateEntityId('tu'),
+      owner,
+      threadId: internalThread.id,
+      agentId: 'personal-assistant',
+      triggerActor: actor,
+      error: null,
+      configVersion: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: 'Internal Agent xai grok-4.7',
+    start: true,
+    captureCoverage: { scope: 'server', value: 'off' },
+  });
+  const prepared = await prepareInternalAgentContext({
+    history: workspaceHistory(fixture.dataRoot, workspaceId, caller),
+    turn: internalTurn,
+    systemPrompt: 'Answer concisely.',
+    tools: [],
+    model: {
+      logicalModelId: resolvedCore!.id,
+      capabilities: resolvedCore!.capabilities,
+      modelFamilyId: resolvedCore!.modelFamilyId,
+    },
+    bounds: resolvedCore!.contract!,
+    requiredMessages: [{ role: 'user', content: [{ type: 'text', text: 'Hi internal Agent' }] }],
+    profileId: null,
+    limits: { maxModelTurns: 2, maxToolCalls: 1, deadlineMs: 10_000 },
+    signal: new AbortController().signal,
+    assertCurrent: async () => {},
+    callProvider: internalCall,
+  });
+  expect(prepared.messages.length).toBeGreaterThan(0);
+
+  // 2b. Internal Agent call succeeds and omits max_output_tokens / max_tokens on the wire payload.
+  const answer = await internalCall({
+    systemPrompt: 'Answer concisely.',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi internal Agent' }] }],
+    tools: [],
+    model: {
+      logicalModelId: resolvedCore!.id,
+      capabilities: resolvedCore!.capabilities,
+      modelFamilyId: resolvedCore!.modelFamilyId,
+    },
+    signal: new AbortController().signal,
+  });
+  expect(answer.message.content).toEqual([{ type: 'text', text: 'xai ok' }]);
+  expect(capturedPayloads).toHaveLength(2);
+  expect(capturedPayloads[1]).not.toHaveProperty('max_tokens');
+  expect(capturedPayloads[1]).not.toHaveProperty('max_completion_tokens');
+  expect(capturedPayloads[1]).not.toHaveProperty('max_output_tokens');
+
+  // 2c. Internal Agent call whose input fills the 500,000 context window is refused before HTTP.
+  await expect(
+    internalCall({
+      systemPrompt: 'Answer concisely.',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(1_500_000) }] }],
+      tools: [],
+      model: {
+        logicalModelId: resolvedCore!.id,
+        capabilities: resolvedCore!.capabilities,
+        modelFamilyId: resolvedCore!.modelFamilyId,
+      },
+      signal: new AbortController().signal,
+    })
+  ).rejects.toMatchObject({ code: 'internal_agent_context_exceeded' });
+  expect(capturedPayloads).toHaveLength(2);
 });

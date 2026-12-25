@@ -28,6 +28,7 @@ import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completio
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
 import type { ProviderProfile } from '@openkit/config-schema';
 import { ReasoningEffortSchema } from '@openkit/protocol';
+import { modelOutputReserveTokens } from '../context/model-request-admission.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
 import { publicGatewayUsage } from './gateway-usage.js';
@@ -1472,6 +1473,7 @@ export class PiAiGatewayClient {
         (value): value is number =>
           typeof value === 'number' && Number.isSafeInteger(value) && value > 0
       );
+      const explicitOutput = outputCaps.length > 0 ? Math.max(...outputCaps) : options.maxTokens;
       await raceProviderWithSignal(
         () =>
           Promise.resolve(
@@ -1480,9 +1482,9 @@ export class PiAiGatewayClient {
                 payload: finalPayload,
                 contextWindowTokens: model.contextWindow,
                 outputReserveTokens:
-                  outputCaps.length > 0
-                    ? Math.max(...outputCaps)
-                    : (options.maxTokens ?? model.maxTokens),
+                  explicitOutput ??
+                  modelOutputReserveTokens(model.contextWindow, model.maxTokens) ??
+                  model.maxTokens,
                 codexTurnState: options.headers?.['x-codex-turn-state'] ?? undefined,
               },
               options.signal
