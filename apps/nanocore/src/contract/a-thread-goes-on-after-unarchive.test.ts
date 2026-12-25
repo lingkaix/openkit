@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, stopCores } from '../test-support/core-process.js';
+import { disposeCores, ok, type Person, stopCores } from '../test-support/core-process.js';
 import {
   admitConversations,
   type ModelProvider,
@@ -42,7 +42,7 @@ async function turnIdsOf(
   core: Awaited<ReturnType<typeof openWorkers>>['core'],
   workspaceId: string,
   threadId: string,
-  session: string
+  session: Person['session']
 ): Promise<string[]> {
   const { runs } = ok(
     await core.call('thread.timeline', { workspaceId, threadId, view: 'runs' }, session)
