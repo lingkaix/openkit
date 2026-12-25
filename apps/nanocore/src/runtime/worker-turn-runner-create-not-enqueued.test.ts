@@ -76,8 +76,13 @@ async function runCreateFailureCase(mode: 'not-enqueued' | 'uncertain-error'): P
   if (!agent || agent.runtime.kind === 'assistant') {
     throw new Error('Seeded Worker agent manifest missing.');
   }
+  const pinnedDigest =
+    agent.runtime.image.kind === 'reference' &&
+    /^sha256:[0-9a-f]{64}$/.test(agent.runtime.image.ref)
+      ? agent.runtime.image.ref
+      : null;
   const imageEnv = await readWorkerImageEnvironmentOffMain(dataRoot, {
-    imageDigest: null,
+    imageDigest: pinnedDigest,
     inputDigest: commandInputHash(materializeRuntimeImage(agent.runtime.image)),
     mode: 'defaults',
   });
