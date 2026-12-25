@@ -1449,17 +1449,20 @@ describe('Needs you (board 07)', () => {
 
   it('shows an error banner with retry when the queue fails', async () => {
     const user = userEvent.setup();
-    const listHumanAttention = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('boom'))
-      .mockResolvedValue({ items: [] });
+    // The screen may read the list more than once before the person asks again.
+    let isRefused = true;
+    const listHumanAttention = vi.fn(async () => {
+      if (isRefused) throw new Error('boom');
+      return { items: [] };
+    });
     const client = makeClient({
       operations: { 'attention.list': listHumanAttention },
     });
     renderApp('/needs-you', client);
     expect(await screen.findByText(/Couldn't load what needs you/i)).toBeInTheDocument();
+    isRefused = false;
     await user.click(screen.getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(listHumanAttention).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("You're all caught up")).toBeInTheDocument();
   });
 
   it('disables inline actions and marks counts stale when disconnected', async () => {
