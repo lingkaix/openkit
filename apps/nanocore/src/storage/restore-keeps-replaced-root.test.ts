@@ -1,7 +1,15 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
 import fsSync, { existsSync, lstatSync } from 'node:fs';
-import fsPromises, { cp, mkdir, readdir, readFile, utimes, writeFile } from 'node:fs/promises';
+import fsPromises, {
+  chmod,
+  cp,
+  mkdir,
+  readdir,
+  readFile,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import { compareCodeUnits } from '@openkit/protocol';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -14,7 +22,12 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
-import { findLatestKeptReplacedRoot, restoreDataRootBackup } from './data-root-restore.js';
+import {
+  findLatestKeptReplacedRoot,
+  hasExistingDataRootContent,
+  restoreDataRootBackup,
+} from './data-root-restore.js';
+import { runDataRootRestoreCli } from './data-root-restore-cli.js';
 
 interface TreeDigestEntry {
   readonly path: string;
@@ -128,7 +141,9 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
     expect(firstSummary.replacedDataRoot).not.toBeNull();
     const firstKept = firstSummary.replacedDataRoot!;
     expect(dirname(firstKept.path)).toBe(dirname(dataRoot));
-    expect(basename(firstKept.path)).toMatch(new RegExp(`^${basename(dataRoot)}\\.replaced-`));
+    expect(basename(firstKept.path)).toMatch(
+      new RegExp(`^${basename(dataRoot)}\\.replaced-\\d{8}T\\d{6}Z-[0-9a-f]{8}$`)
+    );
     expect(firstKept.sizeBytes).toBe(beforeSnapshot.totalBytes);
     expect(firstKept.removeCommand).toContain('rm -rf --');
     expect(firstKept.removeCommand).toContain(firstKept.path);
@@ -350,7 +365,7 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
     const localBackup = await copyRoot(backupRoot);
 
     // Simulate an earlier kept root created when the host clock was far in the future.
-    const futureKeptName = `${basename(dataRoot)}.replaced-20990101T000000Z-000000-ffffffff`;
+    const futureKeptName = `${basename(dataRoot)}.replaced-20990101T000000Z-ffffffff`;
     const futureKeptPath = join(dirname(dataRoot), futureKeptName);
     await mkdir(futureKeptPath, { recursive: true, mode: 0o700 });
     await writeFile(join(futureKeptPath, 'marker.txt'), 'older-future-clock');
@@ -358,6 +373,9 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
     const result = await restoreDataRootBackup({ backupRoot: localBackup, dataRoot });
     expect(result.replacedDataRoot).not.toBeNull();
     const newerKeptPath = result.replacedDataRoot!.path;
+    expect(basename(newerKeptPath)).toMatch(
+      new RegExp(`^${basename(dataRoot)}\\.replaced-\\d{8}T\\d{6}Z-[0-9a-f]{8}$`)
+    );
     expect(compareCodeUnits(basename(newerKeptPath), futureKeptName)).toBeGreaterThan(0);
 
     // Copy both trees to a new directory in reverse order and invert mtimes: name order still identifies the last replaced root.
@@ -397,5 +415,186 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
     expect(compareCodeUnits(siblings[2]!, basename(newerKeptPath))).toBeGreaterThan(0);
     expect(compareCodeUnits(siblings[1]!, futureKeptName)).toBeGreaterThan(0);
     expect(findLatestKeptReplacedRoot(dataRoot)).toBe(join(dirname(dataRoot), siblings[2]!));
+  });
+
+  it('completes and reports unreadable inventory without blaming the replaced root when temporary directory creation fails after publication', async () => {
+    const dataRoot = await copyRoot(afterBackupRoot);
+    const localBackup = await copyRoot(backupRoot);
+    const beforeSnapshot = await digestTree(dataRoot);
+    const previousTmpDir = process.env.TMPDIR;
+    const missingTmpDir = join(dirname(dataRoot), 'missing-tmp-dir-for-restore-test');
+    let output = '';
+
+    process.env.TMPDIR = missingTmpDir;
+    try {
+      const summary = await runDataRootRestoreCli(
+        ['--backup-root', localBackup, '--data-root', dataRoot],
+        (line) => {
+          output += line;
+        }
+      );
+      expect(summary.restored).toBe(true);
+      expect(summary.replacedDataRoot).not.toBeNull();
+      const kept = summary.replacedDataRoot!;
+      expect(kept.inventoryStatus).toBe('unreadable');
+      expect(kept.inventoryNote).toBeTruthy();
+      expect(kept.inventoryNote).not.toMatch(/read the replaced deployment/i);
+      expect(kept.inventoryNote).toMatch(/temporary copy/i);
+      expect(kept.workspacesOnlyInReplaced).toEqual([]);
+      expect(kept.usersOnlyInReplaced).toEqual([]);
+      expect(await digestTree(kept.path)).toEqual(beforeSnapshot);
+      expect(JSON.parse(output).replacedDataRoot.path).toBe(kept.path);
+    } finally {
+      if (previousTmpDir === undefined) {
+        delete process.env.TMPDIR;
+      } else {
+        process.env.TMPDIR = previousTmpDir;
+      }
+    }
+  });
+
+  it('treats an empty lock shell left by a failed run as empty and an unreadable directory as non-empty', async () => {
+    const localBackup = await copyRoot(backupRoot);
+    const freshTarget = join(dirname(localBackup), 'fresh-after-failed-run');
+    const missingBackup = join(dirname(localBackup), 'does-not-exist-backup');
+
+    const failedRun = await runRestoreCommand(
+      '--backup-root',
+      missingBackup,
+      '--data-root',
+      freshTarget
+    );
+    expect(failedRun.code).not.toBe(0);
+    expect(existsSync(join(freshTarget, 'server', 'runtime'))).toBe(true);
+
+    const goodRun = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      freshTarget
+    );
+    expect(goodRun.code, goodRun.output).toBe(0);
+    const summary = JSON.parse(goodRun.output) as { replacedDataRoot: unknown };
+    expect(summary.replacedDataRoot).toBeNull();
+    expect(await keptReplacedSiblings(freshTarget)).toEqual([]);
+
+    const unreadableTarget = join(dirname(localBackup), 'unreadable-target');
+    const blockedChild = join(unreadableTarget, 'server');
+    await mkdir(blockedChild, { recursive: true });
+    await chmod(blockedChild, 0o000);
+    try {
+      expect(hasExistingDataRootContent(unreadableTarget)).toBe(true);
+    } finally {
+      await chmod(blockedChild, 0o700);
+    }
+  });
+
+  it('removes a leftover staging tree before measuring free disk space', async () => {
+    const dataRoot = await copyRoot(afterBackupRoot);
+    const localBackup = await copyRoot(backupRoot);
+    const stagingRoot = `${dataRoot}.restore-staging`;
+    await mkdir(stagingRoot, { recursive: true });
+    await writeFile(join(stagingRoot, 'leftover.bin'), 'stale-staging-bytes');
+
+    const realStatfs = fsPromises.statfs;
+    let stagingPresentDuringStatfs: boolean | undefined;
+    vi.spyOn(fsPromises, 'statfs').mockImplementation(async (...args) => {
+      stagingPresentDuringStatfs = existsSync(stagingRoot);
+      return realStatfs(...args);
+    });
+
+    const result = await restoreDataRootBackup({ backupRoot: localBackup, dataRoot });
+    expect(result.replacedDataRoot).not.toBeNull();
+    expect(stagingPresentDuringStatfs).toBe(false);
+  });
+
+  it('identifies stopped hold states (a) and (c) and succeeds after following the documented recovery steps', async () => {
+    // State (a): target present, named replacedRoot absent (nothing was moved).
+    const stateARoot = await copyRoot(afterBackupRoot);
+    const localBackup = await copyRoot(backupRoot);
+    const stateAStaging = `${stateARoot}.restore-staging`;
+    const stateAMarker = `${stateARoot}.restore-in-progress`;
+    const stateAReplaced = `${stateARoot}.replaced-20261226T000000Z-aaaa1111`;
+    await mkdir(stateAStaging, { recursive: true });
+    await writeFile(join(stateAStaging, 'partial.tmp'), 'partial');
+    await writeFile(
+      stateAMarker,
+      JSON.stringify({
+        dataRoot: stateARoot,
+        replacedRoot: stateAReplaced,
+        stagingRoot: stateAStaging,
+        backupId: 'bk-state-a',
+      }),
+      { mode: 0o600 }
+    );
+
+    const refusedA = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      stateARoot
+    );
+    expect(refusedA.code).not.toBe(0);
+    expect(refusedA.output).toContain(stateAMarker);
+    expect(refusedA.output).toContain(stateAStaging);
+    expect(refusedA.output).toMatch(/target present, replaced Data Root absent/i);
+
+    // Recovery steps for (a): remove staging tree and marker, then repeat openkit-restore.
+    fsSync.rmSync(stateAStaging, { recursive: true, force: true });
+    fsSync.rmSync(stateAMarker, { force: true });
+    const recoveredA = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      stateARoot
+    );
+    expect(recoveredA.code, recoveredA.output).toBe(0);
+
+    // State (c): target present, named replacedRoot present (restore was published before clearing marker).
+    const stateCRoot = await copyRoot(afterBackupRoot);
+    const firstRestore = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      stateCRoot
+    );
+    expect(firstRestore.code, firstRestore.output).toBe(0);
+    const firstSummary = JSON.parse(firstRestore.output) as {
+      replacedDataRoot: { path: string };
+    };
+    const stateCReplaced = firstSummary.replacedDataRoot.path;
+    const stateCMarker = `${stateCRoot}.restore-in-progress`;
+    await writeFile(
+      stateCMarker,
+      JSON.stringify({
+        dataRoot: stateCRoot,
+        replacedRoot: stateCReplaced,
+        stagingRoot: `${stateCRoot}.restore-staging`,
+        backupId: 'bk-state-c',
+      }),
+      { mode: 0o600 }
+    );
+
+    const refusedC = await runRestoreCommand(
+      '--backup-root',
+      localBackup,
+      '--data-root',
+      stateCRoot
+    );
+    expect(refusedC.code).not.toBe(0);
+    expect(refusedC.output).toContain(stateCMarker);
+    expect(refusedC.output).toContain(stateCReplaced);
+    expect(refusedC.output).toMatch(/target present, replaced Data Root present/i);
+
+    // Recovery steps for (c): verify target layout, remove only the marker, keep replacedRoot, start Core.
+    expect(existsSync(join(stateCRoot, 'server', 'layout.json'))).toBe(true);
+    fsSync.rmSync(stateCMarker, { force: true });
+    expect(existsSync(stateCReplaced)).toBe(true);
+    const coreAfterC = await startCore({ dataRoot: stateCRoot, mode: 'server' });
+    const workspacesAfterC = ok(
+      await coreAfterC.call('workspace.list', {}, team.administrator.session)
+    );
+    expect(JSON.stringify(workspacesAfterC)).toContain(team.workspaceId);
+    await coreAfterC.stop();
   });
 });

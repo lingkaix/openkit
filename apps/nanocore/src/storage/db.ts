@@ -711,16 +711,26 @@ async function copySqliteFamilyForInspection(
   return true;
 }
 
+/** Read-only entity listing outcome from a private copy of a Data Root. */
+export type DataRootEntityListingResult =
+  | ({ readonly ok: true } & DataRootEntityListing)
+  | { readonly ok: false; readonly reason: 'temp-unavailable' | 'unreadable' };
+
 /** Reads non-deleted Workspaces and Users from a private copy of a Data Root without writing to it. */
 export async function listDataRootEntitiesReadOnly(
   dataRoot: string
-): Promise<DataRootEntityListing | null> {
-  const inspectionRoot = await createPrivateTree(tmpdir(), 'openkit-restore-inspect-');
+): Promise<DataRootEntityListingResult> {
+  let inspectionRoot: string;
+  try {
+    inspectionRoot = await createPrivateTree(tmpdir(), 'openkit-restore-inspect-');
+  } catch {
+    return { ok: false, reason: 'temp-unavailable' };
+  }
   let coreSqlite: Database.Database | undefined;
   try {
     const copiedCorePath = join(inspectionRoot, 'core.sqlite');
     if (!(await copySqliteFamilyForInspection(coreDbPath(dataRoot), copiedCorePath))) {
-      return null;
+      return { ok: false, reason: 'unreadable' };
     }
     coreSqlite = new Database(copiedCorePath, { fileMustExist: true, readonly: true });
     coreSqlite.pragma('query_only = ON');
@@ -780,15 +790,16 @@ export async function listDataRootEntitiesReadOnly(
       workspaces.push({ id: row.id, name, lifecycleState: row.lifecycleState });
     }
 
-    return { workspaces, users: userRows };
+    return { ok: true, workspaces, users: userRows };
   } catch {
-    return null;
+    return { ok: false, reason: 'unreadable' };
   } finally {
     try {
       coreSqlite?.close();
-    } finally {
-      await removePrivateTree(inspectionRoot);
+    } catch {
+      // Closing the temporary read-only copy must never fail post-publication reporting.
     }
+    await removePrivateTree(inspectionRoot).catch(() => undefined);
   }
 }
 
