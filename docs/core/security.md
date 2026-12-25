@@ -172,7 +172,6 @@ Each step is owned by an existing aspect. This list only shows how they connect.
 3. **Detect.**
    - Scheduled, deterministic Core tasks match the component inventory against advisory feeds.
    - The same tasks watch audit evidence for anomalies.
-   - Trusted boundaries recognize inert deception assets and invoke bounded deterministic containment.
 4. **Notify.** Core turns findings into pending requests and attention for the responsible administrators. External channels carry no finding details.
 5. **Respond.**
    - R0 and R1 are deterministic Core work.
@@ -237,8 +236,6 @@ OpenKit does not claim absolute security. It aims to bound the harm from any sin
 | A tool-definition hold catches changed interfaces, not changed behavior behind the same interface. | Behavior cannot be verified statically. | Extension identity, digests and review of new versions. |
 | Audience bounds make agents say less in shared conversations. | Leaking one member's data into a room is worse. | People can ask in a private conversation. |
 | Matching is only as good as the feeds and the inventory. Counting unknown reachability as reachable adds noise. | Missing a known exploited flaw is worse than noise. | Stated coverage gaps; reasoned `not affected` dispositions. |
-| Advisory and audit scans are periodic. | Continuous scanning costs too much for most deployments. | Exploitation signals run more often; exact decoy trips invoke bounded containment immediately. |
-| A decoy can be touched by legitimate work. | Deception provides a cheap signal but does not prove compromise. | Qualify ordinary-work fixtures; recover service through reviewed fresh admission; record false positives. |
 | A sudden crash, a storage failure or a credential expiring naturally can stop monitoring before it raises an alarm. | No process can raise an alarm about its own sudden loss. | Gap outcomes on recovery; alarm-first only for authorized stops. |
 | A single-administrator deployment has no separation of duties. | Small teams are a primary audience. | Audit and alarm-first stop still apply. |
 | A malicious administrator, a compromised host or a compromised Provider is not prevented. | They sit outside the product boundary. | Audit; operator hardening; per-route Provider choice. |
