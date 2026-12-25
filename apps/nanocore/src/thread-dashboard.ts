@@ -46,7 +46,7 @@ export interface ThreadDashboardPorts extends Pick<CoreServices, 'dataRoot' | 'r
   /** Tells whether the owner of a requested command would accept an approval now. */
   readonly mayApprove: (context: AdmittedOperationContext, gate: GateRecord) => Promise<boolean>;
   /** Live wait state while a pending Turn waits to start on an execution Host; nothing is stored. */
-  readonly startWait?: (turnId: string) => TurnStartWait | null;
+  readonly startWait: (turnId: string) => TurnStartWait | null;
 }
 
 const MAX_ATTENTION = 8;
@@ -107,9 +107,7 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
     const count = (kind: string) => waiting.filter((row) => row.kind === kind).length;
     const step = run?.step ?? null;
     const liveStartWait =
-      turn && turn.status === 'pending' && !turn.completedAt
-        ? (startWait?.(turn.id) ?? null)
-        : null;
+      turn && turn.status === 'pending' && !turn.completedAt ? startWait(turn.id) : null;
 
     return withinLimit({
       serverTime: new Date().toISOString(),

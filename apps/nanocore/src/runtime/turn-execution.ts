@@ -90,7 +90,7 @@ export interface TurnExecution {
   /** When a Turn ended whose result the storage did not take yet, or null for any other Turn. */
   readonly endedAt: (turnId: string) => string | null;
   /** Why a pending Turn waits to start on an execution Host and since when, or null when not waiting. */
-  readonly startWait?: (turnId: string) => TurnStartWait | null;
+  readonly startWait: (turnId: string) => TurnStartWait | null;
   /**
    * Sends one instruction into a running Worker, at most once.
    *

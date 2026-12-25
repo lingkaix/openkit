@@ -56,7 +56,7 @@ export function createHistoryModule(
   capturedCall: CapturedCall,
   turnAdmission: TurnAdmission,
   itemsOnTheirWay: () => readonly string[],
-  startWait?: (turnId: string) => TurnStartWait | null
+  startWait: (turnId: string) => TurnStartWait | null
 ): CoreModule & { readonly attention: AttentionSource } {
   const { admission, dataRoot, fileAdmission } = services;
   const mayReadReference: ReferenceAudience = (item, { workspaceId, caller }) =>
@@ -163,7 +163,7 @@ export function createHistoryModule(
           permits(context, workspaceId, permission, !permission.endsWith('.read')),
         mayApprove: (context, gate) =>
           passesCommandIntentCheck(() => checkCommandIntent(gate, publicOperationActor(context))),
-        ...(startWait ? { startWait } : {}),
+        startWait,
       }),
       ...createTurnOperations(dataRoot, readTurnExecutionFacts),
       ...createPendingRequestOperationImplementations({

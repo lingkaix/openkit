@@ -172,6 +172,49 @@ it('reports hostCapacity with closing and heldUnproved slots when readable and o
         heldUnprovedSlots: 1,
       },
     ]);
+
+    // 3. Fenced Host still holding an open Sandbox stays in hostCapacity.
+    await shutdownAllCoreStorageClients();
+    const fencedDb = new Database(dbPath);
+    try {
+      fencedDb
+        .prepare("UPDATE nanohost_runtime_targets SET lifecycle_state = 'Fenced', ready = 0")
+        .run();
+    } finally {
+      fencedDb.close();
+    }
+    await getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot));
+    const fencedHolding = await createStoppedWorkOperations(dataRoot, () => null).operations[
+      'administration.cleanup-read'
+    ]({}, adminContext);
+    expect(fencedHolding.hostCapacity).toEqual([
+      {
+        runtimeTargetId: expect.any(String),
+        connected: false,
+        slotCount: 1,
+        occupiedSlots: 1,
+        closingSlots: 0,
+        heldUnprovedSlots: 1,
+      },
+    ]);
+
+    // 4. Fenced Host holding zero Sandboxes is omitted from hostCapacity.
+    await shutdownAllCoreStorageClients();
+    const emptyFencedDb = new Database(dbPath);
+    try {
+      emptyFencedDb
+        .prepare(
+          "UPDATE sandbox_runtime_records SET lifecycle_state = 'stopped', cleanup_state = 'clean'"
+        )
+        .run();
+    } finally {
+      emptyFencedDb.close();
+    }
+    await getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot));
+    const fencedEmpty = await createStoppedWorkOperations(dataRoot, () => null).operations[
+      'administration.cleanup-read'
+    ]({}, adminContext);
+    expect(fencedEmpty.hostCapacity).toEqual([]);
   } finally {
     restoreAside();
     await shutdownAllCoreStorageClients();

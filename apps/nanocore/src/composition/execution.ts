@@ -945,7 +945,7 @@ export function createExecutionModule(
         )
         .catch(() => undefined),
     ]);
-    const startWait = turnRunner.turnExecution.startWait?.(input.turnId) ?? null;
+    const startWait = turnRunner.turnExecution.startWait(input.turnId);
     const endedAt = turnRunner.turnExecution.endedAt(input.turnId);
     return {
       contextPackageDigest,

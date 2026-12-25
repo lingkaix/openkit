@@ -506,7 +506,7 @@ function itemOf(
   return parsed.success ? parsed.data : null;
 }
 
-/** Reads Sandbox slot occupancy for every readable Host target, including targets with zero occupied slots. */
+/** Reads Sandbox slot occupancy for every readable active or still-holding Host target. */
 function readHostCapacity(
   host: StorageReadTx,
   input: CleanupViewInput
@@ -526,35 +526,19 @@ function readHostCapacity(
        COALESCE(SUM(CASE WHEN s.lifecycle_state = 'lost' OR (s.lifecycle_state <> 'stopped' AND s.cleanup_state = 'unknown') THEN 1 ELSE 0 END), 0) AS heldUnprovedSlots
      FROM nanohost_runtime_targets t
      LEFT JOIN sandbox_runtime_records s ON s.runtime_target_id = t.target_id
-     GROUP BY t.target_id, t.slot_count
+     GROUP BY t.target_id, t.slot_count, t.lifecycle_state
+     HAVING t.lifecycle_state <> 'Fenced'
+        OR COALESCE(SUM(CASE WHEN s.lifecycle_state <> 'stopped' THEN 1 ELSE 0 END), 0) > 0
      ORDER BY t.target_id`
   );
-  return rows.flatMap((row) => {
-    const slotCount = Math.max(1, row.slotCount);
-    if (
-      !row.runtimeTargetId ||
-      !Number.isInteger(slotCount) ||
-      !Number.isInteger(row.occupiedSlots) ||
-      !Number.isInteger(row.closingSlots) ||
-      !Number.isInteger(row.heldUnprovedSlots) ||
-      row.occupiedSlots < 0 ||
-      row.closingSlots < 0 ||
-      row.heldUnprovedSlots < 0 ||
-      row.closingSlots + row.heldUnprovedSlots > row.occupiedSlots
-    ) {
-      return [];
-    }
-    return [
-      {
-        runtimeTargetId: row.runtimeTargetId,
-        connected: input.connectedHost?.targetId === row.runtimeTargetId,
-        slotCount,
-        occupiedSlots: row.occupiedSlots,
-        closingSlots: row.closingSlots,
-        heldUnprovedSlots: row.heldUnprovedSlots,
-      },
-    ];
-  });
+  return rows.map((row) => ({
+    runtimeTargetId: row.runtimeTargetId,
+    connected: input.connectedHost?.targetId === row.runtimeTargetId,
+    slotCount: Math.max(1, row.slotCount),
+    occupiedSlots: row.occupiedSlots,
+    closingSlots: row.closingSlots,
+    heldUnprovedSlots: row.heldUnprovedSlots,
+  }));
 }
 
 /** Reads what is still held, within the limits of one answer. It says what it could not show. */

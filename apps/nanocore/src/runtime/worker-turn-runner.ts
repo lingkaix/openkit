@@ -521,7 +521,7 @@ export function createWorkerTurnRunner(deps: {
   function queueWaitReason(): StartWaitReason | null {
     if (isAgentWorkPaused()) return 'agent_work_paused';
     if (!hosts.readCurrentReadiness()) return 'no_host_connected';
-    return isPlacing || waitsForCapacity ? 'host_places_in_use' : null;
+    return waitsForCapacity ? 'host_places_in_use' : null;
   }
 
   function readStartWait(turnId: string): TurnStartWait | null {
@@ -1539,8 +1539,8 @@ export function createWorkerTurnRunner(deps: {
         await whileAgentWorkIsPaused(turnId, signal);
         if (!hosts.readCurrentReadiness()) {
           noteStartWait(turnId, 'no_host_connected');
-          await hosts.objectExchange.waitForSessionReady(signal);
         }
+        await hosts.objectExchange.waitForSessionReady(signal);
         signal.throwIfAborted();
         // Waiting for the Host can take long, so the pause is asked again before a place is given.
         if (isAgentWorkPaused()) continue;

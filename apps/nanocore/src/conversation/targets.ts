@@ -309,7 +309,7 @@ function currentWork(
   const state = execution?.steerability({ workspaceId, threadId: thread.id, turnId });
   // The Assistant works in the Thread, or no Worker has started yet.
   if (turnId !== workerTurn?.id || !state || state === 'unavailable') {
-    const startWait = execution?.startWait?.(turnId);
+    const startWait = execution?.startWait(turnId) ?? null;
     return {
       ...busy,
       unavailableReason: execution?.endedAt(turnId)
