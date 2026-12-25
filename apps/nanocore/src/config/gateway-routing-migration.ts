@@ -6,7 +6,21 @@ import {
   GatewayConfigSchema,
 } from '@openkit/config-schema';
 import { ensureCanonicalDirectory, readCanonicalTextFile } from '@openkit/storage';
-import { applyEdits, findNodeAtLocation, modify, parseTree } from 'jsonc-parser';
+import {
+  applyEdits,
+  createScanner,
+  findNodeAtLocation,
+  modify,
+  parseTree,
+  type SyntaxKind,
+} from 'jsonc-parser';
+
+// Local mirrors for jsonc-parser's ambient const enum under verbatimModuleSyntax.
+const JSONC_COMMA_TOKEN: SyntaxKind.CommaToken = 5;
+const JSONC_LINE_COMMENT: SyntaxKind.LineCommentTrivia = 12;
+const JSONC_BLOCK_COMMENT: SyntaxKind.BlockCommentTrivia = 13;
+const JSONC_EOF: SyntaxKind.EOF = 17;
+
 import { z } from 'zod';
 import { acquireDataRootLock, type DataRootLock, dataRootLockPath } from '../bootstrap/lock.js';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
@@ -40,6 +54,61 @@ function hasGatewayRoutingFeature(raw: Record<string, unknown>): boolean {
  */
 export function isLegacyUnmigratedGatewayConfig(raw: Record<string, unknown>): boolean {
   return !hasGatewayRoutingFeature(raw) && GatewayConfigLegacySchema.safeParse(raw).success;
+}
+
+/** Formats every change-over failure with the file name, unchanged guarantee, and exact manual steps. */
+function formatMigrationFailureMessage(reason: string, manualEdits: readonly string[]): string {
+  const steps = manualEdits.map((step, index) => `${index + 1}. ${step}`).join(' ');
+  return `${reason} The original config/gateway.jsonc was not changed. Apply these exact edits manually and restart NanoCore: ${steps}`;
+}
+
+/** Computes the exact manual migration steps from one validated legacy gateway.jsonc object. */
+function describeLegacyGatewayManualEdits(raw: Record<string, unknown>): readonly string[] {
+  const manualEdits: string[] = [`add "${GATEWAY_ROUTING_FEATURE}" to $.requiredFeatures`];
+  const models = Array.isArray(raw.logicalModels) ? raw.logicalModels : [];
+  for (let i = 0; i < models.length; i += 1) {
+    const modelRecord =
+      models[i] && typeof models[i] === 'object' && !Array.isArray(models[i])
+        ? (models[i] as Record<string, unknown>)
+        : {};
+    const routingRecord =
+      modelRecord.routing &&
+      typeof modelRecord.routing === 'object' &&
+      !Array.isArray(modelRecord.routing)
+        ? (modelRecord.routing as Record<string, unknown>)
+        : undefined;
+    const targetStrategy = routingRecord?.autoFailover === false ? 'manual' : 'order';
+
+    if (routingRecord) {
+      if (Object.hasOwn(routingRecord, 'strategy')) {
+        manualEdits.push(
+          `replace conflicting $.logicalModels[${i}].routing.strategy with "${targetStrategy}"`
+        );
+      } else {
+        manualEdits.push(`set $.logicalModels[${i}].routing.strategy to "${targetStrategy}"`);
+      }
+      if (Object.hasOwn(routingRecord, 'pick')) {
+        manualEdits.push(`remove conflicting $.logicalModels[${i}].routing.pick`);
+      }
+      if (Object.hasOwn(routingRecord, 'autoFailover')) {
+        manualEdits.push(`remove $.logicalModels[${i}].routing.autoFailover`);
+      }
+    } else {
+      manualEdits.push(`set $.logicalModels[${i}].routing to {"strategy":"${targetStrategy}"}`);
+    }
+
+    const routes = Array.isArray(modelRecord.routes) ? modelRecord.routes : [];
+    for (let j = 0; j < routes.length; j += 1) {
+      const routeRecord =
+        routes[j] && typeof routes[j] === 'object' && !Array.isArray(routes[j])
+          ? (routes[j] as Record<string, unknown>)
+          : undefined;
+      if (routeRecord && Object.hasOwn(routeRecord, 'logicalModelId')) {
+        manualEdits.push(`remove conflicting $.logicalModels[${i}].routes[${j}].logicalModelId`);
+      }
+    }
+  }
+  return manualEdits;
 }
 
 /**
@@ -92,17 +161,33 @@ export function prepareGatewayConfigForStartup(
       );
     }
 
-    const {
-      text: migratedText,
-      removedPaths,
-      manualEdits,
-    } = rewriteLegacyGatewayJsonc(currentText, currentRaw);
+    const manualEdits = describeLegacyGatewayManualEdits(currentRaw);
+    let migratedText: string;
+    let removedPaths: readonly string[];
+    let validatedRaw: Record<string, unknown>;
+    try {
+      const rewritten = rewriteLegacyGatewayJsonc(currentText, currentRaw);
+      migratedText = rewritten.text;
+      removedPaths = rewritten.removedPaths;
+      validatedRaw = parseJsoncObject(migratedText, 'config/gateway.jsonc');
+    } catch (cause) {
+      throw new Error(
+        formatMigrationFailureMessage(
+          'Startup migration could not rewrite config/gateway.jsonc cleanly.',
+          manualEdits
+        ),
+        { cause }
+      );
+    }
 
-    const validatedRaw = parseJsoncObject(migratedText, gatewayPath);
     const validated = GatewayConfigSchema.safeParse(validatedRaw);
     if (!validated.success) {
       throw new Error(
-        `Migrated gateway.jsonc failed gateway.routing.v1 validation: ${z.prettifyError(validated.error)}`
+        formatMigrationFailureMessage(
+          `Migrated config/gateway.jsonc failed ${GATEWAY_ROUTING_FEATURE} validation.`,
+          manualEdits
+        ),
+        { cause: validated.error }
       );
     }
 
@@ -114,16 +199,18 @@ export function prepareGatewayConfigForStartup(
       afterStat.mtimeNs !== beforeStat.mtimeNs
     ) {
       throw new Error(
-        'config/gateway.jsonc changed during startup migration; original file was preserved.'
+        formatMigrationFailureMessage(
+          'config/gateway.jsonc changed during startup migration.',
+          manualEdits
+        )
       );
     }
 
     try {
       writeFileAtomic(gatewayPath, migratedText, Number(beforeStat.mode & 0o777n));
     } catch (cause) {
-      const steps = manualEdits.map((step, index) => `${index + 1}. ${step}`).join(' ');
       throw new Error(
-        `Cannot write migrated config/gateway.jsonc. Apply these exact edits manually and restart NanoCore: ${steps}`,
+        formatMigrationFailureMessage('Cannot write migrated config/gateway.jsonc.', manualEdits),
         { cause }
       );
     }
@@ -135,6 +222,21 @@ export function prepareGatewayConfigForStartup(
   }
 }
 
+/** Collects comments located inside one removed property slice so no comment is ever dropped. */
+function preservedCommentsInSlice(slice: string): string {
+  const scanner = createScanner(slice, false);
+  const kept: string[] = [];
+  while (scanner.scan() !== JSONC_EOF) {
+    const token = scanner.getToken();
+    if (token === JSONC_BLOCK_COMMENT) {
+      kept.push(scanner.getTokenValue());
+    } else if (token === JSONC_LINE_COMMENT) {
+      kept.push(`${scanner.getTokenValue()}\n`);
+    }
+  }
+  return kept.join(' ');
+}
+
 /** Applies AST-preserving JSONC edits to upgrade one validated legacy gateway.jsonc document. */
 function rewriteLegacyGatewayJsonc(
   originalText: string,
@@ -142,11 +244,9 @@ function rewriteLegacyGatewayJsonc(
 ): {
   readonly text: string;
   readonly removedPaths: readonly string[];
-  readonly manualEdits: readonly string[];
 } {
   let text = originalText;
   const removedPaths: string[] = [];
-  const manualEdits: string[] = [];
 
   const edit = (path: Array<string | number>, value: unknown): void => {
     const edits = modify(text, path, value, JSONC_FORMAT_OPTIONS);
@@ -163,6 +263,23 @@ function rewriteLegacyGatewayJsonc(
     return true;
   };
 
+  const replacePropertyKeyAndValueInPlace = (
+    path: Array<string | number>,
+    nextKey: string,
+    nextValue: unknown
+  ): boolean => {
+    const tree = parseTree(text, [], { allowTrailingComma: true, disallowComments: false });
+    const valueNode = tree ? findNodeAtLocation(tree, path) : undefined;
+    const propNode = valueNode?.parent;
+    const keyNode = propNode?.children?.[0];
+    if (!propNode || propNode.type !== 'property' || !keyNode || !valueNode) return false;
+    text = applyEdits(text, [
+      { offset: keyNode.offset, length: keyNode.length, content: JSON.stringify(nextKey) },
+      { offset: valueNode.offset, length: valueNode.length, content: JSON.stringify(nextValue) },
+    ]);
+    return true;
+  };
+
   const removePropertyPreservingComments = (path: Array<string | number>): boolean => {
     const tree = parseTree(text, [], { allowTrailingComma: true, disallowComments: false });
     const valueNode = tree ? findNodeAtLocation(tree, path) : undefined;
@@ -171,12 +288,17 @@ function rewriteLegacyGatewayJsonc(
     if (!propNode || propNode.type !== 'property' || !objNode || objNode.type !== 'object') {
       return false;
     }
+    const replacement = preservedCommentsInSlice(
+      text.slice(propNode.offset, propNode.offset + propNode.length)
+    );
     const propEnd = propNode.offset + propNode.length;
-    let cursor = propEnd;
-    while (cursor < text.length && /[ \t\r\n]/.test(text[cursor]!)) cursor += 1;
-    if (text[cursor] === ',') {
+    const afterScanner = createScanner(text, true);
+    afterScanner.setPosition(propEnd);
+    if (afterScanner.scan() === JSONC_COMMA_TOKEN) {
+      const commaOffset = afterScanner.getTokenOffset();
       text = applyEdits(text, [
-        { offset: propNode.offset, length: cursor + 1 - propNode.offset, content: '' },
+        { offset: propNode.offset, length: propNode.length, content: replacement },
+        { offset: commaOffset, length: 1, content: '' },
       ]);
       return true;
     }
@@ -184,17 +306,23 @@ function rewriteLegacyGatewayJsonc(
     const propIndex = children.indexOf(propNode);
     if (propIndex > 0) {
       const prev = children[propIndex - 1]!;
-      let prevCursor = prev.offset + prev.length;
-      while (prevCursor < propNode.offset && text[prevCursor] !== ',') prevCursor += 1;
-      if (prevCursor < propNode.offset && text[prevCursor] === ',') {
+      const prevScanner = createScanner(text, true);
+      prevScanner.setPosition(prev.offset + prev.length);
+      if (
+        prevScanner.scan() === JSONC_COMMA_TOKEN &&
+        prevScanner.getTokenOffset() < propNode.offset
+      ) {
+        const commaOffset = prevScanner.getTokenOffset();
         text = applyEdits(text, [
-          { offset: prevCursor, length: 1, content: '' },
-          { offset: propNode.offset, length: propNode.length, content: '' },
+          { offset: commaOffset, length: 1, content: '' },
+          { offset: propNode.offset, length: propNode.length, content: replacement },
         ]);
         return true;
       }
     }
-    text = applyEdits(text, [{ offset: propNode.offset, length: propNode.length, content: '' }]);
+    text = applyEdits(text, [
+      { offset: propNode.offset, length: propNode.length, content: replacement },
+    ]);
     return true;
   };
 
@@ -206,7 +334,6 @@ function rewriteLegacyGatewayJsonc(
   const existingFeatures = Array.isArray(raw.requiredFeatures)
     ? raw.requiredFeatures.filter((item): item is string => typeof item === 'string')
     : [];
-  manualEdits.push(`add "${GATEWAY_ROUTING_FEATURE}" to $.requiredFeatures`);
 
   const models = Array.isArray(raw.logicalModels) ? raw.logicalModels : [];
   for (let i = 0; i < models.length; i += 1) {
@@ -223,28 +350,30 @@ function rewriteLegacyGatewayJsonc(
     const targetStrategy = routingRecord?.autoFailover === false ? 'manual' : 'order';
 
     if (hasNode(['logicalModels', i, 'routing'])) {
-      if (hasNode(['logicalModels', i, 'routing', 'strategy'])) {
+      const hasConflictingStrategy = hasNode(['logicalModels', i, 'routing', 'strategy']);
+      const hasAutoFailover = hasNode(['logicalModels', i, 'routing', 'autoFailover']);
+      if (hasConflictingStrategy) {
         removedPaths.push(`$.logicalModels[${i}].routing.strategy`);
         replaceValueInPlace(['logicalModels', i, 'routing', 'strategy'], targetStrategy);
-        manualEdits.push(
-          `replace conflicting $.logicalModels[${i}].routing.strategy with "${targetStrategy}"`
+        if (hasAutoFailover) {
+          removePropertyPreservingComments(['logicalModels', i, 'routing', 'autoFailover']);
+        }
+      } else if (hasAutoFailover) {
+        // Rename autoFailover -> strategy in place so surrounding comments and commas stay untouched.
+        replacePropertyKeyAndValueInPlace(
+          ['logicalModels', i, 'routing', 'autoFailover'],
+          'strategy',
+          targetStrategy
         );
       } else {
         edit(['logicalModels', i, 'routing', 'strategy'], targetStrategy);
-        manualEdits.push(`set $.logicalModels[${i}].routing.strategy to "${targetStrategy}"`);
       }
       if (hasNode(['logicalModels', i, 'routing', 'pick'])) {
         removedPaths.push(`$.logicalModels[${i}].routing.pick`);
         removePropertyPreservingComments(['logicalModels', i, 'routing', 'pick']);
-        manualEdits.push(`remove conflicting $.logicalModels[${i}].routing.pick`);
-      }
-      if (hasNode(['logicalModels', i, 'routing', 'autoFailover'])) {
-        removePropertyPreservingComments(['logicalModels', i, 'routing', 'autoFailover']);
-        manualEdits.push(`remove $.logicalModels[${i}].routing.autoFailover`);
       }
     } else {
       edit(['logicalModels', i, 'routing'], { strategy: targetStrategy });
-      manualEdits.push(`set $.logicalModels[${i}].routing to {"strategy":"${targetStrategy}"}`);
     }
 
     const routes = Array.isArray(modelRecord.routes) ? modelRecord.routes : [];
@@ -252,7 +381,6 @@ function rewriteLegacyGatewayJsonc(
       if (hasNode(['logicalModels', i, 'routes', j, 'logicalModelId'])) {
         removedPaths.push(`$.logicalModels[${i}].routes[${j}].logicalModelId`);
         removePropertyPreservingComments(['logicalModels', i, 'routes', j, 'logicalModelId']);
-        manualEdits.push(`remove conflicting $.logicalModels[${i}].routes[${j}].logicalModelId`);
       }
     }
   }
@@ -260,5 +388,5 @@ function rewriteLegacyGatewayJsonc(
   const nextFeatures = [...existingFeatures, GATEWAY_ROUTING_FEATURE];
   edit(['requiredFeatures'], nextFeatures);
 
-  return { text, removedPaths, manualEdits };
+  return { text, removedPaths };
 }

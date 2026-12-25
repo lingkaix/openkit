@@ -29,6 +29,8 @@ export const GATEWAY_PRECOMMIT_DEADLINE_MS = 120_000;
 export const GATEWAY_STICKY_LRU_CAPACITY = 1024;
 /** Minimum cross-Turn token threshold to retain prompt-cache stickiness. */
 export const GATEWAY_STICKY_MIN_TOKENS = 1024;
+/** Maximum duration a Provider Retry-After or quota reset may close one concrete route (15 minutes). */
+export const GATEWAY_ROUTE_COOLDOWN_MAX_MS = 15 * 60 * 1000;
 const GATEWAY_COOLDOWN_MAP_CAPACITY = 2048;
 
 /** Injectable request clock; production uses the same absolute wall clock for Retry-After dates. */
@@ -62,10 +64,15 @@ interface StickyRouteEntry {
   readonly token?: symbol | undefined;
 }
 
+interface RouteCooldownEntry {
+  readonly untilMs: number;
+  readonly bindingFingerprint?: string | undefined;
+}
+
 /** Process-local in-memory rotate cursor per logical model id; cleared on restart. */
 const rotateCursors = new Map<string, number>();
-/** Process-local concrete route cooldown expiry epoch ms; cleared on restart. */
-const routeCooldowns = new Map<string, number>();
+/** Process-local concrete route cooldown expiry epoch ms bound to profile credentials/endpoint; cleared on restart. */
+const routeCooldowns = new Map<string, RouteCooldownEntry>();
 /** Process-local bounded LRU for cache-window stickiness; never persisted. */
 const stickyLru = new Map<string, StickyRouteEntry>();
 
@@ -82,22 +89,34 @@ export function gatewayMemberPathKey(path: readonly string[]): string {
   return path.map(encodeURIComponent).join('/');
 }
 
-/** Records a concrete route cooldown until an absolute epoch timestamp. */
+/** Records a concrete route cooldown capped at Core's maximum duration and bound to profile credentials/endpoint. */
 export function recordGatewayRouteCooldown(
   providerProfileId: string,
   providerModel: string,
   untilMs: number,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  bindingFingerprint?: string
 ): void {
-  if (!Number.isFinite(untilMs) || untilMs <= nowMs) return;
+  if (!Number.isFinite(untilMs)) return;
+  const cappedUntilMs = Math.min(untilMs, nowMs + GATEWAY_ROUTE_COOLDOWN_MAX_MS);
+  if (cappedUntilMs <= nowMs) return;
   const key = concreteRouteKey(providerProfileId, providerModel);
   const existing = routeCooldowns.get(key);
-  if (existing !== undefined && existing >= untilMs) return;
+  if (
+    existing !== undefined &&
+    existing.bindingFingerprint === bindingFingerprint &&
+    existing.untilMs >= cappedUntilMs
+  ) {
+    return;
+  }
   routeCooldowns.delete(key);
-  routeCooldowns.set(key, untilMs);
+  routeCooldowns.set(key, {
+    untilMs: cappedUntilMs,
+    ...(bindingFingerprint === undefined ? {} : { bindingFingerprint }),
+  });
   if (routeCooldowns.size > GATEWAY_COOLDOWN_MAP_CAPACITY) {
-    for (const [entryKey, expiry] of routeCooldowns) {
-      if (expiry <= nowMs || routeCooldowns.size > GATEWAY_COOLDOWN_MAP_CAPACITY) {
+    for (const [entryKey, entry] of routeCooldowns) {
+      if (entry.untilMs <= nowMs || routeCooldowns.size > GATEWAY_COOLDOWN_MAP_CAPACITY) {
         routeCooldowns.delete(entryKey);
       } else {
         break;
@@ -114,16 +133,26 @@ export function clearGatewayRouteCooldown(providerProfileId: string, providerMod
 function activeCooldownUntilMs(
   providerProfileId: string,
   providerModel: string,
-  nowMs: number
+  nowMs: number,
+  currentBindingFingerprint?: string | null
 ): number | undefined {
   const key = concreteRouteKey(providerProfileId, providerModel);
-  const until = routeCooldowns.get(key);
-  if (until === undefined) return undefined;
-  if (until <= nowMs) {
+  const entry = routeCooldowns.get(key);
+  if (entry === undefined) return undefined;
+  if (entry.untilMs <= nowMs) {
     routeCooldowns.delete(key);
     return undefined;
   }
-  return until;
+  if (
+    entry.bindingFingerprint !== undefined &&
+    currentBindingFingerprint !== undefined &&
+    currentBindingFingerprint !== null &&
+    entry.bindingFingerprint !== currentBindingFingerprint
+  ) {
+    routeCooldowns.delete(key);
+    return undefined;
+  }
+  return entry.untilMs;
 }
 
 /** Parses an upstream Retry-After delay (seconds or HTTP-date) into an absolute cooldown expiry. */
@@ -355,7 +384,8 @@ function expandLogicalModel(
   ) => boolean,
   readQuota: (route: ResolvedLogicalModelConcreteRoute) => CachedSubscriptionQuotaSnapshot | null,
   nowMs: number,
-  isLogicalModelAllowed?: (logicalModelId: string) => boolean
+  isLogicalModelAllowed?: (logicalModelId: string) => boolean,
+  readBindingFingerprint?: (route: ResolvedLogicalModelConcreteRoute) => string | null
 ): MemberExpansion {
   const expandLayer = (
     node: ResolvedLogicalModel,
@@ -453,7 +483,8 @@ function expandLogicalModel(
       const cooldownUntilMs = activeCooldownUntilMs(
         member.providerProfileId,
         member.providerModel,
-        nowMs
+        nowMs,
+        readBindingFingerprint ? readBindingFingerprint(pathedRoute) : undefined
       );
       const quota = viaSmart ? readQuota(pathedRoute) : null;
       const smartRank = smartRankOf(quota);
@@ -526,6 +557,7 @@ export async function planLogicalModelAsync(
 ): Promise<readonly GatewaySelection[]> {
   const nowMs = options.nowMs ?? Date.now();
   const quotaMemo = new Map<string, CachedSubscriptionQuotaSnapshot | null>();
+  const bindingMemo = new Map<string, string | null>();
 
   const readQuotaCached = async (
     route: ResolvedLogicalModelConcreteRoute
@@ -536,6 +568,17 @@ export async function planLogicalModelAsync(
     const snapshot = await options.readQuota(route);
     quotaMemo.set(key, snapshot);
     return snapshot;
+  };
+
+  const readBindingFingerprintCached = async (
+    route: ResolvedLogicalModelConcreteRoute
+  ): Promise<string | null> => {
+    if (!options.readBindingFingerprint) return null;
+    const key = concreteRouteKey(route.providerProfileId, route.providerModel);
+    if (bindingMemo.has(key)) return bindingMemo.get(key)!;
+    const fingerprint = await options.readBindingFingerprint(route);
+    bindingMemo.set(key, fingerprint);
+    return fingerprint;
   };
 
   // Pass 1: discover all reachable available concrete leaves through the one shared expansion.
@@ -563,6 +606,9 @@ export async function planLogicalModelAsync(
       if (candidate.selection.viaSmart) {
         await readQuotaCached(candidate.selection.route);
       }
+      if (candidate.selection.cooldownUntilMs !== undefined && options.readBindingFingerprint) {
+        await readBindingFingerprintCached(candidate.selection.route);
+      }
     } else {
       collectedSelections.push({
         ...candidate.selection,
@@ -580,7 +626,11 @@ export async function planLogicalModelAsync(
     (route) =>
       quotaMemo.get(concreteRouteKey(route.providerProfileId, route.providerModel)) ?? null,
     nowMs,
-    options.isLogicalModelAllowed
+    options.isLogicalModelAllowed,
+    options.readBindingFingerprint
+      ? (route) =>
+          bindingMemo.get(concreteRouteKey(route.providerProfileId, route.providerModel)) ?? null
+      : undefined
   );
 
   // Resolve sticky hit eligibility asynchronously (checking quota exhaustion and binding fingerprint).
@@ -606,7 +656,7 @@ export async function planLogicalModelAsync(
         if (readyMatch) {
           let bindingValid = true;
           if (options.readBindingFingerprint) {
-            const currentBinding = await options.readBindingFingerprint(readyMatch.selection.route);
+            const currentBinding = await readBindingFingerprintCached(readyMatch.selection.route);
             if (currentBinding !== null && currentBinding !== entry.bindingFingerprint) {
               bindingValid = false;
               stickyLru.delete(mapKey);

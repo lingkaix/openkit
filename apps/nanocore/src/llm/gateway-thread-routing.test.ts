@@ -23,7 +23,11 @@ import {
   supply,
 } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
-import { GatewayAttemptFailure, planLogicalModel } from './gateway-execution.js';
+import {
+  GATEWAY_ROUTE_COOLDOWN_MAX_MS,
+  GatewayAttemptFailure,
+  planLogicalModel,
+} from './gateway-execution.js';
 import { dispatchLogicalModel, registerLlmGatewayRoutes } from './gateway-routes.js';
 import { LLMGatewayProviderDispatcher } from './provider-dispatcher.js';
 import { createProviderSubscriptionOperationImplementations } from './provider-subscription-operation-implementations.js';
@@ -878,4 +882,173 @@ it('quota_exhausted without Retry-After or valid quota cache invents no cooldown
   expect(await call(true)).toBe('nt2');
   expect(await call(false)).toBe('nt1');
   expect(contacted).toEqual(['nt1', 'nt2', 'nt1']);
+});
+
+it('clears a route cooldown immediately when the account, API key, or address behind the profile changes', async () => {
+  // Part A: API key and baseUrl change behind the same profile id.
+  let currentApiKey = 'key-one';
+  let currentBaseUrl = 'https://ep-one.example.invalid/v1';
+  const routes = supply(
+    gateway(model('cool-rebind-api', [leaf('rebind-a'), leaf('rebind-b')], 'order')),
+    [profile('rebind-a'), profile('rebind-b')]
+  );
+  const resolveDynamic = (id: string) => {
+    const base = routes.provider(id);
+    if (id !== 'rebind-a') return base;
+    return { ...base, apiKey: currentApiKey, baseUrl: currentBaseUrl };
+  };
+  const contacted: string[] = [];
+  const runApi = (failA: boolean) =>
+    dispatchLogicalModel({
+      logicalModel: routes.resolve().logicalModel,
+      resolveGatewayProvider: resolveDynamic,
+      signal: new AbortController().signal,
+      attempt: async ({ provider }) => {
+        contacted.push(provider.id);
+        if (failA && provider.id === 'rebind-a') {
+          throw new GatewayAttemptFailure({
+            kind: 'rate_limited',
+            settled: true,
+            status: 429,
+            retryAfter: '600',
+          });
+        }
+        return provider.id;
+      },
+    });
+
+  // Cool rebind-a for 600s -> fails over to rebind-b; next call skips rebind-a.
+  expect(await runApi(true)).toBe('rebind-b');
+  expect(await runApi(false)).toBe('rebind-b');
+  expect(contacted).toEqual(['rebind-a', 'rebind-b', 'rebind-b']);
+
+  // Changing the API key behind rebind-a clears cooldown immediately.
+  currentApiKey = 'key-two';
+  expect(await runApi(false)).toBe('rebind-a');
+
+  // Cool rebind-a again, then change its baseUrl -> clears cooldown immediately.
+  expect(await runApi(true)).toBe('rebind-b');
+  expect(await runApi(false)).toBe('rebind-b');
+  currentBaseUrl = 'https://ep-two.example.invalid/v1';
+  expect(await runApi(false)).toBe('rebind-a');
+
+  // Part B: Subscription account replacement on the same profile slot clears cooldown immediately.
+  const sub = await smart('cool-rebind-sub');
+  const subRoutes = supply(
+    gateway(
+      model(
+        'cool-rebind-sub-order',
+        [leaf('first', 'a', 'gpt-5.4'), leaf('second', 'b', 'gpt-5.4')],
+        'order'
+      )
+    ),
+    [subscription('first'), subscription('second')],
+    sub.routes.accounts
+  );
+  const subContacted: string[] = [];
+  const runSub = (failFirst: boolean) =>
+    dispatchLogicalModel({
+      logicalModel: subRoutes.resolve().logicalModel,
+      resolveGatewayProvider: subRoutes.provider,
+      providerSubscriptionAccountManager: sub.routes.accounts,
+      signal: new AbortController().signal,
+      attempt: async ({ provider }) => {
+        subContacted.push(provider.id);
+        if (failFirst && provider.id === 'first') {
+          throw new GatewayAttemptFailure({
+            kind: 'rate_limited',
+            settled: true,
+            status: 429,
+            retryAfter: '600',
+          });
+        }
+        return provider.id;
+      },
+    });
+
+  expect(await runSub(true)).toBe('second');
+  expect(await runSub(false)).toBe('second');
+  expect(subContacted).toEqual(['first', 'second', 'second']);
+  await sub.a.replace();
+  expect(await runSub(false)).toBe('first');
+});
+
+it('caps Provider Retry-After cooldown duration at Core maximum so a Provider cannot close a route for a day', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const routes = supply(gateway(model('cool-cap', [leaf('cap-a'), leaf('cap-b')], 'order')), [
+    profile('cap-a'),
+    profile('cap-b'),
+  ]);
+  const contacted: string[] = [];
+  const call = (failA: boolean) =>
+    dispatchLogicalModel({
+      logicalModel: routes.resolve().logicalModel,
+      resolveGatewayProvider: routes.provider,
+      signal: new AbortController().signal,
+      attempt: async ({ provider }) => {
+        contacted.push(provider.id);
+        if (failA && provider.id === 'cap-a') {
+          throw new GatewayAttemptFailure({
+            kind: 'rate_limited',
+            settled: true,
+            status: 429,
+            retryAfter: '86400',
+          });
+        }
+        return provider.id;
+      },
+    });
+
+  expect(await call(true)).toBe('cap-b');
+  vi.setSystemTime(Date.now() + 60_000);
+  expect(await call(false)).toBe('cap-b');
+  expect(contacted).toEqual(['cap-a', 'cap-b', 'cap-b']);
+
+  // Core caps Provider cooldown at GATEWAY_ROUTE_COOLDOWN_MAX_MS (15 minutes), far shorter than Retry-After: 86400.
+  expect(GATEWAY_ROUTE_COOLDOWN_MAX_MS).toBe(15 * 60 * 1000);
+  vi.setSystemTime(Date.now() + GATEWAY_ROUTE_COOLDOWN_MAX_MS + 1_000);
+  expect(await call(false)).toBe('cap-a');
+  expect(contacted).toEqual(['cap-a', 'cap-b', 'cap-b', 'cap-a']);
+
+  // Weekly quota_exhausted reset (7 days) is likewise capped at 15m and cleared immediately on account re-login.
+  const sub = await smart('cool-cap-weekly');
+  await sub.observe(sub.a, 100, 168);
+  const subRoutes = supply(
+    gateway(
+      model(
+        'cool-cap-weekly-order',
+        [leaf('first', 'a', 'gpt-5.4'), leaf('second', 'b', 'gpt-5.4')],
+        'order'
+      )
+    ),
+    [subscription('first'), subscription('second')],
+    sub.routes.accounts
+  );
+  const runWeekly = (failFirst: boolean) =>
+    dispatchLogicalModel({
+      logicalModel: subRoutes.resolve().logicalModel,
+      resolveGatewayProvider: subRoutes.provider,
+      providerSubscriptionAccountManager: sub.routes.accounts,
+      signal: new AbortController().signal,
+      attempt: async ({ provider }) => {
+        if (failFirst && provider.id === 'first') {
+          throw new GatewayAttemptFailure({
+            kind: 'quota_exhausted',
+            settled: true,
+            status: 429,
+          });
+        }
+        return provider.id;
+      },
+    });
+  expect(await runWeekly(true)).toBe('second');
+  expect(await runWeekly(false)).toBe('second');
+  await sub.a.replace();
+  expect(await runWeekly(false)).toBe('first');
+  // Re-exhaust and confirm the 7-day reset window still expires after Core's 15m cap.
+  await sub.observe(sub.a, 100, 168);
+  expect(await runWeekly(true)).toBe('second');
+  expect(await runWeekly(false)).toBe('second');
+  vi.setSystemTime(Date.now() + GATEWAY_ROUTE_COOLDOWN_MAX_MS + 1_000);
+  expect(await runWeekly(false)).toBe('first');
 });

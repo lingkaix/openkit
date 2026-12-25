@@ -15,7 +15,7 @@ import { createThread, createTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { gateway, leaf, model, profile, supply } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
-import { GatewayAttemptFailure } from './gateway-execution.js';
+import { GATEWAY_PRECOMMIT_DEADLINE_MS, GatewayAttemptFailure } from './gateway-execution.js';
 import { registerLlmGatewayRoutes } from './gateway-routes.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';
 import { LLMGatewayProviderDispatcher } from './provider-dispatcher.js';
@@ -278,5 +278,58 @@ for (const endpoint of ['chat/completions', 'responses'] as const) {
     expect((decisions[1]!.resourceSummary as { providerId: string | null }).providerId).toBe(
       'warm-second'
     );
+  });
+
+  it(`${endpoint} Policy record is still written with null Provider when planning fails before any route can be used`, async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const userId = allocateEntityId('usr');
+    const fixture = await createWorkspaceFixture([userId]);
+    onTestFinished(fixture.close);
+    const profiles = [profile('stalled-p')];
+    const providerRegistry = new ProviderRegistry(profiles);
+    const config = gateway(model(`no-plan-${endpoint}`, [leaf('stalled-p')], 'order'));
+    const routes = supply(config, profiles);
+    const snapshot = {
+      gatewayConfig: config,
+      providerRegistry,
+      openKitConfig: { schemaVersion: 1 },
+    } as unknown as RuntimeConfigSnapshot;
+
+    const app = new Hono<{ Variables: AuthVariables }>();
+    app.use('*', createAuthMiddleware('local', undefined, { localUserId: userId }));
+    registerLlmGatewayRoutes({
+      app,
+      coreDb: { dataRoot: fixture.dataRoot },
+      isOn: async () => true,
+      runtimeConfig: () => snapshot,
+      resolveGatewayProvider: (id) => {
+        vi.setSystemTime(Date.now() + GATEWAY_PRECOMMIT_DEADLINE_MS + 1_000);
+        return routes.provider(id);
+      },
+      llmGatewayDispatcher: new LLMGatewayProviderDispatcher({}),
+    });
+
+    const response = await app.request(`/v1/${endpoint}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: `no-plan-${endpoint}`,
+        metadata: { openkit: { workspaceId: fixture.workspaceId, requestId: randomUUID() } },
+        ...(endpoint === 'responses'
+          ? { input: 'Hello' }
+          : { messages: [{ role: 'user', content: 'Hello' }] }),
+      }),
+    });
+    expect(response.status).toBe(503);
+
+    const action =
+      endpoint === 'responses' ? 'llm.gateway.responses' : 'llm.gateway.chat_completions';
+    const decisions = (
+      await listServerPermissionDecisionsOffMain(fixture.dataRoot, CORE_CALLER)
+    ).filter((d) => d.action === action);
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]!.result).toBe('allow');
+    expect(decisions[0]!.reasonCode).toBe('gateway_allowed');
+    expect((decisions[0]!.resourceSummary as { providerId: string | null }).providerId).toBeNull();
   });
 }

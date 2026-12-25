@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants as zlibConstants, zstdDecompress } from 'node:zlib';
 import {
   type AgentEnvironmentPackage,
@@ -2518,7 +2518,10 @@ export function registerWorkerInferenceRoutes({
         const result = await dispatchLogicalModel<Response>({
           ledger: durableCall,
           ...(allowedNestedLogicalModels
-            ? { isLogicalModelAllowed: (id) => allowedNestedLogicalModels.has(id) }
+            ? {
+                isLogicalModelAllowed: (id) =>
+                  id === logicalModel.id || allowedNestedLogicalModels.has(id),
+              }
             : {}),
           reasoningEffort: {
             ...(requestedEffort === undefined ? {} : { requested: requestedEffort }),
@@ -3087,13 +3090,38 @@ export async function dispatchLogicalModel<T>(input: {
           turnId: callContext.turnId ?? null,
         }
       : undefined;
-  const bindingFingerprintOf = (provider: ResolvedLLMProviderConfig): string =>
-    JSON.stringify([
+  const bindingFingerprints = new Map<string, string>();
+  const resolveBindingFingerprint = async (
+    provider: ResolvedLLMProviderConfig
+  ): Promise<string> => {
+    let credentialVersion: string | null = null;
+    if (
+      provider.subscriptionProviderId &&
+      provider.accountSlotId &&
+      input.providerSubscriptionAccountManager
+    ) {
+      try {
+        const handle = await input.providerSubscriptionAccountManager.getPairHandle({
+          subscriptionProviderId: provider.subscriptionProviderId,
+          accountSlotId: provider.accountSlotId,
+        });
+        credentialVersion = (await handle.getCredentialVersion()) ?? null;
+      } catch {
+        credentialVersion = null;
+      }
+    }
+    const apiKeyDigest = provider.apiKey
+      ? createHash('sha256').update(provider.apiKey).digest('hex')
+      : null;
+    return JSON.stringify([
       provider.adapterId,
       provider.baseUrl ?? null,
       provider.subscriptionProviderId ?? null,
       provider.accountSlotId ?? null,
+      credentialVersion,
+      apiKeyDigest,
     ]);
+  };
   const writeEntry = (
     entry: import('@openkit/protocol').GatewayRouteLineageEntry,
     entryIndex?: number
@@ -3292,7 +3320,7 @@ export async function dispatchLogicalModel<T>(input: {
               route.providerProfileId,
               route.providerModel
             );
-            return provider ? bindingFingerprintOf(provider) : null;
+            return provider ? resolveBindingFingerprint(provider) : null;
           },
         }
       );
@@ -3335,6 +3363,8 @@ export async function dispatchLogicalModel<T>(input: {
         nowMs,
         providers,
         resolvedByConcrete,
+        bindingFingerprints,
+        resolveBindingFingerprint,
         providerSubscriptionAccountManager: input.providerSubscriptionAccountManager,
       });
     },
@@ -3348,12 +3378,22 @@ export async function dispatchLogicalModel<T>(input: {
           `${selection.route.providerProfileId}\0${selection.route.providerModel}`
         );
       if (!provider) return;
+      const bindingFingerprint =
+        bindingFingerprints.get(pKey) ??
+        JSON.stringify([
+          provider.adapterId,
+          provider.baseUrl ?? null,
+          provider.subscriptionProviderId ?? null,
+          provider.accountSlotId ?? null,
+          null,
+          provider.apiKey ? createHash('sha256').update(provider.apiKey).digest('hex') : null,
+        ]);
       recordGatewayStickySuccess({
         key: stickyContext.key,
         turnId: stickyContext.turnId,
         providerProfileId: selection.route.providerProfileId,
         providerModel: selection.route.providerModel,
-        bindingFingerprint: bindingFingerprintOf(provider),
+        bindingFingerprint,
         succeededAtMs: nowMs,
         cacheSignalTokens: cacheSignalTokensOf(usage),
         cacheWindowMs: promptCacheWindowMs(provider),
@@ -3382,6 +3422,8 @@ export async function dispatchLogicalModel<T>(input: {
           nowMs,
           providers,
           resolvedByConcrete,
+          bindingFingerprints,
+          resolveBindingFingerprint,
           providerSubscriptionAccountManager: input.providerSubscriptionAccountManager,
         });
       }
@@ -3463,6 +3505,7 @@ export async function dispatchLogicalModel<T>(input: {
           ));
         providers.set(pKey, provider);
         resolvedByConcrete.set(`${route.providerProfileId}\0${route.providerModel}`, provider);
+        bindingFingerprints.set(pKey, await resolveBindingFingerprint(provider));
         assertGatewayModelAuthorized(provider, route.providerModel);
         subscriptionModels = await resolveGatewaySubscriptionModels(
           provider,
@@ -3672,6 +3715,8 @@ async function recordFailureCooldown(input: {
   readonly nowMs: number;
   readonly providers: ReadonlyMap<string, ResolvedLLMProviderConfig>;
   readonly resolvedByConcrete: ReadonlyMap<string, ResolvedLLMProviderConfig>;
+  readonly bindingFingerprints: ReadonlyMap<string, string>;
+  readonly resolveBindingFingerprint: (provider: ResolvedLLMProviderConfig) => Promise<string>;
   readonly providerSubscriptionAccountManager?: ProviderSubscriptionAccountManager | undefined;
 }): Promise<void> {
   const { selection, failure, nowMs } = input;
@@ -3682,39 +3727,43 @@ async function recordFailureCooldown(input: {
   ) {
     return;
   }
+  const pKey = gatewayMemberPathKey(selection.path);
+  const provider =
+    input.providers.get(pKey) ??
+    input.resolvedByConcrete.get(
+      `${selection.route.providerProfileId}\0${selection.route.providerModel}`
+    );
   let cooldownUntil = parseGatewayCooldownUntilMs(failure, nowMs);
   if (
     cooldownUntil === undefined &&
     failure.kind === 'quota_exhausted' &&
-    input.providerSubscriptionAccountManager
+    input.providerSubscriptionAccountManager &&
+    provider?.subscriptionProviderId &&
+    provider.accountSlotId
   ) {
-    const pKey = gatewayMemberPathKey(selection.path);
-    const provider =
-      input.providers.get(pKey) ??
-      input.resolvedByConcrete.get(
-        `${selection.route.providerProfileId}\0${selection.route.providerModel}`
+    try {
+      const cachedQuota = await input.providerSubscriptionAccountManager.getCachedQuotaForSmart(
+        {
+          subscriptionProviderId: provider.subscriptionProviderId,
+          accountSlotId: provider.accountSlotId,
+        },
+        nowMs
       );
-    if (provider?.subscriptionProviderId && provider.accountSlotId) {
-      try {
-        const cachedQuota = await input.providerSubscriptionAccountManager.getCachedQuotaForSmart(
-          {
-            subscriptionProviderId: provider.subscriptionProviderId,
-            accountSlotId: provider.accountSlotId,
-          },
-          nowMs
-        );
-        cooldownUntil = quotaCooldownUntilMs(cachedQuota, nowMs);
-      } catch {
-        /* Read-only cache lookup failures never invent cooldowns or mask the Provider failure. */
-      }
+      cooldownUntil = quotaCooldownUntilMs(cachedQuota, nowMs);
+    } catch {
+      /* Read-only cache lookup failures never invent cooldowns or mask the Provider failure. */
     }
   }
   if (cooldownUntil !== undefined) {
+    const bindingFingerprint =
+      input.bindingFingerprints.get(pKey) ??
+      (provider ? await input.resolveBindingFingerprint(provider) : undefined);
     recordGatewayRouteCooldown(
       selection.route.providerProfileId,
       selection.route.providerModel,
       cooldownUntil,
-      nowMs
+      nowMs,
+      bindingFingerprint
     );
   }
 }
@@ -4028,22 +4077,30 @@ export function registerLlmGatewayRoutes({
           request,
         });
         if (durableCall) durableCall.assertAuthority = assertAuthority;
+        let admitted = false;
+        let policyRecorded = false;
+        const recordAllowedPolicy = async (providerId: string | null) => {
+          if (policyRecorded) return;
+          policyRecorded = true;
+          await recordLlmGatewayPolicyDecision({
+            action: 'llm.gateway.chat_completions',
+            ...(durableCall ? { capabilityCallId: durableCall.call.id } : {}),
+            providerId,
+            reasonCode: 'gateway_allowed',
+            result: 'allow',
+            route: '/v1/chat/completions',
+          });
+        };
         try {
           await assertAuthority();
+          admitted = true;
           const recordedEffort = await recordedEffortForCall(durableCall);
           const result = await dispatchLogicalModel<Response>({
             ...(durableCall ? { ledger: durableCall } : {}),
             onPlanSelected: async (selections) => {
               const selectedProviderId =
                 selections.find((selection) => selection.selected)?.route.providerProfileId ?? null;
-              await recordLlmGatewayPolicyDecision({
-                action: 'llm.gateway.chat_completions',
-                ...(durableCall ? { capabilityCallId: durableCall.call.id } : {}),
-                providerId: selectedProviderId,
-                reasonCode: 'gateway_allowed',
-                result: 'allow',
-                route: '/v1/chat/completions',
-              });
+              await recordAllowedPolicy(selectedProviderId);
               await assertAuthority();
             },
             reasoningEffort: {
@@ -4164,6 +4221,13 @@ export function registerLlmGatewayRoutes({
           }
           return result;
         } catch (error) {
+          if (admitted && !policyRecorded) {
+            try {
+              await recordAllowedPolicy(null);
+            } catch {
+              // Preserve the original failure and guarantee durable closeout still runs.
+            }
+          }
           const cancelled = await finishDurableLlmGatewayFailure(
             durableCall,
             error,
@@ -4282,22 +4346,30 @@ export function registerLlmGatewayRoutes({
           request,
         });
         if (durableCall) durableCall.assertAuthority = assertAuthority;
+        let admitted = false;
+        let policyRecorded = false;
+        const recordAllowedPolicy = async (providerId: string | null) => {
+          if (policyRecorded) return;
+          policyRecorded = true;
+          await recordLlmGatewayPolicyDecision({
+            action: 'llm.gateway.responses',
+            ...(durableCall ? { capabilityCallId: durableCall.call.id } : {}),
+            providerId,
+            reasonCode: 'gateway_allowed',
+            result: 'allow',
+            route: '/v1/responses',
+          });
+        };
         try {
           await assertAuthority();
+          admitted = true;
           const recordedEffort = await recordedEffortForCall(durableCall);
           const result = await dispatchLogicalModel<Response>({
             ...(durableCall ? { ledger: durableCall } : {}),
             onPlanSelected: async (selections) => {
               const selectedProviderId =
                 selections.find((selection) => selection.selected)?.route.providerProfileId ?? null;
-              await recordLlmGatewayPolicyDecision({
-                action: 'llm.gateway.responses',
-                ...(durableCall ? { capabilityCallId: durableCall.call.id } : {}),
-                providerId: selectedProviderId,
-                reasonCode: 'gateway_allowed',
-                result: 'allow',
-                route: '/v1/responses',
-              });
+              await recordAllowedPolicy(selectedProviderId);
               await assertAuthority();
             },
             reasoningEffort: {
@@ -4418,6 +4490,13 @@ export function registerLlmGatewayRoutes({
           }
           return result;
         } catch (error) {
+          if (admitted && !policyRecorded) {
+            try {
+              await recordAllowedPolicy(null);
+            } catch {
+              // Preserve the original failure and guarantee durable closeout still runs.
+            }
+          }
           const cancelled = await finishDurableLlmGatewayFailure(
             durableCall,
             error,

@@ -1,6 +1,6 @@
 // Gateway route layers §§1, 4. The marked chat format is independent of transcription.
 import { expect, it } from 'vitest';
-import { GatewayConfigSchema } from './gateway.js';
+import { GATEWAY_MAX_NESTED_PLAN_ENTRIES, GatewayConfigSchema } from './gateway.js';
 import {
   AuthoredConfigRequiredFeaturesSchema,
   listRequiredFeatureDefinitions,
@@ -108,4 +108,86 @@ it.each([
     refused: true,
   });
   expect(valid.data?.logicalModels[0]).toMatchObject(parent);
+});
+
+it('accepts a nested plan of 256 entries, refuses 257 naming the model and limit, and leaves flat direct models unbounded', () => {
+  expect(GATEWAY_MAX_NESTED_PLAN_ENTRIES).toBe(256);
+  const flat = (id: string, count: number) =>
+    model(
+      id,
+      Array.from({ length: count }, (_, i) => ({
+        id: `r${i}`,
+        providerProfileId: 'profile',
+        providerModel: `m${i}`,
+      }))
+    );
+
+  // Direct-only model with 257 concrete routes stays valid (migrated flat files stay valid).
+  const flat257 = GatewayConfigSchema.safeParse(document(flat('flat-257', 257)));
+  expect(flat257.success).toBe(true);
+
+  // Nested model referencing 128-leaf pool twice = exactly 256 expanded entries (repeated counted).
+  const pool128 = flat('pool-128', 128);
+  const ok256 = model('nested-256', [
+    { id: 'first', logicalModelId: 'pool-128' },
+    { id: 'second', logicalModelId: 'pool-128' },
+  ]);
+  expect(GatewayConfigSchema.safeParse(document(ok256, pool128)).success).toBe(true);
+
+  // Non-default nested model expanding to 257 entries is refused naming the model and 256.
+  const bad257 = model('nested-257', [
+    { id: 'first', logicalModelId: 'pool-128' },
+    { id: 'second', logicalModelId: 'pool-128' },
+    { id: 'extra', providerProfileId: 'profile', providerModel: 'extra' },
+  ]);
+  const refused = GatewayConfigSchema.safeParse(document(ok256, bad257, pool128));
+  expect(refused.success).toBe(false);
+  expect(
+    refused.error?.issues.some(
+      (issue) => issue.message.includes('nested-257') && issue.message.includes('256')
+    )
+  ).toBe(true);
+});
+
+it('refuses a 40-level doubling nested graph quickly without expanding it and keeps cycle messages distinct', () => {
+  const doubling = Array.from({ length: 40 }, (_, i) =>
+    model(
+      `m${i}`,
+      i === 39
+        ? [{ id: 'leaf', providerProfileId: 'profile', providerModel: 'native' }]
+        : [
+            { id: 'a', logicalModelId: `m${i + 1}` },
+            { id: 'b', logicalModelId: `m${i + 1}` },
+          ]
+    )
+  );
+  const startedAt = performance.now();
+  const parsed = GatewayConfigSchema.safeParse({
+    schemaVersion: 1,
+    enabled: true,
+    requiredFeatures: [feature],
+    defaultLogicalModelId: 'm0',
+    logicalModels: doubling,
+  });
+  const elapsedMs = performance.now() - startedAt;
+  expect(parsed.success).toBe(false);
+  expect(elapsedMs).toBeLessThan(200);
+  expect(
+    parsed.error?.issues.some(
+      (issue) => issue.message.includes('m0') && issue.message.includes('256')
+    )
+  ).toBe(true);
+
+  // Cycles retain only their cycle refusal message and do not add a nested-plan limit issue.
+  const cycle = GatewayConfigSchema.safeParse(
+    document(
+      model('cyc-a', [{ id: 'to-b', logicalModelId: 'cyc-b' }]),
+      model('cyc-b', [{ id: 'to-a', logicalModelId: 'cyc-a' }])
+    )
+  );
+  expect(cycle.success).toBe(false);
+  expect(
+    cycle.error?.issues.some((i) => i.message.includes('Cyclic logical model reference'))
+  ).toBe(true);
+  expect(cycle.error?.issues.some((i) => i.message.includes('256'))).toBe(false);
 });

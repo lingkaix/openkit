@@ -593,3 +593,230 @@ it('Worker Turn uses a recovered nested model allowed by the Agent and never rea
   expect(res.status).toBe(200);
   expect(contacted).toEqual(['recovered-p']);
 });
+
+it('Worker Turn keeps using its started root model when removed from live Agent allowlist while live list still governs nested names', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+  const workspaceId = fixture.workspaceId;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const actor = { kind: 'user' as const, id: userId };
+  const nowIso = new Date().toISOString();
+  const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+    id: allocateEntityId('th'),
+    owner,
+    name: 'Worker Root Exempt',
+    preview: 'Worker Root Exempt',
+    status: 'active',
+    entryPath: 'conversation',
+    visibility: 'workspace',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  const turn = await createTurn(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+    turn: {
+      id: allocateEntityId('tu'),
+      owner,
+      threadId: thread.id,
+      triggerActor: actor,
+      error: null,
+      configVersion: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: 'Run',
+    start: true,
+    captureCoverage: { scope: 'server', value: 'off' },
+  });
+
+  const forbidden = model('nested-forbidden', [leaf('forbidden-p')]);
+  const allowed = model('nested-allowed', [leaf('allowed-p')]);
+  const root = model(
+    'worker-root',
+    [link('nested-forbidden'), link('nested-allowed'), leaf('primary-p')],
+    'order'
+  );
+  const other = model('other-model', [leaf('other-p')]);
+  const config = gateway(root, forbidden, allowed, other);
+  const allProfiles = [
+    profile('forbidden-p'),
+    profile('allowed-p'),
+    profile('primary-p'),
+    profile('other-p'),
+  ];
+  const allRegistry = new ProviderRegistry(allProfiles);
+  const allSupply = supply(config, allProfiles);
+
+  const startManifest = agentManifest({
+    models: {
+      preferredLogicalModelId: 'worker-root',
+      allowedLogicalModelIds: ['worker-root', 'nested-allowed'],
+    },
+  });
+  const setupResult = resolveAgentSetup(startManifest, {
+    gatewayConfig: config,
+    providerRegistry: allRegistry,
+  });
+  expect(setupResult.diagnostics).toEqual([]);
+  expect(setupResult.setup).not.toBeNull();
+
+  const launchId = allocateEntityId('launch');
+  const snapshotId = `snap_${randomUUID()}`;
+  const aep = buildWorkerEnvironmentPackage({
+    snapshotId,
+    launchId,
+    requestId: randomUUID(),
+    turn: { ...turn, items: [] },
+    inputText: 'Keep started root model',
+    setup: setupResult.setup!,
+    supply: {
+      environment: {
+        imageDigest: `sha256:${'a'.repeat(64)}`,
+        defaultsDigest: `sha256:${'b'.repeat(64)}`,
+        values: {},
+      },
+      skills: { skills: [], files: [] },
+      teamServers: [],
+      secrets: {
+        credentials: { declarations: [] },
+        vault: { grants: [], references: [] },
+      },
+      secretFiles: [],
+      policy: {
+        rules: {
+          filesystem: { default: 'deny', enforcement: 'openshell', rules: [] },
+          network: { default: 'deny', enforcement: 'openshell', rules: [] },
+        },
+        intent: {
+          additionalFilesystemGrants: [],
+          additionalNetworkEndpoints: [],
+        },
+      },
+      observability: {
+        captureCoverage: { scope: 'server', value: 'off' },
+        audit: { required: true, formats: { preferred: 'ocsf-json' } },
+        evidence: { collectBackendLogs: true, collectSessionFiles: true },
+      },
+    },
+    imageDigest: `sha256:${'a'.repeat(64)}`,
+    workSlotRef: 'slot-1',
+    source: null,
+    context: {
+      id: `context_${turn.id}`,
+      kind: 'generated',
+      access: 'read-only',
+      source: { kind: 'generated', pathRef: 'context/test' },
+      target: '/workspace/context',
+      materialization: {
+        strategy: 'filesystem',
+        slotId: 'context',
+        contentDigest: `sha256:${'c'.repeat(64)}`,
+      },
+    },
+    now: nowIso,
+  });
+
+  // Mid-Turn, an administrator removes worker-root from the live Agent allowlist.
+  let liveAllowedIds: string[] = ['nested-allowed'];
+  const liveSnapshot = () =>
+    ({
+      gatewayConfig: config,
+      providerRegistry: allRegistry,
+      openKitConfig: { schemaVersion: 1 },
+      agentManifests: [
+        agentManifest({
+          models: {
+            preferredLogicalModelId: 'other-model',
+            allowedLogicalModelIds: liveAllowedIds,
+          },
+        }),
+      ],
+      workspaceConfigs: [
+        {
+          workspaceId,
+          path: 'workspace.jsonc',
+          config: {
+            schemaVersion: 1,
+            workspace: { id: workspaceId, displayName: 'Test', agents: [] },
+          },
+        },
+      ],
+    }) as unknown as RuntimeConfigSnapshot;
+
+  const controlGateway = new WorkerControlGateway({
+    resolveTokenBinding: async () => ({ status: 'accepted' }),
+  });
+  const { workerInferenceToken } = controlGateway.registerSession(aep, {
+    sandboxBindingRef: 'sbx-root-exempt',
+  });
+  const dispatcher = new LLMGatewayProviderDispatcher({});
+  const contacted: string[] = [];
+  vi.spyOn(dispatcher, 'createResponses').mockImplementation(async (provider, request, context) => {
+    contacted.push(provider.id);
+    const done = context?.transport?.rawOutput?.sourceStarted?.();
+    context?.transport?.rawOutput?.sourceEvent?.();
+    done?.();
+    return {
+      id: `resp-${provider.id}`,
+      object: 'response',
+      model: request.model,
+      status: 'completed',
+      output: [
+        {
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          content: [{ type: 'output_text', text: 'Done' }],
+        },
+      ],
+      usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+    };
+  });
+
+  const app = new Hono<{ Variables: AuthVariables }>();
+  registerWorkerInferenceRoutes({
+    app,
+    coreDb: { dataRoot: fixture.dataRoot },
+    isOn: async () => true,
+    llmGatewayDispatcher: dispatcher,
+    workerControlGateway: controlGateway,
+    runtimeConfig: liveSnapshot,
+    resolveGatewayProvider: allSupply.provider,
+    readWorkerAdmission: async () => ({
+      workspaceId,
+      threadId: thread.id,
+      turnId: turn.id,
+      triggerActor: actor,
+      serverAdminTokenId: null,
+      credentialRef: null,
+    }),
+    onRawOutputStop: async () => {},
+  });
+
+  // Root model worker-root still works for this Turn via nested-allowed (never nested-forbidden).
+  const firstRes = await app.request('/api/worker-inference/v1/responses', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${workerInferenceToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ model: 'worker-root', input: 'Hello' }),
+  });
+  expect(firstRes.status).toBe(200);
+  expect(contacted).toEqual(['allowed-p']);
+
+  // Removing nested-allowed too still allows worker-root's own direct route while blocking both nested names.
+  liveAllowedIds = ['other-model'];
+  const secondRes = await app.request('/api/worker-inference/v1/responses', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${workerInferenceToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ model: 'worker-root', input: 'Hello again' }),
+  });
+  expect(secondRes.status).toBe(200);
+  expect(contacted).toEqual(['allowed-p', 'primary-p']);
+});

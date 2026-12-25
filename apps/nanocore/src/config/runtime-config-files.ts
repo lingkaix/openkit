@@ -1162,7 +1162,7 @@ export class RuntimeConfigFileService {
           fileId: spec.relativePath,
           severity: 'error',
           code: 'invalid_gateway_config',
-          message: `Pre-${GATEWAY_ROUTING_FEATURE} gateway.jsonc cannot be validated or reloaded directly; restart NanoCore to migrate it automatically.`,
+          message: `Pre-${GATEWAY_ROUTING_FEATURE} gateway.jsonc draft cannot be validated or reloaded directly; add "${GATEWAY_ROUTING_FEATURE}" to requiredFeatures and replace chat routing.autoFailover with routing.strategy ("order" or "manual"), or keep the existing file on disk and restart NanoCore to migrate it automatically.`,
           source: spec.relativePath,
           jsonPath: '$',
           range: null,

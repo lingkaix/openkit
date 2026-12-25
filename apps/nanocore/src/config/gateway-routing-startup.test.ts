@@ -279,7 +279,7 @@ it('fails clearly with the file name and exact manual edits when legacy gateway.
   chmodSync(join(f.root, 'config'), 0o555);
   try {
     await expect(prepare(f.root, 'readonly')).rejects.toThrow(
-      /gateway\.jsonc[\s\S]*gateway\.routing\.v1[\s\S]*strategy[\s\S]*manual/
+      /config\/gateway\.jsonc[\s\S]*not changed[\s\S]*gateway\.routing\.v1[\s\S]*strategy[\s\S]*manual/i
     );
     expect(f.read()).toBe(original);
   } finally {
@@ -310,4 +310,88 @@ it('migrates a restored backup containing a legacy gateway.jsonc on the next sta
   } finally {
     lock?.release();
   }
+});
+
+it('migrates legacy gateway.jsonc with comments before commas and commas inside comments while keeping all comments', async () => {
+  const samples = [
+    ['{"autoFailover": true /* why */ , "note": "n"}', 'order', ['/* why */']],
+    ['{"autoFailover": true // why\n , "note": "n"}', 'order', ['// why']],
+    ['{"autoFailover": true /* why */,}', 'order', ['/* why */']],
+    ['{"note": "n", // a, b\n"autoFailover": true}', 'order', ['// a, b']],
+    ['{"note": "n" /* a, b */ ,"autoFailover": true}', 'order', ['/* a, b */']],
+    ['{"autoFailover": true // why\n ,"pick": "ready"}', 'order', ['// why']],
+    ['{"pick": "ready" /* p */ ,"autoFailover": false}', 'manual', ['/* p */']],
+  ] as const;
+
+  for (const [routingText, expectedStrategy, expectedComments] of samples) {
+    const source = `{\n  "schemaVersion": 1,\n  "defaultLogicalModelId": "writing",\n  "logicalModels": [{\n    "id": "writing",\n    "displayName": "Writing",\n    "contextManagement": [{"type": "compaction", "compactThreshold": 48000}],\n    "routing": ${routingText},\n    "routes": [{"id": "ready", "providerProfileId": "ready", "providerModel": "native-ready"}]\n  }]\n}\n`;
+    const f = rootWith(source);
+    const first = await prepare(f.root, 'comment-sample');
+    let migrated: string;
+    try {
+      migrated = f.read();
+      for (const token of expectedComments) expect(migrated).toContain(token);
+      const snapshot = runtime.loadRuntimeConfig(f.root);
+      expect(snapshot.gatewayConfig.requiredFeatures).toContain(feature);
+      expect(snapshot.gatewayConfig.logicalModels[0]?.routing).toEqual({
+        strategy: expectedStrategy,
+      });
+    } finally {
+      first.lock?.release();
+    }
+    const second = await prepare(f.root, 'comment-sample-again');
+    try {
+      expect(f.read()).toBe(migrated);
+    } finally {
+      second.lock?.release();
+    }
+  }
+});
+
+it('migrates an old flat gateway.jsonc with 257 direct routes and starts cleanly', async () => {
+  const flatRoutes = Array.from({ length: 257 }, (_, i) => ({
+    id: `r${i}`,
+    providerProfileId: 'ready',
+    providerModel: `m${i}`,
+  }));
+  const source = JSON.stringify({
+    schemaVersion: 1,
+    defaultLogicalModelId: 'flat-legacy',
+    logicalModels: [
+      {
+        id: 'flat-legacy',
+        displayName: 'Flat Legacy',
+        contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+        routing: { autoFailover: true },
+        routes: flatRoutes,
+      },
+    ],
+  });
+  const f = rootWith(source);
+  const { lock } = await prepare(f.root, 'flat-257');
+  try {
+    const snapshot = runtime.loadRuntimeConfig(f.root);
+    expect(snapshot.gatewayConfig.requiredFeatures).toContain(feature);
+    expect(snapshot.gatewayConfig.logicalModels[0]?.routes).toHaveLength(257);
+  } finally {
+    lock?.release();
+  }
+});
+
+it('tells a pasted legacy draft what gateway.routing.v1 fields it needs', () => {
+  const f = rootWith();
+  const manager = runtime.createRuntimeConfigManager({ dataRoot: f.root });
+  const files = new RuntimeConfigFileService({
+    dataRoot: f.root,
+    userId: allocateEntityId('usr'),
+    workspaceIds: [],
+    runtimeConfigManager: manager,
+    readRuntimeConfigStatus: () => manager.status(),
+  });
+  const draft = files.validate({
+    files: [{ id: 'gateway.jsonc', content: legacy(false) }],
+    mode: 'safe',
+  });
+  expect(draft.valid).toBe(false);
+  expect(draft.diagnostics[0]?.message).toMatch(/gateway\.routing\.v1[\s\S]*routing\.strategy/i);
 });

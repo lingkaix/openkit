@@ -5,6 +5,12 @@ import { authoredConfigRequiredFeaturesSchema } from './schema-evolution.js';
 /** Required feature id that gates layered Gateway chat routing and per-layer strategies. */
 export const GATEWAY_ROUTING_FEATURE = 'gateway.routing.v1' as const;
 
+/**
+ * Maximum expanded concrete entries permitted for one Logical Model that references at least one
+ * other Logical Model. Direct-only Logical Models stay unbounded so migrated flat files remain valid.
+ */
+export const GATEWAY_MAX_NESTED_PLAN_ENTRIES = 256;
+
 /** Closed set of supported Gateway chat routing strategies. */
 export const GATEWAY_ROUTING_STRATEGIES = ['order', 'manual', 'rotate', 'smart'] as const;
 
@@ -317,6 +323,50 @@ function addLogicalRouteGraphIssues(
 
   for (const model of logicalModels) {
     if ((state.get(model.id) ?? 0) === 0) visit(model.id);
+  }
+
+  // Count expanded plan entries via memoized DP without expanding the tree, stopping above the limit.
+  const limit = GATEWAY_MAX_NESTED_PLAN_ENTRIES;
+  const overLimit = limit + 1;
+  const expandedCounts = new Map<string, number>();
+
+  const countPlanEntries = (id: string, active: Set<string>): number | null => {
+    const cached = expandedCounts.get(id);
+    if (cached !== undefined) return cached;
+    if (active.has(id)) return null; // Cycle already reported above; keep cycle message distinct.
+    const entry = byId.get(id);
+    if (!entry) return 0;
+    active.add(id);
+    let total = 0;
+    for (const member of entry.model.routes) {
+      if (isGatewayLogicalRouteMember(member)) {
+        if (!byId.has(member.logicalModelId)) continue;
+        const childCount = countPlanEntries(member.logicalModelId, active);
+        if (childCount === null) {
+          active.delete(id);
+          return null;
+        }
+        total = Math.min(overLimit, total + childCount);
+      } else {
+        total = Math.min(overLimit, total + 1);
+      }
+      if (total >= overLimit) break;
+    }
+    active.delete(id);
+    expandedCounts.set(id, total);
+    return total;
+  };
+
+  for (const [modelIndex, model] of logicalModels.entries()) {
+    if (!model.routes.some(isGatewayLogicalRouteMember)) continue;
+    const count = countPlanEntries(model.id, new Set<string>());
+    if (count !== null && count > limit) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `Logical model "${model.id}" expands to more than ${limit} route entries across nested logical models.`,
+        path: ['logicalModels', modelIndex, 'routes'],
+      });
+    }
   }
 }
 
