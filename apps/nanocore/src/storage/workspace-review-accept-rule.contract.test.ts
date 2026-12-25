@@ -313,6 +313,40 @@ function seedAttemptAndMember(
   }
 }
 
+/**
+ * The Worker told Core that it is done. While its files are owed, Core then keeps its Sandbox open until the
+ * Host can give them. Core closes any other open Sandbox that no running job owns, also at its start.
+ */
+function seedWorkerIsDone(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly launchId: string;
+    readonly packageSnapshotId: string;
+  }
+): void {
+  const db = new Database(serverStoragePath(dataRoot, 'nanohost'));
+  try {
+    db.prepare(
+      `INSERT INTO worker_control_records (
+         workspace_id, thread_id, turn_id, launch_id, package_snapshot_id,
+         operation, record_key, record_json, accepted_at, schema_version
+       ) VALUES (?, ?, ?, ?, ?, 'final_status', 'final_status', '{"status":"completed"}', ?, 1)`
+    ).run(
+      input.workspaceId,
+      input.threadId,
+      input.turnId,
+      input.launchId,
+      input.packageSnapshotId,
+      NOW
+    );
+  } finally {
+    db.close();
+  }
+}
+
 function seedHeldCaptureAnswer(
   dataRoot: string,
   input: {
@@ -593,12 +627,6 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
       state: 'attached',
       sandboxBindingRef,
     });
-    seedSandbox(core.dataRoot, {
-      sandboxRuntimeId,
-      sandboxBindingRef,
-      targetId,
-      lifecycleState: 'open',
-    });
     seedAttemptAndMember(core.dataRoot, {
       workspaceId,
       userId: owner.userId,
@@ -613,6 +641,36 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
       sandboxRuntimeId,
       sandboxBindingRef,
       includeParticipant: true,
+    });
+    // A private member of the same open Sandbox owes its files on P -> blocks accept!
+    seedAttemptAndMember(core.dataRoot, {
+      workspaceId,
+      userId: owner.userId,
+      threadId: priv.threadId,
+      turnId: privTurn,
+      attemptId: 'att_open_priv',
+      launchId: privLaunch,
+      packageSnapshotId: 'pkg_open_priv',
+      storageRef,
+      workSlot,
+      targetId,
+      sandboxRuntimeId,
+      sandboxBindingRef,
+      includeParticipant: true,
+    });
+    seedWorkerIsDone(core.dataRoot, {
+      workspaceId,
+      threadId: priv.threadId,
+      turnId: privTurn,
+      launchId: privLaunch,
+      packageSnapshotId: 'pkg_open_priv',
+    });
+    // The Sandbox comes last, so Core never sees it without the member that keeps it open.
+    seedSandbox(core.dataRoot, {
+      sandboxRuntimeId,
+      sandboxBindingRef,
+      targetId,
+      lifecycleState: 'open',
     });
 
     const { reviewId } = await publishReviewForTurn(
@@ -633,24 +691,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
       owner.session
     );
 
-    // Add a private uncollected member in the STILL-OPEN Sandbox on P -> blocks accept!
     // Member cannot read private Thread -> gets general actionable copy without privTurn; owner sees privTurn.
-    seedAttemptAndMember(core.dataRoot, {
-      workspaceId,
-      userId: owner.userId,
-      threadId: priv.threadId,
-      turnId: privTurn,
-      attemptId: 'att_open_priv',
-      launchId: privLaunch,
-      packageSnapshotId: 'pkg_open_priv',
-      storageRef,
-      workSlot,
-      targetId,
-      sandboxRuntimeId,
-      sandboxBindingRef,
-      includeParticipant: true,
-    });
-
     const memberBlocked = await decideAccept(core, workspaceId, reviewId, member.session);
     expect(memberBlocked.status).toBe(409);
     expect(memberBlocked.body.code).toBe('slot_collection_active');
@@ -729,7 +770,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
       disposition: 'not_accepted',
     });
 
-    // Sandbox is STILL open and attached to P, Turn 1 has its record, private member has its record,
+    // The Sandbox did not end and is still attached to P, Turn 1 has its record, private member has its record,
     // Turn 2 was not_accepted -> Standard 1: accept MUST succeed (200)!
     const accepted = ok(await decideAccept(core, workspaceId, reviewId, owner.session));
     expect(accepted.review.status).toBe('accepted');
