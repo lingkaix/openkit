@@ -729,8 +729,9 @@ fn hex_digest(bytes: &[u8]) -> String {
 }
 
 /// Exact canonical effective-state set owned by Live Operator Inspection.
-const UNIT_PROPERTIES: [&str; 40] = [
+const UNIT_PROPERTIES: [&str; 42] = [
     "Type",
+    "NotifyAccess",
     "ExecStart",
     "ExecStop",
     "ExecStopPost",
@@ -748,6 +749,7 @@ const UNIT_PROPERTIES: [&str; 40] = [
     "ReadWritePaths",
     "BindPaths",
     "BindReadOnlyPaths",
+    "TemporaryFileSystem",
     "RootDirectory",
     "RootImage",
     "WorkingDirectory",

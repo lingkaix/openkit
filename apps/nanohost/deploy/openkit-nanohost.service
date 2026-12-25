@@ -4,9 +4,11 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+NotifyAccess=main
 EnvironmentFile=/etc/openkit/nanohost.env
 PrivateMounts=yes
-InaccessiblePaths=/run/docker.sock
+TemporaryFileSystem=/run:mode=0755
+BindReadOnlyPaths=-/run/systemd -/run/dbus
 ExecStart=/usr/lib/openkit/nanohost
 # Let systemd stop the service cgroup first so an intentional stop is not a MainPID SIGKILL failure.
 # Then kill the complete slice without a slice stop job, which would cancel Restart=.

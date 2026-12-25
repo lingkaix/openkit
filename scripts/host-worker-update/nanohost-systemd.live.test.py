@@ -24,6 +24,7 @@ GUARD = Path(str(UNIT_PATH) + ".d/zz-openkit-replacement-" + IDENTIFIER + ".conf
 ATTEMPT = GUARD.parent / (".openkit-replacement-" + IDENTIFIER + ".attempted")
 PERMIT = Path("/run/openkit-replacement-" + IDENTIFIER + "/permit")
 GUARD_BYTES = ("[Unit]\nConditionPathExists=" + str(PERMIT) + "\n[Service]\nRestart=no\n"
+               "BindPaths=-" + str(PERMIT.parent) + "\n"
                "ExecStartPre=/usr/bin/rm -- " + str(PERMIT) + "\n").encode()
 DESTINATIONS = {"nanohost": Path("/usr/lib/openkit/nanohost"),
                 "gateway": Path("/usr/lib/openkit/openshell-gateway"), "unit": UNIT_PATH}
@@ -424,8 +425,8 @@ sys.exit(int(mode))
 
     def start(self):
         """Start PID1 with a fresh tmpfs /run and the exact owned cgroup namespace root."""
-        # The canonical InaccessiblePaths rule needs a private socket inode to mask.
-        bootstrap = ("import os,socket;s=socket.socket(socket.AF_UNIX);s.bind('/run/docker.sock');s.close();"
+        # Do not bind a fake /run/docker.sock: the unit must start cleanly when host Docker is absent.
+        bootstrap = ("import os;"
                      "f=open('/sys/fs/cgroup/cgroup.procs','w');f.write('0');f.close();"
                      "os.execv('/usr/bin/unshare',['unshare','--cgroup','/usr/lib/systemd/systemd','--system',"
                      "'--unit=openkit-fixture.target','--log-target=console','--log-level=warning'])")

@@ -32,6 +32,7 @@ GUARD = GUARD_DIRECTORY + "/zz-openkit-replacement-" + REPLACEMENT_ID + ".conf"
 PERMIT = "/run/openkit-replacement-" + REPLACEMENT_ID + "/permit"
 GUARD_BYTES = (
     "[Unit]\nConditionPathExists=" + PERMIT + "\n[Service]\nRestart=no\n"
+    "BindPaths=-" + str(Path(PERMIT).parent) + "\n"
     "ExecStartPre=/usr/bin/rm -- " + PERMIT + "\n"
 ).encode()
 DOMAIN = "/sys/fs/cgroup/openkit.slice/openkit-nanohost.slice"
