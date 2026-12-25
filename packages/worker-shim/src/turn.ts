@@ -110,6 +110,10 @@ export interface ResidentTurnOptions {
   readonly onStartupFailure?: ((failure: WorkerStartupFailure) => void) | undefined;
   /** Called after the native Turn settled, the loopback drained, and output was published. */
   readonly onTurnBarrier?: (() => void) | undefined;
+  /** Runs bounded disposable input cleanup before terminal status publication when native stop is proved. */
+  readonly beforeFinalStatus?: (() => Promise<void>) | undefined;
+  /** Marks the exact transition into final-status publication after local input cleanup has settled. */
+  readonly onFinalStatusStarting?: (() => void) | undefined;
   /** Checks the exact materialized input and current Shim admission at the adapter boundary. */
   readonly beforeNativeInput?: ((input: string) => void) | undefined;
   /** Receives the verified first native reply from the original adapter call. */
@@ -483,7 +487,12 @@ async function runResidentTurnImplementation(
           status: 'interrupted',
           stopReason: 'aborted',
         },
-        timeline
+        timeline,
+        undefined,
+        undefined,
+        undefined,
+        options.beforeFinalStatus,
+        options.onFinalStatusStarting
       );
       await terminalPublication;
       return { status: 'interrupted' };
@@ -737,7 +746,9 @@ async function runResidentTurnImplementation(
       timeline,
       controlAbortController.signal,
       stopHeartbeats,
-      interrupted ? cancelledLiveOutput : undefined
+      interrupted ? cancelledLiveOutput : undefined,
+      options.beforeFinalStatus,
+      options.onFinalStatusStarting
     );
     // Publication joins heartbeat failure itself; an orderly schedule stop is not a race loser.
     await terminalPublication;
@@ -762,7 +773,9 @@ async function runResidentTurnImplementation(
         timeline,
         controlAbortController.signal,
         stopHeartbeats,
-        cancelledLiveOutput
+        cancelledLiveOutput,
+        options.beforeFinalStatus,
+        options.onFinalStatusStarting
       );
       await terminalPublication;
       return { status: 'interrupted' };
@@ -776,6 +789,8 @@ async function runResidentTurnImplementation(
       const heartbeatDetail = isClosingControlRefusal(failure)
         ? controlSession?.[workerHeartbeatFailureDetail]()
         : null;
+      const canCleanBeforeFinal =
+        settlementStopProved && !(error instanceof NativeSettlementUnknownError);
       terminalPublication = writeAndReportTerminalOutcome(
         writer,
         workerControlReady && !controlAbortController.signal.aborted ? controlSession : null,
@@ -792,7 +807,10 @@ async function runResidentTurnImplementation(
         },
         timeline,
         controlAbortController.signal,
-        stopHeartbeats
+        stopHeartbeats,
+        undefined,
+        canCleanBeforeFinal ? options.beforeFinalStatus : undefined,
+        canCleanBeforeFinal ? options.onFinalStatusStarting : undefined
       );
       // Failure to publish cannot replace the deciding native, Integration, or control failure.
       await terminalPublication.catch(() => undefined);
@@ -1054,7 +1072,9 @@ async function writeAndReportTerminalOutcome(
   timeline: TurnTimeline,
   signal?: AbortSignal,
   stopHeartbeats?: () => Promise<void>,
-  cancellationReason?: Error
+  cancellationReason?: Error,
+  beforeFinalStatus?: () => Promise<void>,
+  onFinalStatusStarting?: () => void
 ): Promise<void> {
   const cancellationFinal =
     cancellationReason !== undefined &&
@@ -1106,6 +1126,8 @@ async function writeAndReportTerminalOutcome(
   signal?.throwIfAborted();
   const terminalData = WorkerCanonicalTerminalEventDataSchema.parse(record.event.data);
 
+  await beforeFinalStatus?.();
+  onFinalStatusStarting?.();
   await client.recordFinalStatus({ ...terminalData, sequence: record.sequence }, signal);
 }
 
