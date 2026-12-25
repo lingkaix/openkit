@@ -322,7 +322,7 @@ After a bounded step, Core should read the resulting items, artifacts, evidence,
 
 The work owner MUST commit the exact input before it acknowledges acceptance. The Workspace owns the input of its Threads, and the Server work service owns the input of Server work. Input stays with its owner while it waits. Core MUST hold the dispatch when the owner cannot supply exactly the accepted content.
 
-An occurrence of a schedule, its request and its exact input MUST be stored together, and one occurrence MUST start at most one Turn. Before it submits a request again, recovery MUST look for the original request. A refusal is recorded with its reason, and an uncertain result stays open until it is known. A dispatch requires proof that the owner published the work. The final content of a Turn is published once. A containment or the withdrawal of a secret takes effect at once, also when its evidence can be stored only later.
+An occurrence of a schedule, its request and its exact input MUST be stored together, and one occurrence MUST start at most one Turn. Before it submits a request again, recovery MUST look for the original request. A refusal is recorded with its reason, and an uncertain result stays open until it is known. A dispatch requires proof that the owner published the work. The final content of a Turn is published once. The decision to contain or to withdraw a secret is stored even when its evidence can be stored only later.
 
 Keep the original bytes through proved consumption or governed resolution, then apply ordinary retention. The [kernel obligation](runtime-model.md#scheduling-model) tracks the exact delivery and its proof. Public steer success continues to mean native acceptance for the addressed Turn. Proving consumption requires receiver read-back. An unsupported steer refuses before contact. Worker Pending Request delivery requires read-back.
 
@@ -464,7 +464,7 @@ An improvement proposal MUST cite the exact inputs that support it through their
 - Parallel worker activity MUST appear as linked execution narratives rather than several agents writing inside one Thread.
 - Product surfaces MUST express conversation continuity as continuing a Thread or creating a new Thread and MUST NOT expose Sandbox participant as a user-selectable conversation concept.
 - Conversation target and logical-model controls MUST remain independent product selections and MUST NOT expose or derive Provider routes, account slots, Sandbox participants, Harnesses, Sandboxes, RuntimeTargets, or native processes.
-- A product action that starts a new Worker MUST create a Task execution Thread and MUST NOT create a parallel task lifecycle.
+- A product action that delegates new work to a Worker MUST create a Task execution Thread and MUST NOT create a parallel task lifecycle.
 - Once a workflow accepts an immutable execution request, that accepted record MUST own every task-specific worker-request fact. A coordinator, channel, caller payload, default, or mutable projection MUST NOT replace or reconstruct those accepted facts.
 - Human attention MUST use the four human-attention kinds without turning Action Center into a new authority.
 - Grounded collaboration MUST preserve exact subject and version context through owning records without creating a hidden feedback log.

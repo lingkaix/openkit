@@ -91,7 +91,7 @@ An audit actor uses the `ActorRef` semantics from `docs/core/identity.md`. Displ
 
 `docs/core/storage.md` owns persistence and source-of-truth placement. Audit owns the semantic projection, query, filtering, and retention requirements independently of the storage mechanism.
 
-The start of the Server, its readiness and the administration of the Vault are recorded in the Audit of the kernel, which survives the loss of the other stores. A pairing or its revocation commits together with the record that Audit later receives. Audit receives that record once: a repeat with the same content returns the first result, and different content under the same identity is refused. A delay of this delivery is visible, and it never decides whether the pairing is current.
+The start of the Server, its readiness and the administration of the Vault are recorded in the Audit of the kernel, which survives the loss of the other stores. A pairing of a channel account, or its end, commits together with its Audit record.
 
 For a [governed repair call](mediation.md#governed-repair-calls), record admission through the existing `permission.decision` event and link its PermissionDecision. The kernel `reserve` step records the committed repair-call reservation under the original repair entry. Keep a Policy allow, a refusal for insufficient allowance, and a Provider call distinct.
 

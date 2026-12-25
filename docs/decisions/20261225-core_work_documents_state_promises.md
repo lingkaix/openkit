@@ -44,7 +44,7 @@ The open question about busy loops leaves the Core text. It goes to the engineer
 - `docs/core/core-concepts.md`: "Turn", "Cardinalities", the relationships to other aspects and the list of related documents.
 - `docs/core/work-model.md`: the opening, "Default Workflow Setup", "Active Work Semantics", "Judgement And Candidate Set", the invariants about a personal Workspace and about a new Worker, and the relationships to other aspects.
 - `docs/core/knowledge.md`: "Knowledge Base Files" and the invariant about one notebook page contract.
-- `docs/core/protocol.md`: A-PRT-67.
+- `docs/core/protocol.md`: A-PRT-67 loses the sentence about the present code.
 - `docs/core/contract-evolution.md`: A-EVO-1 and A-EVO-7.
 
 ## Reasoning

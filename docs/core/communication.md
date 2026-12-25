@@ -96,7 +96,7 @@ Thread selection brings the user or channel into a durable work container. It do
 
 Discord is the first external team channel. Channel accounts bind to current Core actors; channel membership alone grants no Workspace access or authority. Inbound deduplication and exact command/request identity preserve the existing Core replay boundary. Outbound delivery is a projection of Core outcomes, never a second workflow or proof that a recipient read or accepted a result.
 
-The [communication owner](storage.md#server-storage-owners) is authoritative for bindings, challenges, disclosures, attention, and delivery attempts. A pairing uses its challenge once, allows one active account for each User and one User for each account in a channel, and leaves an Audit record. The end of a pairing also ends its open challenges and leaves an Audit record. A pairing or its end that happens at the same time as a channel effect is ordered with that effect, never mixed with it.
+The [communication owner](storage.md#server-storage-owners) is authoritative for bindings, challenges, disclosures, attention, and delivery attempts. A pairing uses its challenge once, allows one active account for each User and one User for each account in a channel, and leaves an Audit record that also says whether the person administered the deployment at that time. The end of a pairing also ends its open challenges and leaves an Audit record. A pairing or its end that happens at the same time as a channel effect is ordered with that effect, never mixed with it.
 
 At the effect boundary, recheck current User authority and the binding revision. For an effect requiring disclosure, also recheck its digest and expiry. For a Pending decision, match the exact current request. Deduplicate authenticated inbound events across principals under the original occurrence. Restart inspects the original reservation, origin evidence, and settlement. If the owner is unavailable or restore leaves its currentness unproved, refuse channel effects. Keep kernel sign-in and token revocation independent. Retain Discord data through disable and repair until administrator deletion or opted-in expiry. Expired challenges and disclosures confer no authority.
 
@@ -112,7 +112,7 @@ An attention event identifies a current Core request and its responsible recipie
 
 A delivery attempt records an external transport observation. A definite rejection before sending differs from an unknown send result. An unknown result MUST NOT imply a Core outcome or permit an automatic duplicate send. Restart preserves uncertainty when an attempt lacks a definite result. An explicit retry after a proved no-send failure requires current account binding, actor authority, source access, and destination audience checks.
 
-Attention follows publication at the work owner. Deduplicate attention by original occurrence and recipient. Commit a delivery claim before contacting the transport. An interrupted send remains unknown until exact evidence establishes its outcome. The assessment of a security notice, its recipients at that time and the obligation to tell them are stored together. A notice counts as raised only when the owner of the attention confirmed it, and raised does not mean delivered. Before an automatic containment acts, Core checks again that its delegation is current. For a security notice, stop completion requires the recipient's acknowledgement or authorized closure.
+Attention follows publication at the work owner. Deduplicate attention by original occurrence and recipient. Commit a delivery claim before contacting the transport. An interrupted send remains unknown until exact evidence establishes its outcome. The assessment of a security notice, the position up to which events were assessed, its recipients at that time and the obligation to tell them are stored together. A notice counts as raised only when the owner of the attention confirmed it, and raised does not mean delivered. Before an automatic containment acts, Core checks again that its delegation is current. For a security notice, stop completion requires the recipient's acknowledgement or authorized closure.
 
 Channel binding proves control of the external account and associates it with one current Core actor. Binding does not retain the actor's credential privileges. Revocation prevents later responses and sends. A channel MUST authenticate its external input before using account identity or event identity.
 
@@ -229,7 +229,7 @@ Clients that cannot observe HTTP status MUST rely on the matching terminal Turn 
 
 ## Stream Cursor Projection
 
-Streams have separate cursor scopes by stream kind.
+Streams have separate cursor scopes by stream kind. This table defines the scope of a cursor for each kind. It does not say that every kind is offered.
 
 | Stream kind | Stable cursor |
 | --- | --- |

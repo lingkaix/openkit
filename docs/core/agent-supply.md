@@ -175,7 +175,7 @@ A person who may configure an active Workspace can attach one public repository 
 - Core MUST read the repository without credentials and MUST store the exact commit, not a name that can move.
 - The attachment MUST NOT give a credential, a network grant or the right to publish. The network rules of the Agent and of the Workspace still decide whether a Worker can fetch the repository.
 - Core MUST refuse an attachment that it cannot prove usable under the current source rules and for the Agent that would use it.
-- A refresh moves only the commit. The attachment MUST NOT change to another repository.
+- A refresh moves only the commit. This operation MUST NOT change the attachment to another repository, and MUST refuse a change that was not based on the current state.
 - Only a person who may configure the Workspace MAY see the state of the attachment.
 - The attachment MUST NOT replace a catalog of data sources that an operator wrote.
 - Each change of the attachment or of its commit MUST have an Audit record.
