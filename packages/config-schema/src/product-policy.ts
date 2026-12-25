@@ -51,6 +51,7 @@ export type ProductOperation = keyof typeof PRODUCT_OPERATION_ACCESS_RIGHTS;
 export const RESTRICTED_OPERATION_IMPLICATIONS: Readonly<
   Partial<Record<ProductOperation, readonly ProductOperation[]>>
 > = {
+  'knowledge.write': ['knowledge.mask'],
   'vault.admin': ['vault.withdraw', 'vault.read'],
 };
 

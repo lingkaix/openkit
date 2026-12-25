@@ -173,26 +173,41 @@ export function applyAppMigrations(
   applyNativeScopeMigrations(sqlite, 'app', migrationsFolder);
 }
 
-/** Plain message shown when a backup's migration ledger does not belong to this OpenKit version. */
+/** Plain message shown when a backup's migration ledger belongs to an earlier or unknown version. */
 export const DIFFERENT_VERSION_BACKUP_MESSAGE =
   'This backup was made by a different version of OpenKit and this version cannot restore it.';
 
+/** Plain message shown when a backup's migration ledger is known to come from a newer version. */
+export const NEWER_VERSION_BACKUP_MESSAGE =
+  'This backup was made by a newer version of OpenKit and this version cannot restore it.';
+
+const mismatchKinds = new WeakMap<Error, JournalPrefixMismatch>();
+
+function tagMismatch<T extends Error>(error: T, kind: JournalPrefixMismatch): T {
+  mismatchKinds.set(error, kind);
+  return error;
+}
+
+/**
+ * Returns the plain version-mismatch refusal when an error proves the backup belongs to another
+ * OpenKit version (`newer-version`, `predecessor`, `unsupported-baseline`, or `unknown-migration`),
+ * and `null` for local damage or altered-schema/migration defects so those keep their exact reason.
+ */
+export function backupVersionMismatchMessage(error: unknown): string | null {
+  const kind = error instanceof Error ? mismatchKinds.get(error) : undefined;
+  if (kind === 'newer-version') return NEWER_VERSION_BACKUP_MESSAGE;
+  if (kind === 'predecessor' || kind === 'unsupported-baseline' || kind === 'unknown-migration') {
+    return DIFFERENT_VERSION_BACKUP_MESSAGE;
+  }
+  return null;
+}
+
 /**
  * Whether an error from checking a backup database means its migration ledger belongs to another
- * OpenKit version (an earlier or later shipped ledger, or the retired `schema_migrations` ledger),
- * rather than local file damage or a broken installation.
+ * OpenKit version rather than local file damage or an altered schema/migration.
  */
 export function isDifferentVersionBackupError(error: unknown): boolean {
-  if (error instanceof ServerOwnerAdmissionError) {
-    return error.reason === 'unsupported';
-  }
-  if (error instanceof BootConfigError) {
-    return (
-      error.code === 'migration_predecessor_ledger' ||
-      error.code.startsWith('migration_unsupported_')
-    );
-  }
-  return false;
+  return backupVersionMismatchMessage(error) !== null;
 }
 
 /**
@@ -214,13 +229,18 @@ export function assertSupportedNativeLedger(
   migrationsFolder?: string
 ): void {
   const shipped = migrationsFolder === undefined ? readShippedNativeLedgerMetadata(scope) : null;
+  const journalEntries = shipped ? shipped.journal.entries : readJournal(migrationsFolder!).entries;
   const supported = shipped
     ? shipped.supported
-    : new Set(readJournal(migrationsFolder!).entries.map((entry) => entry.when));
+    : new Set(journalEntries.map((entry) => entry.when));
+  const latestShippedWhen = journalEntries.at(-1)?.when ?? Number.NEGATIVE_INFINITY;
   if (hasSqliteTable(sqlite, 'schema_migrations')) {
-    throw new BootConfigError(
-      'migration_predecessor_ledger',
-      `Predecessor ${scope} migration ledger requires offline handling.`
+    throw tagMismatch(
+      new BootConfigError(
+        'migration_predecessor_ledger',
+        `Predecessor ${scope} migration ledger requires offline handling.`
+      ),
+      'predecessor'
     );
   }
   if (!hasSqliteTable(sqlite, NATIVE_LEDGER_TABLE)) return;
@@ -232,10 +252,18 @@ export function assertSupportedNativeLedger(
   }>;
   for (const row of rows) {
     retainedRows += 1;
-    if (!supported.has(Number(row.created_at))) {
-      throw new BootConfigError(
-        `migration_unsupported_${scope}`,
-        `Unsupported ${scope} native Drizzle ledger identity.`
+    const createdAt = Number(row.created_at);
+    if (!supported.has(createdAt)) {
+      const kind: JournalPrefixMismatch =
+        Number.isFinite(createdAt) && createdAt > latestShippedWhen
+          ? 'newer-version'
+          : 'unknown-migration';
+      throw tagMismatch(
+        new BootConfigError(
+          `migration_unsupported_${scope}`,
+          `Unsupported ${scope} native Drizzle ledger identity.`
+        ),
+        kind
       );
     }
   }
@@ -289,9 +317,12 @@ export function assertNativeBaseline(
         .all(baselineWhen) as { hash: string }[])
     : [];
   if (rows.length !== 1 || rows[0]?.hash !== hash)
-    throw new BootConfigError(
-      `migration_unsupported_${scope}`,
-      `Unsupported ${scope} baseline. A fresh v0.2.0 installation is required.`
+    throw tagMismatch(
+      new BootConfigError(
+        `migration_unsupported_${scope}`,
+        `Unsupported ${scope} baseline. A fresh v0.2.0 installation is required.`
+      ),
+      'unsupported-baseline'
     );
   return shipped ? shipped.baselineTables : parseBaselineTableNames(baselineMigration?.sql);
 }
@@ -392,49 +423,76 @@ function inspectNativeJournalPrefix(
 function coreMismatchError(kind: JournalPrefixMismatch): BootConfigError {
   switch (kind) {
     case 'predecessor':
-      return new BootConfigError(
-        'migration_failed',
-        'Predecessor core migration ledger requires offline handling.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_predecessor_ledger',
+          'Predecessor core migration ledger requires offline handling.'
+        ),
+        kind
       );
     case 'missing-ledger':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Unsupported Core database: missing native migration ledger. A fresh v0.2.0 installation is required.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Unsupported Core database: missing native migration ledger. A fresh v0.2.0 installation is required.'
+        ),
+        kind
       );
     case 'unsupported-baseline':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Unsupported Core baseline. A fresh v0.2.0 installation is required.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Unsupported Core baseline. A fresh v0.2.0 installation is required.'
+        ),
+        kind
       );
     case 'newer-version':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Core database was created by a newer version of OpenKit (or contains a migration beyond this release) and cannot be opened by this release.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Core database was created by a newer version of OpenKit (or contains a migration beyond this release) and cannot be opened by this release.'
+        ),
+        kind
       );
     case 'unknown-migration':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Core database contains an unknown migration that is not part of this release.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Core database contains an unknown migration that is not part of this release.'
+        ),
+        kind
       );
     case 'changed-migration':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Core database contains a modified migration whose digest does not match this release.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Core database contains a modified migration whose digest does not match this release.'
+        ),
+        kind
       );
     case 'migration-gap':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Core database migration ledger has a gap in the shipped migration order.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Core database migration ledger has a gap in the shipped migration order.'
+        ),
+        kind
       );
     case 'duplicate-migration':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Core database migration ledger contains a duplicate migration entry.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Core database migration ledger contains a duplicate migration entry.'
+        ),
+        kind
       );
     case 'schema-mismatch':
-      return new BootConfigError(
-        'migration_unsupported_core',
-        'Core database schema does not match the migrations recorded in its ledger.'
+      return tagMismatch(
+        new BootConfigError(
+          'migration_unsupported_core',
+          'Core database schema does not match the migrations recorded in its ledger.'
+        ),
+        kind
       );
   }
 }
@@ -619,7 +677,10 @@ export function readServerOwnerJournal(
 ): { readonly current: boolean; readonly rows: readonly { created_at: number; hash: string }[] } {
   const result = inspectNativeJournalPrefix(sqlite, SPLIT_STORAGE_JOURNALS[owner], openReference);
   if (!result.ok) {
-    throw new ServerOwnerAdmissionError('unsupported', ownerMismatchDetail(result.kind));
+    throw tagMismatch(
+      new ServerOwnerAdmissionError('unsupported', ownerMismatchDetail(result.kind)),
+      result.kind
+    );
   }
   return { current: result.current, rows: result.rows };
 }

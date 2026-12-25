@@ -15,7 +15,7 @@ const unavailable = (reason: string): ApprovalEffectPreview => ({ status: 'unava
 
 /** Refuses a grant whose complete effect cannot be shown. A denial needs no effect. */
 export async function requireExactEffect(dataRoot: string, gate: GateRecord): Promise<void> {
-  const effect = await approvalEffect(dataRoot, gate, gate.responsibleUserId);
+  const effect = await approvalEffect(dataRoot, gate);
   if (effect.status === 'unavailable')
     throw new OperationError('approval_preview_unavailable', effect.reason, 409);
 }
@@ -65,8 +65,7 @@ async function reviewedTools(
  */
 export async function approvalEffect(
   dataRoot: string,
-  gate: GateRecord,
-  _viewerUserId: string | null = null
+  gate: GateRecord
 ): Promise<ApprovalEffectPreview> {
   const { governedIntent, serverId, toolName, argumentsDigest, canonicalArgumentsJson } = gate;
   const review = serverId ? null : readDefinitionReview(governedIntent);

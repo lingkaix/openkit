@@ -1093,7 +1093,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       reviewId: accepted.review.reviewId,
       knowledgePageId: 'owner-note',
       expectedContentDigest: ownerDraft.proposal.contentDigest,
-      confirmRemoval: true,
+      confirmRemoval: true as const,
     };
     const reversed = await ops['knowledge.proposal.reverse'](reverseInput, ownerCtx);
     expect(reversed.application.present).toBe(false);

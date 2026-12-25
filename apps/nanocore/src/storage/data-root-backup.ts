@@ -32,8 +32,7 @@ import { WorkerTaskError } from './file-worker-error.js';
 import { readDataRootLayoutMarker, serverOwnerRelativePath } from './fs-layout.js';
 import {
   assertNativeBaseline,
-  DIFFERENT_VERSION_BACKUP_MESSAGE,
-  isDifferentVersionBackupError,
+  backupVersionMismatchMessage,
   SPLIT_STORAGE_JOURNALS,
   type SplitStorageOwner,
   type StorageMigrationScope,
@@ -66,11 +65,8 @@ class DatabaseNotAdmittedError extends Error {
     options: { cause: unknown }
   ) {
     super(
-      isDifferentVersionBackupError(options.cause)
-        ? DIFFERENT_VERSION_BACKUP_MESSAGE
-        : options.cause instanceof Error
-          ? options.cause.message
-          : 'The database is not admitted.',
+      backupVersionMismatchMessage(options.cause) ??
+        (options.cause instanceof Error ? options.cause.message : 'The database is not admitted.'),
       options
     );
   }

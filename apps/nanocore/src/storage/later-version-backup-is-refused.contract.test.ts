@@ -14,7 +14,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
-import { DIFFERENT_VERSION_BACKUP_MESSAGE } from './migrate.js';
+import { DIFFERENT_VERSION_BACKUP_MESSAGE, NEWER_VERSION_BACKUP_MESSAGE } from './migrate.js';
 
 function appendFutureLedgerRow(sqlitePath: string): void {
   const db = new Database(sqlitePath);
@@ -85,7 +85,7 @@ describe('later-version backups are refused with the shared different-version me
       );
       expect(verifyRefused.status).toBe(409);
       expect(verifyRefused.body.code).toBe('recovery_required');
-      expect(verifyRefused.body.message).toBe(DIFFERENT_VERSION_BACKUP_MESSAGE);
+      expect(verifyRefused.body.message).toBe(NEWER_VERSION_BACKUP_MESSAGE);
 
       ok(await core.call('workspace.archive', { workspaceId }, owner.session));
       const backupsBefore = await readdir(backupsDir);
@@ -96,7 +96,7 @@ describe('later-version backups are refused with the shared different-version me
       );
       expect(restoreRefused.status).toBe(409);
       expect(restoreRefused.body.code).toBe('recovery_required');
-      expect(restoreRefused.body.message).toBe(DIFFERENT_VERSION_BACKUP_MESSAGE);
+      expect(restoreRefused.body.message).toBe(NEWER_VERSION_BACKUP_MESSAGE);
       expect(await readdir(backupsDir)).toEqual(backupsBefore);
 
       ok(await core.call('workspace.unarchive', { workspaceId }, owner.session));
@@ -136,8 +136,47 @@ describe('later-version backups are refused with the shared different-version me
         targetRoot
       );
       expect(refusedDeployment.code, refusedDeployment.output).not.toBe(0);
-      expect(refusedDeployment.output).toContain(DIFFERENT_VERSION_BACKUP_MESSAGE);
+      expect(refusedDeployment.output).toContain(NEWER_VERSION_BACKUP_MESSAGE);
       expect(await filesIn(targetRoot)).toEqual([]);
+
+      // Negative control: an altered schema in a backup keeps the schema-mismatch reason and
+      // never claims the backup was made by a different or newer version.
+      const alteredBackupRoot = await copyRoot(join(`${dataRoot}.backups`, deploymentBackupId));
+      const alteredCorePath = join(alteredBackupRoot, 'server', 'db', 'core.sqlite');
+      const alteredDb = new Database(alteredCorePath);
+      try {
+        alteredDb.exec('CREATE TABLE extra_tampered_table (id INTEGER PRIMARY KEY)');
+      } finally {
+        alteredDb.close();
+      }
+      const alteredCoreBytes = await readFile(alteredCorePath);
+      const alteredManifestPath = join(alteredBackupRoot, 'openkit-data-root-backup.json');
+      const alteredManifest = JSON.parse(await readFile(alteredManifestPath, 'utf8')) as {
+        contentInventory: Array<{ path: string; bytes: number; digest: string }>;
+        contentDigest: string;
+      };
+      const alteredCoreEntry = alteredManifest.contentInventory.find(
+        (entry) => entry.path === 'server/db/core.sqlite'
+      )!;
+      alteredCoreEntry.bytes = alteredCoreBytes.byteLength;
+      alteredCoreEntry.digest = `sha256:${createHash('sha256').update(alteredCoreBytes).digest('hex')}`;
+      alteredManifest.contentDigest = `sha256:${createHash('sha256')
+        .update(JSON.stringify(alteredManifest.contentInventory))
+        .digest('hex')}`;
+      await writeFile(alteredManifestPath, `${JSON.stringify(alteredManifest, null, 2)}\n`, 'utf8');
+
+      const alteredTarget = join(dirname(alteredBackupRoot), 'restored-altered');
+      const refusedAltered = await runRestoreCommand(
+        '--backup-root',
+        alteredBackupRoot,
+        '--data-root',
+        alteredTarget
+      );
+      expect(refusedAltered.code, refusedAltered.output).not.toBe(0);
+      expect(refusedAltered.output).toContain('schema does not match');
+      expect(refusedAltered.output).not.toContain(DIFFERENT_VERSION_BACKUP_MESSAGE);
+      expect(refusedAltered.output).not.toContain(NEWER_VERSION_BACKUP_MESSAGE);
+      expect(await filesIn(alteredTarget)).toEqual([]);
     } finally {
       await core.stop();
     }
