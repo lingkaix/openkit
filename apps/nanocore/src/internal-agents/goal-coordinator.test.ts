@@ -14,6 +14,41 @@ import { lastToolResult, toolNames } from '../test-support/model-provider-stub.j
 
 afterAll(disposeGoals);
 
+/** A Goal whose Coordinator still works in the Turn in which it asked a person for this decision. */
+async function workingAfterItAsked(decision: 'goal.plan.approve' | 'goal.completion.accept') {
+  const { provider, goalOf, call } = await arrangeGoals((request) => {
+    const { goal } = recordOf(request);
+    const isAsked = lastToolResult(request) !== undefined;
+    const operation = goal.activePlanVersionId ? 'goal.completion.accept' : 'goal.plan.approve';
+    if (isAsked)
+      return operation === decision ? { text: 'Late answer', hold: true } : { text: 'Proposed.' };
+    if (operation === 'goal.plan.approve') return { toolCalls: [planFor(recordOf(request))] };
+    const candidate = {
+      intent: goal.intent,
+      intentRevision: goal.intentRevision,
+      planVersionId: goal.activePlanVersionId,
+      evidence: [],
+      unresolvedWork: ['The published guide'],
+      summary: 'The guide is written.',
+    };
+    return { toolCalls: [{ name: 'goal_completion_accept', arguments: { candidate } }] };
+  });
+  const { address, read, items } = await goalOf();
+  const grant = async (operation: string) => {
+    const { requests } = await read();
+    const { requestId } = requests.find(({ state }: { state: string }) => state === 'pending');
+    return ok(
+      await call(operation, { ...address, pendingRequestId: requestId, decision: 'granted' })
+    );
+  };
+  if (decision === 'goal.completion.accept') {
+    await expect.poll(async () => (await items()).at(-1)?.text, patient).toBe('Proposed.');
+    await grant('goal.plan.approve');
+  }
+  await expect.poll(provider.waiting, patient).toBe(1);
+  return { provider, call, address, read, items, grant };
+}
+
 it('A-FLT-57: a new Goal wakes its Coordinator, which proposes a Plan that only a person can approve', async () => {
   const { provider, goalOf, call } = await arrangeGoals((request) =>
     lastToolResult(request) === undefined && recordOf(request).goal.activePlanVersionId === null
@@ -292,3 +327,37 @@ it('A-FLT-58: the plain response to a request also stops the running Coordinator
   await expect.poll(provider.waiting, patient).toBe(0);
   expect(JSON.stringify(await items())).not.toContain('Late answer');
 });
+
+it('A-PRT-54: a person accepts a result while the Coordinator still works in the Turn that handed it in', async () => {
+  const { provider, items, grant } = await workingAfterItAsked('goal.completion.accept');
+  const { goal, requests } = await grant('goal.completion.accept');
+  expect(goal.disposition).toMatchObject({ kind: 'accepted' });
+  // The Turn that handed the result in is stopped. That does not take the decision back.
+  expect(requests).toContainEqual(
+    expect.objectContaining({ operation: 'goal.completion.accept', state: 'granted' })
+  );
+  await expect.poll(provider.waiting, patient).toBe(0);
+  expect(JSON.stringify(await items())).not.toContain('Late answer');
+});
+
+it.each(['goal.plan.approve', 'goal.completion.accept'] as const)(
+  'A-PRT-61: goal.cancel ends the open %s and the Turn of the Coordinator that still works on it',
+  async (decision) => {
+    const { provider, call, address, read, items } = await workingAfterItAsked(decision);
+    const preview = ok(await call('work.cascade-preview', { ...address, action: 'goal.cancel' }));
+    const { goal, requests } = ok(
+      await call('goal.cancel', {
+        ...address,
+        expectedRevision: (await read()).goal.changeRevision,
+        reason: 'Abandoned',
+        confirmCascadeDigest: preview.confirmationDigest,
+      })
+    );
+    expect(goal.disposition).toMatchObject({ kind: 'cancelled' });
+    expect(requests).toContainEqual(
+      expect.objectContaining({ operation: decision, reason: 'goal-cancelled' })
+    );
+    await expect.poll(provider.waiting, patient).toBe(0);
+    expect(JSON.stringify(await items())).not.toContain('Late answer');
+  }
+);

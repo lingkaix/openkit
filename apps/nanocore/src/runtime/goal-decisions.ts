@@ -26,6 +26,7 @@ import {
   StoredGoalPlanVersionV1Schema,
 } from './goal-retained-v1.js';
 import { stopGoal, stopGoalEffects } from './goal-stop.js';
+import type { HistoryReader } from './history-events.js';
 
 /*
  * What a decision about a request of a Goal changes on the Goal.
@@ -226,12 +227,13 @@ export function goalDecisionEffects(
   const row = requireGoal(tx, gate, intent);
   if (isClosed(row)) return [];
   const { workspaceId, goalId, activePlanVersionId, changeRevision } = row.goal;
-  const others = openRequests(tx, row).filter(({ request_id }) => request_id !== gate.request_id);
   if (approved && intent.operation === COMPLETION_ACCEPTANCE)
-    return [
-      ...others.map(endedGate),
-      ...stopGoalEffects({ tx, owner: { kind: 'workspace', workspaceId }, contentRoot: null }, row),
-    ];
+    return endGoalEffects(
+      { tx, owner: { kind: 'workspace', workspaceId }, contentRoot: null },
+      row,
+      gate.request_id
+    );
+  const others = openRequests(tx, row).filter(({ request_id }) => request_id !== gate.request_id);
   return [
     {
       object: 'Goal',
@@ -355,13 +357,36 @@ const endedGate = (gate: StoredGateRow): LifecycleEffect => ({
   endsIn: ['Denied'],
 });
 
-/** Lifecycle subjects of `endGoalRequests`. */
+/** Lifecycle subjects of `endGoalRequests` for one kind of request. */
 export function endGoalRequestsEffects(
   tx: StorageReadTx,
   row: GoalRow,
-  kind?: GoalRequest
+  kind: GoalRequest
 ): LifecycleEffect[] {
   return openRequests(tx, row, kind).map(endedGate);
+}
+
+/**
+ * Lifecycle subjects of a Goal that ends: its open requests, and what works for it.
+ *
+ * The Coordinator can still work in the Turn that raised one of these requests, and a Turn that is
+ * stopped ends its requests too. They end before it, by their own step, so each is named once here.
+ *
+ * @param decided The request whose approval ends the Goal. Its own step names it.
+ */
+export function endGoalEffects(
+  reader: HistoryReader,
+  row: GoalRow,
+  decided: string | null = null
+): LifecycleEffect[] {
+  const open = openRequests(reader.tx, row);
+  const ids = new Set(open.map(({ request_id }) => request_id));
+  return [
+    ...open.filter(({ request_id }) => request_id !== decided).map(endedGate),
+    ...stopGoalEffects(reader, row).filter(
+      (effect) => effect.object !== 'Gate' || !ids.has(effect.subjectKey.requestId)
+    ),
+  ];
 }
 
 /**

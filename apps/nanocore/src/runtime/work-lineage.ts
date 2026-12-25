@@ -38,9 +38,9 @@ import { GOAL_COORDINATOR_AGENT_ID } from './core-run-turns.js';
 import { rowToGateRecord } from './gate.js';
 import { selectGateRow } from './gate-records.js';
 import { readCard, readCards, readTaskLink } from './goal-cards.js';
-import { endGoalRequestsEffects } from './goal-decisions.js';
+import { endGoalEffects } from './goal-decisions.js';
 import { visibleGoal } from './goal-owner.js';
-import { stopCardEffects, stopGoalEffects } from './goal-stop.js';
+import { stopCardEffects } from './goal-stop.js';
 import { isViewerWaitingOnTurnInTx } from './history-operations.js';
 import { listThreadRows, readThreadRow, readTurnRow, type ThreadRow } from './history-records.js';
 import { isEndedTurn } from './history-turns.js';
@@ -228,7 +228,7 @@ function findGoalUnfiltered(
 
 /**
  * Runs the REAL command effect planner for `input.action` WITHOUT any caller filter (B6 + A5):
- * - `goal.cancel`: `endGoalRequestsEffects` + `stopGoalEffects`
+ * - `goal.cancel`: `endGoalEffects`
  * - `goal.card.cancel`: `stopCardEffects`
  * - `thread.archive`: `readThreadArchiveCloseout` (pending requests closed by `planCloseout` only)
  * - `workspace.archive` / `workspace.delete`: `archiveWorkEffects`
@@ -412,11 +412,7 @@ export function planUnfilteredCascadeInTx(
     case 'goal.cancel': {
       const goalRow = findGoalUnfiltered(tx, input);
       if (goalRow && isOpenGoal(goalRow)) {
-        const effects = [
-          ...endGoalRequestsEffects(tx, goalRow),
-          ...stopGoalEffects(reader, goalRow),
-        ];
-        collectEffects(effects, { includeThreads: true });
+        collectEffects(endGoalEffects(reader, goalRow), { includeThreads: true });
       }
       break;
     }

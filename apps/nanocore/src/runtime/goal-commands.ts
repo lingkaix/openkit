@@ -39,8 +39,8 @@ import {
 } from './goal-completion.js';
 import {
   COMPLETION_ACCEPTANCE,
+  endGoalEffects,
   endGoalRequests,
-  endGoalRequestsEffects,
   goalIntentOf,
   PLAN_APPROVAL,
   requireApprovableGoalRequest,
@@ -48,7 +48,7 @@ import {
 import { projectGoal, visibleGoal } from './goal-owner.js';
 import { planProposal, proposePlan, proposePlanEffects } from './goal-plan.js';
 import { StoredGoalCardV1Schema } from './goal-retained-v1.js';
-import { cancelCard, stopCardEffects, stopGoal, stopGoalEffects } from './goal-stop.js';
+import { cancelCard, stopCardEffects, stopGoal } from './goal-stop.js';
 import { readActiveTurnRow, readThreadRow } from './history-records.js';
 import { createThread, createTurn, endTurn } from './history-turns.js';
 import {
@@ -260,7 +260,7 @@ function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
       { object: 'Goal', subjectKey, expectedVersion, endsIn: [goalState(row)] },
       ...(input.operation === 'goal.card.cancel' ? stopCardEffects(reader, row, input.cardId) : []),
     ];
-  return [...endGoalRequestsEffects(ctx.tx, row), ...stopGoalEffects(reader, row)];
+  return endGoalEffects(reader, row);
 }
 function expectRevision(actual: number, expected: number) {
   if (actual !== expected) throw new StorageOperationRefusalError('revision_conflict');
