@@ -18,8 +18,6 @@ This directory lets an administrator look after the persistent storage of Worker
 
 An activation is refused with `thread_busy` while other work runs in its Thread. Values of the default environment are taken over only with the activation; before that only their names are shown. An image that the Agent already uses can be activated again to confirm its defaults.
 
-`packages/app-api-schemas` still has request and answer shapes for an operation "idle-stop". No such operation exists.
-
 ## Verification
 
 ```bash
