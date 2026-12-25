@@ -381,7 +381,8 @@ export function countUncollectedWorkers(
     )
     .reduce(
       (count, { workSlot }) =>
-        count + readUncollectedWorkers(tx, { workspaceId, storageRef, workSlot }).length,
+        count +
+        readUncollectedRecords(tx, { workspaceId, storageRef, workSlot }).uncollected.length,
       0
     );
 }
