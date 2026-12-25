@@ -49,7 +49,7 @@ listed here.
 
 ## Design Standard
 
-- `DESIGN.md` — This is the durable, canonical design guide for the OpenKit Web UI.
+- `DESIGN.md` — This guide owns the presentation design of the OpenKit Web UI: layout, visual language, components, states and wording.
 
 ## Decision Records
 

@@ -214,7 +214,7 @@ function ApprovalDecisionView({
  *
  * The Web UI is a visible follower over the item stream, so every product-visible
  * item type (protocol §item model) maps to a calm, legible primitive. Approvals
- * are decidable inline (D-006), and human-authored items display only their
+ * are decidable inline (DESIGN.md §9.1), and human-authored items display only their
  * recorded actor identity with authorized display-name projections. Deep technical detail stays terse here.
  */
 export function ItemView({

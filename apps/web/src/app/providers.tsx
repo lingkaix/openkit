@@ -10,8 +10,8 @@ import { CoreClientProvider, getDefaultCoreClient } from './core-client';
  * TanStack Query owns all server state read through `@openkit/core-client`;
  * React Router owns routing; the CoreClient is provided via context. UI-only
  * state lives in Zustand stores (see `app/theme-store.ts`) and is never
- * duplicated here. This boundary is fixed by
- * legacy:docs/specs/20260710-web_ui_rebuild_stack.md.
+ * duplicated here. `apps/web/AGENTS.md` states
+ * this rule.
  */
 function createQueryClient(): QueryClient {
   return new QueryClient({ defaultOptions: { queries: { staleTime: 5_000, retry: 1 } } });

@@ -35,8 +35,8 @@ import RiWifiOffLine from '~icons/ri/wifi-off-line';
 /**
  * OpenKit icon primitive (DESIGN.md §8.1).
  *
- * Remix Icon glyphs, compiled offline to inline SVG by `unplugin-icons` — the
- * runtime icon stack the rebuild-stack spec fixes. Icons are monochrome and tint
+ * Remix Icon glyphs, compiled offline to inline SVG by `unplugin-icons`.
+ * Icons are monochrome and tint
  * with `currentColor`; sizes are the Spectrum 2 workflow icon sizes. Add a new glyph by
  * importing its `~icons/ri/*` module and registering it below — never handcraft
  * an SVG when a Remix icon exists.

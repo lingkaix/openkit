@@ -154,7 +154,7 @@ async function decision() {
   return within(await screen.findByRole('dialog', { name: 'Decision' }));
 }
 
-// legacy:docs/specs/20260930-pending_requests.md §Resolve and DESIGN.md §§9.12–13.
+// DESIGN.md §9.12 and §9.13.
 describe('Pending Request authority in the Thread decision sheet', () => {
   it('answers the exact unloaded Item by keyboard when the approval flag is false', async () => {
     const user = userEvent.setup();

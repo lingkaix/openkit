@@ -2,212 +2,174 @@
 name: OpenKit Web UI
 kind: design.md
 status: Accepted
-updated: 2026-10-09
+updated: 2026-12-25
 canonical: this file (repo root) is the single source of truth for OpenKit Web UI design
 sources:
-  - docs/product-vision.md                        # why the product exists
-  - README.md                                     # NanoCore-first / end-user Agent Skill + CLI-first posture, work model
-  - legacy:docs/specs/20260710-web_ui_rebuild_stack.md   # implementation stack + token-bridge contract
-  - legacy:docs/specs/20260628-web_product_surface_projection.md  # projection boundary / minimum contract-backed areas
-  - Claude Design project 7579f69f-4474-492b-bf09-b85e2ac9f56c (living visual canvas)
-  - Adobe Spectrum 2 semantic design tokens (source of visual truth)
+  - docs/product-vision.md    # why the product exists
+  - apps/web/README.md        # how the app is built
+  - Claude Design project 7579f69f-4474-492b-bf09-b85e2ac9f56c (visual reference boards)
+  - Adobe Spectrum 2 semantic design tokens (source of the visual values)
 
 tokens:
-  color-roles:                        # semantic roles — the ONLY things markup may reference (see §4)
-    accent:         "--accent-background-color-default"   # primary action, active nav, focus, send
+  color-roles:                        # the only colors that markup may reference (§4)
+    accent:         "--accent-background-color-default"   # primary action, focus, send
     on-accent:      "--text-color-on-accent"
     text-primary:   "--text-color-primary"                # headings, key copy
     text-default:   "--text-color-default"                # body
-    text-secondary: "--text-color-secondary"              # supporting, meta, icons
+    text-secondary: "--text-color-secondary"              # supporting text, meta, icons
     surface-page:   "--surface-page"                      # app canvas
-    surface-card:   "--surface-card"                      # card on canvas (hairline, no shadow; DESIGN.md §7)
+    surface-card:   "--surface-card"                      # card on canvas
     surface-sunken: "--surface-sunken"                    # sidebar, chips, user bubble
-    layer-1:        "--background-layer-1-color"          # aux rail, kanban columns
+    layer-1:        "--background-layer-1-color"          # inspector, sheets, composer dock, decision card
     separator:      "--separator-color"                   # hairline dividers
     border:         "--border-color-default"              # control borders
-    selected:       "--highlight-selected"                # active nav / selection tint
-    overlay-hover:  "--overlay-hover"                     # row / item hover
-    surface-skeleton: "--surface-skeleton"                # loading placeholders (NEW §9.12 — never raw palette)
-  status:                             # text + semantic color, fixed vocabulary (see §4.2)
-    informative: running · executing · in progress · streaming
-    notice:      needs review · awaiting approval · awaiting plan approval · blocked
-    positive:    done · completed · approved · ready
-    negative:    failed · rejected · error
-    neutral:     idle · paused · draft · queued · cancelled
-  appearance:                         # mode x style, all from Spectrum 2 tokens (see §4.5)
-    mode:
-      system: "follows the OS light or dark preference (default)"
-      light:  "light color scheme"
-      dark:   "dark color scheme"
-    style:
-      spectrum: "Spectrum 2 neutral grays, blue accent (default)"
-      classic:  "Paper in light (warm grays, green accent), Noir in dark (warm near-black, gold accent)"
-  worker-hue:                         # each named worker keeps ONE hue in both schemes
-    Scout:  seafoam
-    Quill:  purple
-    Ledger: indigo
-    Pixel:  orange
-    You:    blue        # human = circle avatar
+    selected:       "--highlight-selected"                # active navigation, selection tint
+    overlay-hover:  "--overlay-hover"                     # row and item hover
+    surface-skeleton: "--surface-skeleton"                # loading placeholders
   typography:
-    family-sans: "Source Sans 3"     # open substitute for Adobe Clean; self-hosted (OFL)
-    family-code: "Source Code Pro"   # self-hosted (OFL)
+    family-sans: "Source Sans 3"
+    family-code: "Source Code Pro"
     base:        "14px desktop · 17px touch (Spectrum 2 font-size-100)"
-    scale:       "Spectrum 2 font-size ramp, desktop and mobile scales"
     weights:     "400 / 500 / 700 / 800"
   radius:
-    sm: "4px"   # chips, checkboxes, swatches
-    default: "8px"   # cards, inputs, menus, nav items, kanban cards
-    lg: "10px"  # item cards, dialogs, generic page cards
-    xl: "16px"  # composer, user message bubble
-    full: "9999px"   # pills (buttons, chips, avatars, phases)
+    sm: "4px"        # chips, checkboxes, swatches
+    default: "8px"   # inputs, menus, navigation rows
+    lg: "10px"       # cards, dialogs
+    xl: "16px"       # composer, user message bubble
+    full: "9999px"   # buttons, avatars of people
   spacing:
     scale: "2 · 4 · 8 · 12 · 16 · 24 · 32 · 40 · 48 · 64 (px, Spectrum ramp)"
     control-height: "24 sm · 32 md (default) · 40 lg desktop; 30 · 40 · 50 touch"
-    min-touch: "44px hit area on a coarse pointer (drawn size follows the scale)"
+    min-touch: "44px hit area on a coarse pointer (the drawn size follows the scale)"
   layout:
-    min-viewport: "600×600 (desktop workbench floor — see §3.4 / §12)"
-    posture: "desktop-first, responsive, NOT mobile-first"
-  icons:
-    set: "Spectrum workflow icons, baked as tintable data-URI masks (--ic-*)"
-    render: "monochrome, currentColor tint, 18px default (16 sm / 20 lg)"
-  logo:                               # see §8.2
-    mark: "Orbit vortex O (three open bands) + three four-point stars"
-    sizes: "golden ladder L(n) = 20 × √φ^n; every logo size is one step"
-    gold: "mark #FFD65E → #FFC233 → #EE9F00 · stars #FFD860 → #F7B400 · wordmark #FFC53D → #EA9C00"
-    wordmark: "the mark is the O of OpenKit; Nunito SemiBold 600, outlined"
-    motion: "loader (full motion, loading) · standby (stars only, waiting / idle)"
-    assets: "apps/web/public/brand/ · favicons in apps/web/public/"
+    shell-break: "800px: sidebar at or above, phone layout below (§3.4, §12)"
+    thread-column: "760px"
+    page: "1080px"
 ---
 
 # OpenKit — Design Guide (DESIGN.md)
 
-This is the durable, canonical design guide for the OpenKit Web UI. It states design **intent** so future implementation, redesign, and AI-generated surfaces preserve the product's shape rather than re-deriving it. When code and this file disagree on presentation design, **this file is the source of truth**; accepted specifications remain the sole owners of product behavior. The Claude Design project (`7579f69f-4474-492b-bf09-b85e2ac9f56c`) is the living visual canvas that holds a non-exhaustive board inventory, the `openkit.css` reference implementation, and `themes.css`. A board is a visual-language and design-element reference, not a catalog entry that admits or excludes a product surface. The rationale behind this guide is captured inline — via the `(D-0xx)` citations and the **Decision record** in §18 — so this file stands on its own.
+This guide owns the presentation design of the OpenKit Web UI: layout, visual language, components, states and wording. It states intent, so that later work keeps the shape of the product. It does not decide product behavior: what Workspaces, Threads, Turns, Items and work mean is in [Core](docs/core/README.md), and how the app is built is in [`apps/web/README.md`](apps/web/README.md).
 
-Read this alongside three files it depends on: [`docs/product-vision.md`](docs/product-vision.md) (why the product exists), [`README.md`](README.md) (the NanoCore-first / end-user Agent Skill + CLI-first posture and work model), and [`legacy:docs/specs/20260710-web_ui_rebuild_stack.md`](legacy:docs/specs/20260710-web_ui_rebuild_stack.md) (the implementation stack and the token-bridge contract this guide's tokens feed).
-
-> **Not a pixel spec.** Keep this file as durable intent; keep Claude Design as the living visuals; keep the token bridge (§4.6) as the reconciliation anchor between them. Exploratory pixel detail stays in Claude Design, not here.
+The Claude Design project named above holds reference boards. A board shows visual language and elements. It does not admit or exclude a product surface. The token files (§4.6) connect this guide, the boards and the code. Exact pixel values belong in the code.
 
 ---
 
 ## 1. Overview — what OpenKit is, and what the UI must be
 
-OpenKit is an **agent workspace**: a place to delegate real work to a team of agents, supervise it, preserve its artifacts and history, and improve the human + agents system over time. It coordinates mature agent runtimes (Codex, OpenCode, Pi Agent) through a small **Core**; it is not itself another agent runtime.
-
-The product backbone is a single durable hierarchy:
+OpenKit is an **agent workspace**: a place to give real work to a team of agents, supervise it, keep its outputs and history, and improve how people and agents work together. Everything the UI shows follows one hierarchy:
 
 ```
-Workspace → Thread → Turn → Item[]   (+ Artifact as a first-class durable output)
+Workspace → Thread → Turn → Item[]   (+ Artifact as a durable output)
 ```
 
-Everything the UI shows is a projection of that hierarchy. The interface's job is to answer, at a glance: who is responsible for what; how far the current work has progressed; what communication and handoffs happened between agents; which artifacts are done and which are in flight; and **when the human needs to step in, and when they can just watch the result.**
+The interface answers at a glance: who is responsible for what, how far the work is, what the agents said and handed over, which outputs are ready, and **when a person needs to step in and when they can just watch the result.**
 
-**The UI is a supervisor's instrument, not a chat toy and not a marketing page.** The first screen is the usable workbench. No landing page, hero section, or walkthrough shell precedes the product. It should feel like a dense, calm, professional tool — *capable but neat*.
+**The UI is the instrument of a supervisor, not a chat toy and not a marketing page.** The first screen is the usable workbench. No landing page, hero section or tour comes before it. It should feel calm, dense and professional.
 
-**Posture note (2026):** the current implementation is NanoCore-first and the primary end-user agent path is remote MCP with its guide. The Web UI is the *visible follower* over stable NanoCore read models. The design must therefore make work legible **regardless of which channel initiated it** (see §9.7), and must stay honest when the Core it follows is unreachable (see §9.12, §11).
+NanoCore decides everything, and the Web UI displays it. Work can start in the Web UI, through remote MCP or in a chat channel, so the UI makes work legible **whichever way it started** (§9.7), and it stays honest when NanoCore cannot be reached (§9.12).
 
 ---
 
 ## 2. Design principles
 
-These are the yardsticks. Every new surface is measured against them.
+Measure every new surface against these.
 
-1. **Weak interaction by default; strong intervention always one gesture away.** (D-009, the strategic bet.) Agents proceed silently on an approved plan; the system pulls the human in only at key points (approval gates, blocked work, review); the human can walk in at any time (steer bar, card → thread). **The test for any proposal:** *does it ask the user for more ongoing involvement, or less — while keeping intervention cheap?* More = wrong direction. This exists because the productivity leap is **1:N supervision** (one person, five goals), not 1:1 chat, and because agent capability only grows — betting on per-card babysitting is betting on today's model defects.
-
-2. **Capable but neat.** Carry conversation, artifacts, config, and supervision without clutter. Maximize useful screen area. Prefer tone shifts, grouping, and compact spacing over heavy borders and framed-in-framed cards.
-
-3. **One info stream at a time.** Tabs/lenses over master-detail. A supervisor glances in and out; side-by-side density serves the high-frequency intervener we explicitly bet against (D-009).
-
-4. **Legible, gateable, interruptible = trust.** The bottleneck to delegation is trust, not capability. Make work visible, make consequential actions gateable, and let the human interrupt at will.
-
-5. **Plain language over jargon.** "Needs you," "Ready / Working / Needs attention." Non-technical end users are first-class; diagnostics and logs live behind progressive disclosure (D-003, D-004).
-
-6. **Status is text + semantic color, never color alone.** (Accessibility and clarity.)
-
-7. **Auditable by construction.** Every artifact and action answers "why" — traceable to a plan step, an initiator, and a time (D-010 #5).
-
-8. **Small, durable, honest.** Don't ship inactive/decorative controls (no dead search box). Don't invent surfaces the kernel can't back — where a designed surface runs ahead of its kernel contract, keep it out of published navigation and routing until the contract is stable (see §11).
+1. **Little interaction by default; strong intervention always one step away.** Agents proceed on their own, the system asks a person only at the points that matter (a decision, blocked work, a review), and a person can walk in at any time. The test for a proposal: does it ask people for more ongoing involvement, or less, while intervention stays cheap? More is the wrong direction. The gain comes from one person supervising many pieces of work, and attention is the resource that does not get cheaper.
+2. **Capable but neat.** Carry conversation, outputs, settings and supervision without clutter. Prefer tone, grouping and compact spacing over borders and frames inside frames.
+3. **One stream of information at a time.** Prefer one column with a view choice over permanent side-by-side panels.
+4. **Legible, stoppable and gated work earns trust.** Make work visible, ask before consequential actions, and let people interrupt.
+5. **Plain language over jargon.** People who are not technical are first-class users. Identifiers, logs and diagnostics stay behind a further step.
+6. **Status is text and color, never color alone.**
+7. **Every output and action can answer "why".** It leads back to what started it, who started it and when.
+8. **Honest surfaces.** Ship no inactive or decorative control. A surface that the server cannot back stays out of navigation and routes (§11).
 
 ---
 
-## 3. Information architecture & app shell
+## 3. Information architecture and app shell
 
-Two persistent regions, plus one optional auxiliary:
+The shell has two regions: the sidebar and the main panel. A Thread can open an inspector beside its conversation.
 
 ```
-┌──────────┬─────────────────────────────────────┬───────────────┐
-│ LEFT     │ MAIN (centered, single column)       │ AUX (optional)│
-│ sidebar  │  ┌ compact stacked header ─────────┐ │  mirror/index │
-│ 240px    │  │ crumbs · phase stepper · actions │ │  artifacts /  │
-│          │  └──────────────────────────────────┘ │  approvals /  │
-│ nav +    │                                        │  log — never  │
-│ context  │  vertical flow: conversation …         │  required     │
-│          │  ┌ composer dock (bottom) ──────────┐  │  48px collapsed│
-│ Settings │  └──────────────────────────────────┘  │  strip        │
-└──────────┴─────────────────────────────────────┴───────────────┘
+┌──────────┬──────────────────────────────────┬─────────────┐
+│ SIDEBAR  │ MAIN: one centered column        │ INSPECTOR   │
+│ 240px    │  header: name, actions, view     │ optional,   │
+│          │                                  │ one run of  │
+│ sections │  timeline of runs                │ this Thread │
+│ Threads  │                                  │             │
+│ account  │  composer dock (bottom)          │             │
+└──────────┴──────────────────────────────────┴─────────────┘
 ```
 
-### 3.1 Left sidebar — navigation & persistent context (240px)
+Below 800px the sidebar goes away and a bar at the bottom takes its place (§3.4).
 
-Two modes; never mix them.
+### 3.1 Left sidebar
 
-**App mode (default), WEB-UX B2.** The desktop sidebar and the phone drawer render the same content.
-- **Brand row:** the OpenKit mark (§8.2) only. Search is not in the brand row; it is the Search row below.
-- **Top block, in this order:** New (`/new`, ⌃N / ⌘N), Search (opens the global search palette, ⌃K / ⌘K), Needs you, Personal Assistant (`/assistant`), Artifacts, Knowledge, and Automations. New is the only work creation control in persistent chrome. Needs you carries a **needs-you count badge** (`ok-nav-count`) across every Workspace the caller belongs to; Web composes the existing per-Workspace `attention.list` reads rather than inventing a second queue. The shell renders no persistent Search strip above routed main content.
-- **Workspace groups:** one group per Workspace the caller belongs to. The selected Workspace comes first and is open; the others follow alphabetically and are closed. A closed group makes no read; it reads `conversation.navigation` when it opens. Each group has a header label with a disclosure chevron and a ⋯ menu, and holds **one Thread list**: no Assistant, Tasks or Goals headings and no split by type. Chat, Task and Goal are activities shown by the row glyph, not durable Thread kinds, so the shell must not infer or display a false partition.
-- **Thread rows:** each row links to `/w/:workspaceId/t/:threadId`; the open Thread has `aria-current="page"`. The glyph shows the activity (Chat, Task, Goal, or Needs repair when the activity is unknown). Each row has one trailing indicator, in this order: the attention dot (Needs you), the unread reply count, then a working or Waiting for response spinner. A hover or focus tooltip and `aria-describedby` give the full name and description. A Task nests one level under its Goal by `thread.parentThreadId`; a deeper row flattens under its top ancestor and reads "via <parent>". Arrow keys move between rows and expand or collapse a parent. A group shows 15 top-level rows, then "Show N more". A failed read keeps the last rows and shows "Thread status unavailable" with "Retry Threads". Conversation navigation projects current or latest activity from authorized Goal, Turn, and Agent records. Active Goal context takes precedence; an unassigned Core Turn remains unknown. Working or actionable conversations sort before idle ones; within each bucket, actual Item/Turn/Goal activity sorts newest first with a stable Thread-id tie-breaker. Thread creation is the baseline for an empty conversation; renaming alone is not conversation activity. The navigation read model is a derived view, contains only visible active Threads, and introduces no durable kind or inferred Goal hierarchy. Unread reply counts project the authenticated User's receipts under the [User-owned Read Receipts owner](legacy:docs/specs/20260628-web_product_surface_projection.md#user-owned-read-receipts); a navigation read never advances those receipts.
-- **Group ⋯ menu:** **Places:** Workspace settings, Members (general Workspaces only), then Catalog, Workspace changes, Recovery, Archived threads, Vault, and Usage & audit. **New:** New Thread here (the selected-Workspace starter at `/new`), New Task, and New Goal. **Show:** All, Chats, Tasks, or Goals, as single-select menu radio items. Choosing a place or a New item selects that Workspace first.
-- **Footer:** New workspace follows the groups. The account row (avatar and Account, with Profile and Appearance) and the Settings gear sit at the foot. No destination is duplicated elsewhere in the sidebar, and the sidebar never scrolls horizontally.
+The sidebar has two modes. The phone drawer shows the same content.
 
-**Settings mode:** the brand row and the selected-Workspace picker remain fixed while the navigation body swaps to a **Back to app** action and explicit scope groups. **Workspace** contains General when the selected Workspace is validated; General uses this same Settings shell at `/workspace`. **User** contains Account, Appearance, My admin access, New workspace, and Portability; **Server** contains Configuration and Models and providers; **Administration** contains Access tokens and Diagnostics. Appearance holds the persisted theme, an always-visible live preview, and the full component gallery as a collapsed **All components** disclosure; `/settings/appearance/components` opens it expanded and the retired `/settings/debug` address redirects to Diagnostics with a link to it. Catalog, Workspace changes, Recovery, Vault, and Usage & audit remain operational destinations in each Workspace group's ⋯ menu. Combining navigation does not combine authorization: General still reads and edits only the selected Workspace, while User and deployment categories retain their existing scopes. Settings categories are interactive navigation with an accessible current-page state and never create a second Settings sidebar inside the main panel.
+**App mode**
 
-**Names (one label per concept, WEB-UX B1).** The UI uses exactly these labels; the surfaces registry (`apps/web/src/app/surfaces.ts`) carries the same titles, and a banned-word test over `apps/web/src/**/*.tsx` string literals and JSX text keeps the replaced words out of daily UI (Details and Diagnostics may show records as they are).
+- **Brand row:** the small OpenKit mark (§8.2).
+- **Top block, in this order:** New (⌃N / ⌘N), Search (⌃K / ⌘K, opens the search palette), Needs you, Personal Assistant, Artifacts, Knowledge and Automations. Needs you carries a count over every Workspace of the caller. When a Workspace could not be read, the count says "Incomplete" instead of a number that is too low. The shell shows no search strip above the content.
+- **Workspace groups:** one group for each Workspace of the caller. The selected Workspace is first and open; the others follow by name and are closed. A closed group reads nothing until it opens. Each group holds **one list of Threads** without headings for types, because Chat, Task and Goal are activities of a Thread, not kinds of Thread.
+- **Thread rows:** the glyph shows the activity. A row has at most one mark at its end, by priority: a dot for Needs you, the count of unread replies, or a spinner for work in progress. A hint and the accessible description give the full name and state. A Task sits one level under its Goal; a deeper row is shown at that level with "via" and the name of its direct parent. Arrow keys move between rows and open or close a parent. A long list ends with "Show more".
+- When the list cannot be read, the last rows stay, with "Thread status unavailable" and "Retry Threads".
+- **Group menu (⋯):** the places of that Workspace, new work in it (New Thread here, New Task, New Goal), and which types the list shows. Choosing a place or new work selects that Workspace first.
+- **Foot:** New workspace, then the account row (Profile, Appearance) and the Settings gear.
 
-| Concept | UI label | Replaces |
-| --- | --- | --- |
-| Personal conversation with the Core Assistant | Personal Assistant | Assistant, Chat, Personal Assistant (mixed) |
-| Human attention queue | Needs you | Action Center, Overview (formerly "Mission control", D-003) |
-| Thread | Thread in docs; a row shows only its name | Conversation |
-| Activity type | Chat · Task · Goal | Worker Task |
-| Unknown activity | Needs repair | Activity type unknown |
-| Logical model route | Model | Logical model |
-| Reasoning effort | Thinking (Low / Medium / High) | Effort |
-| Timeline lens | Summary / All activity | Work / Full |
-| Component gallery | Appearance > All components | Debug, Components, Developer tools |
-| Admin evidence and snapshots | Diagnostics | Debug |
-| Gateway admin | Models and providers | Gateway |
+**Settings mode**
 
-Banned in daily UI: ID strings, hashes, config file paths, "admission", "counted from records", "deterministic", "revision protected", "logical", and the replaced labels above.
+The body changes to Back to app, a Workspace picker, and the groups Workspace, User, Server and Administration. The groups Server and Administration appear only for a person who administers the deployment. Showing the groups together does not join their permissions. The main panel never contains a second Settings sidebar.
 
-**Routes (WEB-UX B1).** One route per destination; old addresses redirect and keep their search and hash.
+**Names.** One label for each concept. The list of surfaces, with title, address and place in the navigation, is `apps/web/src/app/surfaces.ts`.
 
-| Destination | Route | Old address (redirects) |
-| --- | --- | --- |
-| Needs you | `/needs-you` | `/attention` |
-| Personal Assistant | `/assistant`: opens the caller's personal-Workspace Assistant Thread with the documented `thread.create` opener (no message, no Turn) | `/chat` |
-| New | `/new`: the selected-Workspace starter. Its first message goes to the caller's private Assistant Timeline in that Workspace, resolved by the documented private `thread.create` opener (Core gets or creates it). It is never picked from navigation rows, so it never reaches a shared Chat or a private Knowledge Manager Thread | — |
-| Thread | `/w/:workspaceId/t/:threadId`: one route for Chat, Task and Goal; the page adapts to the activity | `/chat/:w/:t`, `/tasks/:w/:t`, `/goals/:w/:t` |
-| Goal Artifact review | `/w/:workspaceId/t/:threadId/artifacts/:artifactId` | `/goals/:w/:t/artifacts/:a` |
-| Search | `/search?q=` (palette via ⌃K / ⌘K) | — |
+| Concept | UI label |
+| --- | --- |
+| Private conversation with the Core Assistant | Personal Assistant |
+| Queue of what waits for a person | Needs you |
+| Activity of a Thread | Chat · Task · Goal; Needs repair when it is unknown |
+| One Turn | Run |
+| Choice of model | Model |
+| Reasoning effort | Thinking |
+| Amount of detail in a Thread | Summary / All activity |
+| Gallery of components | All components, under Appearance |
+| Evidence and records for administrators | Diagnostics |
+| Models, accounts and routes | Models and providers |
 
-The Thread route takes its activity from the opener (a sidebar row, a redirected typed address, a new Goal), then from the navigation row, then Chat; the activity stays fixed for the visit.
+Daily UI shows no identifiers, hashes, file paths or internal words. `apps/web/src/app/ui-copy.test.ts` and the check in the timeline copy module hold the lists. The inspector and Diagnostics may show records as they are.
 
-### 3.2 Main panel — the focused work surface
+**Addresses.** One address for each destination; an old address redirects and keeps its search and hash.
 
-- **Centered, single column, top-to-bottom.** Avoid left/right content splits inside the main panel unless a workflow *genuinely* needs comparison.
-- **Compact stacked header** (~52px): breadcrumbs → current context, the goal **phase stepper** (§9.5) where relevant, and right-aligned actions.
-- **Thread title bars are scarce space.** Preserve the longest practical Thread name before secondary state. Compact icon-only actions are preferred when the symbol is established and every control supplies an accessible name plus a hover and keyboard-focus hint. Rename, Archive, and Side panel use 20px non-shrinking glyphs in 32px square controls with zero horizontal padding. Rename and Archive sit immediately beside the Thread name because they act on it; the optional Side panel toggle occupies the far-right edge, leaving the center available for future Worker counts, Goal status, and other Thread state.
-- **Conversation column** caps at ~760px, centered, `20px` gap between items.
-- **Composer docked at the bottom** of every active work surface — the rule is: *on every surface, the bottom bar is where you talk to the AI* (D-007).
+- `/needs-you` is the start page.
+- `/assistant` opens the private Assistant Thread of the caller.
+- `/new` starts work in the selected Workspace. The first message goes to the private Assistant conversation of the caller there, never to a shared Thread.
+- `/w/:workspaceId/t/:threadId` is the one address of a Thread. The page adapts to Chat, Task or Goal.
 
-### 3.3 Right Side panel — optional auxiliary index, never required
+### 3.2 Main panel
 
-The **Side panel** only mirrors and indexes Thread auxiliary information. Its current Chat projection is the Thread's Artifact and file-change index, not the global Artifact inventory; future accepted projections may add approvals, activity, Worker, or Goal context without making the panel canonical. D-006: turning it off must never block a core action. Its Approvals tab reads "Approve in conversation" and points back to the Thread; it carries "you *can* look," never "you *must* do." The Thread header toggles the panel. The conversation region keeps a 32rem minimum width within the supported workbench. The 15rem panel docks beside it only when the Thread container is at least 47rem wide; below that threshold it overlays the right side without changing the conversation or composer width. The non-modal panel includes its own Close control, which returns focus to the header toggle.
+- **One centered column.** Do not split the main panel unless the work needs a comparison.
+- **Thread header:** the name first, because it is the scarcest space. Rename and Archive are 32px icon buttons beside it, each with an accessible name and a hint. A Task also names the Goal it belongs to. The state appears when the Thread is archived or its last run failed or was interrupted. At the end are Stop run, with a line that says what stopping does, and the view choice (Summary / All activity). A phone header leaves out the trigger line, and Stop run moves to the composer.
+- **View choice.** Summary shows messages, decisions, outputs and outcomes, and counts the steps. All activity also shows each step. A desktop browser keeps the choice; a phone starts with Summary.
+- **Timeline:** entries are grouped by run, in order, and say what started the run and how it ended. A line shows what is happening now. A person who returns finds "New since you were here", with a short count of what changed since then.
+- **Needs you bar:** decisions that wait in this Thread are pinned above the timeline and lead to the exact request.
+- **Composer:** at the bottom of a Thread. On every work surface the bottom is where people talk to the AI.
+- **Goal page:** the board of the Goal comes first (intent, cards with their Tasks, Plan, decisions), then what needs a person, then the timeline of the Coordinator.
 
-Because the rail is optional, **required actions surface through three non-rail channels** (D-006), by urgency: **(1) in-thread inline** (primary) — approval / needs-review cards grow next to the work (board 04); **(2) global queue + counts** — the Needs you queue + nav/workspace count badges; **(3) light toast** — transient, dismissible notice for background events, with a "View" action back to the source, never blocking.
+### 3.3 Inspector
 
-### 3.4 Viewport floor — desktop workbench, 600×600
+The inspector shows the details of one run that daily UI leaves out: identifiers, raw outputs, audit links, supplied Skills and activity that the worker reported. It is 15rem wide beside the conversation when the Thread is at least 47rem wide, and lies over the right side when it is narrower. It has its own Close control and does not trap focus. On a phone it is a sheet (§3.4).
 
-OpenKit is a **productivity/supervision tool**, so the design prioritizes the desktop workbench that shows the most information at once. **The supported minimum viewport is 600×600.** At widths below 800px, the left navigation defaults to closed and opens through a top navigation button as an overlay drawer, preserving the main column's readable width. At 800px and above it remains a persistent sidebar. The shell, centered main column, and composer dock must remain usable and free of horizontal overflow at the supported floor. See §12 for the full responsive contract (responsive, but **not** mobile-first).
+**The inspector is never required.** Anything that needs a person appears in the Thread itself, in Needs you with its counts, and, when it is urgent, as a toast (§9.10).
+
+### 3.4 Phone layout
+
+The phone is a supported layout. The shell has no minimum viewport.
+
+- **Section bar:** below 800px five buttons sit at the bottom: Needs you, Assistant, Knowledge, Artifacts and More. Each label stays on one line. More opens the drawer with the content of the sidebar. The bar hides while a text area has focus, so the composer keeps the space above the keyboard.
+- **One line above the timeline** joins what is happening now with the count of decisions. It opens the next decision.
+- **Sheets** replace panels. A decision opens at full height with its commit buttons in a fixed band at the bottom. The steps and the inspector open at 60% of the height and can expand. At most two sheets are stacked. Back closes the top sheet and stays on the Thread.
+- **Dialogs** become full-height sheets with full-width buttons (§9.15).
+- Safe areas pad the shell, the composer and the sheets.
 
 ---
 
@@ -239,15 +201,15 @@ Values come from `@adobe/spectrum-tokens` (pinned exactly) through the generated
 
 ### 4.2 Status colors — the status vocabulary
 
-Status is **always text + semantic color**. Five families, mapped to a fixed vocabulary so the same state always reads the same way. A StatusLight (§9.3) draws the family's ink step as its dot beside default-color text; a Badge uses the Spectrum 2 subtle status background with a readable ink step of the same family; both resolve per color scheme (§4.5), so the *meaning* is constant while the *look* follows the scheme.
+Status is **always text and semantic color**. There are five families, and each word belongs to one family, so the same state reads the same way everywhere. A StatusLight (§9.3) draws the ink of the family as a dot beside text in the default color; a Badge uses the subtle background of the family with readable ink. Both follow the color scheme, so the meaning stays while the look changes.
 
 | Family | Words it owns |
 |---|---|
-| **Informative** (blue family) | Running · Executing · In progress · Streaming |
-| **Notice** (orange family) | Needs review · Awaiting approval · Awaiting plan approval · Blocked |
-| **Positive** (green family) | Done · Completed · Approved · Ready |
+| **Informative** (blue family) | Running · Working · In progress |
+| **Notice** (orange family) | Needs you · Needs review · Awaiting approval · Blocked |
+| **Positive** (green family) | Done · Finished · Approved · Ready |
 | **Negative** (red family) | Failed · Rejected · Error |
-| **Neutral** (gray family) | Idle · Paused · Draft · Queued · Cancelled |
+| **Neutral** (gray family) | Idle · Paused · Draft · Queued · Stopped · Interrupted · Cancelled · Archived |
 
 Do not invent new status hues, and do not reuse a family for a meaning outside its column.
 
@@ -257,24 +219,24 @@ Human = **circle** avatar with initials. Worker agent = **rounded-square** avata
 
 - **Scout → seafoam**, **Quill → purple**, **Ledger → indigo**, **Pixel → orange**, **You → blue**.
 
-The canonical roster is **four workers** (Scout / Quill / Ledger / Pixel) plus the human (SW), kept consistent across all sample data (D-005).
+Sample data uses these four workers and one person.
 
 ### 4.4 Prohibitions
 
-No decorative gradients, blurred/bokeh backgrounds, floating orbs, or hero compositions. No hard-coded stone/slate text classes. **No raw Spectrum global tokens and no ad-hoc hex, spacing, or radius literals in component markup** — only bridge-produced semantic tokens (§4.6). This is enforced mechanically by the token-parity check in the rebuild-stack spec.
+No decorative gradients, blurred backgrounds, floating shapes or hero compositions. **No raw Spectrum tokens and no literal color, spacing or radius values in component markup**, only the semantic tokens of §4.6. The tests in `apps/web/src/test/` enforce this.
 
 ### 4.5 Appearance: mode × style
 
-Appearance has two independent choices (engineer decision 2026-11-18). **Mode** picks the color scheme; **Style** picks the look. Every scheme-dependent semantic token is a `light-dark()` value, so it resolves from the element's `color-scheme`; every style value comes from `@adobe/spectrum-tokens` through the generator (§4.6). Worker-identity hues and status families are the same in every style; the OpenKit logo (§8.2) is the same everywhere.
+Appearance has two independent choices. **Mode** picks the color scheme; **Style** picks the look. Every scheme-dependent semantic token is a `light-dark()` value, so it resolves from the element's `color-scheme`; every style value comes from `@adobe/spectrum-tokens` through the generator (§4.6). Worker-identity hues and status families are the same in every style; the OpenKit logo (§8.2) is the same everywhere.
 
 - **Mode.** **System** (default): the root declares `color-scheme: light dark` and follows the operating system's preference; `<meta name="color-scheme" content="light dark">` makes native controls and scrollbars follow too. **Light** / **Dark**: the user's override sets `data-color-scheme` on the document root.
 - **Style.** **Spectrum** (default): Spectrum 2 neutral grays and the blue accent. **Classic**: **Paper** in light mode (warm gray layers with a paper page one step below white and lighter sheets, pine-green accent from the Spectrum green ramp) and **Noir** in dark mode (warm near-black layers on the Spectrum dark scale, gold accent from the Spectrum yellow ramp with dark text on it). Classic sets `data-style="classic"` on the root, so under System it follows the OS like Spectrum. Warm grays keep the OKLCH lightness of each Spectrum gray step and take the Spectrum brown hue at a small fixed chroma; text, borders, fills and layers all use them. Negative fills keep white text in every style.
 
-**Switching model.** Both choices live in **Settings → Appearance** as compact sample cards with accessible radio labels: Mode (System shows light and dark halves in the current style) and Style (each card shows the schemes the current mode can show). They persist locally (`openkit-theme`) and restore on reload; earlier stored themes migrate (Spectrum becomes Light, Paper becomes Classic in Light, Noir becomes Classic in Dark). The choice never lives in a global header or on the sign-in page. Previews that must show a fixed scheme or style (the sample cards, the gallery's "Light and dark side by side" option) pin their own subtree with `.ok-scheme-light` / `.ok-scheme-dark` and `.ok-style-spectrum` / `.ok-style-classic` and never change the stored choice.
+**Switching model.** Both choices live in **Settings → Appearance** as compact sample cards with accessible radio labels: Mode (System shows light and dark halves in the current style) and Style (each card shows the schemes the current mode can show). They are stored in the browser and restored on reload. The choice never lives in a global header or on the sign-in page. Previews that must show a fixed scheme or style (the sample cards, the gallery's "Light and dark side by side" option) pin their own subtree with `.ok-scheme-light` / `.ok-scheme-dark` and `.ok-style-spectrum` / `.ok-style-classic` and never change the stored choice.
 
 ### 4.6 Token bridge (the reconciliation anchor)
 
-A single bridge source file maps Spectrum tokens (global + semantic) to the OpenKit semantic theme consumed by code, and is the one place both color schemes are expressed for the app: `apps/web/scripts/gen-tokens.mjs` writes `apps/web/src/styles/spectrum.generated.css` (allowlisted Spectrum 2 tokens as `light-dark()` values, plus the Classic style: warm grays derived from the Spectrum gray and brown ramps and `--s2-classic-*` role values) from the pinned `@adobe/spectrum-tokens` package, and `apps/web/src/styles/tokens.css` maps the semantic roles onto it. The **same values back both sides** of the design loop — the Spectrum design authored in Claude Design and the Tailwind theme compiled into `apps/web`. Component code consumes only these semantic tokens. Contract, parity test, and layer boundaries are owned by [`legacy:docs/specs/20260710-web_ui_rebuild_stack.md`](legacy:docs/specs/20260710-web_ui_rebuild_stack.md).
+`apps/web/scripts/gen-tokens.mjs` takes the pinned `@adobe/spectrum-tokens` package and writes `apps/web/src/styles/spectrum.generated.css`: the allowed Spectrum 2 tokens as `light-dark()` values, and the values of the Classic style. `apps/web/src/styles/tokens.css` maps the semantic roles onto them, and `apps/web/src/styles/theme.css` gives them to the Tailwind utilities. Components use only these semantic tokens. The same values serve the boards and the code. Tests compare the files with the package.
 
 ---
 
@@ -297,8 +259,8 @@ Key roles: page and dialog title `22px/800` (27 touch, S2 heading M); display `2
 
 - **Spacing ramp (px):** 2 · 4 · 8 · 12 · 16 · 24 · 32 · 40 · 48 · 64. Compact by default; group with tone and spacing, not boxes.
 - **Control heights** are Spectrum 2 `component-height-*` tokens: S 24 · **M 32 (default)** · L 40 on desktop; 30 · 40 · 50 on a coarse pointer. Buttons, Pickers, text fields, nav rows and Tabs draw at the token height; dense contexts (card actions, inline approvals, toolbars) use S; L is for a rare emphasized call to action.
-- **Hit area:** on a coarse pointer every button and link gets a centered 44×44px minimum hit area from a transparent pseudo-element, so the drawn control keeps its scale while touch stays at least 44px. A fine pointer keeps the drawn size (S2 desktop). Neighbouring controls keep at least 8px between them on touch, and small ones enough that the 44px areas do not overlap (ActionGroup). No global minimum height on buttons or inputs, and no 44px height override on a control (the scale-guard unit test fails on `h-11` / `size-11` / `min-w-11`; the composer action row is the one listed exception until slice B3).
-- **Pill buttons:** side padding is the S2 pill edge-to-text token for the size (12 · 16 · 20 desktop, 15 · 20 · 25 touch). Minimum width is 3 × the height (S2's floor is 2.25 ×), so a one- or two-word label stays a slim pill, never a near-circle; the floor applies to plain-text labels only, not to icon buttons or toggles (a segmented choice such as Work | Full). Radius stays full (height / 2). Button sizes live in the CSS components layer, so a call site's utility can still override them.
+- **Hit area:** on a coarse pointer every button and link gets a centered 44×44px minimum hit area from a transparent pseudo-element, so the drawn control keeps its scale while touch stays at least 44px. A fine pointer keeps the drawn size (S2 desktop). Neighbouring controls keep at least 8px between them on touch, and small ones enough that the 44px areas do not overlap (ActionGroup). No global minimum height on buttons or inputs, and no 44px height override on a control, except in the action row of the composer (a test checks this).
+- **Pill buttons:** side padding is the S2 pill edge-to-text token for the size (12 · 16 · 20 desktop, 15 · 20 · 25 touch). Minimum width is 3 × the height (S2's floor is 2.25 ×), so a one- or two-word label stays a slim pill, never a near-circle; the floor applies to plain-text labels only, not to icon buttons or toggles (a choice such as Summary / All activity). Radius stays full (height / 2). Button sizes live in the CSS components layer, so a call site's utility can still override them.
 - **Radius:** 4 chips/swatches · **8 cards, inputs, menus, nav, kanban cards** · 10 item/dialog cards · 16 composer & user bubble · full (pill) for buttons, chips, avatars, phase pills. Radii come from Spectrum's corner scale expressed as bridge tokens only — no ad-hoc literals.
 - **Borders:** 1px default control border; 2px emphasized/selected/focus.
 - Use stable dimensions for fixed-format controls (theme cards, composer, counters, badges); dynamic content must not resize surrounding layout.
@@ -307,8 +269,8 @@ Key roles: page and dialog title `22px/800` (27 touch, S2 heading M); display `2
 
 ## 7. Elevation & motion
 
-- **Elevation is for floating layers only.** Resting cards, the decision card and Kanban cards have **no shadow**: they separate by tone (`layer-1`) or a hairline. Menus / popovers / toasts `0 4px 12px rgba(0,0,0,.14)`; dragged items lift; modals `0 12px 40px rgba(0,0,0,.24)`. In dark mode menus and dialogs also draw a 1px border (S2 popover border opacity 0 light / 1 dark). The surface-guard unit test allows `shadow-ok-card` only in the composer until slice B3.
-- **Motion is quick and confident:** 130ms micro (hover/press), 160ms control, 190ms overlays, on `cubic-bezier(0.45,0,0.4,1)`. No long, showy transitions. **Motion guard:** under `prefers-reduced-motion: reduce` a base-layer rule ends every transition and animation at once (state changes stay, movement goes); e2e `surfaces.spec.ts` measures it.
+- **Elevation is for floating layers only.** Resting cards, the decision card and Kanban cards have **no shadow**: they separate by tone (`layer-1`) or a hairline. Menus / popovers / toasts `0 4px 12px rgba(0,0,0,.14)`; modals `0 12px 40px rgba(0,0,0,.24)`. In dark mode menus and dialogs also draw a 1px border (S2 popover border opacity 0 light / 1 dark). The composer is the one resting surface with a faint shadow.
+- **Motion is quick and confident:** 130ms micro (hover/press), 160ms control, 190ms overlays, on `cubic-bezier(0.45,0,0.4,1)`. No long, showy transitions. **Motion guard:** under `prefers-reduced-motion: reduce` a base-layer rule ends every transition and animation at once (state changes stay, movement goes).
 - **Focus outline:** S2 keyboard focus is a 2px solid outline in the focus color, 2px off the control, always visible for keyboard use. It is an `outline`, never a box-shadow ring, so it survives forced colors and never paints a gap in the canvas color. Switch and radio draw it on their drawn control; a composite field (composer box) draws it on the box when its textarea has keyboard focus.
 
 ---
@@ -317,13 +279,13 @@ Key roles: page and dialog title `22px/800` (27 touch, S2 heading M); display `2
 
 ### 8.1 UI icons
 
-- **Spectrum workflow icons**, monochrome, single-path, tinted with `currentColor`. Sizes are the S2 `workflow-icon-size` tokens: small 16 · medium 20 · large 22 on desktop, 18 · 24 · 28 on a coarse pointer. An icon without an explicit size follows its control: S controls (ActionButton / Button `sm`, the context tag) carry small icons, M controls medium, L controls large.
-- Icons are baked as **tintable data-URI mask variables** (`--ic-*`); each `.ok-i` reads `--i:var(--ic-name)` (D-013 — external SVG mask files were tainted by the preview serve endpoint and rendered as solid squares; do not reintroduce them).
-- In the implemented app, **Iconify + Remix Icon** is the runtime icon stack (unchanged from the prior app and confirmed by the rebuild-stack spec). Do not handcraft new SVGs when an appropriate icon exists. Icon-only controls must carry an accessible label.
+- **Remix Icon** glyphs, compiled into the app as inline SVG and tinted with `currentColor`. `apps/web/src/primitives/Icon.tsx` lists the glyphs in use. Do not draw a new icon when a suitable one exists.
+- Sizes are the S2 `workflow-icon-size` tokens: small 16 · medium 20 · large 22 on desktop, 18 · 24 · 28 on a coarse pointer. An icon without a size follows its control: small controls carry small icons, medium controls medium, large controls large.
+- An icon-only control has an accessible label and a hint.
 
 ### 8.2 The OpenKit logo
 
-The logo is a brand asset, not a UI icon: it is gold in every theme and never takes `currentColor` (D-015). The generator (`apps/web/scripts/generate-brand.mjs`) owns every coordinate; this section owns the concept, the number system, and the rules the generator implements. Never hand-edit a generated asset; change the generator and regenerate.
+The logo is a brand asset, not a UI icon: it is gold in every theme and never takes `currentColor`. The generator (`apps/web/scripts/generate-brand.mjs`) owns every coordinate; this section owns the concept, the number system, and the rules the generator implements. Never hand-edit a generated asset; change the generator and regenerate.
 
 **Concept.** A rotating vortex, read as a galaxy, a black hole, or a magic gate, forms the **O** of OpenKit: three nested open bands of different widths turn inward. A big four-point star sits in the outer band's opening, and two small stars circle the O toward the lower left. The feel is friendly and reliable, yet lively and imaginative: no sharp points anywhere (round band caps; the stars carry a thin round-join stroke that softens their tips), even spacing, and a loose, non-mechanical star rhythm.
 
@@ -383,7 +345,7 @@ The bands turn clockwise about the O centre, one full turn each, from the inside
 - **Loader.** Use it for app-level loading before any content shape exists. Today that is the Web boot splash, which shows before the bundle mounts. Data loading inside a surface keeps skeletons (§9.12); never use the logo as a control spinner.
 - **Standby.** Use it for waiting and idle states. No current surface uses it; a surface that adopts it records that here.
 - **Logo motion and §7.** Logo motion is a brand moment and is exempt from the UI motion durations in §7. It never applies to controls.
-- **Sidebar.** The sidebar brand row shows the static wordmark (§3.1).
+- **Sidebar.** The sidebar brand row shows the small mark (§3.1).
 
 **Asset kit.** The kit lives in `apps/web/public/brand/`:
 
@@ -402,264 +364,222 @@ Regenerate the kit with `pnpm --filter @openkit/web brand:generate`. A unit test
 
 ---
 
-## 9. Components & patterns
+## 9. Components and patterns
 
-The component set below is also the **A2UI catalog seed** (D-011): generated surfaces may only compose whitelisted OpenKit primitives, always styled by us — a generated surface is indistinguishable from built UI except for a "Generated" tag. All class names are prefixed `ok-`.
+Components live in `apps/web/src/primitives/`. The gallery under Settings, Appearance shows them. Class names of the design system start with `ok-`.
 
 ### 9.1 Conversation items
-- **User message** (`ok-msg-user`): soft sunken bubble, 16px radius, with a name and circular initials avatar. The authenticated human's messages and identity row align right and carry a You marker; other humans align left.
-- **Assistant message** (`ok-msg-assistant`): left-aligned calm *unboxed* flow with a square avatar and a small identity meta row (avatar · author · time · optional `via` channel tag). Assistant report text renders Markdown with scoped semantic typography for headings, lists, links, quotes, and code. Headings start below the page heading; wide code and tables scroll within the message. Raw HTML stays literal, images remain text rather than loading external resources, and links cannot execute code. Human messages and raw diagnostic/evidence content remain verbatim; rendering never changes the stored message.
-- **Item card** (`ok-item-card`): in-stream system events — mode transitions, task status, approvals, results. Two looks: a **decision** (needs your input, an approval request) is the one boxed item, a 10px card on `layer-1` with no border and no shadow, actions under the text; every other item is an unboxed **row** (20px kind icon in the family ink, title, meta). `data-item-look` exposes the look. Never louder than needed.
 
-### 9.2 Composer (`ok-composer`)
-This section is the visual projection of the observable Composer contract owned by `legacy:docs/specs/20260831-unified_conversation_composer.md`; that specification decides behavior when the two differ.
+- **Message of a person:** a soft bubble with 16px radius, a name and a round avatar. The messages of the viewer align right and carry a You marker; the messages of other people align left.
+- **Answer of an agent** (`ok-msg-assistant`): calm text without a box, with a square avatar and a line for author, time and channel. Markdown gives headings, lists, links, quotes and code. Headings start below the page heading, and wide code and tables scroll inside the message. Raw HTML stays literal, images load nothing from outside, and a link cannot run code. Messages of people and raw evidence are shown word for word.
+- **Item** (`ok-item-card`): a **decision** that waits for a person is the one boxed item, a card on `layer-1` without border or shadow, with its actions under the text. Every other item is a plain row with an icon, a title and details.
+- **Decision:** it shows the exact effect before Approve is possible, and says beside each control what the control does. When a question or an approval is settled, the same item shows the answer, who gave it and when.
 
-The Composer is one friendly rounded container with 16px radius, card surface, faint shadow, a visually spacious upper text-entry region, and one lower action row. The text-entry region is the first content inside the container, with no title or mode-label row above it. The larger chat starter and bottom-docked Thread form use the same component; exact sizing, growth, scrolling, and keyboard behavior are defined only by `legacy:docs/specs/20260831-unified_conversation_composer.md`.
+### 9.2 Composer
 
-The lower action row follows one fixed visual order: attachment `+`, conversation-target selector, flexible spacer, logical-model selector, and circular accent send button. `+` opens the existing Artifact reference and attachment upload chooser, with access to pre-send Advanced settings for an explicit Worker environment choice when starting Task work. Advanced settings default to a new environment; retained-environment provenance, eligibility and submission behavior are owned by the Composer specification. The target selector may show built-in Assistant, a running Coordinator, the Workspace Knowledge Manager, pinned warm workers, running worker Threads, and `New Shard + Worker`; that last label creates a new Task execution Thread and does not create a durable Shard entity. The model selector shows only logical model IDs and product-safe labels admitted for the selected target; it never exposes a Provider profile, Provider-native model, account slot, private route, Sandbox, Harness, process, or AgentSession identity.
+One rounded container (16px radius, card surface) with the text area on top and one row of controls below. The start page and the Thread use the same component.
 
-Selected Artifacts and attachments appear as removable context chips between the text region and lower action row without changing their canonical owners. Enabled state, accessibility, failure retention, and keyboard behavior follow the owning Composer specification rather than being duplicated here.
+- **Row of controls, in this order:** add an Artifact or a file, the agent to talk to, Model, Thinking, dictation, and a round Send button. Dictation appears only when transcription is configured.
+- A conversation with the Assistant does not show the agent choice. Elsewhere the choice offers the Assistant, a running worker or Coordinator, the Knowledge Manager, and New Task.
+- The Model choice shows product labels only, never a provider route, an account or a Sandbox. Thinking appears when the model offers levels.
+- The menu for files also holds Advanced settings for work in a Task, where a person can choose a kept Sandbox instead of a fresh one.
+- Chosen Artifacts and files appear as removable chips between the text and the controls.
+- **Files are confirmed once more:** before files go to a worker, a dialog shows the text, the files and the Workspace that receives them.
+- While a Task runs, Send becomes Steer when the run accepts input. Otherwise the draft stays, and the composer says why.
+- A failed send keeps the draft. When it is unknown whether the message arrived, the composer offers Check, which repeats the same request (§9.12).
+- Enter sends and Shift+Enter adds a line.
 
 ### 9.3 Buttons, status, fields
-- **Buttons** are Spectrum 2 pills in three sizes (§6: `sm` 24, `md` 32 default, `lg` 40 desktop) for the actions of a view or dialog. Roles: `accent` = the one main action of a view (at most one visible per view; `data-variant` exposes the role to the e2e check), `primary` = a strong neutral action, `secondary` = Cancel / Not now / Back, `negative` = only the confirmation step of a destructive action. Each role has `fill` and `outline` styles (secondary defaults to outline, the others to fill), plus a **disabled** state (disabled bg/content/border tokens). A Button never stretches across its container except in a phone dialog footer.
-- **ButtonGroup**: Buttons 16px apart, wrapping; `align="end"` for dialog footers.
-- **ActionButton**: toolbar, inline and repeated row commands (Copy, Retry, Open, More, composer tools) are ActionButtons, not Buttons: 8px radius, medium weight, the same S/M/L heights, S2 edge-to-text padding; `isQuiet` has no fill until hover (rows, headers, inline), the default has a gray fill (toolbars). Icon-only is square and carries a `title` hint.
-- **ToggleButton**: an ActionButton with a selected state (a lens, Pin, Follow, a rating); `aria-pressed` follows the selection. Selected = neutral `primary` fill; a quiet toggle in a list selects with the row tint.
-- **ActionGroup**: related ActionButtons or ToggleButtons in one labelled row, 8px apart. On a coarse pointer, `sm` controls sit 14px apart so their 44px hit areas do not overlap (§6).
-- **Disclosure**: a section toggle (Notebook history, Maintain) is a quiet start-aligned ActionButton with a chevron and `aria-expanded`, never a full-width pill.
-- **StatusLight**: a colored dot plus plain text in default text color, no fill (S2 StatusLight). The dot is the status family's ink (≥3:1 against the surface, §4.2); the word carries the meaning. Dot 10px medium / 8px small on desktop (12 / 10 touch). Lifecycle and health states use StatusLight, not a filled pill.
-- **Badge**: a small filled label for counts and short categorical facts (a backend kind, `3 files`, `New`), 20px minimum height, 4px radius; `CountBadge` is the round count pill that renders nothing at 0.
-- **Tag**: a gray, non-interactive label for context and provenance (composer context, `via Slack` channel attribution, §9.7); 24px high, small icon, truncates with the full value in its title.
-- **Tooltip**: React Aria Tooltip on hover and keyboard focus, inverse fill (the toast tokens), at most 160px wide on desktop (200 touch); a short supplement, never the only place a fact lives. Icon-only controls get theirs from `title`.
-- **Fields**: TextField, Picker (a single choice from a list; formerly Select), Switch and RadioGroup at the M height (32 desktop, 40 touch), 8px radius; default / focus / with-value / invalid / disabled states. In one form row a TextField, a Picker and an M Button share one height. **Labels** sit above the control in 12px regular muted text (`ok-field-label`), never bold; help and error text sit below in 12px. **Switch** track 26×16 (34×20 touch) with an inset handle; **Radio** circle 14px (18 touch), selected = thick accent ring; RadioGroup `look="cards"` keeps the card choice (theme pickers). Picker options show the selection with the row tint and bold text, no check glyph. Native controls or React Aria equivalents — never decorative divs.
 
-### 9.4 Avatars, nav rows, count badges
-Circle (human) / rounded-square (worker) avatars per §4.3, default and `sm` sizes. Nav items, workspace rows, thread rows, and workspace sub-items share one quiet row grammar (hover = `overlay-hover`, active = `selected` tint + accent text + bold). **Count badges** (`ok-nav-count`) mark required work outside the rail.
+- **Buttons** are pills in three sizes (§6) for the actions of a view or dialog. Roles: `accent` is the one main action of a view, `primary` a strong neutral action, `secondary` Cancel, Not now or Back, and `negative` stopping work or the confirming step of a destructive action. Each role has a `fill` and an `outline` style. A Button stretches across its container only in the footer of a phone dialog.
+- **ButtonGroup:** Buttons 16px apart, wrapping; `align="end"` for dialog footers.
+- **ActionButton:** for toolbars, rows and inline commands (Copy, Retry, Open, More): 8px radius, medium weight, the same three heights. `isQuiet` has no fill until hover; the default has a gray fill. An icon-only ActionButton is square and has a hint.
+- **ToggleButton:** an ActionButton with a selected state (a view choice, a rating); `aria-pressed` follows the selection.
+- **ActionGroup:** related ActionButtons or ToggleButtons in one labelled row, 8px apart. On a coarse pointer small controls sit 14px apart, so their hit areas do not overlap (§6).
+- **Disclosure:** a section toggle is a quiet ActionButton at the start of the line with a chevron and `aria-expanded`, never a full-width pill.
+- **StatusLight:** a colored dot and plain text without a fill, for the state of work or health. The dot uses the ink of its status family with a contrast of at least 3:1; the word carries the meaning.
+- **Badge:** a small filled label for a count or a short category (`3 files`, `New`). `CountBadge` is the round count and shows nothing at 0.
+- **Tag:** a gray label for context and origin, without interaction (composer context, `via Slack`). It truncates and keeps the full value in its title.
+- **Tooltip:** on hover and keyboard focus, with inverse fill. It adds to a fact and is never its only place. An icon-only control gets one from `title`.
+- **Fields:** TextField, Picker (one choice from a list), Switch and RadioGroup at the medium height with 8px radius, and with states for focus, invalid and disabled. In one row a TextField, a Picker and a Button share one height. The label sits above the control in small muted text (`ok-field-label`), help and error text below. RadioGroup `look="cards"` shows the choices as cards. The options of a Picker show the selection with the row tint and bold text.
 
-Conversation hover/focus hints are compact, non-interactive previews: show at most three title lines with contained overflow and keep the activity/state description separate. Prefer placement beside the rail (below the row when rows span the viewport, under 800px), constrain the hint to the viewport, and let pointer input pass through so adjacent navigation rows remain clickable. Keep the complete title in the row's accessible name and the conversation itself.
+### 9.4 Avatars, navigation rows, count badges
 
-### 9.5 Goal phase stepper (`ok-phases`) — D-009
-Replaces the lone status chip in the goal header: **Draft › Plan › Execute › Review**, current phase lit (informative, or notice if it's a gate). Blocked / paused detail stays on chips *inside* the content, never on the stepper. Present on goal boards 05 / 05b / 05c / 06 / 21.
+People have a round avatar, workers a rounded square (§4.3). All navigation rows share one quiet look: hover tint, and for the active row the selected tint with bold accent text. Count badges mark work that waits for a person.
+
+The hint of a Thread row is a compact preview without interaction. It shows at most three lines of the name and keeps the state apart from it. It sits beside the sidebar, or below the row on a phone, stays inside the viewport, and lets the pointer pass through to the rows near it.
+
+### 9.5 Goal phase stepper (`ok-phases`)
+
+Draft › Plan › Execute › Review, with the current phase lit: informative, or notice when it waits for a person. It shows the lifecycle only; blocked or paused detail stays in the content. The component is in the gallery, and no screen uses it yet (§11).
 
 ### 9.6 Turn separators (`ok-turn-sep`)
-A light labeled divider that groups the items of one **Turn** (a bounded execution step/attempt) without boxing the stream. Quiet by default; can carry a one-line note. Reflects the `Thread → Turn → Item` work model.
 
-### 9.7 Channel attribution (`ok-via`) — D-008 → channel
-Every item can say **where** it came from: a quiet `via remote MCP` / `via Slack` tag next to the initiator. This makes the Web UI the single visible layer for work driven from *any* channel.
+A light labelled divider that groups the items of one run without a box around the stream.
 
-### 9.8 Kanban (goal board lens, `ok-kanban`)
-250px borderless columns on `layer-1` (10px radius; the header is the title plus a count Badge), 8px-radius shadowless cards with title + worker avatar + meta. **Drag = command, never free arrangement** (D-007): within-column = reprioritize; To do → In progress = "start now"; dragging into Done is forbidden (use the card menu's "Skip this step"). Card menu: Prioritize / Reassign / Skip / Pause. Cards open **back into the conversation** — the board indexes the thread, never a parallel world.
+### 9.7 Channel attribution
+
+An item can say **where** it came from: a quiet Tag such as `via Slack` next to the author. The Web UI is the one place that shows work from every channel.
+
+### 9.8 Kanban (`ok-kanban`)
+
+Columns of 250px on `layer-1` without a border, with a title and a count, and cards of 8px radius without a shadow that show a title, the avatar of the worker and details. A board is a view of a Goal, never a place of its own: a card opens the conversation. Dragging a card is a command to the Goal, never free arrangement, and never a way to mark work as done. The component is in the gallery, and no screen uses it yet (§11).
 
 ### 9.9 Artifact rows (`ok-artifact-row`)
-Icon · name · meta (mono diff `+/−`, time). Artifacts are first-class durable outputs; a completed turn always leaves visible evidence of output, reachable from the main flow (board 12 adds a provenance rail: created-by, plan step, versions, evidence + a review gate).
 
-Thread Artifact references expose View content in both the stream and side index. Both entry points distinguish saved outputs with their recorded version from file-change records with their change kind; titles and paths wrap in full instead of truncating. Specific Artifact types come from loaded content, never guesses from the title. Inspection reads the referenced Workspace and Artifact, displays only a matching version, and provides loading, retry and close controls. Workspace-change Artifacts show recorded paths and available text diff with full escaped content; recorded review status is historical evidence, not current decision authority.
+Icon, name and details. An Artifact is a durable output, and a finished run shows its outputs in the main flow.
+
+- A reference in a Thread opens the exact version it names. When that version is not available, it says so and shows no other version.
+- A saved output reads differently from a record of changed files. Titles and paths wrap and are not cut.
+- The type comes from the loaded content, never from a guess based on the title.
+- Changes of a worker in files outside Git show their paths and the readable difference, and a person accepts or rejects them. A recorded review is evidence of the past, not a current permission.
 
 ### 9.10 Toast (`ok-toast`)
-The only floating layer. Dark, ≥340px, bottom-center, with a "View" action and a close button. Transient, dismissible, non-blocking — for events that finished while the user was elsewhere (D-006 #3). The toast inverts the canvas: a dark fill on the light scheme and a light fill on the dark scheme.
+
+A short notice about something that happened elsewhere, with View and a close button. It never blocks, and closing it removes nothing from Needs you.
+
+- **What makes a toast:** a decision that blocks work and that the viewer can take, a failure of work the viewer waits for, and work the viewer just started in another Thread. The end of successful work makes a toast only when the person turned that on under Appearance.
+- Nothing appears for the Thread that is already open. While a dialog or sheet is open, or the tab has no focus, a toast waits.
+- A decision stays until the person closes it. A failure or completion closes after 8 seconds, and the time stops while the pointer or the focus is inside.
+- At most three show at once, one on a phone; the rest join in "+N more". Several decisions of one Thread become one toast. An outcome appears in one tab only.
+- Place: bottom center above the composer; at the top on a phone. The fill is the inverse of the canvas.
 
 ### 9.11 Page scaffolding
-`ok-page` (centered, ≤1080px, 24px gap), `ok-page-title` (22/800, S2 heading M), `ok-page-sub`, `ok-eyebrow`, `ok-card` (generic 10px card: hairline border, card fill, **no shadow**), `ok-list-row` (hairline-separated table rows). Cards are for repeated items, modals, and meaningful grouped controls — **not** for every page section, and never cards inside cards. Every hand-rolled card carries `ok-card` so the e2e nested-card query (`.ok-card .ok-card`) covers it; it is 0 on every main route.
 
-### 9.12 System states and action outcomes — first-class
+A page (`ok-page`) is centered, at most 1080px wide, with 24px between its parts and a header of title, one line of explanation and actions. A card (`ok-card`) has a 10px radius, a hairline border and no shadow. Cards are for repeated items and groups of controls that belong together, not for every section, and never inside another card.
 
-Because the Web UI is a *visible follower* over NanoCore read models, every data-backed surface MUST define what it shows when it is not in the populated, happy state. These are first-class patterns, not afterthoughts, and they resolve from semantic tokens only (never raw palette).
+### 9.12 System states and action outcomes
 
-- **Loading (`ok-skeleton`).** Neutral placeholder bars on `--surface-skeleton`, shaped like the content they precede (a few lines for a card; rows for a list). Used while a read model is in flight. No spinners as the primary loading device.
-- **Empty (`ok-empty`).** A calm centered block: a soft round glyph, a short title ("Nothing here yet"), one line of plain guidance, and a single primary action ("New chat"). First-run onboarding (board 18) is the app-level case of this pattern. Empty means the read succeeded and returned nothing; data that is unavailable, denied, or failed to load uses the error or disconnected treatment, never the empty one.
-- **Error (InLineAlert).** An S2 in-line alert (2px family border, family icon at the end of the heading row, card fill): negative for a failure, notice for a blocked state the user can clear, informative for guidance. It carries a plain message and, when the owning operation allows a safe retry, a **Try again** action. Errors are stated in plain language; never a raw stack trace in the main flow (technical detail folds into Diagnostics, §13). A failed action keeps the user's relevant input for correction, except fields that the owning contract clears, such as secret material. **One alert per cause:** when several rows fail for the same reason (a locked Vault behind every provider's account list), the surface shows one alert naming the affected items and the one way out, not one banner per row.
-- **Disconnected.** The specific, important error case: NanoCore is unreachable ("Couldn't reach NanoCore."). Because the whole app follows NanoCore, a disconnected state must be **globally legible** (a persistent, quiet banner/affordance), while per-surface content degrades to its `ok-error` or last-known read model rather than blanking out. Reconnect is retryable and does not lose the user's place.
-- **Action outcomes.** An action the user starts shows a visible pending state until its owner settles it, then a plain success or failure. When the outcome is unknown, for example after a transport failure, the surface says so and offers only the inspection or retry that the operation's identity and effect contract allows.
-- **Disabled.** Individual controls can use disabled bg/content/border tokens; a whole surface without a stable backing contract is unpublished rather than exposed as inactive product UI (§11).
+Every surface that shows server data defines what it shows when the data is not there. These states are part of the design.
 
-### 9.13 Per-surface state matrix
+- **Loading (`ok-skeleton`):** neutral bars in the shape of the content. No spinner as the main sign of loading.
+- **Empty (`ok-empty`):** a calm centered block with a glyph, a short title, one line of guidance and at most one action. Empty means that the read succeeded and returned nothing. Data that is denied, unavailable or failed to load never looks empty.
+- **Error (InlineAlert):** a plain sentence, with **Try again** when a retry is safe. Negative for a failure, notice for something the person can clear, informative for guidance. No stack trace in the main flow. A failed action keeps the input of the person, except secrets. **One alert for one cause:** when several rows fail for the same reason, one alert names them and the way out.
+- **Connection banner:** one banner for the whole app says that OpenKit is offline, reconnecting or busy, or that the page is out of date and needs a reload. Offline, the banner says when the shown data was loaded; the data stays readable, actions that change something are disabled with a reason, and the place of the person is kept.
+- **Action outcomes:** an action shows that it is pending until the server settles it, and then success or failure. When the outcome is unknown, for example after a lost connection, the surface says so and offers only to check, or to repeat the same request. It never claims success or failure on its own.
+- **Actions that take other work with them:** before a person archives a conversation, deletes a Workspace, or cancels a Goal or a card, a dialog lists what is affected and what still runs. It says so when some of that work is not visible to the person.
+- **Disabled:** a single control may be disabled with a reason. A whole surface without a backing contract is not published (§11).
 
-Every Tier-A surface (§11) must specify all applicable states below before it is considered design-complete. "—" means the state does not apply to that surface.
+### 9.13 States of each surface
 
-| Surface | Loading | Empty | Error | Disconnected |
+A surface is complete when it covers every state that applies to it. All of them use the connection banner of §9.12.
+
+| Surface | Loading | Empty | Error | Offline |
 |---|---|---|---|---|
-| Chat starter / thread (01–03) | skeleton stream | "Start a chat…" | inline banner on send failure | global banner; composer disabled with reason |
-| Task thread (04) | skeleton items | — (always has the initiating turn) | inline banner | global banner; approvals read-only |
-| Goal plan / live / thread / board / completed (05/05b/05c/06/21) | skeleton plan + stepper | plan not yet drafted | inline banner; plan stays visible on mutation failure | global banner; steer bar disabled |
-| Artifact review (12) | skeleton preview + rail | no artifacts yet | banner + retry | global banner; review actions read-only |
-| Needs you (07) | skeleton queue | "You're all caught up" | banner + retry | global banner; counts marked stale |
-| Agents (08) | skeleton cards | no agents configured | banner + retry | global banner; readiness marked stale |
-| Automations (references 09/11/22) | definition and history row skeletons | no schedules; create paused for an existing Thread | safe inline denial/conflict; preserve draft; explicit refetch; never replay an unknown write | global banner; last-known reads stay distinct and changes are disabled |
-| Knowledge (14) | skeleton list | no entries yet | banner + retry | global banner; save disabled |
-| Settings + sub-pages (10/15/16/17/20) | skeleton form | — | inline field/save error | global banner; save disabled |
-| First run (18) | — | *is* the empty state | connect-runtime error inline | connect step shows retry |
-| Account access (references 18/10/11/22) | stable form geometry | initial access form | inline status region without layout shift | persistent NanoCore banner; committing action disabled with reason |
-| Workspace members and account-level My invitations (references 10/11/22) | Workspace management and My invitations row skeletons | owner remains visible; "No invitations" | preserve row geometry; inline status and retry placement | rows remain readable but stale; mutations disabled |
-| Thread Plane 1 Material workbench (references 05c/12/11/22) | material header, editor, revision, and review skeletons | explicit Open material or New material entry when authorized | preserve draft and accepted revision; inline failure | draft and last-known revision remain visible; handoff state stale and mutations disabled |
+| New and Chat | skeleton stream | invitation to write | alert at the composer; the draft stays | composer disabled with a reason |
+| Task | skeleton stream | says that it has not started | alert at the run or the composer | decisions read-only |
+| Goal | skeleton | notes of the Coordinator will appear here | alert; the board stays visible | changes disabled |
+| Artifact review | skeleton of preview and details | no artifacts yet | alert with retry | decisions read-only |
+| Needs you | skeleton queue | "You're all caught up" | alert that names the Workspace | counts marked stale |
+| Agents, Catalog | skeleton cards | none yet | alert with retry | state marked stale |
+| Automations | skeleton rows | no automations | alert; the draft stays; an unknown write is not repeated | last data; changes disabled |
+| Knowledge | skeleton list | no entries yet | alert with retry | save disabled |
+| Settings | skeleton form | — | alert at the field or the save action | save disabled |
+| First run | — | is the empty state of the app | alert at the step | the step offers a retry |
+| Sign-in and account | steady form | the form | status line without a shift of the layout | sending disabled with a reason |
+| Members and invitations | skeleton rows | "No invitations"; the owner stays visible | status at the row | rows readable; changes disabled |
+| Material | skeleton of editor and revisions | an entry to open or create one | alert; the draft and the accepted revision stay | the draft stays; changes disabled |
 
-### 9.14 Reference-backed surface composition
+### 9.14 Reference compositions
 
-Claude Design boards are a non-exhaustive reference library. A surface is **frame-backed** only when one finalized frame is explicitly named as its implementation oracle. A surface is **reference-backed** when the ledger below composes existing visual-language references with this guide's tokens, themes, primitives, layout, density, system states, responsive rules, and accessibility requirements. Reference-backed work does not claim 1:1 fidelity to any one board and does not require a new target frame.
+A surface is **frame-backed** when one finished frame is named as its model. Otherwise it is **reference-backed**: it combines existing boards with the tokens, components, states and accessibility rules of this guide, and needs no frame of its own. When the existing references leave a real visual question open, a person signs off a new frame first. A person approves the visual result in both cases.
 
-Accepted specifications alone own product behavior, operations, authority, lifecycle, conflict, privacy, and failure semantics. The reference composition below determines visual intent only. If those sources leave a genuinely new or ambiguous visual-language decision, author and human-finalize a new frame before implementation; the absence of a dedicated frame by itself is not ambiguity.
+The field `board` of each surface in `apps/web/src/app/surfaces.ts` names its boards. These surfaces combine several:
 
-| Surface | Reference composition | Deterministic visual intent |
+| Surface | Boards | What each one supplies |
 |---|---|---|
-| Automations | 09 Automations + 11 Components + 22 Themes | Board 09 supplies a compact repeated schedule list beside the create panel. Board 11 supplies form fields, status chips, action groups, confirmation dialogs, focus and loading treatments; board 22 supplies semantic theme parity. Show fixed intervals, responsible user and definition lifecycle before expandable bounded occurrence/range history. Keep admission, scheduler and execution outcomes separate. The recurring owner and Web projection specification own authority, lifecycle and failure behavior. |
-| Account access | 18 First run + 10 Settings + 11 Components + 22 Themes | Board 18 supplies the pre-workspace empty-state posture and centered entry focus; board 10 supplies compact form density and the Account placement for the authenticated action; board 11 supplies the existing name/email/password fields, buttons, inline status, disabled, and focus treatments; board 22 supplies light and dark scheme parity. Use neutral OpenKit account wording, the §3.4 viewport floor, and the §9.12-9.13 visual states. The Web projection specification owns admission, refetch, failure, privacy, and copy-truthfulness behavior. |
-| Workspace members and invitations | 10 Settings + 11 Components + 22 Themes | Board 10 supplies selected-Workspace owner-management and account-level **My invitations** placements. Board 11 supplies compact rows, grouped-list semantics, menus, dialogs, confirmation, status, skeleton, and focus treatments; board 22 supplies theme parity. Keep the current owner and effective role legible before secondary metadata and collapse row actions into an accessible menu when space tightens. The Web projection and multi-user specifications own reachability, operations, lifecycle, errors, and privacy. |
-| Thread Plane 1 Material workbench | 05c Goal thread + 12 Artifact review + 11 Components + 22 Themes | Board 05c supplies the Thread shell, lens posture, narrative continuity, and persistent steer composer; board 12 supplies precise review, provenance, comparison, and decision density; board 11 supplies tabs, editor, diff, revision controls, banners, and focus treatments; board 22 supplies theme parity. Keep Thread and Material as lenses rather than a permanent master-detail split, and let editor or comparison regions scroll internally. |
+| Automations | 09 + 11 + 22 | 09: a compact list of schedules beside the create panel. 11: fields, states, action groups and dialogs. 22: both color schemes. Show the schedule, the responsible person and the state of the definition before the history. Keep starting, waiting and running apart. |
+| Sign-in and account | 18 + 10 + 11 + 22 | 18: the centered entry before any Workspace. 10: compact forms and the place of the account. 11: fields, buttons, status and focus. 22: both color schemes. |
+| Members and invitations | 10 + 11 + 22 | 10: the place of member management and of My invitations. 11: compact rows, menus, dialogs and status. 22: both color schemes. The owner and the effective role come before other details; row actions go into a menu when space is tight. |
+| Material | 05c + 12 + 11 + 22 | 05c: the Thread shell and the composer. 12: review, origin and comparison. 11: editor, difference and revision controls. 22: both color schemes. The editor and the comparison scroll inside their own regions. |
 
-### 9.15 Overlays, tabs and data surfaces (S2)
-- **Dialog** (`ok-dialog`, `Modal` + `Dialog` + `DialogFooter`): title in S2 heading M (22 / 27 touch) at the heading weight, optional quiet close ActionButton beside it; 10px radius, modal shadow, 24px padding; S2 standard widths **S 400 · M 480 (default) · L 640**, minimum 288. The footer is a right-aligned ButtonGroup at the end of the body: `secondary` Cancel before the one main action, 16px apart. Below the 800px shell break the dialog is a **full-height sheet** (no radius, no shadow), and the footer stacks full-width Buttons with the main action on top. Only `primitives/Dialog.tsx` and the app shell drawer use `ModalOverlay` (surface-guard unit test).
-- **Popover and Menu** (`ok-popover`, `ok-menu-item`): 8px radius, menu shadow, 8px inset (S2 popover edge-to-content). Rows are M height (32 / 40) with an optional icon, a one-line description and a **shortcut slot** at the end; groups are titled **sections** split by a hairline. A row is named by its label; the description and shortcut reach assistive tech as its description. Pickers and composer menus share the popover.
-- **Tabs** (`ok-tab-list`, `ok-tab`): no box behind the list; tabs 32 / 40 high, 24 / 30 apart (S2 compact tab item); the selected tab is bold strong text over a **2px indicator**; a hairline under the row.
-- **Table** (`ok-table-row`, `ok-table-cell`): the S2 TableView look — **no outer box**; a 12px bold subdued header row; rows 40 / 50 with hairline separators and a hover tint; 12px cell padding, 16px at the table edges. Row commands live in one quiet **⋯ menu** in a last, unlabeled column (`rowActions`).
-- **Progress and Meter** (`ok-progress-track`, `ok-meter-track`): a 12px label row with the value in muted text, then a rounded track; `size` **M 6 / 8 (default)** or **S 4 / 5** (S2 `progress-bar-thickness-*`, `meter-thickness-*`).
+### 9.15 Overlays, tabs and data surfaces
 
----
-
-## 10. Interaction patterns (the weak-interaction system)
-
-Ordered by how the D-010 roadmap prioritizes them.
-
-1. **Needs you = home of 1:N supervision.** The default question is "where am I needed," not "how is this one goal." "Needs you" leads the page, sorted by waiting time; everything else is ambient awareness. Target: open once a day, clear every interrupt in ~90 seconds, close.
-2. **Interrupts decidable without opening the goal.** Every "Needs you" row carries enough context to Approve / Skip / one-line-reply inline. Entering the goal is the fallback, not the required path.
-3. **Catch-up card ("since you last looked").** A returning user's thread tops with an agent-written delta: done / blocked / next / plan changes (board 05c).
-4. **Three lenses on one goal, one dataset** (D-008): **Thread** (time) · **Plan** (structure, live status chips) · **Board** (parallelism). Switching is free and loses no context. Default view follows the goal's phase: drafting / awaiting-plan-approval → Thread; executing → Plan (live); Board is always opt-in. Thread alone degrades gracefully to "a very capable conversation."
-5. **Plan approval gate** (D-005): the trust contract before delegation. Pre-approval, every step reads **Planned**; execution chips appear only after approval. **Autonomy dials** sit at this gate (D-010 #4) — per-goal grants for which actions ask first (spend, send, delete) vs. auto-pass (read). The dial *is* the migration path from strong to weak interaction.
-6. **Steer bar** = the bottom composer on goal surfaces; its replies live in the Thread lens. Intervention channel always open.
-7. **Multiplayer: skeleton, not muscle** (D-008). Every instruction / approval / message carries an **initiator** now ("Approved by SW"); presence, @mentions, roles, and conflict resolution are deferred. The Thread view *is* the multiplayer surface; single-player is its degenerate case.
-8. **Generative UI = A2UI** (D-011). A producer submits declarative JSON through Core admission; the client renders whitelisted OpenKit primitives by default, with one admitted PluginWidget delegate for isolated MCP Apps HTML. Arbitrary code cannot execute in the host DOM. In-thread presentations are **thread items**; saved reusable views retain separate definition identity under the Generative UI contract; user-visible action outcomes use existing attributed history; three states, no dead ends: **streaming skeleton → rendered → plain-content fallback** (an unknown component degrades to content, never a surprise executable frame; an admitted delegate has its own local failure and safe-load retry state). *The internal review surface remains unpublished until its Generative UI contract and implementation support publication (§11); only Kernel-backed views also depend on Kernel.*
-9. **Reach while away** (D-010 #6, future mechanic): interrupts travel out (notifications / email digest) and are actionable in place.
+- **Dialog** (`ok-dialog`): a title at the page-title size with an optional close button; 10px radius, modal shadow, 24px padding; widths S 400, M 480 (default) and L 640. The footer aligns right: `secondary` Cancel before the one main action. Below 800px the dialog is a **full-height sheet** and the footer stacks full-width Buttons with the main action on top.
+- **Popover and Menu** (`ok-popover`, `ok-menu-item`): 8px radius, menu shadow. Rows have the medium height with an optional icon, a line of description and a shortcut at the end. Groups have titles and are split by a hairline.
+- **Tabs** (`ok-tab-list`, `ok-tab`): no box behind the list. The selected tab is bold over a 2px indicator, with a hairline under the row.
+- **Table** (`ok-table-row`, `ok-table-cell`): no outer box, a small bold header row, rows with hairline separators and a hover tint. The commands of a row sit in one quiet ⋯ menu in the last column.
+- **Progress and Meter** (`ok-progress-track`, `ok-meter-track`): a label with the value in muted text above a rounded track, in the sizes M (default) and S.
 
 ---
 
-## 11. Build scope — project accepted contracts, gate what the kernel can't back yet
+## 10. Interaction patterns
 
-Product-surface admission comes from accepted owning specifications, not from the presence or absence of a Claude Design board. The board inventory below is a bounded audit of the visual references and internal review surfaces present when this guide was reconciled; it is intentionally non-exhaustive and is not a functional-completeness checklist. The UI must stay **honest** (Principle 8): a surface whose kernel/protocol contract is not yet stable remains available only as an internal review implementation and is absent from published navigation and routing, never presented as inactive product UI or wired as if it were live. When its contract stabilizes, the surface moves to Tier A and receives its intended navigation placement as one coherent change. Traceability of each surface to its contract is owned by [`legacy:docs/specs/20260628-web_product_surface_projection.md`](legacy:docs/specs/20260628-web_product_surface_projection.md); the [Web delivery issue](https://github.com/lingkaix/openkit/issues/954) tracks deferred surfaces.
-
-The current 24 reference boards (01–22, with 05b/05c) and their audited build tier:
-
-**Tier A — live or current build target (kernel-backed today):**
-- **Chat:** 01 starter · 02 thread · 03 thread + aux rail.
-- **Task:** 04 task thread (inline approval-card pattern).
-- **Goals:** 05 plan / approval gate · 05b plan live · 05c thread (catch-up + attribution + turn separators) · 06 board (kanban lens) · 12 artifact review · 21 goal completed. Goal development is frozen pending the Goal Mode Redesign ([decision](legacy:docs/decisions/20260928-goal_freeze_and_export_backup_boundary.md)); these surfaces stay published and unchanged until that Redesign reconsiders them.
-- **Workspace:** 07 Needs you · 08 Agents · 14 Knowledge (minimal slice) · 18 First run · 19 Repositories (live selected-Workspace repository resources, diagnostics, durable push records, and the existing approval-gated push workflow). Worker-proposed-file Workspace Sync review→apply UX remains deferred and is not part of board 19's Tier-A scope; this tier classification does not claim browser proof or a real external push.
-- **Channels:** 16 Channels now projects current-user Discord pairing, revocation, and delivery observations through the accepted Pending Request contract. Use board 16 rows with board 10 settings density, existing primitives, and the states in §9.12–9.13.
-- **Automations:** 09 list and paused-create form with fixed intervals, revision-bound lifecycle controls and bounded persisted history (references 09/11/22), in selected-Workspace compact navigation.
-- **Settings:** 10 Settings core · 15 Vault (read-only Workspace Vault references, grants, and use evidence) · 17 Usage & audit (read-only selected-Workspace capability usage, Workspace audit events, and Workspace permission decisions) · 20 Models and providers (Providers composing subscription accounts and Provider profiles, Models with effective metadata and its sources, and model routes with ordered targets and failover, behind the bounded deployment-admin gate) · 11 Components in Appearance → All components (every primitive and the native Generative UI catalog, rendered from fixtures, with no server data, visible to every user and rendered only when expanded) and Administration → Diagnostics (selected-Workspace evidence and package snapshots, and the home for future contract-backed inspection panels). Specimens and server inspection never share a page.
-- **Reference-backed completion surfaces:** server-mode sign-up, sign-in, and sign-out (18/10/11/22), Workspace members and invitations (10/11/22), and the Thread Plane 1 Material workbench (05c/12/11/22). Their accepted specifications admit behavior; §9.14 owns only their deterministic visual composition.
-
-**Tier B — built, unpublished (contract not yet stable):**
-
-None.
-
-**Tier C — deferred (needs prerequisite design first):**
-- 13 Generative UI / A2UI: Chat Items of type `generative-ui-reference` already render in live Chat through the native A2UI host. The native-catalog specimens in Appearance → All components are design-review fixtures, not this shell. The standalone fixture shell and its three-state fallback remain an internal review implementation, omitted from published navigation and routing, until the independent interaction, persistence, and current-authority contract supports publication; Kernel-backed views additionally need the Kernel backend.
-- A cross-goal board (D-001): deferred — its job overlaps Needs you.
+1. **Needs you is the home of supervision.** The question of the start page is "where am I needed". What needs a person comes first, sorted by waiting time, over all Workspaces; ongoing Tasks and Goals follow.
+2. **Decide without opening the work.** A row in Needs you carries enough context to approve, deny or answer in place. Opening the Thread is the fallback.
+3. **Come back and catch up.** A Thread marks where the person stopped reading and counts what changed since then: decisions, finished runs, outputs, problems.
+4. **Plan before delegation.** Approving a Plan allows the Coordinator to start the Tasks inside that Plan without asking for each one. The control says exactly that.
+5. **Stopping is honest.** Stop says that finished steps and their effects stay. Actions that take other work with them list it first (§9.12).
+6. **Everything has an initiator.** Each instruction, approval and message names who gave it. The Thread is the shared place of several people.
+7. **Keyboard:** the timeline has shortcuts for the next decision, the latest entry, the start of new entries and the view choice, and a dialog that lists them. They do not run while a person types.
+8. **Generated interfaces.** An agent can present a result as data for a fixed set of OpenKit components (A2UI). The app never runs code that an agent sent. A presentation is an item of the Thread, looks like built UI, and carries a "Generated" tag. It has three states without a dead end: skeleton, rendered, and plain content when something in it is unknown. Its values are a view of the past until a refresh, and its actions follow §9.12.
 
 ---
 
-## 12. Responsive behavior (desktop-first, not mobile-first)
+## 11. Which surfaces are published
 
-OpenKit is a productivity and supervision tool; the design **optimizes for the desktop workbench** that surfaces the most information at once. It is **responsive but not mobile-first.**
+`apps/web/src/app/surfaces.ts` lists every surface with its tier. Only tier A is in navigation and routes. A surface whose contract is not stable stays an internal review build and never appears as inactive UI. When the contract is stable, the surface moves to tier A and gets its place in the navigation in one change. The boards decide nothing here (§9.14).
 
-- **Supported floor: 600×600.** The shell, centered main column, and composer dock stay usable and free of horizontal overflow down to 600×600. Below 800px the left navigation is a modal overlay drawer, closed initially and opened by a labelled top button. Escape, outside dismissal, an explicit close control, or selecting a navigation destination closes it; focus is contained while open and restored on dismissal. Resizing to at least 800px restores the persistent sidebar and dismisses the drawer; returning to a narrow viewport starts closed. App and Settings use this same shell behavior. The Thread auxiliary panel overlays rather than compressing the conversation when their combined minimum widths do not fit (§3.3); the main column keeps a readable width and never splits.
-- **No horizontal overflow** at any supported size. Wide content (tables, kanban, diagrams, code) scrolls inside its own container; the page body never scrolls sideways.
-- **Text fits** inside buttons, cards, theme previews, badges, and rows. Base typography uses overflow-wrap anywhere so long IDs and unspaced words wrap without expanding flex/grid minimum widths; ordinary words retain normal wrapping. Narrative and pre-wrapped JSON inherit it. Explicit whitespace-pre code/editor regions and wide tables retain their own horizontal scrolling. Compact context chips and selected labels truncate within their controls while preserving full accessible text and readable expanded choices. Never hide overflowing narrative content.
-- **Below the floor / true mobile is out of scope for v1.** A phone-class layout is not a current deliverable; do not compromise desktop density to chase it. If a mobile form is pursued later it gets its own design pass (and pairs with the deferred Tauri packaging in `docs/product-vision.md`), rather than a mobile-first reflow of these surfaces.
+- **Generated interfaces:** presentations in a Thread are live. The separate review page for them is not published.
+- **Component gallery:** All components, under Appearance, shows components from fixed sample data. It is separate from Diagnostics, which shows records of the server.
+
+**Intended, not built.** These ideas belong to the direction of principle 1. No screen offers them, and no text in the UI may suggest them:
+
+- the phase stepper and the Kanban board as views of a Goal (§9.5, §9.8);
+- a choice, at Plan approval, of which kinds of action ask first and which proceed;
+- a summary written by an agent for a person who returns;
+- notices that reach a person outside the app and can be answered there;
+- one board over several Goals, which overlaps Needs you and waits for a proven need.
+
+---
+
+## 12. Responsive behavior
+
+The desktop shows the most information at once and leads the design. The phone is a full layout for supervision: read, decide, answer, steer and stop. No task of a supervisor may require a desktop.
+
+- **800px is the one break of the shell.** At or above it the sidebar stays. Below it the section bar, the drawer and sheets replace it (§3.4). The drawer starts closed; Escape, a tap outside, its close button or a choice closes it, and the focus returns.
+- **Touch is a matter of the pointer, not of the width.** A coarse pointer gets the touch scale of type and controls and the 44px hit area (§5, §6).
+- **Nothing overflows sideways.** Tables, diagrams and code scroll inside their own container; the page never does.
+- **Text fits.** Long identifiers and words without spaces wrap; ordinary words do not break. Names in a compact control may truncate when the full text stays accessible. Narrative text is never cut.
+- **Nothing jumps.** Lines and controls that come and go keep their space, so that a late change does not move what a person is about to touch.
 
 ---
 
 ## 13. Accessibility
 
-- **State = text + semantic color**, never color alone (turn status, approval, agent health, artifact status, connection).
-- Icon-only controls carry accessible labels; navigation regions carry clear `aria-label`s (Primary workspace navigation, Workspace threads, Settings sections, Conversation workspace).
-- Collapsible workspace controls use stable generic labels ("Collapse/Expand workspace threads") so row names stay unambiguous.
-- Native controls (button / input / select / checkbox / textarea) or **React Aria Components** — never decorative divs. Keyboard focus is always visible (§7).
-- Every flow is operable by keyboard, and every control has an accessible name and state. A state change that matters to the current task, such as a pending action settling, a failure, or a disconnect, is announced to assistive technology, not only shown.
-- Focus management fits the surface: a modal dialog or modal drawer contains focus and restores it on dismissal (§12), while a non-modal overlay such as the Side panel returns focus to its trigger when closed (§3.3) without trapping it.
-- Progressive disclosure for anything technical: the Agents drawer opens to plain-language diagnostics first; logs/traces fold under a further "View details" (D-004). Diagnostics owns the protocol snapshot + event timeline and stays single-column.
+- **State is text and color**, never color alone.
+- Every flow works with the keyboard, and the focus is always visible (§7). Every control has an accessible name and state; an icon-only control has a label and a hint.
+- Navigation regions have clear labels. The label of a group control stays the same whatever Thread is open.
+- Use native controls or **React Aria Components**, never decorative elements with added roles.
+- A change of state that matters to the current task, such as a settled action, a failure or a lost connection, is announced and not only shown.
+- A modal dialog, a sheet and the drawer keep the focus inside and return it when they close. The inspector returns the focus without trapping it.
+- Technical detail comes second: plain language first, records behind a further step.
 
 ---
 
-## 14. Content & voice
+## 14. Content and voice
 
-- **Plain, calm, sentence-case.** "Needs you," "Approve in conversation," "Ready / Working / Needs attention." Prefer nouns a non-technical operator understands.
-- Don't pad with filler. Every stat, icon, and row earns its place.
+- Plain, calm, sentence case. Prefer words that a person who is not technical understands.
+- Say what happens, then what to do. A control says its effect, for example "Lets this call run once."
+- Do not pretend. "We can't confirm whether this finished" is better than a guess.
+- No filler. Every number, icon and row earns its place.
 
 ---
 
-## 15. Do's and Don'ts
+## 15. Do and don't
 
 **Do**
-- Start on the working surface; keep the main panel centered and vertical.
-- Surface required work in-thread and in the Needs you queue + counts.
-- Use the fixed status vocabulary, fixed worker hues, and the two appearance styles (§4.5).
-- Define loading / empty / error / disconnected states and action outcomes for every data-backed surface (§9.12–9.13).
-- Keep the phase stepper for lifecycle, StatusLights for point-in-time state.
-- Let cards open back into the conversation; keep the rail as a mirror.
-- Reference semantic bridge tokens only; keep not-yet-backed surfaces unpublished.
+
+- Start on the working surface, with one centered column.
+- Show what needs a person in the Thread and in Needs you.
+- Define every state of §9.12 and §9.13 for a surface with server data.
+- Use the status words, worker colors and appearance styles of §4.
+- Check each change on a phone width and with a keyboard.
 
 **Don't**
-- Add a landing page, hero, or marketing empty shell.
-- Split the main panel left/right without a real comparison need.
-- Make the right rail (or any single channel) *required* for a core action.
-- Put Settings in top-right chrome, or a second Settings sidebar in the main panel.
-- Ship inactive/decorative controls, or wire a not-yet-backed surface as if live.
-- Use color alone for state, raw palette tokens, ad-hoc hex/radius/spacing, decorative gradients, emoji, or handcrafted icons where a Spectrum/Remix icon exists.
-- Let drag freely rearrange board cards, or allow a manual drag into Done.
-- Compromise desktop density to chase a mobile-first reflow.
 
----
-
-## 16. Implementation stack (summary; spec is authoritative)
-
-The rebuilt `apps/web` is React + Vite, with **React Aria Components** for accessible behavior, **Adobe Spectrum tokens projected into Tailwind CSS v4** for styling (the token bridge, §4.6), **Zustand** for UI state, **TanStack Query** for server state over `@openkit/core-client`, **React Router** for routing, **A2UI** for generative surfaces (live Chat Items; the fixture shell is deferred, §11), and **Iconify + Remix Icon** for icons. SolidJS, daisyUI, and the old 35-theme catalog are removed. The full stack contract, layer boundaries, token-parity test, and rollout are owned by [`legacy:docs/specs/20260710-web_ui_rebuild_stack.md`](legacy:docs/specs/20260710-web_ui_rebuild_stack.md).
-
----
-
-## 17. References
-
-- Product direction — [`docs/product-vision.md`](docs/product-vision.md)
-- Work model and NanoCore-first / end-user Agent Skill + CLI-first posture — [`README.md`](README.md)
-- Implementation stack + token bridge — [`legacy:docs/specs/20260710-web_ui_rebuild_stack.md`](legacy:docs/specs/20260710-web_ui_rebuild_stack.md)
-- Product-surface projection / traceability — [`legacy:docs/specs/20260628-web_product_surface_projection.md`](legacy:docs/specs/20260628-web_product_surface_projection.md)
-- Deferred Web surfaces — [Web delivery](https://github.com/lingkaix/openkit/issues/954)
-- Design→code workflow — [`legacy:docs/cookbooks/claude-design-web-ui-loop.md`](legacy:docs/cookbooks/claude-design-web-ui-loop.md)
-- Decision record (rationale, internalized) — §18 of this guide
-- Living visual canvas — Claude Design project `7579f69f-4474-492b-bf09-b85e2ac9f56c`
-- Adobe Spectrum — https://spectrum.adobe.com/ · React Aria — https://react-spectrum.adobe.com/react-aria/ · A2UI — https://a2ui.org/
-- `design.md` convention — https://github.com/google-labs-code/design.md
-
----
-
-## 18. Decision record (D-001 … D-015)
-
-The reasoning behind the guidance above, kept inline so this guide stands on its own. Newest first; each entry states the question, the decision, and why. The body cites these as `(D-0xx)`.
-
-**D-015 · The OpenKit logo: an Orbit vortex O with three stars, sized on a golden ladder.** The four-tile quad brand mark is replaced by the logo in §8.2: three nested open bands of different widths form the O of OpenKit, the outer opening faces a big four-point star, and two small stars circle toward the lower left. Every size is a step of `L(n) = 20 × √φ^n`. The logo is gold in both color schemes. Motion has two forms by scene: a full-motion loader for loading, and a stars-only standby for waiting and idle, which is also the loader's reduced-motion form. *Why:* across twelve design rounds the engineer chose this over the Galaxy (wound arms) and Whirl directions, and chose the golden ladder over the Fibonacci and perfect-fourth ladders; the brief is friendly and reliable yet lively and imaginative, the mark doubles as the O so the wordmark reads as one word, and one ratio for every size gives the mark a numerical order the eye feels without measuring.
-
-**D-014 · Boards are non-exhaustive visual references, not surface admission.** A current, contract-backed surface may compose deterministic visual intent from existing boards, tokens, themes, primitives, layout, density, states, responsive rules, and accessibility without receiving a dedicated Claude Design frame. Server-mode account access composes 18/10/11/22, members and invitations compose 10/11/22, and the Plane 1 Material workbench composes 05c/12/11/22. A new frame is required only when those sources leave genuinely new or ambiguous visual language, and every implementation still receives final human fidelity review. *Why:* behavior is admitted only by accepted specifications, while the visual canvas deliberately remains a reusable, non-exhaustive reference library.
-
-**D-013 · Close the NanoCore-first surface gaps.** Added **Repositories** (a workspace owns repos; link → sync state → review→apply gate with an evidence bundle, distinct from artifact review because it lands a *change into a repo*), **AI interface** (makes the NanoCore-first, end-user Agent Skill + CLI-first posture visible), and **Goal completed** (the terminal state: verification evidence + follow-up decisions). *Why:* express what the Core already does before inventing new concepts; apply/attribution extend auditability (D-010 #5) to the code layer.
-
-**D-012 · Audit the bounded vision surfaces.** Added artifact review, generative UI, knowledge, vault, channels, usage/audit, and first run; paid the phase-stepper, catch-up-card, inline-decidable-interrupt, and attribution debts on the boards in that audit. *Why:* make the then-current product direction visually inspectable; this bounded audit did not make the board set an admission catalog or require one dedicated board for every future contract-backed surface (D-014).
-
-**D-011 · Generative UI = A2UI.** A producer submits declarative JSON through Core admission; the client renders whitelisted OpenKit primitives by default and a generic PluginWidget delegates specialized interaction to isolated MCP Apps HTML. Resource identity, bridge capabilities, and Core effects are governed; arbitrary code cannot execute in the host DOM. In-thread presentations are thread items; reusable views retain their own saved definition identity; user-visible action outcomes use existing attributed history; three states, no dead ends (streaming skeleton → rendered → plain-content fallback). *Why:* matches Core security boundaries, keeps the frontend small, and pairs with the NanoCore-first posture. The review shell remains unpublished until the independent Generative UI contract and implementation support publication (§10.8, §11 Tier C). Only Kernel-backed views additionally depend on Kernel. Plugins own specialized maps/canvases/timelines inside the delegate; layout, native siblings, accessibility, and authorized action routing remain with OpenKit. Start with A2UI v0.9 and target eventual v1.0 compatibility without waiting for upstream release.
-
-**D-010 · The weak-interaction roadmap.** Six improvements, priority order: Needs you as the 1:N supervision home; interrupts decidable without opening the goal; the catch-up card; autonomy dials; auditable decisions; reach-while-away. *Why:* apply the D-009 yardstick to the whole product (§10).
-
-**D-009 · ⭐ The strategic bet — weak interaction wins.** Chose *weak interaction* (delegate a large task, supervise, occasionally steer; 1:N) over *strong interaction* (continuous 1:1 per-card chat). *Why,* in order of weight: (1) **economics** — strong interaction caps at 1:1; 1:N supervision is the real productivity leap, and attention is the one resource that never gets cheaper; (2) **the capability curve moves one way** — autonomous task lengths keep growing, so betting on per-card babysitting bets on today's model defects; (3) **but trust, not capability, is today's bottleneck** — so the winning form is *interrupt-driven*: silent by default, pulled in at gates/blocks/review, walk-in anytime. Corollaries: tabs over master-detail for goal views; adopt the phase stepper. This is the yardstick for every future UI debate (Principle 1).
-
-**D-008 · Goal Thread view; multiplayer-ready data, single-player UI.** Goal mode gets a **Thread** lens isomorphic with chat/task threads, so it degrades gracefully to "a very capable conversation"; the default lens follows the goal's phase. Every instruction/approval/message carries an **initiator** now ("Approved by SW"); presence, @mentions, roles, and conflict resolution are deferred. *Why:* the steer bar needs a home for its replies, and the Thread view *is* the multiplayer surface — single-player is its degenerate case, so no separate "Slack UI" is ever needed; Plan/Board are state projections and thus multiplayer-safe by construction.
-
-**D-007 · Kanban is a lens, not a place.** The board is an opt-in projection of goal data; the default execution view is **Plan (live)**. Steer bar at the bottom; cards open back into the conversation; **drag = command** (reprioritize, or "start now"), never free arrangement, and never a manual drag into Done (use "Skip this step"). *Why:* the board's unique value is showing parallelism, but it must never become a parallel world that competes with the thread.
-
-**D-006 · Required actions never live only in the right rail.** Surfaced through three non-rail channels by urgency: in-thread inline (primary), the Needs you queue + count badges, and a light toast. The rail only mirrors/indexes. *Why:* turning the rail off must never block a core action (§3.3).
-
-**D-005 · The sample-data canon.** Four workers — Scout / Quill / Ledger / Pixel — plus the human (SW); goal step 6 "Final review with you" returns to the human with an "In review" chip. *Why:* one consistent canon across every board.
-
-**D-004 · Agents-page depth.** Surface plain-language readiness ("Ready / Working / Needs attention"); technical diagnostics sit behind progressive disclosure ("View details"). *Why:* non-technical users are first-class and must not be confronted with logs.
-
-**D-003 · "Overview," not "Mission control."** *Why:* plainer, Spectrum-calm, and better for non-technical users; the concept (global orchestration view) is unchanged. *Superseded in WEB-UX B1:* the surface is named **Needs you** (§3.1 Names).
-
-**D-002 · One Settings gear, no identity row.** *Why:* identity is not re-asserted on every page — full account info lives inside Settings.
-
-**D-001 · Kanban stays single-goal (open / deferred).** A workspace-level cross-goal board is deferred because its job overlaps Needs you. *Why:* avoid a second status lens until real usage shows the need (§11 Tier C).
+- Add a landing page, a hero or a tour.
+- Make the inspector or any single channel necessary for an action.
+- Ship an inactive control or a surface without a backing contract.
+- Use color alone for a state, a raw palette value, a decorative gradient, an emoji or a hand-drawn icon.
+- Show identifiers, internal words or technical errors in daily UI.

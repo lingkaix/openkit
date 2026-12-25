@@ -20,7 +20,7 @@ export interface DialogProps {
 }
 
 /**
- * OpenKit dialog content (DESIGN.md §9.5): S2 heading-M title in the heading weight, then
+ * OpenKit dialog content (DESIGN.md §9.15): S2 heading-M title in the heading weight, then
  * the body, which ends with a `DialogFooter` when the dialog has actions. React Aria owns
  * labelling and focus.
  */
@@ -82,7 +82,7 @@ export interface ModalProps {
 }
 
 /**
- * OpenKit modal overlay (DESIGN.md §9.5).
+ * OpenKit modal overlay (DESIGN.md §9.15).
  *
  * React Aria owns opening, Escape dismissal, focus containment and focus restoration.
  * The surface is `ok-dialog`: 10px radius, modal shadow, S/M/L width; below the 800px

@@ -18,7 +18,7 @@ export interface PhaseStepperProps {
 }
 
 /**
- * Goal phase stepper (`ok-phases`, DESIGN.md §9.5, D-009).
+ * Goal phase stepper (`ok-phases`, DESIGN.md §9.5).
  *
  * Draft › Plan › Execute › Review, with the current phase lit (informative, or
  * notice when it is an approval gate). Lifecycle only — blocked/paused detail

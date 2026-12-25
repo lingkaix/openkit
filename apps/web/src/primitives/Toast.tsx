@@ -105,7 +105,7 @@ function ToastHold({
  *
  * The only floating layer. It wraps within the page padding and has no 340px
  * width floor. The action is a 44px target. Transient, dismissible, and
- * non-blocking, for events that finished while the user was elsewhere (D-006 #3).
+ * non-blocking, for events that finished while the user was elsewhere.
  * This component is presentational; the mounted provider owns announcements.
  * The fill inverts the canvas: dark on a light page, light on a dark page.
  */

@@ -1,6 +1,6 @@
 import { SURFACES } from './surfaces';
 
-/** Closed vocabulary from legacy:docs/specs/20260628-web_product_surface_projection.md. */
+/** How the Web app covers an operation: live in a screen, part of a workflow, or not built yet. */
 export const DISPOSITION_KINDS = ['live', 'workflow', 'roadmap'] as const;
 
 export type DispositionKind = (typeof DISPOSITION_KINDS)[number];

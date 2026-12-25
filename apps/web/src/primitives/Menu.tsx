@@ -114,7 +114,7 @@ function MenuRow({ item, selected }: { item: MenuItem; selected: boolean }) {
 }
 
 /**
- * OpenKit action menu (DESIGN.md §9.5): S2 popover with M rows (32/40), optional icons,
+ * OpenKit action menu (DESIGN.md §9.15): S2 popover with M rows (32/40), optional icons,
  * descriptions and shortcut slots, and titled sections divided by a separator.
  *
  * React Aria owns trigger keys, focus movement, typeahead, selection, and menu

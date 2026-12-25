@@ -38,9 +38,9 @@ export interface CountBadgeProps {
 /**
  * Count badge (S2 notification badge, DESIGN.md §9.4).
  *
- * Marks required work outside the right rail, on nav destinations and workspace rows. A
+ * Marks required work outside the inspector, on nav destinations and workspace rows. A
  * compact pill so it fits a nav row; renders nothing at zero so an empty queue stays quiet
- * (D-006).
+ * (DESIGN.md §3.3).
  */
 export function CountBadge({ count, label, tone = 'notice' }: CountBadgeProps) {
   if (count <= 0) return null;

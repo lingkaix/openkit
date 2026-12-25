@@ -6,7 +6,7 @@ export interface ChannelTagProps {
 }
 
 /**
- * Channel attribution (DESIGN.md §9.7, D-008): a Tag "via <channel>" next to an item's
+ * Channel attribution (DESIGN.md §9.7): a Tag "via <channel>" next to an item's
  * initiator, so the Web UI reads as the single visible layer for work driven from any
  * channel.
  */

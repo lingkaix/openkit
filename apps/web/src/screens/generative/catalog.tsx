@@ -1,6 +1,6 @@
 /**
  * A2UI catalog seed — whitelist map from declarative component type names to
- * OpenKit primitive renderers (DESIGN.md §9, D-011).
+ * OpenKit primitive renderers (DESIGN.md §9, §10).
  *
  * Only imports from `primitives/`. Unknown types are never registered here; the
  * renderer degrades them to plain content. This module maps data → React trees

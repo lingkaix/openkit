@@ -88,8 +88,8 @@ function focusComposerMessage(): void {
 /**
  * Thread screen (WP-4) — boards 02/03 (chat) and 04 (task).
  *
- * A centered conversation column with the composer docked at the bottom (D-007),
- * an optional Details panel for this Thread's steps, files, reasoning, and outputs
+ * A centered conversation column with the composer docked at the bottom (DESIGN.md §3.2),
+ * an optional inspector for one run of this Thread
  * (board 03, DESIGN.md §3.3; not the global Artifact inventory), and the inline
  * approval-card pattern (board 04) handled per-item. Honors the §9.13 states: skeleton stream,
  * inline send-failure banner, and — when the runtime is unreachable — a disabled

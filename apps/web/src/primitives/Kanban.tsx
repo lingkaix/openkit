@@ -14,7 +14,7 @@ export interface KanbanColumnProps {
  * Kanban column (`ok-kanban`, DESIGN.md §9.8).
  *
  * A 250px column on `layer-1` with no border; the header is 14px bold text with the
- * count as a neutral Badge. The board is a lens over goal data (D-007), never a parallel
+ * count as a neutral Badge. The board is a lens over goal data, never a parallel
  * world — cards open back into the conversation.
  */
 export function KanbanColumn({ title, count, children }: KanbanColumnProps) {

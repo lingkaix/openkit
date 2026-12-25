@@ -6,7 +6,7 @@
    at runtime. Because the mapping is `inline`, swapping a theme class on an
    ancestor retints every utility with no rebuild. Component markup consumes ONLY
    these utilities — never a raw `--spectrum-*` token or a hard-coded literal.
-   See DESIGN.md §4.6 and legacy:docs/specs/20260710-web_ui_rebuild_stack.md.
+   See DESIGN.md §4.6.
    ============================================================================ */
 
 @import "tailwindcss";
@@ -369,7 +369,7 @@
     font-size: var(--s2-font-size-75);
   }
 
-  /* ---- Surfaces (WEB-UX A5, DESIGN.md §7, §9.5-§9.8) ----------------------- */
+  /* ---- Surfaces (WEB-UX A5, DESIGN.md §7, §9.8-§9.15) ----------------------- */
   /* Dialog: S2 standard dialog, 10px radius, modal shadow, widths S/M/L 400/480/640
      with a 288px floor. Below the 800px shell break it is a full-height sheet. */
   .ok-dialog {

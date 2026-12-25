@@ -1,5 +1,5 @@
 /**
- * Three-state A2UI render model (DESIGN.md §10.8, D-011).
+ * Three-state A2UI render model (DESIGN.md §10).
  *
  * No dead ends: streaming skeleton → rendered (whitelist) → plain-content fallback.
  * An unknown component degrades to content; never an error card or embedded frame.

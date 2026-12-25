@@ -1,5 +1,5 @@
 /**
- * Pure A2UI renderer (DESIGN.md §10.8, D-011).
+ * Pure A2UI renderer (DESIGN.md §10).
  *
  * Walks a declarative JSON document and renders only whitelisted OpenKit
  * primitives. Unknown types degrade to plain content. Never mounts an embedded
