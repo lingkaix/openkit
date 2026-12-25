@@ -2630,6 +2630,14 @@
       "traces": "D-P13, D-P14"
     },
     {
+      "id": "TA-15",
+      "kind": "rule",
+      "source": "docs/roles/test-author.md:36",
+      "projection": true,
+      "enforcedBy": "judgment",
+      "traces": "D-P13, D-P15"
+    },
+    {
       "id": "TA-2",
       "kind": "rule",
       "source": "docs/roles/test-author.md:23",
@@ -4216,6 +4224,18 @@
       "from": "TA-14",
       "to": "D-P14",
       "source": "docs/roles/test-author.md:35"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "TA-15",
+      "to": "D-P13",
+      "source": "docs/roles/test-author.md:36"
+    },
+    {
+      "kind": "rule-trace",
+      "from": "TA-15",
+      "to": "D-P15",
+      "source": "docs/roles/test-author.md:36"
     },
     {
       "kind": "rule-trace",
