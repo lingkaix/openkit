@@ -66,17 +66,17 @@ The access dimensions are subject, operation, and object. The subject follows [P
 
 The built-in crossing attributes are `admission`, `disclosure`, `dispatch`, `ingress`, `mutation`, `administration`, and `decision`. An interaction can cross several points. A tool dispatch, its returning result, and disclosure of that result require separate checks at their actual boundaries. Calls inside a wrapper retain their own dispatch checks.
 
-Transform retains original and replacement through their existing content owners. Advice supplies proposal attributes. Gate results combine with the mapped Kernel result under [Decision's closed precedence](policy.md#decision). A point with no bindings uses its existing permission check. A gate participant can reach its model through a Gateway decision request category. That a model-based participant produces no authorization, and that an unresolved required gate releases nothing, is A-SEC-3 in [Security](security.md#invariants).
+Transform retains original and replacement through their existing content owners. Advice supplies proposal attributes. Gate results combine with the mapped Kernel result under [Decision's closed precedence](policy.md#decision). A point with no bindings uses its existing permission check. A gate participant can reach its model through a Gateway decision request category. That a model-based participant produces no authorization, and that an unresolved required gate releases nothing, is A-SEC-3 in [Security](security.md#invariants). Such a gate blocks the effect or escalates to a person.
 
 Only a final combined `allow` permits the commit stage. Commit obligations include the owner's write or send and Core-only credential injection. Completed-stage observation cannot grant or undo the effect; returned content enters its own ingress point.
 
 Boot admission and centralized Workspace access resolution accept no participant bindings. Participant invocation and a participant's investigative calls use Kernel-only checks without bindings. These exclusions bound mediation depth to one level. The owning human's root decision is not itself mediated by participants.
 
-- Participation as a gate or as a transform MUST have explicit Policy authority. Core MUST order the work before a decision as transform, advise, gate, and then the mandatory final evaluation by the Policy Kernel. (`A-MED-5`; tier 1; enforced by: review)
-- The Policy Kernel MUST remain pure and synchronous, and its low-level results MUST be only allow or deny. (`A-MED-6`; tier 2; enforced by: review)
+- Participation as a gate or as a transform MUST have explicit Policy authority. Core MUST order the work before a decision as transform, advise, gate, and then the mandatory final evaluation by the Policy Kernel against current Policy. (`A-MED-5`; tier 1; enforced by: review)
+- The Policy Kernel MUST remain pure and synchronous, and its low-level results MUST be only allow or deny. (`A-MED-6`; tier 1; enforced by: review)
 - The result of a gate participant MUST only restrict the final Policy result. It MUST NOT create authority or satisfy a human decision. (`A-MED-7`; tier 1; enforced by: review)
 - Credential injection MUST bind to the approved target, account, and action after the final allow. Participants MUST NOT receive secrets. (`A-MED-8`; tier 1; enforced by: `apps/nanocore/src/contract/tool-servers-serve-only-their-workers.test.ts` case "gets its secret with the call, and the Worker never gets it", review)
-- Each operation MUST declare the participation modes and the provider kinds that it permits. (`A-MED-9`; tier 2; enforced by: review)
+- Each operation MUST declare the participation modes and the provider kinds that it permits. (`A-MED-9`; tier 1; enforced by: review)
 
 Participant bindings are Policy statements administered under [Policy Statements And Administration](policy.md#policy-statements-and-administration), with lifetimes governed by [Delegated Goal Domain And Statement Lifetime](policy.md#delegated-goal-domain-and-statement-lifetime).
 
@@ -113,7 +113,7 @@ Mediation responsibilities may include:
 A capability mediation responsibility is not a worker-control owner and not a worker agent. The two are separate also when one transport or process carries both. [Communication](communication.md#capability-mediation-boundary) owns the transport binding of this boundary.
 
 - A capability mediation component MUST NOT choose models; decide provider fallback; own rate limits; decide which tools are visible or which capabilities exist or remain available; persist sensitive responses; own product, workflow, or approval state; decide permission policy; own credentials, metering, or usage attribution; or implement business logic. (`A-MED-14`; tier 1; enforced by: review)
-- A capability mediation component MUST NOT own, inspect, authorize, synthesize, retry, or reinterpret worker-control traffic. The same outer transport or process MAY carry a separately authenticated control plane, and this MUST NOT change which participant owns a decision. (`A-MED-15`; tier 1; enforced by: review)
+- A capability mediation component MUST NOT own, inspect, authorize, synthesize, retry, or reinterpret worker-control traffic, or act as a relay for it. The same outer transport or process MAY carry a separately authenticated control plane, and this MUST NOT change which participant owns a decision. (`A-MED-15`; tier 1; enforced by: review)
 
 ## Capability Call
 
@@ -172,7 +172,7 @@ NanoCore-managed supply and the upward interface remain Gateway-mediated; separa
 The Gateway owns member selection, retry, and failover for a Logical Model. The capability mediation component in a worker environment does not own them. The Logical Model and its contract stay fixed for the owning internal-role run or worker Turn.
 
 - The Gateway MUST be the only owner of member selection, retry, and failover for a Logical Model. A Provider, an adapter, a runtime, or a worker MUST NOT add a second fallback path for inference that Core manages. (`A-MED-19`; tier 2; enforced by: review)
-- Where a route enables failover, the Gateway MAY move to another eligible member only before it releases output of the attempt to the caller ([Fault Tolerance](fault-tolerance.md#rules-by-fault-source)). The other member MUST satisfy the same fixed contract. (`A-MED-20`; tier 1; enforced by: `apps/nanocore/src/llm/gateway-execution.test.ts` cases "does not repeat an already committed attempt" and "does not retry or fail over an uncertain transport loss, preserving its kind", review)
+- Where a route enables failover, the Gateway MAY move to another eligible member only before it releases output of the attempt to the caller ([Fault Tolerance](fault-tolerance.md#rules-by-fault-source)). The other member MUST satisfy the same fixed contract. (`A-MED-20`; tier 1; enforced by: `apps/nanocore/src/llm/gateway-execution.test.ts` case "does not repeat an already committed attempt", review)
 
 Member availability is a current projection. Core computes it again for discovery, for each call, and after restart. A member whose supply is absent is unavailable. That state is not a configuration error, and it does not rewrite the route. A Logical Model with no available member stays a valid reference, and a request for it fails with a typed unavailable result.
 
@@ -210,7 +210,7 @@ The complete visible Tool set is selected in deterministic order from the server
 
 Absence is reserved for unreachability, not rarity. When current state refuses a present Tool, the owning Core contract returns a typed bounded reason as the Tool result so the model can explain the boundary and an admitted remedy.
 
-- A Tool MAY remain present when its worst case is contained by read-only, proposal-only, or approval-gated execution. (`A-MED-30`; tier 2; enforced by: review)
+- A Tool MAY remain present when its worst case is contained by read-only, proposal-only, or approval-gated execution. (`A-MED-30`; tier 1; enforced by: review)
 - A request for a Tool of another entry path MUST produce a proposal for a new Thread on that path. It MUST NOT produce a false refusal or a silent admission. (`A-MED-31`; tier 1; enforced by: review)
 
 Approval and Thread creation remain with their existing owners; this rule only fixes capability routing.
@@ -267,10 +267,11 @@ Only the repair role may use this kernel evidence path. A denial makes zero prov
 
 ## Invariants
 
-- Mediation MUST NOT be confused with the capability flags of a server or with declarations of agent supply. (`A-MED-38`; tier 2; enforced by: review)
-- Gateway-mediated calls SHOULD keep the Workspace, Thread, Turn, Item, Agent, Worker launch, capability call, request, usage, Vault reference, transformer, and error context where practical. (`A-MED-39`; tier 2; enforced by: review)
-- Secret values MUST NOT appear in prompts, Item payloads, context packages, audit records, usage records, or normal Workspace files through the capability path. (`A-MED-40`; tier 1; enforced by: `apps/nanocore/src/contract/tool-servers-serve-only-their-workers.test.ts` case "gets its secret with the call, and the Worker never gets it", `apps/nanocore/src/contract/stored-secrets.test.ts` case "never appears in a reply, in the process output or in a file of the Data Root", review)
-- Runtime, sandbox, storage, and workspace-sync measurement that does not come from the Gateway MUST follow the [Evidence](evidence.md#usage-and-metering) boundary. It MUST NOT be represented as an agent-capability-mediated call unless it is one. (`A-MED-41`; tier 1; enforced by: review)
+Mediation is not the same as the capability flags of a server or the declarations of agent supply.
+
+- Gateway-mediated calls SHOULD keep the Workspace, Thread, Turn, Item, Agent, Worker launch, capability call, request, usage, Vault reference, transformer, and error context where practical. (`A-MED-38`; tier 2; enforced by: review)
+- Secret values MUST NOT appear in prompts, Item payloads, context packages, audit records, usage records, or normal Workspace files through the capability path. (`A-MED-39`; tier 1; enforced by: `apps/nanocore/src/contract/tool-servers-serve-only-their-workers.test.ts` case "gets its secret with the call, and the Worker never gets it", `apps/nanocore/src/contract/stored-secrets.test.ts` case "never appears in a reply, in the process output or in a file of the Data Root", review)
+- Runtime, sandbox, storage, and workspace-sync measurement that does not come from the Gateway MUST follow the [Evidence](evidence.md#usage-and-metering) boundary. It MUST NOT be represented as an agent-capability-mediated call unless it is one. (`A-MED-40`; tier 1; enforced by: review)
 
 ## Agent Capability vs Feature Discovery
 

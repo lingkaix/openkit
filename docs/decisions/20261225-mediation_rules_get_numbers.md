@@ -26,11 +26,13 @@ Engineering Doctrine D-P6, D-P11 and D-P12; the Keep Test and the Anchors sectio
 
 ## Choice
 
-The document has the promises A-MED-1 to A-MED-41. The tiers follow the rule of the evidence and security documents: tier 1 for authority, secrets, protected content and a report of something that did not happen, and tier 2 for form, identity of records, links and contracts at a real boundary.
+The document has the promises A-MED-1 to A-MED-40. The tiers follow the rule of the evidence and security documents: tier 1 for authority (also what a decision can be, who may take part in it, and which Tool a model may reach), secrets, protected content and a report of something that did not happen, and tier 2 for form, identity of records, links and contracts at a real boundary.
 
-Three rules are replaced by a link, because another document states them with a number: the truthful attribution of principal, actor and on-behalf-of identity (A-POL-6 and A-POL-11), the unresolved required gate that releases nothing (A-SEC-3), and the check of the destination immediately before publication (A-POL-117).
+Three rules are replaced by a link, because another document states them with a number: the truthful attribution of principal, actor and on-behalf-of identity (A-POL-6 and A-POL-11), the unresolved required gate that releases nothing (A-SEC-3; that it blocks or escalates stays as a sentence beside the link), and the check of the destination immediately before publication (A-POL-117).
 
 The list of what a capability mediation component does not do was in the text and in the closing list. A-MED-14 and A-MED-15 now hold it once.
+
+The rule that mediation is not to be confused with capability flags or supply declarations separates two terms, and no test can decide it. It is now a plain sentence without a number.
 
 A test is named only where it fails when a part of the promise is broken, and "review" stays.
 
@@ -42,7 +44,7 @@ A test is named only where it fails when a part of the promise is broken, and "r
 
 ## Effects
 
-- `docs/core/mediation.md`: A-MED-1 to A-MED-41 are new numbers for existing rules; repeated statements are removed.
+- `docs/core/mediation.md`: A-MED-1 to A-MED-40 are new numbers for existing rules; repeated statements are removed.
 
 ## Reasoning
 
