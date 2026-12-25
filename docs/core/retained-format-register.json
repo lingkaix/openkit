@@ -416,12 +416,12 @@
     {
       "family": "Workspace permission, Audit and Vault use",
       "predecessorLocation": "`W/db/workspace.sqlite`",
-      "predecessorOwner": "docs/core/policy.md; pre-reset audit usage and evidence owner; docs/core/vault.md",
+      "predecessorOwner": "docs/core/policy.md; docs/core/evidence.md; pre-reset audit usage and evidence owner; docs/core/vault.md",
       "class": "canonical decisions and evidence",
-      "versionMarkerOrIdentity": "J(workspace) through 0002_supply_publication_audit (nullable supply_publication_json with version 1); Audit and PermissionDecision require schema_version 1; Vault use retains its own boundary",
-      "readerBoundary": "C/policy/retained-records-v1.ts checks frozen Audit/decision records before decoding; C/storage/vault-native-codecs.ts retains its own validator",
-      "fixtureSources": "C/knowledge/notebook-audit.test.ts; C/storage/supply-storage.contract.test.ts",
-      "gapOrLimit": "Same-format scope and coherence checks have no qualified historical reader pair."
+      "versionMarkerOrIdentity": "J(workspace) through 0002_supply_publication_audit (nullable supply_publication_json with version 1); Audit and PermissionDecision require schema_version 1 (including atomic artifact.publish events with category artifact, resource artifact:<artifactId>, and resourceRevision equal to accepted_version_id written in acceptArtifactVersion); Vault use retains its own boundary",
+      "readerBoundary": "C/policy/retained-records-v1.ts checks frozen Audit/decision records before decoding; C/storage/artifacts/artifact-version-records.ts writes artifact.publish in the same transaction as artifact_version_heads; C/storage/vault-native-codecs.ts retains its own validator",
+      "fixtureSources": "C/knowledge/notebook-audit.test.ts; C/storage/supply-storage.contract.test.ts; C/storage/artifact-publish-audit.contract.test.ts",
+      "gapOrLimit": "Same-format scope and coherence checks have no qualified historical reader pair. Artifact versions accepted before artifact.publish landed have no back-filled event and remain readable without one. Workspace Sync Review backing records in staged_workspace_reviews emit workspace.review.stage rather than artifact.publish (A-EVD-6)."
     },
     {
       "family": "Capability calls and Usage",

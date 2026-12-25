@@ -882,7 +882,79 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
 
     // Part B: if publishVersionDirectory fails inside a real transaction, neither artifact_version_heads
     // nor audit_events commits.
-    const badFileId = allocateEntityId('ar');
+    const headsBefore = fixture.workspace
+      .prepare(`SELECT COUNT(*) AS count FROM artifact_version_heads`)
+      .get() as { count: number };
+    const eventsBefore = fixture.workspace
+      .prepare(`SELECT COUNT(*) AS count FROM audit_events WHERE action = 'artifact.publish'`)
+      .get() as { count: number };
+    expect(headsBefore).toEqual({ count: 1 });
+    expect(eventsBefore).toEqual({ count: 0 });
+
+    const rollbackArtifactId = allocateEntityId('ar');
+    const rollbackRequestId = randomUUID();
+    let sawHeadInsert = false;
+    let sawAuditInsert = false;
+    const directTx: StorageWriteTx = {
+      get: (sql, ...params) => fixture.workspace.prepare(sql).get(...params) as never,
+      all: (sql, ...params) => fixture.workspace.prepare(sql).all(...params) as never,
+      run: (sql, ...params) => {
+        if (sql.includes('INSERT INTO artifact_version_heads')) sawHeadInsert = true;
+        if (sql.includes('INSERT INTO audit_events')) sawAuditInsert = true;
+        return fixture.workspace.prepare(sql).run(...params);
+      },
+    };
+    const runRollbackTx = fixture.workspace.transaction(() => {
+      acceptArtifactVersion(
+        { tx: directTx, workspaceId: fixture.workspaceId, workspaceRoot },
+        {
+          record: {
+            artifact: {
+              id: rollbackArtifactId,
+              workspaceId: fixture.workspaceId,
+              threadId: null,
+              turnId: null,
+              kind: 'file',
+              title: 'Bad Payload Direct',
+              status: 'ready',
+              summary: null,
+              version: 1,
+              content: { format: 'file', mediaType: 'text/plain', byteLength: 5 },
+              contentDigest: sha256('hello'),
+              lastMutationRequestId: rollbackRequestId,
+              origin: {
+                kind: 'imported',
+                sourceKind: 'direct-import',
+                sourceId: rollbackRequestId,
+                sourceDigest: sha256('hello'),
+                actor,
+                requestId: rollbackRequestId,
+                recordedAt: at,
+              },
+              createdAt: at,
+              updatedAt: at,
+            },
+            version: { actor, threadId: null, turnId: null },
+          },
+          commandKey: `artifact:${rollbackArtifactId}:1:publish-fail`,
+          inputHash: sha256('hello'),
+          referenceId: null,
+          payloadPath: join(fixture.dataRoot, 'not-inside-staging.bin'),
+        }
+      );
+    });
+    expect(() => runRollbackTx()).toThrow('A file version needs its uploaded original.');
+    expect(sawHeadInsert).toBe(true);
+    expect(sawAuditInsert).toBe(true);
+    expect(
+      fixture.workspace
+        .prepare(`SELECT COUNT(*) AS count FROM audit_events WHERE action = 'artifact.publish'`)
+        .get()
+    ).toEqual(eventsBefore);
+    expect(
+      fixture.workspace.prepare(`SELECT COUNT(*) AS count FROM artifact_version_heads`).get()
+    ).toEqual(headsBefore);
+
     await expect(
       importArtifact(
         workspaceHistory(fixture.dataRoot, fixture.workspaceId, {
@@ -900,17 +972,15 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
           payloadPath: join(fixture.dataRoot, 'not-inside-staging.bin'),
         }
       )
-    ).rejects.toThrow();
+    ).rejects.toThrow('Control database writer operation failed.');
     expect(
       fixture.workspace
         .prepare(`SELECT COUNT(*) AS count FROM audit_events WHERE action = 'artifact.publish'`)
         .get()
-    ).toEqual({ count: 0 });
+    ).toEqual(eventsBefore);
     expect(
-      fixture.workspace
-        .prepare(`SELECT COUNT(*) AS count FROM artifact_version_heads WHERE artifact_id = ?`)
-        .get(badFileId)
-    ).toEqual({ count: 0 });
+      fixture.workspace.prepare(`SELECT COUNT(*) AS count FROM artifact_version_heads`).get()
+    ).toEqual(headsBefore);
   });
 
   it('replays the same requestId across different credentials of the same person with the same version and one artifact.publish event (Addition 1)', async () => {
