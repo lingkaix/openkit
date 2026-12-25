@@ -1,6 +1,6 @@
-import { constants, existsSync, lstatSync } from 'node:fs';
+import { constants, lstatSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   type KnowledgeMount,
   KnowledgeMountsSchema,
@@ -9,17 +9,13 @@ import {
   WorkspaceConfigSchema,
 } from '@openkit/config-schema';
 import {
-  allocateEntityId,
   KnowledgeBaseIdSchema,
   type KnowledgeOwnerScope,
   KnowledgeOwnerScopeSchema,
   readRetainedV1,
-  writeRetainedV1,
 } from '@openkit/protocol';
 import { readCanonicalTextFile } from '@openkit/storage';
-import { applyEdits, modify } from 'jsonc-parser';
 import { NotebookError } from '../knowledge/notebook-error.js';
-import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import { serverKnowledgeRoot, userMemoryRoot } from '../storage/fs-layout.js';
 
 import { parseJsoncObject } from './jsonc.js';
@@ -32,18 +28,16 @@ interface KnowledgeBaseOwner {
 }
 
 /** Resolves the existing configuration and content owners without creating storage. */
-function configurationOwner(input: KnowledgeBaseOwner, workspaceRoot?: string) {
+function configurationOwner(input: KnowledgeBaseOwner) {
   const scope = KnowledgeOwnerScopeSchema.parse(input.scope);
   if (scope.kind === 'workspace') {
-    const root = workspaceRoot ?? join(input.dataRoot, 'workspaces', scope.workspaceId);
+    const root = join(input.dataRoot, 'workspaces', scope.workspaceId);
     return {
       path: join(root, 'config', 'workspace.jsonc'),
       notebookRoot: join(root, 'knowledge'),
-      sourcesRoot: join(root, 'sources'),
       member: ['workspace', 'defaultKnowledgeBaseId'],
       mountsMember: ['workspace', 'knowledgeMounts'],
       schema: WorkspaceConfigSchema,
-      empty: undefined,
     };
   }
   const notebookRoot =
@@ -56,11 +50,9 @@ function configurationOwner(input: KnowledgeBaseOwner, workspaceRoot?: string) {
         ? join(input.dataRoot, 'users', scope.userId, 'config', 'user.jsonc')
         : openKitConfigPath(input.dataRoot),
     notebookRoot,
-    sourcesRoot: join(dirname(notebookRoot), 'sources'),
     member: ['defaultKnowledgeBaseId'],
     mountsMember: ['knowledgeMounts'],
     schema: scope.kind === 'user' ? UserConfigSchema : OpenKitConfigSchema,
-    empty: `${JSON.stringify(writeRetainedV1({}))}\n`,
   };
 }
 
@@ -152,70 +144,4 @@ export function assertKnowledgeMountNamespaces(
     )
   )
     throw new NotebookError('recovery_required');
-}
-
-/**
- * Records the default binding during explicit fresh-scope creation, before its first Notebook or Source.
- *
- * Existing binding bytes are retained on retry. Workspace creation supplies its initial configuration in the existing unpublished staging root; published readers never call this writer.
- */
-export function initializeDefaultKnowledgeBaseId(
-  input: KnowledgeBaseOwner & {
-    /** Existing unpublished Workspace staging root supplied by native creation. */
-    readonly workspaceRoot?: string;
-    /** Already reminted import identity; ordinary fresh creation allocates here. */
-    readonly knowledgeBaseId?: string;
-  }
-): string {
-  try {
-    const owner = configurationOwner(input, input.workspaceRoot);
-    const requested =
-      input.knowledgeBaseId === undefined
-        ? undefined
-        : KnowledgeBaseIdSchema.parse(input.knowledgeBaseId);
-    const source = existsSync(owner.path) ? readCanonicalTextFile(owner.path) : owner.empty;
-    if (source === undefined) throw new NotebookError('recovery_required');
-    const previous = readBinding(owner, source);
-    if (previous !== undefined) {
-      const retained = KnowledgeBaseIdSchema.parse(previous);
-      if (requested !== undefined && retained !== requested)
-        throw new NotebookError('recovery_required');
-      const mounts = readBinding(owner, source, owner.mountsMember);
-      if (mounts !== undefined) {
-        KnowledgeMountsSchema.parse(mounts);
-        return retained;
-      }
-      if (existsSync(join(owner.notebookRoot, 'notebook.git')) || existsSync(owner.sourcesRoot))
-        throw new NotebookError('recovery_required');
-      // This is still fresh native initialization with an explicitly supplied fixed ID, not conversion of an existing notebook.
-      const mounted = applyEdits(
-        source,
-        modify(source, owner.mountsMember, [creationManagedKnowledgeMount(retained)], {
-          formattingOptions: { insertSpaces: true, tabSize: 2 },
-        })
-      );
-      readBinding(owner, mounted);
-      writeFileAtomic(owner.path, mounted);
-      return retained;
-    }
-    if (existsSync(join(owner.notebookRoot, 'notebook.git')) || existsSync(owner.sourcesRoot)) {
-      throw new NotebookError('recovery_required');
-    }
-    const id = requested ?? allocateEntityId('kb');
-    const bound = applyEdits(
-      source,
-      modify(source, owner.member, id, { formattingOptions: { insertSpaces: true, tabSize: 2 } })
-    );
-    const updated = applyEdits(
-      bound,
-      modify(bound, owner.mountsMember, [creationManagedKnowledgeMount(id)], {
-        formattingOptions: { insertSpaces: true, tabSize: 2 },
-      })
-    );
-    if (readBinding(owner, updated) !== id) throw new NotebookError('recovery_required');
-    writeFileAtomic(owner.path, updated);
-    return id;
-  } catch {
-    throw new NotebookError('recovery_required');
-  }
 }
