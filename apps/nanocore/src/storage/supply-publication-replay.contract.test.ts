@@ -79,7 +79,9 @@ function connectorDeclaration(_name: string, summary: string) {
           method: 'POST' as const,
           path: '/api/v1/bo/shop/queryShopList' as const,
           response: 'biz-data' as const,
-          body: { corporationId: { from: 'connection' as const, field: 'corporationId' } },
+          body: {
+            corporationId: { from: 'connection' as const, field: 'corporationId' as const },
+          },
         },
       },
     ],
@@ -118,9 +120,6 @@ function makeContext(
   const actor: Actor = {
     kind: 'local',
     userId,
-    role: isDeploymentAdministrator ? 'admin' : 'owner',
-    displayName: userId,
-    subjectId: userId,
   };
   return {
     kind: 'public',
@@ -139,9 +138,6 @@ function makeServerContext(
   const actor: Actor = {
     kind: 'local',
     userId,
-    role: isDeploymentAdministrator ? 'admin' : 'member',
-    displayName: userId,
-    subjectId: userId,
   };
   return {
     kind: 'public',

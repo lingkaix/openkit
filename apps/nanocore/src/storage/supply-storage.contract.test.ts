@@ -91,9 +91,6 @@ function makeContext(
   const actor: Actor = {
     kind: 'local',
     userId,
-    role: isDeploymentAdministrator ? 'admin' : 'owner',
-    displayName: userId,
-    subjectId: userId,
   };
   return {
     kind: 'public',
@@ -1840,7 +1837,9 @@ describe('Supply storage and composition contract', () => {
               method: 'POST' as const,
               path: '/api/v1/bo/shop/queryShopList' as const,
               response: 'biz-data' as const,
-              body: { corporationId: { from: 'connection' as const, field: 'corporationId' } },
+              body: {
+                corporationId: { from: 'connection' as const, field: 'corporationId' as const },
+              },
             },
           },
         ],
@@ -2307,7 +2306,9 @@ describe('Supply storage and composition contract', () => {
             method: 'POST' as const,
             path: '/api/v1/bo/shop/queryShopList' as const,
             response: 'biz-data' as const,
-            body: { corporationId: { from: 'connection' as const, field: 'corporationId' } },
+            body: {
+              corporationId: { from: 'connection' as const, field: 'corporationId' as const },
+            },
           },
         },
       ],

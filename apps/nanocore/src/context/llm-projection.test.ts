@@ -8,7 +8,7 @@ import { LLM_PROJECTION_POLICY_VERSION, type LlmProjectionPolicy } from './proje
 type Item = z.infer<typeof ItemSchema>;
 
 const BASE_ITEM = {
-  workspaceId: 'ws_00000000-0000-78ba-aed2-f4bc2180b9da',
+  owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-78ba-aed2-f4bc2180b9da' },
   threadId: 'th_00000000-0000-7843-829e-c105592a209b',
   turnId: 'tu_00000000-0000-796c-bd63-4cc52ac638c7',
   status: 'completed',
@@ -60,6 +60,7 @@ describe('convertToLlm', () => {
         type: 'artifact-reference',
         artifactId: 'artifact_patch',
         artifactVersion: 1,
+        lastMutationRequestId: 'req_artifact_patch',
         title: 'Patch summary',
         summary: 'Changed the runner loop.',
       },

@@ -709,7 +709,7 @@ describe('Hosts shared off-Main storage contract', () => {
       hostSequence: 1,
       observedAt: '2026-12-22T03:00:01.000Z',
     });
-    expect(ready1.ready).toBe(true);
+    expect(ready1?.ready).toBe(true);
 
     // Close generation 1 with no remaining authority -> Unreachable, closed_up_to_generation=1.
     const closed = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
@@ -719,7 +719,7 @@ describe('Hosts shared off-Main storage contract', () => {
       authoritativeGeneration: null,
       observedAt: '2026-12-22T03:00:02.000Z',
     });
-    expect(closed.ready).toBe(false);
+    expect(closed?.ready).toBe(false);
 
     // Late ready report (higher sequence 2) on closed generation 1 refuses for BOTH same and fresh epochs!
     await expect(
@@ -793,7 +793,7 @@ describe('Hosts shared off-Main storage contract', () => {
       deploymentId,
       observedAt: '2026-12-22T03:00:05.000Z',
     });
-    expect(alloc2.connectionGeneration).toBe(2);
+    expect(alloc2?.connectionGeneration).toBe(2);
     const ready2 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
       kind: 'ready',
       targetId: 'nh_a4',
@@ -808,8 +808,8 @@ describe('Hosts shared off-Main storage contract', () => {
       hostSequence: 1,
       observedAt: '2026-12-22T03:00:06.000Z',
     });
-    expect(ready2.ready).toBe(true);
-    expect(ready2.connectionGeneration).toBe(2);
+    expect(ready2?.ready).toBe(true);
+    expect(ready2?.connectionGeneration).toBe(2);
   });
 
   it('refuses a first ready report when connection generation 1 was closed before any Epoch was reported (A1)', async () => {
@@ -836,8 +836,8 @@ describe('Hosts shared off-Main storage contract', () => {
       authoritativeGeneration: null,
       observedAt: '2026-12-22T04:00:01.000Z',
     });
-    expect(closed.ready).toBe(false);
-    expect(closed.physicalEpoch).toBeNull();
+    expect(closed?.ready).toBe(false);
+    expect(closed?.physicalEpoch).toBeNull();
 
     // First ready report arriving on closed generation 1 MUST refuse.
     await expect(
@@ -892,7 +892,7 @@ describe('Hosts shared off-Main storage contract', () => {
       deploymentId,
       observedAt: '2026-12-22T04:00:03.000Z',
     });
-    expect(alloc2.connectionGeneration).toBe(2);
+    expect(alloc2?.connectionGeneration).toBe(2);
     const ready2 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
       kind: 'ready',
       targetId: 'nh_pre_close',
@@ -907,8 +907,8 @@ describe('Hosts shared off-Main storage contract', () => {
       hostSequence: 1,
       observedAt: '2026-12-22T04:00:04.000Z',
     });
-    expect(ready2.ready).toBe(true);
-    expect(ready2.connectionGeneration).toBe(2);
+    expect(ready2?.ready).toBe(true);
+    expect(ready2?.connectionGeneration).toBe(2);
   });
 
   it('CR-HOST-GUARD-1222: enforces required monotonic sequence (A2), same-boot nonempty return after H1, and pre-Ready closure separation', async () => {
@@ -1030,7 +1030,7 @@ describe('Hosts shared off-Main storage contract', () => {
       deploymentId,
       observedAt: '2026-12-22T05:00:07.000Z',
     });
-    expect(alloc3.connectionGeneration).toBe(3);
+    expect(alloc3?.connectionGeneration).toBe(3);
 
     // Lower sequence 19 and omitted sequence both refuse on generation 3 (A2).
     await expect(
@@ -1067,9 +1067,9 @@ describe('Hosts shared off-Main storage contract', () => {
       hostSequence: 21,
       observedAt: '2026-12-22T05:00:09.000Z',
     });
-    expect(returned.ready).toBe(true);
-    expect(returned.freshEmpty).toBe(false);
-    expect(returned.physicalEpoch).toBe(epoch1);
+    expect(returned?.ready).toBe(true);
+    expect(returned?.freshEmpty).toBe(false);
+    expect(returned?.physicalEpoch).toBe(epoch1);
 
     // A brand-new boot Epoch (epoch2) with nonempty liveSandboxes still refuses after H1.
     await mutateNanoHostRuntimeTargetOffMain(dataRoot, {

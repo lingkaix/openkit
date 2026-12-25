@@ -43,20 +43,19 @@ function connectorDeclaration(summary: string) {
           method: 'POST' as const,
           path: '/api/v1/bo/shop/queryShopList' as const,
           response: 'biz-data' as const,
-          body: { corporationId: { from: 'connection' as const, field: 'corporationId' } },
+          body: {
+            corporationId: { from: 'connection' as const, field: 'corporationId' as const },
+          },
         },
       },
     ],
   };
 }
 
-function makeServerContext(userId: string): AdmittedOperationContext {
+function makeServerContext(userId: string): Extract<AdmittedOperationContext, { kind: 'public' }> {
   const actor: Actor = {
     kind: 'local',
     userId,
-    role: 'admin',
-    displayName: userId,
-    subjectId: userId,
   };
   return {
     kind: 'public',
@@ -129,12 +128,12 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       throw new Error('Vault module did not supply Server MCP operations.');
     }
 
-    const runVaultServer = <T>(fn: (ctx: AdmittedOperationContext) => Promise<T>) => {
+    const runVaultServer = <T>(fn: (ctx: AdmittedOperationContext) => T | Promise<T>) => {
       const ctx = makeServerContext(adminA);
       return withWorkerWorkspaceMembership(
         { dataRoot: fixture.dataRoot },
         { mode: 'all', actor: authorityActorFromActor(ctx.actor) },
-        () => fn(ctx)
+        async () => await fn(ctx)
       );
     };
 

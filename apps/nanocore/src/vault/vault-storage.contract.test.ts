@@ -127,7 +127,7 @@ describe('Vault Tier 1 storage contracts', () => {
       revocationBehavior: 'immediate-revoke',
       redactionRule: 'no-secret-material',
       backendCapabilityRequirement: 'gateway',
-      now,
+      now: () => now,
     });
 
     await createVaultInjectionReceiptOffMain(dataRoot, {
@@ -464,7 +464,7 @@ describe('Vault Tier 1 storage contracts', () => {
       revocationBehavior: 'immediate-revoke',
       redactionRule: 'no-secret-material',
       backendCapabilityRequirement: 'gateway',
-      now,
+      now: () => now,
     });
     await new Promise((resolve) => setTimeout(resolve, expiresAtMs - Date.now() + 50));
 
@@ -536,7 +536,7 @@ describe('Vault Tier 1 storage contracts', () => {
       revocationBehavior: 'immediate-revoke',
       redactionRule: 'no-secret-material',
       backendCapabilityRequirement: 'gateway',
-      now,
+      now: () => now,
     });
     await advanceVaultReferenceOffMain(dataRoot, {
       owner: { ownerScope: 'workspace', workspaceId },
@@ -694,7 +694,7 @@ describe('Vault Tier 1 storage contracts', () => {
       revocationBehavior: 'immediate-revoke',
       redactionRule: 'no-secret-material',
       backendCapabilityRequirement: 'gateway',
-      now,
+      now: () => now,
     });
     expect(plan.status).toBe('active');
 
@@ -816,7 +816,6 @@ describe('Vault Tier 1 storage contracts', () => {
         const createdSecret = await vaultOps['vault.secret-create'](
           {
             workspaceId,
-            displayName: 'Short-lived grant request secret',
             secretKind: 'api-key',
             material: `vault-expiry-check-${randomBytes(8).toString('hex')}`,
           },

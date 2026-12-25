@@ -172,6 +172,7 @@ function target(
     historicalObjectIds: [],
     pendingOutbox: [],
     authoritativeReady: pin,
+    blobDigestsReferencedElsewhere: [],
   };
 }
 
@@ -323,7 +324,7 @@ function written(out: Output): Row {
   return op.record;
 }
 
-function admit(want: 'run' | 'absent' | 'forget' = 'run'): Event {
+function admit(want: 'run' | 'absent' | 'forget' = 'run'): Extract<Event, { kind: 'admit' }> {
   return {
     kind: 'admit',
     replyKind: 'upsert',
@@ -345,7 +346,10 @@ function admit(want: 'run' | 'absent' | 'forget' = 'run'): Event {
   };
 }
 
-function withdraw(objectId: string, explicit: DesiredBoundObligation | null = null): Event {
+function withdraw(
+  objectId: string,
+  explicit: DesiredBoundObligation | null = null
+): Extract<Event, { kind: 'withdraw' }> {
   return {
     kind: 'withdraw',
     objectId,
@@ -432,7 +436,9 @@ const pendingOutbox: ParsedStoredOutboxRow = {
   completedAt: null,
 };
 
-function complete(receiverDecision: 'pending' | 'verified' | 'refused'): Event {
+function complete(
+  receiverDecision: 'pending' | 'verified' | 'refused'
+): Extract<Event, { kind: 'complete-handoff' }> {
   return {
     kind: 'complete-handoff',
     objectId: imageId,
@@ -747,7 +753,6 @@ describe('apply-sync', () => {
           sanitizedStorageResult: null,
           sandboxStopHandoffDigest: null,
           sandboxStopHandoffProjection: null,
-          awaitsAttachedStorageDelete: false,
         },
       })
     );
@@ -859,7 +864,6 @@ describe('apply-sync', () => {
             sanitizedStorageResult: null,
             sandboxStopHandoffDigest: null,
             sandboxStopHandoffProjection: null,
-            awaitsAttachedStorageDelete: false,
           },
         }
       )
@@ -1186,7 +1190,6 @@ function reportFact(patch: Partial<ReportFact> = {}): ReportFact {
     sanitizedStorageResult: null,
     sandboxStopHandoffDigest: null,
     sandboxStopHandoffProjection: null,
-    awaitsAttachedStorageDelete: false,
     ...patch,
   };
 }

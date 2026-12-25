@@ -208,7 +208,7 @@ describe('Vault rows only the storage owner can arrange', () => {
       revocationBehavior: 'immediate-revoke',
       redactionRule: 'no-secret-material',
       backendCapabilityRequirement: 'gateway',
-      now,
+      now: () => now,
     });
     await createVaultInjectionReceiptOffMain(dataRoot, {
       receiptId,
@@ -295,7 +295,7 @@ describe('Vault rows only the storage owner can arrange', () => {
           context
         );
         replies.push(wsRef);
-        const wsList = await vaultOps['vault.reference-list']({ workspaceId }, context);
+        const wsList = await vaultOps['vault.reference-list']({ workspaceId });
         replies.push(wsList);
         expect(wsList.items.some((item) => item.referenceId === wsRef.referenceId)).toBe(true);
 
@@ -304,7 +304,7 @@ describe('Vault rows only the storage owner can arrange', () => {
           context
         );
         replies.push(wsGrant);
-        const wsGrants = await vaultOps['vault.grant-list']({ workspaceId }, context);
+        const wsGrants = await vaultOps['vault.grant-list']({ workspaceId });
         replies.push(wsGrants);
         expect(wsGrants.items.some((item) => item.grantId === wsGrant.grantId)).toBe(true);
 
@@ -904,16 +904,14 @@ describe('Vault rows only the storage owner can arrange', () => {
       async () => {
         const refA = await serverMcpOps['vault.server-mcp-secret-create'](
           {
-            displayName: 'UUIDv7 Server MCP Key A',
-            secretKind: 'api-key',
+            requestId: randomUUID(),
             material: `mcp-a-${randomBytes(8).toString('hex')}`,
           },
           context
         );
         const refB = await serverMcpOps['vault.server-mcp-secret-create'](
           {
-            displayName: 'UUIDv7 Server MCP Key B',
-            secretKind: 'api-key',
+            requestId: randomUUID(),
             material: `mcp-b-${randomBytes(8).toString('hex')}`,
           },
           context
@@ -1058,7 +1056,7 @@ describe('Vault rows only the storage owner can arrange', () => {
       revocationBehavior: 'immediate-revoke',
       redactionRule: 'no-secret-material',
       backendCapabilityRequirement: 'gateway',
-      now,
+      now: () => now,
     });
     await advanceVaultReferenceOffMain(dataRoot, {
       referenceId,
@@ -1091,7 +1089,7 @@ describe('Vault rows only the storage owner can arrange', () => {
       revocationBehavior: 'immediate-revoke',
       redactionRule: 'no-secret-material',
       backendCapabilityRequirement: 'gateway',
-      now,
+      now: () => now,
     });
     coreDb.sqlite
       .prepare("UPDATE workspace_registry SET lifecycle_state = 'archived' WHERE workspace_id = ?")
@@ -1182,7 +1180,6 @@ describe('Vault rows only the storage owner can arrange', () => {
         const created = await vaultOps['vault.secret-create'](
           {
             workspaceId,
-            displayName: 'Provider refresh family secret',
             secretKind: 'http-bearer',
             material: `provider-root-v1-${randomBytes(8).toString('hex')}`,
           },

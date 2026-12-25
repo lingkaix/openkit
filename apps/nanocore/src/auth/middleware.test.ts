@@ -2,7 +2,8 @@ import { Hono } from 'hono';
 import { describe, expect, it } from 'vitest';
 
 import { createOpenKitAccessTokenSecret } from './access-token.js';
-import { type BetterAuthServer, createAuthMiddleware } from './middleware.js';
+import type { Actor } from './identity.js';
+import { type AuthVariables, type BetterAuthServer, createAuthMiddleware } from './middleware.js';
 
 describe('createAuthMiddleware', () => {
   // Local identity contract: a presented bearer retains its owner and coarse bounds;
@@ -19,7 +20,7 @@ describe('createAuthMiddleware', () => {
         userId: 'usr_00000000-0000-7837-b2a3-59c3cee3392b',
       };
       let verifierCalls = 0;
-      const app = new Hono();
+      const app = new Hono<{ Variables: AuthVariables }>();
       app.use(
         '*',
         createAuthMiddleware('local', undefined, {
@@ -62,7 +63,7 @@ describe('createAuthMiddleware', () => {
     async (credentialState) => {
       let verifierCalls = 0;
       let handlerReached = false;
-      const app = new Hono();
+      const app = new Hono<{ Variables: AuthVariables }>();
       app.use(
         '/api/*',
         createAuthMiddleware('local', undefined, {
@@ -96,14 +97,14 @@ describe('createAuthMiddleware', () => {
   );
 
   it('fails closed for disabled implicit local and session users', async () => {
-    const localApp = new Hono();
+    const localApp = new Hono<{ Variables: AuthVariables }>();
     localApp.use(
       '/api/*',
       createAuthMiddleware('local', undefined, { canonicalUserActive: () => false })
     );
     localApp.get('/api/private', (c) => c.json(c.get('actor')));
 
-    const sessionApp = new Hono();
+    const sessionApp = new Hono<{ Variables: AuthVariables }>();
     const auth: BetterAuthServer = {
       api: {
         getSession: async () => ({ user: { id: 'usr_00000000-0000-7e63-b85a-c188de8ee1c3' } }),
@@ -121,7 +122,7 @@ describe('createAuthMiddleware', () => {
   });
 
   it('passes through local-mode requests and exposes the local actor', async () => {
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
 
     app.use(
       '/api/*',
@@ -166,7 +167,7 @@ describe('createAuthMiddleware', () => {
       forwarded: '203.0.113.10',
     },
   ])('refuses implicit local authority for $name', async ({ peer, encrypted, forwarded }) => {
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
     let protectedHandlerReached = false;
     app.use(
       '/api/*',
@@ -195,7 +196,7 @@ describe('createAuthMiddleware', () => {
 
   it('authenticates server-mode bearer access tokens without exposing token material', async () => {
     const token = 'okt_FAKE_0';
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
 
     app.use(
       '/api/*',
@@ -230,7 +231,7 @@ describe('createAuthMiddleware', () => {
 
   it('refuses bearer tokens over non-loopback plaintext HTTP before verification', async () => {
     let verifierCalls = 0;
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
 
     app.use(
       '/api/*',
@@ -261,7 +262,7 @@ describe('createAuthMiddleware', () => {
 
   it('does not treat a hostname beginning with 127 as a loopback address', async () => {
     let verifierCalls = 0;
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
 
     app.use(
       '/api/*',
@@ -288,7 +289,7 @@ describe('createAuthMiddleware', () => {
   });
 
   it('accepts bearer tokens over loopback plaintext HTTP', async () => {
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
 
     app.use(
       '/api/*',
@@ -312,7 +313,7 @@ describe('createAuthMiddleware', () => {
 
   it('uses the actual peer instead of a loopback Host header for bearer transport', async () => {
     let verifierCalls = 0;
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
 
     app.use(
       '/api/*',
@@ -350,7 +351,7 @@ describe('createAuthMiddleware', () => {
   });
 
   it('accepts bearer transport from an encrypted Node socket regardless of the request URL', async () => {
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
 
     app.use(
       '/api/*',
@@ -384,7 +385,7 @@ describe('createAuthMiddleware', () => {
   });
 
   it('uses the request URL only when no Node connection binding exists', async () => {
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
 
     app.use(
       '/api/*',
@@ -407,7 +408,7 @@ describe('createAuthMiddleware', () => {
   });
 
   it('accepts plaintext bearer transport from an actual loopback peer', async () => {
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
 
     app.use(
       '/api/*',
@@ -460,7 +461,7 @@ describe('createAuthMiddleware', () => {
         return true;
       },
     };
-    const tokenApp = new Hono();
+    const tokenApp = new Hono<{ Variables: AuthVariables }>();
 
     tokenApp.use('*', createAuthMiddleware('server', undefined, options));
     tokenApp.post('/api/app/workspaces/:workspaceId/mutate', async (c) =>
@@ -498,7 +499,7 @@ describe('createAuthMiddleware', () => {
       await expect(response.json()).resolves.toEqual(request.body);
     }
 
-    const sessionApp = new Hono();
+    const sessionApp = new Hono<{ Variables: AuthVariables }>();
     const auth: BetterAuthServer = {
       api: {
         getSession: async () => ({ user: { id: 'usr_00000000-0000-7691-add4-fc1fc8769319' } }),
@@ -531,7 +532,7 @@ describe('createAuthMiddleware', () => {
    */
   it('rejects presented nanohost-transport material on product App API paths', async () => {
     const nanohostSecret = 'okt_FAKE_2';
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
 
     app.use(
       '/api/*',
@@ -544,7 +545,7 @@ describe('createAuthMiddleware', () => {
                   // Simulate nanohost-transport material resolving into the product actor path.
                   tokenScope: 'nanohost-transport',
                   userId: 'integration_nanohost_primary',
-                } as import('./identity.js').Actor,
+                } as unknown as Actor,
                 tokenId: 'tok_00000000-0000-7bbe-a61a-71522edc5ac3',
               }
             : null,
@@ -571,7 +572,7 @@ describe('createAuthMiddleware', () => {
   it('rejects a nanohost-transport bearer on remote MCP', async () => {
     const secret = createOpenKitAccessTokenSecret();
     let handlerReached = false;
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
     app.use(
       '*',
       createAuthMiddleware('server', undefined, {
@@ -582,7 +583,7 @@ describe('createAuthMiddleware', () => {
                   kind: 'token',
                   tokenScope: 'nanohost-transport',
                   userId: 'usr_00000000-0000-7837-b2a3-59c3cee3392b',
-                },
+                } as unknown as Actor,
                 tokenId: 'tok_00000000-0000-71d2-a336-a862021357ff',
               }
             : null,
@@ -605,7 +606,7 @@ describe('createAuthMiddleware', () => {
 
   it('refuses a bearer when the Node connection binding has no socket', async () => {
     let verifierCalls = 0;
-    const app = new Hono();
+    const app = new Hono<{ Variables: AuthVariables }>();
     app.use(
       '/api/*',
       createAuthMiddleware('server', undefined, {

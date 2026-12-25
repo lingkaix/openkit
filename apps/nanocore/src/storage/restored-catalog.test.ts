@@ -26,7 +26,7 @@ import {
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
-import { applyScopedMigrations } from './migrate.js';
+import { applyMigrations } from './migrate.js';
 
 const roots: string[] = [];
 const cleanups: (() => void)[] = [];
@@ -60,7 +60,7 @@ const declaration = {
         method: 'POST' as const,
         path: '/api/v1/bo/shop/queryShopList' as const,
         response: 'biz-data' as const,
-        body: { corporationId: { from: 'connection' as const, field: 'corporationId' } },
+        body: { corporationId: { from: 'connection' as const, field: 'corporationId' as const } },
       },
     },
   ],
@@ -73,7 +73,7 @@ async function openWorkspace() {
   cleanups.push(registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY));
   ensureLayout(dataRoot);
   const core = openCoreDb(dataRoot);
-  applyScopedMigrations({ scope: 'core', sqlite: core.sqlite, dataRoot });
+  applyMigrations(core);
   const userId = allocateEntityId('usr');
   core.sqlite
     .prepare(
@@ -115,12 +115,17 @@ async function openWorkspace() {
     withWorkerWorkspaceMembership(
       { dataRoot },
       { mode: 'workspace', workspaceId, memberUserIds: [userId] },
-      () =>
-        operations[operation](
-          { catalogScope: { kind: 'workspace', workspaceId }, entryId: 'shops', ...input } as never,
+      () => {
+        const handler = operations[operation] as (
+          payload: Record<string, unknown>,
+          ctx: AdmittedOperationContext
+        ) => ReturnType<(typeof operations)[K]>;
+        return handler(
+          { catalogScope: { kind: 'workspace', workspaceId }, entryId: 'shops', ...input },
           context
-        )
-    ) as ReturnType<(typeof operations)[K]>;
+        );
+      }
+    );
   return { dataRoot, workspaceId, caller, connector };
 }
 
