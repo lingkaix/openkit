@@ -211,7 +211,7 @@ The following table mirrors the required features in the shared registry. The re
 | `openkit.work-observations.truncation.v1` | active | A Turn states that its record of observations is incomplete, with one bounded omission summary. |
 | `openkit.server-threads.v1` | active | Thread, Turn and Item history has an immutable Server owner without a Workspace anchor. |
 | `openkit.thread-entry.v1` | active | Thread records preserve the immutable server-authored conversation or administration entry path. |
-| `openkit.knowledge-git-notebook.v1` | active | Notebook Git revisions own page content, exact-base publication and retained history. |
+| `openkit.knowledge-git-notebook.v1` | active | Notebook Git revisions own page content and retained history, and no publication overwrites a page that moved on. |
 | `openkit.knowledge-owner-scope.v1` | active | Knowledge records retain exact User, Workspace or Server ownership and source restrictions. |
 | `openkit.thread-visibility.v1` | active | Thread records require explicit private or Workspace audience and exact private ownership. |
 | `session.concurrent-turns` | active | A Harness may process active Turns concurrently only across distinct single-flight Sandbox participants and Threads. |

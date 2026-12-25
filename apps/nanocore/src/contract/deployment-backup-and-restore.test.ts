@@ -29,6 +29,7 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
+import { openThreeNotebooks, THREE_NOTEBOOKS } from '../test-support/three-notebooks.js';
 import {
   type ContentRead,
   IMPORTED_BYTES,
@@ -185,6 +186,44 @@ describe('a backup of the whole deployment', () => {
     const { code, output } = await restore(target);
     expect(code, output).toBe(0);
     expect(await readContent(await start(target.dataRoot), reads)).toEqual(bodies);
+  });
+
+  it('gives back the text of each notebook and what waits for a decision', async () => {
+    // A-FLT-57, A-KNW-26
+    const dataRoot = await copyRoot(made.dataRoot);
+    await useModelProvider(dataRoot, provider);
+    await arrangeConversationPolicy(dataRoot, team.administrator.userId);
+    const open = (root: string) => startCore({ dataRoot: root, mode: 'server', identified: true });
+    let core = await open(dataRoot);
+    // Memory is used from a private conversation of its person.
+    const mine = { workspaceId: team.workspaceId, name: 'Mine' };
+    ok(await core.call('thread.create', mine, team.owner.session));
+    const notebooks = openThreeNotebooks({ core: () => core, provider, team });
+    const waiting = new Map<string, Awaited<ReturnType<typeof notebooks.Memory.propose>>>();
+    for (const name of THREE_NOTEBOOKS) {
+      const notebook = notebooks[name];
+      const first = await notebook.propose({ crane: 'Lifts granite.' });
+      ok(await notebook.decide(first, 'accepted'));
+      waiting.set(name, await notebook.propose({ crane: 'Lifts timber.' }));
+    }
+    const { backupId } = ok(await call(core, 'backup.create', {}));
+    for (const name of THREE_NOTEBOOKS)
+      ok(await notebooks[name].decide(waiting.get(name)!, 'rejected'));
+    await core.stop();
+
+    const restored = join(dirname(dataRoot), 'restored');
+    const backupRoot = join(`${dataRoot}.backups`, backupId);
+    const { code, output } = await restore({ backupRoot, dataRoot: restored });
+    expect(code, output).toBe(0);
+    core = await open(restored);
+    for (const name of THREE_NOTEBOOKS) {
+      const notebook = notebooks[name];
+      const seen = waiting.get(name)!;
+      expect(await notebook.holding('granite'), name).toEqual(['crane']);
+      expect(await notebook.read(seen.proposalId), name).toEqual(seen);
+      ok(await notebook.decide(seen, 'accepted'));
+      expect(await notebook.holding('timber'), name).toEqual(['crane']);
+    }
   });
 
   it.each(['changed', 'missing'])('is refused when one of its files is %s', async (how) => {

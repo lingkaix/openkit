@@ -86,7 +86,7 @@ export const REQUIRED_FEATURE_REGISTRY = {
     id: 'openkit.knowledge-git-notebook.v1',
     status: 'active',
     description:
-      'Notebook Git revisions own page content, exact-base publication and retained history.',
+      'Notebook Git revisions own page content and retained history, and no publication overwrites a page that moved on.',
   },
   'agent.resource-catalog.v1': {
     id: 'agent.resource-catalog.v1',
