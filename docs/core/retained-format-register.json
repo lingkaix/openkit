@@ -314,16 +314,6 @@
       "gapOrLimit": "No independent row format marker; pairing retains no credential privilege and an unknown response is not a Core decision."
     },
     {
-      "family": "Discord Reports guild mention receipts",
-      "predecessorLocation": "`server/db/core.sqlite`: `idempotency_requests`",
-      "predecessorOwner": "docs/core/communication.md; C/channels/discord-group-mention.ts",
-      "class": "Permanent, connection-independent replay and immutable first principal/revisions",
-      "versionMarkerOrIdentity": "Disjoint `guild-mention` tuple key and guild/channel scope; SHA-256 of versioned exact routing and question bytes; NULL expiry",
-      "readerBoundary": "No raw author ID or question in receipt; optional `questionDigest` and lossless `postedAt` bind new reservations to exact Turn preparation. Missing proof is not inferred from old rows. Unknown or interrupted work cannot dispatch again. Direct interactions keep their original numeric keys, scopes and responder origins.",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
-      "gapOrLimit": "No production caller writes this receipt; C/channels/discord-group-mention.ts only derives its key and digest."
-    },
-    {
       "family": "Core command receipts",
       "predecessorLocation": "`server/db/core.sqlite`",
       "predecessorOwner": "docs/core/protocol.md",
@@ -482,16 +472,6 @@
       "readerBoundary": "C/runtime/thread-message-operations.ts writes one ended Turn without an Agent and compares a repeat with the stored Item after the receipt ended",
       "fixtureSources": "C/contract/one-request-has-one-effect.test.ts",
       "gapOrLimit": "An older Core reads the Turn and the Item as ordinary history and does not offer the operation."
-    },
-    {
-      "family": "Discord group publication intent",
-      "predecessorLocation": "Existing Workspace Pending Request owner",
-      "predecessorOwner": "[Pending Requests](pre-reset pending requests owner): optional `governedIntent` variant `channel.publish`",
-      "class": "Exact fallback proposal; not a grant, delivery claim or sent proof",
-      "versionMarkerOrIdentity": "Existing Pending schema_version 1; digest binds origin, authority, audience and rendered dispatch",
-      "readerBoundary": "C/channels/discord-publication-intent.ts prepares the closed producer shape",
-      "fixtureSources": "C/channels/discord-publication-intent.test.ts",
-      "gapOrLimit": "No production caller or native release reader in this landing. Existing Pending intents and DM semantics are unchanged."
     },
     {
       "family": "Material content, revisions and Thread bindings",

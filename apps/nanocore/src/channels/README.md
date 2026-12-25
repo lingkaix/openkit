@@ -19,10 +19,6 @@ This directory lets a person see and answer their waiting requests in Discord. [
 
 `discord-rest.ts` sends a private message with a fixed text and a link to the App. It checks the recipient again directly before that. When Discord does not confirm the message, its delivery is unknown, and Core does not send it again. [Notifications](../notifications/README.md) decide when to send one.
 
-## Code without a use
-
-No production code uses `discord-guild-gateway.ts`, `discord-group-mention.ts` and `discord-publication-intent.ts`. They were written for mentions of the bot in a Discord server.
-
 ## Verification
 
 ```bash
