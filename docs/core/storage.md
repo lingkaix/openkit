@@ -32,7 +32,7 @@ CoreServer
 
 Storage ownership has three areas:
 
-- Server-owned: configuration, provider instances, agent setup sources, deployment Knowledge, runtime snapshots, scheduler diagnostics, process logs, global indexes and migration metadata.
+- Server-owned: configuration, provider instances, agent setup sources, Server Knowledge, runtime snapshots, scheduler diagnostics, process logs, global indexes and migration metadata.
 - User-owned: Memory, files, preferences, user-local data, user logs, user-scoped configuration, and the User's own Workspace order or recent-Workspace indexes.
 - Workspace-owned: repository references and lineage, bounded Workspace files, task Artifacts, Turn and Item materialization, Workspace Knowledge, agent runtime outputs and Workspace logs.
 
@@ -79,6 +79,7 @@ A Workspace control database belongs to one Workspace and owns its mutable contr
 - Control Kernel: identity, the Workspace registry and ownership, Server-scope Policy decisions, Audit, Server settings, Server-scope Vault control facts, executions and their steps, admission and attempts, and deciding command receipts. The Core scheduling queue and its execution attempts stay with the deployment.
 - Server work service: Server Threads, Turns, product entries, observations, capability calls, usage and evidence bundles.
 - Communication service: Channel bindings, challenges, disclosures, attention, and delivery attempts.
+- Server Knowledge: the published revision, Proposals, decisions and the forgotten and masked pages of the Server notebook, with their Audit and receipts.
 - Security trigger service: trigger state, alarms, Audit progress and assessments, the recipient outbox, and security Thread destinations.
 - Core Extension: one store for each extension, with that extension's native state, references and observations, for example an execution host extension.
 

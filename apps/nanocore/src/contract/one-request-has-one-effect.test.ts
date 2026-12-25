@@ -18,6 +18,7 @@ import {
   startModelProvider,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
+import { openNotebook } from '../test-support/notebook.js';
 import { contentDigest, importFile } from '../test-support/workspace-content.js';
 
 /** One accepted change: how it is requested, and how many times its content exists afterwards. */
@@ -40,9 +41,45 @@ let team: Awaited<ReturnType<typeof seedTeam>>;
 let conversationId: string;
 let threadId: string;
 let appId: string;
+let notebook: ReturnType<typeof openNotebook>;
+/** The Source that every Proposal of this file cites, and the revision that each request names. */
+let cited: string;
+const bases = new Map<string, string>();
 
 const call = (operation: string, input: object, requestId?: string) =>
   core.call(operation, { workspaceId: team.workspaceId, ...input }, team.owner.session, requestId);
+/** The same request names the same revision again, also when the notebook has another one by then. */
+const baseOf = async (requestId: string): Promise<string> => {
+  if (!bases.has(requestId)) bases.set(requestId, await notebook.revision());
+  return bases.get(requestId)!;
+};
+/** The page that a text of a case belongs to. */
+const pageOf = (text: string) => `page-${contentDigest(text).slice(-12)}`;
+/**
+ * Asks for a Review of a page that holds this text. The answer also has a number of its own, which
+ * names no record: what a repeated request must give again is the Proposal.
+ */
+const proposePage = async (
+  requestId: string,
+  text: string,
+  { session } = team.owner
+): Promise<Reply> => {
+  const pageId = pageOf(text);
+  const canonicalPageBytes = notebook.text(pageId, text, [cited]);
+  const input = {
+    workspaceId: team.workspaceId,
+    baseRevision: await baseOf(requestId),
+    knowledgePageId: pageId,
+    canonicalPageBytes,
+    contentDigest: contentDigest(canonicalPageBytes),
+    sourceReferences: [cited],
+    rationale: text,
+    confidence: 0.9,
+  };
+  const reply = await core.call('knowledge.proposal.draft', input, session, requestId);
+  delete reply.body?.operationId;
+  return reply;
+};
 /** Counts how often a text occurs as one complete JSON string value of a reply. */
 const occurrences = async (operation: string, input: object, text: string) => {
   const reply = await call(operation, input);
@@ -111,6 +148,26 @@ const CHANGES: readonly Change[] = [
     count: (text) => occurrences('knowledge.source.list', {}, text),
   },
   {
+    name: 'a page of the notebook',
+    send: async (requestId, text) =>
+      call(
+        'knowledge.notebook.create',
+        {
+          baseRevision: await baseOf(requestId),
+          path: `${pageOf(text)}.md`,
+          summary: text,
+          content: notebook.text(pageOf(text), text),
+        },
+        requestId
+      ),
+    count: async (text) => (await notebook.ids()).filter((id) => id === pageOf(text)).length,
+  },
+  {
+    name: 'a Proposal for the notebook',
+    send: proposePage,
+    count: (text) => occurrences('attention.list', {}, text),
+  },
+  {
     name: 'an imported file',
     send: (requestId, text) =>
       importFile(
@@ -155,6 +212,8 @@ beforeAll(async () => {
   await useModelProvider(team.dataRoot, provider);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   threadId = ok(await call('thread.create', { name: 'Record', visibility: 'workspace' })).id;
+  notebook = openNotebook(() => core, team.workspaceId, team.owner);
+  cited = await notebook.source(threadId);
   appId = ok(
     await call('kernel.apps.create', {
       format: 'openkit.light-app',
@@ -276,6 +335,25 @@ describe('two people who send the same request identity', () => {
     expect(ok(await send(owner.session, requestId, text))).toEqual(first);
     expect(await ids(owner.session)).toEqual(before);
   });
+
+  it('get a Proposal each, about what each of them wrote', async () => {
+    // A-PRT-102: the identity belongs to the person who used it.
+    const { owner, member } = team;
+    const requestId = randomUUID();
+    const winter = 'The harbour freezes in January.';
+    const cranes = 'The harbour has two cranes.';
+    const first = ok(await proposePage(requestId, winter, owner));
+    const second = ok(await proposePage(requestId, cranes, member));
+    expect(second.proposal.id).not.toBe(first.proposal.id);
+    for (const [{ proposal }, text] of [
+      [first, winter],
+      [second, cranes],
+    ] as const) {
+      const input = { proposalId: proposal.id, path: `${pageOf(text)}.md` };
+      expect(ok(await notebook.call('knowledge.proposal.read', input)).after).toContain(text);
+    }
+    expect(ok(await proposePage(requestId, winter, owner))).toEqual(first);
+  });
 });
 
 /** A receipt of a request lasts seven days. */
@@ -304,6 +382,7 @@ describe('a request that comes again after its receipt ended', () => {
     core = await startCore({ dataRoot: core.dataRoot, mode: 'server', daysLater: DAYS });
     // The sessions of the people ended in the meantime.
     team = { ...team, owner: await openSession(core, 'owner') };
+    notebook = openNotebook(() => core, team.workspaceId, team.owner);
   });
 
   it.each(CHANGES)('makes no second change for $name', async ({ name, send, count }) => {
