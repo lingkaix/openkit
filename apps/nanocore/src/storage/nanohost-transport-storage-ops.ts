@@ -711,7 +711,7 @@ export const hostsTransportStorageOperations = defineOwnerStorageOperations('Hos
       getTokenRecordInTx(ctx.tx, input.tokenId),
   },
 
-  /** Names the Token that a call used, also when it is of no use any more. */
+  /** Names the Token that a call used, also when it expired or was replaced, but not a withdrawn one. */
   findToken: {
     kind: 'read',
     op: 'hosts.transport-token.find',
@@ -726,7 +726,8 @@ export const hostsTransportStorageOperations = defineOwnerStorageOperations('Hos
       value === null ? null : assertNonEmptyString(value, 'token-id'),
     handler: (ctx, { tokenHash }: FindTransportTokenInput): string | null =>
       ctx.tx.get<{ readonly tokenId: string }>(
-        'SELECT token_id AS tokenId FROM nanohost_transport_tokens WHERE token_hash = ?',
+        `SELECT token_id AS tokenId FROM nanohost_transport_tokens
+         WHERE token_hash = ? AND status <> 'revoked'`,
         tokenHash
       )?.tokenId ?? null,
   },

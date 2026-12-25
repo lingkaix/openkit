@@ -116,7 +116,7 @@ export const HOST_FENCE_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
-      'Fence a NanoHost whose machine is gone for good. Its Sandboxes, its storages, and the files that Core does not have are lost, and their places are free. Nobody can take this back. Read nanohost.fence-read first.',
+      'Fence a NanoHost whose machine is gone for good. Its Sandboxes, its storages, and the files that Core does not have are lost, and their places are free. Nobody can take this back. Only a signed-in administrator can send it; an access Token is refused. Read nanohost.fence-read first.',
     inputSchema: z
       .object({
         hostId: HostIdSchema,

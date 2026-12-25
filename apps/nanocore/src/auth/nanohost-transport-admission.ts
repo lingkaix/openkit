@@ -181,7 +181,8 @@ export async function admitNativeNanoHostTransportConnection(
           const request = prepareNanoHostTransportVerification(secret, options);
           if (!request) return null;
           if (storage.dataRoot) {
-            // Also a Host that Core refuses now still runs.
+            // Also a Host that Core refuses now still runs. Only a withdrawn Token does not count, so that
+            // a machine that nobody can switch off cannot hold up the decision about it for ever.
             const tokenId = await findNanoHostTransportTokenOffMain(
               storage.dataRoot,
               request.tokenHash,

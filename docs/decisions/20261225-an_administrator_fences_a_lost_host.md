@@ -30,7 +30,7 @@ Engineering Doctrine D-P5, D-P8 and D-P15; `AGENTS.md` S-1, S-2 and S-5.
 
 `nanohost.fence-read` shows what the decision ends, and `nanohost.fence` decides it for exactly that view. The decision takes three commits: the request in the Core store, the decision with all its effects in the store of the Host, and the outcome in the Core store. At most one request for a Host is open, and only that one can fence it. Core writes a missing outcome at its start, before the next request, and before it releases a Sandbox. The outcome in the Core store is the proof for the release, because a write in the store of a Workspace can read the Core store and not the store of the Host.
 
-Core refuses the decision while the configured Host is online, while a connection of the Host answers, and until neither a connection nor a call of the Host was heard for ten minutes in this process. A call counts also when Core refuses it, for example for its release or for a Token that expired. A withdrawn Token does not count, so `nanohost.decommission` is the way for a machine that nobody can switch off.
+Core refuses the decision while the configured Host is online, while a connection of the Host answers, and until neither a connection nor a call of the Host was heard for ten minutes in this process. A call counts also when Core refuses it, for example for its release or for a Token that expired. A call with a withdrawn Token does not count, so `nanohost.decommission` is the way for a machine that nobody can switch off. What was heard before the withdrawal still counts, so the ten minutes start there. Only the session of a signed-in administrator can decide, and no access Token, because an agent can hold one.
 
 ## Premises
 

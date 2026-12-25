@@ -72,11 +72,12 @@ export interface HostFenceFacts {
   readonly identityId: string;
   readonly deploymentId: string;
   readonly connectionGeneration: number;
-  /** The Tokens that are not revoked. */
+  /** All of them, because Core heard from the Host also with one that is withdrawn now. */
   readonly tokens: readonly {
     readonly tokenId: string;
-    readonly status: 'active' | 'expired' | 'rotated';
+    readonly status: 'active' | 'expired' | 'rotated' | 'revoked';
     readonly expiresAt: string;
+    readonly revokedAt: string | null;
     readonly rotationOverlapExpiresAt: string | null;
     readonly lastUsedAt: string | null;
   }[];
@@ -107,10 +108,10 @@ function readHostFacts(tx: StorageReadTx, hostId: string): HostFenceFacts | null
   );
   if (!host) return null;
   const tokens = tx.all<HostFenceFacts['tokens'][number]>(
-    `SELECT token_id AS tokenId, status, expires_at AS expiresAt,
+    `SELECT token_id AS tokenId, status, expires_at AS expiresAt, revoked_at AS revokedAt,
             rotation_overlap_expires_at AS rotationOverlapExpiresAt, last_used_at AS lastUsedAt
      FROM nanohost_transport_tokens
-     WHERE owner_nanohost_identity_id = ? AND status <> 'revoked'
+     WHERE owner_nanohost_identity_id = ?
      ORDER BY token_id`,
     host.identityId
   );

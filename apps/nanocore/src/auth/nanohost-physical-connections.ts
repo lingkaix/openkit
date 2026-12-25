@@ -63,16 +63,16 @@ export const endedInSilence = (connection: object): boolean => silentConnections
 export function nanoHostConnectionAnswers(connection: Http2Session): Promise<boolean> {
   return new Promise((resolve) => {
     // After a stall of this process, an answer that already arrived is read before the limit counts.
-    const limit = setTimeout(
-      () =>
-        setImmediate(() => {
-          silentConnections.add(connection);
-          resolve(false);
-        }),
-      ANSWER_LIMIT_MS
-    );
+    let silence: NodeJS.Immediate | undefined;
+    const limit = setTimeout(() => {
+      silence = setImmediate(() => {
+        silentConnections.add(connection);
+        resolve(false);
+      });
+    }, ANSWER_LIMIT_MS);
     const settle = (error: Error | null) => {
       clearTimeout(limit);
+      clearImmediate(silence);
       if (error === null) silentConnections.delete(connection);
       resolve(error === null);
     };

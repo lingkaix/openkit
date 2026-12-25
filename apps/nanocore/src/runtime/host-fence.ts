@@ -119,7 +119,7 @@ export function createHostFenceOperations(deps: {
     if (hosts.calls.of(tokens.map(({ tokenId }) => tokenId)).isRecent)
       return {
         code: 'nanohost_not_silent',
-        message: `NanoCore heard from this NanoHost in the last ${SILENCE_MINUTES} minutes, so it still runs. ${WAY_OUT}`,
+        message: `NanoCore heard from this NanoHost in the last ${SILENCE_MINUTES} minutes, so it may still run. ${WAY_OUT}`,
       };
     if (!hosts.calls.hasListened())
       return {
@@ -137,6 +137,8 @@ export function createHostFenceOperations(deps: {
       .sort((a, b) => (a.lastUsedAt! < b.lastUsedAt! ? 1 : -1));
     const usability = last && evaluateNanoHostTransportTokenUsability(last);
     if (!usability || usability.usable) return null;
+    if (usability.reason === 'revoked')
+      return `The last Token of this NanoHost was withdrawn at ${last.revokedAt}, so NanoCore does not hear from the machine any more, and it may still run.`;
     const why = usability.reason === 'expired' ? `expired at ${last.expiresAt}` : 'was replaced';
     return `The last Token of this NanoHost ${why}, so the machine may still run with everything on it. To bring it back, issue a new Token and start openkit-nanohost.service on that machine.`;
   }
@@ -241,7 +243,7 @@ export function createHostFenceOperations(deps: {
         storagesInRemoval: storages
           .filter((storage) => storage.state === 'purge-pending')
           .map(({ storageRef, workspaceId }) => ({ storageRef, workspaceId })),
-        transportTokens: tokens.length,
+        transportTokens: tokens.filter(({ status }) => status !== 'revoked').length,
       },
     };
     const { ends } = shown;

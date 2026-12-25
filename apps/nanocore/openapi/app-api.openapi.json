@@ -19580,7 +19580,7 @@
         "tags": [
           "nanohost"
         ],
-        "summary": "Fence a NanoHost whose machine is gone for good. Its Sandboxes, its storages, and the files that Core does not have are lost, and their places are free. Nobody can take this back. Read nanohost.fence-read first.",
+        "summary": "Fence a NanoHost whose machine is gone for good. Its Sandboxes, its storages, and the files that Core does not have are lost, and their places are free. Nobody can take this back. Only a signed-in administrator can send it; an access Token is refused. Read nanohost.fence-read first.",
         "security": [
           {
             "bearerAuth": []
@@ -19601,7 +19601,7 @@
         },
         "responses": {
           "200": {
-            "description": "Fence a NanoHost whose machine is gone for good. Its Sandboxes, its storages, and the files that Core does not have are lost, and their places are free. Nobody can take this back. Read nanohost.fence-read first.",
+            "description": "Fence a NanoHost whose machine is gone for good. Its Sandboxes, its storages, and the files that Core does not have are lost, and their places are free. Nobody can take this back. Only a signed-in administrator can send it; an access Token is refused. Read nanohost.fence-read first.",
             "content": {
               "application/json": {
                 "schema": {
@@ -194065,5 +194065,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:48f3c258a55ca6a72066fb02be6031e5c13fd90da6038435eb8939ce25962e6d"
+  "x-openkit-source-digest": "sha256:8711d4dc8d2acb48249af4700ac2c5f3d7c064b1ce40a2252178ca3703a5a335"
 }

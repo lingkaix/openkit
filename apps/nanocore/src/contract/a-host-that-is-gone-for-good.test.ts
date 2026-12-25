@@ -279,6 +279,43 @@ it('says that a Host without a valid Token can come back with a new one', async 
   expect((await untilRefusalIs(core, undefined, 'new-host')).notice).toBe(view.notice);
 }, 240_000);
 
+it('waits also after its Tokens were withdrawn, but not for what that machine calls later', async () => {
+  // A-FLT-54: nobody can switch this machine off, so it is likely still at work.
+  const { administrator } = seed.team;
+  const { core, host } = await openWorkers(seed, undefined, SHORT_SILENCE);
+  await host.disconnect();
+  const { lastContactAt } = await untilRefusalIs(core, undefined);
+  // It calls once more. Core refuses it for its release, and the administrator withdraws its Tokens.
+  host.transportRevision = '4';
+  await expect(host.connect()).rejects.toThrow('nanohost_protocol_mismatch');
+  ok(await core.call('nanohost.decommission', {}, administrator.session));
+  const withdrawn = await read(core);
+  expect(withdrawn.refusal?.code).toBe('nanohost_not_silent');
+  expect(withdrawn.lastContactAt > lastContactAt).toBe(true);
+  expect(withdrawn).toMatchObject({
+    notice: expect.stringMatching(/withdrawn at .*may still run/),
+    ends: { transportTokens: 0 },
+  });
+  expect(await fence(core, withdrawn)).toMatchObject(refusal('nanohost_not_silent'));
+
+  // The machine still has its Token and calls without a pause. That cannot hold the decision up for ever.
+  await cp(credentials, seed.place.slots, { recursive: true });
+  await expect(host.connect()).rejects.toThrow('401');
+  const isCalling = setInterval(() => void host.connect().catch(() => {}), 1_000);
+  try {
+    const silent = await untilRefusalIs(core, undefined);
+    await expect(host.connect()).rejects.toThrow('401');
+    expect(await read(core)).toEqual(silent);
+    expect(silent.lastContactAt).toBe(withdrawn.lastContactAt);
+    ok(await fence(core, silent));
+  } finally {
+    clearInterval(isCalling);
+  }
+  await core.stop();
+  const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+  expect((await read(next)).lastContactAt).not.toBeNull();
+}, 240_000);
+
 it('ends an old Host beside the new one, after Core listened long enough for it', async () => {
   // A-FLT-22, A-FLT-54
   const { workspaceId, owner, administrator } = seed.team;

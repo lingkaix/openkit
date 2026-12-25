@@ -12,7 +12,7 @@ export const HOST_SILENCE_MS = 10 * 60_000;
  * it accepted. A Host whose Token expired, or was replaced, still runs with everything that is on it.
  */
 export interface NanoHostCalls {
-  /** Counts a call with this Token, whatever Core answers. */
+  /** Counts a call with this Token, whatever Core answers. A call after its withdrawal is not given here. */
   record(tokenId: string): void;
   /** Counts everything that comes over this connection as heard from the Host with this Token. */
   bind(connection: object, tokenId: string): void;
