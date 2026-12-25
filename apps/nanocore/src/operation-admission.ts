@@ -88,7 +88,13 @@ export interface AdmissionReaders {
   readonly worker?: (
     entry: WorkerEntry,
     policyOperation: string
-  ) => Promise<(WorkerAgent & { readonly authority: WorkspaceAuthority }) | null>;
+  ) => Promise<
+    | (WorkerAgent & {
+        readonly authority: WorkspaceAuthority;
+        readonly people: readonly string[];
+      })
+    | null
+  >;
   /** Checks that a coordinator's Goal is open and belongs to its Thread and Turn. */
   readonly coordinatorGoal?: (entry: CoordinatorEntry) => Promise<void>;
   /** Creates the person's own Workspace when it is missing, and returns its id. */
@@ -1054,7 +1060,13 @@ async function permitWorkspace(
   )
     return null;
   if (!isActionConditionRight(policyOperation)) return permission;
-  const conditions = actionConditions(owner, entry, workspaceId, policyOperation);
+  const conditions = actionConditions(
+    owner,
+    entry,
+    workspaceId,
+    policyOperation,
+    permission.worker?.people
+  );
   if (
     conditions.some(({ effect }) => effect === 'prohibit') ||
     !(await permits(policyOperation === 'action.execute' ? 'workspace.write' : 'workspace.read'))

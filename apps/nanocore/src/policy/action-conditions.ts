@@ -24,7 +24,8 @@ export function actionConditions(
   owner: ActionConditionOwner,
   entry: Exclude<OperationInvocationContext, { kind: 'bootstrap' }>,
   workspaceId: string,
-  action: ActionConditionRight
+  action: ActionConditionRight,
+  workerPeople?: readonly string[]
 ): HumanCondition[] {
   return selectHumanActionConditions({
     document: readAdmittedPolicyDocument(
@@ -35,7 +36,7 @@ export function actionConditions(
     action,
     userIds:
       entry.kind === 'worker'
-        ? [responsibleUserIdForActor(entry.actor) ?? '']
+        ? (workerPeople ?? [responsibleUserIdForActor(entry.actor) ?? ''])
         : peopleBehind(owner, entry.actor),
     // A restriction stays in force when its author later loses the right to write one.
     authorCurrent: () => true,

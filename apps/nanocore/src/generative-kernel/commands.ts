@@ -149,7 +149,10 @@ export const lightAppAccess = (
 ): Access => ({ dataRoot, workspaceId, caller, signal, recheckAdmission });
 
 /** Tells whether people prohibited the Actions of a Workspace to a caller, or ask to approve them. */
-export type RestrictsActions = (context: AdmittedOperationContext, workspaceId: string) => boolean;
+export type RestrictsActions = (
+  context: AdmittedOperationContext,
+  workspaceId: string
+) => boolean | Promise<boolean>;
 
 export function createKernelOperations(dataRoot: string, restrictsActions: RestrictsActions) {
   const client = () => getCoreStorageClient(dataRoot);
@@ -161,7 +164,7 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
     context: AdmittedOperationContext
   ): Promise<void> => {
     const { workspaceId, appId, schemaRevision } = input;
-    if (!restrictsActions(context, workspaceId)) return;
+    if (!(await restrictsActions(context, workspaceId))) return;
     const { schema } = await inspect(scope(workspaceId, context), appId);
     // Without the schema of this revision, the write itself refuses.
     if (schema?.schemaRevision !== schemaRevision) return;
@@ -207,13 +210,16 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
   const protectedExportRefusalMessage = (
     error: unknown,
     current: GetLightAppResponse,
-    input?: OperationInput<'kernel.schema.update'> | OperationInput<'kernel.schema.activate'>
+    input?: OperationInput<'kernel.schema.update'> | OperationInput<'kernel.schema.activate'>,
+    operation: 'change' | 'retire' = 'change'
   ): string | null => {
     if (!(error instanceof OperationError) || error.code !== 'action_export_protected') return null;
     const exports = current.schema?.exports ?? [];
     if (exports.length === 0) return null;
     let changedIds: string[] = [];
-    if (input && 'schema' in input && current.schema) {
+    if (operation === 'retire') {
+      changedIds = exports.map((entry) => entry.id);
+    } else if (input && 'schema' in input && current.schema) {
       try {
         const next = admitLightAppSchema(
           input.schema,
@@ -229,6 +235,11 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
       changedIds = [exports[0]!.id];
     }
     if (changedIds.length === 0) return null;
+    if (operation === 'retire') {
+      return changedIds.length === 1
+        ? `This App exports the Action ${changedIds[0]}, and a rule restricts Actions for you, so you cannot retire this App. Somebody without that restriction can retire it.`
+        : `This App exports the Actions ${changedIds.join(', ')}, and a rule restricts Actions for you, so you cannot retire this App. Somebody without that restriction can retire it.`;
+    }
     return changedIds.length === 1
       ? `This App exports the Action ${changedIds[0]}, and a rule restricts Actions for you, so you cannot change or remove it. You can make changes that leave this Action as it is. Somebody without that restriction can make this change.`
       : `This App exports the Actions ${changedIds.join(', ')}, and a rule restricts Actions for you, so you cannot change or remove them. You can make changes that leave these Actions as they are. Somebody without that restriction can make this change.`;
@@ -241,7 +252,7 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
     const current = await inspect(scope(workspaceId, context), appId);
     const commit = async (proof: SnapshotProof | null) => {
       const db = await app(input, context, 'write');
-      const preserveExports = restrictsActions(context, workspaceId);
+      const preserveExports = await restrictsActions(context, workspaceId);
       const options = { signal: context.signal };
       try {
         return 'entryId' in input
@@ -340,15 +351,28 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
       }
       return { ...app, meaning };
     },
-    'kernel.apps.retire': async (input, context) =>
-      (
-        await client().write(
-          await app(input, context, 'write'),
-          operations.retire,
-          command(input, context),
-          { signal: context.signal }
-        )
-      ).value,
+    'kernel.apps.retire': async (input, context) => {
+      const { workspaceId, appId } = input;
+      const current = await inspect(scope(workspaceId, context), appId);
+      const db = await app(input, context, 'write');
+      const preserveExports = await restrictsActions(context, workspaceId);
+      try {
+        return (
+          await client().write(
+            db,
+            operations.retire,
+            command({ ...input, preserveExports }, context),
+            { signal: context.signal }
+          )
+        ).value;
+      } catch (error) {
+        const message = protectedExportRefusalMessage(error, current, undefined, 'retire');
+        if (message) {
+          throw new OperationError('action_export_protected', message, 403, { cause: error });
+        }
+        throw error;
+      }
+    },
     'kernel.records.list': async (input, context) =>
       client().read(
         await app(input, context, 'read'),
@@ -405,7 +429,7 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
       const commit = async (proof: SnapshotProof | null) => {
         await context.recheckAdmission?.();
         const db = await app(input, context, 'write');
-        const preserveExports = restrictsActions(context, workspaceId);
+        const preserveExports = await restrictsActions(context, workspaceId);
         try {
           return (
             await client().write(

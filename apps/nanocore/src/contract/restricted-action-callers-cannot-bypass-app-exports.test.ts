@@ -7,15 +7,24 @@ import {
   disposeCores,
   ok,
   type Person,
-  seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import {
   type ModelProvider,
   proposePolicy,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
+import { issueToken } from '../test-support/outside-agent.js';
+import {
+  accepted,
+  endOfTask,
+  openWorkers,
+  seedWorkers,
+  startTask,
+  type WorkerSeed,
+  type WorkerTurn,
+  workerTurn,
+} from '../test-support/outside-host.js';
 import { openOperator } from '../test-support/stored-credentials.js';
 
 const field = (name: string, type: string, required: boolean) => ({
@@ -55,13 +64,14 @@ const DEFINITION = {
   collections: BASE_COLLECTIONS,
 };
 
-let team: Awaited<ReturnType<typeof seedTeam>>;
+let seed: WorkerSeed;
+let team: WorkerSeed['team'];
 let provider: ModelProvider;
 
 beforeAll(async () => {
-  team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
+  seed = await seedWorkers(provider);
+  team = seed.team;
 });
 
 afterAll(async () => {
@@ -286,6 +296,33 @@ async function assertExportProtection(
   expect(codeOf(outsiderReply), outsiderReply.raw).toBe('workspace_access_denied');
   expect(messageOf(outsiderReply), outsiderReply.raw).not.toContain('count_birds');
 
+  const outsiderRetireReply = await core.call(
+    'kernel.apps.retire',
+    {
+      workspaceId,
+      appId,
+      expectedAppRevision: current.appRevision,
+    },
+    team.outsider.session
+  );
+  expect(outsiderRetireReply.status, outsiderRetireReply.raw).toBe(403);
+  expect(codeOf(outsiderRetireReply), outsiderRetireReply.raw).toBe('workspace_access_denied');
+  expect(messageOf(outsiderRetireReply), outsiderRetireReply.raw).not.toContain('count_birds');
+
+  // Retiring an App that exports an Action is refused with the retire-specific action_export_protected text.
+  expectExportProtected(
+    await core.call(
+      'kernel.apps.retire',
+      {
+        workspaceId,
+        appId,
+        expectedAppRevision: current.appRevision,
+      },
+      restricted.session
+    ),
+    'This App exports the Action count_birds, and a rule restricts Actions for you, so you cannot retire this App. Somebody without that restriction can retire it.'
+  );
+
   // Dropping the export via kernel.schema.update is refused.
   expectExportProtected(
     await core.call(
@@ -360,10 +397,11 @@ async function assertExportProtection(
     )
   );
 
-  // The export, appRevision, and live record data remain unchanged after all refused attempts.
+  // The export, lifecycle, appRevision, and live record data remain unchanged after all refused attempts.
   const still = ok(
     await core.call('kernel.apps.get', { workspaceId, appId }, unrestricted.session)
   );
+  expect(still.lifecycle).toBe('active');
   expect(still.appRevision).toBe(current.appRevision);
   expect(still.schemaRevision).toBe(current.schemaRevision);
   expect(still.schema.exports).toHaveLength(1);
@@ -441,6 +479,23 @@ async function assertExportProtection(
     'This App exports the Actions count_birds, add_place, and a rule restricts Actions for you, so you cannot change or remove them. You can make changes that leave these Actions as they are. Somebody without that restriction can make this change.'
   );
 
+  // Retiring a multi-export App names ALL exported Actions in one refusal and keeps it active.
+  expectExportProtected(
+    await core.call(
+      'kernel.apps.retire',
+      {
+        workspaceId,
+        appId,
+        expectedAppRevision: evolvedByRestricted.appRevision,
+      },
+      restricted.session
+    ),
+    'This App exports the Actions count_birds, add_place, and a rule restricts Actions for you, so you cannot retire this App. Somebody without that restriction can retire it.'
+  );
+  expect(
+    ok(await core.call('kernel.apps.get', { workspaceId, appId }, unrestricted.session)).lifecycle
+  ).toBe('active');
+
   // Rolling back a multi-export App to a snapshot that drops add_place refuses with the fixed storage text.
   expectExportProtected(
     await core.call(
@@ -499,7 +554,7 @@ async function assertExportProtection(
   );
   expect(rolledBackSameByRestricted.schema.exports).toHaveLength(1);
 
-  // Unrestricted member can still drop exports via activate and pre-export rollback.
+  // Unrestricted member can still drop exports via activate, roll back, and retire an exported App.
   const ownerActivatedOpen = ok(
     await core.call(
       'kernel.schema.activate',
@@ -527,6 +582,64 @@ async function assertExportProtection(
       unrestricted.session
     )
   );
+
+  // Restricted member can retire an App that exports no Actions.
+  const plainApp = ok(
+    await core.call(
+      'kernel.apps.create',
+      { workspaceId, ...DEFINITION, title: 'Plain Birds' },
+      unrestricted.session
+    )
+  );
+  const retiredPlain = ok(
+    await core.call(
+      'kernel.apps.retire',
+      { workspaceId, appId: plainApp.appId, expectedAppRevision: plainApp.appRevision },
+      restricted.session
+    )
+  );
+  expect(retiredPlain.lifecycle).toBe('retired');
+
+  // Unrestricted member can retire an App that exports an Action.
+  const exportedToRetire = ok(
+    await core.call(
+      'kernel.apps.create',
+      { workspaceId, ...DEFINITION, title: 'Exported Retire', exports: [COUNT_BIRDS] },
+      unrestricted.session
+    )
+  );
+  const retiredExported = ok(
+    await core.call(
+      'kernel.apps.retire',
+      {
+        workspaceId,
+        appId: exportedToRetire.appId,
+        expectedAppRevision: exportedToRetire.appRevision,
+      },
+      unrestricted.session
+    )
+  );
+  expect(retiredExported.lifecycle).toBe('retired');
+}
+
+async function callGenerativeTool(
+  worker: WorkerTurn,
+  name: string,
+  input: Record<string, unknown>
+) {
+  const reply = await worker.tool('openkit-generative', name, input);
+  accepted(reply);
+  const result = JSON.parse(reply.text).result as {
+    readonly isError?: boolean;
+    readonly content?: readonly { readonly text?: string }[];
+    readonly structuredContent?: Record<string, unknown>;
+  };
+  const body =
+    result.structuredContent ??
+    (result.content?.[0]?.text
+      ? (JSON.parse(result.content[0].text) as Record<string, unknown>)
+      : {});
+  return { isError: result.isError === true, body };
 }
 
 describe('restricted Action callers cannot bypass App exports', () => {
@@ -601,4 +714,198 @@ describe('restricted Action callers cannot bypass App exports', () => {
       team.owner
     );
   });
+
+  it('judges a Worker of an unrestricted non-member administrator with its Turn credential and allows export changes and retirement', async () => {
+    // A-POL-23, A-POL-39
+    const { workspaceId, administrator, owner } = team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = (turn) => turn.start();
+    const created = ok(
+      await core.call(
+        'kernel.apps.create',
+        { workspaceId, ...DEFINITION, exports: [COUNT_BIRDS] },
+        owner.session
+      )
+    );
+    const appId = created.appId as string;
+
+    const task = await startTask(core, workspaceId, administrator);
+    const worker = await workerTurn(host, task);
+
+    // Non-member administrator is unrestricted: Worker can write directly, drop export, and retire.
+    const direct = await callGenerativeTool(worker, 'kernel_records_create', {
+      appId,
+      collection: 'birds',
+      schemaRevision: created.schemaRevision,
+      data: { kind: 'eagle', seen: 2 },
+    });
+    expect(direct.isError, JSON.stringify(direct.body)).toBe(false);
+
+    const dropped = await callGenerativeTool(worker, 'kernel_schema_update', {
+      appId,
+      expectedAppRevision: created.appRevision,
+      expectedSchemaRevision: created.schemaRevision,
+      schema: {
+        ...DEFINITION,
+        collections: created.schema.collections,
+        purpose: 'Administrator Worker drops export.',
+      },
+    });
+    expect(dropped.isError, JSON.stringify(dropped.body)).toBe(false);
+    expect(dropped.body.schema).toMatchObject({ purpose: 'Administrator Worker drops export.' });
+
+    // Re-export count_birds and prove the unrestricted administrator Worker can also retire the App.
+    const reExported = ok(
+      await core.call(
+        'kernel.schema.update',
+        {
+          workspaceId,
+          appId,
+          expectedAppRevision: (dropped.body as { appRevision: number }).appRevision,
+          expectedSchemaRevision: (dropped.body as { schemaRevision: number }).schemaRevision,
+          schema: {
+            ...DEFINITION,
+            collections: created.schema.collections,
+            purpose: 'Re-exported before retire.',
+            exports: [COUNT_BIRDS],
+          },
+        },
+        owner.session
+      )
+    );
+    const retired = await callGenerativeTool(worker, 'kernel_apps_retire', {
+      appId,
+      expectedAppRevision: reExported.appRevision,
+    });
+    expect(retired.isError, JSON.stringify(retired.body)).toBe(false);
+    expect(retired.body.lifecycle).toBe('retired');
+
+    await worker.finish();
+    await endOfTask(core, host, task, owner);
+  });
+
+  it.each(['server-policy', 'workspace-policy'] as const)(
+    'applies an issuer restriction on action.execute to a Worker started with a Token (%s)',
+    async (source) => {
+      // A-POL-23, A-POL-39
+      const { workspaceId, administrator, owner, member } = team;
+      const { core, host } = await openWorkers(
+        seed,
+        source === 'workspace-policy'
+          ? (dataRoot) =>
+              arrangeActionRules(dataRoot, administrator.userId, [
+                {
+                  workspaceId,
+                  userId: administrator.userId,
+                  right: 'action.execute',
+                  effect: 'require_approval',
+                },
+              ])
+          : undefined
+      );
+      host.worker = (turn) => turn.start();
+
+      // Give owner a server-admin Token so restricting administrator leaves another unrestricted admin.
+      await issueToken(core, administrator, owner, { scope: 'server-admin' });
+      const issued = await issueToken(core, administrator, member, {
+        scope: 'workspace',
+        workspaceIds: [workspaceId],
+        forMcpClient: true,
+      });
+      const memberTokenHeaders = { authorization: `Bearer ${issued.token}` };
+
+      if (source === 'server-policy') {
+        const server = {
+          owner: { kind: 'server' as const },
+          kind: 'server' as const,
+          id: 'server',
+        };
+        const statement = {
+          id: 'restrict-issuer-action-execute',
+          kind: 'permission' as const,
+          state: 'active' as const,
+          effect: 'prohibit' as const,
+          grant: { kind: 'ordinary' as const },
+          author: { kind: 'human' as const, id: owner.userId },
+          authority: { kind: 'human' as const, userId: owner.userId },
+          authoredAt: '2026-12-25T00:00:00.000Z',
+          scope: {
+            subjects: [{ kind: 'human' as const, id: administrator.userId }],
+            actions: ['action.execute' as const],
+            resources: [{ kind: 'container' as const, container: server }],
+          },
+          lifetime: { anchor: server },
+        };
+        const proposal = await proposePolicy(core, provider, owner, (document) => ({
+          ...document,
+          statements: [...document.statements, statement],
+        }));
+        ok(await core.call('administration.configuration-apply', proposal, owner.session));
+      }
+
+      const created = ok(
+        await core.call(
+          'kernel.apps.create',
+          { workspaceId, ...DEFINITION, exports: [COUNT_BIRDS] },
+          owner.session
+        )
+      );
+      const appId = created.appId as string;
+
+      const threadId = ok(
+        await core.call(
+          'thread.create',
+          { workspaceId, name: 'Token Worker', visibility: 'workspace' },
+          memberTokenHeaders
+        )
+      ).id as string;
+      const { turn } = ok(
+        await core.call(
+          'task.start',
+          { workspaceId, threadId, input: 'Check export guard.' },
+          memberTokenHeaders
+        )
+      );
+      const task = { workspaceId, threadId, turnId: turn.id as string };
+      const worker = await workerTurn(host, task);
+
+      // Member is unrestricted, but the Token issuer (administrator) is restricted on action.execute.
+      const direct = await callGenerativeTool(worker, 'kernel_records_create', {
+        appId,
+        collection: 'birds',
+        schemaRevision: created.schemaRevision,
+        data: { kind: 'kite', seen: 1 },
+      });
+      expect(direct.isError, JSON.stringify(direct.body)).toBe(true);
+      expect(direct.body.code).toBe('action_required');
+
+      const drop = await callGenerativeTool(worker, 'kernel_schema_update', {
+        appId,
+        expectedAppRevision: created.appRevision,
+        expectedSchemaRevision: created.schemaRevision,
+        schema: {
+          ...DEFINITION,
+          collections: created.schema.collections,
+          purpose: 'Attempt to drop export from issuer-restricted Token Worker.',
+        },
+      });
+      expect(drop.isError, JSON.stringify(drop.body)).toBe(true);
+      expect(drop.body.code).toBe('action_export_protected');
+
+      const retire = await callGenerativeTool(worker, 'kernel_apps_retire', {
+        appId,
+        expectedAppRevision: created.appRevision,
+      });
+      expect(retire.isError, JSON.stringify(retire.body)).toBe(true);
+      expect(retire.body.code).toBe('action_export_protected');
+
+      const after = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
+      expect(after.lifecycle).toBe('active');
+      expect(after.appRevision).toBe(created.appRevision);
+      expect(after.schema.exports).toHaveLength(1);
+
+      await worker.finish();
+      await endOfTask(core, host, task, owner);
+    }
+  );
 });

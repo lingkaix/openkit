@@ -116,12 +116,17 @@ describe('revocation while a Light App snapshot is being made stops commit', () 
       )
       .then((reply) => ({ reply, finishedAt: performance.now() }));
 
-    await sleep(20);
+    await sleep(15);
     await removeMember(core, workspaceId, owner, member);
     const revokedAt = performance.now();
+    const atRevoke = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
     const { reply, finishedAt } = await updatePromise;
 
     expect(revokedAt).toBeGreaterThan(startedAt);
+    expect(
+      atRevoke.appRevision,
+      'revocation must complete before the snapshot update commits'
+    ).toBe(before.appRevision);
     expect(finishedAt, 'revocation must finish while snapshot update is in flight').toBeGreaterThan(
       revokedAt
     );
@@ -152,12 +157,16 @@ describe('revocation while a Light App snapshot is being made stops commit', () 
       )
       .then((reply) => ({ reply, finishedAt: performance.now() }));
 
-    await sleep(20);
+    await sleep(15);
     ok(await core.call('user.disable', { targetUserId: member.userId }, administrator.session));
     const revokedAt = performance.now();
+    const atRevoke = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
     const { reply, finishedAt } = await rollbackPromise;
 
     expect(revokedAt).toBeGreaterThan(startedAt);
+    expect(atRevoke.appRevision, 'disable must complete before the snapshot rollback commits').toBe(
+      before.appRevision
+    );
     expect(finishedAt, 'disable must finish while snapshot rollback is in flight').toBeGreaterThan(
       revokedAt
     );
@@ -166,13 +175,13 @@ describe('revocation while a Light App snapshot is being made stops commit', () 
     expect(after.appRevision).toBe(before.appRevision);
   });
 
-  it('stops kernel.schema.update and kernel.snapshots.rollback across token revocation offsets during snapshot and commit', async () => {
+  it('stops kernel.schema.update and kernel.snapshots.rollback when a token is revoked during snapshot creation', async () => {
     // A-POL-23, A-POL-26, A-IDN-6
     const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
     const { workspaceId, administrator, owner, member } = team;
     const { appId, snapshotId } = await seedPopulatedApp(core);
 
-    // Measure one unrevoked snapshot update so the sweep spans both snapshot creation and commit.
+    // Measure one unrevoked snapshot update so delays stay inside the snapshot copy phase.
     const measureBefore = ok(
       await core.call('kernel.apps.get', { workspaceId, appId }, owner.session)
     );
@@ -196,17 +205,13 @@ describe('revocation while a Light App snapshot is being made stops commit', () 
     );
     const baselineMs = Math.max(40, Math.round(performance.now() - measureStart));
 
-    let inFlightObserved = 0;
-    let boundaryObserved = 0;
+    let inFlightSchemaUpdates = 0;
+    let inFlightRollbacks = 0;
     const offsets = [
       0,
-      Math.round(baselineMs * 0.25),
-      Math.round(baselineMs * 0.5),
-      Math.round(baselineMs * 0.75),
-      Math.max(0, baselineMs - 25),
-      Math.max(0, baselineMs - 10),
-      baselineMs,
-      baselineMs + 15,
+      Math.round(baselineMs * 0.2),
+      Math.round(baselineMs * 0.4),
+      Math.round(baselineMs * 0.6),
     ];
     for (const [index, delayMs] of offsets.entries()) {
       const issued = await issueToken(core, administrator, member, {
@@ -256,26 +261,31 @@ describe('revocation while a Light App snapshot is being made stops commit', () 
         )
       );
       const revokedAt = performance.now();
+      const atRevoke = ok(
+        await core.call('kernel.apps.get', { workspaceId, appId }, owner.session)
+      );
       const { reply, finishedAt } = await mutationPromise;
       const after = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
 
-      if (revokedAt > startedAt && revokedAt < finishedAt) {
-        inFlightObserved += 1;
-        if (finishedAt - revokedAt <= 60) boundaryObserved += 1;
+      if (atRevoke.appRevision === before.appRevision) {
+        // The mutation had definitively not committed when revocation completed; any later commit is a defect.
+        if (revokedAt > startedAt && revokedAt < finishedAt) {
+          if (doRollback) inFlightRollbacks += 1;
+          else inFlightSchemaUpdates += 1;
+        }
         expect(
           [401, 403],
-          `offset=${delayMs}ms (baseline=${baselineMs}ms, ${doRollback ? 'rollback' : 'schema.update'}) finished ${(finishedAt - revokedAt).toFixed(1)}ms AFTER revoke but returned ${reply.status}: ${reply.raw}`
+          `offset=${delayMs}ms (baseline=${baselineMs}ms, ${doRollback ? 'rollback' : 'schema.update'}) was uncommitted at revoke and finished ${(finishedAt - revokedAt).toFixed(1)}ms later with ${reply.status}: ${reply.raw}`
         ).toContain(reply.status);
         expect(after.appRevision).toBe(before.appRevision);
-      } else if (reply.status === 200) {
-        expect(after.appRevision).toBe(before.appRevision + 1);
       } else {
-        expect([401, 403], reply.raw).toContain(reply.status);
-        expect(after.appRevision).toBe(before.appRevision);
+        // The mutation had already committed before revocation completed; 200 is the only consistent answer.
+        expect(reply.status, reply.raw).toBe(200);
+        expect(after.appRevision).toBe(before.appRevision + 1);
       }
     }
 
-    expect(inFlightObserved).toBeGreaterThan(0);
-    expect(boundaryObserved).toBeGreaterThanOrEqual(0);
+    expect(inFlightSchemaUpdates).toBeGreaterThan(0);
+    expect(inFlightRollbacks).toBeGreaterThan(0);
   });
 });

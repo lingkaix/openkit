@@ -703,25 +703,47 @@ export const kernelOperations = defineOwnerStorageOperations('Light Apps', {
       project: (_tx, app) => projectApp(app),
     }
   ),
-  retire: appWrite('kernel.apps.retire', definitions['kernel.apps.retire'], {
-    responseKind: 'light_app',
-    id: (input) => input.appId,
-    key: (result) => result.appId,
-    apply: ({ tx, now }, app, input, sender) => {
-      assertWritable(app);
-      if (
-        tx.run(
-          `UPDATE app_metadata SET lifecycle='retired',app_revision=app_revision+1,updated_at=?,last_mutator_json=?,last_request_id=? WHERE app_id=? AND app_revision=? AND lifecycle='active'`,
-          now,
-          JSON.stringify(sender.actor),
-          input.requestId,
-          input.appId,
-          input.expectedAppRevision
-        ).changes !== 1
-      )
-        throw new StorageOperationRefusalError('conflict');
-      return app.appRevision + 1;
+  retire: appWrite(
+    'kernel.apps.retire',
+    {
+      inputSchema: z.strictObject({
+        ...appKey,
+        ...request,
+        expectedAppRevision: revision,
+        preserveExports: z.boolean().optional(),
+      }),
+      outputSchema: definitions['kernel.apps.retire'].outputSchema,
     },
-    project: (_tx, app) => projectApp(app),
-  }),
+    {
+      responseKind: 'light_app',
+      id: (input) => input.appId,
+      key: (result) => result.appId,
+      semanticInput: ({ preserveExports: _preserveExports, ...input }) => input,
+      apply: ({ tx, now }, app, input, sender) => {
+        assertWritable(app);
+        if (input.expectedAppRevision !== app.appRevision)
+          throw new StorageOperationRefusalError('conflict');
+        if (input.preserveExports && (parseSchema(app).exports?.length ?? 0) > 0) {
+          throw new StorageOperationRefusalError('action_export_protected', {
+            owner: 'Light Apps',
+            check: 'preserve-exports',
+            stage: 'execute',
+          });
+        }
+        if (
+          tx.run(
+            `UPDATE app_metadata SET lifecycle='retired',app_revision=app_revision+1,updated_at=?,last_mutator_json=?,last_request_id=? WHERE app_id=? AND app_revision=? AND lifecycle='active'`,
+            now,
+            JSON.stringify(sender.actor),
+            input.requestId,
+            input.appId,
+            input.expectedAppRevision
+          ).changes !== 1
+        )
+          throw new StorageOperationRefusalError('conflict');
+        return app.appRevision + 1;
+      },
+      project: (_tx, app) => projectApp(app),
+    }
+  ),
 });

@@ -29,6 +29,7 @@ import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
+  peopleBehindSchedulerAdmission,
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
 import type { CapturedCall } from '../runtime/approved-commands.js';
@@ -1019,12 +1020,23 @@ export function createExecutionModule(
           turnId
         );
         // The authority of a Worker ends with the credential that started its Turn.
-        const authority = await withWorkerWorkspaceMembership(
+        const evaluated = await withWorkerWorkspaceMembership(
           admission,
           selectorForSchedulerAdmission(record),
-          () => currentWorkerLineageWorkspaceAuthority(admission, record, actor, operation, true)
+          () => {
+            const authority = currentWorkerLineageWorkspaceAuthority(
+              admission,
+              record,
+              actor,
+              operation,
+              true
+            );
+            return authority
+              ? { authority, people: peopleBehindSchedulerAdmission(admission, record) }
+              : null;
+          }
         );
-        return agentId && authority ? { agentId, authority } : null;
+        return agentId && evaluated ? { agentId, ...evaluated } : null;
       },
       automation: (automationId) => automationStore.getAutomationLineage(automationId),
       attempt: stoppedWork.attempt,

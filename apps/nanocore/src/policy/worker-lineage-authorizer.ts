@@ -5,6 +5,7 @@ import type { Actor } from '../auth/identity.js';
 import {
   type AuthorityDataRoot,
   currentWorkspaceAuthority,
+  peopleBehind,
   readTokenFromAuthoritySnapshot,
   type WorkspaceAuthority,
   type WorkspaceAuthorityOptions,
@@ -115,6 +116,88 @@ export function withSchedulerLaunchAuthority<T>(
   });
 }
 
+/** Resolves the initiating credential actor of one scheduler admission from the loaded authority snapshot. */
+function resolveSchedulerRequestActor(
+  owner: AuthorityDataRoot,
+  admission: Pick<
+    SchedulerAdmissionAuthorityRecord,
+    'triggerActor' | 'serverAdminTokenId' | 'credentialRef'
+  >
+): { readonly valid: true; readonly requestActor?: Actor } | { readonly valid: false } {
+  if (admission.credentialRef) {
+    const userId = responsibleUserIdForActor(admission.triggerActor);
+    if (!userId) return { valid: false };
+    if (admission.credentialRef.kind === 'token') {
+      const token = readTokenFromAuthoritySnapshot(owner, admission.credentialRef.id);
+      const principal =
+        token?.scope === 'server-admin' && admission.triggerActor.kind === 'user'
+          ? { kind: 'user' as const, id: token.ownerUserId }
+          : token
+            ? accessTokenActor(token)
+            : null;
+      if (
+        !token ||
+        token.ownerUserId !== userId ||
+        !principal ||
+        !sameActorRef(principal, admission.triggerActor)
+      )
+        return { valid: false };
+      return {
+        valid: true,
+        requestActor: {
+          kind: 'token',
+          userId,
+          tokenId: token.tokenId,
+          tokenScope: token.scope,
+          tokenWorkspaceIds: token.workspaceIds,
+        },
+      };
+    }
+    if (admission.triggerActor.kind !== 'user') return { valid: false };
+    return {
+      valid: true,
+      requestActor: {
+        kind: 'session',
+        userId,
+        sessionId: admission.credentialRef.id,
+        ...(admission.serverAdminTokenId ? { adminTokenId: admission.serverAdminTokenId } : {}),
+      },
+    };
+  }
+  if (admission.triggerActor.kind === 'integration') return { valid: false };
+  if (admission.serverAdminTokenId === null) return { valid: true };
+  if (admission.serverAdminTokenId.length === 0 || admission.triggerActor.kind !== 'user') {
+    return { valid: false };
+  }
+  return {
+    valid: true,
+    requestActor: {
+      kind: 'token',
+      tokenId: admission.serverAdminTokenId,
+      tokenScope: 'server-admin',
+      userId: admission.triggerActor.id,
+    },
+  };
+}
+
+/**
+ * Returns the person behind one scheduler admission and every issuer of its initiating Token,
+ * strictly from the loaded Core authority snapshot.
+ */
+export function peopleBehindSchedulerAdmission(
+  owner: AuthorityDataRoot,
+  admission: Pick<
+    SchedulerAdmissionAuthorityRecord,
+    'triggerActor' | 'serverAdminTokenId' | 'credentialRef'
+  >
+): readonly string[] {
+  const resolved = resolveSchedulerRequestActor(owner, admission);
+  if (!resolved.valid) return [];
+  if (resolved.requestActor) return peopleBehind(owner, resolved.requestActor);
+  const userId = responsibleUserIdForActor(admission.triggerActor);
+  return userId ? [userId] : [];
+}
+
 /**
  * Rechecks one durable admission's exact initiating credential before a scheduler or Worker effect.
  * Reads the credential strictly from the loaded Core authority snapshot; never opens SQLite on Main.
@@ -133,79 +216,15 @@ export function currentSchedulerAdmissionWorkspaceAuthority(
     options?.policy?.subject.credentialKind === 'worker-package'
       ? { ...options, workerAdmission: { triggerActor: admission.triggerActor } }
       : options;
-  if (admission.credentialRef) {
-    const userId = responsibleUserIdForActor(admission.triggerActor);
-    if (!userId) return null;
-    let requestActor: Actor;
-    if (admission.credentialRef.kind === 'token') {
-      const token = readTokenFromAuthoritySnapshot(owner, admission.credentialRef.id);
-      const principal =
-        token?.scope === 'server-admin' && admission.triggerActor.kind === 'user'
-          ? { kind: 'user' as const, id: token.ownerUserId }
-          : token
-            ? accessTokenActor(token)
-            : null;
-      if (
-        !token ||
-        token.ownerUserId !== userId ||
-        !principal ||
-        !sameActorRef(principal, admission.triggerActor)
-      )
-        return null;
-      requestActor = {
-        kind: 'token',
-        userId,
-        tokenId: token.tokenId,
-        tokenScope: token.scope,
-        tokenWorkspaceIds: token.workspaceIds,
-      };
-    } else {
-      if (admission.triggerActor.kind !== 'user') return null;
-      requestActor = {
-        kind: 'session',
-        userId,
-        sessionId: admission.credentialRef.id,
-        ...(admission.serverAdminTokenId ? { adminTokenId: admission.serverAdminTokenId } : {}),
-      };
-    }
-    return currentWorkspaceAuthority(
-      owner,
-      admission.workspaceId,
-      admission.triggerActor,
-      operation,
-      effectAuthority,
-      requestActor,
-      workerOptions
-    );
-  }
-  if (admission.triggerActor.kind === 'integration') return null;
-  if (admission.serverAdminTokenId === null) {
-    return currentWorkspaceAuthority(
-      owner,
-      admission.workspaceId,
-      admission.triggerActor,
-      operation,
-      effectAuthority,
-      undefined,
-      workerOptions
-    );
-  }
-  if (admission.serverAdminTokenId.length === 0 || admission.triggerActor.kind !== 'user') {
-    return null;
-  }
-  const requestActor: Actor = {
-    kind: 'token',
-    tokenId: admission.serverAdminTokenId,
-    tokenScope: 'server-admin',
-    userId: admission.triggerActor.id,
-  };
+  const resolved = resolveSchedulerRequestActor(owner, admission);
+  if (!resolved.valid) return null;
   return currentWorkspaceAuthority(
     owner,
     admission.workspaceId,
     admission.triggerActor,
     operation,
     effectAuthority,
-    requestActor,
+    resolved.requestActor,
     workerOptions
   );
 }
