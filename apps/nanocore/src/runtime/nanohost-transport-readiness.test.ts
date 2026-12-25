@@ -86,7 +86,7 @@ it('bounds readiness write under one 15 s deadline and returns 503 with lost pub
   const controller = registerNanoHostTransportReadinessRoute({
     app,
     dataRoot: join(tmpdir(), 'unused-readiness-root'),
-    nativeStorage: { state: 'ready', value: nativeStorage },
+    nativeStorage,
     nanoHostConfig: {
       bind: { host: '127.0.0.1', port: 0 },
       credentialRef: 'nanohost-transport:test',
@@ -280,7 +280,7 @@ it('returns 503 (never 409) and logs ControlStoreBusyError when readiness hits l
   const controller = registerNanoHostTransportReadinessRoute({
     app,
     dataRoot: join(tmpdir(), 'unused-readiness-busy-root'),
-    nativeStorage: { state: 'ready', value: nativeStorage },
+    nativeStorage,
     nanoHostConfig: {
       bind: { host: '127.0.0.1', port: 0 },
       credentialRef: 'nanohost-transport:test',
