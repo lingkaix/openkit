@@ -36,6 +36,7 @@ import {
 import { readReleaseIdentity } from './diagnostics/release-identity.js';
 import { loadRequestServingApis } from './llm/load-request-apis.js';
 import { OperationError } from './operation-error.js';
+import { unexpectedUnavailableOperations } from './operation-invocation.js';
 import { recordBootPolicySelfCheckDecisions } from './policy/permission-decisions.js';
 import { FileStorageAdmission } from './storage/artifacts/file-admission.js';
 import { prepareDatabases } from './storage/boot-preparation.js';
@@ -270,9 +271,10 @@ function compose(): CoreComposition {
     },
     facts
   );
-  if (composed.unavailable.length > 0)
+  const unexpectedUnavailable = unexpectedUnavailableOperations(composed.unavailable);
+  if (unexpectedUnavailable.length > 0)
     console.warn(
-      `${composed.unavailable.length} operations have no owner and answer 503: ${composed.unavailable.join(', ')}.`
+      `${unexpectedUnavailable.length} operations have no owner and answer 503: ${unexpectedUnavailable.join(', ')}.`
     );
   return composed;
 }

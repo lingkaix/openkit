@@ -10,6 +10,7 @@ import type { CoreServices } from '../composition/core-module.js';
 import { presentationResource } from '../generative-ui/commands.js';
 import { parseOperationInput } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
+import { isIntentionallyUnwiredOperation } from '../operation-invocation.js';
 import { OPENKIT_GENERATIVE_MCP_ID } from './built-in-tool-servers.js';
 import {
   OPENKIT_GENERATIVE_CATALOG_DIGEST,
@@ -27,9 +28,6 @@ import { type ToolResult, type ToolServer, UnknownToolOutcomeError } from './wor
  * and from which Turn.
  */
 
-/** An App exports changes only, so no Action reads. The Tool is not offered, so no agent plans with it. */
-const NOT_BUILT: ReadonlySet<string> = new Set(['action.read']);
-
 /** The errors after which a change can have been stored. */
 const AFTER_THE_EFFECT: ReadonlySet<string> = new Set([
   'invalid_operation_output',
@@ -41,10 +39,9 @@ type Tool = (typeof OPENKIT_GENERATIVE_TOOLS)[number];
 const operationOf = ({ name }: Pick<Tool, 'name'>) => OPENKIT_GENERATIVE_TOOL_OPERATIONS[name]!;
 
 const tools: ReadonlyMap<string, Tool> = new Map(
-  OPENKIT_GENERATIVE_TOOLS.filter((tool) => !NOT_BUILT.has(operationOf(tool))).map((tool) => [
-    tool.name,
-    tool,
-  ])
+  OPENKIT_GENERATIVE_TOOLS.filter(
+    (tool) => !isIntentionallyUnwiredOperation(operationOf(tool))
+  ).map((tool) => [tool.name, tool])
 );
 
 /** Opens the Tools for Light Apps and pages for the package of one Worker. */

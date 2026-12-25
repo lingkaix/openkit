@@ -24,6 +24,20 @@ export type OperationInvoker<Ids extends JsonOperationId = JsonOperationId> = <K
 /** The invoker that HTTP, tools, coordinators and Workers share. It admits every call. */
 export type EntryPort = OperationInvoker;
 
+/**
+ * JSON operations that intentionally have no server implementation yet, with the reason for each.
+ * Every other JSON operation in `OPERATION_DEFINITIONS` must have an owner implementation.
+ */
+export const INTENTIONALLY_UNWIRED_OPERATIONS: Readonly<Partial<Record<JsonOperationId, string>>> =
+  {
+    'action.read': 'An App exports changes only, so no Action reads.',
+  };
+
+/** Returns whether a JSON operation is on the named list of intentional omissions. */
+export function isIntentionallyUnwiredOperation(id: JsonOperationId): boolean {
+  return Object.hasOwn(INTENTIONALLY_UNWIRED_OPERATIONS, id);
+}
+
 /** Lists the JSON operations that have no implementation. Each of them answers 503. */
 export function unavailableOperations(
   implementations: Partial<OperationImplementations>
@@ -31,6 +45,13 @@ export function unavailableOperations(
   return (Object.keys(OPERATION_DEFINITIONS) as JsonOperationId[]).filter(
     (id) => OPERATION_DEFINITIONS[id].binding === 'json' && !Object.hasOwn(implementations, id)
   );
+}
+
+/** Lists unwired JSON operations outside the named list of intentional omissions. */
+export function unexpectedUnavailableOperations(
+  unavailable: readonly JsonOperationId[]
+): JsonOperationId[] {
+  return unavailable.filter((id) => !isIntentionallyUnwiredOperation(id));
 }
 
 /**
