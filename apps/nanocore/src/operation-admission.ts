@@ -950,7 +950,7 @@ async function admitWorkspace(
     call,
     workspaceId,
     requireThread,
-    permission.selfProtectiveOnly === true
+    permission.selfProtectiveFallbackError
   );
   // A Worker that names no Thread still acts from its own one.
   if (entry.kind === 'worker' && !addressed && !lineage?.threadId)
@@ -980,8 +980,8 @@ type WorkerPermission = Awaited<ReturnType<NonNullable<AdmissionReaders['worker'
 interface WorkspacePermission {
   readonly worker: WorkerPermission;
   readonly approvalRequirement?: ApprovalRequirement;
-  /** True when Server Policy denied the operation and only a caller-owned target may proceed. */
-  readonly selfProtectiveOnly?: boolean;
+  /** When set, only a caller-owned target may proceed; any other target fails with this error. */
+  readonly selfProtectiveFallbackError?: OperationError;
 }
 
 /** Checks the operation in its Workspace. An action also needs the matching Workspace permission. */
@@ -1020,10 +1020,30 @@ async function permitWorkspace(
       : null;
   };
   const { policyOperation } = definition;
-  let permission: WorkspacePermission | null = await permits(policyOperation);
+  let permission: WorkspacePermission | null = null;
+  let policyUnavailableError: OperationError | null = null;
+  try {
+    permission = await permits(policyOperation);
+  } catch (error) {
+    if (
+      id === 'turn.interrupt' &&
+      entry.kind === 'public' &&
+      error instanceof OperationError &&
+      error.code === 'policy_admission_unavailable'
+    ) {
+      policyUnavailableError = error;
+    } else {
+      throw error;
+    }
+  }
   if (!permission && id === 'turn.interrupt' && entry.kind === 'public') {
     const baseline = await permits(policyOperation, true);
-    if (baseline) permission = { ...baseline, selfProtectiveOnly: true };
+    if (baseline) {
+      permission = {
+        ...baseline,
+        selfProtectiveFallbackError: policyUnavailableError ?? denied(),
+      };
+    }
   }
   if (!permission) return null;
   if (id === 'administration.conversation-submit' && !(await permits('llm.gateway.use')))
@@ -1120,7 +1140,7 @@ async function admitTarget(
   { definition: { target }, input, entry }: AdmissionCall,
   workspaceId: string,
   requireThread: (threadId: string) => Promise<void>,
-  selfProtectiveOnly = false
+  selfProtectiveFallbackError?: OperationError
 ): Promise<boolean> {
   switch (target.kind) {
     case 'addressed-thread':
@@ -1138,14 +1158,14 @@ async function admitTarget(
         target.lineage === 'recovery-checkpoint'
           ? await requireReader(owner, 'recoveryCheckpoint')(workspaceId, turnId)
           : await readTurnLineage(owner, workspaceId, turnId);
-      if (selfProtectiveOnly) {
+      if (selfProtectiveFallbackError) {
         if (
           entry.kind !== 'public' ||
           !lineage ||
           !('responsibleUserId' in lineage) ||
           lineage.responsibleUserId !== entry.actor.userId
         )
-          throw denied();
+          throw selfProtectiveFallbackError;
       }
       if (!lineage)
         throw new OperationError(

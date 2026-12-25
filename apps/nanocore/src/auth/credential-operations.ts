@@ -196,16 +196,29 @@ export function createCommunicationCredentialOperationImplementations(
     return owned;
   };
 
+  const readOptionalServerPolicy = (db: ReturnType<typeof storage>) => {
+    try {
+      return { policy: readAdmittedServerPolicy(db), unavailable: false as const };
+    } catch (error) {
+      if (error instanceof OperationError && error.code === 'policy_admission_unavailable') {
+        return { policy: null, unavailable: true as const };
+      }
+      throw error;
+    }
+  };
+
   return {
     'credential.list': async (_input, context) => {
       const actor = publicOperationActor(context);
       const db = storage();
-      const serverPolicy = readAdmittedServerPolicy(db);
+      const { policy: serverPolicy, unavailable: serverPolicyUnavailable } =
+        readOptionalServerPolicy(db);
       const initialSnapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
         actor,
         serverMode: owners.mode === 'server',
         delivery: context.delivery,
         ...(serverPolicy ? { serverPolicy } : {}),
+        ...(serverPolicyUnavailable ? { serverPolicyUnavailable: true } : {}),
       });
       let transportTokens: readonly NanoHostTransportTokenRecord[] = [];
       let snapshot = initialSnapshot;
@@ -223,12 +236,13 @@ export function createCommunicationCredentialOperationImplementations(
         }
         context.signal?.throwIfAborted();
         await context.recheckAdmission?.();
-        const refreshedServerPolicy = readAdmittedServerPolicy(db);
+        const refreshed = readOptionalServerPolicy(db);
         snapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
           actor,
           serverMode: owners.mode === 'server',
           delivery: context.delivery,
-          ...(refreshedServerPolicy ? { serverPolicy: refreshedServerPolicy } : {}),
+          ...(refreshed.policy ? { serverPolicy: refreshed.policy } : {}),
+          ...(refreshed.unavailable ? { serverPolicyUnavailable: true } : {}),
         });
       }
       const { administrator, canManageOperationsDelegation } = snapshot;
@@ -295,22 +309,21 @@ export function createCommunicationCredentialOperationImplementations(
     'credential.revoke': async (input, context) => {
       const actor = publicOperationActor(context);
       const db = storage();
-      const serverPolicy = readAdmittedServerPolicy(db);
       const baselineAdmin = owners.mode === 'server' && isCurrentDeploymentAdministrator(db, actor);
       switch (input.kind) {
         case 'access-token': {
-          const [current, snapshot] = await Promise.all([
-            getOpenKitAccessTokenRecordOffMain(db.dataRoot, input.id),
-            readCredentialSnapshotOffMain(db.dataRoot, {
+          const current = await getOpenKitAccessTokenRecordOffMain(db.dataRoot, input.id);
+          if (!current) throw missing();
+          let serverPolicy: ReturnType<typeof readAdmittedServerPolicy> = null;
+          if (current.ownerUserId !== actor.userId) {
+            if (!baselineAdmin) throw missing();
+            serverPolicy = readAdmittedServerPolicy(db);
+            const snapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
               actor,
               serverMode: owners.mode === 'server',
               delivery: context.delivery,
               ...(serverPolicy ? { serverPolicy } : {}),
-            }),
-          ]);
-          if (!current) throw missing();
-          if (current.ownerUserId !== actor.userId) {
-            if (!baselineAdmin) throw missing();
+            });
             if (!snapshot.administrator) {
               const { code, message, status } = WORKSPACE_ACCESS_DENIED;
               throw new OperationError(code, message, status);
@@ -352,13 +365,14 @@ export function createCommunicationCredentialOperationImplementations(
           return { status: 'revoked' as const };
         }
         case 'nanohost-transport': {
+          if (!baselineAdmin) throw missing();
+          const serverPolicy = readAdmittedServerPolicy(db);
           const snapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
             actor,
             serverMode: owners.mode === 'server',
             delivery: context.delivery,
             ...(serverPolicy ? { serverPolicy } : {}),
           });
-          if (!baselineAdmin) throw missing();
           if (!snapshot.administrator) {
             const { code, message, status } = WORKSPACE_ACCESS_DENIED;
             throw new OperationError(code, message, status);

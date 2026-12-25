@@ -676,7 +676,7 @@ async function publicGatewayAuthorityDenied(input: {
         : undefined;
 
   if (!lineage) {
-    if (!input.coreDb) return false;
+    if (!input.coreDb) return true;
     const { coreDb } = input;
     return withWorkerWorkspaceMembership(
       coreDb,

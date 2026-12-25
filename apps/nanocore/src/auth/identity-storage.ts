@@ -602,6 +602,7 @@ const CredentialSnapshotInputSchema = z
     delivery: z.string().optional(),
     now: z.string().max(64).optional(),
     serverPolicy: PolicyDocumentV1Schema.optional(),
+    serverPolicyUnavailable: z.boolean().optional(),
   })
   .strict();
 type CredentialSnapshotInput = z.infer<typeof CredentialSnapshotInputSchema>;
@@ -1064,7 +1065,9 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       const now = payload.now ? new Date(payload.now) : new Date();
       const actor = presentControlFacts(payload.actor);
       let administrator =
-        payload.serverMode && isCurrentDeploymentAdministratorInTx(ctx.tx, actor, now);
+        payload.serverMode &&
+        !payload.serverPolicyUnavailable &&
+        isCurrentDeploymentAdministratorInTx(ctx.tx, actor, now);
       if (administrator && payload.serverPolicy) {
         try {
           const allowed =
@@ -1584,6 +1587,7 @@ export async function readCredentialSnapshotOffMain(
     readonly delivery?: string | undefined;
     readonly now?: Date | undefined;
     readonly serverPolicy?: PolicyDocumentV1 | undefined;
+    readonly serverPolicyUnavailable?: boolean | undefined;
   }
 ): Promise<CredentialSnapshot> {
   return getCoreStorageClient(dataRoot).read(
@@ -1595,6 +1599,7 @@ export async function readCredentialSnapshotOffMain(
       ...(input.delivery !== undefined ? { delivery: input.delivery } : {}),
       ...(input.now ? { now: input.now.toISOString() } : {}),
       ...(input.serverPolicy ? { serverPolicy: input.serverPolicy } : {}),
+      ...(input.serverPolicyUnavailable ? { serverPolicyUnavailable: true } : {}),
     }
   );
 }
