@@ -491,6 +491,137 @@ const FindAdmissionForWorkerInputSchema = z.strictObject({
 });
 type FindAdmissionForWorkerInput = z.output<typeof FindAdmissionForWorkerInputSchema>;
 
+const SandboxDrainAdmittedParticipantSchema = z.strictObject({
+  participantId: z.string().min(1),
+  attemptId: z.string().min(1),
+  turnId: TurnIdSchema,
+  deadlineAt: z.iso.datetime(),
+});
+
+/** Closed v1 payload stored in `lifecycle_original_commits.intent_json` for `sbx-drain:<sbx>`. */
+export const SandboxDrainIntentV1Schema = z.strictObject({
+  schemaVersion: z.literal(1),
+  workspaceId: WorkspaceIdSchema,
+  dbGeneration: z.number().int().positive(),
+  sandboxIncarnation: z.string().min(1),
+  reason: z.string().min(1),
+  triggerParticipantId: z.string().min(1).nullable(),
+  admittedParticipants: z.array(SandboxDrainAdmittedParticipantSchema),
+  cutoffAt: z.iso.datetime(),
+});
+export type SandboxDrainIntentV1 = z.output<typeof SandboxDrainIntentV1Schema>;
+
+/** Closed v1 payload stored in `lifecycle_original_commits.intent_json` for `sp-j1:...`. */
+export const ParticipantCloseIntentV1Schema = z.strictObject({
+  schemaVersion: z.literal(1),
+  workspaceId: WorkspaceIdSchema,
+  dbGeneration: z.number().int().positive(),
+  sandboxIncarnation: z.string().min(1),
+  participantId: z.string().min(1),
+  closeRef: z.string().min(1),
+  closeDeadlineAt: z.iso.datetime(),
+});
+export type ParticipantCloseIntentV1 = z.output<typeof ParticipantCloseIntentV1Schema>;
+
+/** Decoded `sp-j1:` intent: either v1 with recorded deadline or pre-S8 legacy row with no deadline recorded. */
+export type DecodedParticipantCloseIntent =
+  | { readonly kind: 'v1'; readonly intent: ParticipantCloseIntentV1 }
+  | { readonly kind: 'legacy-no-deadline'; readonly closeDeadlineAt: null };
+
+/** Closed v1 payload stored in `lifecycle_original_commits.intent_json` for `sp-j2:...`. */
+export const ParticipantDisposeIntentV1Schema = z.strictObject({
+  schemaVersion: z.literal(1),
+  workspaceId: WorkspaceIdSchema,
+  dbGeneration: z.number().int().positive(),
+  sandboxIncarnation: z.string().min(1),
+  participantId: z.string().min(1),
+  proofKind: z.enum(['member-stopped', 'whole-cover', 'never-sent-pre-t1']),
+  closeRef: z.string().min(1),
+});
+export type ParticipantDisposeIntentV1 = z.output<typeof ParticipantDisposeIntentV1Schema>;
+
+/** Strict closed parser for `sbx-drain:<sbx>` `intent_json`; refuses corrupt or unknown versions. */
+export function parseSandboxDrainIntent(rawJson: string): SandboxDrainIntentV1 {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(rawJson);
+  } catch {
+    refuseExecution('recovery_required', 'sandbox-drain-intent-json', 'load');
+  }
+  const parsed = SandboxDrainIntentV1Schema.safeParse(decoded);
+  if (!parsed.success) {
+    refuseExecution('recovery_required', 'sandbox-drain-intent-schema', 'load');
+  }
+  return parsed.data;
+}
+
+/**
+ * Decodes a stored `sp-j1:` `intent_json` row. Pre-S8 rows without `schemaVersion` and
+ * `closeDeadlineAt` mean "not recorded" (neither unlimited nor expired); any versioned or
+ * malformed payload is strictly validated and fails closed with `recovery_required`.
+ */
+export function parseParticipantCloseIntent(rawJson: string): DecodedParticipantCloseIntent {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(rawJson);
+  } catch {
+    refuseExecution('recovery_required', 'participant-close-intent-json', 'load');
+  }
+  if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+    refuseExecution('recovery_required', 'participant-close-intent-object', 'load');
+  }
+  const record = decoded as Record<string, unknown>;
+  if (!('schemaVersion' in record) && !('closeDeadlineAt' in record)) {
+    return { kind: 'legacy-no-deadline', closeDeadlineAt: null };
+  }
+  const parsed = ParticipantCloseIntentV1Schema.safeParse(record);
+  if (!parsed.success) {
+    refuseExecution('recovery_required', 'participant-close-intent-schema', 'load');
+  }
+  return { kind: 'v1', intent: parsed.data };
+}
+
+/** Strict closed parser for `sp-j2:` `intent_json`; refuses corrupt or unknown versions. */
+export function parseParticipantDisposeIntent(rawJson: string): ParticipantDisposeIntentV1 {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(rawJson);
+  } catch {
+    refuseExecution('recovery_required', 'participant-dispose-intent-json', 'load');
+  }
+  const parsed = ParticipantDisposeIntentV1Schema.safeParse(decoded);
+  if (!parsed.success) {
+    refuseExecution('recovery_required', 'participant-dispose-intent-schema', 'load');
+  }
+  return parsed.data;
+}
+
+function readSandboxDrainIntentInTx(
+  nanohostTx: StorageReadTx,
+  sandboxRuntimeId: string,
+  required: boolean
+): SandboxDrainIntentV1 | null {
+  const row = nanohostTx.get<{ readonly intentJson: string }>(
+    `SELECT intent_json AS intentJson
+     FROM lifecycle_original_commits
+     WHERE original_key = ?
+       AND owner_module = 'Execution'
+       AND object_name = 'Sandbox'`,
+    `sbx-drain:${sandboxRuntimeId}`
+  );
+  if (!row) {
+    if (required) {
+      refuseExecution('recovery_required', 'sandbox-drain-intent-missing', 'load');
+    }
+    return null;
+  }
+  const parsed = parseSandboxDrainIntent(row.intentJson);
+  if (parsed.sandboxIncarnation !== sandboxRuntimeId) {
+    refuseExecution('recovery_required', 'sandbox-drain-intent-mismatch', 'load');
+  }
+  return parsed;
+}
+
 const SandboxLifecycleInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     caller: z.unknown().transform(parseStorageCaller),
@@ -522,9 +653,63 @@ const SandboxLifecycleInputSchema = z.discriminatedUnion('kind', [
     harnessInstanceId: z.string().min(1),
     harnessHandleId: z.string().min(1),
     participantId: z.string().min(1),
+    expectedMembershipRevision: z.number().int().nonnegative().optional(),
+    sharingGroup: z.string().min(1).optional(),
+    exposureDigest: z.string().min(1).optional(),
+    exposureVersion: z.string().min(1).optional(),
+    launchSpecDigest: z.string().min(1).optional(),
     nativeEnvironment: NativeEnvironmentRecordSchema.extend({
       agentId: z.string().min(1),
     }).optional(),
+  }),
+  z.strictObject({
+    caller: z.unknown().transform(parseStorageCaller),
+    kind: z.literal('close-participant'),
+    sandboxRuntimeId: z.string().min(1),
+    participantId: z.string().min(1),
+    closeRef: z.string().min(1),
+    closeDeadlineAt: z.iso.datetime(),
+  }),
+  z.strictObject({
+    caller: z.unknown().transform(parseStorageCaller),
+    kind: z.literal('dispose-participant'),
+    sandboxRuntimeId: z.string().min(1),
+    participantId: z.string().min(1),
+    closeRef: z.string().min(1),
+    proof: z.discriminatedUnion('kind', [
+      z.strictObject({
+        kind: z.literal('member-stopped'),
+        physicalEpoch: NanoHostPhysicalEpochSchema,
+        receiptStoreId: storeIdSchema,
+      }),
+      z.strictObject({
+        kind: z.literal('never-sent-pre-t1'),
+      }),
+    ]),
+    /** Supplied when disposing the last member of an accepting Sandbox that stays warm (S5). */
+    warmRetention: z
+      .strictObject({
+        physicalEpoch: NanoHostPhysicalEpochSchema,
+        idleExpiresAt: z.iso.datetime(),
+      })
+      .optional(),
+    /** Supplied when disposing the last member of a Draining or non-warm Sandbox (S7). */
+    lastMemberStop: z
+      .strictObject({
+        stopRequestId: z.string().min(1),
+        stopDeadlineAt: z.iso.datetime(),
+      })
+      .optional(),
+  }),
+  z.strictObject({
+    caller: z.unknown().transform(parseStorageCaller),
+    kind: z.literal('begin-drain'),
+    sandboxRuntimeId: z.string().min(1),
+    workspaceId: WorkspaceIdSchema,
+    reason: z.string().min(1),
+    triggerParticipantId: z.string().min(1).nullable().optional(),
+    /** Original Turn deadlines keyed by participantId for every currently Claimed sibling. */
+    admittedDeadlines: z.record(z.string().min(1), z.iso.datetime()),
   }),
   z.strictObject({
     caller: z.unknown().transform(parseStorageCaller),
@@ -575,6 +760,9 @@ export interface OpenExecutionSandboxSummary {
   readonly sandboxIntegrationBindingRef: string;
   readonly imageDigest: string;
   readonly lifecycleState: string;
+  readonly drainState: 'accepting' | 'draining';
+  readonly wholeRetirementPinned: boolean;
+  readonly drainIntent: SandboxDrainIntentV1 | null;
   /**
    * Set when the Host is fenced, so that nothing on it can run or answer again: the store of the Host, and
    * whether the outcome is in the Core store, which the end of the Sandbox needs as its proof.
@@ -643,10 +831,14 @@ interface SandboxRow {
   readonly runtimeTargetId: string;
   readonly originPhysicalEpoch: string;
   readonly sandboxBindingRef: string;
+  readonly sandboxCompatibilityKey: string;
   readonly createRequestId: string | null;
   readonly stopRequestId: string | null;
   readonly stopDeadlineAt: string | null;
   readonly lifecycleState: string;
+  readonly drainState: 'accepting' | 'draining';
+  readonly wholeRetirementPinned: 0 | 1;
+  readonly maxActiveTurns: number;
   readonly membershipRevision: number;
 }
 
@@ -830,13 +1022,20 @@ interface ParticipantRow {
   readonly sandboxId: string;
   readonly sandboxIncarnation: string;
   readonly participantId: string;
+  readonly agentId: string;
   readonly threadId: string;
   readonly turnId: string;
   readonly attemptId: string;
+  readonly principalId: string;
+  readonly sharingGroup: string;
+  readonly exposureDigest: string;
+  readonly exposureVersion: string;
   readonly originalLaunchRef: string;
   readonly storageRef: string | null;
   readonly attachmentGeneration: number | null;
   readonly workSlotRef: string | null;
+  readonly harnessHandleId: string;
+  readonly harnessInstanceId: string;
   readonly state: 'claimed' | 'closing' | 'disposed';
   readonly harnessSequence: number;
 }
@@ -870,10 +1069,14 @@ function readSandboxRow(tx: StorageReadTx, sandboxRuntimeId: string): SandboxRow
               runtime_target_id AS runtimeTargetId,
               origin_physical_epoch AS originPhysicalEpoch,
               sandbox_binding_ref AS sandboxBindingRef,
+              sandbox_compatibility_key AS sandboxCompatibilityKey,
               create_request_id AS createRequestId,
               stop_request_id AS stopRequestId,
               stop_deadline_at AS stopDeadlineAt,
               lifecycle_state AS lifecycleState,
+              drain_state AS drainState,
+              whole_retirement_pinned AS wholeRetirementPinned,
+              max_active_turns AS maxActiveTurns,
               membership_revision AS membershipRevision
        FROM sandbox_runtime_records
        WHERE sandbox_runtime_id = ?`,
@@ -892,13 +1095,20 @@ function readAllParticipantsForSandbox(
             sandbox_id AS sandboxId,
             sandbox_incarnation AS sandboxIncarnation,
             participant_id AS participantId,
+            agent_id AS agentId,
             thread_id AS threadId,
             turn_id AS turnId,
             attempt_id AS attemptId,
+            principal_id AS principalId,
+            sharing_group AS sharingGroup,
+            exposure_digest AS exposureDigest,
+            exposure_version AS exposureVersion,
             original_launch_ref AS originalLaunchRef,
             storage_ref AS storageRef,
             attachment_generation AS attachmentGeneration,
             work_slot_ref AS workSlotRef,
+            harness_handle_id AS harnessHandleId,
+            harness_instance_id AS harnessInstanceId,
             state,
             harness_sequence AS harnessSequence
      FROM sandbox_participants
@@ -1398,7 +1608,7 @@ function deriveOpenSandboxMembersInTx(
       packageSnapshotId: pkgId,
       storageRef: participant.storageRef ?? sandbox.storageRef,
       attachmentGeneration: participant.attachmentGeneration ?? sandbox.attachmentGeneration,
-      workSlotRef: participant.workSlotRef ?? sandbox.workSlotRef,
+      workSlotRef: participant.workSlotRef,
       participantState: participant.state,
       backendState: backend?.state ?? null,
       workspaceHandoffState: backend?.workspaceHandoffState ?? null,
@@ -2733,6 +2943,92 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           },
         ];
       }
+      if (input.kind === 'close-participant') {
+        const participant = readAllParticipantsForSandbox(ctx.tx, input.sandboxRuntimeId).find(
+          (row) => row.participantId === input.participantId
+        );
+        if (!participant) return [];
+        if (participant.state !== 'claimed') {
+          return [
+            {
+              object: 'SandboxParticipant',
+              subjectKey: participantSubjectKey(participant),
+              endsIn: [participant.state === 'closing' ? 'Closing' : 'Disposed'],
+              optional: true,
+            },
+          ];
+        }
+        return [
+          {
+            object: 'SandboxParticipant',
+            subjectKey: participantSubjectKey(participant),
+            endsIn: ['Closing'],
+          },
+        ];
+      }
+      if (input.kind === 'dispose-participant') {
+        const participant = readAllParticipantsForSandbox(ctx.tx, input.sandboxRuntimeId).find(
+          (row) => row.participantId === input.participantId
+        );
+        if (!participant) return [];
+        if (participant.state === 'disposed') {
+          return [
+            {
+              object: 'SandboxParticipant',
+              subjectKey: participantSubjectKey(participant),
+              endsIn: ['Disposed'],
+              optional: true,
+            },
+          ];
+        }
+        const openParticipants = readOpenParticipantsForSandbox(ctx.tx, input.sandboxRuntimeId);
+        const effects: LifecycleEffect[] = [
+          {
+            object: 'SandboxParticipant',
+            subjectKey: participantSubjectKey(participant),
+            endsIn: ['Disposed'],
+          },
+        ];
+        if (sandbox.lifecycleState === 'open') {
+          if (openParticipants.length > 1) {
+            effects.push({
+              object: 'Sandbox',
+              subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+              endsIn: ['InUse'],
+            });
+          } else {
+            const stayWarm =
+              sandbox.drainState === 'accepting' &&
+              sandbox.wholeRetirementPinned === 0 &&
+              input.warmRetention !== undefined;
+            effects.push({
+              object: 'Sandbox',
+              subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+              endsIn: stayWarm ? ['Ready'] : ['Stopping', 'Lost'],
+            });
+          }
+        }
+        return effects;
+      }
+      if (input.kind === 'begin-drain') {
+        if (sandbox.lifecycleState !== 'open' || sandbox.drainState === 'draining') {
+          return [
+            {
+              object: 'Sandbox',
+              subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+              endsIn: ['Ready', 'InUse', 'Stopping', 'Lost', 'Stopped'],
+              optional: true,
+            },
+          ];
+        }
+        return [
+          {
+            object: 'Sandbox',
+            subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+            endsIn: ['Ready', 'InUse'],
+          },
+        ];
+      }
       if (input.kind === 'begin-stop') {
         if (
           sandbox.lifecycleState === 'stopped' ||
@@ -2880,7 +3176,44 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       }
 
       if (input.kind === 'join-participant') {
+        if (
+          sandbox.lifecycleState !== 'open' ||
+          sandbox.drainState !== 'accepting' ||
+          sandbox.wholeRetirementPinned !== 0
+        ) {
+          refuseExecution('worker_storage_fenced', 'sandbox-join-not-accepting', 'execute');
+        }
+        if (
+          input.expectedMembershipRevision !== undefined &&
+          sandbox.membershipRevision !== input.expectedMembershipRevision
+        ) {
+          refuseExecution('revision_conflict', 'sandbox-join-membership-revision', 'execute');
+        }
         const dbGeneration = readWorkspaceDbGeneration(ctx.coreTx, input.workspaceId);
+        const allParticipants = readAllParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId);
+        const openParticipants = allParticipants.filter((p) => p.state !== 'disposed');
+        if (openParticipants.length >= sandbox.maxActiveTurns) {
+          refuseExecution('worker_storage_fenced', 'sandbox-join-capacity-full', 'execute');
+        }
+        if (
+          openParticipants.some(
+            (p) =>
+              p.workspaceId === input.workspaceId &&
+              p.dbGeneration === dbGeneration &&
+              p.threadId === input.threadId
+          )
+        ) {
+          refuseExecution('worker_storage_fenced', 'sandbox-join-duplicate-thread', 'execute');
+        }
+        const exposureVersion = input.exposureVersion ?? '1';
+        // Pre-S8 rows with placeholder sharing/exposure values never admit a neighbour (DM-1 / F1b).
+        if (
+          allParticipants.length > 0 &&
+          (exposureVersion !== 's8-v1' ||
+            allParticipants.some((p) => p.exposureVersion !== 's8-v1'))
+        ) {
+          refuseExecution('worker_storage_fenced', 'sandbox-join-legacy-incompatible', 'execute');
+        }
         const key: SandboxParticipantSubjectKey = {
           workspaceId: input.workspaceId,
           dbGeneration,
@@ -2893,55 +3226,121 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           adapterVersion: input.adapterVersion,
           runtimeFamily: input.runtimeFamily,
         });
-        ctx.tx.run(
-          `INSERT OR IGNORE INTO harness_instance_records (
-             schema_version, harness_instance_id, sandbox_runtime_id, harness_binding_ref,
-             harness_compatibility_key, runtime_family, adapter_id, adapter_version,
-             protocol_version, capabilities_json, max_open_sessions, max_active_turns,
-             open_session_count, active_turn_count, lifecycle_state, drain_state,
-             next_sequence, operation_state, created_at, updated_at
-           ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, 1, '{}', 2, 1, 1, 1, 'ready', 'accepting', 1, 'idle', ?, ?)`,
-          input.harnessInstanceId,
-          input.sandboxRuntimeId,
-          `hbind_${input.harnessInstanceId}`,
-          harnessCompatibilityKey,
-          input.runtimeFamily,
-          input.adapterId,
-          input.adapterVersion,
-          ctx.now,
-          ctx.now
+        const existingHarness = ctx.readTx.get<{
+          readonly sandboxRuntimeId: string;
+          readonly runtimeFamily: string;
+          readonly adapterId: string;
+          readonly adapterVersion: string;
+        }>(
+          `SELECT sandbox_runtime_id AS sandboxRuntimeId,
+                  runtime_family AS runtimeFamily,
+                  adapter_id AS adapterId,
+                  adapter_version AS adapterVersion
+           FROM harness_instance_records
+           WHERE harness_instance_id = ?`,
+          input.harnessInstanceId
         );
-        ctx.tx.run(
-          `INSERT OR IGNORE INTO harness_handles (
-             schema_version, harness_handle_id, harness_instance_id, launch_id,
-             workspace_id, thread_id, binding_compatibility_key, effective_setup_generation,
-             native_handle_state, native_handle_digest, next_turn_sequence, cleanup_state,
-             created_at, updated_at, image_digest, native_environment_json
-           ) VALUES (1, ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, 1, 'clean', ?, ?, ?, ?)`,
-          input.harnessHandleId,
-          input.harnessInstanceId,
-          input.launchId,
-          input.workspaceId,
-          input.threadId,
-          harnessCompatibilityKey,
-          ctx.now,
-          ctx.now,
-          input.imageDigest,
-          input.nativeEnvironment ? canonicalJsonText(input.nativeEnvironment) : null
+        if (existingHarness) {
+          if (
+            existingHarness.sandboxRuntimeId !== input.sandboxRuntimeId ||
+            existingHarness.runtimeFamily !== input.runtimeFamily ||
+            existingHarness.adapterId !== input.adapterId ||
+            existingHarness.adapterVersion !== input.adapterVersion
+          ) {
+            refuseExecution('recovery_required', 'harness-instance-conflict', 'execute');
+          }
+        } else {
+          ctx.tx.run(
+            `INSERT INTO harness_instance_records (
+               schema_version, harness_instance_id, sandbox_runtime_id, harness_binding_ref,
+               harness_compatibility_key, runtime_family, adapter_id, adapter_version,
+               protocol_version, capabilities_json, max_open_sessions, max_active_turns,
+               open_session_count, active_turn_count, lifecycle_state, drain_state,
+               next_sequence, operation_state, created_at, updated_at
+             ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, 1, '{}', 2, 1, 1, 1, 'ready', 'accepting', 1, 'idle', ?, ?)`,
+            input.harnessInstanceId,
+            input.sandboxRuntimeId,
+            `hbind_${input.harnessInstanceId}`,
+            harnessCompatibilityKey,
+            input.runtimeFamily,
+            input.adapterId,
+            input.adapterVersion,
+            ctx.now,
+            ctx.now
+          );
+        }
+        const existingHandle = ctx.readTx.get<{
+          readonly harnessInstanceId: string;
+          readonly launchId: string;
+          readonly workspaceId: string;
+          readonly threadId: string;
+        }>(
+          `SELECT harness_instance_id AS harnessInstanceId,
+                  launch_id AS launchId,
+                  workspace_id AS workspaceId,
+                  thread_id AS threadId
+           FROM harness_handles
+           WHERE harness_handle_id = ?`,
+          input.harnessHandleId
         );
-        runLifecycleTransition(ctx.tx, {
-          object: 'Sandbox',
-          ownerModule: 'Execution',
-          edgeId: 'S4',
-          subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
-          expectedVersion: sandbox.membershipRevision,
-          originalKey: `sbx-s4:${input.sandboxRuntimeId}:${input.participantId}`,
-          committedAt: ctx.now,
-          decide: () => ({
-            authorized: true,
-            patch: { updatedAt: ctx.now },
-          }),
-        });
+        if (existingHandle) {
+          if (
+            existingHandle.harnessInstanceId !== input.harnessInstanceId ||
+            existingHandle.launchId !== input.launchId ||
+            existingHandle.workspaceId !== input.workspaceId ||
+            existingHandle.threadId !== input.threadId
+          ) {
+            refuseExecution('recovery_required', 'harness-handle-conflict', 'execute');
+          }
+        } else {
+          ctx.tx.run(
+            `INSERT INTO harness_handles (
+               schema_version, harness_handle_id, harness_instance_id, launch_id,
+               workspace_id, thread_id, binding_compatibility_key, effective_setup_generation,
+               native_handle_state, native_handle_digest, next_turn_sequence, cleanup_state,
+               created_at, updated_at, image_digest, native_environment_json
+             ) VALUES (1, ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, 1, 'clean', ?, ?, ?, ?)`,
+            input.harnessHandleId,
+            input.harnessInstanceId,
+            input.launchId,
+            input.workspaceId,
+            input.threadId,
+            harnessCompatibilityKey,
+            ctx.now,
+            ctx.now,
+            input.imageDigest,
+            input.nativeEnvironment ? canonicalJsonText(input.nativeEnvironment) : null
+          );
+        }
+        if (openParticipants.length === 0) {
+          runLifecycleTransition(ctx.tx, {
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            edgeId: 'S4',
+            subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+            expectedVersion: sandbox.membershipRevision,
+            originalKey: `sbx-s4:${input.sandboxRuntimeId}:${input.participantId}`,
+            committedAt: ctx.now,
+            decide: () => ({
+              authorized: true,
+              patch: { updatedAt: ctx.now },
+            }),
+          });
+        } else {
+          runObjectFactWrite(ctx.tx, {
+            kind: 'fact',
+            object: 'Sandbox',
+            ownerModule: 'Execution',
+            subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+            expectedVersion: sandbox.membershipRevision,
+            originalKey: `sbx-join:${input.sandboxRuntimeId}:${input.participantId}`,
+            committedAt: ctx.now,
+            decide: () => ({
+              authorized: true,
+              patch: { updatedAt: ctx.now },
+            }),
+          });
+        }
         runObjectFactWrite(ctx.tx, {
           kind: 'create',
           object: 'SandboxParticipant',
@@ -2962,15 +3361,18 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
               goalId: null,
               principalId: input.principalId,
               role: 'worker',
-              sharingGroup: `${input.workspaceId}:${input.threadId}`,
-              exposureDigest: sha256CanonicalJson({ workspaceId: input.workspaceId }),
-              exposureVersion: '1',
+              sharingGroup: input.sharingGroup ?? `${input.workspaceId}:${input.threadId}`,
+              exposureDigest:
+                input.exposureDigest ?? sha256CanonicalJson({ workspaceId: input.workspaceId }),
+              exposureVersion,
               physicalGroupId: input.storageRef,
               originalLaunchRef: input.launchId,
-              launchSpecDigest: sha256CanonicalJson({
-                launchId: input.launchId,
-                turnId: input.turnId,
-              }),
+              launchSpecDigest:
+                input.launchSpecDigest ??
+                sha256CanonicalJson({
+                  launchId: input.launchId,
+                  turnId: input.turnId,
+                }),
               originalPlacementRef: `worker_backend_sessions:${input.attemptId}`,
               attemptId: input.attemptId,
               volumeId: input.storageRef,
@@ -2981,6 +3383,325 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
               harnessHandleId: input.harnessHandleId,
               harnessInstanceId: input.harnessInstanceId,
               harnessSequence: 1,
+            },
+          }),
+        });
+        return;
+      }
+
+      if (input.kind === 'close-participant') {
+        const participant = readAllParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId).find(
+          (row) => row.participantId === input.participantId
+        );
+        if (!participant) {
+          refuseExecution('not_found', 'participant-close-missing', 'load');
+        }
+        if (participant.state !== 'claimed') return;
+        const closeIntent: ParticipantCloseIntentV1 = {
+          schemaVersion: 1,
+          workspaceId: participant.workspaceId,
+          dbGeneration: participant.dbGeneration,
+          sandboxIncarnation: input.sandboxRuntimeId,
+          participantId: participant.participantId,
+          closeRef: input.closeRef,
+          closeDeadlineAt: input.closeDeadlineAt,
+        };
+        runLifecycleTransition(ctx.tx, {
+          object: 'SandboxParticipant',
+          ownerModule: 'Execution',
+          edgeId: 'J1',
+          subjectKey: participantSubjectKey(participant),
+          expectedVersion: participant.harnessSequence,
+          originalKey: `sp-j1:${input.sandboxRuntimeId}:${participant.participantId}:${input.closeRef}`,
+          evidence: {
+            kind: 'participant-close',
+            sandboxIncarnation: input.sandboxRuntimeId,
+            participantId: participant.participantId,
+            closeRef: input.closeRef,
+          },
+          intent: () => closeIntent,
+          committedAt: ctx.now,
+          decide: () => ({
+            authorized: true,
+            patch: { turnOccupied: false, harnessSequence: participant.harnessSequence + 1 },
+          }),
+        });
+        return;
+      }
+
+      if (input.kind === 'dispose-participant') {
+        const participant = readAllParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId).find(
+          (row) => row.participantId === input.participantId
+        );
+        if (!participant) {
+          refuseExecution('not_found', 'participant-dispose-missing', 'load');
+        }
+        if (participant.state === 'disposed') return;
+        if (participant.state !== 'closing') {
+          refuseExecution('worker_storage_fenced', 'participant-dispose-not-closing', 'execute');
+        }
+        if (!ctx.coreTx) {
+          refuseExecution('recovery_required', 'participant-dispose-core-view', 'load');
+        }
+        const attachedVolume = readAttachedVolumeForSandbox(ctx.readTx, sandbox.sandboxBindingRef);
+        const { members } = deriveOpenSandboxMembersInTx(
+          ctx.coreTx,
+          ctx.readTx,
+          {
+            sandboxRuntimeId: input.sandboxRuntimeId,
+            sandboxBindingRef: sandbox.sandboxBindingRef,
+            storageRef: attachedVolume?.storageRef ?? null,
+            attachmentGeneration: attachedVolume?.attachmentGeneration ?? null,
+            workSlotRef: null,
+          },
+          { strictWorkspaceGeneration: true }
+        );
+        const member = [...members.values()].find(
+          (entry) => entry.participant?.participantId === participant.participantId
+        );
+        if (!member || !member.participant) {
+          refuseExecution('recovery_required', 'participant-dispose-member-missing', 'load');
+        }
+        if (member.requiresCollection) {
+          if (input.proof.kind === 'never-sent-pre-t1') {
+            refuseExecution(
+              'worker_storage_fenced',
+              'participant-dispose-requires-collection',
+              'execute'
+            );
+          }
+          const handoffsByKey = readCoreReleaseHandoffsForSandbox(
+            ctx.coreTx,
+            input.sandboxRuntimeId
+          );
+          const handoff = handoffsByKey.get(member.memberKey);
+          const currentWorkspaceGen = readWorkspaceDbGeneration(ctx.coreTx, member.workspaceId);
+          const expectedStorageRef = attachedVolume?.storageRef ?? member.storageRef;
+          const expectedAttachmentGen =
+            attachedVolume?.attachmentGeneration ?? member.attachmentGeneration;
+          const expectedWorkSlot = member.participant.workSlotRef;
+          if (
+            !handoff ||
+            handoff.sandboxRuntimeId !== sandbox.sandboxRuntimeId ||
+            handoff.sandboxBindingRef !== sandbox.sandboxBindingRef ||
+            handoff.workspaceId !== member.workspaceId ||
+            handoff.dbGeneration !== member.dbGeneration ||
+            handoff.dbGeneration !== currentWorkspaceGen ||
+            handoff.threadId !== member.threadId ||
+            handoff.turnId !== member.turnId ||
+            handoff.attemptId !== member.attemptId ||
+            handoff.launchId !== member.launchId ||
+            handoff.packageSnapshotId !== member.packageSnapshotId ||
+            !expectedStorageRef ||
+            handoff.storageRef !== expectedStorageRef ||
+            !expectedAttachmentGen ||
+            handoff.attachmentGeneration !== expectedAttachmentGen ||
+            !expectedWorkSlot ||
+            handoff.workSlot !== expectedWorkSlot ||
+            (attachedVolume !== null && handoff.scopeDigest !== attachedVolume.scopeDigest)
+          ) {
+            refuseExecution('recovery_required', 'participant-dispose-handoff-unproved', 'execute');
+          }
+        }
+        const openParticipants = readOpenParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId);
+        const isLastOpen = openParticipants.length === 1;
+        if (sandbox.lifecycleState === 'open') {
+          if (!isLastOpen) {
+            runObjectFactWrite(ctx.tx, {
+              kind: 'fact',
+              object: 'Sandbox',
+              ownerModule: 'Execution',
+              subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+              expectedVersion: sandbox.membershipRevision,
+              originalKey: `sbx-dispose-member:${input.sandboxRuntimeId}:${participant.participantId}:${input.closeRef}`,
+              committedAt: ctx.now,
+              decide: () => ({
+                authorized: true,
+                patch: { updatedAt: ctx.now },
+              }),
+            });
+          } else if (
+            sandbox.drainState === 'accepting' &&
+            sandbox.wholeRetirementPinned === 0 &&
+            input.warmRetention !== undefined
+          ) {
+            runLifecycleTransition(ctx.tx, {
+              object: 'Sandbox',
+              ownerModule: 'Execution',
+              edgeId: 'S5',
+              subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+              expectedVersion: sandbox.membershipRevision,
+              originalKey: `sbx-s5:${input.sandboxRuntimeId}:${participant.participantId}:${input.closeRef}`,
+              evidence: {
+                kind: 'sandbox-idle-quiescent',
+                sandboxRuntimeId: input.sandboxRuntimeId,
+                physicalEpoch: input.warmRetention.physicalEpoch,
+                warmAuthorityConfirmed: true,
+              },
+              committedAt: ctx.now,
+              decide: () => ({
+                authorized: true,
+                patch: {
+                  idleExpiresAt: input.warmRetention!.idleExpiresAt,
+                  updatedAt: ctx.now,
+                },
+              }),
+            });
+          } else {
+            const hostRow = ctx.readTx.get<{ readonly lifecycleState: string }>(
+              `SELECT lifecycle_state AS lifecycleState
+               FROM nanohost_runtime_targets
+               WHERE target_id = ?`,
+              sandbox.runtimeTargetId
+            );
+            const hostOfflineOrFenced =
+              hostRow?.lifecycleState === 'Unreachable' || hostRow?.lifecycleState === 'Fenced';
+            if (hostOfflineOrFenced) {
+              runLifecycleTransition(ctx.tx, {
+                object: 'Sandbox',
+                ownerModule: 'Execution',
+                edgeId: 'S9',
+                subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+                expectedVersion: sandbox.membershipRevision,
+                originalKey: `sbx-s9-last:${input.sandboxRuntimeId}:${participant.participantId}:${input.closeRef}`,
+                evidence: {
+                  kind: 'sandbox-host-loss',
+                  targetId: sandbox.runtimeTargetId,
+                  physicalEpoch: sandbox.originPhysicalEpoch,
+                },
+                committedAt: ctx.now,
+                decide: () => ({
+                  authorized: true,
+                  patch: { wholeRetirementPinned: 1 as const, updatedAt: ctx.now },
+                }),
+              });
+            } else {
+              if (!input.lastMemberStop) {
+                refuseExecution(
+                  'invalid_request',
+                  'participant-dispose-last-member-stop-required',
+                  'validate'
+                );
+              }
+              runLifecycleTransition(ctx.tx, {
+                object: 'Sandbox',
+                ownerModule: 'Execution',
+                edgeId: 'S7',
+                subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+                expectedVersion: sandbox.membershipRevision,
+                originalKey: `sbx-s7:${input.sandboxRuntimeId}:${input.lastMemberStop.stopRequestId}`,
+                committedAt: ctx.now,
+                decide: () => ({
+                  authorized: true,
+                  patch: {
+                    stopRequestId: sandbox.stopRequestId ?? input.lastMemberStop!.stopRequestId,
+                    stopDeadlineAt: sandbox.stopDeadlineAt ?? input.lastMemberStop!.stopDeadlineAt,
+                    wholeRetirementPinned: 1 as const,
+                    updatedAt: ctx.now,
+                  },
+                }),
+              });
+            }
+          }
+        }
+        const disposeIntent: ParticipantDisposeIntentV1 = {
+          schemaVersion: 1,
+          workspaceId: participant.workspaceId,
+          dbGeneration: participant.dbGeneration,
+          sandboxIncarnation: input.sandboxRuntimeId,
+          participantId: participant.participantId,
+          proofKind: input.proof.kind,
+          closeRef: input.closeRef,
+        };
+        runLifecycleTransition(ctx.tx, {
+          object: 'SandboxParticipant',
+          ownerModule: 'Execution',
+          edgeId: 'J2',
+          subjectKey: participantSubjectKey(participant),
+          expectedVersion: participant.harnessSequence,
+          originalKey: `sp-j2:${input.sandboxRuntimeId}:${participant.participantId}:${input.closeRef}`,
+          evidence: {
+            kind: 'participant-dispose',
+            sandboxIncarnation: input.sandboxRuntimeId,
+            participantId: participant.participantId,
+            workspaceCleanupVerified: true,
+            proof:
+              input.proof.kind === 'never-sent-pre-t1'
+                ? { kind: 'never-sent-pre-t1', noAuthorizedLaunchProved: true }
+                : {
+                    kind: 'member-stopped',
+                    physicalEpoch: input.proof.physicalEpoch,
+                    receiptStoreId: input.proof.receiptStoreId,
+                  },
+          },
+          intent: () => disposeIntent,
+          committedAt: ctx.now,
+          decide: () => ({
+            authorized: true,
+            patch: { turnOccupied: false, harnessSequence: participant.harnessSequence + 1 },
+          }),
+        });
+        return;
+      }
+
+      if (input.kind === 'begin-drain') {
+        if (sandbox.lifecycleState !== 'open') return;
+        if (sandbox.drainState === 'draining') {
+          // Monotonic: verify existing drain commit and never extend deadlines or modify admitted set.
+          readSandboxDrainIntentInTx(ctx.readTx, input.sandboxRuntimeId, true);
+          return;
+        }
+        const dbGeneration = readWorkspaceDbGeneration(ctx.coreTx, input.workspaceId);
+        const claimed = readOpenParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId).filter(
+          (row) => row.state === 'claimed'
+        );
+        const admittedParticipants = claimed.map((row) => {
+          const deadlineAt = input.admittedDeadlines[row.participantId];
+          if (!deadlineAt) {
+            refuseExecution(
+              'invalid_request',
+              'sandbox-drain-missing-sibling-deadline',
+              'validate'
+            );
+          }
+          return {
+            participantId: row.participantId,
+            attemptId: row.attemptId,
+            turnId: row.turnId,
+            deadlineAt,
+          };
+        });
+        let cutoffAt = ctx.now;
+        for (const member of admittedParticipants) {
+          if (Date.parse(member.deadlineAt) > Date.parse(cutoffAt)) {
+            cutoffAt = member.deadlineAt;
+          }
+        }
+        const drainIntent: SandboxDrainIntentV1 = {
+          schemaVersion: 1,
+          workspaceId: input.workspaceId,
+          dbGeneration,
+          sandboxIncarnation: input.sandboxRuntimeId,
+          reason: input.reason,
+          triggerParticipantId: input.triggerParticipantId ?? null,
+          admittedParticipants,
+          cutoffAt,
+        };
+        runObjectFactWrite(ctx.tx, {
+          kind: 'fact',
+          object: 'Sandbox',
+          ownerModule: 'Execution',
+          subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
+          expectedVersion: sandbox.membershipRevision,
+          originalKey: `sbx-drain:${input.sandboxRuntimeId}`,
+          intent: () => drainIntent,
+          committedAt: ctx.now,
+          decide: () => ({
+            authorized: true,
+            patch: {
+              drainState: 'draining',
+              wholeRetirementPinned: 1,
+              updatedAt: ctx.now,
             },
           }),
         });
@@ -3239,6 +3960,19 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         readonly attachmentGeneration: number | null;
         readonly workSlot: string | null;
       }
+      const volumeContributors = attachedVolume
+        ? new Set(
+            ctx.readTx
+              .all<{ readonly workSlotRef: string }>(
+                `SELECT work_slot_ref AS workSlotRef
+                 FROM worker_storage_contributors
+                 WHERE storage_ref = ? AND attachment_generation = ?`,
+                attachedVolume.storageRef,
+                attachedVolume.attachmentGeneration
+              )
+              .map((row) => row.workSlotRef)
+          )
+        : null;
       const requiredMembers = new Map<string, RequiredCleanupMember>();
       for (const member of members.values()) {
         if (member.participant) {
@@ -3256,8 +3990,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
               (member.participant.attachmentGeneration !== null &&
                 member.participant.attachmentGeneration !== attachedVolume.attachmentGeneration) ||
               (member.participant.workSlotRef !== null &&
-                attachedVolume.currentWorkSlotRef !== null &&
-                member.participant.workSlotRef !== attachedVolume.currentWorkSlotRef))
+                volumeContributors !== null &&
+                volumeContributors.size > 0 &&
+                !volumeContributors.has(member.participant.workSlotRef)))
           ) {
             refuseExecution(
               'recovery_required',
@@ -3306,7 +4041,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           const expectedStorageRef = attachedVolume?.storageRef ?? member.storageRef;
           const expectedAttachmentGen =
             attachedVolume?.attachmentGeneration ?? member.attachmentGeneration;
-          const expectedWorkSlot = attachedVolume?.currentWorkSlotRef ?? member.workSlot;
+          const expectedWorkSlot = member.workSlot ?? attachedVolume?.currentWorkSlotRef;
           if (
             handoff.sandboxRuntimeId !== sandbox.sandboxRuntimeId ||
             handoff.sandboxBindingRef !== sandbox.sandboxBindingRef ||
@@ -3715,6 +4450,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         readonly sandboxIntegrationBindingRef: string;
         readonly imageDigest: string;
         readonly lifecycleState: string;
+        readonly drainState: 'accepting' | 'draining';
+        readonly wholeRetirementPinned: 0 | 1;
         readonly isHostFenced: 0 | 1;
         readonly receiptStoreId: string | null;
         readonly stopRequestId: string | null;
@@ -3735,6 +4472,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                 s.sandbox_integration_binding_ref AS sandboxIntegrationBindingRef,
                 s.image_digest AS imageDigest,
                 s.lifecycle_state AS lifecycleState,
+                s.drain_state AS drainState,
+                s.whole_retirement_pinned AS wholeRetirementPinned,
                 h.lifecycle_state = 'Fenced' AS isHostFenced,
                 h.receipt_store_id AS receiptStoreId,
                 s.stop_request_id AS stopRequestId,
@@ -3760,7 +4499,12 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
          WHERE s.lifecycle_state <> 'stopped'
          ORDER BY s.created_at ASC, s.sandbox_runtime_id ASC`
       );
-      return rows.map(({ isHostFenced, receiptStoreId, ...row }) => {
+      return rows.map(({ isHostFenced, receiptStoreId, wholeRetirementPinned, ...row }) => {
+        const drainIntent = readSandboxDrainIntentInTx(
+          ownerTx,
+          row.sandboxRuntimeId,
+          row.lifecycleState === 'open' && row.drainState === 'draining'
+        );
         const {
           allParticipants,
           allBackends,
@@ -3802,6 +4546,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           : null;
         return {
           ...row,
+          wholeRetirementPinned: wholeRetirementPinned === 1,
+          drainIntent,
           hostFence: isHostFenced
             ? { receiptStoreId, isRecorded: isHostFenceRecorded(ctx.tx, row.runtimeTargetId) }
             : null,
