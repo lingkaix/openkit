@@ -1,10 +1,6 @@
 import { join } from 'node:path';
 import { digestOpenKitTree, type ResourceCatalogDocument } from '@openkit/config-schema';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import {
-  type ResolvedAgentSetupRow,
-  resolvedAgentSetupFromRow,
-} from '../agents/setup-ledger-records.js';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { WorkspaceRecords, WorkspaceRestore } from '../storage/workspace-copy.js';
 import {
@@ -120,7 +116,7 @@ function disableTools({ copy, now, restoredBy }: WorkspaceRestore): void {
 /** The tools, Skills, plugins and connectors that a Workspace offers, and who switched them on. */
 const catalog: WorkspaceRecords = {
   name: 'catalog',
-  tables: ['resolved_agent_setups'],
+  tables: [],
   paths: ['catalog'],
   restore: disableTools,
   verify: (copy) => {
@@ -143,14 +139,8 @@ const catalog: WorkspaceRecords = {
       catalogExists: copy.files.has(CATALOG),
       check: 'workspace-copy',
     });
-    for (const row of copy.rows<ResolvedAgentSetupRow>(
-      'resolved_agent_setups',
-      '*, schema_version AS schemaVersion'
-    ))
-      resolvedAgentSetupFromRow(row);
   },
   exports: {
-    rows: ['resolved_agent_setups'],
     written: ['catalog'],
     write: async (copy, out) => {
       const owner = { kind: 'workspace' as const, workspaceId: copy.workspaceId };
