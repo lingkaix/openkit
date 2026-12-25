@@ -395,6 +395,34 @@ function freeMcpNames(
   );
 }
 
+/**
+ * Replaces an error text of Codex that can repeat the configuration of the person, such as the address of a server
+ * with a token in it. Only the names of the MCP entries at fault pass.
+ *
+ * @param error What Codex answered to `config/read`, or to the start of a Thread.
+ * @param requiredNames The MCP entries of the person that Codex must connect before a Thread starts.
+ */
+function withoutConfigurationText(error: unknown, requiredNames?: readonly string[]): unknown {
+  if (!(error instanceof CodexRpcError)) return error;
+  if (!requiredNames) {
+    const entry = /in `mcp_servers\.([A-Za-z0-9_-]{1,128})(?:\.[^`]*)?`\s*$/.exec(
+      error.message
+    )?.[1];
+    return new Error(
+      `Codex cannot read its configuration${entry ? `, because the MCP entry "${entry}" is not valid` : ''}.`
+    );
+  }
+  const marker = 'required MCP servers failed to initialize:';
+  const at = error.message.indexOf(marker);
+  if (at < 0) return error;
+  const text = error.message.slice(at + marker.length);
+  const named = requiredNames.filter((name) => text.includes(` ${name}: `));
+  const names = (named.length ? named : requiredNames).map((name) => `"${name}"`).join(', ');
+  return new Error(
+    `Codex did not start the Thread, because a required MCP entry of its configuration did not connect: ${names}.`
+  );
+}
+
 /** Projects supplied credentials and MCP approval defaults in memory; idle identities stay disabled. */
 function sessionConfig(
   input: WorkerResidentOpenInput,
@@ -880,11 +908,17 @@ class CodexResidentSession implements WorkerResidentSession {
     cwd: string,
     deadline?: LifecycleDeadline
   ): Promise<Record<string, Record<string, unknown>>> {
-    const effective = (await this.rpc.request(
-      'config/read',
-      { includeLayers: false, cwd },
-      deadline?.workRemainingMs(this.launch.controlTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs)
-    )) as {
+    const effective = (await this.rpc
+      .request(
+        'config/read',
+        { includeLayers: false, cwd },
+        deadline?.workRemainingMs(
+          this.launch.controlTimeoutMs ?? LIFECYCLE_DEFAULTS.nativeRequestMs
+        )
+      )
+      .catch((error: unknown) => {
+        throw withoutConfigurationText(error);
+      })) as {
       config?: { mcp_servers?: Record<string, unknown>; model_providers?: unknown };
     };
     if (
@@ -1367,8 +1401,15 @@ class CodexResidentSession implements WorkerResidentSession {
         replaced.map(({ authored }) => authored),
         this.launch.nativeLoginTransportBaseUrl
       );
-      if (this.threadId) await this.applyResumedSupply(input, config, native);
-      else await this.startNativeThread(input, config, native);
+      try {
+        if (this.threadId) await this.applyResumedSupply(input, config, native);
+        else await this.startNativeThread(input, config, native);
+      } catch (error) {
+        const required = Object.keys(authoredServers).filter(
+          (name) => authoredServers[name]!.required === true
+        );
+        throw withoutConfigurationText(error, required);
+      }
       this.boundSupply = key;
     }
     await this.setSkillRoots(input.skillTargetPaths, native);

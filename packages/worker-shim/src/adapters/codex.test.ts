@@ -15,7 +15,6 @@ import fs, {
   writeFile,
 } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
 import { type Duplex, PassThrough } from 'node:stream';
@@ -43,6 +42,7 @@ import type { SandboxIntegrationClient } from '../integration-client.js';
 import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js';
 import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import type { RuntimeCaptureInput } from '../runtime-capture.js';
+import { codexBinary } from '../test-support/codex-binary.js';
 import { runResidentTurn } from '../turn.js';
 import {
   CODEX_PRODUCTION_BINARY,
@@ -59,22 +59,6 @@ import { readCodexCloseRollout } from './codex-retaining-close.js';
 
 const INFERENCE_SECRET = 'codex-test-inference-secret';
 const CAPABILITY_SECRET = 'codex-test-capability-secret';
-const require = createRequire(import.meta.url);
-const packageJson = require.resolve('@openai/codex/package.json');
-const platform = `${process.platform}-${process.arch}`;
-const vendorTriples: Record<string, string> = {
-  'darwin-arm64': 'aarch64-apple-darwin',
-  'darwin-x64': 'x86_64-apple-darwin',
-  'linux-arm64': 'aarch64-unknown-linux-musl',
-  'linux-x64': 'x86_64-unknown-linux-musl',
-  'win32-arm64': 'aarch64-pc-windows-msvc',
-  'win32-x64': 'x86_64-pc-windows-msvc',
-};
-const triple = vendorTriples[platform];
-if (!triple) throw new Error(`Unsupported Codex test platform ${platform}`);
-const vendorPackage = createRequire(packageJson).resolve(
-  `@openai/codex-${process.platform === 'win32' ? 'win32' : process.platform}-${process.arch}/package.json`
-);
 const codexWriteFault = vi.hoisted(() => ({ failConfig: false }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -94,14 +78,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   };
 });
 
-const vendorBinary = join(
-  vendorPackage,
-  '..',
-  'vendor',
-  triple,
-  'bin',
-  process.platform === 'win32' ? 'codex.exe' : 'codex'
-);
+const vendorBinary = codexBinary();
 const testAdapter = createCodexResidentAdapter({ binaryPath: vendorBinary });
 const sessions: WorkerResidentSession[] = [];
 const closers: Array<() => Promise<void>> = [];
@@ -2418,6 +2395,20 @@ describe('Codex App Server adapter', () => {
     });
     return { child, methods };
   }
+
+  it('names an MCP entry that became invalid before the first Turn, without its values', async () => {
+    const roots = await tempRoots();
+    closers.push(async () => rm(roots.base, { recursive: true, force: true }));
+    const session = await testAdapter.openSession(openInput(roots));
+    sessions.push(session);
+    await writeFile(
+      join(roots.state, 'config.toml'),
+      '[mcp_servers.mine]\ncommand = "/bin/true"\nargs = "PRIVATEVALUE"\n'
+    );
+    await expect(session.startTurn(turnInput(roots, ['alpha']))).rejects.toThrow(
+      /^Codex cannot read its configuration, because the MCP entry "mine" is not valid\.$/
+    );
+  }, 30_000);
 
   it('rejects an array-valued effective MCP entry before loading a conversation', async () => {
     const roots = await tempRoots();

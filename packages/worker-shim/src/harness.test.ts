@@ -60,7 +60,7 @@ import type {
   WorkerResidentSession,
   WorkerResidentTurnInput,
 } from './adapter-registry.js';
-import { openCodexResidentSession } from './adapters/codex.js';
+import { createCodexResidentAdapter, openCodexResidentSession } from './adapters/codex.js';
 import { CodexAppServer } from './adapters/codex-app-server.js';
 import { deepseekResidentAdapter } from './adapters/deepseek.js';
 import {
@@ -85,6 +85,7 @@ import {
 import { LIFECYCLE_DEFAULTS, LifecycleDeadline, type WorkerClock } from './lifecycle-deadline.js';
 import { NativeStartupAdmission } from './native-startup.js';
 import { NativeRuntimeCapture } from './runtime-capture.js';
+import { codexBinary } from './test-support/codex-binary.js';
 import { WorkerTranscriptWriter } from './transcript.js';
 import { initializeSessionWorkspace, runResidentTurn } from './turn.js';
 import { TURN_TIMELINE_LABELS, TurnTimeline } from './turn-timeline.js';
@@ -6428,6 +6429,33 @@ describe('Worker Harness resident AgentSessions', () => {
     expect(result.body).not.toHaveProperty('diagnostics');
     await f.send('session.close', f.selector(sessionId));
   });
+
+  it('names the required MCP entry of the person that did not connect, without its address', async () => {
+    const f = harnessFixture({ adapterId: 'codex' });
+    const sessionId = 'launch_00000000-0000-75b0-a387-3019b80ed6d1';
+    const turnId = 'tu_00000000-0000-7e49-8268-e35715b55d0c';
+    const adapter = createCodexResidentAdapter({ binaryPath: codexBinary() });
+    vi.spyOn(f.fake.adapter, 'openSession').mockImplementation((input) => {
+      writeFileSync(
+        join(input.stateRoot, 'config.toml'),
+        '[mcp_servers.healthy]\nenabled = false\ncommand = "PRIVATEVALUE"\n[mcp_servers.mine]\nurl = "http://127.0.0.1:9/PRIVATEVALUE"\nrequired = true\n'
+      );
+      return adapter.openSession(input);
+    });
+    expect(await f.open(sessionId)).toMatchObject({ disposition: 'succeeded' });
+    f.writePackage(sessionId, turnId, { mcpIds: ['openkit-work'] });
+    const receipt = await f.send('turn.start', f.startBody(sessionId, turnId));
+    expect(receipt).toMatchObject({
+      disposition: 'refused',
+      body: { reasonCode: 'dependency_failed' },
+    });
+    const final = f.integration.finalStatuses.at(-1);
+    expect(final?.body.diagnostics?.native).toBe(
+      'Codex did not start the Thread, because a required MCP entry of its configuration did not connect: "mine".'
+    );
+    expect(JSON.stringify([receipt, f.integration.finalStatuses])).not.toContain('PRIVATEVALUE');
+    await f.send('session.close', f.selector(sessionId));
+  }, 60_000);
 
   it('keeps a pending binding non-reusable after a refused first native Turn', async () => {
     const f = harnessFixture();
