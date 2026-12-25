@@ -2,7 +2,12 @@
 import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
+import { sha256Hex } from '@openkit/protocol/digest';
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { workspaceGenerationPath } from '../storage/fs-layout.js';
+import { writeRetrievalTrace } from '../storage/retrieval-traces.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
@@ -89,6 +94,29 @@ const deletePage = async (id: string) =>
     expectedContentDigest: await digestOf(id),
     confirmRemoval: true,
   });
+const maskPage = async (pageId: string) => {
+  const { notebookRevision: baseRevision } = ok(await call('knowledge.notebook.list', {}));
+  const ask = await core.call(
+    'knowledge.notebook.mask',
+    { workspaceId, pageId, baseRevision, reason: 'Sensitive partner detail.' },
+    team.administrator.session
+  );
+  expect(ask.status, ask.raw).toBe(409);
+  const confirmationDigest = ask.body.details.confirmationDigest as string;
+  ok(
+    await core.call(
+      'knowledge.notebook.mask',
+      {
+        workspaceId,
+        pageId,
+        baseRevision,
+        reason: 'Sensitive partner detail.',
+        confirmationDigest,
+      },
+      team.administrator.session
+    )
+  );
+};
 const editPage = (id: string, body: string) =>
   change('update', { changes: [{ path: `${id}.md`, content: written('Violet lantern', body) }] });
 const writeOverview = (...lines: string[]) =>
@@ -218,6 +246,14 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
       await answerFrom(FOUND);
       return {
         change: () => deletePage('lantern'),
+        pages: [{ ...lantern, state: 'withdrawn' }],
+      };
+    },
+    'an administrator masked the Workspace page': async () => {
+      await addPage('lantern', LANTERN);
+      await answerFrom(FOUND);
+      return {
+        change: () => maskPage('lantern'),
         pages: [{ ...lantern, state: 'withdrawn' }],
       };
     },
@@ -452,6 +488,15 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
     ok((await say('And now?', 'I have to look again.')).response);
   });
 
+  it('refuses the answer at once when an administrator masks the page while the Turn still writes', async () => {
+    await addPage('lantern', LANTERN);
+    const { response, seen } = await answerWhile(() => maskPage('lantern'), [{ text: ANSWER }]);
+    expect(response).toMatchObject(REFUSED);
+    expect(seen).toHaveLength(1);
+    expect(await publishedWith(MARKER)).toEqual([]);
+    ok((await say('And now?', 'I have to look again.')).response);
+  });
+
   it('is no reason when the page stands only behind an earlier answer', async () => {
     await addPage('lantern', LANTERN);
     await answerFrom(FOUND);
@@ -610,5 +655,210 @@ describe('A-POL-123: a run is told nothing while the Knowledge behind the answer
     ok((await say('Hello.', ANSWER)).response);
     await writeOverview('The violet lantern is lost.');
     await holds();
+  });
+});
+
+it('tells the model when a Server Knowledge page behind an earlier Turn changed or was masked', async () => {
+  const admin = team.administrator;
+  const adminWorkspaceId = ok(
+    await core.call('workspace.create', { name: `srv-${randomUUID()}` }, admin.session)
+  ).id;
+  const adminThreadId = ok(
+    await core.call(
+      'thread.create',
+      { workspaceId: adminWorkspaceId, name: 'Admin talk', visibility: 'private' },
+      admin.session
+    )
+  ).id;
+  const publishServerPage = async (body: string) => {
+    let unread: string[] | undefined;
+    const steps = [
+      () => ({
+        toolCalls: [
+          {
+            name: 'knowledge_notebook_edit',
+            arguments: {
+              changes: [
+                {
+                  path: 'server-lantern.md',
+                  content: page('Server lantern', body, { kind: 'server' }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      () => ({
+        toolCalls: [{ name: 'knowledge_notebook_update', arguments: { summary: 'Server update' } }],
+      }),
+    ];
+    provider.answer = (request) => {
+      unread ??= taskOf(request)
+        .pages.filter((entry: Any) => entry.path === 'server-lantern.md')
+        .map((entry: Any) => entry.pageId);
+      const nextRead = unread!.shift();
+      if (nextRead !== undefined) return use('knowledge_page_read', { pageId: nextRead });
+      return steps.shift()!() as Any;
+    };
+    const drafted = ok(
+      await core.call(
+        'knowledge.server.maintain',
+        { instruction: 'Update server-lantern' },
+        admin.session
+      )
+    );
+    const shown = ok(
+      await core.call(
+        'knowledge.server.proposal.read',
+        { proposalId: drafted.proposalId },
+        admin.session
+      )
+    );
+    return ok(
+      await core.call(
+        'knowledge.server.proposal.decide',
+        {
+          proposalId: drafted.proposalId,
+          candidateRevision: shown.candidateRevision,
+          decision: 'accepted',
+        },
+        admin.session
+      )
+    ).notebookRevision as string;
+  };
+
+  const rev1 = await publishServerPage(LANTERN);
+  const { selected } = ok(
+    await core.call(
+      'knowledge.retrieval',
+      { workspaceId: adminWorkspaceId, sourceScope: 'server', query: 'violet lantern' },
+      admin.session
+    )
+  );
+  expect(selected).toHaveLength(1);
+  const hit = selected[0]!;
+
+  const askAdmin = async (input: string, reply: string) => {
+    const seen: string[] = [];
+    provider.answer = (request) => {
+      seen.push(request.raw);
+      return { text: reply };
+    };
+    const response = ok(
+      await core.call(
+        'conversation.submit',
+        {
+          workspaceId: adminWorkspaceId,
+          threadId: adminThreadId,
+          targetRef: 'internal-role:assistant',
+          input,
+        },
+        admin.session
+      )
+    );
+    return { response, seen: seen.join('\n') };
+  };
+
+  const first = await askAdmin('Note the server lantern.', ANSWER);
+  // Stop Core briefly to attach the real Server Knowledge retrieval trace to Turn 1, then restart.
+  await core.stop();
+  const traceId = allocateEntityId('krt');
+  const { contentDigest: traceDigest } = await writeRetrievalTrace(team.dataRoot, {
+    traceId,
+    queryContext: {
+      serverId: 'dep_test',
+      workspaceId: adminWorkspaceId,
+      actor: { kind: 'user', id: admin.userId },
+      threadId: adminThreadId,
+      turnId: first.response.turn.id,
+    },
+    sourceScope: hit.reference.scopeId,
+    notebookRevision: rev1,
+    caller: 'assistant',
+    requestDigest: `sha256:${sha256Hex('violet lantern')}`,
+    retrievalParameters: {
+      limit: 5,
+      states: ['active'],
+      pinnedReferences: [],
+      sourceScope: 'server',
+    },
+    createdAt: new Date().toISOString(),
+    selected: [
+      {
+        reference: { scopeId: hit.reference.scopeId, objectId: hit.reference.objectId },
+        revision: rev1,
+        contentDigest: hit.contentDigest,
+        sourceReferences: hit.sourceReferences,
+      },
+    ],
+    excluded: [],
+  });
+  const wsDb = new Database(
+    workspaceGenerationPath(
+      join(team.dataRoot, 'workspaces', adminWorkspaceId),
+      adminWorkspaceId,
+      1
+    )
+  );
+  try {
+    const row = wsDb
+      .prepare('SELECT record_json FROM control_turns WHERE id = ?')
+      .get(first.response.turn.id) as { readonly record_json: string };
+    const record = JSON.parse(row.record_json) as Record<string, unknown>;
+    const existing = Array.isArray(record.knowledgeTraces) ? record.knowledgeTraces : [];
+    const features = Array.isArray(record.requiredFeatures) ? record.requiredFeatures : [];
+    record.knowledgeTraces = [...existing, { id: traceId, contentDigest: traceDigest }];
+    if (!features.includes('openkit.turn-knowledge.v1')) {
+      record.requiredFeatures = [...features, 'openkit.turn-knowledge.v1'];
+    }
+    wsDb
+      .prepare('UPDATE control_turns SET record_json = ? WHERE id = ?')
+      .run(JSON.stringify(record), first.response.turn.id);
+  } finally {
+    wsDb.close();
+  }
+  core = await start();
+
+  // Changing the Server Knowledge page reports `changed` on the next administrator Turn.
+  const rev2 = await publishServerPage('The server lantern was moved.');
+  const afterEdit = await askAdmin('Where is the server lantern now?', 'Checking again.');
+  expect(toldOf(afterEdit.seen)).toMatchObject({
+    answers: [
+      {
+        answerBeginsWith: ANSWER,
+        pages: [{ notebook: 'server', pageId: 'server-lantern', state: 'changed' }],
+      },
+    ],
+    isComplete: true,
+  });
+
+  // Masking the Server Knowledge page reports `withdrawn` on the next administrator Turn.
+  const maskPreview = await core.call(
+    'knowledge.server.mask',
+    { pageId: 'server-lantern', baseRevision: rev2, reason: 'Retired server fact.' },
+    admin.session
+  );
+  expect(maskPreview.status).toBe(409);
+  ok(
+    await core.call(
+      'knowledge.server.mask',
+      {
+        pageId: 'server-lantern',
+        baseRevision: rev2,
+        reason: 'Retired server fact.',
+        confirmationDigest: maskPreview.body.details.confirmationDigest,
+      },
+      admin.session
+    )
+  );
+  const afterMask = await askAdmin('And after masking?', 'Noted.');
+  expect(toldOf(afterMask.seen)).toMatchObject({
+    answers: [
+      {
+        answerBeginsWith: ANSWER,
+        pages: [{ notebook: 'server', pageId: 'server-lantern', state: 'withdrawn' }],
+      },
+    ],
+    isComplete: true,
   });
 });

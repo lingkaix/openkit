@@ -584,3 +584,55 @@ it('a repeated schema request answers as before and does not bring its older sch
   expect(await apply(first, firstReport, requestId)).toEqual(applied);
   expect(await schema()).toBe(second);
 });
+
+it('knowledge.schema.preview: omits masked pages and open Proposals targeting masked pages', async () => {
+  const { workspaceId, call, revision, text, write, schema, preview } = await workspace();
+  const { source } = ok(
+    await call('knowledge.source.register', { kind: 'document', title: 'Notes', content: 'Notes.' })
+  );
+  await write('visible', text('Visible', 'Everyone reads this.'));
+  await write('hidden', text('Hidden', 'Masked secret page.'));
+  const reference = `source:${source.id}@${source.contentDigest}`;
+  const draftBytes = text('Hidden', 'Updated masked secret.', (page) =>
+    cites(reference)(set('x-openkit-review-state', 'accepted')(page))
+  );
+  const hiddenProposalId = ok(
+    await call('knowledge.proposal.draft', {
+      baseRevision: await revision(),
+      knowledgePageId: 'hidden',
+      canonicalPageBytes: draftBytes,
+      contentDigest: contentDigest(draftBytes),
+      sourceReferences: [reference],
+      rationale: 'Touches hidden page',
+      confidence: 0.9,
+    })
+  ).proposal.id;
+
+  const baseRevision = await revision();
+  const askMask = await core.call(
+    'knowledge.notebook.mask',
+    { workspaceId, pageId: 'hidden', baseRevision, reason: 'Sensitive detail.' },
+    team.administrator.session
+  );
+  expect(askMask.status).toBe(409);
+  ok(
+    await core.call(
+      'knowledge.notebook.mask',
+      {
+        workspaceId,
+        pageId: 'hidden',
+        baseRevision,
+        reason: 'Sensitive detail.',
+        confirmationDigest: askMask.body.details.confirmationDigest,
+      },
+      team.administrator.session
+    )
+  );
+
+  const report = await preview(await schema());
+  expect(report.inventoryComplete).toBe(true);
+  expect(report.records.map((entry: { path: string }) => entry.path)).not.toContain('hidden.md');
+  expect(report.records.map((entry: { path: string }) => entry.path)).toContain('visible.md');
+  const proposalIds = family(report, 'proposals').records.map((entry: { id: string }) => entry.id);
+  expect(proposalIds).not.toContain(hiddenProposalId);
+});
