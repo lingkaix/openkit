@@ -1,5 +1,5 @@
 import { isSealedTurnTerminal } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { computeReadiness, isAgentLaunchable } from '../agents/readiness.js';
 import { selectAgent } from '../agents/selector.js';
@@ -10,6 +10,7 @@ import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import {
   authorizeWorkspace,
+  currentWorkspaceAuthority,
   isCurrentDeploymentAdministrator,
   isWorkspaceOperationAuthorized,
   requireAdministratorOperation,
@@ -26,6 +27,7 @@ import { AutomationStore } from '../lib/automation-store.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { readAdmittedServerPolicy } from '../policy/admitted-document.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   selectorForSchedulerAdmission,
@@ -64,9 +66,7 @@ import { admitWorkerSource } from '../runtime/worker-sources.js';
 import { createWorkerTools, type WorkerToolPorts } from '../runtime/worker-tools.js';
 import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
-import { automationStorageOps } from '../storage/automation-storage-ops.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { cancelMonotonicTimer, scheduleMonotonicTimer } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
 import {
@@ -78,7 +78,7 @@ import {
   readWorkerStorageBindingOffMain,
   settleExpiredWorkerStoragePurgesOffMain,
 } from '../storage/worker-storage-binding-storage-ops.js';
-import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
+import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import type { ReadTurnExecutionFacts } from '../turn-operations.js';
 import type { StopWorkersOf } from '../vault/vault-operation-implementations.js';
 import type { ReplaceSecretFile } from '../vault/worker-secret-bindings.js';
@@ -777,22 +777,46 @@ export function createExecutionModule(
       return { kind: 'refused', reason: 'authority_denied' };
     }
     try {
-      const wsTarget = await workspaceTarget(dataRoot, occurrence.workspaceId, {
-        access: 'read',
-        signal: shutdown,
-      });
-      const activeMember = await getCoreStorageClient(dataRoot).read(
-        wsTarget,
-        automationStorageOps.isActiveMember,
+      const outcome = await withWorkerWorkspaceMembership(
+        services.admission,
         {
+          mode: 'workspace',
           workspaceId: occurrence.workspaceId,
-          caller: CORE_CALLER,
-          userId: responsibleUserId,
+          memberUserIds: [responsibleUserId],
+          extraUserIds: [responsibleUserId],
         },
-        { signal: shutdown }
+        () => {
+          const allowed =
+            currentWorkspaceAuthority(
+              services.admission,
+              occurrence.workspaceId,
+              { kind: 'user', id: responsibleUserId },
+              'turn.run',
+              true
+            ) !== null &&
+            currentWorkspaceAuthority(
+              services.admission,
+              occurrence.workspaceId,
+              { kind: 'user', id: responsibleUserId },
+              'runtime.launch',
+              true
+            ) !== null;
+          if (allowed) return { allowed: true as const };
+          const serverPolicy = readAdmittedServerPolicy(services.admission);
+          return {
+            allowed: false as const,
+            policyRevision: serverPolicy?.statements.some((s) => s.state !== 'inactive')
+              ? policyDigest(serverPolicy)
+              : undefined,
+          };
+        }
       );
-      if (!activeMember) {
-        return { kind: 'refused', reason: 'authority_denied' };
+      if (!outcome.allowed) {
+        return {
+          kind: 'refused',
+          reason: 'authority_denied',
+          ...(outcome.policyRevision ? { policyRevision: outcome.policyRevision } : {}),
+        };
       }
     } catch {
       return { kind: 'refused', reason: 'authority_denied' };

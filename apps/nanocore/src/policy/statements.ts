@@ -555,6 +555,46 @@ export function validatePolicyDocument(input: unknown): PolicyDocumentV1 {
       statement.kind === 'permission' &&
       statement.grant.kind === 'ordinary' &&
       statement.authority.kind === 'human' &&
+      statement.effect === 'prohibit' &&
+      statement.lifetime.anchor.owner.kind === 'server'
+    ) {
+      const anchor = statement.lifetime.anchor;
+      const subjectIds = new Set(
+        statement.scope.subjects.flatMap((subject) =>
+          subject.kind === 'human' ? [subject.id] : []
+        )
+      );
+      const validResource = (
+        resource: PolicyDocumentV1['statements'][number]['scope']['resources'][number]
+      ) => {
+        if (resource.kind !== 'container') return false;
+        const { owner, kind, id } = resource.container;
+        if (owner.kind === 'server') return kind === 'server' && id === 'server';
+        if (owner.kind === 'user')
+          return kind === 'user' && id === owner.userId && subjectIds.has(owner.userId);
+        return owner.kind === 'workspace' && kind === 'workspace' && id === owner.workspaceId;
+      };
+      if (
+        statement.author.kind !== 'human' ||
+        statement.author.id !== statement.authority.userId ||
+        anchor.kind !== 'server' ||
+        anchor.id !== 'server' ||
+        statement.lifetime.uses !== undefined ||
+        statement.scope.subjects.some((subject) => subject.kind !== 'human') ||
+        statement.scope.actions.some(
+          (action) => !Object.hasOwn(PRODUCT_OPERATION_ACCESS_RIGHTS, action)
+        ) ||
+        statement.scope.resources.some((resource) => !validResource(resource))
+      )
+        throw new Error(
+          'Human Server prohibitions require named human subjects, closed product operations, canonical container resources, and no finite uses.'
+        );
+      continue;
+    }
+    if (
+      statement.kind === 'permission' &&
+      statement.grant.kind === 'ordinary' &&
+      statement.authority.kind === 'human' &&
       statement.scope.actions.some((action) => isActionConditionRight(action))
     ) {
       const anchor = statement.lifetime.anchor;

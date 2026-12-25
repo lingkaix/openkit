@@ -1535,6 +1535,7 @@ export function createWorkspaceOperations(
         const currentlyAuthorized = isWorkspaceOperationAuthorized(owner, actor, workspaceId, {
           mutating: true,
           policyOperation: 'workspace.leave',
+          ignoreServerRestrictions: true,
         });
         const removedSelf = readLoadedMember(dataRoot, workspaceId, actorId)?.status === 'removed';
         if (!currentlyAuthorized && !removedSelf) {

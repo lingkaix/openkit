@@ -166,6 +166,7 @@ export function createOpenkitWorkTools(
     const artifactId = deriveEntityId('ar', [snapshotId, scope.turnId, requestId]);
     const meaning = sha256CanonicalJson(submission);
     const run = async () => {
+      await authorize('artifact.write');
       const { client, target, request } = await connectWorker(dataRoot, worker, signal);
       const { ops } = workerToolOperations;
       const known = { ...request, requestId, artifactId, meaning };
@@ -204,7 +205,7 @@ export function createOpenkitWorkTools(
         }
         text?.end();
         // Copying a large file takes time, and the person can lose access meanwhile.
-        const { caller } = await authorize();
+        const { caller } = await authorize('artifact.write');
         const { byteLength, contentDigest, path: payloadPath } = file;
         const contentRoot = contentMount(dataRoot, {
           kind: 'workspace',

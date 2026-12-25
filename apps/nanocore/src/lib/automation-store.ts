@@ -410,7 +410,10 @@ export class AutomationStore {
    */
   async recordRefusal(
     r: RecurringOccurrence,
-    options?: { readonly check?: 'pre_enqueue' | 'reservation_closed' }
+    options?: {
+      readonly check?: 'pre_enqueue' | 'reservation_closed' | 'policy_denied';
+      readonly policyRevision?: string | undefined;
+    }
   ): Promise<RecurringOccurrence> {
     return this.withWorkspaceGate(r.workspaceId, 'write', async (target) => {
       const { value } = await getCoreStorageClient(this.coreDb.dataRoot).write(
@@ -421,6 +424,9 @@ export class AutomationStore {
           caller: CORE_CALLER,
           queueEntryId: r.queueEntryId,
           ...(options?.check !== undefined ? { check: options.check } : {}),
+          ...(options?.policyRevision !== undefined
+            ? { policyRevision: options.policyRevision }
+            : {}),
         }
       );
       return value;

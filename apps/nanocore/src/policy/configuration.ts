@@ -13,6 +13,7 @@ import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
+import { listUsableDeploymentAdminsOffMain } from '../auth/identity-storage.js';
 import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
 import {
   evaluateOwnedUserOperation,
@@ -36,6 +37,10 @@ import { OPENKIT_GENERATIVE_TOOLS } from '../runtime/openkit-generative-supply.j
 import { OPENKIT_WORK_TOOLS } from '../runtime/openkit-work-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
+  isServerUserProhibitionStatement,
+  POLICY_ADMIN_LOCKOUT_REFUSAL,
+} from './default-policy.js';
+import {
   listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,
   recordProductPermissionDecision,
@@ -49,7 +54,7 @@ import {
   preparePolicyDocument,
   validatePolicyDocument,
 } from './statements.js';
-import { policyScopeContains } from './workspace-access.js';
+import { evaluatePolicyKernel, policyScopeContains } from './workspace-access.js';
 
 /** Pre-loaded off-Main Workspace shadow evidence required to activate a shadow agent binding. */
 export interface PolicyShadowEvidence {
@@ -517,6 +522,81 @@ export async function preparePolicyConfiguration(input: {
         'Agent activation requires exact prior shadow evidence.',
         409
       );
+  }
+
+  // Standard e (A-POL-39, A-POL-75): restrictions bind administrators too, but a Policy change
+  // must leave at least one currently usable administrator able to change Policy.
+  const hasServerProhibition = prepared.document.statements.some(isServerUserProhibitionStatement);
+  if (hasServerProhibition) {
+    const nowMs = Date.now();
+    const usableAdmins = await listUsableDeploymentAdminsOffMain(input.coreDb.dataRoot);
+    const serverPolicy = { document: prepared.document, now: nowMs };
+    const canChangePolicy = (admin: {
+      readonly userId: string;
+      readonly personalWorkspaceId: string | null;
+    }) => {
+      const facts = {
+        userId: admin.userId,
+        activeUser: true,
+        administrator: true,
+        credential: {
+          kind: 'session' as const,
+          current: true,
+          workspaceBound: true,
+          readOnly: false,
+        },
+      };
+      const personalWorkspace = {
+        kind: 'workspace' as const,
+        workspaceId: admin.personalWorkspaceId ?? 'personal-admin-workspace',
+        active: true,
+        membership: 'owner' as const,
+      };
+      return (
+        evaluatePolicyKernel({
+          facts,
+          target: { kind: 'server' },
+          operation: 'workspace.configure',
+          mutating: true,
+          serverPolicy,
+        }).effect === 'allow' &&
+        evaluatePolicyKernel({
+          facts,
+          target: { kind: 'server' },
+          operation: 'turn.run',
+          mutating: false,
+          serverPolicy,
+        }).effect === 'allow' &&
+        evaluatePolicyKernel({
+          facts,
+          target: personalWorkspace,
+          operation: 'turn.run',
+          mutating: true,
+          serverPolicy,
+        }).effect === 'allow' &&
+        evaluatePolicyKernel({
+          facts,
+          target: personalWorkspace,
+          operation: 'workspace.read',
+          mutating: false,
+          serverPolicy,
+        }).effect === 'allow' &&
+        evaluatePolicyKernel({
+          facts,
+          target: personalWorkspace,
+          operation: 'thread.read',
+          mutating: false,
+          serverPolicy,
+        }).effect === 'allow'
+      );
+    };
+    if (!usableAdmins.some(canChangePolicy)) {
+      throw new RuntimeConfigFileServiceError(
+        'configuration_request_rejected',
+        POLICY_ADMIN_LOCKOUT_REFUSAL,
+        409
+      );
+    }
   }
 
   const proposal = PolicyWriteProposalV1Schema.parse({

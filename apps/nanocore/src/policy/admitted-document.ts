@@ -16,6 +16,20 @@ export interface PolicyAdmissionSnapshot {
 }
 
 const policyAdmissionStorage = new AsyncLocalStorage<PolicyAdmissionSnapshot>();
+const runtimeServerPolicyReaders = new Map<string, () => unknown>();
+
+/** Registers the active in-memory Server Policy reader for `dataRoot`. */
+export function registerRuntimeServerPolicyReader(
+  dataRoot: string,
+  readPolicy: () => unknown
+): void {
+  runtimeServerPolicyReaders.set(dataRoot, readPolicy);
+}
+
+/** Whether a decision failed because admitted Policy revisions were not loaded, not because Policy denied it. */
+export function isPolicyAdmissionUnavailable(error: unknown): boolean {
+  return error instanceof OperationError && error.code === 'policy_admission_unavailable';
+}
 
 /** Returns the active off-Main Policy admission snapshot when bound for `dataRoot`. */
 export function resolveAdmittedPolicySnapshot(
@@ -100,6 +114,15 @@ export function readAdmittedPolicyDocument(
     return document;
   }
   throw new Error('Loaded Policy revision has no admitted native Policy change.');
+}
+
+/** Reads and verifies the current runtime Server Policy for `owner.dataRoot`, or null when no runtime config is registered. */
+export function readAdmittedServerPolicy(owner: AuthorityDataRoot): PolicyDocumentV1 | null {
+  const readPolicy = runtimeServerPolicyReaders.get(owner.dataRoot);
+  if (!readPolicy) return null;
+  const raw = readPolicy();
+  if (!raw) return null;
+  return readAdmittedPolicyDocument(owner, raw);
 }
 
 /** Async off-Main version of `readAdmittedPolicyDocument` for serving paths without a bound snapshot. */

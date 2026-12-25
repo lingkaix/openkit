@@ -23,7 +23,10 @@ import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
+import {
+  readAdmittedPolicyDocumentOffMain,
+  withAdmittedPolicySnapshot,
+} from '../policy/admitted-document.js';
 import { recordPolicyWriteDecision } from '../policy/configuration.js';
 import {
   findConfigApplyReplayOffMain,
@@ -502,7 +505,7 @@ async function applyCandidate(
           ...(policyWriteOutcome ? { policyWriteOutcome } : {}),
         });
 
-        await requireHome(threadId, turnId);
+        await withAdmittedPolicySnapshot(dataRoot, () => requireHome(threadId, turnId));
         return result;
       }
     );

@@ -147,11 +147,12 @@ interface RecordEventPayload extends WorkspaceScopedPayload {
   readonly timestamp: string;
 }
 
-type RefusalCheckMode = 'pre_enqueue' | 'reservation_closed';
+type RefusalCheckMode = 'pre_enqueue' | 'reservation_closed' | 'policy_denied';
 
 interface RecordRefusalPayload extends WorkspaceScopedPayload {
   readonly queueEntryId: string;
   readonly check?: RefusalCheckMode | undefined;
+  readonly policyRevision?: string | undefined;
 }
 
 interface IsActiveMemberPayload extends WorkspaceScopedPayload {
@@ -218,8 +219,18 @@ const EVENT_ENVELOPE_KEYS = new Set([
   'prompt',
   'timestamp',
 ]);
-const REFUSAL_ENVELOPE_KEYS = new Set(['workspaceId', 'caller', 'queueEntryId', 'check']);
-const VALID_REFUSAL_CHECKS = new Set<RefusalCheckMode>(['pre_enqueue', 'reservation_closed']);
+const REFUSAL_ENVELOPE_KEYS = new Set([
+  'workspaceId',
+  'caller',
+  'queueEntryId',
+  'check',
+  'policyRevision',
+]);
+const VALID_REFUSAL_CHECKS = new Set<RefusalCheckMode>([
+  'pre_enqueue',
+  'reservation_closed',
+  'policy_denied',
+]);
 const FORBIDDEN_AUTH_METADATA_KEYS = new Set([
   'userId',
   'actor',
@@ -687,6 +698,20 @@ function recordOccurrenceRefusalInTx(
     payload.check !== 'reservation_closed'
   ) {
     reason = derivePreEnqueueRefusalReasonInTx(tx, coreTx, payload.workspaceId, loaded.occurrence);
+    if (!reason && payload.check === 'policy_denied' && payload.policyRevision) {
+      const admitted = coreTx.get<{ readonly ok: number }>(
+        `SELECT 1 AS ok
+         FROM permission_decisions
+         WHERE owner_scope = 'server'
+           AND action = 'workspace.configure'
+           AND result = 'allow'
+           AND json_extract(context_summary_json, '$.operation') = 'policy.write'
+           AND json_extract(resource_summary_json, '$.policyRevision') = ?
+         LIMIT 1`,
+        payload.policyRevision
+      );
+      if (admitted) reason = 'authority_denied';
+    }
   }
   if (!reason) {
     throw new StorageOperationRefusalError('automation_conflict', {
@@ -1875,11 +1900,16 @@ export const automationStorageOperations = defineOwnerStorageOperations('Executi
         }
         check = checkStr;
       }
+      const policyRevision =
+        raw.policyRevision !== undefined
+          ? assertNonEmptyString(raw.policyRevision, 'policyRevision')
+          : undefined;
       return {
         workspaceId,
         caller,
         queueEntryId: assertNonEmptyString(raw.queueEntryId, 'queueEntryId'),
         ...(check !== undefined ? { check } : {}),
+        ...(policyRevision !== undefined ? { policyRevision } : {}),
       };
     },
     bindSubject: (p: RecordRefusalPayload) => `workspace:${p.workspaceId}`,

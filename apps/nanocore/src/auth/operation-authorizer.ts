@@ -15,8 +15,13 @@ import { HTTPException } from 'hono/http-exception';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
+  isPolicyAdmissionUnavailable,
+  readAdmittedServerPolicy,
+} from '../policy/admitted-document.js';
+import {
   credentialLimits,
   credentialPresets,
+  isServerUserProhibitionStatement,
   type PublicOperationAccess,
 } from '../policy/default-policy.js';
 import { evaluatePolicyKernel, type ProductPolicyInput } from '../policy/workspace-access.js';
@@ -129,6 +134,17 @@ function authoritySnapshotUnavailable(): OperationError {
 /** Whether a decision failed because its facts were not loaded, and not because they deny it. */
 export function isAuthoritySnapshotUnavailable(error: unknown): boolean {
   return error instanceof OperationError && error.code === 'authority_snapshot_unavailable';
+}
+
+function currentServerPolicy(
+  owner: AuthorityDataRoot,
+  now: Date,
+  ignoreServerRestrictions = false
+): ProductPolicyInput['serverPolicy'] | undefined {
+  if (ignoreServerRestrictions) return undefined;
+  const document = readAdmittedServerPolicy(owner);
+  if (!document || !document.statements.some(isServerUserProhibitionStatement)) return undefined;
+  return { document, now: now.getTime() };
 }
 
 function requireAuthoritySnapshot(owner: AuthorityDataRoot): WorkspaceAuthorityCoreSnapshot {
@@ -342,7 +358,7 @@ export function isWorkspaceOperationAuthorized(
   owner: AuthorityDataRoot,
   actor: Actor,
   workspaceId: string,
-  access: PublicOperationAccess
+  access: PublicOperationAccess & { readonly ignoreServerRestrictions?: boolean }
 ): boolean {
   return authorizeWorkspace(owner, actor, workspaceId, access) !== null;
 }
@@ -504,6 +520,7 @@ export function currentWorkspaceAuthority(
           now
         )
       : null;
+    const serverPolicy = currentServerPolicy(owner, now);
     const decision = evaluateWithClientAuthority(
       {
         facts: {
@@ -522,7 +539,10 @@ export function currentWorkspaceAuthority(
         ...(options?.policy ? { policy: options.policy } : {}),
       },
       clientAuthority,
-      options?.delegatedRefresh ? { delegatedRefresh: options.delegatedRefresh } : undefined
+      {
+        ...(options?.delegatedRefresh ? { delegatedRefresh: options.delegatedRefresh } : {}),
+        ...(serverPolicy ? { serverPolicy } : {}),
+      }
     );
     if (
       !activeUser ||
@@ -570,7 +590,11 @@ export function currentWorkspaceAuthority(
     }
     return decision.effect === 'allow' ? relation : null;
   } catch (error) {
-    if (options?.dependencyFailure === 'throw' || isAuthoritySnapshotUnavailable(error))
+    if (
+      options?.dependencyFailure === 'throw' ||
+      isAuthoritySnapshotUnavailable(error) ||
+      isPolicyAdmissionUnavailable(error)
+    )
       throw error;
     return null;
   }
@@ -613,13 +637,13 @@ export function evaluateProductAuthorization(
   const clientAuthority = reader
     ? readClientAuthorityInputs(reader, actor, target, operation, mutating, now)
     : null;
+  const serverPolicy = owner ? currentServerPolicy(owner, now) : undefined;
   let decision: PolicyDecision;
   try {
-    decision = evaluateWithClientAuthority(
-      input,
-      clientAuthority,
-      context ? { context } : undefined
-    );
+    decision = evaluateWithClientAuthority(input, clientAuthority, {
+      ...(context ? { context } : {}),
+      ...(serverPolicy ? { serverPolicy } : {}),
+    });
   } catch (error) {
     if (target.kind !== 'server') throw error;
     throw new HTTPException(403, { res: workspaceAccessDenied(), cause: error });
@@ -667,7 +691,8 @@ export function isCanonicalUserOperationAuthorized(
   owner: AuthorityDataRoot,
   actor: Actor,
   operation: string = 'api.call',
-  mutating = false
+  mutating = false,
+  ignoreServerRestrictions = false
 ): boolean {
   const reader = snapshotAuthorityReader(owner);
   const now = new Date();
@@ -680,8 +705,12 @@ export function isCanonicalUserOperationAuthorized(
     mutating,
     now
   );
+  const serverPolicy = currentServerPolicy(owner, now, ignoreServerRestrictions);
   try {
-    return evaluateWithClientAuthority(input, client).effect === 'allow';
+    return (
+      evaluateWithClientAuthority(input, client, serverPolicy ? { serverPolicy } : undefined)
+        .effect === 'allow'
+    );
   } catch {
     return false;
   }
@@ -693,6 +722,7 @@ export function authorizeWorkspace(
   actor: Actor,
   workspaceId: string,
   access: PublicOperationAccess & {
+    readonly ignoreServerRestrictions?: boolean;
     readonly diagnoseOwnedScope?: {
       readonly ownerUserId: string;
       readonly assertAdmitted: () => void;
@@ -718,8 +748,12 @@ export function authorizeWorkspace(
     access.mutating,
     now
   );
+  const serverPolicy = currentServerPolicy(owner, now, access.ignoreServerRestrictions);
   try {
-    if (evaluateWithClientAuthority(input, client).effect === 'allow')
+    if (
+      evaluateWithClientAuthority(input, client, serverPolicy ? { serverPolicy } : undefined)
+        .effect === 'allow'
+    )
       return {
         workspaceId,
         isOwner: input.target.kind === 'workspace' && input.target.membership === 'owner',

@@ -6,6 +6,8 @@ import {
   type ReasoningEffort,
 } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
+import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
   AutomationMutationError,
   AutomationRecordNotFoundError,
@@ -14,8 +16,6 @@ import {
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import type { CoreSchedulerQueueEntry, SchedulerExecutionLineage } from '../scheduler-records.js';
-import { automationStorageOps } from '../storage/automation-storage-ops.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   decideOccurrenceAdmission,
   type OccurrenceAdmissionDecision,
@@ -30,7 +30,6 @@ import {
   findSchedulerAdmissionForTurnOffMain,
 } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
 import type { TurnMetadata } from './history-records.js';
 import type { TurnExecution } from './turn-execution.js';
 import { getThread, getTurnMetadata, workspaceHistory } from './work-history.js';
@@ -56,6 +55,7 @@ export type AutomationSelectionOutcome =
   | {
       readonly kind: 'refused';
       readonly reason: 'selection_unavailable' | 'authority_denied';
+      readonly policyRevision?: string | undefined;
     };
 
 /** Dependencies for off-Main Automation admission, scanning, and external-poll deduplication. */
@@ -223,12 +223,32 @@ async function isResponsibleMemberActiveOffMain(
   userId: string
 ): Promise<boolean | null> {
   try {
-    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-    return await getCoreStorageClient(dataRoot).read(target, automationStorageOps.isActiveMember, {
-      workspaceId,
-      caller: CORE_CALLER,
-      userId,
-    });
+    const owner = { dataRoot };
+    const authorized = await withWorkerWorkspaceMembership(
+      owner,
+      {
+        mode: 'workspace',
+        workspaceId,
+        memberUserIds: [userId],
+        extraUserIds: [userId],
+      },
+      () =>
+        currentWorkspaceAuthority(
+          owner,
+          workspaceId,
+          { kind: 'user', id: userId },
+          'turn.run',
+          true
+        ) !== null &&
+        currentWorkspaceAuthority(
+          owner,
+          workspaceId,
+          { kind: 'user', id: userId },
+          'runtime.launch',
+          true
+        ) !== null
+    );
+    return authorized;
   } catch {
     return null;
   }
@@ -352,7 +372,12 @@ async function publishOccurrenceSerialized(
   if (selection.kind === 'refused') {
     if (decision.state === 'eligible') {
       try {
-        const settled = await schedules.recordRefusal(occurrence, { check: 'pre_enqueue' });
+        const settled = await schedules.recordRefusal(
+          occurrence,
+          selection.reason === 'authority_denied' && selection.policyRevision
+            ? { check: 'policy_denied', policyRevision: selection.policyRevision }
+            : { check: 'pre_enqueue' }
+        );
         return { status: 'refused', occurrence: settled };
       } catch (error) {
         if (error instanceof AutomationMutationError) {

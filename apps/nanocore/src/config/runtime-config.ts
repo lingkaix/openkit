@@ -52,6 +52,7 @@ import {
 } from '../llm/logical-models.js';
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { LISTENER_TLS_PLAN_PATH, type NativeTlsReloadCheck } from '../native-listener-tls.js';
+import { registerRuntimeServerPolicyReader } from '../policy/admitted-document.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { type ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
@@ -652,6 +653,12 @@ export function createRuntimeConfigManager(
       subscriptionAccounts: options.subscriptionAccounts,
       providerCredentialConfigured: options.providerCredentialConfigured,
     });
+  if (options.dataRoot) {
+    registerRuntimeServerPolicyReader(
+      options.dataRoot,
+      () => current.openKitConfig.policy?.mediation
+    );
+  }
   let lastReload: RuntimeConfigReloadSummary | null = null;
   let lastFailedReload: RuntimeConfigReloadSummary | null = null;
   let pendingRestart: RuntimeConfigChange[] = [];

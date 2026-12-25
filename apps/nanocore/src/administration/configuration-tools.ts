@@ -21,6 +21,7 @@ import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
 import type { AgentTool, AgentToolResult } from '../internal-agents/internal-agent-loop.js';
 import { OperationError } from '../operation-error.js';
+import { POLICY_ADMIN_LOCKOUT_REFUSAL } from '../policy/default-policy.js';
 import { formatToolInputError } from '../tool-input.js';
 
 /** Exact public Policy refusal that the Administration surface may publish without disclosing private Tool output. */
@@ -245,10 +246,11 @@ async function catalogResult(operation: () => unknown): Promise<AgentToolResult>
   try {
     return configurationResult(await operation());
   } catch (error) {
-    // These two name only what the person proposed.
+    // These name only what the person proposed.
     const publicRefusal =
       error instanceof Error &&
       (error.message === POLICY_SELF_WIDENING_REFUSAL ||
+        error.message === POLICY_ADMIN_LOCKOUT_REFUSAL ||
         (error instanceof RuntimeConfigFileServiceError &&
           error.code === 'policy_switch_not_offered'))
         ? error.message

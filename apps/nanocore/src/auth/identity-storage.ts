@@ -949,6 +949,45 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       ),
   },
 
+  usableDeploymentAdminsRead: {
+    kind: 'read',
+    op: 'identity.usable-deployment-admins',
+    families: ['core'],
+    validateInput: (payload: unknown): { readonly now?: string | undefined } =>
+      z.object({ now: z.string().optional() }).strict().parse(payload),
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true as const, grant: undefined }),
+    validateOutput: (value: unknown) =>
+      z
+        .array(
+          z.object({
+            userId: UserIdSchema,
+            personalWorkspaceId: z.string().nullable(),
+          })
+        )
+        .parse(value),
+    handler: (
+      ctx: StorageReadContext,
+      payload: { readonly now?: string | undefined }
+    ): { readonly userId: string; readonly personalWorkspaceId: string | null }[] => {
+      const now = payload.now ? new Date(payload.now) : new Date();
+      const rows = ctx.tx.all<{
+        id: string;
+        kind: string;
+        personalWorkspaceId: string | null;
+      }>(
+        "SELECT id, kind, personal_workspace_id AS personalWorkspaceId FROM users WHERE status = 'active' AND kind IN ('local', 'human') ORDER BY id ASC"
+      );
+      return rows
+        .filter(
+          (row) =>
+            row.kind === 'local' ||
+            resolveSessionDeploymentAdminTokenIdInTx(ctx.tx, row.id, now) !== null
+        )
+        .map((row) => ({ userId: row.id, personalWorkspaceId: row.personalWorkspaceId }));
+    },
+  },
+
   tokenOwnedAdminListRead: {
     kind: 'read',
     op: 'identity.token.owned-admin-list',
@@ -1608,6 +1647,17 @@ export async function readBootstrapAuthorityOffMain(
     coreStorageTarget(dataRoot),
     identityStorageOps.bootstrapAuthorityRead,
     { actor: presentControlFacts(actor) }
+  );
+}
+
+export async function listUsableDeploymentAdminsOffMain(
+  dataRoot: string,
+  now?: Date
+): Promise<readonly { readonly userId: string; readonly personalWorkspaceId: string | null }[]> {
+  return getCoreStorageClient(dataRoot).read(
+    coreStorageTarget(dataRoot),
+    identityStorageOps.usableDeploymentAdminsRead,
+    now ? { now: now.toISOString() } : {}
   );
 }
 

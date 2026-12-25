@@ -35,6 +35,7 @@ import type { AgentMessage } from '../internal-agents/internal-agent-loop.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
+import { POLICY_ADMIN_LOCKOUT_REFUSAL } from '../policy/default-policy.js';
 import { ADMINISTRATION_AGENT_ID } from '../runtime/conversation-identity.js';
 import type { ConversationMessage } from '../runtime/conversation-turns.js';
 import { getThread, type WorkspaceHistoryScope } from '../runtime/work-history.js';
@@ -301,17 +302,17 @@ function response(turn: Turn, workspaceId: string): SubmitAdministrationConversa
   });
 }
 
-/** The text of the answer. A refusal to widen one's own authority is always part of it. */
+/** The text of the answer. A mandatory Policy refusal is always part of it. */
 function answerText(messages: readonly AgentMessage[]): string {
   const text = lastAnswerText(messages);
-  const refusedWidening = messages.some(
-    (message) =>
-      message.role === 'tool' &&
-      message.isError &&
-      message.content.some(
-        (part) => part.type === 'text' && part.text.includes(POLICY_SELF_WIDENING_REFUSAL)
-      )
-  );
-  if (!refusedWidening || text.includes(POLICY_SELF_WIDENING_REFUSAL)) return text;
-  return [POLICY_SELF_WIDENING_REFUSAL, text].filter(Boolean).join('\n\n');
+  for (const mandatory of [POLICY_SELF_WIDENING_REFUSAL, POLICY_ADMIN_LOCKOUT_REFUSAL]) {
+    const refused = messages.some(
+      (message) =>
+        message.role === 'tool' &&
+        message.isError &&
+        message.content.some((part) => part.type === 'text' && part.text.includes(mandatory))
+    );
+    if (refused && !text.includes(mandatory)) return [mandatory, text].filter(Boolean).join('\n\n');
+  }
+  return text;
 }

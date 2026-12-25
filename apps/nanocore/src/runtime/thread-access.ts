@@ -69,7 +69,29 @@ export function policyAuthorFacts(
       statement.author.kind === 'human' ? [statement.author.id] : []
     )
   );
-  return authors.length ? { extraUserIds: authors, includeAdminTokensForUserIds: authors } : {};
+  const referencedUsers = [
+    ...new Set([
+      ...authors,
+      ...documents.flatMap((document) =>
+        (document?.statements ?? []).flatMap((statement) => [
+          ...statement.scope.subjects.flatMap((subject) =>
+            subject.kind === 'human' ? [subject.id] : []
+          ),
+          ...statement.scope.resources.flatMap((resource) =>
+            resource.kind === 'container' && resource.container.owner.kind === 'user'
+              ? [resource.container.owner.userId]
+              : []
+          ),
+        ])
+      ),
+    ]),
+  ];
+  return referencedUsers.length
+    ? {
+        extraUserIds: referencedUsers,
+        ...(authors.length ? { includeAdminTokensForUserIds: authors } : {}),
+      }
+    : {};
 }
 
 /**

@@ -43,6 +43,7 @@ import {
 } from './operation-error.js';
 import { actionConditions } from './policy/action-conditions.js';
 import { admittedPolicyWrites } from './policy/admitted-document.js';
+import { SELF_PROTECTIVE_OPERATIONS } from './policy/default-policy.js';
 import { PolicyInterception } from './policy/interception.js';
 import { isActionConditionRight } from './policy/statements.js';
 import { readGateLineage } from './runtime/gate.js';
@@ -760,12 +761,14 @@ async function admitScope(
     case 'user': {
       if (entry.kind !== 'public') throw denied();
       const { actor } = entry;
+      const selfProtective = call.id !== null && SELF_PROTECTIVE_OPERATIONS.has(call.id);
       const isCurrentUserAuthorized = () =>
         isCanonicalUserOperationAuthorized(
           owner,
           actor,
           definition.policyOperation,
-          memory === 'create'
+          memory === 'create',
+          selfProtective
         );
       if (!isCurrentUserAuthorized()) throw denied();
       return {
@@ -949,6 +952,8 @@ async function permitWorkspace(
   workspaceId: string
 ): Promise<WorkspacePermission | null> {
   const registered = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId];
+  const id = operationIdOf(definition);
+  const ignoreServerRestrictions = id !== null && SELF_PROTECTIVE_OPERATIONS.has(id);
   const permits = async (
     policyOperation: OperationDefinition['policyOperation']
   ): Promise<{ readonly worker: WorkerPermission } | null> => {
@@ -959,6 +964,7 @@ async function permitWorkspace(
     return authorizeWorkspace(owner, entry.actor, workspaceId, {
       ...definition,
       policyOperation,
+      ...(ignoreServerRestrictions ? { ignoreServerRestrictions: true } : {}),
       ...(entry.kind === 'public' && registered?.generation != null
         ? {
             diagnoseOwnedScope: {
@@ -1215,7 +1221,8 @@ export async function callableOperations(
             owner,
             caller.entry.actor,
             policyOperation,
-            caller.memory === 'create'
+            caller.memory === 'create',
+            SELF_PROTECTIVE_OPERATIONS.has(id)
           );
         case 'server':
           return await once(JSON.stringify([policyOperation, mutating, target]), async () => {
@@ -1228,8 +1235,9 @@ export async function callableOperations(
           });
         default: {
           const within = needsActiveWorkspace(id, definition) ? active : visible;
+          const selfProtective = SELF_PROTECTIVE_OPERATIONS.has(id);
           return await once(
-            JSON.stringify([policyOperation, mutating, within === active]),
+            JSON.stringify([policyOperation, mutating, within === active, selfProtective]),
             async () => {
               for (const workspaceId of within)
                 if (await permitWorkspace(owner, definition, entry, workspaceId)) return true;

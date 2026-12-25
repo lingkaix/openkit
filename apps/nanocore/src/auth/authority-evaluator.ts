@@ -344,11 +344,12 @@ export function readClientAuthorityInputs(
 export function evaluateWithClientAuthority(
   input: ProductPolicyInput,
   clientAuthority: ReturnType<typeof readClientAuthorityInputs>,
-  options?: Pick<ProductPolicyInput, 'context' | 'delegatedRefresh'>
+  options?: Pick<ProductPolicyInput, 'context' | 'delegatedRefresh' | 'serverPolicy'>
 ): PolicyDecision {
   const extra = {
     ...(options?.context ? { context: options.context } : {}),
     ...(options?.delegatedRefresh ? { delegatedRefresh: options.delegatedRefresh } : {}),
+    ...(options?.serverPolicy ? { serverPolicy: options.serverPolicy } : {}),
   };
   const userKernel = evaluatePolicyKernel({ ...input, ...extra });
   if (!clientAuthority) return userKernel;

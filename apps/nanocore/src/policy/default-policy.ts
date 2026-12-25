@@ -1,5 +1,5 @@
 import { PRODUCT_OPERATION_ACCESS_RIGHTS, type ProductOperation } from '@openkit/config-schema';
-import type { AuditEvent } from '@openkit/protocol';
+import type { AuditEvent, PolicyDocumentV1 } from '@openkit/protocol';
 import type {
   ApiOperationId,
   OperationPolicy,
@@ -59,6 +59,45 @@ export const SERVER_FAMILY_OPERATIONS = {
   NonNullable<Extract<OperationTarget, { kind: 'server' }>['family']>,
   readonly ProductOperation[]
 >;
+
+/**
+ * Operations that protect the person and cannot be removed by a Server Policy restriction.
+ * Baseline authentication, membership, credential, and entry ceilings still apply.
+ */
+export const SELF_PROTECTIVE_OPERATIONS: ReadonlySet<ApiOperationId> = new Set([
+  'caller.read',
+  'credential.list',
+  'credential.revoke',
+  'workspace.leave',
+  'turn.interrupt',
+]);
+
+/** Public refusal returned when a proposed Policy change would leave no usable administrator able to change Policy. */
+export const POLICY_ADMIN_LOCKOUT_REFUSAL =
+  'This Policy change would leave no usable administrator able to change Policy. Revise the statement so at least one active administrator keeps Policy change access.';
+
+/** Whether one Policy statement is an active Server-anchored human prohibition over canonical Server/User/Workspace containers. */
+export function isServerUserProhibitionStatement(
+  statement: PolicyDocumentV1['statements'][number]
+): boolean {
+  return (
+    statement.state === 'active' &&
+    statement.kind === 'permission' &&
+    statement.effect === 'prohibit' &&
+    statement.grant.kind === 'ordinary' &&
+    statement.authority.kind === 'human' &&
+    statement.lifetime.anchor.owner.kind === 'server' &&
+    statement.lifetime.anchor.kind === 'server' &&
+    statement.lifetime.anchor.id === 'server' &&
+    statement.scope.resources.some(
+      (resource) =>
+        resource.kind === 'container' &&
+        (resource.container.kind === 'server' ||
+          resource.container.kind === 'user' ||
+          resource.container.kind === 'workspace')
+    )
+  );
+}
 
 /** Shipped baseline operations for a User-scoped bearer Token, including personal memory clients. */
 export function userTokenBaselineOperations(

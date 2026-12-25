@@ -1,0 +1,593 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  type Core,
+  copyRoot,
+  disposeCores,
+  ok,
+  openSession,
+  startCore,
+  WEB_ORIGIN,
+} from '../test-support/core-process.js';
+import {
+  type ModelProvider,
+  proposePolicy,
+  startModelProvider,
+} from '../test-support/model-provider-stub.js';
+import {
+  closeAgents,
+  connectAgent,
+  issueToken,
+  type OutsideAgent,
+} from '../test-support/outside-agent.js';
+import {
+  accepted,
+  openWorkers,
+  scheduleWork,
+  seedWorkers,
+  startTask,
+  type WorkerSeed,
+  type WorkerTurn,
+  workerTurn,
+} from '../test-support/outside-host.js';
+
+const REPORT = '# Report from Worker\n';
+
+let provider: ModelProvider;
+let seed: WorkerSeed;
+
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+});
+
+afterAll(async () => {
+  await closeAgents();
+  await disposeCores();
+  await provider?.close();
+});
+
+async function openDeployment(): Promise<Core> {
+  return startCore({ dataRoot: await copyRoot(seed.team.dataRoot), mode: 'server' });
+}
+
+async function crashAndRestart(core: Core): Promise<Core> {
+  await core.kill();
+  return startCore({ dataRoot: core.dataRoot, mode: 'server' });
+}
+
+/** Tells whether openkit_search and openkit_describe agree on one operation (A-POL-39). */
+async function shows(agent: OutsideAgent, operation: string): Promise<boolean> {
+  const { answer: found } = await agent.use('openkit_search', { query: operation });
+  const isFound = (found.items ?? []).some(({ id }: { id: string }) => id === operation);
+  const described = await agent.use('openkit_describe', { operation });
+  expect(described.refused, described.texts[0]).toBe(!isFound);
+  if (!isFound) {
+    const unknown = await agent.use('openkit_describe', { operation: 'no.such-operation' });
+    expect(described.texts).toEqual(unknown.texts);
+  }
+  return isFound;
+}
+
+function serverUserProhibition(
+  id: string,
+  authorUserId: string,
+  targetUserId: string,
+  actions: readonly string[],
+  container: {
+    readonly owner:
+      | { readonly kind: 'server' }
+      | { readonly kind: 'user'; readonly userId: string }
+      | { readonly kind: 'workspace'; readonly workspaceId: string };
+    readonly kind: string;
+    readonly id: string;
+  } = { owner: { kind: 'server' }, kind: 'server', id: 'server' }
+) {
+  return {
+    id,
+    kind: 'permission',
+    state: 'active',
+    effect: 'prohibit',
+    grant: { kind: 'ordinary' },
+    author: { kind: 'human', id: authorUserId },
+    authority: { kind: 'human', userId: authorUserId },
+    authoredAt: '2026-12-25T00:00:00.000Z',
+    scope: {
+      subjects: [{ kind: 'human', id: targetUserId }],
+      actions: [...actions],
+      resources: [{ kind: 'container', container }],
+    },
+    lifetime: {
+      anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+    },
+  };
+}
+
+const submitReport = (turn: WorkerTurn, requestId: string) =>
+  turn.tool('openkit-work', 'work_artifact_submit', {
+    requestId,
+    path: `/openkit/sessions/${turn.lineage.launchId}/outputs/report.md`,
+    kind: 'report',
+    title: 'Report',
+    mediaType: 'text/markdown',
+  });
+
+const timesAsked = (question: string) =>
+  provider.requests.filter((request) => JSON.stringify(request).includes(question)).length;
+
+describe('Server Policy restricts named Users across credentials and contexts', () => {
+  it('removes Workspace creation and writes from one named User across every credential, entry and restart, and keeps everybody else', async () => {
+    // A-POL-36, A-POL-37, A-POL-38, A-POL-39
+    let core = await openDeployment();
+    const { workspaceId, administrator, owner, member } = seed.team;
+    const userToken = await issueToken(core, administrator, member, { scope: 'user' });
+    const workspaceToken = await issueToken(core, administrator, member, {
+      scope: 'workspace',
+      workspaceIds: [workspaceId],
+    });
+    const userBearer = { authorization: `Bearer ${userToken.token}` };
+    const workspaceBearer = { authorization: `Bearer ${workspaceToken.token}` };
+    const agent = await connectAgent(core, userToken.token);
+
+    // Shipped baseline (A-POL-37): active member creates Workspaces and writes in its Workspace.
+    ok(await core.call('workspace.create', { name: 'Before Session' }, member.session));
+    ok(await core.call('workspace.create', { name: 'Before Token' }, userBearer));
+    expect(await shows(agent, 'workspace.create')).toBe(true);
+    const mcpBefore = await agent.call('workspace.create', { name: 'Before MCP' }, randomUUID());
+    expect(mcpBefore.refused, mcpBefore.texts[0]).toBe(false);
+    ok(await core.call('thread.create', { workspaceId, name: 'Before Write' }, workspaceBearer));
+
+    // Administrator removes workspace.write from member through Server Policy (A-POL-36, A-POL-38).
+    const statement = serverUserProhibition(
+      'restrict-member-workspace-write',
+      administrator.userId,
+      member.userId,
+      ['workspace.write']
+    );
+    const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, statement],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+
+    const workspacesBefore = ok(await core.call('workspace.list', {}, member.session)).items.length;
+
+    for (const restarted of [false, true]) {
+      if (restarted) {
+        await closeAgents();
+        core = await crashAndRestart(core);
+      }
+      const currentAgent = await connectAgent(core, userToken.token);
+
+      // Personal/User-baseline context (A-POL-36, A-POL-38): session and User Token are refused.
+      expect(
+        (await core.call('workspace.create', { name: 'Denied Session' }, member.session)).status
+      ).toBe(403);
+      expect(
+        (await core.call('workspace.create', { name: 'Denied Token' }, userBearer)).status
+      ).toBe(403);
+
+      // Outside agent over /mcp (A-POL-39): hidden from search/describe and refused on call.
+      expect(await shows(currentAgent, 'workspace.create')).toBe(false);
+      const mcpAfter = await currentAgent.call(
+        'workspace.create',
+        { name: 'Denied MCP' },
+        randomUUID()
+      );
+      expect(mcpAfter.refused).toBe(true);
+      expect(ok(await core.call('workspace.list', {}, member.session)).items).toHaveLength(
+        workspacesBefore
+      );
+
+      // Workspace context (A-POL-39): workspace.write refused for session and Workspace Token, reads stay open.
+      expect(
+        (await core.call('thread.create', { workspaceId, name: 'Denied Thread' }, member.session))
+          .status
+      ).toBe(403);
+      expect(
+        (
+          await core.call(
+            'thread.create',
+            { workspaceId, name: 'Denied Token Thread' },
+            workspaceBearer
+          )
+        ).status
+      ).toBe(403);
+      ok(await core.call('workspace.read', { workspaceId }, member.session));
+      ok(await core.call('thread.list', { workspaceId }, workspaceBearer));
+
+      // Other active Users keep the shipped baseline (A-POL-37, A-POL-38).
+      ok(
+        await core.call(
+          'workspace.create',
+          { name: `Owner Still Works ${restarted ? 'after' : 'before'}` },
+          owner.session
+        )
+      );
+      ok(
+        await core.call(
+          'thread.create',
+          { workspaceId, name: `Owner Thread ${restarted ? 'after' : 'before'}` },
+          owner.session
+        )
+      );
+    }
+  });
+
+  it('removes Turn and Task launch from one named User across session and outside agent without affecting reads or other members', async () => {
+    // A-POL-38, A-POL-39, A-POL-23
+    const core = await openDeployment();
+    const { workspaceId, administrator, owner, member } = seed.team;
+    const threadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Task Restriction', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+    const memberToken = await issueToken(core, administrator, member, { scope: 'user' });
+    const ownerToken = await issueToken(core, administrator, owner, { scope: 'user' });
+
+    const memberAgentBefore = await connectAgent(core, memberToken.token);
+    expect(await memberAgentBefore.tools()).toContain('task_start');
+
+    const statement = serverUserProhibition(
+      'restrict-member-turn-launch',
+      administrator.userId,
+      member.userId,
+      ['turn.run', 'runtime.launch']
+    );
+    const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, statement],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+
+    // Member is refused task.start by session and loses task_start in /mcp discovery and call.
+    const deniedSession = await core.call(
+      'task.start',
+      {
+        workspaceId,
+        threadId,
+        input: 'Should be refused by Server Policy.',
+        requestId: randomUUID(),
+      },
+      member.session
+    );
+    expect(deniedSession.status).toBe(403);
+    expect(await memberAgentBefore.tools()).not.toContain('task_start');
+    const deniedMcp = await memberAgentBefore.use('task_start', {
+      workspaceId,
+      threadId,
+      input: 'Should be refused over MCP.',
+      requestId: randomUUID(),
+    });
+    expect(deniedMcp.refused).toBe(true);
+
+    // Non-prohibited writes and reads of member stay open, and owner keeps task_start.
+    ok(await core.call('workspace.read', { workspaceId }, member.session));
+    ok(await core.call('thread.create', { workspaceId, name: 'Still Allowed' }, member.session));
+    const ownerAgent = await connectAgent(core, ownerToken.token);
+    expect(await ownerAgent.tools()).toContain('task_start');
+  });
+
+  it('refuses locking out the only administrator, and binds a restricted administrator when another usable administrator remains', async () => {
+    // A-POL-39, A-POL-75
+    const core = await openDeployment();
+    const { workspaceId, administrator, owner } = seed.team;
+    const threadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Admin Restriction', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+
+    // Taking turn.run from the sole usable administrator would close the way back: must be refused clearly.
+    const lockout = serverUserProhibition(
+      'lockout-only-admin',
+      administrator.userId,
+      administrator.userId,
+      ['turn.run']
+    );
+    await expect(
+      proposePolicy(core, provider, administrator, (document) => ({
+        ...document,
+        statements: [...document.statements, lockout],
+      }))
+    ).rejects.toThrow(/leave no usable administrator able to change Policy/);
+
+    // Once a second usable administrator exists, restricting the first administrator is accepted and binds them.
+    await issueToken(core, administrator, owner, { scope: 'server-admin' });
+    const secondAdmin = await openSession(core, 'owner', 'sign-in');
+    const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, lockout],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+
+    // Restricted administrator is now bound by the restriction (A-POL-75).
+    expect(
+      (
+        await core.call(
+          'task.start',
+          {
+            workspaceId,
+            threadId,
+            input: 'Restricted admin cannot launch.',
+            requestId: randomUUID(),
+          },
+          administrator.session
+        )
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await core.call(
+          'administration.conversation-submit',
+          { input: 'Restricted admin cannot run administration conversation.' },
+          administrator.session
+        )
+      ).status
+    ).toBe(403);
+
+    // Second administrator still changes Policy and removes the restriction to restore the first administrator.
+    const restore = await proposePolicy(core, provider, secondAdmin, (document) => ({
+      ...document,
+      statements: document.statements.filter((entry: { id: string }) => entry.id !== lockout.id),
+    }));
+    ok(await core.call('administration.configuration-apply', restore, secondAdmin.session));
+    ok(
+      await core.call(
+        'administration.conversation-submit',
+        { input: 'Restored admin can inspect configuration again.' },
+        administrator.session
+      )
+    );
+  });
+
+  it('keeps self-protection open when api.call and workspace.leave are restricted, including revoking one own credential and leaving a Workspace', async () => {
+    // A-POL-38, A-POL-39
+    const core = await openDeployment();
+    const { workspaceId, administrator, owner, member } = seed.team;
+    const token = await issueToken(core, administrator, member, { scope: 'user' });
+    const bearer = { authorization: `Bearer ${token.token}` };
+    ok(await core.call('workspace.create', { name: 'Before Api Restrict' }, bearer));
+
+    const statement = serverUserProhibition(
+      'restrict-member-api-and-leave',
+      administrator.userId,
+      member.userId,
+      ['api.call', 'workspace.leave']
+    );
+    const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, statement],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+
+    // Non-protective api.call operations are refused.
+    expect(
+      (
+        await core.call(
+          'memory.ask',
+          { workspaceId, question: 'Should be refused by api.call prohibition.' },
+          member.session
+        )
+      ).status
+    ).toBe(403);
+
+    // Reading who one is, listing/revoking one's own credential, leaving a Workspace, and sign-in/out stay open.
+    expect(ok(await core.call('caller.read', {}, member.session)).userId).toBe(member.userId);
+    const listed = ok(await core.call('credential.list', {}, member.session)).items as {
+      kind: string;
+      id: string;
+    }[];
+    expect(listed.some((item) => item.kind === 'access-token' && item.id === token.tokenId)).toBe(
+      true
+    );
+    ok(
+      await core.call(
+        'credential.revoke',
+        { kind: 'access-token', id: token.tokenId },
+        member.session
+      )
+    );
+    expect((await core.call('workspace.list', {}, bearer)).status).toBe(401);
+
+    const { items: members } = ok(
+      await core.call('workspace.member-list', { workspaceId }, owner.session)
+    );
+    const membership = members.find((item: { userId: string }) => item.userId === member.userId);
+    ok(
+      await core.call(
+        'workspace.leave',
+        { workspaceId, expectedRevision: membership.revision },
+        member.session
+      )
+    );
+    expect((await core.call('workspace.read', { workspaceId }, member.session)).status).toBe(403);
+
+    const signedOut = await core.send(
+      '/api/auth/sign-out',
+      { headers: { 'content-type': 'application/json', origin: WEB_ORIGIN }, body: '{}' },
+      member.session
+    );
+    expect(signedOut.ok).toBe(true);
+    expect((await core.call('caller.read', {}, member.session)).status).toBe(401);
+    const signedBackIn = await openSession(core, 'member', 'sign-in');
+    expect(ok(await core.call('caller.read', {}, signedBackIn.session)).userId).toBe(member.userId);
+  });
+
+  it('refuses a running Worker next governed call while still letting the restricted person interrupt that running Turn', async () => {
+    // A-POL-39
+    const { workspaceId, administrator, owner, member } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.exported = (path, turn) =>
+      path.endsWith('report.md') ? Buffer.from(REPORT) : turn.transcript(path);
+    host.worker = (turn) => turn.start();
+
+    const task = await startTask(core, workspaceId, member);
+    const worker = await workerTurn(host, task);
+    accepted(await submitReport(worker, 'before-policy'));
+    const [beforeQuestion, afterQuestion] = [`Before ${randomUUID()}`, `After ${randomUUID()}`];
+    accepted(await worker.infer(beforeQuestion));
+    expect(timesAsked(beforeQuestion)).toBe(1);
+
+    const artifacts = async () =>
+      ok(await core.call('artifact.list', { workspaceId }, owner.session)).items as {
+        turnId: string;
+      }[];
+    expect(await artifacts()).toHaveLength(1);
+
+    // Restrict member while their Worker is already running.
+    const statement = serverUserProhibition(
+      'restrict-running-worker-member',
+      administrator.userId,
+      member.userId,
+      ['turn.run', 'runtime.launch', 'artifact.write', 'llm.gateway.use']
+    );
+    const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, statement],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+
+    // Running Worker's next governed calls are refused (no new artifact, no model request).
+    await submitReport(worker, 'after-policy');
+    expect(await artifacts()).toHaveLength(1);
+    expect((await worker.infer(afterQuestion)).status).toBeGreaterThanOrEqual(400);
+    expect(timesAsked(afterQuestion)).toBe(0);
+
+    // Member cannot start a new Task, yet can still interrupt their own running Turn.
+    expect(
+      (
+        await core.call(
+          'task.start',
+          {
+            workspaceId,
+            threadId: task.threadId,
+            input: 'Blocked launch.',
+            requestId: randomUUID(),
+          },
+          member.session
+        )
+      ).status
+    ).toBe(403);
+    ok(await core.call('turn.interrupt', { ...task }, member.session));
+    await expect
+      .poll(() => host.commands.some(({ operation }) => operation === 'turn.interrupt'), {
+        timeout: 20_000,
+      })
+      .toBe(true);
+  });
+
+  it('refuses scheduled work for a restricted User and still runs scheduled work for unaffected members', async () => {
+    // A-POL-39, A-POL-26
+    const { workspaceId, administrator, owner, member } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const due = new Date(Date.now() + 8_000).toISOString();
+    const kept = await scheduleWork(core, workspaceId, owner, due);
+    const lost = await scheduleWork(core, workspaceId, member, due);
+
+    const statement = serverUserProhibition(
+      'restrict-scheduled-member',
+      administrator.userId,
+      member.userId,
+      ['turn.run', 'runtime.launch']
+    );
+    const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, statement],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+
+    const newest = async ({ automationId }: { automationId: string }) =>
+      ok(await core.call('automation.history', { automationId }, owner.session)).items[0]?.record;
+    await expect
+      .poll(async () => (await newest(lost))?.state, { timeout: 30_000 })
+      .toBe('admission-failed');
+    await expect
+      .poll(async () => (await newest(kept))?.state, { timeout: 30_000 })
+      .toBe('admission-accepted');
+    await expect.poll(() => host.turns.length, { timeout: 30_000 }).toBe(1);
+    expect(host.turns.map(({ lineage }) => lineage.threadId)).toEqual([kept.threadId]);
+  });
+
+  it('can remove only Workspace creation while keeping Workspace writes open, and restores access when the statement is taken back across a restart', async () => {
+    // A-POL-36, A-POL-38, A-POL-39
+    let core = await openDeployment();
+    const { workspaceId, administrator, member } = seed.team;
+    const userToken = await issueToken(core, administrator, member, { scope: 'user' });
+    const userBearer = { authorization: `Bearer ${userToken.token}` };
+    const agent = await connectAgent(core, userToken.token);
+
+    // User-container prohibition narrows only workspace.create (the sole User-targeted workspace.write op).
+    const statement = serverUserProhibition(
+      'restrict-member-workspace-create-only',
+      administrator.userId,
+      member.userId,
+      ['workspace.write'],
+      { owner: { kind: 'user', userId: member.userId }, kind: 'user', id: member.userId }
+    );
+    const applyRestriction = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, statement],
+    }));
+    ok(
+      await core.call('administration.configuration-apply', applyRestriction, administrator.session)
+    );
+
+    // Workspace creation is refused across session, User Token, and /mcp, while Workspace writes stay open.
+    expect(
+      (await core.call('workspace.create', { name: 'Blocked Create' }, member.session)).status
+    ).toBe(403);
+    expect(
+      (await core.call('workspace.create', { name: 'Blocked Token Create' }, userBearer)).status
+    ).toBe(403);
+    expect(await shows(agent, 'workspace.create')).toBe(false);
+    expect(
+      (await agent.call('workspace.create', { name: 'Blocked MCP Create' }, randomUUID())).refused
+    ).toBe(true);
+    ok(
+      await core.call('thread.create', { workspaceId, name: 'Still Writes Inside' }, member.session)
+    );
+
+    // Taking the statement back restores Workspace creation immediately and after a crash-and-restart.
+    const withdraw = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: document.statements.filter((entry: { id: string }) => entry.id !== statement.id),
+    }));
+    ok(await core.call('administration.configuration-apply', withdraw, administrator.session));
+
+    for (const restarted of [false, true]) {
+      if (restarted) {
+        await closeAgents();
+        core = await crashAndRestart(core);
+      }
+      const currentAgent = await connectAgent(core, userToken.token);
+      ok(
+        await core.call(
+          'workspace.create',
+          { name: `Restored Session ${restarted ? 'after' : 'before'}` },
+          member.session
+        )
+      );
+      ok(
+        await core.call(
+          'workspace.create',
+          { name: `Restored Token ${restarted ? 'after' : 'before'}` },
+          userBearer
+        )
+      );
+      expect(await shows(currentAgent, 'workspace.create')).toBe(true);
+      const restoredMcp = await currentAgent.call(
+        'workspace.create',
+        { name: `Restored MCP ${restarted ? 'after' : 'before'}` },
+        randomUUID()
+      );
+      expect(restoredMcp.refused, restoredMcp.texts[0]).toBe(false);
+    }
+  });
+});

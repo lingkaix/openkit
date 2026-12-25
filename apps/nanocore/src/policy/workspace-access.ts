@@ -33,6 +33,7 @@ import type { ThreadPolicyActor } from '../auth/identity.js';
 import {
   credentialPresets,
   IDENTITY_OPERATIONS,
+  isServerUserProhibitionStatement,
   SERVER_FAMILY_OPERATIONS,
   userTokenBaselineOperations,
   WORKSPACE_MEMBER_OPERATIONS,
@@ -1380,6 +1381,32 @@ export function compilePolicyGraph(
       ];
     }
   }
+  for (const statement of primary?.serverPolicy?.document.statements ?? []) {
+    if (!isServerUserProhibitionStatement(statement)) continue;
+    const { notAfter } = statement.lifetime;
+    if (notAfter !== undefined && Date.parse(notAfter) <= primary!.serverPolicy!.now) continue;
+    if (
+      !statement.scope.subjects.some(
+        (selector) =>
+          (selector.kind === 'human' && selector.id === primary!.facts.userId) ||
+          canonicalIdentifierName(selector) === canonicalIdentifierName(principal)
+      )
+    )
+      continue;
+    policy.prohibitions = [
+      ...(policy.prohibitions ?? []),
+      {
+        id: `server-prohibit:${statement.id}`,
+        kind: 'user',
+        subject: user,
+        accessRights: statement.scope.actions.map(right),
+        range: {
+          type: 'disjunctive',
+          include: statement.scope.resources.map(resourceAttribute),
+        },
+      },
+    ];
+  }
   return {
     policy,
     request: {
@@ -1431,6 +1458,11 @@ export interface ProductPolicyInput {
    * Presence makes delivery require an allowance naming each evaluated human; never model input.
    */
   readonly delegatedRefresh?: { readonly allows: (userId: string) => boolean };
+  /** Admitted Server Policy restrictions applied to the person and every credential or agent acting for them (A-POL-36..39). */
+  readonly serverPolicy?: {
+    readonly document: PolicyDocumentV1;
+    readonly now: number;
+  };
   /** Already admitted Policy and exact current subject, supplied by the native fact owner. */
   readonly policy?: {
     readonly document: PolicyDocumentV1;
