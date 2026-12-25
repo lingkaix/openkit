@@ -74,8 +74,9 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type LifecycleOutcome,
   type LifecycleStage,
+  type QueueWaitTelemetryHandle,
+  startTurnQueueWaitTelemetry,
   withLifecycleStageTelemetry,
-  withTurnDispatchTelemetry,
 } from '../telemetry.js';
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
 import type { ReplaceSecretFile, SecretFileReplacement } from '../vault/worker-secret-bindings.js';
@@ -313,6 +314,7 @@ interface QueuedWorkerJob {
   readonly claim: WorkerTurnClaim;
   readonly storedTurn: Turn;
   readonly automationQueueEntryId?: string | undefined;
+  readonly queueWait: QueueWaitTelemetryHandle;
 }
 
 interface ActiveWorkerRun {
@@ -489,6 +491,14 @@ export function createWorkerTurnRunner(deps: {
   const workerFiles = createWorkerFiles(dataRoot, COLLECT_MS);
 
   const queue: QueuedWorkerJob[] = [];
+  function enqueueJob(job: Omit<QueuedWorkerJob, 'queueWait'>): void {
+    const queueWait = startTurnQueueWaitTelemetry({
+      turnId: job.turn.turnId,
+      threadId: job.turn.threadId,
+      workspaceId: job.turn.workspaceId,
+    });
+    queue.push({ ...job, queueWait });
+  }
   /** Whether the job that left the queue last still waits for capacity on the Host. */
   let waitsForCapacity = false;
   /** How many Turns wait until the one before them in their Thread gave everything back. */
@@ -1559,6 +1569,7 @@ export function createWorkerTurnRunner(deps: {
     /** Ends a job that holds nothing yet, when its Turn has ended or was stopped. */
     async function closeIfTurnAlreadyEnded(): Promise<boolean> {
       if (await isTurnClosed()) {
+        job.queueWait.finish('cancelled');
         interruptRequested.delete(turnId);
         await updateWorkerAttemptOffMain(dataRoot, {
           kind: 'close',
@@ -1569,6 +1580,7 @@ export function createWorkerTurnRunner(deps: {
         return true;
       }
       if (interruptRequested.has(turnId)) {
+        job.queueWait.finish('cancelled');
         interruptRequested.delete(turnId);
         await updateWorkerAttemptOffMain(dataRoot, {
           kind: 'close',
@@ -1602,8 +1614,12 @@ export function createWorkerTurnRunner(deps: {
     /** Ends a job that holds nothing yet, when what admitted its Turn does not allow it any more. */
     async function closeIfRefused(): Promise<boolean> {
       const refusal = await whyRefused();
-      if (shutdown.aborted) return true;
+      if (shutdown.aborted) {
+        job.queueWait.finish('unknown');
+        return true;
+      }
       if (!refusal) return false;
+      job.queueWait.finish('rejected');
       // Preserve an accepted Automation occurrence's 'admitted' reservation so automation.history
       // retains the acceptance and terminal failed Turn link rather than projecting pending (9f9083994 A2).
       await updateWorkerAttemptOffMain(dataRoot, {
@@ -1628,7 +1644,11 @@ export function createWorkerTurnRunner(deps: {
     try {
       await whileAgentWorkIsPaused(untilStopped);
     } catch (error) {
-      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
+      if (shutdown.aborted) {
+        job.queueWait.finish('unknown');
+        return;
+      }
+      if (await closeIfTurnAlreadyEnded()) return;
       throw error;
     }
     if (await closeIfRefused()) return;
@@ -1641,6 +1661,7 @@ export function createWorkerTurnRunner(deps: {
       snapshot.agentManifests
     );
     if (!('id' in agent)) {
+      job.queueWait.finish('rejected');
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
         attemptId,
@@ -1679,6 +1700,7 @@ export function createWorkerTurnRunner(deps: {
       ...(userConfig ? { userConfig } : {}),
     });
     if (!setup || diagnostics.length > 0) {
+      job.queueWait.finish('rejected');
       const message =
         diagnostics.map((d) => d.message).join(' ') || 'Agent setup could not be resolved.';
       await updateWorkerAttemptOffMain(dataRoot, {
@@ -1709,9 +1731,13 @@ export function createWorkerTurnRunner(deps: {
       },
       { signal: shutdown }
     ).catch(() => null);
-    if (shutdown.aborted) return;
+    if (shutdown.aborted) {
+      job.queueWait.finish('unknown');
+      return;
+    }
     const imageDigest = pinnedDigest ?? imageEnv?.defaults?.imageDigest ?? null;
     if (!imageDigest || !imageEnv?.defaults) {
+      job.queueWait.finish('rejected');
       await updateWorkerAttemptOffMain(dataRoot, {
         kind: 'close',
         attemptId,
@@ -1734,7 +1760,11 @@ export function createWorkerTurnRunner(deps: {
     try {
       slot = await waitForAvailableHostSlot(untilStopped);
     } catch (error) {
-      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
+      if (shutdown.aborted) {
+        job.queueWait.finish('unknown');
+        return;
+      }
+      if (await closeIfTurnAlreadyEnded()) return;
       throw error;
     }
 
@@ -1745,6 +1775,7 @@ export function createWorkerTurnRunner(deps: {
 
     // 3b. Recheck it after waiting for the Host slot: the access or the Plan can have ended meanwhile.
     if (await closeIfRefused()) return;
+    job.queueWait.finish('success');
 
     // 4. Inspect image on the live Host to verify digest/defaults and obtain exact storageLayout.
     let inspected: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>;
@@ -3504,13 +3535,14 @@ export function createWorkerTurnRunner(deps: {
   }
 
   async function runJob(job: QueuedWorkerJob, placed: () => void): Promise<void> {
-    const { turn } = job;
+    const { turn, queueWait } = job;
     try {
       await holdThread(
         turn,
-        withTurnDispatchTelemetry(turn.turnId, () => executeJob(job, placed))
+        queueWait.runInDispatchContext(() => executeJob(job, placed))
       );
     } catch (error) {
+      queueWait.finish(shutdown.aborted ? 'unknown' : 'failure');
       if (!shutdown.aborted) {
         logRedactedErrorCause('worker_turn_pump_error', error, {
           workspaceId: turn.workspaceId,
@@ -3518,6 +3550,7 @@ export function createWorkerTurnRunner(deps: {
         });
       }
     } finally {
+      queueWait.finish(shutdown.aborted ? 'unknown' : 'cancelled');
       interruptRequested.delete(turn.turnId);
       endRun(turn.turnId);
       // A job can end without knowing that its reservation was stored. The next look gives that back.
@@ -3611,7 +3644,7 @@ export function createWorkerTurnRunner(deps: {
           claim.disposition === 'not_accepted' &&
           !isInWork(turn.turnId)
         ) {
-          queue.push({
+          enqueueJob({
             turn,
             start,
             workerInput: input,
@@ -3622,7 +3655,7 @@ export function createWorkerTurnRunner(deps: {
         }
         return;
       }
-      queue.push({
+      enqueueJob({
         turn,
         start,
         workerInput: input,
@@ -3644,6 +3677,7 @@ export function createWorkerTurnRunner(deps: {
       const [removed] = queue.splice(queuedIndex, 1);
       interruptRequested.delete(turn.turnId);
       if (removed) {
+        removed.queueWait.finish('cancelled');
         await updateWorkerAttemptOffMain(dataRoot, {
           kind: 'close',
           attemptId: removed.claim.attemptId,
@@ -3808,7 +3842,7 @@ export function createWorkerTurnRunner(deps: {
         return;
       }
     }
-    queue.push({
+    enqueueJob({
       turn,
       start: {
         requestId: occurrence.requestId,
@@ -4096,7 +4130,7 @@ export function createWorkerTurnRunner(deps: {
                   disposition: attempt.disposition,
                   workspaceRootsJson: attempt.workspaceRootsJson,
                 };
-                queue.push({
+                enqueueJob({
                   turn: {
                     workspaceId: row.workspaceId,
                     threadId: row.threadId,
@@ -4233,6 +4267,7 @@ export function createWorkerTurnRunner(deps: {
       await Promise.race([ended, delay(remainingTimeMs(deadline))]);
       const endings = [...waitingEndings.values()].map(({ stored }) => stored);
       await Promise.race([Promise.all(endings), delay(remainingTimeMs(deadline))]);
+      for (const waiting of queue.splice(0)) waiting.queueWait.finish('unknown');
       endingsOver.abort();
     },
   };

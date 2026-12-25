@@ -5,11 +5,14 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { disposeCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  accepted,
   endOfTask,
   openWorkers,
   seedWorkers,
   startTask,
   type WorkerSeed,
+  type WorkerTask,
+  workerTurn,
 } from '../test-support/outside-host.js';
 
 /** The fields of the standard OTLP/JSON trace format that the case reads. */
@@ -18,6 +21,8 @@ interface Span {
   readonly traceId: string;
   readonly spanId: string;
   readonly parentSpanId?: string;
+  readonly startTimeUnixNano: string;
+  readonly endTimeUnixNano: string;
   readonly attributes: readonly {
     readonly key: string;
     readonly value: { stringValue?: string };
@@ -48,6 +53,21 @@ function spansBelow(dataRoot: string): Span[] {
     .sort((a, b) => Number(BigInt(a.startTimeUnixNano) - BigInt(b.startTimeUnixNano)));
 }
 
+const textOf = ({ attributes }: Span, name: string) =>
+  attributes.find(({ key }) => key === name)?.value.stringValue;
+
+function stagesOf(spans: readonly Span[], { turnId }: { turnId: string }) {
+  const own = spans.filter((span) => textOf(span, 'openkit.turn.id') === turnId);
+  const [dispatch, ...stages] = own;
+  expect(dispatch?.name).toBe('worker.turn.dispatch');
+  for (const { traceId, parentSpanId } of stages)
+    expect({ traceId, parentSpanId }).toEqual({
+      traceId: dispatch?.traceId,
+      parentSpanId: dispatch?.spanId,
+    });
+  return stages.map((span) => [span.name, textOf(span, 'openkit.outcome.class')]);
+}
+
 it('shows an operator each stage of a Turn, how it ended, and nothing of the work', async () => {
   const { workspaceId, owner } = seed.team;
   const { core, host } = await openWorkers(seed);
@@ -63,26 +83,14 @@ it('shows an operator each stage of a Turn, how it ended, and nothing of the wor
   await core.stop();
 
   const spans = spansBelow(core.dataRoot);
-  const textOf = ({ attributes }: Span, name: string) =>
-    attributes.find(({ key }) => key === name)?.value.stringValue;
-  const stagesOf = ({ turnId }: { turnId: string }) => {
-    const own = spans.filter((span) => textOf(span, 'openkit.turn.id') === turnId);
-    const [dispatch, ...stages] = own;
-    expect(dispatch?.name).toBe('worker.turn.dispatch');
-    for (const { traceId, parentSpanId } of stages)
-      expect({ traceId, parentSpanId }).toEqual({
-        traceId: dispatch?.traceId,
-        parentSpanId: dispatch?.spanId,
-      });
-    return stages.map((span) => [span.name, textOf(span, 'openkit.outcome.class')]);
-  };
   const beforeTheStart = [
+    ['worker.queue.wait', 'success'],
     ['worker.preparation', 'success'],
     ['worker.validation', 'success'],
     ['worker.materialization', 'success'],
     ['worker.session.open.inspect', 'success'],
   ];
-  expect(stagesOf(good)).toEqual([
+  expect(stagesOf(spans, good)).toEqual([
     ...beforeTheStart,
     ['worker.turn.start.delivery', 'success'],
     ['worker.native.run', 'success'],
@@ -90,10 +98,100 @@ it('shows an operator each stage of a Turn, how it ended, and nothing of the wor
     ['worker.collection', 'success'],
     ['worker.cleanup.release', 'success'],
   ]);
-  expect(stagesOf(refused)).toEqual([
+  expect(stagesOf(spans, refused)).toEqual([
     ...beforeTheStart,
     ['worker.turn.start.delivery', 'rejected'],
     ['worker.cleanup.release', 'success'],
   ]);
+  const queueWait = spans.find(
+    (span) => span.name === 'worker.queue.wait' && textOf(span, 'openkit.turn.id') === good.turnId
+  );
+  expect(queueWait).toBeDefined();
+  expect(textOf(queueWait!, 'openkit.lifecycle.stage')).toBeUndefined();
+  expect(JSON.stringify(spans)).not.toContain('The work is done.');
+}, 120_000);
+
+it('records the wait in the queue until a Host place is free, and when a waiting Turn is stopped', async () => {
+  const { workspaceId, owner } = seed.team;
+  const { core, host } = await openWorkers(seed);
+  const promptCanary = 'QUEUE_WAIT_PRIVATE_PROMPT_CANARY_4242';
+  let holdNextTurn = false;
+  let releaseHold = () => {};
+  let held = new Promise<void>((resolve) => {
+    releaseHold = resolve;
+  });
+  host.worker = async (turn) => {
+    await turn.start();
+    if (holdNextTurn) {
+      holdNextTurn = false;
+      await held;
+    }
+    turn.say('The work is done.');
+    accepted(await turn.finish());
+  };
+
+  let waitedForPlace!: WorkerTask;
+  let cancelledInQueue!: WorkerTask;
+  let cancelledWaitingForPlace!: WorkerTask;
+  try {
+    // 1. Hold the Host's one place, queue two waiting Turns, cancel the queued one, then release.
+    holdNextTurn = true;
+    const first = await startTask(core, workspaceId, owner);
+    await workerTurn(host, first);
+
+    waitedForPlace = await startTask(core, workspaceId, owner, undefined, promptCanary);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    cancelledInQueue = await startTask(core, workspaceId, owner, undefined, promptCanary);
+    await core.call('turn.interrupt', { ...cancelledInQueue }, owner.session);
+    await endOfTask(core, host, cancelledInQueue, owner);
+
+    releaseHold();
+    expect(await endOfTask(core, host, first, owner)).toMatchObject({ status: 'completed' });
+    expect(await endOfTask(core, host, waitedForPlace, owner)).toMatchObject({
+      status: 'completed',
+    });
+
+    // 2. Hold the Host's one place again and stop a Turn while it waits for that place.
+    held = new Promise<void>((resolve) => {
+      releaseHold = resolve;
+    });
+    holdNextTurn = true;
+    const secondHolder = await startTask(core, workspaceId, owner);
+    await workerTurn(host, secondHolder);
+
+    cancelledWaitingForPlace = await startTask(core, workspaceId, owner, undefined, promptCanary);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await core.call('turn.interrupt', { ...cancelledWaitingForPlace }, owner.session);
+    await endOfTask(core, host, cancelledWaitingForPlace, owner);
+    releaseHold();
+    expect(await endOfTask(core, host, secondHolder, owner)).toMatchObject({
+      status: 'completed',
+    });
+  } finally {
+    releaseHold();
+  }
+
+  await host.disconnect();
+  await core.stop();
+
+  const spans = spansBelow(core.dataRoot);
+  const waitedSpans = spans.filter(
+    (span) => textOf(span, 'openkit.turn.id') === waitedForPlace.turnId
+  );
+  const waitedQueue = waitedSpans.find((span) => span.name === 'worker.queue.wait');
+  const waitedPrep = waitedSpans.find((span) => span.name === 'worker.preparation');
+  expect(stagesOf(spans, waitedForPlace)[0]).toEqual(['worker.queue.wait', 'success']);
+  expect(waitedQueue).toBeDefined();
+  expect(waitedPrep).toBeDefined();
+  expect(textOf(waitedQueue!, 'openkit.workspace.id')).toBe(workspaceId);
+  expect(textOf(waitedQueue!, 'openkit.thread.id')).toBe(waitedForPlace.threadId);
+  expect(textOf(waitedQueue!, 'openkit.reporting.owner')).toBe('core');
+  expect(textOf(waitedQueue!, 'openkit.lifecycle.stage')).toBeUndefined();
+  expect(BigInt(waitedQueue!.endTimeUnixNano) > BigInt(waitedQueue!.startTimeUnixNano)).toBe(true);
+  expect(BigInt(waitedQueue!.endTimeUnixNano) <= BigInt(waitedPrep!.startTimeUnixNano)).toBe(true);
+
+  expect(stagesOf(spans, cancelledInQueue)).toEqual([['worker.queue.wait', 'cancelled']]);
+  expect(stagesOf(spans, cancelledWaitingForPlace)).toEqual([['worker.queue.wait', 'cancelled']]);
+  expect(JSON.stringify(spans)).not.toContain(promptCanary);
   expect(JSON.stringify(spans)).not.toContain('The work is done.');
 }, 120_000);

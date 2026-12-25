@@ -19,10 +19,12 @@ import {
   captureTelemetryContext,
   createHttpTelemetryMiddleware,
   injectTelemetryContext,
+  type QueueWaitOutcome,
   recordNanoHostEffectAcceptance,
   resolveTelemetryConfiguration,
   shutdownTelemetry,
   startTelemetry as startProductionTelemetry,
+  startTurnQueueWaitTelemetry,
   tracesExportUrl,
   withLifecycleStageTelemetry,
   withTurnDispatchTelemetry,
@@ -613,6 +615,171 @@ describe('Turn dispatch telemetry failure isolation', () => {
     }
     expect(calls).toBe(1);
     expect(caught).toBe(failure);
+  });
+});
+
+describe('worker queue-wait telemetry (gh-219)', () => {
+  it('parents worker.queue.wait under worker.turn.dispatch, inherits HTTP trace, and ends once with safe attributes', async () => {
+    const exporter = new InMemorySpanExporter();
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    startTelemetry({
+      bootId: TEST_BOOT_ID,
+      env: { OTEL_EXPORTER_OTLP_ENDPOINT: VALID_ENDPOINT },
+      exporter,
+    });
+
+    let capturedHandle: ReturnType<typeof startTurnQueueWaitTelemetry> | undefined;
+    const app = new Hono();
+    app.use(createHttpTelemetryMiddleware());
+    app.post('/api/app/operations/task.start', (c) => {
+      capturedHandle = startTurnQueueWaitTelemetry({
+        turnId: 'tu_queue-1',
+        threadId: 'th_queue-1',
+        workspaceId: 'ws_queue-1',
+      });
+      return c.json({ ok: true });
+    });
+
+    const response = await app.request('/api/app/operations/task.start', { method: 'POST' });
+    expect(response.status).toBe(200);
+    expect(capturedHandle).toBeDefined();
+
+    await capturedHandle!.runInDispatchContext(async () => {
+      capturedHandle!.finish('success');
+      // A second finish call must be a no-op and must not overwrite the outcome.
+      capturedHandle!.finish('cancelled');
+      await withLifecycleStageTelemetry(
+        {
+          stage: 'preparation',
+          workerKind: 'codex',
+          turnId: 'tu_queue-1',
+          threadId: 'th_queue-1',
+          workspaceId: 'ws_queue-1',
+        },
+        async () => undefined
+      );
+    });
+
+    const spans = exporter.getFinishedSpans();
+    const http = spans.find((span) => span.name === 'http.server.request')!;
+    const dispatch = spans.find((span) => span.name === 'worker.turn.dispatch')!;
+    const queueWait = spans.find((span) => span.name === 'worker.queue.wait')!;
+    const prep = spans.find((span) => span.name === 'worker.preparation')!;
+
+    expect(dispatch.parentSpanContext?.spanId).toBe(http.spanContext().spanId);
+    expect(dispatch.spanContext().traceId).toBe(http.spanContext().traceId);
+    expect(queueWait.parentSpanContext?.spanId).toBe(dispatch.spanContext().spanId);
+    expect(queueWait.spanContext().traceId).toBe(dispatch.spanContext().traceId);
+    expect(prep.parentSpanContext?.spanId).toBe(dispatch.spanContext().spanId);
+    expect(prep.spanContext().traceId).toBe(dispatch.spanContext().traceId);
+
+    expect(queueWait.status).toEqual({ code: SpanStatusCode.OK });
+    expect(queueWait.attributes).toEqual({
+      'openkit.turn.id': 'tu_queue-1',
+      'openkit.thread.id': 'th_queue-1',
+      'openkit.workspace.id': 'ws_queue-1',
+      'openkit.reporting.owner': 'core',
+      'openkit.outcome.class': 'success',
+    });
+    expect(queueWait.attributes).not.toHaveProperty('openkit.lifecycle.stage');
+  });
+
+  it('maps each closed queue-wait outcome to its status code without setting status.message', () => {
+    const exporter = new InMemorySpanExporter();
+    startTelemetry({
+      bootId: TEST_BOOT_ID,
+      env: { OTEL_EXPORTER_OTLP_ENDPOINT: VALID_ENDPOINT },
+      exporter,
+    });
+    const cases: readonly (readonly [QueueWaitOutcome, SpanStatusCode])[] = [
+      ['success', SpanStatusCode.OK],
+      ['cancelled', SpanStatusCode.UNSET],
+      ['rejected', SpanStatusCode.ERROR],
+      ['failure', SpanStatusCode.ERROR],
+      ['unknown', SpanStatusCode.UNSET],
+    ];
+    for (const [outcome, expectedCode] of cases) {
+      const handle = startTurnQueueWaitTelemetry({ turnId: `tu_${outcome}` });
+      handle.finish(outcome);
+      const wait = exporter
+        .getFinishedSpans()
+        .find(
+          (span) =>
+            span.name === 'worker.queue.wait' &&
+            span.attributes['openkit.turn.id'] === `tu_${outcome}`
+        )!;
+      expect(wait.attributes['openkit.outcome.class']).toBe(outcome);
+      expect(wait.status).toEqual({ code: expectedCode });
+      expect(wait.status.message).toBeUndefined();
+    }
+  });
+
+  it('isolates disabled telemetry and span or context faults without altering dispatch', async () => {
+    const exporter = new InMemorySpanExporter();
+    startTelemetry({
+      bootId: TEST_BOOT_ID,
+      env: { OTEL_SDK_DISABLED: 'true' },
+      exporter,
+    });
+    const disabled = startTurnQueueWaitTelemetry({ turnId: 'tu_disabled' });
+    expect(disabled.runInDispatchContext(() => 'disabled-result')).toBe('disabled-result');
+    disabled.finish('success');
+    expect(exporter.getFinishedSpans()).toHaveLength(0);
+
+    await shutdownTelemetry();
+    startTelemetry({ bootId: TEST_BOOT_ID, env: {} });
+
+    // 1. Dispatch span startup fault leaves dispatch untouched.
+    vi.spyOn(TracerProvider.prototype, 'getTracer').mockReturnValue({
+      startSpan: () => {
+        throw new Error('startup fault');
+      },
+    } as unknown as Tracer);
+    const afterStartFault = startTurnQueueWaitTelemetry({ turnId: 'tu_fault_1' });
+    expect(afterStartFault.runInDispatchContext(() => 'ok-1')).toBe('ok-1');
+    expect(() => afterStartFault.finish('cancelled')).not.toThrow();
+
+    // 2. Queue-wait span attribute/status/end faults never mask dispatch errors or throw on finish.
+    vi.spyOn(TracerProvider.prototype, 'getTracer').mockReturnValue({
+      startSpan: () =>
+        ({
+          spanContext: () => ({ traceId: '0'.repeat(32), spanId: '0'.repeat(16), traceFlags: 0 }),
+          setAttribute: () => {
+            throw new Error('attribute fault');
+          },
+          setStatus: () => {
+            throw new Error('status fault');
+          },
+          end: () => {
+            throw new Error('end fault');
+          },
+        }) as unknown as Span,
+    } as unknown as Tracer);
+    const afterEndFault = startTurnQueueWaitTelemetry({ turnId: 'tu_fault_2' });
+    const failure = new Error('runner fault');
+    let caught: unknown;
+    try {
+      afterEndFault.runInDispatchContext(() => {
+        throw failure;
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBe(failure);
+    expect(() => afterEndFault.finish('failure')).not.toThrow();
+
+    // 3. Context frame fault before invocation still invokes dispatch once.
+    vi.spyOn(AsyncLocalStorageContextManager.prototype, 'with').mockImplementationOnce(() => {
+      throw new Error('context frame fault');
+    });
+    let calls = 0;
+    expect(
+      afterEndFault.runInDispatchContext(() => {
+        calls += 1;
+        return 'frame-ok';
+      })
+    ).toBe('frame-ok');
+    expect(calls).toBe(1);
   });
 });
 

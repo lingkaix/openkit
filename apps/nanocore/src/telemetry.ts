@@ -777,6 +777,158 @@ export function createHttpTelemetryMiddleware(): MiddlewareHandler {
   };
 }
 
+/** Closed outcome classes for one Worker queue-wait span. */
+export type QueueWaitOutcome = 'success' | 'cancelled' | 'rejected' | 'failure' | 'unknown';
+
+/** Known Core correlation facts for one queued Worker Turn; never prompts, inputs, or secrets. */
+export interface QueueWaitTelemetryContext {
+  readonly turnId: string;
+  readonly threadId?: string | undefined;
+  readonly workspaceId?: string | undefined;
+}
+
+/**
+ * Private handle for one queued Worker Turn's dispatch context and `worker.queue.wait` span.
+ *
+ * `runInDispatchContext` runs the Turn's runner work under the `worker.turn.dispatch` context
+ * captured at enqueue. `finish` ends the queue-wait span at most once. Telemetry faults never
+ * alter dispatch execution, returned values, or thrown errors.
+ */
+export interface QueueWaitTelemetryHandle {
+  runInDispatchContext<T>(dispatch: () => T): T;
+  finish(outcome: QueueWaitOutcome): void;
+}
+
+const NOOP_QUEUE_WAIT_HANDLE: QueueWaitTelemetryHandle = {
+  runInDispatchContext: (dispatch) => dispatch(),
+  finish: () => undefined,
+};
+
+function runWithContextSafely<T>(
+  manager: AsyncLocalStorageContextManager,
+  context: Context,
+  dispatch: () => T,
+  onFinally?: () => void
+): T {
+  let outcome:
+    | { readonly kind: 'return'; readonly value: T }
+    | { readonly kind: 'throw'; readonly error: unknown }
+    | undefined;
+  try {
+    manager.with(context, () => {
+      // The invocation settles inside the callback, before any frame exit path can interfere.
+      try {
+        const value = dispatch();
+        outcome = { kind: 'return', value };
+        return value;
+      } catch (error) {
+        outcome = { kind: 'throw', error };
+        throw error;
+      }
+    });
+  } catch {
+    // A frame failure is telemetry damage only. When it follows the invocation, the invocation's
+    // own outcome below still decides; a frame error can never replace the result or mask the
+    // dispatch exception. When it precedes the invocation, dispatch runs once after the frame.
+  } finally {
+    if (onFinally) {
+      try {
+        onFinally();
+      } catch {
+        // A telemetry completion failure can never replace the dispatch result or mask its error.
+      }
+    }
+  }
+  if (outcome === undefined) {
+    // The broken frame never reached the invocation; dispatch still runs exactly once.
+    return dispatch();
+  }
+  if (outcome.kind === 'throw') throw outcome.error;
+  return outcome.value;
+}
+
+/**
+ * Starts one Turn's dispatch context and `worker.queue.wait` span when the Turn enters the runner
+ * queue, before waiting for earlier queued work, an agent-work pause, or a free Host place.
+ *
+ * `worker.turn.dispatch` ends immediately so it stays the first span of the Turn and parent of
+ * both `worker.queue.wait` and later lifecycle stages. `worker.queue.wait` records only closed
+ * metadata and existing correlation IDs and stays outside the closed eight-stage histogram.
+ * @param queueContext Existing admitted Turn correlation IDs, never minted for telemetry.
+ * @returns Handle that runs dispatch in the captured context and ends the wait span once.
+ */
+export function startTurnQueueWaitTelemetry(
+  queueContext: QueueWaitTelemetryContext
+): QueueWaitTelemetryHandle {
+  const provider = activeProvider;
+  const manager = activeContextManager;
+  if (!provider || !manager) return NOOP_QUEUE_WAIT_HANDLE;
+  let dispatchContext: Context;
+  try {
+    const tracer = provider.getTracer(SERVICE_NAME);
+    const parent = manager.active();
+    const dispatchSpan = tracer.startSpan(
+      'worker.turn.dispatch',
+      {
+        attributes: { 'openkit.turn.id': queueContext.turnId },
+      },
+      parent
+    );
+    dispatchContext = trace.setSpan(parent, dispatchSpan);
+    try {
+      dispatchSpan.end();
+    } catch {
+      /* Diagnostics cannot change enqueue settlement. */
+    }
+  } catch {
+    return NOOP_QUEUE_WAIT_HANDLE;
+  }
+  let waitSpan: Span | undefined;
+  try {
+    waitSpan = provider.getTracer(SERVICE_NAME).startSpan(
+      'worker.queue.wait',
+      {
+        attributes: {
+          'openkit.turn.id': queueContext.turnId,
+          'openkit.reporting.owner': 'core',
+          ...(queueContext.threadId ? { 'openkit.thread.id': queueContext.threadId } : {}),
+          ...(queueContext.workspaceId ? { 'openkit.workspace.id': queueContext.workspaceId } : {}),
+        },
+      },
+      dispatchContext
+    );
+  } catch {
+    waitSpan = undefined;
+  }
+  let ended = false;
+  return {
+    runInDispatchContext: <T>(dispatch: () => T): T =>
+      runWithContextSafely(manager, dispatchContext, dispatch),
+    finish(outcome: QueueWaitOutcome): void {
+      if (ended || !waitSpan) return;
+      ended = true;
+      try {
+        waitSpan.setAttribute('openkit.outcome.class', outcome);
+        waitSpan.setStatus({
+          code:
+            outcome === 'success'
+              ? SpanStatusCode.OK
+              : outcome === 'failure' || outcome === 'rejected'
+                ? SpanStatusCode.ERROR
+                : SpanStatusCode.UNSET,
+        });
+      } catch {
+        /* Diagnostics cannot change product settlement. */
+      }
+      try {
+        waitSpan.end();
+      } catch {
+        /* Diagnostics cannot change product settlement. */
+      }
+    },
+  };
+}
+
 /**
  * Starts one Turn's dispatch under its private context and ends the initiation span immediately.
  * Async work keeps the ended parent context without holding a span through effect delivery waits.
@@ -804,39 +956,7 @@ export function withTurnDispatchTelemetry<T>(turnId: string, dispatch: () => T):
     // A telemetry startup failure only loses the diagnostic span; dispatch is never suppressed.
     return dispatch();
   }
-  let outcome:
-    | { readonly kind: 'return'; readonly value: T }
-    | { readonly kind: 'throw'; readonly error: unknown }
-    | undefined;
-  try {
-    manager.with(context, () => {
-      // The invocation settles inside the callback, before any frame exit path can interfere.
-      try {
-        const value = dispatch();
-        outcome = { kind: 'return', value };
-        return value;
-      } catch (error) {
-        outcome = { kind: 'throw', error };
-        throw error;
-      }
-    });
-  } catch {
-    // A frame failure is telemetry damage only. When it follows the invocation, the invocation's
-    // own outcome below still decides; a frame error can never replace the result or mask the
-    // dispatch exception. When it precedes the invocation, dispatch runs once after the frame.
-  } finally {
-    try {
-      span.end();
-    } catch {
-      // A telemetry completion failure can never replace the dispatch result or mask its error.
-    }
-  }
-  if (outcome === undefined) {
-    // The broken frame never reached the invocation; dispatch still runs exactly once.
-    return dispatch();
-  }
-  if (outcome.kind === 'throw') throw outcome.error;
-  return outcome.value;
+  return runWithContextSafely(manager, context, dispatch, () => span.end());
 }
 
 /** Returns only the current private initiating context, without consulting global instrumentation. */
