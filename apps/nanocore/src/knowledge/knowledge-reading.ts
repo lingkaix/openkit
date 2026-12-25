@@ -105,6 +105,8 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
   const idOf = ({ id }: NotebookPage) => formatReferenceUri({ scopeId: pageScopeId, objectId: id });
   /** Pages that the model may read. It knows their titles already. */
   const offered = new Map<string, NotebookPage>();
+  /** Pages whose body or snippet the model has actually seen (overview, search hits, reads). */
+  const seen = new Map<string, NotebookPage>();
   const offeredSources = new Set<string>();
   const readTo = new Map<string, number>();
   const readSources = new Map<string, string>();
@@ -113,6 +115,7 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
   /** Shows a part of a page. A part that leaves a gap before it does not complete the page. */
   function showPage(page: NotebookPage, from: number) {
     const id = idOf(page);
+    seen.set(id, page);
     const shownPart = part(page.content, from);
     const before = readTo.get(id) ?? 0;
     readTo.set(id, from <= before ? Math.max(before, from + shownPart.content.length) : before);
@@ -120,7 +123,10 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
   }
 
   const isOpenOverview = overview?.isOpen && !overview.isSensitive;
-  if (overview && isOpenOverview) offered.set(idOf(overview), overview);
+  if (overview && isOpenOverview) {
+    offered.set(idOf(overview), overview);
+    seen.set(idOf(overview), overview);
+  }
 
   const tools: AgentTool[] = [
     agentTool(
@@ -143,6 +149,7 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
             const found = pages.get(reference.objectId) as NotebookPage;
             const pageId = idOf(found);
             offered.set(pageId, found);
+            seen.set(pageId, found);
             return { pageId, title: pageTitle(found), ...page };
           }),
           // Why a page is left out explains what is missing. Its content stays unknown.
@@ -256,11 +263,21 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
       const end = readTo.get(pageId);
       return page && end !== undefined ? { page, isWhole: end >= page.content.length } : null;
     },
-    /** Throws unless everything that the model has seen is still current and open. */
+    /** Throws unless every page the model saw is unchanged and every listed page stays open. */
     assertUnchanged: async (): Promise<void> => {
       await asker.assertCurrent();
       const current = await notebook.refresh();
-      assertPagesUnchanged(current, [...offered.values()]);
+      assertPagesUnchanged(current, [...seen.values()]);
+      for (const { id } of offered.values()) {
+        if (seen.has(idOf({ id } as NotebookPage))) continue;
+        const now = id === current.overview?.id ? current.overview : current.pages.get(id);
+        if (!now?.isOpen || now.isSensitive)
+          throw new OperationError(
+            'knowledge_query_failed',
+            'The notebook changed during this request. Ask again.',
+            409
+          );
+      }
       for (const [id, digest] of readSources)
         if (current.sources.get(id)?.source.contentDigest !== digest)
           throw new OperationError(

@@ -260,10 +260,12 @@ describe('A decision about a Memory Proposal', () => {
     expect(await memory.publishedRevision()).toBe(memory.base.notebookRevision);
   });
 
-  it('changes nothing when another page of the Memory changed since the draft, and the Proposal stays open', async () => {
+  it('changes nothing when the proposed page changed since the draft, and the Proposal stays open', async () => {
     const memory = await memoryOfOnePerson();
     const { ops, context, userId } = memory;
-    const draft = await memory.propose('added');
+    const draft = await draftUserMemoryProposalAsync(
+      memory.draftInput({ 'seed.md': memoryPage(userId, 'Seed', 'Text of the agent.') })
+    );
     const moved = await ops['memory.update'](
       {
         requestId: randomUUID(),
@@ -278,7 +280,7 @@ describe('A decision about a Memory Proposal', () => {
       ops['memory.proposal.decide'](decisionOf(draft, 'accepted'), context)
     ).rejects.toMatchObject(CONFLICT);
     expect(await memory.publishedRevision()).toBe(moved.notebookRevision);
-    expect(await memory.pageText('added')).toBeNull();
+    expect(await memory.pageText('seed')).toContain('Text of the person.');
     expect(
       (await ops['memory.proposal.decide'](decisionOf(draft, 'rejected'), context)).status
     ).toBe('rejected');

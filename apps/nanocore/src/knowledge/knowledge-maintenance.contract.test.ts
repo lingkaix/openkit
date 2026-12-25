@@ -439,8 +439,8 @@ it('Knowledge Manager: publishes on the authority that the Workspace gave, excep
   expect((await pages()).notebookRevision).toBe(published.notebookRevision);
 });
 
-it('Knowledge Manager: does not use its edits when a person changed the notebook meanwhile', async () => {
-  // Automatic Learning And Evidence Assessment: publication on a stale base fails.
+it('Knowledge Manager: publishes beside a person editing another page, and never overwrites a page a person changed meanwhile', async () => {
+  // A-KNW-14: human edits are inputs and are never overwritten; disjoint pages proceed.
   let isHeld = false;
   provider.answer = (request) => {
     const result = lastToolResult(request);
@@ -449,13 +449,32 @@ it('Knowledge Manager: does not use its edits when a person changed the notebook
     isHeld = true;
     return { text: 'Let me think.', hold: true };
   };
-  const asked = call('knowledge.maintain', { instruction: 'Write about the moon.' });
+  const disjoint = call('knowledge.maintain', { instruction: 'Write about the moon.' });
   await expect.poll(provider.waiting, { timeout: 20_000 }).toBe(1);
   await write('sun', 'Sun', 'It is hot.');
   provider.settle('complete');
-  expect(ok(await asked)).toMatchObject({
+  expect(ok(await disjoint)).toMatchObject({ outcome: 'published' });
+  expect(await read('sun')).toContain('It is hot.');
+  expect(await read('moon')).toContain('It is far.');
+
+  // When a person creates or changes the same page during the run, the run's edit is refused.
+  isHeld = false;
+  provider.answer = (request) => {
+    const result = lastToolResult(request);
+    if (result === undefined)
+      return edit({ path: 'star.md', content: text('star', 'Agent star text.') });
+    if (isHeld) return finish('The star.');
+    isHeld = true;
+    return { text: 'Let me think.', hold: true };
+  };
+  const samePage = call('knowledge.maintain', { instruction: 'Write about the star.' });
+  await expect.poll(provider.waiting, { timeout: 20_000 }).toBe(1);
+  await write('star', 'Star', 'Human star text.');
+  provider.settle('complete');
+  expect(ok(await samePage)).toMatchObject({
     outcome: 'failed',
     summary: expect.stringContaining('changed during this run'),
   });
-  expect((await pages()).pages.map(({ id }: Any) => id)).not.toContain('moon');
+  expect(await read('star')).toContain('Human star text.');
+  expect(await read('star')).not.toContain('Agent star text.');
 });

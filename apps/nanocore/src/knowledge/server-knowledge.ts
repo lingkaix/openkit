@@ -33,6 +33,7 @@ import {
   readServerNotebookPages,
   readServerNotebookRevision,
   readServerProposal,
+  readServerProposalForRevisionAsync,
   restoreServerNotebookPagesAsync,
   unmaskServerNotebookPagesAsync,
 } from './server-knowledge-service.js';
@@ -85,6 +86,8 @@ export function createServerKnowledgeOperations(
       keepSource: (information, given) => keepServerSource(dataRoot, information, given),
       publish: (copy, delegation) => publishMaintainedServerNotebook(dataRoot, copy, delegation),
       propose: (copy) => proposeMaintainedServerNotebook(dataRoot, copy),
+      readProposal: (proposalId, during) =>
+        readServerProposalForRevisionAsync({ dataRoot, caller, signal: during }, proposalId),
       effect: (requestId) => readServerMaintenanceEffect({ dataRoot, caller }, requestId),
       mapError: mapKnowledgeError,
     };

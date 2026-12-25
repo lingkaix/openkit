@@ -79,6 +79,7 @@ import {
   type NotebookPages,
   readNotebookPages,
 } from './notebook-pages.js';
+import type { RevisingProposalContext } from './notebook-rebase.js';
 import { resolveRegisteredKnowledgeSourceReference } from './okf.js';
 import {
   ensureWorkspaceKnowledgeInitialized,
@@ -88,6 +89,7 @@ import {
   proposeMaintainedNotebook,
   publishMaintainedNotebook,
   readHeadOffMain,
+  readWorkspaceProposalForRevisionAsync,
 } from './workspace-knowledge-service.js';
 
 /*
@@ -161,9 +163,16 @@ export interface MaintainedNotebook {
     copy: NotebookCopy,
     delegation: NotebookDelegation
   ) => Promise<{ readonly notebookRevision: string }>;
-  readonly propose: (
-    copy: NotebookCopy
-  ) => Promise<{ readonly proposalId: string; readonly candidateRevision: string }>;
+  readonly propose: (copy: NotebookCopy) => Promise<{
+    readonly proposalId: string;
+    readonly versionNumber: number;
+    readonly candidateRevision: string;
+  }>;
+  /** Reads an open Proposal that a maintenance run was asked to revise onto the current head. */
+  readonly readProposal: (
+    proposalId: string,
+    signal?: AbortSignal
+  ) => Promise<RevisingProposalContext>;
   /** What the run with this request id has left in the notebook. */
   readonly effect: (requestId: string) => Promise<MaintenanceEffect>;
   readonly mapError: (error: unknown) => never;
@@ -314,33 +323,38 @@ export function createNotebookMaintenance(
     context: AdmittedOperationContext,
     notebook: NotebookPages,
     summary: string,
-    copy: Copy
+    copy: Copy,
+    proposalId?: string
   ): Promise<Omit<MaintenanceOutcome, 'threadId' | 'turnId'>> {
     const baseRevision = notebook.revision;
     if (copy.size === 0) return { outcome: 'no-change', notebookRevision: baseRevision, summary };
-    const maintained = {
+    const maintained: NotebookCopy = {
       requestId: maintenanceEffectRequestId(run.turn.id),
+      ...(proposalId === undefined ? {} : { proposalId }),
       baseRevision,
       summary,
       changes: Object.fromEntries(copy),
       context,
     };
     const given = delegationOf(home);
-    const needsPerson = [...copy].some(([path, content]) => {
-      if (content === null) return true;
-      if (given?.reviewRequiredPageIds.includes(path.slice(0, -'.md'.length))) return true;
-      // While a Workspace/Server mask is active, any new agent page citing its recorded sources
-      // requires a person's decision via Proposal instead of auto-publishing.
-      if (notebook.suppressions.suppressedSourceReferences.size > 0) {
-        const parsed = readNotebookPage(
-          path.slice(0, -'.md'.length),
-          content,
-          home.ownerScope.kind
-        );
-        if (notebook.suppressions.requiresPersonForSourceRefs(parsed.sourceReferences)) return true;
-      }
-      return false;
-    });
+    const needsPerson =
+      proposalId !== undefined ||
+      [...copy].some(([path, content]) => {
+        if (content === null) return true;
+        if (given?.reviewRequiredPageIds.includes(path.slice(0, -'.md'.length))) return true;
+        // While a Workspace/Server mask is active, any new agent page citing its recorded sources
+        // requires a person's decision via Proposal instead of auto-publishing.
+        if (notebook.suppressions.suppressedSourceReferences.size > 0) {
+          const parsed = readNotebookPage(
+            path.slice(0, -'.md'.length),
+            content,
+            home.ownerScope.kind
+          );
+          if (notebook.suppressions.requiresPersonForSourceRefs(parsed.sourceReferences))
+            return true;
+        }
+        return false;
+      });
     if (given && !needsPerson) {
       const delegation: NotebookDelegation = {
         authority: given.authority,
@@ -385,7 +399,16 @@ export function createNotebookMaintenance(
         await reading.assertUnchanged();
         const complete =
           task.kind === 'tell' && home.completeTold ? home.completeTold(copy, notebook) : copy;
-        const result = await store(home, run, context, notebook, summary, complete);
+        const revisingProposalId = task.kind === 'maintain' ? task.input.proposalId : undefined;
+        const result = await store(
+          home,
+          run,
+          context,
+          notebook,
+          summary,
+          complete,
+          revisingProposalId
+        );
         outcome = { threadId: run.turn.threadId, turnId: run.turn.id, ...result };
         return shown({ outcome: outcome.outcome });
       } catch (error) {
@@ -397,7 +420,10 @@ export function createNotebookMaintenance(
           return guidance(
             'Nothing was stored. An edited page seems to hold a credential. Leave the value out, then hand the pages in again.'
           );
-        if (error instanceof NotebookError && error.code === 'conflict')
+        if (
+          (error instanceof NotebookError && error.code === 'conflict') ||
+          (error instanceof OperationError && error.code === 'conflict')
+        )
           failure = refused(
             'conflict',
             'The notebook changed during this run, so its edits were not used.'
@@ -525,6 +551,10 @@ export function createNotebookMaintenance(
           references,
         };
       }
+      const revisingProposal =
+        task.kind === 'maintain' && task.input.proposalId
+          ? await home.readProposal(task.input.proposalId, signal)
+          : null;
       // Whoever reads this Thread reads what the run says, so nothing else than they may read comes in.
       const notebook = await home.read(turn.threadId, signal);
       await receiveNotebookInfluence(asker.scope, turn.id, notebook);
@@ -535,7 +565,12 @@ export function createNotebookMaintenance(
       const open = [...notebook.pages.values()]
         .filter((page) => page.isOpen && !page.isSensitive)
         .sort((left, right) => compareCodeUnits(left.id, right.id));
-      const wanted = new Set(task.kind === 'maintain' ? task.input.pageIds : []);
+      const wanted = new Set([
+        ...(task.kind === 'maintain' ? (task.input.pageIds ?? []) : []),
+        ...(revisingProposal
+          ? revisingProposal.changedPaths.map((path) => path.slice(0, -'.md'.length))
+          : []),
+      ]);
       const listed = [
         ...open.filter(({ id }) => wanted.has(id)),
         ...open.filter(({ id }) => !wanted.has(id)),
@@ -591,6 +626,7 @@ export function createNotebookMaintenance(
           now: new Date().toISOString(),
           instructions,
           ...(information ? { information } : {}),
+          ...(revisingProposal ? { revisingProposal } : {}),
           sources,
           pages: listed.map((page) => ({
             path: `${page.id}.md`,
@@ -682,6 +718,7 @@ export function createNotebookMaintenance(
         outcome: 'review-required',
         notebookRevision,
         proposalId: effect.proposalId,
+        ...(effect.versionNumber ? { versionNumber: effect.versionNumber } : {}),
         summary: `A Proposal was kept before the run stopped. ${why}`,
       };
     return {
@@ -712,35 +749,48 @@ export function createNotebookMaintenance(
     // The run and its result outlive the caller's connection.
     const history: HistoryScope = { dataRoot, owner, caller };
     const isAskedHere = home.ownerScope.kind === 'workspace';
+    const target = await historyTarget({ ...history, signal }, 'write');
+    const maintainCommand = {
+      owner,
+      caller,
+      command: home.commands[task.kind],
+      requestId,
+      conditions: isAskedHere || !askedIn ? conditions : { ...conditions, askedIn },
+      notebookRevision: await home.currentRevision(),
+      contentRoot: contentMount(dataRoot, owner).root,
+      actor: actorRef,
+      ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+      name: home.threadName,
+      request: instructionsOf(home, task),
+      asking: isAskedHere ? asking : null,
+      ingress: context.ingress,
+      ...(isScheduledMaintenance(requestId) ? { trigger: 'schedule' as const } : {}),
+      ...(asking && !isAskedHere
+        ? {
+            askingElsewhere: {
+              id: asking.turnId ?? asking.threadId,
+              // What is not known about the asking work counts as influenced.
+              externallyInfluenced: asking.externallyInfluenced !== false,
+            },
+          }
+        : {}),
+      captureCoverage: captureCoverageOf(runtimeConfig.current(), workspaceIdOf(owner)),
+    };
+    if (task.kind === 'maintain' && task.input.proposalId) {
+      const existingTurn = await getCoreStorageClient(dataRoot).findReplay(
+        target,
+        knowledgeWorkOperations.ops.maintain,
+        maintainCommand,
+        { signal }
+      );
+      if (!existingTurn) {
+        await home.readProposal(task.input.proposalId, signal);
+      }
+    }
     const { value: turn, replayed } = await getCoreStorageClient(dataRoot).write(
-      await historyTarget({ ...history, signal }, 'write'),
+      target,
       knowledgeWorkOperations.ops.maintain,
-      {
-        owner,
-        caller,
-        command: home.commands[task.kind],
-        requestId,
-        conditions: isAskedHere || !askedIn ? conditions : { ...conditions, askedIn },
-        notebookRevision: await home.currentRevision(),
-        contentRoot: contentMount(dataRoot, owner).root,
-        actor: actorRef,
-        ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-        name: home.threadName,
-        request: instructionsOf(home, task),
-        asking: isAskedHere ? asking : null,
-        ingress: context.ingress,
-        ...(isScheduledMaintenance(requestId) ? { trigger: 'schedule' as const } : {}),
-        ...(asking && !isAskedHere
-          ? {
-              askingElsewhere: {
-                id: asking.turnId ?? asking.threadId,
-                // What is not known about the asking work counts as influenced.
-                externallyInfluenced: asking.externallyInfluenced !== false,
-              },
-            }
-          : {}),
-        captureCoverage: captureCoverageOf(runtimeConfig.current(), workspaceIdOf(owner)),
-      },
+      maintainCommand,
       { signal }
     );
     const startModel = () =>
@@ -805,6 +855,13 @@ export function createKnowledgeMaintenanceOperations(
       publish: (copy, delegation) =>
         publishMaintainedNotebook(dataRoot, { ...copy, workspaceId }, delegation),
       propose: (copy) => proposeMaintainedNotebook(dataRoot, { ...copy, workspaceId }),
+      readProposal: (proposalId, during) =>
+        readWorkspaceProposalForRevisionAsync(
+          dataRoot,
+          workspaceId,
+          proposalId,
+          during ? { ...context, signal: during } : context
+        ),
       effect: async (requestId) =>
         getCoreStorageClient(dataRoot).read(
           await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),

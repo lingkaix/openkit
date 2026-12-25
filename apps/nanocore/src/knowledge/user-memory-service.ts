@@ -75,8 +75,11 @@ import {
 import { withNotebookGate } from './notebook-gate.js';
 import {
   assertTouchedPathsUnchanged,
+  filterStaleOpenProposalsAsync,
   headCheckFailedError,
+  type RevisingProposalContext,
   resolveEditBaseAsync,
+  resolveProposalDraftTarget,
 } from './notebook-rebase.js';
 import {
   type ActiveNotebookSuppressions,
@@ -1117,7 +1120,9 @@ export async function draftUserMemoryProposalAsync(input: {
   readonly userId: string;
   readonly caller: StorageCaller;
   readonly requestId: string;
+  readonly proposalId?: string | undefined;
   readonly baseRevision: string;
+  readonly allowUnrelatedHeadMove?: boolean | undefined;
   readonly changes: Readonly<Record<string, string | null>>;
   readonly summary: string;
   readonly producer: ActorRef;
@@ -1156,7 +1161,30 @@ export async function draftUserMemoryProposalAsync(input: {
     if (!loaded) {
       throw new NotebookError('conflict');
     }
-    const proposalId = knowledgeProposalId(ownerScope, loaded.knowledgeBaseId, producer, requestId);
+    const existingProposal = input.proposalId
+      ? (
+          await getCoreStorageClient(dataRoot).read(
+            target,
+            userNotebookStorageOperations.ops.read,
+            { userId, caller, proposalId: input.proposalId },
+            { signal }
+          )
+        ).proposal
+      : null;
+    const { proposalId, versionNumber } = resolveProposalDraftTarget({
+      requestedProposalId: input.proposalId,
+      derivedProposalId: knowledgeProposalId(
+        ownerScope,
+        loaded.knowledgeBaseId,
+        producer,
+        requestId
+      ),
+      existing: existingProposal,
+      knowledgeBaseId: loaded.knowledgeBaseId,
+      kind: proposalKind,
+      actor: producer,
+      requestId,
+    });
     const semanticInput = {
       userId,
       proposalId,
@@ -1176,9 +1204,9 @@ export async function draftUserMemoryProposalAsync(input: {
         requestId,
         actor: producer,
         proposalId,
-        versionNumber: 1,
+        versionNumber,
         baseRevision,
-        kind: 'edit',
+        kind: proposalKind,
         requireHeadMatchesBase: true,
         semanticInput,
       },
@@ -1201,11 +1229,24 @@ export async function draftUserMemoryProposalAsync(input: {
       };
     }
 
-    if (loaded.notebookRevision !== baseRevision) {
-      throw new NotebookError('conflict');
+    let commitBaseRevision = baseRevision;
+    let baseFiles: Readonly<Record<string, string>>;
+    if (input.allowUnrelatedHeadMove) {
+      const resolved = await resolveEditBaseAsync(
+        loaded.notebook,
+        baseRevision,
+        loaded.notebookRevision
+      );
+      assertTouchedPathsUnchanged(resolved.seenFiles, resolved.headFiles, Object.keys(changes));
+      commitBaseRevision = resolved.headRevision;
+      baseFiles = resolved.headFiles;
+    } else {
+      if (loaded.notebookRevision !== baseRevision) {
+        throw new NotebookError('conflict');
+      }
+      baseFiles = (await loaded.notebook.readRevisionAsync(baseRevision)).files;
     }
     const createdAt = input.createdAt ?? new Date().toISOString();
-    const baseRev = await loaded.notebook.readRevisionAsync(baseRevision);
     const attributedChanges: Record<string, string | null> = Object.create(null);
     for (const [path, content] of Object.entries(changes)) {
       attributedChanges[path] =
@@ -1214,7 +1255,7 @@ export async function draftUserMemoryProposalAsync(input: {
           : attributedNotebookPageBytes(path, content, ownerScope, 'accepted', {
               actor: producer,
               at: createdAt,
-              previousContent: baseRev.files[path] ?? null,
+              previousContent: baseFiles[path] ?? null,
             });
     }
     let forgetRemovedIds: readonly string[] = [];
@@ -1228,21 +1269,21 @@ export async function draftUserMemoryProposalAsync(input: {
         throw new NotebookError('invalid_request');
       }
       forgetRemovedIds = [...removedIds];
-      const { changed: navChanges } = stripSuppressedNavigationLinks(baseRev.files, removedIds);
+      const { changed: navChanges } = stripSuppressedNavigationLinks(baseFiles, removedIds);
       for (const [navPath, navContent] of Object.entries(navChanges)) {
         if (!Object.hasOwn(attributedChanges, navPath)) {
           attributedChanges[navPath] = navContent;
         }
       }
     }
-    const diff = computeUserProposalDiffFromBase(baseRev.files, attributedChanges);
+    const diff = computeUserProposalDiffFromBase(baseFiles, attributedChanges);
     await validateUserProposalCandidateAsync({
       dataRoot,
       loaded,
       userId,
       caller,
-      baseRevision,
-      baseFiles: baseRev.files,
+      baseRevision: commitBaseRevision,
+      baseFiles,
       candidateFiles: diff.candidateFiles,
       changedPaths: diff.changedPaths,
       sourceReferences,
@@ -1252,7 +1293,7 @@ export async function draftUserMemoryProposalAsync(input: {
 
     const contentDigest = digestProposalChanges(diff.changeEntries);
     const candidateRevision = await loaded.notebook.prepareAsync({
-      baseRevision,
+      baseRevision: commitBaseRevision,
       changes: diff.effectiveChanges,
       metadata: {
         summary,
@@ -1265,12 +1306,16 @@ export async function draftUserMemoryProposalAsync(input: {
         sourceReferences,
         externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
           loaded.notebook,
-          baseRevision,
-          { actorRef: producer }
+          commitBaseRevision,
+          { actorRef: producer },
+          commitBaseRevision === baseRevision ? [] : [baseRevision]
         ),
       },
     });
-    await loaded.notebook.verifyCandidateForPublishAsync({ baseRevision, candidateRevision });
+    await loaded.notebook.verifyCandidateForPublishAsync({
+      baseRevision: commitBaseRevision,
+      candidateRevision,
+    });
     await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), signal);
 
     const committed = await getCoreStorageClient(dataRoot).write(
@@ -1282,9 +1327,9 @@ export async function draftUserMemoryProposalAsync(input: {
         requestId,
         actor: producer,
         proposalId,
-        versionNumber: 1,
+        versionNumber,
         knowledgeBaseId: loaded.knowledgeBaseId,
-        baseRevision,
+        baseRevision: commitBaseRevision,
         proposedRevision: candidateRevision,
         kind: proposalKind,
         requireHeadMatchesBase: true,
@@ -1297,7 +1342,7 @@ export async function draftUserMemoryProposalAsync(input: {
       await loaded.notebook
         .syncProposalRefAsync({
           proposalId,
-          versionNumber: 1,
+          versionNumber: committed.value.version.versionNumber,
           proposedRevision: candidateRevision,
         })
         .catch(() => undefined);
@@ -1612,6 +1657,7 @@ export interface MaintainedMemoryEdit {
   readonly userId: string;
   /** The same for each attempt of one run, so that the run changes the Memory at most once. */
   readonly requestId: string;
+  readonly proposalId?: string | undefined;
   readonly baseRevision: string;
   readonly summary: string;
   readonly changes: Readonly<Record<string, string | null>>;
@@ -1640,23 +1686,172 @@ export async function publishMaintainedMemory(
 export async function proposeMaintainedMemory(
   dataRoot: string,
   { changes, context, ...edit }: MaintainedMemoryEdit
-): Promise<{ readonly proposalId: string; readonly candidateRevision: string }> {
+): Promise<{
+  readonly proposalId: string;
+  readonly versionNumber: number;
+  readonly candidateRevision: string;
+}> {
   const { caller, actorRef: producer, signal } = context;
   const sourceReferences = Object.entries(changes).flatMap(([path, content]) => {
     if (content === null) return [];
     const parsed = parseOkfDocument({ path, content });
     return parsed.ok ? (extractOkfSourceReferences(parsed.document) ?? []) : [];
   });
-  const { proposalId, candidateRevision } = await draftUserMemoryProposalAsync({
+  const { proposalId, versionNumber, candidateRevision } = await draftUserMemoryProposalAsync({
     ...edit,
     dataRoot,
     caller,
     producer,
     signal,
+    allowUnrelatedHeadMove: true,
     changes,
     sourceReferences: [...new Set(sourceReferences)].sort(compareCodeUnits),
   });
-  return { proposalId, candidateRevision };
+  return { proposalId, versionNumber, candidateRevision };
+}
+
+async function readStoredUserProposalAsync(
+  dataRoot: string,
+  userId: string,
+  caller: StorageCaller,
+  proposalId: string,
+  signal?: AbortSignal,
+  options?: { readonly allowSuppressed?: boolean | undefined }
+) {
+  if (!/^kp_[a-f0-9]{64}$/.test(proposalId)) {
+    throw new NotebookError('invalid_request');
+  }
+  const dbExists = await pathExists(userDbPath(dataRoot, userId), signal);
+  if (!dbExists) {
+    throw new OperationError('not_found', 'Memory Proposal not found.', 404);
+  }
+  const snapshot = await getCoreStorageClient(dataRoot).read(
+    userTarget(dataRoot, userId),
+    userNotebookStorageOperations.ops.read,
+    { userId, caller, proposalId },
+    { signal }
+  );
+  if (!snapshot.proposal) {
+    throw new OperationError('not_found', 'Memory Proposal not found.', 404);
+  }
+  if (!snapshot.head) {
+    throw new NotebookError('recovery_required');
+  }
+  const loaded = await loadExistingUserMemoryAsync(dataRoot, userId, caller, signal);
+  if (!loaded || loaded.notebookRevision !== snapshot.head.notebookCommit) {
+    throw new NotebookError('recovery_required');
+  }
+  const verified = await verifyProposalVersionInGitAsync({
+    loaded,
+    proposalState: snapshot.proposal,
+    headCommit: snapshot.head.notebookCommit,
+  });
+  if (!options?.allowSuppressed) {
+    await assertPagesNotSuppressedAsync(dataRoot, userId, caller, verified.paths, signal);
+  }
+  return {
+    loaded,
+    head: snapshot.head,
+    proposalState: snapshot.proposal,
+    verified,
+    status: snapshot.proposal.status,
+    paths: verified.paths,
+    changes: verified.changes,
+    baseFiles: verified.baseFiles,
+    candidateFiles: verified.candidateFiles,
+  };
+}
+
+/**
+ * Refuses to show a Proposal that comes from something that the person forgot: its pages cite that
+ * Source, or it was drafted when the forgotten page was there to be read. Such a Proposal can no
+ * longer be accepted. The person can still reject it, and it stays hidden then: only what they
+ * accepted became a page of its own.
+ */
+async function assertProposalNotForgottenAsync(
+  dataRoot: string,
+  selected: Awaited<ReturnType<typeof readStoredUserProposalAsync>>,
+  userId: string,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<void> {
+  const { baseFiles, candidateFiles, loaded, paths, verified, status } = selected;
+  const { knowledgeBaseId, notebook, scopeSchemaText } = loaded;
+  if (status !== 'accepted') {
+    await assertPagesNotSuppressedAsync(dataRoot, userId, caller, Object.keys(baseFiles), signal);
+  }
+  const rawSources = await notebook.readSourcePointersAsync(verified.version.proposedRevision);
+  const pointers = await decodeUserSourcePointers({
+    userId,
+    knowledgeBaseId,
+    scopeSchemaText,
+    rawSources,
+  });
+  const pages = filesAt(candidateFiles, paths);
+  if (await citesForgottenSource(dataRoot, userId, caller, pages, pointers, signal))
+    throw new MemoryPageUnavailableError();
+}
+
+/** Reads an open User Memory Proposal for revision onto the current head. */
+export async function readUserProposalForRevisionAsync(
+  dataRoot: string,
+  userId: string,
+  proposalId: string,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<RevisingProposalContext> {
+  const selected = await readStoredUserProposalAsync(dataRoot, userId, caller, proposalId, signal);
+  await assertProposalNotForgottenAsync(dataRoot, selected, userId, caller, signal);
+  if (
+    selected.proposalState.status === 'accepted' ||
+    selected.proposalState.status === 'rejected' ||
+    selected.proposalState.status === 'reversed'
+  ) {
+    throw new OperationError(
+      'conflict',
+      'Cannot revise a Memory Proposal that is already decided.',
+      409
+    );
+  }
+  const { verified } = selected;
+  return {
+    proposalId: verified.version.proposalId,
+    versionNumber: verified.version.versionNumber,
+    baseRevision: verified.version.baseRevision,
+    candidateRevision: verified.version.proposedRevision,
+    summary: verified.metadata.summary,
+    changedPaths: [...selected.paths],
+    changes: selected.paths.map((path) => ({
+      path,
+      previousBase: selected.baseFiles[path] ?? null,
+      proposed: selected.candidateFiles[path] ?? null,
+    })),
+  };
+}
+
+/** Lists open User Memory Proposals whose touched pages moved since their latest version's base. */
+export async function listStaleOpenUserProposalsAsync(
+  dataRoot: string,
+  userId: string,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<readonly { readonly proposalId: string; readonly versionNumber: number }[]> {
+  if (!(await pathExists(userDbPath(dataRoot, userId), signal))) return [];
+  const loaded = await loadExistingUserMemoryAsync(dataRoot, userId, caller, signal);
+  if (!loaded) return [];
+  const snap = await getCoreStorageClient(dataRoot).read(
+    userTarget(dataRoot, userId),
+    userNotebookStorageOperations.ops.read,
+    { userId, caller, includeProposals: true },
+    { signal }
+  );
+  const suppressions = indexActiveSuppressions('user', snap.suppressions);
+  return filterStaleOpenProposalsAsync(
+    loaded.notebook,
+    loaded.notebookRevision,
+    snap.proposals,
+    suppressions
+  );
 }
 
 /** Creates the deterministic User Memory operations on the shared off-Main storage path. */
@@ -1803,87 +1998,6 @@ export function createUserMemoryOperationImplementations(dependencies: {
         before: before[path] ?? null,
         after: after[path] ?? null,
       }));
-  }
-
-  async function readStoredUserProposalAsync(
-    dataRoot: string,
-    userId: string,
-    caller: StorageCaller,
-    proposalId: string,
-    signal?: AbortSignal,
-    options?: { readonly allowSuppressed?: boolean | undefined }
-  ) {
-    if (!/^kp_[a-f0-9]{64}$/.test(proposalId)) {
-      throw new NotebookError('invalid_request');
-    }
-    const dbExists = await pathExists(userDbPath(dataRoot, userId), signal);
-    if (!dbExists) {
-      throw new OperationError('not_found', 'Memory Proposal not found.', 404);
-    }
-    const snapshot = await getCoreStorageClient(dataRoot).read(
-      userTarget(dataRoot, userId),
-      userNotebookStorageOperations.ops.read,
-      { userId, caller, proposalId },
-      { signal }
-    );
-    if (!snapshot.proposal) {
-      throw new OperationError('not_found', 'Memory Proposal not found.', 404);
-    }
-    if (!snapshot.head) {
-      throw new NotebookError('recovery_required');
-    }
-    const loaded = await loadExistingUserMemoryAsync(dataRoot, userId, caller, signal);
-    if (!loaded || loaded.notebookRevision !== snapshot.head.notebookCommit) {
-      throw new NotebookError('recovery_required');
-    }
-    const verified = await verifyProposalVersionInGitAsync({
-      loaded,
-      proposalState: snapshot.proposal,
-      headCommit: snapshot.head.notebookCommit,
-    });
-    if (!options?.allowSuppressed) {
-      await assertPagesNotSuppressedAsync(dataRoot, userId, caller, verified.paths, signal);
-    }
-    return {
-      loaded,
-      head: snapshot.head,
-      proposalState: snapshot.proposal,
-      verified,
-      status: snapshot.proposal.status,
-      paths: verified.paths,
-      changes: verified.changes,
-      baseFiles: verified.baseFiles,
-      candidateFiles: verified.candidateFiles,
-    };
-  }
-
-  /**
-   * Refuses to show a Proposal that comes from something that the person forgot: its pages cite that
-   * Source, or it was drafted when the forgotten page was there to be read. Such a Proposal can no
-   * longer be accepted. The person can still reject it, and it stays hidden then: only what they
-   * accepted became a page of its own.
-   */
-  async function assertProposalNotForgottenAsync(
-    selected: Awaited<ReturnType<typeof readStoredUserProposalAsync>>,
-    userId: string,
-    caller: StorageCaller,
-    signal?: AbortSignal
-  ): Promise<void> {
-    const { baseFiles, candidateFiles, loaded, paths, verified, status } = selected;
-    const { knowledgeBaseId, notebook, scopeSchemaText } = loaded;
-    if (status !== 'accepted') {
-      await assertPagesNotSuppressedAsync(dataRoot, userId, caller, Object.keys(baseFiles), signal);
-    }
-    const rawSources = await notebook.readSourcePointersAsync(verified.version.proposedRevision);
-    const pointers = await decodeUserSourcePointers({
-      userId,
-      knowledgeBaseId,
-      scopeSchemaText,
-      rawSources,
-    });
-    const pages = filesAt(candidateFiles, paths);
-    if (await citesForgottenSource(dataRoot, userId, caller, pages, pointers, signal))
-      throw new MemoryPageUnavailableError();
   }
 
   return {
@@ -2822,7 +2936,13 @@ export function createUserMemoryOperationImplementations(dependencies: {
           input.proposalId,
           context.signal
         );
-        await assertProposalNotForgottenAsync(selected, userId, context.caller, context.signal);
+        await assertProposalNotForgottenAsync(
+          dataRoot,
+          selected,
+          userId,
+          context.caller,
+          context.signal
+        );
         const previousVersionRow =
           selected.verified.version.versionNumber > 1
             ? selected.proposalState.versions.find(
