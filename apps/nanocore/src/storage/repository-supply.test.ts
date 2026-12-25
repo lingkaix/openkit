@@ -31,7 +31,7 @@ function makeActor(userId: string): Actor {
 
 function makeContext(
   userId: string,
-  options?: { readonly recheckAdmission?: () => Promise<void> | void }
+  options?: { readonly recheckAdmission?: () => Promise<void> }
 ): AdmittedOperationContext {
   const actor = makeActor(userId);
   return {
@@ -40,6 +40,7 @@ function makeContext(
     actor,
     actorRef: { kind: 'user', id: userId },
     caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+    scope: { kind: 'server' },
     delivery: 'human',
     signal: new AbortController().signal,
     ...(options?.recheckAdmission ? { recheckAdmission: options.recheckAdmission } : {}),

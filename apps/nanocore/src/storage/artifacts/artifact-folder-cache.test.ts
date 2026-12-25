@@ -173,13 +173,15 @@ describe('source-version ZIP folder cache', () => {
     );
     let authorized = true;
     const actual = ZipFile.prototype.openReadStreamPromise;
-    vi.spyOn(ZipFile.prototype, 'openReadStreamPromise').mockImplementationOnce(
-      async function (entry, options) {
-        const stream = await actual.call(this, entry, options);
-        authorized = false;
-        return stream;
-      }
-    );
+    vi.spyOn(ZipFile.prototype, 'openReadStreamPromise').mockImplementationOnce(async function (
+      this: ZipFile,
+      entry,
+      options
+    ) {
+      const stream = await actual.call(this, entry, options);
+      authorized = false;
+      return stream;
+    });
     vi.mocked(rm).mockRejectedValue(new Error('Synthetic cleanup refusal.'));
     await expect(
       ensureArtifactFolderSnapshot({
@@ -220,13 +222,15 @@ describe('source-version ZIP folder cache', () => {
     const state = await original('valid-file');
     let authorized = true;
     const actual = ZipFile.prototype.openReadStreamPromise;
-    vi.spyOn(ZipFile.prototype, 'openReadStreamPromise').mockImplementationOnce(
-      async function (entry, options) {
-        const stream = await actual.call(this, entry, options);
-        authorized = false;
-        return stream;
-      }
-    );
+    vi.spyOn(ZipFile.prototype, 'openReadStreamPromise').mockImplementationOnce(async function (
+      this: ZipFile,
+      entry,
+      options
+    ) {
+      const stream = await actual.call(this, entry, options);
+      authorized = false;
+      return stream;
+    });
     await expect(
       ensureArtifactFolderSnapshot({
         ...state,

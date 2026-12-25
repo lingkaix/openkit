@@ -160,7 +160,6 @@ async function decide(
     decision,
     feedback: null,
     rangeFeedback: null,
-    followUp: null,
     ...input,
   });
   return response;

@@ -15,7 +15,7 @@ import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
 import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
-import { createAuthMiddleware } from '../auth/middleware.js';
+import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js';
 import { disableCanonicalUserInTx } from '../auth/user-lifecycle.js';
 import { acquireDataRootLock, DataRootLockError, dataRootLockPath } from '../bootstrap/lock.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
@@ -264,7 +264,7 @@ describe('stopped-server administrator recovery', () => {
       expect(output.join('')).not.toContain(outputPath);
       expect(output.join('')).not.toContain(tokenRow.token_hash);
 
-      const app = new Hono();
+      const app = new Hono<{ Variables: AuthVariables }>();
       app.use(
         '/api/*',
         createAuthMiddleware('server', undefined, {

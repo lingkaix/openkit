@@ -22,7 +22,7 @@ afterAll(disposeCores);
 async function seedWorkspaceWithContent(
   core: Core,
   workspaceId: string,
-  session: { cookie: string }
+  session: Readonly<Record<string, string>>
 ) {
   const thread = ok(
     await core.call(

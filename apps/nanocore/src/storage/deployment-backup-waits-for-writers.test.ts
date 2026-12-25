@@ -41,7 +41,7 @@ it('A-STO-34: a deployment backup holds the whole change of a notebook that bega
     })
   );
   await delay(100);
-  const backup = operations['backup.create']({}, { signal: new AbortController().signal });
+  const backup = operations['backup.create']();
   await Promise.race([backup, delay(3_000)]);
   finish();
   const { backupId } = await backup;

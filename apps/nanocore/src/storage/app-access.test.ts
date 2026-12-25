@@ -33,7 +33,7 @@ const probe = {
   validateOutput: (value: unknown) => value,
 };
 const registry = createStorageOperationRegistry([
-  defineOwnerStorageOperations('LightApps', {
+  defineOwnerStorageOperations('Light Apps', {
     read: { ...probe, kind: 'read', op: 'probe.app.read', handler: () => 'read' },
     write: {
       ...probe,

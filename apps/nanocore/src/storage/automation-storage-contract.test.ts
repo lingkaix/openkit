@@ -455,10 +455,13 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const autoAudits = audits.filter(
       (a) => a.action === 'automation.fire' || a.action === 'automation.admission.accepted'
     );
-    expect(defAudits.every((a) => a.actor.kind === 'user' && a.actor.id === userId)).toBe(true);
+    expect(
+      defAudits.every((a) => a.actor !== null && a.actor.kind === 'user' && a.actor.id === userId)
+    ).toBe(true);
     expect(
       autoAudits.every(
         (a) =>
+          a.actor !== null &&
           a.actor.kind === 'automation' &&
           a.actor.id === created.id &&
           a.actor.responsibleUserId === userId
@@ -548,7 +551,6 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const operations = createAutomationOperationImplementations({
       automationStore: store,
       coreDb,
-      store: undefined,
     });
     const historyResp = await operations['automation.history'](
       { automationId: created.id, limit: 20 },
@@ -2283,12 +2285,12 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       dataRoot,
       automationStore: reopenedStore2,
       whileAdmitting: alone,
-      resolveSelection: async (occ) => {
+      resolveSelection: async () => {
         await endTurn(historyScope, poll2Source.turnId, {
           outcome: 'completed',
           completedAt: '2026-12-22T05:05:30.000Z',
         });
-        return deps.resolveSelection(occ);
+        return deps.resolveSelection();
       },
       beginAutomationTurn: async () => {},
       verifyPollWorker: deps.verifyPollWorker,

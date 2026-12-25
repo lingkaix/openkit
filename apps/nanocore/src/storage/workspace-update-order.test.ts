@@ -57,7 +57,6 @@ function makeAdminCaller(userId: string): UserStorageCaller {
     kind: 'user',
     userId,
     isDeploymentAdministrator: true,
-    sessionId: null,
   };
 }
 
@@ -74,17 +73,11 @@ function makeAdminContext(
     actor: {
       userId,
       kind: 'local',
-      isDeploymentAdministrator: true,
-      roles: ['deployment_administrator'],
     },
     caller: makeAdminCaller(userId),
     actorRef: actor,
-    requestId,
-    publicRequestId: requestId,
-    authentication: { kind: 'session', credentialId: null },
-    scope: { kind: 'authorized-workspace-set', workspaceIds: [workspaceId] },
-    signal: undefined,
-  } as AdmittedOperationContext;
+    scope: { kind: 'workspace', workspaceId },
+  };
 }
 
 async function setupWorkspaceFixture() {

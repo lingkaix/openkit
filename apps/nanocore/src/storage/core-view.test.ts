@@ -206,7 +206,7 @@ it('commits nothing when the deciding read failed, also when the operation goes 
 
 it('refuses the declaration for any other database', () => {
   expect(() =>
-    defineOwnerStorageOperations('LightApps', {
+    defineOwnerStorageOperations('Light Apps', {
       app: {
         ...probe,
         kind: 'read',

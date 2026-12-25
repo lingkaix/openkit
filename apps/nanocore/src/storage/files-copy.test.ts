@@ -43,7 +43,7 @@ function collected() {
     backendKind: 'nanohost',
     backendSessionId: allocateEntityId('sbxi'),
     sandboxBindingRef: 'binding-1',
-    state: 'attached',
+    state: 'materialized',
   } as Parameters<typeof recordWorkspaceCaptureRecovery>[2];
   const candidate = Buffer.from('what the Worker changed');
   const pair = { tree: 'a'.repeat(40), manifest: 'b'.repeat(40) };

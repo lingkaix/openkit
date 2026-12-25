@@ -94,7 +94,7 @@ async function setupBootstrappedCore(prefix: string) {
     coreDb,
     adminUserId,
     adminTokenId: consumed.tokenId,
-    adminTokenSecret: consumed.token,
+    adminTokenSecret: consumed.secret,
     adminTokenActor: {
       kind: 'token' as const,
       userId: adminUserId,

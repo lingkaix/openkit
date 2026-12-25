@@ -312,7 +312,7 @@ describe('Files Material off-Main storage operations', () => {
       opCtx as never
     );
     expect(corrected.judgement.kind).toBe('correct');
-    expect(corrected.judgement.choice.outcome).toBe('apply');
+    expect(corrected.judgement.choice).toMatchObject({ outcome: 'apply' });
     const replayedCorrection = await materialOps['material.range-correct'](
       {
         workspaceId,

@@ -122,6 +122,7 @@ it('A-IDN-13: revocation after admission fences the Gate write and a previously 
   const view = discordView(gate);
   if (view.status !== 'available' || !lineage?.parentTurnRevision)
     throw new Error('Question not visible');
+  const availableView = view;
   const command = {
     workspaceId,
     threadId,
@@ -144,7 +145,7 @@ it('A-IDN-13: revocation after admission fences the Gate write and a previously 
       threadId,
       requestId,
       kind: 'user-input',
-      contentDigest: discordViewDigest(view),
+      contentDigest: discordViewDigest(availableView),
     });
     return { ...command, channelProof };
   }

@@ -136,12 +136,14 @@ describe('bounded ZIP folder snapshots', () => {
     const actualFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
     let source!: Readable;
     const actualSource = ZipFile.prototype.openReadStreamPromise;
-    vi.spyOn(ZipFile.prototype, 'openReadStreamPromise').mockImplementationOnce(
-      async function (entry, options) {
-        source = await actualSource.call(this, entry, options);
-        return source;
-      }
-    );
+    vi.spyOn(ZipFile.prototype, 'openReadStreamPromise').mockImplementationOnce(async function (
+      this: ZipFile,
+      entry,
+      options
+    ) {
+      source = await actualSource.call(this, entry, options);
+      return source;
+    });
     vi.mocked(open).mockImplementation(async (...args) => {
       if (typeof args[1] === 'number' && args[1] & constants.O_WRONLY) {
         reachedOpen();
@@ -291,13 +293,15 @@ describe('bounded ZIP folder snapshots', () => {
   it('rejects a source rewritten during extraction even when its final bytes match', async () => {
     const state = await fixture('valid-file');
     const actual = ZipFile.prototype.openReadStreamPromise;
-    vi.spyOn(ZipFile.prototype, 'openReadStreamPromise').mockImplementationOnce(
-      async function (entry, options) {
-        const stream = await actual.call(this, entry, options);
-        await writeFile(state.archivePath, state.original);
-        return stream;
-      }
-    );
+    vi.spyOn(ZipFile.prototype, 'openReadStreamPromise').mockImplementationOnce(async function (
+      this: ZipFile,
+      entry,
+      options
+    ) {
+      const stream = await actual.call(this, entry, options);
+      await writeFile(state.archivePath, state.original);
+      return stream;
+    });
     await expect(stageZipSnapshot(state)).rejects.toThrow('changed during extraction');
     expect(await readFile(state.archivePath)).toEqual(state.original);
     expect(await readdir(join(state.root, 'workspaces', '.staging'))).toEqual([]);

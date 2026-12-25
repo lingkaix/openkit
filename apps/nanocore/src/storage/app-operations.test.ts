@@ -213,6 +213,7 @@ it('A-GEN-20: a schema change publishes a consistent recovery copy and replays w
   const current = await operations['kernel.apps.get']({ workspaceId, appId }, caller);
   const { appId: _app, schemaRevision: _revision, ...schema } = current.schema!;
   schema.collections[0]!.fields.push({
+    id: 'comment',
     name: 'comment',
     description: 'Optional comment.',
     type: 'text',

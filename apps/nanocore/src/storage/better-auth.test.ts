@@ -177,7 +177,10 @@ describe('createBetterAuth', () => {
       });
       const context = await auth.$context;
       context.skipOriginCheck = false;
-      const originalAccount = context.options.account;
+      const authOptions = context.options as {
+        account?: { accountLinking?: { trustedProviders?: () => Promise<string[]> } };
+      };
+      const originalAccount = authOptions.account;
       try {
         const init: RequestInit & { duplex: 'half' } = {
           method: 'POST',
@@ -202,7 +205,7 @@ describe('createBetterAuth', () => {
         if (!earlyResponse) {
           // Pause only external provider resolution, after the second request's
           // SDK origin refresh but before its router and onRequest hooks.
-          context.options.account = {
+          authOptions.account = {
             ...originalAccount,
             accountLinking: {
               ...originalAccount?.accountLinking,
@@ -231,7 +234,7 @@ describe('createBetterAuth', () => {
         releaseBody.resolve();
         releaseProvider.resolve();
         await Promise.allSettled(pending);
-        context.options.account = originalAccount;
+        authOptions.account = originalAccount;
       }
     } finally {
       vi.unstubAllEnvs();

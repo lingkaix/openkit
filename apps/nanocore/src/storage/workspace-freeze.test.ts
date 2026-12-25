@@ -352,7 +352,7 @@ function ownDecisions() {
     registry,
     lose: () => {
       ports.at(-1)!.close();
-      ports.at(-1)!.emit('exit');
+      ports.at(-1)!.emit('exit', 1);
     },
     read: () => reader.read(coreTarget(fixture.dataRoot), token as never, null as never),
     decide: () =>

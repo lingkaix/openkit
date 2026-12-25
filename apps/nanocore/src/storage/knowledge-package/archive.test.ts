@@ -39,7 +39,9 @@ async function archiveRequest(
   for (const { bytes, ...header } of entries) archive.entry(header, bytes ?? Buffer.alloc(0));
   archive.finalize();
   const chunks: Buffer[] = [];
-  for await (const chunk of archive) chunks.push(Buffer.from(chunk));
+  for await (const chunk of archive) {
+    if (chunk instanceof Uint8Array) chunks.push(Buffer.from(chunk));
+  }
   return new Request('http://localhost/package', {
     method: 'POST',
     headers: { 'content-type': 'application/x-tar' },

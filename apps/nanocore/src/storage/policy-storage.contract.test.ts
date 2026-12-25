@@ -915,7 +915,9 @@ describe('Policy Tier 1 storage contracts', () => {
       getThread: () => ({
         id: threadId,
         owner: { kind: 'workspace' as const, workspaceId },
-        title: 'Private owner thread',
+        name: 'Private owner thread',
+        preview: '',
+        entryPath: 'conversation' as const,
         status: 'active' as const,
         visibility: 'private' as const,
         privateOwnerUserId: ownerUserId,

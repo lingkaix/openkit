@@ -21,7 +21,9 @@ async function readEntry(path: string, type: 'file' | 'directory', content = Buf
   const entries: { path: string; type: string | null; content: Buffer }[] = [];
   for await (const stream of archive) {
     const chunks: Buffer[] = [];
-    for await (const chunk of stream) chunks.push(chunk);
+    for await (const chunk of stream) {
+      if (chunk instanceof Uint8Array) chunks.push(Buffer.from(chunk));
+    }
     entries.push({
       path: stream.header.name,
       type: stream.header.type ?? null,

@@ -624,7 +624,9 @@ describe('off-Main worker-environment operations', () => {
         ).toContain(activated.affected[0]?.disposition);
 
         // Original Turn was interrupted by the writer fence, and successor Turn started with the replaceNow prompt.
-        const originalTurn = ok(await core.call('turn.read', firstTask, administrator.session));
+        const originalTurn = ok(
+          await core.call('turn.read', { ...firstTask }, administrator.session)
+        );
         expect(['interrupted', 'cancelled']).toContain(originalTurn.status);
         const successorWorker = await eventually(
           'successor Worker started',

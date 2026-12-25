@@ -43,7 +43,7 @@ import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-writ
 import { openCoreDb } from './db.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
-import { applyScopedMigrations } from './migrate.js';
+import { applyMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { WORK_OBSERVATION_TRUNCATION_FEATURE } from './work-observation-collection.js';
 import { WORKSPACE_EXPORT_MANIFEST_FILE } from './workspace-archive.js';
@@ -108,7 +108,7 @@ async function openWorkspace() {
   ];
   const core = openCoreDb(dataRoot);
   try {
-    applyScopedMigrations({ scope: 'core', sqlite: core.sqlite, dataRoot });
+    applyMigrations(core);
     const user = core.sqlite.prepare(
       `INSERT INTO users
          (id, display_name, email, email_verified, kind, status, created_at, updated_at)
@@ -514,7 +514,7 @@ describe('the record of an export', () => {
     const { dataRoot, exportAs, placed, staged } = await openWorkspace();
     const client = getCoreStorageClient(dataRoot);
     const write = client.write.bind(client);
-    const unknown = new ControlStoreWorkerError('worker-exited', 'unknown', 'No answer.');
+    const unknown = new ControlStoreWorkerError('commit-unknown', 'unknown');
     const isExport = (operation: unknown) =>
       operation === workspaceStorageOperations.ops.exportRecordAccounting;
     const lose = (isWritten: boolean) =>

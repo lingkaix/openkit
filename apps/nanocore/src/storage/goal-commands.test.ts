@@ -154,8 +154,12 @@ it('A-FLT-57/A-STO-12: goal.create and goal.read retain shared intent and cards 
 async function goalTeam() {
   const { workspaceId, dataRoot, owner, member } = await seedTeam();
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
-  const call = (name: string, input: object, requestId = randomUUID(), session = owner.session) =>
-    core.call(name, { workspaceId, ...input }, session, requestId);
+  const call = (
+    name: string,
+    input: object,
+    requestId: string = randomUUID(),
+    session = owner.session
+  ) => core.call(name, { workspaceId, ...input }, session, requestId);
   const created = ok(await call('goal.create', { intent: 'Publish one field guide' }));
   const { threadId, goalId, intent } = created.goal;
   const address = { threadId, goalId };

@@ -27,7 +27,7 @@ import { openCoreDb } from './db.js';
 import { fileWorkerRemoveDeletedWorkspace } from './file-worker-client.js';
 import type { FileWorkerDeletedWorkspace } from './file-worker-protocol.js';
 import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
-import { applyScopedMigrations } from './migrate.js';
+import { applyMigrations } from './migrate.js';
 
 vi.mock('./file-worker-client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./file-worker-client.js')>();
@@ -54,7 +54,7 @@ beforeEach(async () => {
   ensureLayout(dataRoot);
   const core = openCoreDb(dataRoot);
   try {
-    applyScopedMigrations({ scope: 'core', sqlite: core.sqlite, dataRoot });
+    applyMigrations(core);
     core.sqlite
       .prepare(
         `INSERT INTO users (id,display_name,email,email_verified,kind,status,created_at,updated_at) VALUES (?, 'Owner','owner@example.invalid',1,'human','active',1734825600000,1734825600000)`

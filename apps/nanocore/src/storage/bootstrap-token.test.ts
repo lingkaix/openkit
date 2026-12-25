@@ -235,6 +235,10 @@ describe('server bootstrap token', () => {
           : '';
         expect.soft(remainingEmission.includes(issued!.token)).toBe(false);
         expect.soft(/^\s*Token:/im.test(remainingEmission)).toBe(false);
+        expect(consumed?.status).toBe('consumed');
+        if (consumed?.status !== 'consumed') {
+          throw new Error('Expected consumed bootstrap token.');
+        }
         expect(consumed).toMatchObject({
           record: {
             ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
@@ -243,7 +247,7 @@ describe('server bootstrap token', () => {
         });
         expect(
           (
-            await verifyOpenKitAccessTokenRecord(coreDb, consumed?.secret ?? '', {
+            await verifyOpenKitAccessTokenRecord(coreDb, consumed.secret, {
               now: new Date('2026-07-06T00:02:30.000Z'),
             })
           )?.scope
@@ -260,7 +264,7 @@ describe('server bootstrap token', () => {
           account_id: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
           provider_id: 'credential',
         });
-        expect(JSON.stringify(emission)).not.toContain(consumed?.secret);
+        expect(JSON.stringify(emission)).not.toContain(consumed.secret);
       } finally {
         coreDb.sqlite.close();
       }

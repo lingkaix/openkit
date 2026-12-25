@@ -53,7 +53,7 @@ import {
 } from './fs-layout.js';
 import type { WorkspaceEdgeEvidence } from './lifecycle-bindings-workspace.js';
 import { runObjectFactWrite } from './lifecycle-commit-p03.js';
-import { applyScopedMigrations, stageNewWorkspaceGeneration } from './migrate.js';
+import { applyMigrations, stageNewWorkspaceGeneration } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
@@ -124,7 +124,7 @@ function createTestRoot(): {
   tempRoots.push(dataRoot);
   ensureLayout(dataRoot);
   const core = openCoreDb(dataRoot);
-  applyScopedMigrations({ scope: 'core', sqlite: core.sqlite, dataRoot });
+  applyMigrations(core);
   core.sqlite.close();
 
   const seedUser = (userId: string, email: string) => {
@@ -177,7 +177,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
                 data: { ownerUserId: userId, createdAt: '2026-12-22T00:00:00.000Z' },
               }),
             }),
-          { ownerModule: 'Workspace', scope: 'core', allowedObjects: ['Workspace'] }
+          { binding: { ownerModule: 'Workspace', scope: 'core', allowedObjects: ['Workspace'] } }
         )
       ).toThrow(LifecycleGateError);
 
@@ -192,7 +192,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
               userId
             );
           },
-          { ownerModule: 'Workspace', scope: 'core', allowedObjects: ['Workspace'] }
+          { binding: { ownerModule: 'Workspace', scope: 'core', allowedObjects: ['Workspace'] } }
         )
       ).toThrow(/LIFECYCLE_BARRIER/);
     } finally {
@@ -805,6 +805,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         invitationId: invId,
         requestId: randomUUID(),
         inviteeUserId: memberId,
+        inviteeActive: true,
         codeDigest: null,
         expiresAt: null,
       },
@@ -1363,6 +1364,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         invitationId: invId,
         requestId: randomUUID(),
         inviteeUserId: memberId,
+        inviteeActive: true,
         codeDigest: null,
         expiresAt: null,
       },
