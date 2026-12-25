@@ -16,6 +16,7 @@ Two directories have their own guide: [`docker/`](docker/README.md) for the imag
 
 | Script | What it blocks |
 |---|---|
+| `check-repo.mjs` | Runs every `pnpm check:repo` check whose inputs built, marks blocked dependents not run, and fails if any required check failed |
 | `validate-doc-model.mjs` | A document outside the document families of root `AGENTS.md`, a wrong metadata field, a dead link |
 | `validate-story-schema.mjs` | A Story that breaks the Story schema |
 | `generate-doc-index.mjs`, `generate-truth-index.mjs` | With `--check`: a document index or truth index that is out of date. Without it they write the file. |
@@ -86,7 +87,6 @@ With `--run -- <command>` it runs a test command and fails when a test was skipp
 - `coverage-numbers.mjs` prints the coverage beside its threshold. A number below the threshold does not fail the run; a missing number does.
 - `ci-shard-run.sh` runs one part and keeps its exit status. While a command runs, it prints a line about memory, free bytes and free inodes every 15 seconds, without arguments, environment or paths. For the parts that need much disk it also keeps a log of free bytes and free inodes, and the marker `execution_result=incomplete` until the command has ended. A part that never returns therefore does not look like a success.
 - `vitest-run-errors.mjs` prints the errors of a run that belong to no case.
-- `gate-summary.mjs --report <vitest-json> [--not-run <groups-json>] [--root <dir>] <file>...` prints the four lists of a gate: selected files, files with a result, failed assertions, and groups that were not run. A file that fails before its first case has no result, and that fails the gate. Exit 1 is a failed gate, and exit 2 a wrong call or an unreadable report.
 
 ## Release
 

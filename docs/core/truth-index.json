@@ -427,7 +427,7 @@
       "kind": "rule",
       "source": "docs/roles/builder.md:28",
       "projection": true,
-      "enforcedBy": "check:scripts/gate-summary.mjs (run evidence, partial)",
+      "enforcedBy": "judgment + check:scripts/ci-l0-l2.mjs (CI shards, partial)",
       "traces": "D-P13"
     },
     {
@@ -1666,7 +1666,7 @@
       "kind": "rule",
       "source": "AGENTS.md:232",
       "projection": true,
-      "enforcedBy": "check:CI (existing groups) + to-build:write-map",
+      "enforcedBy": "check:scripts/check-lifecycle-contract.mjs + check:scripts/check-storage-path.mjs (partial) + judgment",
       "traces": "D-P5, D-P6, D-P11"
     },
     {
@@ -1730,7 +1730,7 @@
       "kind": "rule",
       "source": "AGENTS.md:247",
       "projection": true,
-      "enforcedBy": "judgment + check:scripts/gate-summary.mjs (what ran and passed)",
+      "enforcedBy": "judgment + check:scripts/ci-l0-l2.mjs (CI shards: what ran and passed)",
       "traces": "D-P13, D-P15"
     },
     {
@@ -2264,7 +2264,7 @@
       "kind": "rule",
       "source": "AGENTS.md:33",
       "projection": true,
-      "enforcedBy": "check:scripts/generate-doc-index.mjs --check (index is current)",
+      "enforcedBy": "check:scripts/generate-doc-index.mjs --check (index is current) + judgment (reading)",
       "traces": "D-P2, D-P8"
     },
     {
@@ -2738,7 +2738,7 @@
       "kind": "rule",
       "source": "AGENTS.md:92",
       "projection": true,
-      "enforcedBy": "check:scripts/gate-summary.mjs (a selected file with no result fails; a group not run gets no credit)",
+      "enforcedBy": "judgment + check:scripts/ci-l0-l2.mjs (CI shards: missing shard, file, or case fails)",
       "traces": "D-P13"
     },
     {

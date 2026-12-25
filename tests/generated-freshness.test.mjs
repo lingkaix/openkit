@@ -18,6 +18,7 @@ import {
   administratorCliFailure,
   protocolJsonSchemaFailures,
 } from '../scripts/check-generated-files.mjs';
+import { REPO_CHECKS } from '../scripts/check-repo.mjs';
 
 function fixtureRoot(t, prefix) {
   const root = mkdtempSync(join(tmpdir(), prefix));
@@ -58,12 +59,15 @@ function protocolFixture(t) {
 }
 
 test('check:repo compares generated files after building their inputs', () => {
-  const chain = JSON.parse(readFileSync('package.json', 'utf8')).scripts['check:repo'];
-  const build = chain.indexOf('turbo run build --filter=@openkit/nanocore^...');
-  const freshness = chain.indexOf('node scripts/check-generated-files.mjs');
-  const testTypes = chain.indexOf('node scripts/check-test-types.mjs');
-
-  const nanoCoreBuild = chain.indexOf('pnpm --filter @openkit/nanocore build');
+  const script = JSON.parse(readFileSync('package.json', 'utf8')).scripts['check:repo'];
+  assert.match(script, /node scripts\/check-repo\.mjs\b/u);
+  const commands = REPO_CHECKS.map((entry) => entry.command.join(' '));
+  const build = commands.findIndex((cmd) =>
+    cmd.includes('turbo run build --filter=@openkit/nanocore^...')
+  );
+  const nanoCoreBuild = commands.indexOf('pnpm --filter @openkit/nanocore build');
+  const freshness = commands.indexOf('node scripts/check-generated-files.mjs');
+  const testTypes = commands.indexOf('node scripts/check-test-types.mjs');
 
   assert.ok(build !== -1, 'check:repo builds generated-file package inputs');
   assert.ok(nanoCoreBuild !== -1, 'check:repo builds the NanoCore CLI input');
@@ -71,6 +75,15 @@ test('check:repo compares generated files after building their inputs', () => {
   assert.ok(build < nanoCoreBuild, 'the NanoCore input build runs after its package inputs');
   assert.ok(nanoCoreBuild < freshness, 'the freshness check runs after every input build');
   assert.ok(freshness < testTypes, 'stale generated files fail before later repository checks');
+  assert.ok(
+    REPO_CHECKS[nanoCoreBuild].deps.includes(REPO_CHECKS[build].name),
+    'the NanoCore input build waits for its package inputs'
+  );
+  assert.ok(
+    REPO_CHECKS[freshness].deps.includes(REPO_CHECKS[build].name) &&
+      REPO_CHECKS[freshness].deps.includes(REPO_CHECKS[nanoCoreBuild].name),
+    'the freshness check depends on every input build'
+  );
 });
 
 test('administrator CLI freshness accepts current bytes and rejects a stale copy', async (t) => {

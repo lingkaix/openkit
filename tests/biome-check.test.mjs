@@ -7,6 +7,7 @@ import { delimiter, join, resolve } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { test } from 'node:test';
 import { runBiomeCheck } from '../scripts/check-biome.mjs';
+import { REPO_CHECKS } from '../scripts/check-repo.mjs';
 
 function fakeChild({ status = 0, signal = null, stdout = '', stderr = '' }) {
   const child = new EventEmitter();
@@ -52,7 +53,11 @@ function countBytes() {
 
 test('repository Biome commands use the checked-file guard', () => {
   const scripts = JSON.parse(readFileSync('package.json', 'utf8')).scripts;
-  assert.match(scripts['check:repo'], /node scripts\/check-biome\.mjs \./u);
+  assert.match(scripts['check:repo'], /node scripts\/check-repo\.mjs\b/u);
+  assert.ok(
+    REPO_CHECKS.some((entry) => entry.command.join(' ') === 'node scripts/check-biome.mjs .'),
+    'check:repo runs node scripts/check-biome.mjs .'
+  );
   assert.match(
     scripts['format:check'],
     /node scripts\/check-biome\.mjs --formatter-enabled=true --linter-enabled=false \./u
