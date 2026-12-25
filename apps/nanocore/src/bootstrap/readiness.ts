@@ -9,8 +9,12 @@ export type ScopeFailureCategory =
   | 'missing'
   | 'corrupt'
   | 'unsupported'
+  | 'unreadable'
   | 'full'
   | 'migration-failed';
+
+/** Closed safe explanation kind for a held scope whose files stay preserved. */
+export type ScopeFailureDetail = 'unpublished-candidate-kept';
 
 /** A refused authority or unavailable projection; never persisted or used as replacement truth. */
 export interface ScopeAdmissionFailure {
@@ -19,6 +23,8 @@ export interface ScopeAdmissionFailure {
   readonly check: 'layout' | 'database' | 'records' | 'recovery' | 'index' | 'retired';
   /** Closed safe refusal category for A-STO-25 route and readiness distinction. */
   readonly reasonCategory?: ScopeFailureCategory;
+  /** Closed safe human-readable explanation selector without paths or file content. */
+  readonly detail?: ScopeFailureDetail;
   /** First unsupported canonical feature identifier; excludes arbitrary record or parser content. */
   readonly requiredFeature?: string;
   /** Boot Workspace walk that observed the failure; absent for ordinary scope admission. */
@@ -134,11 +140,21 @@ export function withScopeAdmissionReadiness(
       .filter((failure) =>
         name === 'knowledgeIndex' ? failure.check === 'index' : failure.check !== 'index'
       )
-      .map((failure) => ({
-        code: failure.check === 'index' ? 'storage.index-unavailable' : 'storage.scope-quarantined',
-        message: `storage: ${failure.scope} ${failure.id}; check=${failure.check}; stage=${failure.stage ?? 'scope-admission'}.${failure.reasonCategory ? ` reason=${failure.reasonCategory}.` : ''}${failure.requiredFeature ? ` requiredFeature=${failure.requiredFeature}.` : ''}`,
-        blocks: [`${failure.scope}:${failure.id}${failure.check === 'index' ? ':index' : ''}`],
-      }));
+      .map((failure) => {
+        const base = `storage: ${failure.scope} ${failure.id}; check=${failure.check}; stage=${failure.stage ?? 'scope-admission'}.${failure.reasonCategory ? ` reason=${failure.reasonCategory}.` : ''}${failure.requiredFeature ? ` requiredFeature=${failure.requiredFeature}.` : ''}`;
+        const explanation =
+          failure.detail === 'unpublished-candidate-kept'
+            ? failure.reasonCategory === 'unsupported'
+              ? ' A Workspace that was being created could not be checked because it uses a newer storage format; its files are kept.'
+              : ' A Workspace that was being created could not be checked because its files could not be read; its files are kept.'
+            : '';
+        return {
+          code:
+            failure.check === 'index' ? 'storage.index-unavailable' : 'storage.scope-quarantined',
+          message: `${base}${explanation}`,
+          blocks: [`${failure.scope}:${failure.id}${failure.check === 'index' ? ':index' : ''}`],
+        };
+      });
     if (reasons.length > 0)
       subsystems[name] = {
         state: subsystems[name].state === 'failed' ? 'failed' : 'degraded',

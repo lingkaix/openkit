@@ -6,6 +6,7 @@ import {
   WorkspaceRecordSchema,
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { WorkspaceAccessRecoveryState, WorkspaceMember } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
@@ -14,6 +15,7 @@ import {
 } from './auth/identity-port.js';
 import {
   refuseScope,
+  type ScopeAdmissionFailure,
   scopeAuthorityFailure,
   settleWorkspaceRecoveryScope,
 } from './bootstrap/readiness.js';
@@ -31,7 +33,10 @@ import {
   fileWorkerRetireWorkspaceRestoreSlot,
 } from './storage/file-worker-client.js';
 import { workspaceGenerationPath, workspaceLiveDir } from './storage/fs-layout.js';
-import { removeUnpublishedWorkspaceGeneration } from './storage/migrate.js';
+import {
+  IncompleteWorkspaceGenerationError,
+  removeUnpublishedWorkspaceGeneration,
+} from './storage/migrate.js';
 import { CORE_CALLER, type StorageCaller } from './storage/storage-caller.js';
 import { APPROVED_STORAGE_REFUSALS } from './storage/storage-refusals.js';
 import { WorkspaceOwnerMembershipRemovedError } from './storage/workspace-owner-records.js';
@@ -228,6 +233,19 @@ async function abortRestoringBestEffort(
   }
 }
 
+function unpublishedWorkspaceHeldError(failure: ScopeAdmissionFailure): OperationError {
+  const detail =
+    failure.reasonCategory === 'unsupported'
+      ? 'This Workspace could not be checked because it uses a newer storage format, and its files are kept. Ask an administrator to check storage readiness; your other Workspaces remain available.'
+      : 'This Workspace could not be checked and its files are kept. Ask an administrator to check storage readiness; your other Workspaces remain available.';
+  return new OperationError(
+    'recovery_required',
+    detail,
+    409,
+    failure.cause !== undefined ? { cause: failure.cause } : undefined
+  );
+}
+
 async function finishRestoringProvision(input: {
   readonly dataRoot: string;
   readonly record: CoreWorkspaceRegistryRecord;
@@ -247,8 +265,10 @@ async function finishRestoringProvision(input: {
   const generation = 1;
   const client = getCoreStorageClient(input.dataRoot);
   const core = coreTarget(input.dataRoot);
+  // Only discard a candidate on failure when Core proved it incomplete or created it in this attempt (A-STO-58).
+  let mayAbortOnFailure = false;
   try {
-    await client.write(core, workspaceStorageOperations.ops.generationStage, {
+    const staged = await client.write(core, workspaceStorageOperations.ops.generationStage, {
       caller: CORE_CALLER,
       stage: {
         dataRoot: input.dataRoot,
@@ -259,6 +279,30 @@ async function finishRestoringProvision(input: {
         workspaceKind: input.workspaceKind,
       },
     });
+    if (staged.value.outcome === 'unverifiable') {
+      const reasonCategory = staged.value.reasonCategory ?? 'unreadable';
+      refuseScope(input.dataRoot, {
+        scope: 'workspace',
+        id: input.record.workspaceId,
+        check: 'recovery',
+        reasonCategory,
+        detail: 'unpublished-candidate-kept',
+      });
+      throw unpublishedWorkspaceHeldError(
+        scopeAuthorityFailure(input.dataRoot, 'workspace', input.record.workspaceId) ?? {
+          scope: 'workspace',
+          id: input.record.workspaceId,
+          check: 'recovery',
+          reasonCategory,
+          detail: 'unpublished-candidate-kept',
+        }
+      );
+    }
+    if (staged.value.outcome === 'incomplete') {
+      mayAbortOnFailure = true;
+      throw new IncompleteWorkspaceGenerationError('Staged Workspace candidate is incomplete.');
+    }
+    mayAbortOnFailure = staged.value.reused === false;
     const activated = await client.write(core, workspaceStorageOperations.ops.lifecycleActivate, {
       caller: CORE_CALLER,
       activate: {
@@ -288,6 +332,7 @@ async function finishRestoringProvision(input: {
       return reread.record;
     }
     if (
+      mayAbortOnFailure &&
       reread?.kind === 'registry' &&
       reread.record?.lifecycleState === 'restoring' &&
       reread.record.activeDbGeneration === null
@@ -326,6 +371,10 @@ export async function ensurePersonalWorkspace(
     );
     let record = reserved.value;
     if (record.lifecycleState === 'restoring') {
+      const held = scopeAuthorityFailure(dataRoot, 'workspace', record.workspaceId);
+      if (held) {
+        throw unpublishedWorkspaceHeldError(held);
+      }
       record = await finishRestoringProvision({
         dataRoot,
         record,
@@ -408,6 +457,10 @@ export async function createWorkspaceOffMain(
         'Workspace is undergoing overwrite-restore and cannot be activated by create replay.',
         409
       );
+    }
+    const held = scopeAuthorityFailure(dataRoot, 'workspace', record.workspaceId);
+    if (held) {
+      throw unpublishedWorkspaceHeldError(held);
     }
     record = await finishRestoringProvision({
       dataRoot,
@@ -544,17 +597,20 @@ export async function recoverRestoringWorkspaces(
             scope: 'workspace',
             id: row.workspaceId,
             check: 'recovery',
-            ...(verified.value.reasonCategory
-              ? { reasonCategory: verified.value.reasonCategory }
-              : {}),
-            cause: new Error('Unpublished Workspace candidate could not be checked.'),
+            reasonCategory: verified.value.reasonCategory ?? 'unreadable',
+            detail: 'unpublished-candidate-kept',
           });
         }
       } catch (error) {
+        logRedactedErrorCause('workspace-recovery-unverifiable', error, {
+          workspaceId: row.workspaceId,
+        });
         refuseScope(dataRoot, {
           scope: 'workspace',
           id: row.workspaceId,
           check: 'recovery',
+          reasonCategory: 'unreadable',
+          detail: 'unpublished-candidate-kept',
           cause: error,
         });
       }

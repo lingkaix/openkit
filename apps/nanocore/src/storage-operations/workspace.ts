@@ -5193,8 +5193,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       value as {
         readonly workspaceId: string;
         readonly verified: boolean;
-        readonly outcome?: 'verified' | 'incomplete' | 'unverifiable' | undefined;
-        readonly reasonCategory?: 'unsupported' | undefined;
+        readonly outcome?: 'verified' | 'staged' | 'incomplete' | 'unverifiable' | undefined;
+        readonly reused?: boolean | undefined;
+        readonly reasonCategory?: 'unreadable' | 'unsupported' | undefined;
         readonly workspaceKind?: z.infer<typeof WorkspaceKindSchema> | undefined;
         readonly name?: string | undefined;
       },
@@ -5212,8 +5213,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     ): {
       readonly workspaceId: string;
       readonly verified: boolean;
-      readonly outcome?: 'verified' | 'incomplete' | 'unverifiable' | undefined;
-      readonly reasonCategory?: 'unsupported' | undefined;
+      readonly outcome?: 'verified' | 'staged' | 'incomplete' | 'unverifiable' | undefined;
+      readonly reused?: boolean | undefined;
+      readonly reasonCategory?: 'unreadable' | 'unsupported' | undefined;
       readonly workspaceKind?: z.infer<typeof WorkspaceKindSchema> | undefined;
       readonly name?: string | undefined;
     } => {
@@ -5295,74 +5297,121 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         return parsedWsResult.data.kind;
       };
 
-      if (stage.verifyOnly) {
-        const inspectConfig = ():
-          | { readonly status: 'valid'; readonly name: string }
-          | { readonly status: 'incomplete' }
-          | {
-              readonly status: 'unverifiable';
-              readonly reasonCategory?: 'unsupported' | undefined;
-            } => {
-          let stats: ReturnType<typeof statSync>;
-          try {
-            stats = statSync(configPath);
-          } catch (error) {
-            const code = (error as NodeJS.ErrnoException | null)?.code;
-            if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'incomplete' };
-            return { status: 'unverifiable' };
-          }
-          if (!stats.isFile()) return { status: 'unverifiable' };
-          if (stats.size === 0) return { status: 'incomplete' };
-          let rawText: string;
-          try {
-            rawText = readCanonicalTextFile(configPath);
-          } catch (error) {
-            const code = (error as NodeJS.ErrnoException | null)?.code;
-            if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'incomplete' };
-            return { status: 'unverifiable' };
-          }
-          let parsedObject: Record<string, unknown>;
-          try {
-            parsedObject = parseJsoncObject(rawText, configPath);
-          } catch (error) {
-            if (
-              error instanceof BootConfigError &&
-              (error.code === 'invalid_jsonc' || error.code === 'invalid_jsonc_object')
-            ) {
-              return { status: 'incomplete' };
-            }
-            return { status: 'unverifiable' };
-          }
-          const version = parsedObject.schemaVersion;
+      const inspectConfig = ():
+        | { readonly status: 'absent' }
+        | { readonly status: 'valid'; readonly name: string }
+        | { readonly status: 'incomplete' }
+        | {
+            readonly status: 'unverifiable';
+            readonly reasonCategory: 'unreadable' | 'unsupported';
+            readonly cause: unknown;
+          } => {
+        let stats: ReturnType<typeof statSync>;
+        try {
+          stats = statSync(configPath);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | null)?.code;
+          if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'absent' };
+          return { status: 'unverifiable', reasonCategory: 'unreadable', cause: error };
+        }
+        if (!stats.isFile()) {
+          return {
+            status: 'unverifiable',
+            reasonCategory: 'unreadable',
+            cause: new Error('Staged Workspace configuration path is not a regular file.'),
+          };
+        }
+        if (stats.size === 0) return { status: 'incomplete' };
+        let rawText: string;
+        try {
+          rawText = readCanonicalTextFile(configPath);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | null)?.code;
+          if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'absent' };
+          return { status: 'unverifiable', reasonCategory: 'unreadable', cause: error };
+        }
+        let parsedObject: Record<string, unknown>;
+        try {
+          parsedObject = parseJsoncObject(rawText, configPath);
+        } catch (error) {
           if (
-            typeof version === 'number' &&
-            Number.isInteger(version) &&
-            version > RETAINED_FORMAT_VERSION
+            error instanceof BootConfigError &&
+            (error.code === 'invalid_jsonc' || error.code === 'invalid_jsonc_object')
           ) {
-            return { status: 'unverifiable', reasonCategory: 'unsupported' };
+            return { status: 'incomplete' };
           }
-          const parsedConfig = WorkspaceConfigSchema.safeParse(parsedObject);
-          if (!parsedConfig.success) return { status: 'incomplete' };
-          return { status: 'valid', name: parsedConfig.data.workspace.name };
-        };
+          return { status: 'unverifiable', reasonCategory: 'unreadable', cause: error };
+        }
+        const version = parsedObject.schemaVersion;
+        if (
+          typeof version === 'number' &&
+          Number.isInteger(version) &&
+          version > RETAINED_FORMAT_VERSION
+        ) {
+          return {
+            status: 'unverifiable',
+            reasonCategory: 'unsupported',
+            cause: new BootConfigError(
+              'migration_unsupported_workspace_config',
+              'Staged Workspace configuration uses a newer schemaVersion.'
+            ),
+          };
+        }
+        const parsedConfig = WorkspaceConfigSchema.safeParse(parsedObject);
+        if (!parsedConfig.success) return { status: 'incomplete' };
+        return { status: 'valid', name: parsedConfig.data.workspace.name };
+      };
 
+      const recordUnverifiable = (
+        configInspection: ReturnType<typeof inspectConfig>,
+        dbInspection: ReturnType<typeof inspectExistingWorkspaceGeneration> | null
+      ) => {
+        const configCategory =
+          configInspection.status === 'unverifiable' ? configInspection.reasonCategory : undefined;
+        const dbCategory =
+          dbInspection?.status === 'unverifiable' ? dbInspection.reasonCategory : undefined;
+        const reasonCategory: 'unreadable' | 'unsupported' =
+          configCategory === 'unsupported' || dbCategory === 'unsupported'
+            ? 'unsupported'
+            : 'unreadable';
+        if (configInspection.status === 'unverifiable') {
+          logRedactedErrorCause(
+            'workspace-unpublished-candidate-unverifiable',
+            configInspection.cause,
+            {
+              workspaceId: stage.workspaceId,
+              part: 'config',
+              reasonCategory: configInspection.reasonCategory,
+            }
+          );
+        }
+        if (dbInspection?.status === 'unverifiable') {
+          logRedactedErrorCause(
+            'workspace-unpublished-candidate-unverifiable',
+            dbInspection.cause,
+            {
+              workspaceId: stage.workspaceId,
+              part: 'database',
+              reasonCategory: dbInspection.reasonCategory,
+            }
+          );
+        }
+        return {
+          workspaceId: stage.workspaceId,
+          verified: false,
+          outcome: 'unverifiable' as const,
+          reasonCategory,
+        };
+      };
+
+      if (stage.verifyOnly) {
         const configInspection = inspectConfig();
         let discoveredKind: z.infer<typeof WorkspaceKindSchema> | undefined;
         const dbInspection = inspectExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
           discoveredKind = verifySeededRows(wsReadTx);
         });
         if (configInspection.status === 'unverifiable' || dbInspection.status === 'unverifiable') {
-          const reasonCategory =
-            (configInspection.status === 'unverifiable'
-              ? configInspection.reasonCategory
-              : undefined) ??
-            (dbInspection.status === 'unverifiable' ? dbInspection.reasonCategory : undefined);
-          return {
-            workspaceId: stage.workspaceId,
-            verified: false,
-            outcome: 'unverifiable',
-            ...(reasonCategory ? { reasonCategory } : {}),
-          };
+          return recordUnverifiable(configInspection, dbInspection);
         }
         // review2-n1-3b9ed6e8e A2: recovery verification must match the original reservation kind.
         if (
@@ -5387,18 +5436,59 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         throw refusal('conflict', 'generation-stage-kind-mismatch', 'execute');
       }
 
+      // A-STO-58: inspect any pre-existing candidate read-only before creating or modifying files so
+      // an unreadable or newer-version candidate is never overwritten or discarded.
+      const configInspection = inspectConfig();
+      let dbAbsent = false;
+      try {
+        statSync(targetPath);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          dbAbsent = true;
+        }
+      }
+      let discoveredKind: z.infer<typeof WorkspaceKindSchema> | undefined;
+      const dbInspection = dbAbsent
+        ? null
+        : inspectExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
+            discoveredKind = verifySeededRows(wsReadTx);
+          });
+      if (configInspection.status === 'unverifiable' || dbInspection?.status === 'unverifiable') {
+        return recordUnverifiable(configInspection, dbInspection);
+      }
+      if (configInspection.status === 'incomplete' || dbInspection?.status === 'incomplete') {
+        return { workspaceId: stage.workspaceId, verified: false, outcome: 'incomplete' };
+      }
+      if (dbInspection?.status === 'verified') {
+        if (!discoveredKind || (discoveredKind === 'personal') !== reservedPersonal) {
+          return { workspaceId: stage.workspaceId, verified: false, outcome: 'incomplete' };
+        }
+        if (configInspection.status === 'absent') {
+          ensureWorkspaceLayout(dataRoot, stage.workspaceId);
+          writeWorkspaceConfigFile(configPath, {
+            schemaVersion: 1,
+            workspace: { name: stage.name },
+          });
+        }
+        return {
+          workspaceId: stage.workspaceId,
+          verified: true,
+          outcome: 'staged',
+          reused: true,
+          workspaceKind: stageKind,
+          name: configInspection.status === 'valid' ? configInspection.name : stage.name,
+        };
+      }
+
       ensureWorkspaceLayout(dataRoot, stage.workspaceId);
-      if (!existsSync(configPath)) {
+      if (configInspection.status === 'absent') {
         writeWorkspaceConfigFile(configPath, {
           schemaVersion: 1,
           workspace: { name: stage.name },
         });
-      } else {
-        WorkspaceConfigSchema.parse(
-          parseJsoncObject(readCanonicalTextFile(configPath), configPath)
-        );
       }
-      stageNewWorkspaceGeneration(
+      const staged = stageNewWorkspaceGeneration(
         targetPath,
         (wsTx) => {
           const retained = writeRetainedV1({
@@ -5431,6 +5521,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       return {
         workspaceId: stage.workspaceId,
         verified: true,
+        outcome: 'staged',
+        reused: staged.reused,
         workspaceKind: stageKind,
         name: stage.name,
       };

@@ -1,5 +1,8 @@
-import { registerOperatorCauseProjector } from '@openkit/protocol/operator-cause-log';
-import type Database from 'better-sqlite3';
+import {
+  readOperatorCauseField,
+  registerOperatorCauseProjector,
+} from '@openkit/protocol/operator-cause-log';
+import Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 
@@ -49,6 +52,15 @@ registerOperatorCauseProjector(ControlStoreNoSpaceError, () => ({
   code: 'no_space',
   message: 'Control database storage capacity is unavailable.',
 }));
+
+registerOperatorCauseProjector(Database.SqliteError, (error) => {
+  const code = readOperatorCauseField(error, 'code');
+  return {
+    class: 'SqliteError',
+    code: typeof code === 'string' && /^SQLITE_[A-Z0-9_]+$/.test(code) ? code : 'unknown',
+    message: '[redacted]',
+  };
+});
 
 /** Keep driver failures out of domain refusals. A wrapper's own application code
  * cannot hide the first SQLite code, including an unrecognized extended code. */

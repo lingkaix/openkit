@@ -487,9 +487,9 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       expect(readiness.subsystems.storage.state).toBe('degraded');
 
       for (const [candidate, expectedCategory] of [
-        [unreadableDb, undefined],
-        [unreadableCfg, undefined],
-        [busyDb, undefined],
+        [unreadableDb, 'unreadable'],
+        [unreadableCfg, 'unreadable'],
+        [busyDb, 'unreadable'],
         [newerDb, 'unsupported'],
         [newerCfg, 'unsupported'],
       ] as const) {
@@ -505,15 +505,18 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         const failure = scopeAuthorityFailure(dataRoot, 'workspace', candidate.workspaceId);
         expect(failure?.check).toBe('recovery');
         expect(failure?.reasonCategory).toBe(expectedCategory);
-        expect(
-          readiness.subsystems.storage.reasons.some(
-            (reason) =>
-              reason.code === 'storage.scope-quarantined' &&
-              reason.blocks.includes(`workspace:${candidate.workspaceId}`) &&
-              reason.message.includes('check=recovery') &&
-              (expectedCategory ? reason.message.includes(`reason=${expectedCategory}.`) : true)
-          )
-        ).toBe(true);
+        const reason = readiness.subsystems.storage.reasons.find(
+          (entry) =>
+            entry.code === 'storage.scope-quarantined' &&
+            entry.blocks.includes(`workspace:${candidate.workspaceId}`)
+        );
+        expect(reason).toBeDefined();
+        expect(reason?.message).toContain('check=recovery');
+        expect(reason?.message).toContain(`reason=${expectedCategory}.`);
+        expect(reason?.message).toMatch(/being created could not be checked.*files are kept/i);
+        expect(reason?.message).not.toContain(dataRoot);
+        expect(reason?.message).not.toContain(candidate.dbPath);
+        expect(reason?.message).not.toContain(candidate.configPath);
       }
     } finally {
       if (existsSync(unreadableDb.dbPath)) chmodSync(unreadableDb.dbPath, 0o600);
@@ -551,6 +554,208 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       expect(readFileSync(candidate.configPath).equals(before.cfg)).toBe(true);
       expect(isScopeAdmitted(dataRoot, 'workspace', candidate.workspaceId)).toBe(false);
     }
+  });
+
+  it('keeps an unverifiable candidate across next sign-in and repeated workspace.create, leaves other Workspaces usable, and publishes once readable', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const personalUser = allocateEntityId('usr');
+    const repeatUser = allocateEntityId('usr');
+    const lateUser = allocateEntityId('usr');
+    seedUser(personalUser, 'kept-personal@example.invalid');
+    seedUser(repeatUser, 'kept-repeat@example.invalid');
+    seedUser(lateUser, 'kept-late@example.invalid');
+
+    const client = getCoreStorageClient(dataRoot);
+    const core = coreTarget(dataRoot);
+
+    const stagePersonal = async (userId: string) => {
+      const reserved = await client.write(
+        core,
+        workspaceStorageOperations.ops.personalWorkspaceReserve,
+        { caller: CORE_CALLER, reserve: { userId } }
+      );
+      const workspaceId = reserved.value.workspaceId;
+      await client.write(core, workspaceStorageOperations.ops.generationStage, {
+        caller: CORE_CALLER,
+        stage: {
+          dataRoot,
+          workspaceId,
+          ownerUserId: userId,
+          generation: 1,
+          name: 'Personal',
+          workspaceKind: 'personal',
+        },
+      });
+      const dbPath = workspaceGenerationPath(
+        join(dataRoot, 'workspaces', workspaceId),
+        workspaceId,
+        1
+      );
+      const configPath = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
+      return { workspaceId, dbPath, configPath };
+    };
+
+    // 1. Kept personal candidate: next sign-in / opening personal Workspace in the same Core
+    // refuses cleanly without deleting files or reservation, other Workspaces stay usable,
+    // and a new start after the obstacle is gone publishes it.
+    const personal = await stagePersonal(personalUser);
+    const personalDbBytes = readFileSync(personal.dbPath);
+    const personalCfgBytes = readFileSync(personal.configPath);
+    chmodSync(personal.dbPath, 0o000);
+    try {
+      await recoverRestoringWorkspaces(dataRoot);
+      const personalRefusal = await ensurePersonalWorkspace(dataRoot, personalUser).catch(
+        (error: unknown) => error
+      );
+      expect(personalRefusal).toMatchObject({
+        code: 'recovery_required',
+        status: 409,
+        message: expect.stringMatching(/could not be checked.*files are kept/i),
+      });
+      expect((personalRefusal as Error).message).not.toContain(dataRoot);
+      expect(existsSync(personal.dbPath)).toBe(true);
+      expect(
+        await readCoreWorkspaceRegistryOffMain(dataRoot, {
+          kind: 'registry',
+          workspaceId: personal.workspaceId,
+        })
+      ).toMatchObject({
+        kind: 'registry',
+        record: { lifecycleState: 'restoring', activeDbGeneration: null },
+      });
+
+      const otherWorkspace = await createWorkspaceOffMain(dataRoot, {
+        caller: { kind: 'user', userId: personalUser, isDeploymentAdministrator: false },
+        name: 'Usable Sibling Workspace',
+        requestId: randomUUID(),
+      });
+      expect(otherWorkspace.name).toBe('Usable Sibling Workspace');
+    } finally {
+      if (existsSync(personal.dbPath)) chmodSync(personal.dbPath, 0o600);
+    }
+    expect(readFileSync(personal.dbPath).equals(personalDbBytes)).toBe(true);
+    expect(readFileSync(personal.configPath).equals(personalCfgBytes)).toBe(true);
+    await recoverRestoringWorkspaces(dataRoot);
+    expect(await ensurePersonalWorkspace(dataRoot, personalUser)).toBe(personal.workspaceId);
+
+    // 2. Kept ordinary candidate: repeated workspace.create with the same requestId in the same Core
+    // refuses cleanly without deleting files or reservation, another workspace.create works,
+    // and a new start after the obstacle is gone publishes it.
+    const repeatCaller = {
+      kind: 'user' as const,
+      userId: repeatUser,
+      isDeploymentAdministrator: false,
+    };
+    const createRequestId = randomUUID();
+    const reservedOrdinary = await client.write(
+      core,
+      workspaceStorageOperations.ops.workspaceCreateReserve,
+      {
+        caller: repeatCaller,
+        create: { requestId: createRequestId, name: 'Kept Ordinary Workspace' },
+      }
+    );
+    const ordinaryId = reservedOrdinary.value.workspaceId;
+    await client.write(core, workspaceStorageOperations.ops.generationStage, {
+      caller: CORE_CALLER,
+      stage: {
+        dataRoot,
+        workspaceId: ordinaryId,
+        ownerUserId: repeatUser,
+        generation: 1,
+        name: 'Kept Ordinary Workspace',
+        workspaceKind: 'general',
+      },
+    });
+    const ordinaryDbPath = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', ordinaryId),
+      ordinaryId,
+      1
+    );
+    const ordinaryCfgPath = join(dataRoot, 'workspaces', ordinaryId, 'config', 'workspace.jsonc');
+    const ordinaryDbBytes = readFileSync(ordinaryDbPath);
+    const ordinaryCfgBytes = readFileSync(ordinaryCfgPath);
+
+    chmodSync(ordinaryDbPath, 0o000);
+    try {
+      await recoverRestoringWorkspaces(dataRoot);
+      const createRefusal = await createWorkspaceOffMain(dataRoot, {
+        caller: repeatCaller,
+        name: 'Kept Ordinary Workspace',
+        requestId: createRequestId,
+      }).catch((error: unknown) => error);
+      expect(createRefusal).toMatchObject({
+        code: 'recovery_required',
+        status: 409,
+        message: expect.stringMatching(/could not be checked.*files are kept/i),
+      });
+      expect((createRefusal as Error).message).not.toContain(dataRoot);
+      expect(existsSync(ordinaryDbPath)).toBe(true);
+      expect(
+        await readCoreWorkspaceRegistryOffMain(dataRoot, {
+          kind: 'registry',
+          workspaceId: ordinaryId,
+        })
+      ).toMatchObject({
+        kind: 'registry',
+        record: { lifecycleState: 'restoring', activeDbGeneration: null },
+      });
+
+      const freshOrdinary = await createWorkspaceOffMain(dataRoot, {
+        caller: repeatCaller,
+        name: 'Other Ordinary Workspace',
+        requestId: randomUUID(),
+      });
+      expect(freshOrdinary.id).not.toBe(ordinaryId);
+    } finally {
+      if (existsSync(ordinaryDbPath)) chmodSync(ordinaryDbPath, 0o600);
+    }
+    expect(readFileSync(ordinaryDbPath).equals(ordinaryDbBytes)).toBe(true);
+    expect(readFileSync(ordinaryCfgPath).equals(ordinaryCfgBytes)).toBe(true);
+
+    await recoverRestoringWorkspaces(dataRoot);
+    const publishedOrdinary = await createWorkspaceOffMain(dataRoot, {
+      caller: repeatCaller,
+      name: 'Kept Ordinary Workspace',
+      requestId: createRequestId,
+    });
+    expect(publishedOrdinary.id).toBe(ordinaryId);
+    expect(publishedOrdinary.name).toBe('Kept Ordinary Workspace');
+
+    // 3. Even without a prior boot refusal, a late unreadable candidate is never discarded on retry.
+    const lateCandidate = await stagePersonal(lateUser);
+    const lateDbBytes = readFileSync(lateCandidate.dbPath);
+    const lateCfgBytes = readFileSync(lateCandidate.configPath);
+    chmodSync(lateCandidate.dbPath, 0o000);
+    try {
+      const lateRefusal = await ensurePersonalWorkspace(dataRoot, lateUser).catch(
+        (error: unknown) => error
+      );
+      expect(lateRefusal).toMatchObject({
+        code: 'recovery_required',
+        status: 409,
+        message: expect.stringMatching(/could not be checked.*files are kept/i),
+      });
+      expect(existsSync(lateCandidate.dbPath)).toBe(true);
+      expect(scopeAuthorityFailure(dataRoot, 'workspace', lateCandidate.workspaceId)).toMatchObject(
+        { check: 'recovery', reasonCategory: 'unreadable' }
+      );
+      expect(
+        await readCoreWorkspaceRegistryOffMain(dataRoot, {
+          kind: 'registry',
+          workspaceId: lateCandidate.workspaceId,
+        })
+      ).toMatchObject({
+        kind: 'registry',
+        record: { lifecycleState: 'restoring', activeDbGeneration: null },
+      });
+    } finally {
+      if (existsSync(lateCandidate.dbPath)) chmodSync(lateCandidate.dbPath, 0o600);
+    }
+    expect(readFileSync(lateCandidate.dbPath).equals(lateDbBytes)).toBe(true);
+    expect(readFileSync(lateCandidate.configPath).equals(lateCfgBytes)).toBe(true);
+    await recoverRestoringWorkspaces(dataRoot);
+    expect(await ensurePersonalWorkspace(dataRoot, lateUser)).toBe(lateCandidate.workspaceId);
   });
 
   it('enforces idempotency, W4/W5/W6/W8/W9 lifecycle edges, and transfer-vs-remove serialization', async () => {

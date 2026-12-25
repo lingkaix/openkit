@@ -1,3 +1,7 @@
+import {
+  readOperatorCauseField,
+  registerOperatorCauseProjector,
+} from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 
 /**
@@ -45,6 +49,15 @@ export class BootConfigError extends Error {
     this.code = code;
   }
 }
+
+registerOperatorCauseProjector(BootConfigError, (error) => {
+  const code = readOperatorCauseField(error, 'code');
+  return {
+    class: 'BootConfigError',
+    code: typeof code === 'string' && /^[a-z0-9_]+$/i.test(code) ? code : 'unknown',
+    message: '[redacted]',
+  };
+});
 
 /**
  * Resolves NanoCore mode with env > config > local precedence.

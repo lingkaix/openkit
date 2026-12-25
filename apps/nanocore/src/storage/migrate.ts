@@ -779,7 +779,7 @@ export type WorkspaceGenerationInspection =
   | { readonly status: 'incomplete' }
   | {
       readonly status: 'unverifiable';
-      readonly reasonCategory?: 'unsupported' | undefined;
+      readonly reasonCategory: 'unreadable' | 'unsupported';
       readonly cause: unknown;
     };
 
@@ -812,11 +812,12 @@ export function inspectExistingWorkspaceGeneration(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'incomplete' };
-    return { status: 'unverifiable', cause: error };
+    return { status: 'unverifiable', reasonCategory: 'unreadable', cause: error };
   }
   if (!stats.isFile()) {
     return {
       status: 'unverifiable',
+      reasonCategory: 'unreadable',
       cause: new Error('Staged Workspace candidate path is not a regular file.'),
     };
   }
@@ -837,7 +838,7 @@ export function inspectExistingWorkspaceGeneration(
     if (error instanceof BootConfigError && error.code.startsWith('migration_unsupported_')) {
       return { status: 'unverifiable', reasonCategory: 'unsupported', cause: error };
     }
-    return { status: 'unverifiable', cause: error };
+    return { status: 'unverifiable', reasonCategory: 'unreadable', cause: error };
   }
 }
 
