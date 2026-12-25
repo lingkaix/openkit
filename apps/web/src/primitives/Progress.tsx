@@ -28,7 +28,7 @@ function BarLabel({ label, valueText }: { label: string; valueText?: string }) {
 }
 
 /**
- * OpenKit determinate progress bar (DESIGN.md §9.6): S2 ProgressBar, label and value over
+ * OpenKit determinate progress bar (DESIGN.md §9.15): S2 ProgressBar, label and value over
  * a rounded track, accent fill. React Aria owns the range semantics.
  */
 export function Progress({ label, minValue, maxValue, value, size = 'M' }: ProgressProps) {

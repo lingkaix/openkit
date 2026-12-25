@@ -50,7 +50,7 @@ export interface TableProps {
 const ACTIONS_COLUMN = '__actions';
 
 /**
- * OpenKit data table (DESIGN.md §9.6): the S2 TableView look. No outer box; a 12px bold
+ * OpenKit data table (DESIGN.md §9.15): the S2 TableView look. No outer box; a 12px bold
  * subdued header row over a separator; 40/50 rows with hairline separators and a hover
  * tint; row commands live in one quiet ⋯ menu at the end of the row.
  *

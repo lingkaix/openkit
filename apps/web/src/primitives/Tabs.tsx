@@ -31,7 +31,7 @@ export interface TabsProps extends Omit<AriaTabsProps, 'aria-label' | 'children'
 }
 
 /**
- * OpenKit tabs (DESIGN.md §9.4): S2 Tabs at compact density. Plain 14px labels, 32/40
+ * OpenKit tabs (DESIGN.md §9.15): S2 Tabs at compact density. Plain 14px labels, 32/40
  * tall and 24/30 apart, over a separator; the selected tab is marked only by its 2px
  * indicator and strong text, never a box or fill.
  *

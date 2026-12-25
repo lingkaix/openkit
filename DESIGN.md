@@ -157,7 +157,7 @@ Daily UI shows no identifiers, hashes, file paths or internal words. `apps/web/s
 
 ### 3.3 Inspector
 
-The inspector shows the details of one run that daily UI leaves out: identifiers, raw outputs, audit links, supplied Skills and activity that the worker reported. It is 15rem wide beside the conversation when the Thread is at least 47rem wide, and lies over the right side when it is narrower. It has its own Close control and does not trap focus. On a phone it is a sheet (§3.4).
+The inspector shows the details of one run that daily UI leaves out: identifiers, raw outputs, audit links, supplied Skills and activity that the worker reported. It is 15rem wide beside the conversation when the Thread is at least 47rem wide, and covers the whole Thread when the Thread is narrower. It has its own Close control and does not trap focus. On a phone it is a sheet (§3.4).
 
 **The inspector is never required.** Anything that needs a person appears in the Thread itself, in Needs you with its counts, and, when it is urgent, as a toast (§9.10).
 
@@ -207,7 +207,7 @@ Status is **always text and semantic color**. There are five families, and each 
 |---|---|
 | **Informative** (blue family) | Running · Working · In progress |
 | **Notice** (orange family) | Needs you · Needs review · Awaiting approval · Blocked |
-| **Positive** (green family) | Done · Finished · Approved · Ready |
+| **Positive** (green family) | Done · Finished · Completed · Approved · Ready |
 | **Negative** (red family) | Failed · Rejected · Error |
 | **Neutral** (gray family) | Idle · Paused · Draft · Queued · Stopped · Interrupted · Cancelled · Archived |
 
@@ -380,11 +380,11 @@ Components live in `apps/web/src/primitives/`. The gallery under Settings, Appea
 One rounded container (16px radius, card surface) with the text area on top and one row of controls below. The start page and the Thread use the same component.
 
 - **Row of controls, in this order:** add an Artifact or a file, the agent to talk to, Model, Thinking, dictation, and a round Send button. Dictation appears only when transcription is configured.
-- A conversation with the Assistant does not show the agent choice. Elsewhere the choice offers the Assistant, a running worker or Coordinator, the Knowledge Manager, and New Task.
+- A conversation with the Assistant does not show the agent choice. Elsewhere the choice offers the Assistant, a running worker or Coordinator, the Knowledge Manager, the workers configured for the Workspace, and New Task.
 - The Model choice shows product labels only, never a provider route, an account or a Sandbox. Thinking appears when the model offers levels.
 - The menu for files also holds Advanced settings for work in a Task, where a person can choose a kept Sandbox instead of a fresh one.
 - Chosen Artifacts and files appear as removable chips between the text and the controls.
-- **Files are confirmed once more:** before files go to a worker, a dialog shows the text, the files and the Workspace that receives them.
+- **New Task work is confirmed once more**, with or without files, because the whole Workspace can see a Task. Before a message goes to New Task or to a worker configured for the Workspace, a dialog shows the text, the files if there are any, and the Workspace that receives them. The worker that already belongs to the Thread gets a message without this step.
 - While a Task runs, Send becomes Steer when the run accepts input. Otherwise the draft stays, and the composer says why.
 - A failed send keeps the draft. When it is unknown whether the message arrived, the composer offers Check, which repeats the same request (§9.12).
 - Enter sends and Shift+Enter adds a line.
@@ -440,6 +440,7 @@ A short notice about something that happened elsewhere, with View and a close bu
 
 - **What makes a toast:** a decision that blocks work and that the viewer can take, a failure of work the viewer waits for, and work the viewer just started in another Thread. The end of successful work makes a toast only when the person turned that on under Appearance.
 - Nothing appears for the Thread that is already open. While a dialog or sheet is open, or the tab has no focus, a toast waits.
+- The notice for work that the viewer just started appears at once, outside the rules for waiting and for the limit below, and closes after 15 seconds.
 - A decision stays until the person closes it. A failure or completion closes after 8 seconds, and the time stops while the pointer or the focus is inside.
 - At most three show at once, one on a phone; the rest join in "+N more". Several decisions of one Thread become one toast. An outcome appears in one tab only.
 - Place: bottom center above the composer; at the top on a phone. The fill is the inverse of the canvas.
@@ -512,7 +513,7 @@ The field `board` of each surface in `apps/web/src/app/surfaces.ts` names its bo
 5. **Stopping is honest.** Stop says that finished steps and their effects stay. Actions that take other work with them list it first (§9.12).
 6. **Everything has an initiator.** Each instruction, approval and message names who gave it. The Thread is the shared place of several people.
 7. **Keyboard:** the timeline has shortcuts for the next decision, the latest entry, the start of new entries and the view choice, and a dialog that lists them. They do not run while a person types.
-8. **Generated interfaces.** An agent can present a result as data for a fixed set of OpenKit components (A2UI). The app never runs code that an agent sent. A presentation is an item of the Thread, looks like built UI, and carries a "Generated" tag. It has three states without a dead end: skeleton, rendered, and plain content when something in it is unknown. Its values are a view of the past until a refresh, and its actions follow §9.12.
+8. **Generated interfaces.** An agent can present a result as data for a fixed set of OpenKit components (A2UI). The app draws only these components and runs no code from an agent today. A presentation is an item of the Thread, looks like built UI, and carries a "Generated" tag. It has three states without a dead end: skeleton, rendered, and plain content when something in it is unknown. Its values are a view of the past until a refresh, and its actions follow §9.12.
 
 ---
 
@@ -529,6 +530,7 @@ The field `board` of each surface in `apps/web/src/app/surfaces.ts` names its bo
 - a choice, at Plan approval, of which kinds of action ask first and which proceed;
 - a summary written by an agent for a person who returns;
 - notices that reach a person outside the app and can be answered there;
+- an interactive widget from an admitted Plugin, isolated from the app, inside such a presentation ([generative apps](docs/core/generative-apps.md), `A-GEN-10` and `A-GEN-11`);
 - one board over several Goals, which overlaps Needs you and waits for a proven need.
 
 ---

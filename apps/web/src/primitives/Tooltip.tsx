@@ -2,7 +2,7 @@ import type { ReactElement, ReactNode } from 'react';
 import { Tooltip as AriaTooltip, type TooltipProps, TooltipTrigger } from 'react-aria-components';
 
 /**
- * S2 Tooltip look (DESIGN.md §9.10): the inverted neutral layer (toast tokens), 12px text,
+ * S2 Tooltip look (DESIGN.md §9.3): the inverted neutral layer (toast tokens), 12px text,
  * 160px wide at most (200 touch), 8px from its trigger.
  */
 export function Tooltip({ className, children, ...props }: TooltipProps & { children: ReactNode }) {
