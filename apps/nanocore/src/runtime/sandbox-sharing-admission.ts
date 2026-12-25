@@ -16,6 +16,7 @@ import {
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
   currentSchedulerAdmissionWorkspaceAuthority,
+  peopleBehindSchedulerAdmission,
   type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
@@ -74,6 +75,7 @@ export interface SandboxStaticManifest {
  */
 export interface TurnSharingSubject {
   readonly responsibleHumanId: string;
+  readonly peopleBehind: readonly string[];
   readonly agentId: string;
   readonly credential:
     | {
@@ -211,6 +213,13 @@ export function resolveTurnSharingSubject(
   agentId: string,
   nowMs = Date.now()
 ): TurnSharingSubject | null {
+  const turnAuthority = currentSchedulerAdmissionWorkspaceAuthority(
+    owner,
+    admission,
+    'turn.run',
+    true
+  );
+  if (!turnAuthority) return null;
   const authority = currentSchedulerAdmissionWorkspaceAuthority(
     owner,
     admission,
@@ -220,6 +229,8 @@ export function resolveTurnSharingSubject(
   if (!authority) return null;
   const responsibleHumanId = responsibleUserIdForActor(admission.triggerActor);
   if (!responsibleHumanId) return null;
+  const peopleBehind = [...new Set(peopleBehindSchedulerAdmission(owner, admission))].sort();
+  if (peopleBehind.length === 0) return null;
   if (admission.credentialRef?.kind === 'token') {
     const token = readTokenFromAuthoritySnapshot(owner, admission.credentialRef.id);
     const expiresMs = token ? Date.parse(token.expiresAt) : Number.NaN;
@@ -238,10 +249,12 @@ export function resolveTurnSharingSubject(
       v: 1,
       kind: 'token',
       userId: responsibleHumanId,
+      peopleBehind,
       tokenId: token.tokenId,
     })}`;
     return {
       responsibleHumanId,
+      peopleBehind,
       agentId,
       credential: { kind: 'token', tokenId: token.tokenId },
       sharingGroupKey,
@@ -277,10 +290,12 @@ export function resolveTurnSharingSubject(
     v: 1,
     kind: 'session',
     userId: responsibleHumanId,
+    peopleBehind,
     serverAdminTokenId: admission.serverAdminTokenId,
   })}`;
   return {
     responsibleHumanId,
+    peopleBehind,
     agentId,
     credential: {
       kind: 'session',
@@ -298,12 +313,16 @@ export function resolveTurnSharingSubject(
   };
 }
 
-/** Compares person and exact credential (same Token, or same User + admin Token session). */
+/** Compares person, people behind the Token, and exact credential (same Token, or same User + admin Token session). */
 export function sameTurnSharingCredential(
   left: TurnSharingSubject,
   right: TurnSharingSubject
 ): boolean {
   if (left.responsibleHumanId !== right.responsibleHumanId) return false;
+  if (left.peopleBehind.length !== right.peopleBehind.length) return false;
+  for (let i = 0; i < left.peopleBehind.length; i += 1) {
+    if (left.peopleBehind[i] !== right.peopleBehind[i]) return false;
+  }
   if (left.credential.kind !== right.credential.kind) return false;
   if (left.credential.kind === 'token' && right.credential.kind === 'token') {
     return left.credential.tokenId === right.credential.tokenId;
