@@ -1128,7 +1128,7 @@ describe('#978 Cascade blast-radius contract', () => {
         owner.session
       )
     ).id;
-    const preview = async (input: Record<string, string>) => {
+    const preview = async (input: object) => {
       const { status, body } = await core.call(
         'work.cascade-preview',
         { workspaceId, ...input },
