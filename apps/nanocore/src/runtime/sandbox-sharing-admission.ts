@@ -682,7 +682,6 @@ function projectLiveServerPolicyToolDecisions(input: {
         subject,
         restrictingPrincipals,
       },
-      authorCurrent: () => true,
       now: input.nowMs,
     })
       .map(({ effect }) => effect)
@@ -712,7 +711,8 @@ function projectLiveServerPolicyToolDecisions(input: {
       },
       stage: 'decide',
       now: input.nowMs,
-      authorCurrent: () => true,
+      // Match worker-tools.ts: required gates survive author loss via statementAuthorApplies.
+      authorCurrent: () => false,
       anchorCurrent,
     }).map((binding) => `${binding.id}:${binding.mode}:${policyDigest(binding)}`);
 
