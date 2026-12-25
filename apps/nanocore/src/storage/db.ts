@@ -32,9 +32,11 @@ import {
   workspaceDbPath,
 } from './fs-layout.js';
 import {
-  assertCurrentCoreBaseline,
+  assertCurrentCoreSchema,
   assertCurrentServerOwnerSchema,
   assertSupportedNativeLedger,
+  readCoreJournal,
+  readServerOwnerJournal,
   ServerOwnerAdmissionError,
   type SplitStorageOwner,
   type StorageMigrationScope,
@@ -221,19 +223,46 @@ export function assertCurrentServerOwnerConnection(
   assertCurrentServerOwnerSchema(sqlite, owner, () => openSqliteConnection(':memory:', {}));
 }
 
-/** Checks a private restore copy against its exact split owner's shipped journal and schema. */
-export function verifyServerOwnerRestoreCopy(path: string, owner: SplitStorageOwner): void {
+/**
+ * Checks a private backup or restore copy against its exact split owner's shipped journal.
+ * Verify and restore accept an earlier valid prefix so the next start can upgrade it; live
+ * backup sealing requires the complete shipped schema (`requireCurrent: true`).
+ */
+export function verifyServerOwnerRestoreCopy(
+  path: string,
+  owner: SplitStorageOwner,
+  options?: { readonly requireCurrent?: boolean }
+): void {
   const sqlite = openSqliteConnection(path, { fileMustExist: true, readonly: true });
   try {
-    assertCurrentServerOwnerConnection(sqlite, owner);
+    sqlite.pragma('query_only = ON');
+    if (options?.requireCurrent) assertCurrentServerOwnerConnection(sqlite, owner);
+    else readServerOwnerJournal(sqlite, owner, () => openSqliteConnection(':memory:', {}));
   } finally {
     sqlite.close();
   }
 }
 
-/** Checks the Core authority on an admitted read-only copy before it can enter service. */
-export function assertCoreBaseline(sqlite: Database.Database): void {
-  assertCurrentCoreBaseline(sqlite, () => openSqliteConnection(':memory:', {}));
+/**
+ * Checks a private Core backup or restore copy against the shipped Core journal.
+ * Verify and restore accept an earlier valid prefix so the next start can upgrade it; live
+ * backup sealing requires the complete shipped schema (`requireCurrent: true`).
+ */
+export function verifyCoreRestoreCopy(
+  path: string,
+  options?: { readonly requireCurrent?: boolean }
+): void {
+  const sqlite = openSqliteConnection(path, { fileMustExist: true, readonly: true });
+  try {
+    sqlite.pragma('query_only = ON');
+    if (options?.requireCurrent) {
+      assertCurrentCoreSchema(sqlite, () => openSqliteConnection(':memory:', {}));
+    } else {
+      readCoreJournal(sqlite, () => openSqliteConnection(':memory:', {}));
+    }
+  } finally {
+    sqlite.close();
+  }
 }
 
 /** Inspects Core and its committed WAL without touching canonical SQLite sidecars. */
@@ -285,7 +314,8 @@ export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void
     }
     const sqlite = openSqliteConnection(inspectionPath, { fileMustExist: true, readonly: true });
     try {
-      assertCoreBaseline(sqlite);
+      sqlite.pragma('query_only = ON');
+      readCoreJournal(sqlite, () => openSqliteConnection(':memory:', {}));
     } finally {
       sqlite.close();
     }
@@ -304,6 +334,7 @@ export async function admitDataRootForBoot(dataRoot: string): Promise<boolean> {
     return false;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    if (!message.includes('A fresh v0.2.0 installation is required.')) throw error;
     throw new Error(
       `${message} Follow the v0.2.0 Storage Reinstall procedure in docs/cookbooks/persistent-live-acceptance.md#v020-storage-reinstall.`,
       { cause: error }

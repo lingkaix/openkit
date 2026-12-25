@@ -186,7 +186,7 @@ runtime/worker-mcp-gateway.ts 81d955ccde83bb99 | The gateway maps discovery fail
 runtime/worker-mcp-gateway.ts 9b3fc257c3c25390 9b3fc257c3c25390 | MCP normalization preserves the known upstream effect and cancellation classification.
 runtime/workspace-sync-operations.ts 03eaaaefd8f8b197 03eaaaefd8f8b197 bad50285a51d2010 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 16e869f7fe2e2094 03eaaaefd8f8b197 03eaaaefd8f8b197 | The command owner classifies the original error using an operation-specific fallback.
 storage/artifacts/zip-snapshot.ts 7b9b2da7d84f7179 | Artifact cleanup passes the failure list through its own constructor.
-storage/migrate.ts 200ce508a7a2c6a1 ec7580217c69edb5 ec7580217c69edb5 | Control storage maps native failures to existing admission, precondition and revision codes at the worker boundary.
+storage/migrate.ts 200ce508a7a2c6a1 | Control storage maps native failures to existing admission, precondition and revision codes at the worker boundary.
 storage/nanohost-desired-objects-codecs.ts a434639688f0bedf 7eac8c7773312b4f | The desired object codec creates a typed decoding fault with its own options.
 vault/codex-login-refresh.ts 795b2342d500fc35 | Raw provider and decoder failures may contain authentication JSON. Only a sanitized classification may escape.
 vault/codex-login-refresh.ts fbb50e034db84164 | Login refresh sanitizes the provider failure to keep credential bytes private.

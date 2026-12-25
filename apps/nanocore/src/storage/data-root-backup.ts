@@ -23,9 +23,9 @@ import type Database from 'better-sqlite3';
 import { writeFileAtomic } from './atomic-file-write.js';
 import type { CapturedDataRoot } from './data-root-capture.js';
 import {
-  assertCoreBaseline,
   inspectServerOwnerFile,
   openSupportedScopeReadOnlySqlite,
+  verifyCoreRestoreCopy,
   verifyServerOwnerRestoreCopy,
 } from './db.js';
 import { WorkerTaskError } from './file-worker-error.js';
@@ -83,7 +83,7 @@ export async function sealDataRootBackup({
     .map(([path, { bytes, digest }]) => ({ bytes, digest, path }))
     .sort((left, right) => compareCodeUnits(left.path, right.path));
   try {
-    await assertDatabasesAdmitted(backupRoot, contentInventory);
+    await assertDatabasesAdmitted(backupRoot, contentInventory, { requireCurrent: true });
   } catch (cause) {
     if (!(cause instanceof DatabaseNotAdmittedError)) throw cause;
     const message = `Core cannot read the database ${cause.path} of the copy.`;
@@ -178,7 +178,8 @@ function assertCapturedAppDefinition(
  */
 export async function assertDatabasesAdmitted(
   root: string,
-  inventory: DataRootInventory
+  inventory: DataRootInventory,
+  options?: { readonly requireCurrent?: boolean }
 ): Promise<void> {
   const entries = new Map(inventory.map((entry) => [entry.path, entry]));
   if (!entries.has('server/db/core.sqlite'))
@@ -216,12 +217,15 @@ export async function assertDatabasesAdmitted(
       }
       verifyPortableSqliteIntegrity(dbPath);
       if ('owner' in binding) {
-        verifyServerOwnerRestoreCopy(dbPath, binding.owner);
+        verifyServerOwnerRestoreCopy(dbPath, binding.owner, options);
+        continue;
+      }
+      if (binding.scope === 'core') {
+        verifyCoreRestoreCopy(dbPath, options);
         continue;
       }
       sqlite = openSupportedScopeReadOnlySqlite(dbPath, binding.scope);
-      if (binding.scope === 'core') assertCoreBaseline(sqlite);
-      else assertNativeBaseline(sqlite, binding.scope);
+      assertNativeBaseline(sqlite, binding.scope);
       if (binding.scope !== 'app' || !path.endsWith('/data.sqlite')) continue;
       const appPath = dirname(path);
       const row = sqlite

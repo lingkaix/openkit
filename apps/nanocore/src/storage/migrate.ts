@@ -46,8 +46,17 @@ type NativeMigrationScope =
 
 /** Stable owner admission result with no file contents or SQL in its message. */
 export class ServerOwnerAdmissionError extends Error {
-  constructor(readonly reason: Exclude<StorageUnavailable<StorageOwner>['reason'], 'disabled'>) {
-    super(`Server owner storage admission failed (${reason}).`);
+  constructor(
+    readonly reason: Exclude<StorageUnavailable<StorageOwner>['reason'], 'disabled'>,
+    detail?: string,
+    options?: ErrorOptions
+  ) {
+    super(
+      detail
+        ? `Server owner storage admission failed (${reason}): ${detail}`
+        : `Server owner storage admission failed (${reason}).`,
+      options
+    );
   }
 }
 
@@ -253,33 +262,203 @@ export function assertNativeBaseline(
   return shipped ? shipped.baselineTables : parseBaselineTableNames(baselineMigration?.sql);
 }
 
-/** Requires the shipped Core baseline and its required schema before boot or restore can admit it. */
-export function assertCurrentCoreBaseline(
+const referenceSchemaCache = new Map<string, readonly unknown[]>();
+
+type JournalPrefixMismatch =
+  | 'predecessor'
+  | 'missing-ledger'
+  | 'unsupported-baseline'
+  | 'newer-version'
+  | 'unknown-migration'
+  | 'changed-migration'
+  | 'migration-gap'
+  | 'duplicate-migration'
+  | 'schema-mismatch';
+
+type JournalPrefixInspection =
+  | {
+      readonly ok: true;
+      readonly current: boolean;
+      readonly rows: readonly { created_at: number; hash: string }[];
+    }
+  | { readonly ok: false; readonly kind: JournalPrefixMismatch };
+
+/**
+ * Checks that an existing database holds an exact contiguous prefix of its shipped Drizzle journal
+ * (at least the frozen `0000_baseline`, no unknown, changed, duplicated, gapped, or later-version
+ * rows) and that its `sqlite_master` matches the schema produced by that applied prefix.
+ */
+function inspectNativeJournalPrefix(
+  sqlite: Database.Database,
+  scope: NativeMigrationScope,
+  openReference: () => Database.Database
+): JournalPrefixInspection {
+  const folder = findMigrationsFolder(scope);
+  const journal = readJournal(folder);
+  if (journal.entries[0]?.tag !== '0000_baseline')
+    throw new BootConfigError(
+      'migration_failed',
+      `${scope} journal has no baseline at index zero.`
+    );
+  let expected: ReturnType<typeof readMigrationFiles>;
+  try {
+    expected = readMigrationFiles({ migrationsFolder: folder });
+  } catch (error) {
+    throw new ServerOwnerAdmissionError('migration-failed', undefined, { cause: error });
+  }
+  if (hasSqliteTable(sqlite, 'schema_migrations')) return { ok: false, kind: 'predecessor' };
+  if (!hasSqliteTable(sqlite, NATIVE_LEDGER_TABLE)) return { ok: false, kind: 'missing-ledger' };
+  const applied = readNativeLedgerRows(sqlite);
+  if (applied.length === 0) return { ok: false, kind: 'missing-ledger' };
+
+  const expectedByWhen = new Map<number, number>(
+    expected.map((migration, index) => [migration.folderMillis, index])
+  );
+  const baselineWhen = expected[0]?.folderMillis;
+  const hasBaselineWhen = applied.some((row) => row.created_at === baselineWhen);
+
+  for (let i = 0; i < applied.length; i += 1) {
+    const row = applied[i]!;
+    if (
+      typeof row.created_at !== 'number' ||
+      !Number.isSafeInteger(row.created_at) ||
+      typeof row.hash !== 'string'
+    ) {
+      return {
+        ok: false,
+        kind: i === 0 && !hasBaselineWhen ? 'unsupported-baseline' : 'unknown-migration',
+      };
+    }
+    if (i > 0 && row.created_at === applied[i - 1]!.created_at) {
+      return { ok: false, kind: 'duplicate-migration' };
+    }
+    if (i >= expected.length) {
+      return { ok: false, kind: 'newer-version' };
+    }
+    const shipped = expected[i]!;
+    if (row.created_at === shipped.folderMillis && row.hash === shipped.hash) continue;
+    if (row.created_at === shipped.folderMillis && row.hash !== shipped.hash) {
+      return { ok: false, kind: i === 0 ? 'unsupported-baseline' : 'changed-migration' };
+    }
+    if (expectedByWhen.has(row.created_at)) return { ok: false, kind: 'migration-gap' };
+    if (i === 0 && !hasBaselineWhen) return { ok: false, kind: 'unsupported-baseline' };
+    return { ok: false, kind: 'unknown-migration' };
+  }
+
+  if (!matchesNativeSchema(sqlite, expected.slice(0, applied.length), folder, openReference)) {
+    return { ok: false, kind: 'schema-mismatch' };
+  }
+  return {
+    ok: true,
+    current: applied.length === expected.length,
+    rows: applied as { created_at: number; hash: string }[],
+  };
+}
+
+function coreMismatchError(kind: JournalPrefixMismatch): BootConfigError {
+  switch (kind) {
+    case 'predecessor':
+      return new BootConfigError(
+        'migration_failed',
+        'Predecessor core migration ledger requires offline handling.'
+      );
+    case 'missing-ledger':
+      return new BootConfigError(
+        'migration_unsupported_core',
+        'Unsupported Core database: missing native migration ledger. A fresh v0.2.0 installation is required.'
+      );
+    case 'unsupported-baseline':
+      return new BootConfigError(
+        'migration_unsupported_core',
+        'Unsupported Core baseline. A fresh v0.2.0 installation is required.'
+      );
+    case 'newer-version':
+      return new BootConfigError(
+        'migration_unsupported_core',
+        'Core database was created by a newer version of OpenKit (or contains a migration beyond this release) and cannot be opened by this release.'
+      );
+    case 'unknown-migration':
+      return new BootConfigError(
+        'migration_unsupported_core',
+        'Core database contains an unknown migration that is not part of this release.'
+      );
+    case 'changed-migration':
+      return new BootConfigError(
+        'migration_unsupported_core',
+        'Core database contains a modified migration whose digest does not match this release.'
+      );
+    case 'migration-gap':
+      return new BootConfigError(
+        'migration_unsupported_core',
+        'Core database migration ledger has a gap in the shipped migration order.'
+      );
+    case 'duplicate-migration':
+      return new BootConfigError(
+        'migration_unsupported_core',
+        'Core database migration ledger contains a duplicate migration entry.'
+      );
+    case 'schema-mismatch':
+      return new BootConfigError(
+        'migration_unsupported_core',
+        'Core database schema does not match the migrations recorded in its ledger.'
+      );
+  }
+}
+
+function ownerMismatchDetail(kind: JournalPrefixMismatch): string {
+  switch (kind) {
+    case 'predecessor':
+      return 'Predecessor migration ledger requires offline handling.';
+    case 'missing-ledger':
+      return 'Missing native migration ledger.';
+    case 'unsupported-baseline':
+      return 'Unsupported baseline migration digest or identity.';
+    case 'newer-version':
+      return 'Database was created by a newer version of OpenKit (or contains a migration beyond this release) and cannot be opened by this release.';
+    case 'unknown-migration':
+      return 'Database contains an unknown migration that is not part of this release.';
+    case 'changed-migration':
+      return 'Database contains a modified migration whose digest does not match this release.';
+    case 'migration-gap':
+      return 'Migration ledger has a gap in the shipped migration order.';
+    case 'duplicate-migration':
+      return 'Migration ledger contains a duplicate migration entry.';
+    case 'schema-mismatch':
+      return 'Database schema does not match the migrations recorded in its ledger.';
+  }
+}
+
+/** Checks exact Core journal history and the schema produced by its applied migrations. */
+export function readCoreJournal(
   sqlite: Database.Database,
   openReference: () => Database.Database
-): void {
-  const folder = findMigrationsFolder('core');
-  assertSupportedNativeLedger(sqlite, 'core', folder);
-  assertNativeBaseline(sqlite, 'core');
+): { readonly current: boolean; readonly rows: readonly { created_at: number; hash: string }[] } {
+  let result: JournalPrefixInspection;
   try {
-    assertNativeSchemaMatches(
-      sqlite,
-      readMigrationFiles({ migrationsFolder: folder }),
-      folder,
-      openReference
-    );
+    result = inspectNativeJournalPrefix(sqlite, 'core', openReference);
   } catch (error) {
-    if (!(error instanceof ServerOwnerAdmissionError)) throw error;
-    if (error.reason === 'migration-failed')
+    if (error instanceof ServerOwnerAdmissionError && error.reason === 'migration-failed') {
       throw new BootConfigError(
         'migration_failed',
         'Cannot verify the shipped Core baseline schema.',
         { cause: error }
       );
+    }
+    throw error;
+  }
+  if (!result.ok) throw coreMismatchError(result.kind);
+  return { current: result.current, rows: result.rows };
+}
+
+/** Core cannot serve until the complete shipped Core journal and schema are installed. */
+export function assertCurrentCoreSchema(
+  sqlite: Database.Database,
+  openReference: () => Database.Database
+): void {
+  if (!readCoreJournal(sqlite, openReference).current) {
     throw new BootConfigError(
       'migration_unsupported_core',
-      'Unsupported Core schema. A fresh v0.2.0 installation is required.',
-      { cause: error }
+      'Core database is behind the shipped schema and must be migrated at start before use.'
     );
   }
 }
@@ -404,61 +583,44 @@ export function readServerOwnerJournal(
   owner: SplitStorageOwner,
   openReference: () => Database.Database
 ): { readonly current: boolean; readonly rows: readonly { created_at: number; hash: string }[] } {
-  const folder = findMigrationsFolder(SPLIT_STORAGE_JOURNALS[owner]);
-  const journal = readJournal(folder);
-  if (journal.entries[0]?.tag !== '0000_baseline')
-    throw new BootConfigError('migration_failed', 'Owner journal has no baseline at index zero.');
-  let expected: ReturnType<typeof readMigrationFiles>;
-  try {
-    expected = readMigrationFiles({ migrationsFolder: folder });
-  } catch {
-    throw new ServerOwnerAdmissionError('migration-failed');
+  const result = inspectNativeJournalPrefix(sqlite, SPLIT_STORAGE_JOURNALS[owner], openReference);
+  if (!result.ok) {
+    throw new ServerOwnerAdmissionError('unsupported', ownerMismatchDetail(result.kind));
   }
-  if (hasSqliteTable(sqlite, 'schema_migrations') || !hasSqliteTable(sqlite, NATIVE_LEDGER_TABLE))
-    throw new ServerOwnerAdmissionError('unsupported');
-  const applied = readNativeLedgerRows(sqlite) as { created_at: number; hash: string }[];
-  if (
-    !applied.length ||
-    applied.some(
-      (row, i) => row.created_at !== expected[i]?.folderMillis || row.hash !== expected[i]?.hash
-    )
-  )
-    throw new ServerOwnerAdmissionError('unsupported');
-  assertNativeSchemaMatches(sqlite, expected.slice(0, applied.length), folder, openReference);
-  return { current: applied.length === expected.length, rows: applied };
+  return { current: result.current, rows: result.rows };
 }
 
-/** The ledger proves reported history. The shipped owner's DDL proves the current schema. */
-function assertNativeSchemaMatches(
+/** The ledger proves reported history. The shipped owner's DDL proves the schema for that prefix. */
+function matchesNativeSchema(
   sqlite: Database.Database,
   migrations: ReturnType<typeof readMigrationFiles>,
   migrationsFolder: string,
   openReference: () => Database.Database
-): void {
-  const reference = openReference();
-  try {
-    configureOwnedSqlite(reference);
-    const dialect = new SQLiteSyncDialect();
+): boolean {
+  const query = `SELECT type, name, tbl_name, sql FROM sqlite_master
+    WHERE type IN ('table', 'index', 'trigger')
+      AND name NOT GLOB 'sqlite_*' AND name <> ? ORDER BY type, name`;
+  const cacheKey = `${migrationsFolder}\0${migrations.map((m) => `${m.folderMillis}:${m.hash}`).join(',')}`;
+  let expectedSchema = referenceSchemaCache.get(cacheKey);
+  if (!expectedSchema) {
+    const reference = openReference();
     try {
-      dialect.migrate(migrations, new BetterSQLiteSession(reference, dialect, undefined), {
-        migrationsFolder,
-      });
-    } catch {
-      throw new ServerOwnerAdmissionError('migration-failed');
+      configureOwnedSqlite(reference);
+      const dialect = new SQLiteSyncDialect();
+      try {
+        dialect.migrate(migrations, new BetterSQLiteSession(reference, dialect, undefined), {
+          migrationsFolder,
+        });
+      } catch (error) {
+        throw new ServerOwnerAdmissionError('migration-failed', undefined, { cause: error });
+      }
+      expectedSchema = Object.freeze(reference.prepare(query).all(NATIVE_LEDGER_TABLE));
+      referenceSchemaCache.set(cacheKey, expectedSchema);
+    } finally {
+      reference.close();
     }
-    const query = `SELECT type, name, tbl_name, sql FROM sqlite_master
-      WHERE type IN ('table', 'index', 'trigger')
-        AND name NOT GLOB 'sqlite_*' AND name <> ? ORDER BY type, name`;
-    if (
-      !isDeepStrictEqual(
-        sqlite.prepare(query).all(NATIVE_LEDGER_TABLE),
-        reference.prepare(query).all(NATIVE_LEDGER_TABLE)
-      )
-    )
-      throw new ServerOwnerAdmissionError('unsupported');
-  } finally {
-    reference.close();
   }
+  return isDeepStrictEqual(sqlite.prepare(query).all(NATIVE_LEDGER_TABLE), expectedSchema);
 }
 
 /** Ordinary owners cannot serve until the exact shipped journal and schema are installed. */

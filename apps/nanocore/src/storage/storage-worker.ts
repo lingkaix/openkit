@@ -34,7 +34,11 @@ import {
   userDbPath,
   workspaceGenerationPath,
 } from './fs-layout.js';
-import { assertCurrentServerOwnerSchema, assertSupportedNativeLedger } from './migrate.js';
+import {
+  assertCurrentCoreSchema,
+  assertCurrentServerOwnerSchema,
+  assertSupportedNativeLedger,
+} from './migrate.js';
 import {
   createUserDatabase,
   nanoHostDatabaseState,
@@ -293,7 +297,20 @@ function admitExistingFileReadOnly(
     inspect.pragma('query_only = ON');
     // Force SQLite header + schema page verification before touching journal metadata.
     inspect.prepare(`SELECT name FROM sqlite_master LIMIT 1`).get();
-    if (scope === 'nanohost') {
+    if (scope === 'core') {
+      try {
+        assertCurrentCoreSchema(inspect, () => new Database(':memory:'));
+      } catch (error) {
+        throw new ControlStoreWorkerError(
+          'owner-unsupported',
+          'not-committed',
+          undefined,
+          undefined,
+          null,
+          { cause: error }
+        );
+      }
+    } else if (scope === 'nanohost') {
       const integrity = inspect.pragma('integrity_check', { simple: true });
       if (String(integrity).toLowerCase() !== 'ok') {
         throw new ControlStoreWorkerError('integrity', 'not-committed');

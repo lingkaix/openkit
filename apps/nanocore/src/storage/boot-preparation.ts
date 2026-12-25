@@ -18,6 +18,7 @@ import {
   applyMigrations,
   applyNativeScopeMigrations,
   applyScopedMigrations,
+  assertCurrentCoreSchema,
   assertCurrentServerOwnerSchema,
   listAppliedMigrationIds,
   readServerOwnerJournal,
@@ -51,6 +52,7 @@ export async function prepareDatabases(
   const core = openCoreDbWithIntegrityCheck(dataRoot, options);
   try {
     applyMigrations(core);
+    assertCurrentCoreSchema(core.sqlite, () => new Database(':memory:'));
     prepareNanoHostDatabase(core, options);
     holdUnusableWorkspaces(core);
     for (const userId of knownUsers(core)) {

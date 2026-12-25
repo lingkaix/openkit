@@ -35,6 +35,7 @@ The Host compares the files of a Worker with the accepted ones, and `workspace-c
 - A file and a database row never change in one step. Publish the file first and accept it with the row; after a fault, the row decides.
 - Reserve the space before a large write. Core refuses the write when the disk would fall below its reserve.
 - Stop on a damaged record, a wrong owner, a feature that this release does not know, or a path that leaves its directory. Never replace a damaged record by a default.
+- Before start and during deployment backup verification or restore, Core admits an existing Core or split Server-owner database that stands at an exact contiguous prefix of its shipped Drizzle journal and matches the schema of that prefix, then brings it up to date at start. Unknown, modified, duplicated, gapped, schema-mismatched, and newer-version databases are refused before anything is written. After start, the storage worker and live backup sealing require the complete shipped schema.
 - A reader ignores an additional descriptive field in a stored record, and a rewrite keeps it.
 - A Workspace that exists and lost its database stays visible, and Core refuses to open it. Core never makes an empty database in its place.
 - Remove the file and the row of a deleted record, so that a restart cannot bring it back.

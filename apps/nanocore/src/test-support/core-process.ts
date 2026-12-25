@@ -334,6 +334,24 @@ function compiledCore(identified: boolean): Promise<string> {
   return layout;
 }
 
+/**
+ * Returns the compiled Core layout directory, optionally pointing `drizzle/` at a caller-owned
+ * directory (for testing upgrades across additive migrations without modifying shipped journals).
+ */
+async function compiledCoreWithDrizzle(identified: boolean, drizzleDir?: string): Promise<string> {
+  const baseApp = await compiledCore(identified);
+  if (!drizzleDir) return baseApp;
+  const root = await fixtureRoot();
+  const app = join(root, 'apps', 'nanocore');
+  await mkdir(app, { recursive: true });
+  for (const name of ['dist', 'node_modules', 'data-templates'])
+    await symlink(join(baseApp, name), join(app, name), 'dir');
+  await symlink(join(baseApp, 'package.json'), join(app, 'package.json'));
+  await symlink(drizzleDir, join(app, 'drizzle'), 'dir');
+  await symlink(join(dirname(dirname(baseApp)), 'target'), join(root, 'target'), 'dir');
+  return app;
+}
+
 async function freePort(): Promise<number> {
   const reservation = createServer();
   await new Promise<void>((resolve, reject) => {
@@ -407,6 +425,8 @@ export interface CoreStart {
   readonly shorterWaits?: { readonly overMs: number; readonly by: number };
   /** Resolves once the HTTP listener is open instead of waiting for `/api/health` to answer ok. */
   readonly waitFor?: 'healthy' | 'listening';
+  /** Optional replacement `drizzle/` directory (e.g. shipped journals plus an additive test migration). */
+  readonly drizzleDir?: string;
 }
 
 /**
@@ -448,7 +468,7 @@ export function coreProcessEnv(
 export async function startCore(options: CoreStart) {
   const port = await freePort();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const app = await compiledCore(options.identified ?? false);
+  const app = await compiledCoreWithDrizzle(options.identified ?? false, options.drizzleDir);
   const entry = join(app, 'dist', 'index.js');
   const report = reportOfProcess(entry);
   const child = spawn(process.execPath, [entry], {
@@ -597,7 +617,18 @@ export async function startCore(options: CoreStart) {
  * @returns The exit code and everything that the command wrote.
  */
 export async function runRestoreCommand(...args: readonly string[]) {
-  const app = await compiledCore(true);
+  return runRestoreCommandWith(args);
+}
+
+/**
+ * Runs the `openkit-restore` command of the same compiled build, optionally with an alternate
+ * `drizzle/` directory to test restoring backups from an earlier point of the same journals.
+ */
+export async function runRestoreCommandWith(
+  args: readonly string[],
+  options?: { readonly drizzleDir?: string }
+) {
+  const app = await compiledCoreWithDrizzle(true, options?.drizzleDir);
   const entry = join(app, 'dist', 'openkit-restore.js');
   const report = reportOfProcess(entry);
   const child = spawn(process.execPath, [entry, ...args], {

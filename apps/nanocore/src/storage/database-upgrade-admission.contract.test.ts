@@ -1,0 +1,652 @@
+import { randomUUID } from 'node:crypto';
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it } from 'vitest';
+import { isScopeAdmitted, scopeAuthorityFailure } from '../bootstrap/readiness.js';
+import { prepareDatabases } from './boot-preparation.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { sealDataRootBackup, verifyDataRootBackup } from './data-root-backup.js';
+import { captureDataRoot } from './data-root-capture.js';
+import { restoreDataRootBackup } from './data-root-restore.js';
+import { admitDataRootForBoot, verifyCoreRestoreCopy, verifyServerOwnerRestoreCopy } from './db.js';
+import { coreDbPath, serverStoragePath } from './fs-layout.js';
+import {
+  assertCurrentCoreSchema,
+  assertCurrentServerOwnerSchema,
+  readCoreJournal,
+  readServerOwnerJournal,
+} from './migrate.js';
+import { coreTarget, nanohostTarget } from './workspace-target.js';
+
+const SHIPPED_DRIZZLE_DIR = fileURLToPath(new URL('../../drizzle', import.meta.url));
+const ORIGINAL_CWD = process.cwd();
+
+const roots: string[] = [];
+
+afterEach(async () => {
+  process.chdir(ORIGINAL_CWD);
+  await shutdownAllCoreStorageClients();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  roots.push(dir);
+  return dir;
+}
+
+interface DrizzleJournalFile {
+  version: string;
+  dialect: string;
+  entries: Array<{
+    idx: number;
+    version: string;
+    when: number;
+    tag: string;
+    breakpoints: boolean;
+  }>;
+}
+
+function discoverServerJournalScopes(drizzleRoot: string): string[] {
+  const scopes: string[] = ['core'];
+  for (const group of ['services', 'extensions']) {
+    const groupDir = join(drizzleRoot, group);
+    if (!existsSync(groupDir)) continue;
+    for (const entry of readdirSync(groupDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const scope = `${group}/${entry.name}`;
+      if (existsSync(join(drizzleRoot, scope, 'meta', '_journal.json'))) scopes.push(scope);
+    }
+  }
+  return scopes.sort();
+}
+
+/** Creates a temp working directory whose `drizzle/` holds shipped journals plus additive test steps. */
+function makeUpgradedWorkdir(
+  steps: readonly { readonly tagSuffix: string; readonly sql: string }[]
+): string {
+  const workdir = tempDir('openkit-upgrade-cwd-');
+  const drizzleCopy = join(workdir, 'drizzle');
+  cpSync(SHIPPED_DRIZZLE_DIR, drizzleCopy, { recursive: true });
+  for (const scope of discoverServerJournalScopes(drizzleCopy)) {
+    const scopeDir = join(drizzleCopy, scope);
+    const journalPath = join(scopeDir, 'meta', '_journal.json');
+    const journal = JSON.parse(readFileSync(journalPath, 'utf8')) as DrizzleJournalFile;
+    let nextIdx = journal.entries.length;
+    let nextWhen = (journal.entries.at(-1)?.when ?? 1_798_000_000_000) + 60_000;
+    for (const step of steps) {
+      const prefix = String(nextIdx).padStart(4, '0');
+      const tag = `${prefix}_${step.tagSuffix}`;
+      journal.entries.push({
+        idx: nextIdx,
+        version: '6',
+        when: nextWhen,
+        tag,
+        breakpoints: true,
+      });
+      writeFileSync(join(scopeDir, `${tag}.sql`), step.sql, 'utf8');
+      nextIdx += 1;
+      nextWhen += 60_000;
+    }
+    writeFileSync(journalPath, `${JSON.stringify(journal, null, 2)}\n`, 'utf8');
+  }
+  return workdir;
+}
+
+async function withCwd<T>(dir: string, run: () => Promise<T>): Promise<T> {
+  const previous = process.cwd();
+  process.chdir(dir);
+  try {
+    return await run();
+  } finally {
+    process.chdir(previous);
+  }
+}
+
+/** Seeds a valid deployment and sealed backup using the real shipped journals (version N). */
+async function seedVersionNDeployment(): Promise<{
+  readonly dataRoot: string;
+  readonly backupRoot: string;
+  readonly userId: string;
+  readonly targetId: string;
+}> {
+  const container = tempDir('openkit-upgrade-root-');
+  const dataRoot = join(container, 'data');
+  const backupRoot = join(container, 'backup');
+  await prepareDatabases(dataRoot, { freshInitialization: true });
+
+  const userId = allocateEntityId('usr');
+  const targetId = `nhid_${randomUUID()}`;
+  const core = new Database(coreDbPath(dataRoot));
+  try {
+    core
+      .prepare('INSERT INTO users (id, display_name, email) VALUES (?, ?, ?)')
+      .run(userId, 'Upgrade Operator', `${userId}@example.invalid`);
+    core.pragma('wal_checkpoint(TRUNCATE)');
+  } finally {
+    core.close();
+  }
+  const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
+  try {
+    nh.prepare(
+      `INSERT INTO nanohost_integration_identities
+         (identity_id, deployment_id, status, created_at)
+       VALUES (?, 'dep_upgrade_test', 'active', '2026-12-25T00:00:00.000Z')`
+    ).run(targetId);
+    nh.pragma('wal_checkpoint(TRUNCATE)');
+  } finally {
+    nh.close();
+  }
+
+  const captured = await captureDataRoot({
+    dataRoot,
+    backupRoot,
+    earlier: null,
+    isHeld: true,
+  });
+  await sealDataRootBackup({
+    backupId: 'bkp_version_n',
+    backupRoot,
+    captured,
+    startedAt: '2026-12-25T00:00:00.000Z',
+  });
+
+  return { dataRoot, backupRoot, userId, targetId };
+}
+
+function readTables(dbPath: string): string[] {
+  const db = new Database(dbPath, { fileMustExist: true, readonly: true });
+  try {
+    return db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`)
+      .pluck()
+      .all() as string[];
+  } finally {
+    db.close();
+  }
+}
+
+const STEP1 = {
+  tagSuffix: 'upgrade_proof_s1',
+  sql: 'CREATE TABLE `_upgrade_proof_s1` (`id` text PRIMARY KEY NOT NULL);\n',
+} as const;
+const STEP2 = {
+  tagSuffix: 'upgrade_proof_s2',
+  sql: 'CREATE TABLE `_upgrade_proof_s2` (`id` text PRIMARY KEY NOT NULL);\n',
+} as const;
+
+describe('database upgrade admission at start, restore, and serving boundaries (upgrade-across-core-migration-1225)', () => {
+  it('admits an earlier prefix of Core and NanoHost at boot and restore, brings both up to date, and keeps stored rows', async () => {
+    const { dataRoot, backupRoot, userId, targetId } = await seedVersionNDeployment();
+    const v1Workdir = makeUpgradedWorkdir([STEP1]);
+    const restoredRoot = join(tempDir('openkit-upgrade-restore-'), 'restored');
+
+    await withCwd(v1Workdir, async () => {
+      // Backup made one migration earlier verifies and restores under version N+1.
+      await expect(verifyDataRootBackup(backupRoot)).resolves.toBeDefined();
+      await expect(
+        restoreDataRootBackup({ backupRoot, dataRoot: restoredRoot })
+      ).resolves.toBeDefined();
+
+      // Starting on both the original deployment and the restored backup brings Core and NanoHost up to date.
+      for (const root of [dataRoot, restoredRoot]) {
+        expect(await admitDataRootForBoot(root)).toBe(false);
+        await prepareDatabases(root, { freshInitialization: false });
+
+        expect(readTables(coreDbPath(root))).toContain('_upgrade_proof_s1');
+        expect(readTables(serverStoragePath(root, 'nanohost'))).toContain('_upgrade_proof_s1');
+
+        const core = new Database(coreDbPath(root), { fileMustExist: true, readonly: true });
+        try {
+          expect(readCoreJournal(core, () => new Database(':memory:')).current).toBe(true);
+          expect(core.prepare('SELECT id FROM users WHERE id = ?').get(userId)).toEqual({
+            id: userId,
+          });
+        } finally {
+          core.close();
+        }
+        const nh = new Database(serverStoragePath(root, 'nanohost'), {
+          fileMustExist: true,
+          readonly: true,
+        });
+        try {
+          expect(
+            readServerOwnerJournal(nh, 'nanohost', () => new Database(':memory:')).current
+          ).toBe(true);
+          expect(
+            nh
+              .prepare(
+                'SELECT identity_id FROM nanohost_integration_identities WHERE identity_id = ?'
+              )
+              .get(targetId)
+          ).toEqual({ identity_id: targetId });
+        } finally {
+          nh.close();
+        }
+      }
+    });
+  });
+
+  it('refuses unknown, changed, gapped, schema-mismatched, and later-version Core databases before writing anything, with truthful messages', async () => {
+    const v2Workdir = makeUpgradedWorkdir([STEP1, STEP2]);
+    const v1Workdir = makeUpgradedWorkdir([STEP1]);
+
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly checkWorkdir: string;
+      readonly prepare: (dataRoot: string) => Promise<void>;
+      readonly expectedMessage: RegExp;
+    }> = [
+      {
+        label: 'unknown migration',
+        checkWorkdir: v2Workdir,
+        prepare: async (dataRoot) => {
+          const core = new Database(coreDbPath(dataRoot));
+          try {
+            const latest = core
+              .prepare('SELECT MAX(created_at) AS maxWhen FROM __drizzle_migrations')
+              .get() as { maxWhen: number };
+            core
+              .prepare('INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)')
+              .run('f'.repeat(64), latest.maxWhen + 12_345);
+            core.pragma('wal_checkpoint(TRUNCATE)');
+          } finally {
+            core.close();
+          }
+        },
+        expectedMessage: /unknown migration/i,
+      },
+      {
+        label: 'changed migration',
+        checkWorkdir: v2Workdir,
+        prepare: async (dataRoot) => {
+          await withCwd(v1Workdir, async () => {
+            await prepareDatabases(dataRoot, { freshInitialization: false });
+          });
+          const core = new Database(coreDbPath(dataRoot));
+          try {
+            const last = core
+              .prepare('SELECT id FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1')
+              .get() as { id: number };
+            core
+              .prepare('UPDATE __drizzle_migrations SET hash = ? WHERE id = ?')
+              .run('0'.repeat(64), last.id);
+            core.pragma('wal_checkpoint(TRUNCATE)');
+          } finally {
+            core.close();
+          }
+        },
+        expectedMessage: /modified migration|digest does not match/i,
+      },
+      {
+        label: 'gap in migration order',
+        checkWorkdir: v2Workdir,
+        prepare: async (dataRoot) => {
+          await withCwd(v2Workdir, async () => {
+            await prepareDatabases(dataRoot, { freshInitialization: false });
+          });
+          const core = new Database(coreDbPath(dataRoot));
+          try {
+            const rows = core
+              .prepare('SELECT id FROM __drizzle_migrations ORDER BY created_at ASC')
+              .all() as { id: number }[];
+            // Remove the second-to-last row (STEP1) while keeping STEP2 -> strict gap in order.
+            const step1Row = rows.at(-2)!;
+            core.prepare('DELETE FROM __drizzle_migrations WHERE id = ?').run(step1Row.id);
+            core.pragma('wal_checkpoint(TRUNCATE)');
+          } finally {
+            core.close();
+          }
+        },
+        expectedMessage: /gap in the shipped migration order/i,
+      },
+      {
+        label: 'schema mismatch against ledger',
+        checkWorkdir: v1Workdir,
+        prepare: async (dataRoot) => {
+          const core = new Database(coreDbPath(dataRoot));
+          try {
+            core.exec('CREATE TABLE `_stray_unrecorded_table` (`id` text PRIMARY KEY NOT NULL);');
+            core.pragma('wal_checkpoint(TRUNCATE)');
+          } finally {
+            core.close();
+          }
+        },
+        expectedMessage: /schema does not match/i,
+      },
+      {
+        label: 'database of a later version',
+        checkWorkdir: ORIGINAL_CWD,
+        prepare: async (dataRoot) => {
+          await withCwd(v1Workdir, async () => {
+            await prepareDatabases(dataRoot, { freshInitialization: false });
+          });
+        },
+        expectedMessage: /newer version|beyond this release/i,
+      },
+    ];
+
+    for (const testCase of cases) {
+      const { dataRoot } = await seedVersionNDeployment();
+      await testCase.prepare(dataRoot);
+      const before = readFileSync(coreDbPath(dataRoot));
+
+      await withCwd(testCase.checkWorkdir, async () => {
+        const bootErr = await admitDataRootForBoot(dataRoot).catch((error: unknown) => error);
+        expect(bootErr, testCase.label).toBeInstanceOf(Error);
+        const msg = (bootErr as Error).message;
+        expect(msg, testCase.label).toMatch(testCase.expectedMessage);
+        expect(msg, testCase.label).not.toContain('A fresh v0.2.0 installation is required.');
+        expect(msg, testCase.label).not.toContain('Storage Reinstall');
+
+        const prepErr = await prepareDatabases(dataRoot, { freshInitialization: false }).catch(
+          (error: unknown) => error
+        );
+        expect(prepErr, testCase.label).toBeInstanceOf(Error);
+        expect((prepErr as Error).message, testCase.label).toMatch(testCase.expectedMessage);
+
+        let restoreErr: unknown;
+        try {
+          verifyCoreRestoreCopy(coreDbPath(dataRoot));
+        } catch (error) {
+          restoreErr = error;
+        }
+        expect(restoreErr, testCase.label).toBeInstanceOf(Error);
+        expect((restoreErr as Error).message, testCase.label).toMatch(testCase.expectedMessage);
+      });
+
+      expect(readFileSync(coreDbPath(dataRoot)).equals(before), testCase.label).toBe(true);
+    }
+  });
+
+  it('refuses unknown, changed, gapped, schema-mismatched, and later-version NanoHost databases at boot and restore without writing a byte', async () => {
+    const v2Workdir = makeUpgradedWorkdir([STEP1, STEP2]);
+    const v1Workdir = makeUpgradedWorkdir([STEP1]);
+
+    const mutations: ReadonlyArray<{
+      readonly label: string;
+      readonly checkWorkdir: string;
+      readonly mutate: (dataRoot: string) => Promise<void>;
+      readonly expectedMessage: RegExp;
+    }> = [
+      {
+        label: 'unknown migration',
+        checkWorkdir: v2Workdir,
+        mutate: async (dataRoot) => {
+          const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
+          try {
+            const latest = nh
+              .prepare('SELECT MAX(created_at) AS maxWhen FROM __drizzle_migrations')
+              .get() as { maxWhen: number };
+            nh.prepare('INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)').run(
+              'f'.repeat(64),
+              latest.maxWhen + 12_345
+            );
+            nh.pragma('wal_checkpoint(TRUNCATE)');
+          } finally {
+            nh.close();
+          }
+        },
+        expectedMessage: /unknown migration/i,
+      },
+      {
+        label: 'changed migration',
+        checkWorkdir: v2Workdir,
+        mutate: async (dataRoot) => {
+          await withCwd(v1Workdir, async () => {
+            await prepareDatabases(dataRoot, { freshInitialization: false });
+          });
+          const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
+          try {
+            const last = nh
+              .prepare('SELECT id FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1')
+              .get() as { id: number };
+            nh.prepare('UPDATE __drizzle_migrations SET hash = ? WHERE id = ?').run(
+              '0'.repeat(64),
+              last.id
+            );
+            nh.pragma('wal_checkpoint(TRUNCATE)');
+          } finally {
+            nh.close();
+          }
+        },
+        expectedMessage: /modified migration|digest does not match/i,
+      },
+      {
+        label: 'gap in migration order',
+        checkWorkdir: v2Workdir,
+        mutate: async (dataRoot) => {
+          await withCwd(v2Workdir, async () => {
+            await prepareDatabases(dataRoot, { freshInitialization: false });
+          });
+          const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
+          try {
+            const rows = nh
+              .prepare('SELECT id FROM __drizzle_migrations ORDER BY created_at ASC')
+              .all() as { id: number }[];
+            nh.prepare('DELETE FROM __drizzle_migrations WHERE id = ?').run(rows.at(-2)!.id);
+            nh.pragma('wal_checkpoint(TRUNCATE)');
+          } finally {
+            nh.close();
+          }
+        },
+        expectedMessage: /gap in the shipped migration order/i,
+      },
+      {
+        label: 'schema mismatch against ledger',
+        checkWorkdir: v1Workdir,
+        mutate: async (dataRoot) => {
+          const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
+          try {
+            nh.exec('CREATE TABLE `_stray_nh_table` (`id` text PRIMARY KEY NOT NULL);');
+            nh.pragma('wal_checkpoint(TRUNCATE)');
+          } finally {
+            nh.close();
+          }
+        },
+        expectedMessage: /schema does not match/i,
+      },
+      {
+        label: 'later version',
+        checkWorkdir: ORIGINAL_CWD,
+        mutate: async (dataRoot) => {
+          await withCwd(v1Workdir, async () => {
+            await prepareDatabases(dataRoot, { freshInitialization: false });
+          });
+        },
+        expectedMessage: /newer version|beyond this release/i,
+      },
+    ];
+
+    for (const testCase of mutations) {
+      const { dataRoot } = await seedVersionNDeployment();
+      await testCase.mutate(dataRoot);
+      const nhPath = serverStoragePath(dataRoot, 'nanohost');
+      const before = readFileSync(nhPath);
+
+      await withCwd(testCase.checkWorkdir, async () => {
+        // Boot isolates the bad NanoHost DB without modifying a byte.
+        if (testCase.checkWorkdir !== ORIGINAL_CWD) {
+          await prepareDatabases(dataRoot, { freshInitialization: false });
+          expect(isScopeAdmitted(dataRoot, 'extension', 'nanohost'), testCase.label).toBe(false);
+          expect(
+            scopeAuthorityFailure(dataRoot, 'extension', 'nanohost')?.reasonCategory,
+            testCase.label
+          ).toBe('unsupported');
+        }
+        const nh = new Database(nhPath, { fileMustExist: true, readonly: true });
+        try {
+          let thrown: unknown;
+          try {
+            readServerOwnerJournal(nh, 'nanohost', () => new Database(':memory:'));
+          } catch (error) {
+            thrown = error;
+          }
+          expect(thrown, testCase.label).toBeInstanceOf(Error);
+          expect((thrown as Error).message, testCase.label).toMatch(testCase.expectedMessage);
+        } finally {
+          nh.close();
+        }
+        let restoreErr: unknown;
+        try {
+          verifyServerOwnerRestoreCopy(nhPath, 'nanohost');
+        } catch (error) {
+          restoreErr = error;
+        }
+        expect(restoreErr, testCase.label).toBeInstanceOf(Error);
+        expect((restoreErr as Error).message, testCase.label).toMatch(testCase.expectedMessage);
+      });
+
+      expect(readFileSync(nhPath).equals(before), testCase.label).toBe(true);
+    }
+  });
+
+  it('recovers cleanly when a start is interrupted mid-migration (uncommitted WAL or Core migrated before NanoHost)', async () => {
+    const v1Workdir = makeUpgradedWorkdir([STEP1]);
+
+    // 1. Uncommitted DDL frames left in core.sqlite-wal as after SIGKILL mid-migration.
+    const { dataRoot: walRoot, userId } = await seedVersionNDeployment();
+    const crashedRoot = tempDir('openkit-upgrade-wal-');
+    cpSync(walRoot, crashedRoot, { recursive: true });
+    const liveCore = new Database(coreDbPath(walRoot));
+    try {
+      liveCore.pragma('journal_mode = WAL');
+      liveCore.exec(
+        'BEGIN IMMEDIATE; CREATE TABLE `_interrupted_ddl` (`id` text PRIMARY KEY NOT NULL);'
+      );
+      cpSync(coreDbPath(walRoot), coreDbPath(crashedRoot));
+      const walFile = `${coreDbPath(walRoot)}-wal`;
+      if (existsSync(walFile)) cpSync(walFile, `${coreDbPath(crashedRoot)}-wal`);
+      liveCore.exec('ROLLBACK');
+    } finally {
+      liveCore.close();
+    }
+
+    await withCwd(v1Workdir, async () => {
+      expect(await admitDataRootForBoot(crashedRoot)).toBe(false);
+      await prepareDatabases(crashedRoot, { freshInitialization: false });
+      const tables = readTables(coreDbPath(crashedRoot));
+      expect(tables).toContain('_upgrade_proof_s1');
+      expect(tables).not.toContain('_interrupted_ddl');
+      const core = new Database(coreDbPath(crashedRoot), { fileMustExist: true, readonly: true });
+      try {
+        expect(core.prepare('SELECT id FROM users WHERE id = ?').get(userId)).toEqual({
+          id: userId,
+        });
+      } finally {
+        core.close();
+      }
+    });
+
+    // 2. Crash after Core migrated to V1 while NanoHost stayed at V0: repeating start finishes NanoHost cleanly.
+    const { dataRoot: splitRoot, targetId } = await seedVersionNDeployment();
+    const nhV0Bytes = readFileSync(serverStoragePath(splitRoot, 'nanohost'));
+    await withCwd(v1Workdir, async () => {
+      await prepareDatabases(splitRoot, { freshInitialization: false });
+    });
+    // Restore NanoHost back to its V0 file while Core remains at V1.
+    rmSync(`${serverStoragePath(splitRoot, 'nanohost')}-wal`, { force: true });
+    rmSync(`${serverStoragePath(splitRoot, 'nanohost')}-shm`, { force: true });
+    writeFileSync(serverStoragePath(splitRoot, 'nanohost'), nhV0Bytes);
+
+    await withCwd(v1Workdir, async () => {
+      expect(await admitDataRootForBoot(splitRoot)).toBe(false);
+      await prepareDatabases(splitRoot, { freshInitialization: false });
+      expect(readTables(serverStoragePath(splitRoot, 'nanohost'))).toContain('_upgrade_proof_s1');
+      const nh = new Database(serverStoragePath(splitRoot, 'nanohost'), {
+        fileMustExist: true,
+        readonly: true,
+      });
+      try {
+        expect(
+          nh
+            .prepare(
+              'SELECT identity_id FROM nanohost_integration_identities WHERE identity_id = ?'
+            )
+            .get(targetId)
+        ).toEqual({ identity_id: targetId });
+      } finally {
+        nh.close();
+      }
+    });
+  });
+
+  it('refuses to serve or seal live backups from an unmigrated Core or NanoHost database after start (Standard 5)', async () => {
+    const { dataRoot } = await seedVersionNDeployment();
+    const v1Workdir = makeUpgradedWorkdir([STEP1]);
+    const coreBefore = readFileSync(coreDbPath(dataRoot));
+    const nhBefore = readFileSync(serverStoragePath(dataRoot, 'nanohost'));
+
+    await withCwd(v1Workdir, async () => {
+      // Direct current-schema guards refuse both out-of-date databases.
+      const coreRo = new Database(coreDbPath(dataRoot), { fileMustExist: true, readonly: true });
+      try {
+        expect(() => assertCurrentCoreSchema(coreRo, () => new Database(':memory:'))).toThrow(
+          /behind the shipped schema|must be migrated/i
+        );
+      } finally {
+        coreRo.close();
+      }
+      const nhRo = new Database(serverStoragePath(dataRoot, 'nanohost'), {
+        fileMustExist: true,
+        readonly: true,
+      });
+      try {
+        expect(() =>
+          assertCurrentServerOwnerSchema(nhRo, 'nanohost', () => new Database(':memory:'))
+        ).toThrow(/recovery-required/);
+      } finally {
+        nhRo.close();
+      }
+
+      // The storage worker refuses to open either out-of-date database to serve traffic.
+      await expect(
+        getCoreStorageClient(dataRoot).openDb(coreTarget(dataRoot))
+      ).rejects.toMatchObject({
+        name: 'ControlStoreWorkerError',
+        code: 'owner-unsupported',
+        commit: 'not-committed',
+      });
+      await expect(
+        getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot))
+      ).rejects.toMatchObject({
+        name: 'ControlStoreWorkerError',
+        code: 'owner-unsupported',
+        commit: 'not-committed',
+      });
+      await shutdownAllCoreStorageClients();
+
+      // Sealing a live backup of an unmigrated deployment is refused.
+      const liveBackupRoot = join(tempDir('openkit-upgrade-seal-'), 'backup');
+      const captured = await captureDataRoot({
+        dataRoot,
+        backupRoot: liveBackupRoot,
+        earlier: null,
+        isHeld: true,
+      });
+      await expect(
+        sealDataRootBackup({
+          backupId: 'bkp_unmigrated',
+          backupRoot: liveBackupRoot,
+          captured,
+          startedAt: '2026-12-25T00:00:00.000Z',
+        })
+      ).rejects.toThrow(/Core cannot read the database/);
+    });
+
+    expect(readFileSync(coreDbPath(dataRoot)).equals(coreBefore)).toBe(true);
+    expect(readFileSync(serverStoragePath(dataRoot, 'nanohost')).equals(nhBefore)).toBe(true);
+  });
+});
