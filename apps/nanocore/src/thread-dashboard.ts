@@ -3,6 +3,7 @@ import {
   THREAD_DASHBOARD_MAX_BYTES,
   THREAD_TIMELINE_LIMITS,
   THREAD_TIMELINE_PLACEMENT,
+  type TurnStartWait,
   threadDashboardBytes,
 } from '@openkit/app-api-schemas';
 import type { ActorRef } from '@openkit/protocol';
@@ -44,6 +45,8 @@ export interface ThreadDashboardPorts extends Pick<CoreServices, 'dataRoot' | 'r
   ) => boolean;
   /** Tells whether the owner of a requested command would accept an approval now. */
   readonly mayApprove: (context: AdmittedOperationContext, gate: GateRecord) => Promise<boolean>;
+  /** Live wait state while a pending Turn waits to start on an execution Host; nothing is stored. */
+  readonly startWait?: (turnId: string) => TurnStartWait | null;
 }
 
 const MAX_ATTENTION = 8;
@@ -52,7 +55,7 @@ const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 /** Answers what a person needs at a glance beside a Thread: its run, its outputs and its decisions. */
 export function createThreadDashboard(ports: ThreadDashboardPorts) {
-  const { dataRoot, runtimeConfig, attention, may, mayApprove } = ports;
+  const { dataRoot, runtimeConfig, attention, may, mayApprove, startWait } = ports;
 
   return async (
     { workspaceId, threadId }: { readonly workspaceId: string; readonly threadId: string },
@@ -103,6 +106,10 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
     ]);
     const count = (kind: string) => waiting.filter((row) => row.kind === kind).length;
     const step = run?.step ?? null;
+    const liveStartWait =
+      turn && turn.status === 'pending' && !turn.completedAt
+        ? (startWait?.(turn.id) ?? null)
+        : null;
 
     return withinLimit({
       serverTime: new Date().toISOString(),
@@ -147,6 +154,7 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
         step: step && { ...step, title: step.title && boundedJsonText(step.title, 512) },
         lastEventAt: run?.lastEventAt ?? null,
         stepsReportedLive: step ? true : null,
+        ...(liveStartWait ? { startWait: liveStartWait } : {}),
       },
       latestPlan: stored.latestPlan,
       attention: {

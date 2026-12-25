@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
+import type { StartWaitReason, TurnStartWait } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   allocateEntityId,
@@ -313,6 +314,7 @@ interface QueuedWorkerJob {
   readonly workerInput: WorkerInput;
   readonly claim: WorkerTurnClaim;
   readonly storedTurn: Turn;
+  readonly queuedAt: string;
   readonly automationQueueEntryId?: string | undefined;
   readonly queueWait: QueueWaitTelemetryHandle;
 }
@@ -491,13 +493,69 @@ export function createWorkerTurnRunner(deps: {
   const workerFiles = createWorkerFiles(dataRoot, COLLECT_MS);
 
   const queue: QueuedWorkerJob[] = [];
-  function enqueueJob(job: Omit<QueuedWorkerJob, 'queueWait'>): void {
+  /** Live wait reason while a Turn is actively waiting before placement; never persisted. */
+  const startWaits = new Map<string, TurnStartWait>();
+  /** When this Turn first started waiting before placement; fixed across reason changes. */
+  const waitStartedAt = new Map<string, string>();
+
+  function noteStartWait(turnId: string, reason: StartWaitReason): void {
+    let since = waitStartedAt.get(turnId);
+    if (!since) {
+      since = new Date().toISOString();
+      waitStartedAt.set(turnId, since);
+    }
+    startWaits.set(turnId, { reason, since });
+  }
+
+  function clearActiveWaitReason(turnId: string, reason?: StartWaitReason): void {
+    if (!reason || startWaits.get(turnId)?.reason === reason) {
+      startWaits.delete(turnId);
+    }
+  }
+
+  function clearStartWait(turnId: string): void {
+    startWaits.delete(turnId);
+    waitStartedAt.delete(turnId);
+  }
+
+  function queueWaitReason(): StartWaitReason | null {
+    if (isAgentWorkPaused()) return 'agent_work_paused';
+    if (!hosts.readCurrentReadiness()) return 'no_host_connected';
+    return isPlacing || waitsForCapacity ? 'host_places_in_use' : null;
+  }
+
+  function readStartWait(turnId: string): TurnStartWait | null {
+    const active = startWaits.get(turnId);
+    if (active) {
+      if (active.reason === 'earlier_worker_ending') return active;
+      if (isAgentWorkPaused()) return { reason: 'agent_work_paused', since: active.since };
+      if (!hosts.readCurrentReadiness())
+        return { reason: 'no_host_connected', since: active.since };
+      return active.reason === 'host_places_in_use' ? active : null;
+    }
+    const queued = queue.find((item) => item.turn.turnId === turnId);
+    if (!queued) return null;
+    const reason = queueWaitReason();
+    return reason ? { reason, since: queued.queuedAt } : null;
+  }
+
+  function enqueueJob(
+    job: Omit<QueuedWorkerJob, 'queueWait' | 'queuedAt'>,
+    initialQueuedAt?: string
+  ): void {
+    const existing = waitStartedAt.get(job.turn.turnId);
+    const parsedInitial =
+      initialQueuedAt && Number.isFinite(Date.parse(initialQueuedAt))
+        ? new Date(Date.parse(initialQueuedAt)).toISOString()
+        : null;
+    const queuedAt = existing ?? parsedInitial ?? new Date().toISOString();
+    waitStartedAt.set(job.turn.turnId, queuedAt);
     const queueWait = startTurnQueueWaitTelemetry({
       turnId: job.turn.turnId,
       threadId: job.turn.threadId,
       workspaceId: job.turn.workspaceId,
     });
-    queue.push({ ...job, queueWait });
+    queue.push({ ...job, queuedAt, queueWait });
   }
   /** Whether the job that left the queue last still waits for capacity on the Host. */
   let waitsForCapacity = false;
@@ -563,15 +621,22 @@ export function createWorkerTurnRunner(deps: {
         const before = [...threadHolds]
           .filter((hold) => hold.threadId === threadId && hold.turnId !== turnId)
           .map(({ end }) => end);
-        if (before.length > 0)
+        if (before.length > 0) {
+          noteStartWait(turnId, 'earlier_worker_ending');
           await Promise.race([Promise.all(before), delay(remainingTimeMs(deadline), shutdown)]);
+        }
         const claimed = await claim(othersWaiting);
         if (claimed.status !== 'thread-held') return claimed;
         if (!hosts.readCurrentReadiness() || remainingTimeMs(deadline) <= 0) return claimed;
+        noteStartWait(turnId, 'earlier_worker_ending');
         void triggerReconcileUnreleasedSandboxes();
         await delay(SLOT_POLL_INTERVAL_MS, shutdown);
       }
+    } catch (error) {
+      clearStartWait(turnId);
+      throw error;
     } finally {
+      clearActiveWaitReason(turnId, 'earlier_worker_ending');
       turnsBeforeClaim -= 1;
     }
   }
@@ -1434,11 +1499,17 @@ export function createWorkerTurnRunner(deps: {
     runtimeConfig.current().openKitConfig.security?.pauseAgentWork === true;
 
   /** Keeps a Turn that has no place yet in the queue until an administrator ends the pause. */
-  async function whileAgentWorkIsPaused(signal: AbortSignal): Promise<void> {
-    while (isAgentWorkPaused()) {
-      // `delay` also returns at once when the signal ends it.
-      signal.throwIfAborted();
-      await delay(PAUSE_POLL_MS, signal);
+  async function whileAgentWorkIsPaused(turnId: string, signal: AbortSignal): Promise<void> {
+    if (!isAgentWorkPaused()) return;
+    try {
+      while (isAgentWorkPaused()) {
+        noteStartWait(turnId, 'agent_work_paused');
+        // `delay` also returns at once when the signal ends it.
+        signal.throwIfAborted();
+        await delay(PAUSE_POLL_MS, signal);
+      }
+    } finally {
+      clearActiveWaitReason(turnId, 'agent_work_paused');
     }
   }
 
@@ -1453,7 +1524,10 @@ export function createWorkerTurnRunner(deps: {
   }
 
   /** Waits until the Host has room for one more Sandbox. Fails when the signal ends the wait. */
-  async function waitForAvailableHostSlot(signal: AbortSignal): Promise<{
+  async function waitForAvailableHostSlot(
+    turnId: string,
+    signal: AbortSignal
+  ): Promise<{
     readonly targetId: string;
     readonly deploymentId: string;
     readonly physicalEpoch: string;
@@ -1462,13 +1536,17 @@ export function createWorkerTurnRunner(deps: {
   }> {
     try {
       for (;;) {
-        await whileAgentWorkIsPaused(signal);
-        await hosts.objectExchange.waitForSessionReady(signal);
+        await whileAgentWorkIsPaused(turnId, signal);
+        if (!hosts.readCurrentReadiness()) {
+          noteStartWait(turnId, 'no_host_connected');
+          await hosts.objectExchange.waitForSessionReady(signal);
+        }
         signal.throwIfAborted();
         // Waiting for the Host can take long, so the pause is asked again before a place is given.
         if (isAgentWorkPaused()) continue;
         const readiness = hosts.readCurrentReadiness();
         if (!readiness) {
+          noteStartWait(turnId, 'no_host_connected');
           await delay(SLOT_POLL_INTERVAL_MS, signal);
           continue;
         }
@@ -1487,6 +1565,7 @@ export function createWorkerTurnRunner(deps: {
             slotCount,
           };
         }
+        noteStartWait(turnId, 'host_places_in_use');
         // Only a Turn that found no place asks a Sandbox to end without its files.
         waitsForCapacity = true;
         // Wake unified durable reconciler for any non-active occupied Sandbox (reconciles pre-launch,
@@ -1501,6 +1580,7 @@ export function createWorkerTurnRunner(deps: {
       }
     } finally {
       waitsForCapacity = false;
+      clearActiveWaitReason(turnId);
     }
   }
 
@@ -1508,10 +1588,11 @@ export function createWorkerTurnRunner(deps: {
    * Waits a moment for the storage that the earlier Turn of a Thread still gives back, and tells whether
    * the caller may look again. A Turn ends for its reader before its storage is free.
    */
-  function storageRelease(signal: AbortSignal): () => Promise<boolean> {
+  function storageRelease(turnId: string, signal: AbortSignal): () => Promise<boolean> {
     const deadline = deadlineFromTimeoutMs(THREAD_RELEASE_MS);
     return async () => {
       if (remainingTimeMs(deadline) <= 0) return false;
+      noteStartWait(turnId, 'earlier_worker_ending');
       waitsForCapacity = true;
       try {
         void triggerReconcileUnreleasedSandboxes();
@@ -1642,7 +1723,7 @@ export function createWorkerTurnRunner(deps: {
     // 1. Wait for the end of a pause, then recheck what admitted the Turn before claiming Host resources.
     const untilStopped = AbortSignal.any([shutdown, placementController.signal]);
     try {
-      await whileAgentWorkIsPaused(untilStopped);
+      await whileAgentWorkIsPaused(turnId, untilStopped);
     } catch (error) {
       if (shutdown.aborted) {
         job.queueWait.finish('unknown');
@@ -1758,7 +1839,7 @@ export function createWorkerTurnRunner(deps: {
     // 3. Wait for an available Host slot (never launches a second Worker while the slot is occupied).
     let slot: Awaited<ReturnType<typeof waitForAvailableHostSlot>>;
     try {
-      slot = await waitForAvailableHostSlot(untilStopped);
+      slot = await waitForAvailableHostSlot(turnId, untilStopped);
     } catch (error) {
       if (shutdown.aborted) {
         job.queueWait.finish('unknown');
@@ -1869,12 +1950,14 @@ export function createWorkerTurnRunner(deps: {
           },
           // Nobody chose for a scheduled run, so it goes on with the conversation of its Thread.
           choice: storedTurn.triggerActor.kind === 'automation' ? null : start.storageChoice,
-          mayLookAgain: storageRelease(untilStopped),
+          mayLookAgain: storageRelease(turnId, untilStopped),
         },
         shutdown
       );
+      clearActiveWaitReason(turnId, 'earlier_worker_ending');
       assertSourceFitsFiles(source, place.cursor, place);
     } catch (error) {
+      clearActiveWaitReason(turnId, 'earlier_worker_ending');
       if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
       logRedactedErrorCause('worker_place_refused', error, { workspaceId, turnId, launchId });
       await updateWorkerAttemptOffMain(dataRoot, {
@@ -2171,6 +2254,7 @@ export function createWorkerTurnRunner(deps: {
       });
       return;
     }
+    clearStartWait(turnId);
     placed();
 
     let backendSessionState:
@@ -3551,6 +3635,7 @@ export function createWorkerTurnRunner(deps: {
       }
     } finally {
       queueWait.finish('unknown');
+      clearStartWait(turn.turnId);
       interruptRequested.delete(turn.turnId);
       endRun(turn.turnId);
       // A job can end without knowing that its reservation was stored. The next look gives that back.
@@ -3573,6 +3658,7 @@ export function createWorkerTurnRunner(deps: {
     steerability,
     steer,
     endedAt: (turnId) => waitingEndings.get(turnId)?.since ?? null,
+    startWait: readStartWait,
 
     async begin(turn, start) {
       const history = workspaceHistory(dataRoot, turn.workspaceId, CORE_CALLER);
@@ -3623,9 +3709,11 @@ export function createWorkerTurnRunner(deps: {
         )
       );
       if (claim.status === 'thread-held') {
+        clearStartWait(turn.turnId);
         throw await endHeldTurn(turn, start.requestId);
       }
       if (claim.status === 'too-many-wait') {
+        clearStartWait(turn.turnId);
         // Requests that came together all found room. The Turn of this one ends, so that nothing runs later.
         const { code, message } = TOO_MANY_WAIT;
         await safeEndTurn(turn.workspaceId, turn.turnId, {
@@ -3652,6 +3740,8 @@ export function createWorkerTurnRunner(deps: {
             storedTurn,
           });
           notifyPump();
+        } else {
+          clearStartWait(turn.turnId);
         }
         return;
       }
@@ -3675,6 +3765,7 @@ export function createWorkerTurnRunner(deps: {
     const queuedIndex = queue.findIndex((item) => item.turn.turnId === turn.turnId);
     if (queuedIndex >= 0) {
       const [removed] = queue.splice(queuedIndex, 1);
+      clearStartWait(turn.turnId);
       interruptRequested.delete(turn.turnId);
       if (removed) {
         removed.queueWait.finish('cancelled');
@@ -3833,12 +3924,15 @@ export function createWorkerTurnRunner(deps: {
         shutdown
       )
     );
-    if (claim.status === 'thread-held' || claim.status === 'too-many-wait')
+    if (claim.status === 'thread-held' || claim.status === 'too-many-wait') {
+      clearStartWait(turn.turnId);
       throw await endHeldTurn(turn, occurrence.requestId);
+    }
     if (claim.status === 'already-owned') {
       // Across restart before the Host connects, reattach the exact proved unsubmitted attempt
       // (open + not_accepted) once; preserve exclusion for any accepted, unknown, or closing attempt (9f9083994 A1).
       if (claim.phase !== 'open' || claim.disposition !== 'not_accepted' || isInWork(turnId)) {
+        clearStartWait(turn.turnId);
         return;
       }
     }
@@ -4130,23 +4224,26 @@ export function createWorkerTurnRunner(deps: {
                   disposition: attempt.disposition,
                   workspaceRootsJson: attempt.workspaceRootsJson,
                 };
-                enqueueJob({
-                  turn: {
-                    workspaceId: row.workspaceId,
-                    threadId: row.threadId,
-                    turnId: row.turnId,
+                enqueueJob(
+                  {
+                    turn: {
+                      workspaceId: row.workspaceId,
+                      threadId: row.threadId,
+                      turnId: row.turnId,
+                    },
+                    start: {
+                      requestId: attempt.requestId,
+                      modelId: attempt.modelId,
+                      storageChoice: parsedStorageChoice,
+                      credential: parsedCredential,
+                      serverAdminTokenId: attempt.serverAdminTokenId,
+                    },
+                    workerInput: input,
+                    claim,
+                    storedTurn,
                   },
-                  start: {
-                    requestId: attempt.requestId,
-                    modelId: attempt.modelId,
-                    storageChoice: parsedStorageChoice,
-                    credential: parsedCredential,
-                    serverAdminTokenId: attempt.serverAdminTokenId,
-                  },
-                  workerInput: input,
-                  claim,
-                  storedTurn,
-                });
+                  attempt.createdAt
+                );
               } catch (error) {
                 if (attempt) {
                   await updateWorkerAttemptOffMain(

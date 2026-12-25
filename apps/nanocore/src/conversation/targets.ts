@@ -2,6 +2,7 @@ import {
   type ConversationTargetCatalog,
   type OperationId,
   RouteUnavailableReasonSchema,
+  type StartWaitReason,
 } from '@openkit/app-api-schemas';
 import { agentNotReadyMessage, computeReadiness } from '../agents/readiness.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
@@ -32,6 +33,15 @@ const NO_MODEL = 'No admitted logical model is configured.';
 const NO_WORKER = 'This server cannot run a Worker now.';
 const RESULT_WAITS =
   'The Worker is done. OpenKit stores its result as soon as the storage takes it.';
+/** One home for Core's plain-language start-wait reasons on conversation targets. */
+const START_WAIT_MESSAGES: Readonly<Record<StartWaitReason, string>> = {
+  agent_work_paused: 'An administrator paused agent work. This Turn starts when the pause ends.',
+  no_host_connected: 'No execution Host is connected. This Turn starts when a Host connects.',
+  host_places_in_use:
+    'All places on the execution Host are in use. This Turn starts when a place is free.',
+  earlier_worker_ending:
+    'The earlier Worker of this Thread is still ending. This Turn starts when it has ended.',
+};
 const BUSY_THREAD = 'This Thread is busy. Wait for the end of its Turn.';
 const ARCHIVED_THREAD = 'This Thread is archived. Make it active again, or write in another one.';
 const THREAD_OF_CORE = 'This Thread shows work of Core. Write in a conversation.';
@@ -298,11 +308,17 @@ function currentWork(
   const turnId = activeTurn.id;
   const state = execution?.steerability({ workspaceId, threadId: thread.id, turnId });
   // The Assistant works in the Thread, or no Worker has started yet.
-  if (turnId !== workerTurn?.id || !state || state === 'unavailable')
+  if (turnId !== workerTurn?.id || !state || state === 'unavailable') {
+    const startWait = execution?.startWait?.(turnId);
     return {
       ...busy,
-      unavailableReason: execution?.endedAt(turnId) ? RESULT_WAITS : BUSY_THREAD,
+      unavailableReason: execution?.endedAt(turnId)
+        ? RESULT_WAITS
+        : startWait
+          ? START_WAIT_MESSAGES[startWait.reason]
+          : BUSY_THREAD,
     };
+  }
   const reason = !maySteer
     ? 'workspace_access_denied'
     : state === 'available'

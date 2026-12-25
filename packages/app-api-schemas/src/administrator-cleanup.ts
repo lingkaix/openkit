@@ -45,6 +45,36 @@ export const AdministratorCleanupSourceObservationSchema = z
   });
 
 /**
+ * Current Sandbox slot occupancy of one readable execution Host target.
+ *
+ * `closingSlots` and `heldUnprovedSlots` are disjoint subsets of `occupiedSlots`; the remainder of
+ * `occupiedSlots` is active work. Every readable Host target is listed, including one with zero
+ * occupied slots. When the Host store cannot be read, `hostCapacity` is omitted from the response.
+ */
+export const AdministratorCleanupHostCapacitySchema = z
+  .object({
+    runtimeTargetId: z.string().min(1),
+    connected: z.boolean(),
+    slotCount: z.number().int().positive(),
+    /** Total non-stopped Sandbox slots on this Host target (active work + closingSlots + heldUnprovedSlots). */
+    occupiedSlots: z.number().int().nonnegative(),
+    /** Subset of occupiedSlots whose Sandboxes are currently stopping cleanly or collecting files. */
+    closingSlots: z.number().int().nonnegative(),
+    /** Subset of occupiedSlots held without stop proof; when `>= slotCount`, every place is held without proof. */
+    heldUnprovedSlots: z.number().int().nonnegative(),
+  })
+  .strict()
+  .superRefine((entry, context) => {
+    if (entry.closingSlots + entry.heldUnprovedSlots > entry.occupiedSlots) {
+      context.addIssue({
+        code: 'custom',
+        path: ['occupiedSlots'],
+        message: 'closingSlots and heldUnprovedSlots are subsets of occupiedSlots.',
+      });
+    }
+  });
+
+/**
  * Complete bounded read projection; validation does not enumerate, authorize or truncate sources.
  *
  * Evidence validity and current authority remain with the source reader. Byte accounting includes the complete normalized response, including all coverage and inspection metadata.
@@ -57,6 +87,8 @@ export const AdministratorCleanupReadResponseSchema = z
       .array(AdministratorCleanupSourceObservationSchema)
       .length(ADMINISTRATOR_CLEANUP_SOURCES.length),
     incomplete: z.boolean(),
+    /** Current Sandbox slot occupancy per readable execution Host target; omitted when the Host store cannot be read. */
+    hostCapacity: z.array(AdministratorCleanupHostCapacitySchema).optional(),
   })
   .superRefine((response, context) => {
     for (const [index, source] of response.sources.entries()) {
@@ -101,6 +133,10 @@ export const AdministratorCleanupReadResponseSchema = z
 /** Explicit source enumeration coverage, including unavailable sources. */
 export type AdministratorCleanupSourceObservation = z.infer<
   typeof AdministratorCleanupSourceObservationSchema
+>;
+/** Current Sandbox slot occupancy of one readable execution Host target. */
+export type AdministratorCleanupHostCapacity = z.infer<
+  typeof AdministratorCleanupHostCapacitySchema
 >;
 /** Complete administrator-only cleanup read projection; the schema itself grants no access. */
 export type AdministratorCleanupReadResponse = z.infer<

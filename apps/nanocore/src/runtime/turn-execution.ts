@@ -1,4 +1,4 @@
-import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
+import type { TurnStartWait, WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
 import { WAITING_TURN_LIMIT } from '../storage/scheduler-storage-ops.js';
 import type { SteerCommand, SteerReport, SteerResult, SteerText } from './turn-steer-operations.js';
 
@@ -89,6 +89,8 @@ export interface TurnExecution {
   readonly steerability: (turn: AdmittedTurn) => Steerability;
   /** When a Turn ended whose result the storage did not take yet, or null for any other Turn. */
   readonly endedAt: (turnId: string) => string | null;
+  /** Why a pending Turn waits to start on an execution Host and since when, or null when not waiting. */
+  readonly startWait?: (turnId: string) => TurnStartWait | null;
   /**
    * Sends one instruction into a running Worker, at most once.
    *

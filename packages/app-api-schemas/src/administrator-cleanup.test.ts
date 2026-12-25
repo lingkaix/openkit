@@ -18,6 +18,7 @@ import {
 } from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
 import {
+  AdministratorCleanupHostCapacitySchema,
   AdministratorCleanupReadResponseSchema,
   AdministratorCleanupSourceObservationSchema,
 } from './administrator-cleanup.js';
@@ -566,5 +567,66 @@ describe('administrator cleanup shared schemas', () => {
     const annotated = { ...known, ignoredAnnotation: '界'.repeat(100000) };
     expect(Buffer.byteLength(JSON.stringify(annotated), 'utf8')).toBeGreaterThan(262144);
     expect(AdministratorCleanupReadResponseSchema.parse(annotated)).toEqual(known);
+  });
+
+  it('validates optional hostCapacity with disjoint closing and held-unproved subsets', () => {
+    const valid = {
+      ...response([]),
+      hostCapacity: [
+        {
+          runtimeTargetId: 'target_idle',
+          connected: true,
+          slotCount: 2,
+          occupiedSlots: 0,
+          closingSlots: 0,
+          heldUnprovedSlots: 0,
+        },
+        {
+          runtimeTargetId: 'target_mixed',
+          connected: false,
+          slotCount: 3,
+          occupiedSlots: 3,
+          closingSlots: 1,
+          heldUnprovedSlots: 1,
+        },
+      ],
+    };
+    expect(AdministratorCleanupReadResponseSchema.parse(valid)).toEqual(valid);
+    // Omitted when Host store is unreadable.
+    expect(AdministratorCleanupReadResponseSchema.parse(response([])).hostCapacity).toBeUndefined();
+    // closingSlots + heldUnprovedSlots cannot exceed occupiedSlots.
+    expect(
+      AdministratorCleanupHostCapacitySchema.safeParse({
+        runtimeTargetId: 'target_bad',
+        connected: true,
+        slotCount: 2,
+        occupiedSlots: 1,
+        closingSlots: 1,
+        heldUnprovedSlots: 1,
+      }).success
+    ).toBe(false);
+    // Rejects removed derived/prose fields (`full`, `exit`).
+    expect(
+      AdministratorCleanupHostCapacitySchema.safeParse({
+        runtimeTargetId: 'target_extra',
+        connected: true,
+        slotCount: 1,
+        occupiedSlots: 1,
+        closingSlots: 0,
+        heldUnprovedSlots: 1,
+        full: true,
+      }).success
+    ).toBe(false);
+    expect(
+      AdministratorCleanupHostCapacitySchema.safeParse({
+        runtimeTargetId: 'target_extra',
+        connected: true,
+        slotCount: 1,
+        occupiedSlots: 1,
+        closingSlots: 0,
+        heldUnprovedSlots: 1,
+        exit: 'restart',
+      }).success
+    ).toBe(false);
   });
 });

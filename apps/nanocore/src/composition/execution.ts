@@ -945,10 +945,12 @@ export function createExecutionModule(
         )
         .catch(() => undefined),
     ]);
+    const startWait = turnRunner.turnExecution.startWait?.(input.turnId) ?? null;
     const endedAt = turnRunner.turnExecution.endedAt(input.turnId);
     return {
       contextPackageDigest,
       ...(prepared ? { prepared } : {}),
+      ...(startWait ? { startWait } : {}),
       ...(endedAt ? { resultStorage: { state: 'waiting' as const, endedAt } } : {}),
     };
   };

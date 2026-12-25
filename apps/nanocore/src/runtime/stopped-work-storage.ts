@@ -1,3 +1,4 @@
+import type { AdministratorCleanupHostCapacity } from '@openkit/app-api-schemas';
 import {
   ActorRefSchema,
   AuditAuthenticationSchema,
@@ -229,6 +230,7 @@ interface CleanupView {
     readonly reasons: IncompleteReason[];
   }[];
   readonly incomplete: boolean;
+  readonly hostCapacity?: AdministratorCleanupHostCapacity[] | undefined;
 }
 
 /** How the physical epoch of a record compares with the one that its Host reports now. */
@@ -504,19 +506,72 @@ function itemOf(
   return parsed.success ? parsed.data : null;
 }
 
+/** Reads Sandbox slot occupancy for every readable Host target, including targets with zero occupied slots. */
+function readHostCapacity(
+  host: StorageReadTx,
+  input: CleanupViewInput
+): AdministratorCleanupHostCapacity[] {
+  const rows = host.all<{
+    readonly runtimeTargetId: string;
+    readonly slotCount: number;
+    readonly occupiedSlots: number;
+    readonly closingSlots: number;
+    readonly heldUnprovedSlots: number;
+  }>(
+    `SELECT
+       t.target_id AS runtimeTargetId,
+       t.slot_count AS slotCount,
+       COALESCE(SUM(CASE WHEN s.lifecycle_state <> 'stopped' THEN 1 ELSE 0 END), 0) AS occupiedSlots,
+       COALESCE(SUM(CASE WHEN s.lifecycle_state = 'closing' THEN 1 ELSE 0 END), 0) AS closingSlots,
+       COALESCE(SUM(CASE WHEN s.lifecycle_state = 'lost' OR (s.lifecycle_state <> 'stopped' AND s.cleanup_state = 'unknown') THEN 1 ELSE 0 END), 0) AS heldUnprovedSlots
+     FROM nanohost_runtime_targets t
+     LEFT JOIN sandbox_runtime_records s ON s.runtime_target_id = t.target_id
+     GROUP BY t.target_id, t.slot_count
+     ORDER BY t.target_id`
+  );
+  return rows.flatMap((row) => {
+    const slotCount = Math.max(1, row.slotCount);
+    if (
+      !row.runtimeTargetId ||
+      !Number.isInteger(slotCount) ||
+      !Number.isInteger(row.occupiedSlots) ||
+      !Number.isInteger(row.closingSlots) ||
+      !Number.isInteger(row.heldUnprovedSlots) ||
+      row.occupiedSlots < 0 ||
+      row.closingSlots < 0 ||
+      row.heldUnprovedSlots < 0 ||
+      row.closingSlots + row.heldUnprovedSlots > row.occupiedSlots
+    ) {
+      return [];
+    }
+    return [
+      {
+        runtimeTargetId: row.runtimeTargetId,
+        connected: input.connectedHost?.targetId === row.runtimeTargetId,
+        slotCount,
+        occupiedSlots: row.occupiedSlots,
+        closingSlots: row.closingSlots,
+        heldUnprovedSlots: row.heldUnprovedSlots,
+      },
+    ];
+  });
+}
+
 /** Reads what is still held, within the limits of one answer. It says what it could not show. */
 function readCleanupView(
   { tx: core, ownerTx: host }: StorageReadContext,
   input: CleanupViewInput
 ): CleanupView {
   const { observedAt, isHostReadable } = input;
+  const hostReadable = isHostReadable && host !== undefined;
+  const hostCapacity = hostReadable ? readHostCapacity(host, input) : undefined;
   const items = new Map<AdministratorCleanupSource, AdministratorCleanupItem[]>();
   const reasons = new Map<AdministratorCleanupSource, Set<IncompleteReason>>(
     ADMINISTRATOR_CLEANUP_SOURCES.map((source) => [source, new Set()])
   );
   let room = ADMINISTRATOR_CLEANUP_MAX_ENTRIES;
   for (const source of PRIORITY) {
-    if (HOST_SOURCES.has(source) && !isHostReadable) {
+    if (HOST_SOURCES.has(source) && !hostReadable) {
       reasons.get(source)!.add('source_unavailable');
       continue;
     }
@@ -546,6 +601,7 @@ function readCleanupView(
       items: ADMINISTRATOR_CLEANUP_SOURCES.flatMap((source) => items.get(source) ?? []),
       sources,
       incomplete: sources.some(({ incomplete }) => incomplete),
+      ...(hostCapacity !== undefined ? { hostCapacity } : {}),
     };
   };
   let view = answer();

@@ -1,3 +1,4 @@
+import type { TurnStartWait } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { registerArtifactFileRoutes } from '../artifact-file-routes.js';
 import { createArtifactOperations } from '../artifact-operations.js';
@@ -54,7 +55,8 @@ export function createHistoryModule(
   readTurnExecutionFacts: ReadTurnExecutionFacts,
   capturedCall: CapturedCall,
   turnAdmission: TurnAdmission,
-  itemsOnTheirWay: () => readonly string[]
+  itemsOnTheirWay: () => readonly string[],
+  startWait?: (turnId: string) => TurnStartWait | null
 ): CoreModule & { readonly attention: AttentionSource } {
   const { admission, dataRoot, fileAdmission } = services;
   const mayReadReference: ReferenceAudience = (item, { workspaceId, caller }) =>
@@ -161,6 +163,7 @@ export function createHistoryModule(
           permits(context, workspaceId, permission, !permission.endsWith('.read')),
         mayApprove: (context, gate) =>
           passesCommandIntentCheck(() => checkCommandIntent(gate, publicOperationActor(context))),
+        ...(startWait ? { startWait } : {}),
       }),
       ...createTurnOperations(dataRoot, readTurnExecutionFacts),
       ...createPendingRequestOperationImplementations({

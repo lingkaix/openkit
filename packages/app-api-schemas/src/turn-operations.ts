@@ -4,6 +4,7 @@ import {
   StrictTurnReadProjectionSchema,
   SubmitTurnInputRequestSchema,
   ThreadIdSchema,
+  TimestampSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
@@ -13,10 +14,33 @@ import type { OperationDefinition } from './operation-contract.js';
 
 import { WorkerEnvironmentPreparationViewSchema } from './worker-environment.js';
 
+/** Closed live reason why an admitted pending Turn has not started on an execution Host yet. */
+export const StartWaitReasonSchema = z.enum([
+  'agent_work_paused',
+  'no_host_connected',
+  'host_places_in_use',
+  'earlier_worker_ending',
+]);
+export type StartWaitReason = z.infer<typeof StartWaitReasonSchema>;
+
+/**
+ * Live wait state of an admitted pending Turn before it receives a Sandbox place; nothing is stored.
+ * `since` is the start of the whole wait of this Turn and stays fixed when `reason` changes.
+ */
+export const TurnStartWaitSchema = z
+  .object({
+    reason: StartWaitReasonSchema,
+    since: TimestampSchema,
+  })
+  .strict();
+export type TurnStartWait = z.infer<typeof TurnStartWaitSchema>;
+
 /** Only the authorized App read can disclose a preparation result. */
 export const AppTurnReadProjectionSchema = z.intersection(
   StrictTurnReadProjectionSchema.extend({
     preparation: WorkerEnvironmentPreparationViewSchema.optional(),
+    /** Live wait state while this Turn waits to start on an execution Host; nothing is stored. */
+    startWait: TurnStartWaitSchema.optional(),
     /** The Worker is done, and Core repeats the write of its result until the storage takes it. */
     resultStorage: z
       .object({ state: z.literal('waiting'), endedAt: z.string().datetime() })

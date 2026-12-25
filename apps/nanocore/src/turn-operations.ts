@@ -21,6 +21,7 @@ export interface TurnExecutionFacts {
     readonly turn: Turn;
     readonly preparation: NonNullable<OperationOutput<'turn.read'>['preparation']>;
   };
+  readonly startWait?: OperationOutput<'turn.read'>['startWait'];
   readonly resultStorage?: OperationOutput<'turn.read'>['resultStorage'];
 }
 
@@ -64,7 +65,7 @@ export function createTurnOperations(
       const found = await foundRecord(getTurn(historyOf(input.workspaceId, context), input.turnId));
       if (found.threadId !== input.threadId)
         throw new OperationError('not_found', `Turn not found: ${input.turnId}`, 404);
-      const { contextPackageDigest, prepared, resultStorage } = await readExecutionFacts(
+      const { contextPackageDigest, prepared, startWait, resultStorage } = await readExecutionFacts(
         input,
         context
       );
@@ -74,6 +75,7 @@ export function createTurnOperations(
         ...projectProductTurn(turn),
         contextPackageDigest,
         ...(prepared ? { preparation: prepared.preparation } : {}),
+        ...(startWait && !turn.completedAt && turn.status === 'pending' ? { startWait } : {}),
         ...(resultStorage && !turn.completedAt ? { resultStorage } : {}),
       };
     },

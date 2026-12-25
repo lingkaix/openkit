@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { existsSync, renameSync } from 'node:fs';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { createStoppedWorkOperations } from '../runtime/stopped-work.js';
@@ -86,6 +87,93 @@ it('takes the decision, and shows it again, only for a person who administers Co
     await expect(abandon(requestId)).rejects.toMatchObject({ code: 'forbidden' });
   } finally {
     database.close();
+    await shutdownAllCoreStorageClients();
+  }
+}, 120_000);
+
+it('reports hostCapacity with closing and heldUnproved slots when readable and omits it when the Host store is unreadable', async () => {
+  // A-FLT-54, S-8 hostCapacity
+  const { workspaceId, owner, administrator } = seed.team;
+  const { core: lost, host } = await openWorkers(seed);
+  host.worker = (turn) => turn.start();
+  host.stops = false;
+  const task = await startTask(lost, workspaceId, owner);
+  await workerTurn(host, task);
+  await lost.kill();
+  await host.disconnect();
+  const core = await startCore({ dataRoot: lost.dataRoot, mode: 'server', identified: true });
+  await expect
+    .poll(async () => (await readTask(core, task, owner)).status, { timeout: 30_000 })
+    .toBe('interrupted');
+  await core.stop();
+
+  const { dataRoot } = core;
+  const adminContext = {
+    kind: 'app-api',
+    actor: { kind: 'session', userId: administrator.userId },
+    actorRef: { kind: 'user', id: administrator.userId },
+    caller: { kind: 'user', userId: administrator.userId, isDeploymentAdministrator: true },
+    scope: { kind: 'server' },
+    publicRequestId: randomUUID(),
+    // biome-ignore lint/suspicious/noExplicitAny: Only caller is read by cleanup-read.
+  } as any;
+
+  const dbPath = nanohostTarget(dataRoot).dbPath;
+  const moved: string[] = [];
+  const moveAside = () => {
+    for (const suffix of ['', '-wal', '-shm']) {
+      const path = `${dbPath}${suffix}`;
+      if (existsSync(path)) {
+        renameSync(path, `${path}.aside`);
+        moved.push(path);
+      }
+    }
+  };
+  const restoreAside = () => {
+    while (moved.length > 0) {
+      const path = moved.pop()!;
+      if (existsSync(`${path}.aside`)) renameSync(`${path}.aside`, path);
+    }
+  };
+
+  try {
+    // 1. Host store absent/unreadable -> unavailable Host sources, hostCapacity MUST be absent.
+    moveAside();
+    const unreadable = await createStoppedWorkOperations(dataRoot, () => null).operations[
+      'administration.cleanup-read'
+    ]({}, adminContext);
+    expect(unreadable.hostCapacity).toBeUndefined();
+    expect(unreadable.incomplete).toBe(true);
+    await shutdownAllCoreStorageClients();
+    restoreAside();
+
+    // 2. Host store open with a lost/unproved Sandbox -> heldUnprovedSlots = 1, closingSlots = 0.
+    const hostDb = new Database(dbPath);
+    try {
+      hostDb
+        .prepare(
+          "UPDATE sandbox_runtime_records SET lifecycle_state = 'lost', cleanup_state = 'unknown'"
+        )
+        .run();
+    } finally {
+      hostDb.close();
+    }
+    await getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot));
+    const readable = await createStoppedWorkOperations(dataRoot, () => null).operations[
+      'administration.cleanup-read'
+    ]({}, adminContext);
+    expect(readable.hostCapacity).toEqual([
+      {
+        runtimeTargetId: expect.any(String),
+        connected: false,
+        slotCount: 1,
+        occupiedSlots: 1,
+        closingSlots: 0,
+        heldUnprovedSlots: 1,
+      },
+    ]);
+  } finally {
+    restoreAside();
     await shutdownAllCoreStorageClients();
   }
 }, 120_000);

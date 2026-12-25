@@ -24,7 +24,7 @@
     "administration.cleanup-read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:fbe18569220cc5fa172c6145a55f299e9be7e8855147e92f782ff5169aa65a9b"
+      "digest": "sha256:a3cfcb933b210b588b2a7c6600d87182dea81e7984d7f1f7e7966e5a373d1677"
     },
     "administration.configuration-apply": {
       "stability": "settled",
@@ -1212,7 +1212,7 @@
     "thread.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:2f6c558af4cee31e70008aa8d0f71d26727e38ebf344a8626da8231feed8da0a"
+      "digest": "sha256:b670e64346345fb5f8bf7b2b1bae192c2589cb5beaa4ce693a7fdf67bd2ccb41"
     },
     "thread.item-body": {
       "stability": "release-coupled",
