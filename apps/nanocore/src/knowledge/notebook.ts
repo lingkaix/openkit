@@ -1057,18 +1057,17 @@ export class KnowledgeNotebook {
     return Object.fromEntries(Object.keys(sources).map((id, index) => [id, blobs[index]!]));
   }
 
-  /** Checks history's limit-one published ancestry without loading Page bodies. */
+  /** Checks history's published ancestry without masking repository damage as invalid_request. */
   async assertPublishedAncestryAsync(revision: string): Promise<void> {
     if (!HEX_64_PATTERN.test(revision)) throw new NotebookError('invalid_request');
     const published = await this.publishedRevisionAsync();
     if (revision === published) return;
-    let mergeBase: string;
-    try {
-      mergeBase = (await this.gitAsync(['merge-base', revision, published])).trim();
-    } catch (error) {
-      throw new NotebookError('invalid_request', undefined, undefined, undefined, { cause: error });
-    }
-    if (mergeBase !== revision) throw new NotebookError('invalid_request');
+    // `git rev-list` walks only the published chain and exits 0 unless the repository itself is
+    // damaged (which stays `recovery_required`); any absent 64-hex id is a caller mistake.
+    const ancestors = (await this.gitAsync(['rev-list', '--first-parent', published]))
+      .split(/\r?\n/u)
+      .filter(Boolean);
+    if (!ancestors.includes(revision)) throw new NotebookError('invalid_request');
     await this.inspectRevisionAsync(revision);
   }
 

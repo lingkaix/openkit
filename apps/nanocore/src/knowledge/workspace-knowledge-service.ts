@@ -29,6 +29,7 @@ import {
   type KnowledgeNotebookAdmission,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { KnowledgeProposalPageIdSchema } from '@openkit/protocol/retained';
 import { STORAGE_LIMITS, type StorageContent } from '@openkit/storage';
 import { z } from 'zod';
 import type { AttentionSource } from '../attention.js';
@@ -43,6 +44,7 @@ import {
 } from '../operation-error.js';
 import { workspaceHistory } from '../runtime/work-history.js';
 import { readTakenContext } from '../runtime/worker-context-record.js';
+import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
@@ -109,8 +111,10 @@ import { withNotebookGate } from './notebook-gate.js';
 import {
   assertTouchedPathsUnchanged,
   filterStaleOpenProposalsAsync,
+  filterVisibleProposalRevisionFilesAsync,
   headCheckFailedError,
   type RevisingProposalContext,
+  rebaseProposalChangesOntoHead,
   resolveEditBaseAsync,
   resolveProposalDraftTarget,
 } from './notebook-rebase.js';
@@ -882,7 +886,6 @@ interface PreparedNotebookEdit extends CheckedNotebookEdit {
   readonly commitBaseRevision: string;
 }
 
-/** Tells which of the Turns and Items that pages cite the caller may read. */
 /**
  * Proves whether at least one referenced Turn or Item belongs to a completed non-imported Worker
  * Turn with an accepted local Worker delivery trace (`A-KNW-8`).
@@ -924,6 +927,7 @@ async function hasCompletedWorkerDeliveryProofAsync(
   return false;
 }
 
+/** Tells which of the Turns and Items that pages cite the caller may read. */
 const workReadableIn =
   (
     dataRoot: string,
@@ -948,19 +952,10 @@ async function prepareNotebookEdit(
     readonly target: StorageDbTarget<'workspace'>;
     readonly reviewState: 'user-authored' | 'delegated';
     readonly stampGenerated?: boolean;
-    readonly requireExactHead?: boolean;
     readonly reviewRequiredPageIds?: (() => readonly string[]) | undefined;
   }
 ): Promise<PreparedNotebookEdit> {
-  const {
-    workspaceId,
-    baseRevision,
-    context,
-    reviewState,
-    stampGenerated = true,
-    requireExactHead = false,
-    target,
-  } = input;
+  const { workspaceId, baseRevision, context, reviewState, stampGenerated = true, target } = input;
   const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
   const readRes = await readHeadOffMain(dataRoot, workspaceId, context.caller, {
     target,
@@ -970,9 +965,6 @@ async function prepareNotebookEdit(
     throw new NotebookError('conflict');
   }
   const headCommit = readRes.head.notebookCommit;
-  if (requireExactHead && headCommit !== baseRevision) {
-    throw new NotebookError('conflict', headCommit);
-  }
 
   const loaded = await loadNotebookForHead(
     workspaceId,
@@ -1350,7 +1342,6 @@ export async function proposeMaintainedNotebook(
         ...edit,
         target,
         reviewState: 'delegated',
-        requireExactHead: false,
         computeChanges: async () => edit.changes,
       }
     );
@@ -1425,7 +1416,8 @@ export async function readWorkspaceProposalForRevisionAsync(
   dataRoot: string,
   workspaceId: string,
   proposalId: string,
-  context: AdmittedOperationContext
+  context: AdmittedOperationContext,
+  outputThreadId: string | null = null
 ): Promise<RevisingProposalContext> {
   const target = await workspaceTarget(dataRoot, workspaceId, {
     access: 'read',
@@ -1447,8 +1439,10 @@ export async function readWorkspaceProposalForRevisionAsync(
   }
   const version = proposal.latestVersion;
   const inspected = await inspectProposalVersionInGit(loaded.notebook, version);
-  await assertVisible(viewOf(dataRoot, loaded, context), inspected.comparison);
-  const [beforeAll, afterAll] = await Promise.all([
+  const view = viewOf(dataRoot, loaded, context);
+  const [visible] = await compareForReader(view, [inspected.comparison], outputThreadId);
+  if (!visible?.isVisible) throw unknownProposal();
+  const [rawBefore, rawAfter] = await Promise.all([
     loaded.notebook.readContentAsync(version.baseRevision),
     loaded.notebook.readContentAsync(version.proposedRevision),
   ]);
@@ -1459,18 +1453,35 @@ export async function readWorkspaceProposalForRevisionAsync(
       suppressions,
       pageScopeId,
       changedPaths: inspected.changedPaths,
-      afterFiles: afterAll,
+      afterFiles: rawAfter,
       sourceReferences: inspected.metadata.sourceReferences,
     }).length > 0
   ) {
     throw unknownProposal();
   }
+  const [beforeAll, afterAll] = await Promise.all([
+    filterVisibleProposalRevisionFilesAsync({
+      revision: version.baseRevision,
+      files: rawBefore,
+      suppressions,
+      view,
+      outputThreadId,
+    }),
+    filterVisibleProposalRevisionFilesAsync({
+      revision: version.proposedRevision,
+      files: rawAfter,
+      suppressions,
+      view,
+      outputThreadId,
+    }),
+  ]);
   return {
     proposalId: version.proposalId,
     versionNumber: version.versionNumber,
     baseRevision: version.baseRevision,
     candidateRevision: version.proposedRevision,
     summary: inspected.metadata.summary,
+    externallyInfluenced: contextIsExternallyInfluenced(inspected.metadata),
     changedPaths: [...inspected.changedPaths],
     changes: inspected.changedPaths.map((path) => ({
       path,
@@ -1542,9 +1553,10 @@ async function inspectProposalVersionInGit(
   if (changedPaths.length === 0) {
     throw new NotebookError('recovery_required');
   }
+  const singlePageId = changedPaths.length === 1 ? changedPaths[0]!.slice(0, -'.md'.length) : null;
   const target: { readonly knowledgePageId: string } | { readonly changedPageIds: string[] } =
-    changedPaths.length === 1
-      ? { knowledgePageId: changedPaths[0]!.slice(0, -'.md'.length) }
+    singlePageId !== null && KnowledgeProposalPageIdSchema.safeParse(singlePageId).success
+      ? { knowledgePageId: singlePageId }
       : { changedPageIds: changedPaths.map((path) => path.slice(0, -'.md'.length)) };
   const comparison = comparisonOfProposal(
     {
@@ -2888,7 +2900,8 @@ export function createKnowledgeOperationImplementations(dependencies: {
         const opened = await openProposal(dataRoot, input, context, target);
         if (!opened) throw pageUnavailable();
         const { inspected, loaded, proposal, suppressions } = opened;
-        const [before, after] = await Promise.all([
+        const view = viewOf(dataRoot, loaded, context);
+        const [rawBefore, rawAfter] = await Promise.all([
           loaded.notebook.readContentAsync(inspected.version.baseRevision),
           loaded.notebook.readContentAsync(inspected.version.proposedRevision),
         ]);
@@ -2900,7 +2913,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               loaded.head.knowledgeBaseId
             ),
             changedPaths: inspected.changedPaths,
-            afterFiles: after,
+            afterFiles: rawAfter,
             sourceReferences: inspected.metadata.sourceReferences,
           }).length > 0
         ) {
@@ -2912,9 +2925,30 @@ export function createKnowledgeOperationImplementations(dependencies: {
                 (entry) => entry.versionNumber === inspected.version.versionNumber - 1
               )
             : undefined;
-        const previousBaseFiles = previousVersionRow
-          ? await loaded.notebook.readContentAsync(previousVersionRow.baseRevision)
-          : undefined;
+        const [before, after, previousBaseFiles] = await Promise.all([
+          filterVisibleProposalRevisionFilesAsync({
+            revision: inspected.version.baseRevision,
+            files: rawBefore,
+            suppressions,
+            view,
+          }),
+          filterVisibleProposalRevisionFilesAsync({
+            revision: inspected.version.proposedRevision,
+            files: rawAfter,
+            suppressions,
+            view,
+          }),
+          previousVersionRow
+            ? loaded.notebook.readContentAsync(previousVersionRow.baseRevision).then((files) =>
+                filterVisibleProposalRevisionFilesAsync({
+                  revision: previousVersionRow.baseRevision,
+                  files,
+                  suppressions,
+                  view,
+                })
+              )
+            : Promise.resolve(undefined),
+        ]);
         const tuple = {
           proposalId: proposal.proposalId,
           versionNumber: inspected.version.versionNumber,
@@ -3105,18 +3139,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
               publishedRevision = versionCandidate;
             } else {
               const headFiles = await loaded.notebook.readContentAsync(headCommit);
-              assertTouchedPathsUnchanged(seenFiles, headFiles, targetInspected.changedPaths);
-              const patch: Record<string, string | null> = Object.create(null);
-              const rebasedFiles: Record<string, string> = { ...headFiles };
-              for (const path of targetInspected.changedPaths) {
-                if (Object.hasOwn(candidateFiles, path)) {
-                  patch[path] = candidateFiles[path]!;
-                  rebasedFiles[path] = candidateFiles[path]!;
-                } else {
-                  patch[path] = null;
-                  delete rebasedFiles[path];
-                }
-              }
+              const { patch, files: rebasedFiles } = rebaseProposalChangesOntoHead({
+                seenFiles,
+                headFiles,
+                candidateFiles,
+                changedPaths: targetInspected.changedPaths,
+              });
               await assertPublishable(view, {
                 before: headCommit,
                 after: versionCandidate,
@@ -3737,7 +3765,9 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
           const targetLabel =
             'knowledgePageId' in inspected.target
               ? inspected.target.knowledgePageId
-              : `${inspected.target.changedPageIds.length} pages`;
+              : inspected.target.changedPageIds.length === 1
+                ? inspected.target.changedPageIds[0]!
+                : `${inspected.target.changedPageIds.length} pages`;
           rows.push({
             id: `knowledge-proposal:${entry.proposalId}`,
             kind: 'knowledge_review',

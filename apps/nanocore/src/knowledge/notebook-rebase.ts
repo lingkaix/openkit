@@ -7,7 +7,12 @@ import { type ActorRef, compareCodeUnits } from '@openkit/protocol';
 import { OperationError } from '../operation-error.js';
 import type { NotebookProposalState } from './knowledge-records.js';
 import type { KnowledgeNotebook } from './notebook.js';
-import type { ActiveNotebookSuppressions } from './notebook-suppressions.js';
+import { mayRead, type NotebookView, originsAtRevision } from './notebook-audience.js';
+import {
+  type ActiveNotebookSuppressions,
+  isNavigationFile,
+  stripSuppressedNavigationLinks,
+} from './suppression-impact.js';
 
 /** Context handed to the Knowledge Manager when a run revises an open Proposal onto head. */
 export interface RevisingProposalContext {
@@ -16,6 +21,7 @@ export interface RevisingProposalContext {
   readonly baseRevision: string;
   readonly candidateRevision: string;
   readonly summary: string;
+  readonly externallyInfluenced: boolean;
   readonly changedPaths: readonly string[];
   readonly changes: ReadonlyArray<{
     readonly path: string;
@@ -67,16 +73,28 @@ export function resolveProposalDraftTarget(input: {
       isExistingReplay: true,
     };
   }
+  if (existing.knowledgeBaseId !== knowledgeBaseId) {
+    throw new OperationError(
+      'conflict',
+      'Knowledge Proposal belongs to a different notebook and cannot be revised here.',
+      409
+    );
+  }
+  if (existing.kind !== kind) {
+    throw new OperationError(
+      'conflict',
+      'Cannot revise a Knowledge Proposal with a different proposal kind.',
+      409
+    );
+  }
   if (
-    existing.knowledgeBaseId !== knowledgeBaseId ||
-    existing.kind !== kind ||
     existing.status === 'accepted' ||
     existing.status === 'rejected' ||
     existing.status === 'reversed'
   ) {
     throw new OperationError(
       'conflict',
-      'Cannot add a new version to this Knowledge Proposal.',
+      'Cannot revise a Knowledge Proposal that is already decided.',
       409
     );
   }
@@ -142,6 +160,44 @@ export function findConflictingPaths(
   return conflicting.sort(compareCodeUnits);
 }
 
+/**
+ * Filters one revision of a Proposal through the same suppression filter and audience check as
+ * any other history read: hidden pages and navigation links to hidden or closed pages are removed
+ * so closed text never reaches a Proposal preview or a revising model run.
+ */
+export async function filterVisibleProposalRevisionFilesAsync(input: {
+  readonly revision: string;
+  readonly files: Readonly<Record<string, string>>;
+  readonly suppressions: ActiveNotebookSuppressions;
+  readonly view?: NotebookView | undefined;
+  readonly outputThreadId?: string | null | undefined;
+}): Promise<Record<string, string>> {
+  const visible = input.suppressions.filterVisibleFiles(input.files);
+  if (!input.view) return visible;
+  // `originsAtRevision` returns origins in `[...paths].sort()` order, so sort `paths` to align.
+  const paths = Object.keys(visible).sort();
+  if (paths.length === 0) return visible;
+  const origins = await originsAtRevision(input.view, input.revision, paths);
+  const allowed = await mayRead(input.view.scope, origins, input.outputThreadId ?? null);
+  const closedPageIds = new Set<string>();
+  for (let index = 0; index < paths.length; index += 1) {
+    if (!allowed[index]) {
+      const path = paths[index]!;
+      delete visible[path];
+      if (path.endsWith('.md') && !isNavigationFile(path)) {
+        closedPageIds.add(path.slice(0, -'.md'.length));
+      }
+    }
+  }
+  if (closedPageIds.size > 0) {
+    const { changed } = stripSuppressedNavigationLinks(visible, closedPageIds);
+    for (const [path, updated] of Object.entries(changed)) {
+      visible[path] = updated;
+    }
+  }
+  return visible;
+}
+
 /** Builds the closed `409 conflict` refusal when a touched page moved since `baseRevision`. */
 export function changedPageConflictError(paths: readonly string[]): OperationError {
   const pageIds = paths
@@ -153,7 +209,7 @@ export function changedPageConflictError(paths: readonly string[]): OperationErr
   });
   return new OperationError(
     'conflict',
-    'A page in this change was updated after the revision it started from.',
+    'A page in this change was updated after the revision it started from. Read the page again and send your change from its newest revision.',
     409,
     { details }
   );
@@ -178,6 +234,35 @@ export function assertTouchedPathsUnchanged(
   if (conflicting.length > 0) {
     throw changedPageConflictError(conflicting);
   }
+}
+
+/**
+ * Applies a Proposal version's changed paths onto `headFiles` after verifying none of those
+ * touched paths moved between `seenFiles` and `headFiles`, returning both the Git `patch` and the
+ * resulting `files` map.
+ */
+export function rebaseProposalChangesOntoHead(input: {
+  readonly seenFiles: Readonly<Record<string, string>>;
+  readonly headFiles: Readonly<Record<string, string>>;
+  readonly candidateFiles: Readonly<Record<string, string>>;
+  readonly changedPaths: readonly string[];
+}): {
+  readonly patch: Record<string, string | null>;
+  readonly files: Record<string, string>;
+} {
+  assertTouchedPathsUnchanged(input.seenFiles, input.headFiles, input.changedPaths);
+  const patch: Record<string, string | null> = Object.create(null);
+  const files: Record<string, string> = { ...input.headFiles };
+  for (const path of input.changedPaths) {
+    if (Object.hasOwn(input.candidateFiles, path)) {
+      patch[path] = input.candidateFiles[path]!;
+      files[path] = input.candidateFiles[path]!;
+    } else {
+      patch[path] = null;
+      delete files[path];
+    }
+  }
+  return { patch, files };
 }
 
 /**

@@ -13,6 +13,7 @@ import { findDefaultKnowledgeBaseIdAsync } from '../config/knowledge-base.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { HistoryScope } from '../runtime/work-history.js';
+import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerSyncTree, fileWorkerWriteAtomic } from '../storage/file-worker-client.js';
@@ -53,8 +54,10 @@ import { type NotebookPages, openNotebook, readStoredNotebook } from './notebook
 import {
   assertTouchedPathsUnchanged,
   filterStaleOpenProposalsAsync,
+  filterVisibleProposalRevisionFilesAsync,
   headCheckFailedError,
   type RevisingProposalContext,
+  rebaseProposalChangesOntoHead,
   resolveEditBaseAsync,
   resolveProposalDraftTarget,
 } from './notebook-rebase.js';
@@ -608,15 +611,12 @@ async function prepareEdit(
   loaded: LoadedNotebook,
   edit: NotebookCopy,
   authority: NotebookCommitMetadata['authority'],
-  suppressionsInput: readonly NotebookSuppressionRecord[],
-  options?: { readonly allowRebase?: boolean }
+  suppressionsInput: readonly NotebookSuppressionRecord[]
 ) {
   const { head, notebook, scopeSchemaText } = loaded;
   const { baseRevision, context, requestId, summary } = edit;
   const producer = context.actorRef;
   const headCommit = head.notebookCommit;
-  if (!options?.allowRebase && headCommit !== baseRevision)
-    throw new NotebookError('conflict', headCommit);
   const { seenFiles, headFiles } = await resolveEditBaseAsync(notebook, baseRevision, headCommit);
   assertTouchedPathsUnchanged(seenFiles, headFiles, Object.keys(edit.changes));
   const suppressions = indexActiveSuppressions('server-knowledge', suppressionsInput);
@@ -703,7 +703,7 @@ export async function publishMaintainedServerNotebook(
     }
     const currentSuppressions = (await readRow(scope)).suppressions;
     const { commitBaseRevision, candidateRevision, inputDigest, sourceReferences } =
-      await prepareEdit(loaded, edit, authority, currentSuppressions, { allowRebase: true });
+      await prepareEdit(loaded, edit, authority, currentSuppressions);
     assertCurrent();
     const admission = {
       ownerScope: SERVER_SCOPE,
@@ -793,8 +793,7 @@ export async function proposeMaintainedServerNotebook(
         kind: 'proposal',
         proposalId,
       },
-      existingRow.suppressions,
-      { allowRebase: true }
+      existingRow.suppressions
     );
     if (
       (await loaded.notebook.changedPagePathsAsync(commitBaseRevision, candidateRevision))
@@ -881,17 +880,30 @@ export async function readServerProposalForRevisionAsync(
     throw new OperationError('not_found', 'Knowledge Proposal was not found.', 404);
   }
   const inspected = await loaded.notebook.inspectRevisionAsync(version.proposedRevision);
+  const [visibleBefore, visibleAfter] = await Promise.all([
+    filterVisibleProposalRevisionFilesAsync({
+      revision: version.baseRevision,
+      files: before,
+      suppressions,
+    }),
+    filterVisibleProposalRevisionFilesAsync({
+      revision: version.proposedRevision,
+      files: after,
+      suppressions,
+    }),
+  ]);
   return {
     proposalId: version.proposalId,
     versionNumber: version.versionNumber,
     baseRevision: version.baseRevision,
     candidateRevision: version.proposedRevision,
     summary: inspected.metadata.summary,
+    externallyInfluenced: contextIsExternallyInfluenced(inspected.metadata),
     changedPaths: [...paths],
     changes: paths.map((path) => ({
       path,
-      previousBase: before[path] ?? null,
-      proposed: after[path] ?? null,
+      previousBase: visibleBefore[path] ?? null,
+      proposed: visibleAfter[path] ?? null,
     })),
   };
 }
@@ -1074,9 +1086,27 @@ export async function readServerProposal(
     version.versionNumber > 1
       ? proposal.versions.find((entry) => entry.versionNumber === version.versionNumber - 1)
       : undefined;
-  const previousBaseFiles = previousVersionRow
-    ? await loaded.notebook.readContentAsync(previousVersionRow.baseRevision)
-    : undefined;
+  const [visibleBefore, visibleAfter, previousBaseFiles] = await Promise.all([
+    filterVisibleProposalRevisionFilesAsync({
+      revision: version.baseRevision,
+      files: before,
+      suppressions,
+    }),
+    filterVisibleProposalRevisionFilesAsync({
+      revision: version.proposedRevision,
+      files: after,
+      suppressions,
+    }),
+    previousVersionRow
+      ? loaded.notebook.readContentAsync(previousVersionRow.baseRevision).then((files) =>
+          filterVisibleProposalRevisionFilesAsync({
+            revision: previousVersionRow.baseRevision,
+            files,
+            suppressions,
+          })
+        )
+      : Promise.resolve(undefined),
+  ]);
   return projectKnowledgeProposalPreview(
     {
       proposalId: version.proposalId,
@@ -1095,8 +1125,8 @@ export async function readServerProposal(
         : {}),
       paths: [...paths],
     },
-    before,
-    after,
+    visibleBefore,
+    visibleAfter,
     asked,
     previousBaseFiles
   );
@@ -1206,18 +1236,12 @@ export async function decideServerProposal(
         publishedRevision = versionCandidate;
       } else {
         const headFiles = await loaded.notebook.readContentAsync(headCommit);
-        assertTouchedPathsUnchanged(inspected.before, headFiles, inspected.paths);
-        const patch: Record<string, string | null> = Object.create(null);
-        const rebasedFiles: Record<string, string> = { ...headFiles };
-        for (const path of inspected.paths) {
-          if (Object.hasOwn(inspected.after, path)) {
-            patch[path] = inspected.after[path]!;
-            rebasedFiles[path] = inspected.after[path]!;
-          } else {
-            patch[path] = null;
-            delete rebasedFiles[path];
-          }
-        }
+        const { patch, files: rebasedFiles } = rebaseProposalChangesOntoHead({
+          seenFiles: inspected.before,
+          headFiles,
+          candidateFiles: inspected.after,
+          changedPaths: inspected.paths,
+        });
         const rawSources = await loaded.notebook.readSourcePointersAsync(headCommit);
         const sources = decodeSources(loaded, rawSources);
         const registeredSources = new Map(

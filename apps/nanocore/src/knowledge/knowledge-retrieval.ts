@@ -307,7 +307,7 @@ const inOrder = <T extends string>(values: readonly T[]): T[] =>
 export async function receiveNotebookInfluence(
   scope: HistoryScope,
   turnId: string | undefined,
-  { metadata }: NotebookPages
+  { metadata }: { readonly metadata: { readonly externallyInfluenced?: unknown } }
 ): Promise<void> {
   if (!turnId || !contextIsExternallyInfluenced(metadata)) return;
   await recordTurn({ ...scope, caller: CORE_CALLER }, turnId, {

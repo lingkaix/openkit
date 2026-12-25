@@ -771,4 +771,102 @@ describe('Proposal draft versions, daily upkeep, and Knowledge promises', () => 
       if (scheduledCore) await scheduledCore.stop();
     }
   }, 120_000);
+
+  it('marks a revising maintenance Turn as externally influenced when the notebook is clean (A-KNW-23) and gives clear refusal texts', async () => {
+    const { owner } = team;
+    const workspaceId: string = ok(
+      await core.call('workspace.create', { name: 'Clean influence check' }, owner.session)
+    ).id;
+    const notebook = openNotebook(() => core, workspaceId, owner);
+    const sharedThread = await notebook.thread('workspace');
+    const sourceRef = await notebook.source(sharedThread);
+
+    // Seed a human-authored page so the published notebook head has externallyInfluenced === false.
+    const seedText = notebook.text('lantern', 'Lantern burns oil.', [sourceRef]);
+    ok(await notebook.create('lantern', seedText));
+    const revA = await notebook.revision();
+    const repoPath = join(team.dataRoot, 'workspaces', workspaceId, 'knowledge', 'notebook.git');
+    const headInfo = await new KnowledgeNotebook({
+      repositoryPath: repoPath,
+      selectedRevision: revA,
+    }).inspectRevisionAsync(revA);
+    expect(headInfo.metadata.externallyInfluenced).toBe(false);
+
+    // The Knowledge Manager drafts Proposal v1 (externallyInfluenced === true on the Proposal commit).
+    const v1Refusal = playMaintenanceEdit(
+      { lantern: 'Lantern burns kerosene.' },
+      (id, body) => page(id, body, { kind: 'workspace', workspaceId }, [sourceRef]),
+      'Update fuel'
+    );
+    const v1Draft = ok(
+      await notebook.call('knowledge.maintain', {
+        instruction: 'Propose kerosene for the lantern.',
+      })
+    );
+    if (v1Refusal()) throw new Error(v1Refusal());
+    const v1Info = await new KnowledgeNotebook({
+      repositoryPath: repoPath,
+      selectedRevision: revA,
+    }).inspectRevisionAsync(v1Draft.candidateRevision);
+    expect(v1Info.metadata.externallyInfluenced).toBe(true);
+
+    // Revising v1 on the still-clean notebook with zero tool calls must still mark the Turn
+    // externallyInfluenced solely because it received the externally influenced Proposal (A-KNW-23).
+    provider.answer = () => ({ text: 'No edit needed right now.' });
+    const checked = ok(
+      await notebook.call('knowledge.maintain', {
+        proposalId: v1Draft.proposalId,
+        instruction: 'Check the lantern Proposal.',
+      })
+    );
+    const revisingTurn = ok(
+      await core.call(
+        'turn.read',
+        { workspaceId, threadId: checked.threadId, turnId: checked.turnId },
+        owner.session
+      )
+    );
+    expect(revisingTurn.externallyInfluenced).toBe(true);
+
+    // Moving lantern on head makes a stale edit fail with actionable conflict guidance.
+    const movedText = notebook.text('lantern', 'Lantern burns beeswax.', [sourceRef]);
+    ok(await notebook.update('lantern', movedText));
+    const staleUpdate = await notebook.call('knowledge.notebook.update', {
+      baseRevision: revA,
+      changes: [
+        {
+          path: 'lantern.md',
+          content: notebook.text('lantern', 'Lantern burns tallow.', [sourceRef]),
+        },
+      ],
+      summary: 'Stale edit',
+    });
+    expect(staleUpdate.status).toBe(409);
+    expect(staleUpdate.body.message).toBe(
+      'A page in this change was updated after the revision it started from. Read the page again and send your change from its newest revision.'
+    );
+
+    // Deciding the Proposal makes any further draft revision state that it is already decided.
+    ok(
+      await notebook.call('knowledge.proposal.decide', {
+        proposalId: v1Draft.proposalId,
+        candidateRevision: v1Draft.candidateRevision,
+        decision: 'rejected',
+      })
+    );
+    const afterDecided = await notebook.call('knowledge.proposal.draft', {
+      proposalId: v1Draft.proposalId,
+      baseRevision: await notebook.revision(),
+      knowledgePageId: 'lantern',
+      canonicalPageBytes: movedText,
+      contentDigest: digestOf(movedText),
+      sourceReferences: [sourceRef],
+      rationale: 'Late revision',
+      confidence: 0.5,
+    });
+    expect(afterDecided.status).toBe(409);
+    expect(afterDecided.body.message).toBe(
+      'Cannot revise a Knowledge Proposal that is already decided.'
+    );
+  });
 });
