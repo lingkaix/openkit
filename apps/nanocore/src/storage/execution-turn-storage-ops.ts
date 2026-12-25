@@ -1568,6 +1568,7 @@ interface ParticipantRow {
   readonly exposureDigest: string;
   readonly exposureVersion: string;
   readonly originalLaunchRef: string;
+  readonly launchSpecDigest: string;
   readonly storageRef: string | null;
   readonly attachmentGeneration: number | null;
   readonly workSlotRef: string | null;
@@ -1642,6 +1643,7 @@ function readAllParticipantsForSandbox(
             exposure_digest AS exposureDigest,
             exposure_version AS exposureVersion,
             original_launch_ref AS originalLaunchRef,
+            launch_spec_digest AS launchSpecDigest,
             storage_ref AS storageRef,
             attachment_generation AS attachmentGeneration,
             work_slot_ref AS workSlotRef,
@@ -1663,6 +1665,169 @@ function readOpenParticipantsForSandbox(
   return readAllParticipantsForSandbox(tx, sandboxRuntimeId).filter(
     (row) => row.state !== 'disposed'
   );
+}
+
+type JoinParticipantInput = Extract<SandboxLifecycleInput, { readonly kind: 'join-participant' }>;
+
+/**
+ * Single replay-and-uniqueness check for `join-participant`: a launch joins once.
+ * Identical replays return without writes even when the Sandbox is full or later transitioned;
+ * any conflicting reuse of a launch, participant, Harness instance, or Harness handle fails closed.
+ */
+function inspectExistingJoinInTx(
+  nanohostTx: StorageReadTx,
+  coreTx: StorageReadTx | undefined,
+  sandbox: SandboxRow,
+  input: JoinParticipantInput
+):
+  | { readonly kind: 'fresh' }
+  | { readonly kind: 'exact-replay'; readonly participant: ParticipantRow }
+  | { readonly kind: 'conflict'; readonly check: string } {
+  const matchingParticipants = nanohostTx.all<ParticipantRow>(
+    `SELECT workspace_id AS workspaceId,
+            db_generation AS dbGeneration,
+            sandbox_id AS sandboxId,
+            sandbox_incarnation AS sandboxIncarnation,
+            participant_id AS participantId,
+            agent_id AS agentId,
+            thread_id AS threadId,
+            turn_id AS turnId,
+            attempt_id AS attemptId,
+            principal_id AS principalId,
+            sharing_group AS sharingGroup,
+            exposure_digest AS exposureDigest,
+            exposure_version AS exposureVersion,
+            original_launch_ref AS originalLaunchRef,
+            launch_spec_digest AS launchSpecDigest,
+            storage_ref AS storageRef,
+            attachment_generation AS attachmentGeneration,
+            work_slot_ref AS workSlotRef,
+            harness_handle_id AS harnessHandleId,
+            harness_instance_id AS harnessInstanceId,
+            state,
+            harness_sequence AS harnessSequence
+     FROM sandbox_participants
+     WHERE original_launch_ref = ?
+        OR (sandbox_incarnation = ? AND participant_id = ?)
+        OR harness_instance_id = ?
+        OR harness_handle_id = ?`,
+    input.launchId,
+    input.sandboxRuntimeId,
+    input.participantId,
+    input.harnessInstanceId,
+    input.harnessHandleId
+  );
+  const existingHarness = nanohostTx.get<{
+    readonly sandboxRuntimeId: string;
+    readonly runtimeFamily: string;
+    readonly adapterId: string;
+    readonly adapterVersion: string;
+  }>(
+    `SELECT sandbox_runtime_id AS sandboxRuntimeId,
+            runtime_family AS runtimeFamily,
+            adapter_id AS adapterId,
+            adapter_version AS adapterVersion
+     FROM harness_instance_records
+     WHERE harness_instance_id = ?`,
+    input.harnessInstanceId
+  );
+  const existingHandle = nanohostTx.get<{
+    readonly harnessInstanceId: string;
+    readonly launchId: string;
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly imageDigest: string | null;
+    readonly nativeEnvironmentJson: string | null;
+  }>(
+    `SELECT harness_instance_id AS harnessInstanceId,
+            launch_id AS launchId,
+            workspace_id AS workspaceId,
+            thread_id AS threadId,
+            image_digest AS imageDigest,
+            native_environment_json AS nativeEnvironmentJson
+     FROM harness_handles
+     WHERE harness_handle_id = ?`,
+    input.harnessHandleId
+  );
+
+  if (matchingParticipants.length === 0 && !existingHarness && !existingHandle) {
+    return { kind: 'fresh' };
+  }
+  if (matchingParticipants.length !== 1 || !existingHarness || !existingHandle) {
+    if (existingHarness) return { kind: 'conflict', check: 'harness-instance-conflict' };
+    if (existingHandle) return { kind: 'conflict', check: 'harness-handle-conflict' };
+    return { kind: 'conflict', check: 'sandbox-join-replay-conflict' };
+  }
+
+  const existing = matchingParticipants[0]!;
+  const dbGeneration = readWorkspaceDbGeneration(coreTx, input.workspaceId);
+  const expectedSharingGroup = input.sharing
+    ? input.sharing.sharingGroup
+    : `${input.workspaceId}:${input.threadId}`;
+  const expectedExposureDigest = input.sharing
+    ? input.sharing.exposureDigest
+    : sha256CanonicalJson({ workspaceId: input.workspaceId });
+  const expectedExposureVersion = input.sharing ? input.sharing.exposureVersion : '1';
+  const expectedLaunchSpecDigest = input.sharing
+    ? input.sharing.launchSpecDigest
+    : sha256CanonicalJson({ launchId: input.launchId, turnId: input.turnId });
+  const expectedNativeEnvJson = input.nativeEnvironment
+    ? canonicalJsonText(input.nativeEnvironment)
+    : null;
+
+  const participantMatches =
+    sandbox.sandboxBindingRef === input.sandboxBindingRef &&
+    existing.sandboxIncarnation === input.sandboxRuntimeId &&
+    existing.participantId === input.participantId &&
+    existing.workspaceId === input.workspaceId &&
+    existing.dbGeneration === dbGeneration &&
+    existing.threadId === input.threadId &&
+    existing.turnId === input.turnId &&
+    existing.attemptId === input.attemptId &&
+    existing.originalLaunchRef === input.launchId &&
+    existing.agentId === input.agentId &&
+    existing.principalId === input.principalId &&
+    existing.storageRef === input.storageRef &&
+    existing.attachmentGeneration === input.attachmentGeneration &&
+    existing.workSlotRef === input.workSlotRef &&
+    existing.harnessInstanceId === input.harnessInstanceId &&
+    existing.harnessHandleId === input.harnessHandleId &&
+    existing.sharingGroup === expectedSharingGroup &&
+    existing.exposureDigest === expectedExposureDigest &&
+    existing.exposureVersion === expectedExposureVersion &&
+    existing.launchSpecDigest === expectedLaunchSpecDigest &&
+    (!input.sharing || sandbox.sandboxCompatibilityKey === input.sharing.expectedCompatibilityKey);
+
+  const harnessMatches =
+    existingHarness.sandboxRuntimeId === input.sandboxRuntimeId &&
+    existingHarness.runtimeFamily === input.runtimeFamily &&
+    existingHarness.adapterId === input.adapterId &&
+    existingHarness.adapterVersion === input.adapterVersion;
+
+  const handleMatches =
+    existingHandle.harnessInstanceId === input.harnessInstanceId &&
+    existingHandle.launchId === input.launchId &&
+    existingHandle.workspaceId === input.workspaceId &&
+    existingHandle.threadId === input.threadId &&
+    existingHandle.imageDigest === input.imageDigest &&
+    existingHandle.nativeEnvironmentJson === expectedNativeEnvJson;
+
+  if (participantMatches && harnessMatches && handleMatches) {
+    return { kind: 'exact-replay', participant: existing };
+  }
+  if (
+    existing.harnessInstanceId === input.harnessInstanceId &&
+    existing.originalLaunchRef !== input.launchId
+  ) {
+    return { kind: 'conflict', check: 'harness-instance-conflict' };
+  }
+  if (
+    existing.harnessHandleId === input.harnessHandleId &&
+    existing.originalLaunchRef !== input.launchId
+  ) {
+    return { kind: 'conflict', check: 'harness-handle-conflict' };
+  }
+  return { kind: 'conflict', check: 'sandbox-join-replay-conflict' };
 }
 
 function readBackendSessionsForSandbox(
@@ -3493,6 +3658,17 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         ];
       }
       if (input.kind === 'join-participant') {
+        const existingJoin = inspectExistingJoinInTx(ctx.tx, ctx.coreTx, sandbox, input);
+        if (existingJoin.kind === 'exact-replay') {
+          return [
+            {
+              object: 'SandboxParticipant',
+              subjectKey: participantSubjectKey(existingJoin.participant),
+              endsIn: ['Claimed', 'Closing', 'Disposed'],
+              optional: true,
+            },
+          ];
+        }
         const dbGeneration = readWorkspaceDbGeneration(ctx.coreTx, input.workspaceId);
         const key: SandboxParticipantSubjectKey = {
           workspaceId: input.workspaceId,
@@ -3759,6 +3935,16 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       }
 
       if (input.kind === 'join-participant') {
+        const existingJoin = inspectExistingJoinInTx(ctx.readTx, ctx.coreTx, sandbox, input);
+        if (existingJoin.kind === 'exact-replay') {
+          return;
+        }
+        if (existingJoin.kind === 'conflict') {
+          refuseExecution('recovery_required', existingJoin.check, 'execute');
+        }
+        if (sandbox.sandboxBindingRef !== input.sandboxBindingRef) {
+          refuseExecution('recovery_required', 'sandbox-join-binding-mismatch', 'execute');
+        }
         if (
           sandbox.lifecycleState !== 'open' ||
           sandbox.drainState !== 'accepting' ||
@@ -3836,92 +4022,42 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           adapterVersion: input.adapterVersion,
           runtimeFamily: input.runtimeFamily,
         });
-        const existingHarness = ctx.readTx.get<{
-          readonly sandboxRuntimeId: string;
-          readonly runtimeFamily: string;
-          readonly adapterId: string;
-          readonly adapterVersion: string;
-        }>(
-          `SELECT sandbox_runtime_id AS sandboxRuntimeId,
-                  runtime_family AS runtimeFamily,
-                  adapter_id AS adapterId,
-                  adapter_version AS adapterVersion
-           FROM harness_instance_records
-           WHERE harness_instance_id = ?`,
-          input.harnessInstanceId
+        ctx.tx.run(
+          `INSERT INTO harness_instance_records (
+             schema_version, harness_instance_id, sandbox_runtime_id, harness_binding_ref,
+             harness_compatibility_key, runtime_family, adapter_id, adapter_version,
+             protocol_version, capabilities_json, max_open_sessions, max_active_turns,
+             open_session_count, active_turn_count, lifecycle_state, drain_state,
+             next_sequence, operation_state, created_at, updated_at
+           ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, 1, '{}', 2, 1, 1, 1, 'ready', 'accepting', 1, 'idle', ?, ?)`,
+          input.harnessInstanceId,
+          input.sandboxRuntimeId,
+          `hbind_${input.harnessInstanceId}`,
+          harnessCompatibilityKey,
+          input.runtimeFamily,
+          input.adapterId,
+          input.adapterVersion,
+          ctx.now,
+          ctx.now
         );
-        if (existingHarness) {
-          if (
-            existingHarness.sandboxRuntimeId !== input.sandboxRuntimeId ||
-            existingHarness.runtimeFamily !== input.runtimeFamily ||
-            existingHarness.adapterId !== input.adapterId ||
-            existingHarness.adapterVersion !== input.adapterVersion
-          ) {
-            refuseExecution('recovery_required', 'harness-instance-conflict', 'execute');
-          }
-        } else {
-          ctx.tx.run(
-            `INSERT INTO harness_instance_records (
-               schema_version, harness_instance_id, sandbox_runtime_id, harness_binding_ref,
-               harness_compatibility_key, runtime_family, adapter_id, adapter_version,
-               protocol_version, capabilities_json, max_open_sessions, max_active_turns,
-               open_session_count, active_turn_count, lifecycle_state, drain_state,
-               next_sequence, operation_state, created_at, updated_at
-             ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, 1, '{}', 2, 1, 1, 1, 'ready', 'accepting', 1, 'idle', ?, ?)`,
-            input.harnessInstanceId,
-            input.sandboxRuntimeId,
-            `hbind_${input.harnessInstanceId}`,
-            harnessCompatibilityKey,
-            input.runtimeFamily,
-            input.adapterId,
-            input.adapterVersion,
-            ctx.now,
-            ctx.now
-          );
-        }
-        const existingHandle = ctx.readTx.get<{
-          readonly harnessInstanceId: string;
-          readonly launchId: string;
-          readonly workspaceId: string;
-          readonly threadId: string;
-        }>(
-          `SELECT harness_instance_id AS harnessInstanceId,
-                  launch_id AS launchId,
-                  workspace_id AS workspaceId,
-                  thread_id AS threadId
-           FROM harness_handles
-           WHERE harness_handle_id = ?`,
-          input.harnessHandleId
+        ctx.tx.run(
+          `INSERT INTO harness_handles (
+             schema_version, harness_handle_id, harness_instance_id, launch_id,
+             workspace_id, thread_id, binding_compatibility_key, effective_setup_generation,
+             native_handle_state, native_handle_digest, next_turn_sequence, cleanup_state,
+             created_at, updated_at, image_digest, native_environment_json
+           ) VALUES (1, ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, 1, 'clean', ?, ?, ?, ?)`,
+          input.harnessHandleId,
+          input.harnessInstanceId,
+          input.launchId,
+          input.workspaceId,
+          input.threadId,
+          harnessCompatibilityKey,
+          ctx.now,
+          ctx.now,
+          input.imageDigest,
+          input.nativeEnvironment ? canonicalJsonText(input.nativeEnvironment) : null
         );
-        if (existingHandle) {
-          if (
-            existingHandle.harnessInstanceId !== input.harnessInstanceId ||
-            existingHandle.launchId !== input.launchId ||
-            existingHandle.workspaceId !== input.workspaceId ||
-            existingHandle.threadId !== input.threadId
-          ) {
-            refuseExecution('recovery_required', 'harness-handle-conflict', 'execute');
-          }
-        } else {
-          ctx.tx.run(
-            `INSERT INTO harness_handles (
-               schema_version, harness_handle_id, harness_instance_id, launch_id,
-               workspace_id, thread_id, binding_compatibility_key, effective_setup_generation,
-               native_handle_state, native_handle_digest, next_turn_sequence, cleanup_state,
-               created_at, updated_at, image_digest, native_environment_json
-             ) VALUES (1, ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, 1, 'clean', ?, ?, ?, ?)`,
-            input.harnessHandleId,
-            input.harnessInstanceId,
-            input.launchId,
-            input.workspaceId,
-            input.threadId,
-            harnessCompatibilityKey,
-            ctx.now,
-            ctx.now,
-            input.imageDigest,
-            input.nativeEnvironment ? canonicalJsonText(input.nativeEnvironment) : null
-          );
-        }
         if (openParticipants.length === 0) {
           runLifecycleTransition(ctx.tx, {
             object: 'Sandbox',
