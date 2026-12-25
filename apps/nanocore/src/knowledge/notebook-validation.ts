@@ -108,9 +108,7 @@ function validatePreparedNotebookCandidate(
   const changed = new Set(changedPaths);
   const removedPaths = changedPaths.filter((path) => !Object.hasOwn(input.candidate.files, path));
   const removed = new Set(removedPaths);
-  const suppressedPaths = new Set(
-    input.ownerScope.kind === 'user' ? input.suppressedPageIds?.map((pageId) => `${pageId}.md`) : []
-  );
+  const suppressedPaths = new Set(input.suppressedPageIds?.map((pageId) => `${pageId}.md`) ?? []);
   const knowledgeIds = new Set(
     Object.keys(input.candidate.files)
       .filter(

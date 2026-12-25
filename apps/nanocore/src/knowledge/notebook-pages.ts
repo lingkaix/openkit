@@ -14,6 +14,12 @@ import { pageScopeOf } from './notebook-edit.js';
 import { workReference } from './notebook-origins.js';
 import { readNotebookPage } from './notebook-page-read.js';
 import {
+  type ActiveNotebookSuppressions,
+  emptySuppressions,
+  indexActiveSuppressions,
+  stripSuppressedNavigationLinks,
+} from './notebook-suppressions.js';
+import {
   extractOkfSourceReferences,
   isOkfPageStale,
   type KnowledgeConformance,
@@ -102,6 +108,8 @@ export interface NotebookPages {
   readonly sourceTexts: ReadonlyMap<string, string>;
   /** Whether the notebook has Sources that this answer may not use. */
   readonly withholdsSources: boolean;
+  /** Active forgotten or masked page records consulted by this read view. */
+  readonly suppressions: ActiveNotebookSuppressions;
   /**
    * The pages that came, through any step, from something that this answer may not show. When a model
    * reads the answer, sensitive pages and what cites them count too.
@@ -281,7 +289,11 @@ export async function readNotebookPages(
 async function readCurrent(
   scope: WorkspaceHistoryScope,
   outputThreadId: string | null,
-  earlier: { readonly head: NotebookHeadRecord; readonly stored: StoredNotebook } | null
+  earlier: {
+    readonly head: NotebookHeadRecord;
+    readonly suppressionKey: readonly string[];
+    readonly stored: StoredNotebook;
+  } | null
 ): Promise<NotebookPages> {
   const { dataRoot, caller, owner, signal } = scope;
   const { workspaceId } = owner;
@@ -289,6 +301,8 @@ async function readCurrent(
   const head =
     current.head ??
     (await ensureWorkspaceKnowledgeInitialized(dataRoot, workspaceId, caller, signal));
+  const suppressions = indexActiveSuppressions('workspace', current.suppressions);
+  const suppressionKey = suppressions.records.map((row) => row.suppressionId);
   const ownerRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
   async function read(): Promise<StoredNotebook> {
     const { notebook, scopeSchemaText } = await loadNotebookForHead(
@@ -311,7 +325,12 @@ async function readCurrent(
       signal
     );
   }
-  const stored = earlier && isDeepStrictEqual(earlier.head, head) ? earlier.stored : await read();
+  const stored =
+    earlier &&
+    isDeepStrictEqual(earlier.head, head) &&
+    isDeepStrictEqual(earlier.suppressionKey, suppressionKey)
+      ? earlier.stored
+      : await read();
   const open = await readOpenSources(
     scope,
     outputThreadId,
@@ -323,24 +342,55 @@ async function readCurrent(
     (!originatingThreadId || threadIds.has(originatingThreadId)) &&
     (!originatingTurnId || turnIds.has(originatingTurnId));
   const closed = await closedByEarlierText(scope, outputThreadId, stored);
-  const refresh = () => readCurrent(scope, outputThreadId, { head, stored });
-  return openNotebook(stored, open, isOpenSource, refresh, closed);
+  const refresh = () => readCurrent(scope, outputThreadId, { head, suppressionKey, stored });
+  return openNotebook(stored, open, isOpenSource, refresh, closed, suppressions);
 }
 
 /**
  * Decides which pages of a notebook are open, when this work and these Sources are.
  *
  * @param closed Pages that came from something closed through an earlier text of another page.
+ * @param suppressions Active forgotten or masked page records from the owning store.
  */
 export function openNotebook(
   stored: StoredNotebook,
   open: WorkSources,
   isOpenSource: (pointer: SourcePointer) => boolean,
   refresh: NotebookPages['refresh'],
-  closed: ReadonlySet<string> = new Set()
+  closed: ReadonlySet<string> = new Set(),
+  suppressions: ActiveNotebookSuppressions = emptySuppressions(
+    stored.ownerScope.kind === 'server' ? 'server-knowledge' : stored.ownerScope.kind
+  )
 ): NotebookPages {
-  const { notebook, pageScopeId, scopeSchemaText, metadata, read, pointers, pointerTexts } = stored;
+  const { notebook, pageScopeId, scopeSchemaText, metadata, pointers, pointerTexts } = stored;
   const { revision } = stored;
+  // Filter hidden pages and strip links to them from navigation files through the single gateway.
+  const read: Omit<NotebookPage, 'isOpen'>[] = [];
+  const hiddenIds = new Set(suppressions.suppressedPageIds);
+  for (const page of stored.read) {
+    if (
+      !stored.navigationIds.includes(page.id) &&
+      suppressions.hidesPage(page.id, page.content, page.sourceReferences)
+    ) {
+      hiddenIds.add(page.id);
+      continue;
+    }
+    read.push(page);
+  }
+  if (hiddenIds.size > 0) {
+    const navMap: Record<string, string> = Object.create(null);
+    for (const page of read) {
+      if (stored.navigationIds.includes(page.id)) navMap[`${page.id}.md`] = page.content;
+    }
+    const { changed } = stripSuppressedNavigationLinks(navMap, hiddenIds);
+    for (let i = 0; i < read.length; i += 1) {
+      const page = read[i]!;
+      const stripped = changed[`${page.id}.md`];
+      if (stripped !== undefined) {
+        read[i] = readNotebookPage(page.id, stripped, stored.ownerScope.kind);
+      }
+    }
+  }
   const openWork = {
     threadIds: new Set(open.threadIds),
     turnIds: new Set(open.turnIds),
@@ -387,7 +437,9 @@ export function openNotebook(
   /** Whether what this text cites can still be read from the current head. */
   function citationsStayReadable(page: Omit<NotebookPage, 'isOpen'>): boolean {
     const { document } = page;
-    if (document === null || extractOkfSourceReferences(document) === null) return false;
+    if (document === null) return false;
+    if (document.reserved) return true;
+    if (extractOkfSourceReferences(document) === null) return false;
     return page.sourceReferences.every((reference) => {
       const work = workReference(reference);
       if (work) return openWork[work.kind].has(work.id);
@@ -503,6 +555,7 @@ export function openNotebook(
 
   /** The bytes of one commit, admitted only while the current head still allows that page. */
   async function readPageAtCommit(pageId: string, revision: string): Promise<NotebookPage> {
+    if (suppressions.hidesPage(pageId)) throw new NotebookPageRefused('this page is not available');
     const current = pageId === OVERVIEW_PAGE_ID ? overview : (all.get(pageId) ?? null);
     if (!current) throw new NotebookPageRefused('this page was deleted');
     if (current.isSensitive) throw new NotebookPageRefused('this page is marked sensitive');
@@ -518,6 +571,9 @@ export function openNotebook(
       content = file;
     }
     const selected = readNotebookPage(pageId, content, stored.ownerScope.kind);
+    if (suppressions.hidesPage(pageId, content, selected.sourceReferences)) {
+      throw new NotebookPageRefused('this page is not available');
+    }
     if (selected.isSensitive) throw new NotebookPageRefused('this page is marked sensitive');
     if (!citationsStayReadable(selected))
       throw new NotebookPageRefused('what this page cites is not readable now');
@@ -540,6 +596,7 @@ export function openNotebook(
     sources,
     sourceTexts: new Map([...sources.keys()].map((id) => [id, pointerTexts[id] as string])),
     withholdsSources: sources.size < pointers.size,
+    suppressions,
     withheldPages,
     exclusionOf,
     readPageAtCommit,

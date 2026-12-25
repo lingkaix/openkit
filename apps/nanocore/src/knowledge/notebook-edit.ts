@@ -54,16 +54,19 @@ export function validateNotebookOffMain(
     readonly scopeSchemaText: string;
     readonly registeredSources: ReadonlyMap<string, string>;
     readonly resolvedReferences: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly suppressedPageIds?: readonly string[] | undefined;
   },
   signal?: AbortSignal
 ) {
+  const { suppressedPageIds, ...rest } = input;
   return fileWorkerValidateNotebookCandidate(
     {
-      ...input,
+      ...rest,
       registeredSources: Object.fromEntries(input.registeredSources),
       resolvedReferences: Object.fromEntries(
         [...input.resolvedReferences].map(([pageId, references]) => [pageId, [...references]])
       ),
+      ...(suppressedPageIds?.length ? { suppressedPageIds: [...suppressedPageIds] } : {}),
     },
     signal
   );
@@ -177,6 +180,7 @@ export async function checkNotebookEdit(input: {
   /** Actor whose edit changed pages; omit for non-edit restores so original `generated` stays intact. */
   readonly editActor?: ActorRef;
   readonly readableWork: ReadableWork | null;
+  readonly suppressedPageIds?: readonly string[] | undefined;
 }): Promise<CheckedNotebookEdit> {
   const { baseFiles, editActor, ownerScope, reviewState, scopeSchemaText, sources } = input;
   const pageScopeId = pageScopeOf(ownerScope, input.knowledgeBaseId);
@@ -233,6 +237,7 @@ export async function checkNotebookEdit(input: {
     scopeSchemaText,
     registeredSources,
     resolvedReferences,
+    ...(input.suppressedPageIds?.length ? { suppressedPageIds: input.suppressedPageIds } : {}),
   });
   if (validation.errors.length > 0)
     throw new NotebookError(

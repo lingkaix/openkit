@@ -72,6 +72,7 @@ import {
 } from './knowledge-retrieval.js';
 import { NotebookError } from './notebook.js';
 import { notebookAuthoringGuidance } from './notebook-authoring-guidance.js';
+import { readNotebookPage } from './notebook-page-read.js';
 import {
   isOpenByItself,
   type NotebookPage,
@@ -311,10 +312,11 @@ export function createNotebookMaintenance(
     home: MaintainedNotebook,
     run: AssistantRun,
     context: AdmittedOperationContext,
-    baseRevision: string,
+    notebook: NotebookPages,
     summary: string,
     copy: Copy
   ): Promise<Omit<MaintenanceOutcome, 'threadId' | 'turnId'>> {
+    const baseRevision = notebook.revision;
     if (copy.size === 0) return { outcome: 'no-change', notebookRevision: baseRevision, summary };
     const maintained = {
       requestId: maintenanceEffectRequestId(run.turn.id),
@@ -324,10 +326,21 @@ export function createNotebookMaintenance(
       context,
     };
     const given = delegationOf(home);
-    const needsPerson = [...copy].some(
-      ([path, content]) =>
-        content === null || given?.reviewRequiredPageIds.includes(path.slice(0, -'.md'.length))
-    );
+    const needsPerson = [...copy].some(([path, content]) => {
+      if (content === null) return true;
+      if (given?.reviewRequiredPageIds.includes(path.slice(0, -'.md'.length))) return true;
+      // While a Workspace/Server mask is active, any new agent page citing its recorded sources
+      // requires a person's decision via Proposal instead of auto-publishing.
+      if (notebook.suppressions.suppressedSourceReferences.size > 0) {
+        const parsed = readNotebookPage(
+          path.slice(0, -'.md'.length),
+          content,
+          home.ownerScope.kind
+        );
+        if (notebook.suppressions.requiresPersonForSourceRefs(parsed.sourceReferences)) return true;
+      }
+      return false;
+    });
     if (given && !needsPerson) {
       const delegation: NotebookDelegation = {
         authority: given.authority,
@@ -372,7 +385,7 @@ export function createNotebookMaintenance(
         await reading.assertUnchanged();
         const complete =
           task.kind === 'tell' && home.completeTold ? home.completeTold(copy, notebook) : copy;
-        const result = await store(home, run, context, notebook.revision, summary, complete);
+        const result = await store(home, run, context, notebook, summary, complete);
         outcome = { threadId: run.turn.threadId, turnId: run.turn.id, ...result };
         return shown({ outcome: outcome.outcome });
       } catch (error) {

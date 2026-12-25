@@ -14,6 +14,7 @@ import {
 } from '../storage-operations/knowledge.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { NotebookError } from './notebook-error.js';
+import { indexActiveSuppressions } from './notebook-suppressions.js';
 import { parseScopeKnowledgeSchema } from './okf.js';
 import { decodeSourcePointer, type SourcePointer } from './source-pointers.js';
 
@@ -41,7 +42,11 @@ async function exportNotebook(copy: WorkspaceCopy, out: WorkspaceExportWriter): 
   });
   const scopeSchemaText = await notebook.readScopeSchemaAsync(notebookCommit);
   await out.text('workspace-files/knowledge/schema/scope-schema.yaml', scopeSchemaText);
-  const { files } = await notebook.readRevisionAsync(notebookCommit);
+  const { files: rawFiles } = await notebook.readRevisionAsync(notebookCommit);
+  const suppressionRows = [...copy.rows<RawSuppressionRow>('notebook_suppressions')].map((row) =>
+    decodeNotebookSuppressionRow(row, 'workspace')
+  );
+  const files = indexActiveSuppressions('workspace', suppressionRows).filterVisibleFiles(rawFiles);
   const pages: unknown[] = [];
   for (const path of Object.keys(files).sort(compareCodeUnits)) {
     const content = files[path]!;

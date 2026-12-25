@@ -1065,6 +1065,63 @@ export class KnowledgeNotebook {
       throw new NotebookError('invalid_request');
   }
 
+  /**
+   * Finds the newest published revision at or before `headRevision` that contained `path` and
+   * returns that revision with the page's exact bytes, or null if the page never existed.
+   */
+  async findLatestPageRevisionInHistoryAsync(
+    headRevision: string,
+    path: string
+  ): Promise<{ readonly revision: string; readonly content: string } | null> {
+    if (!HEX_64_PATTERN.test(headRevision)) throw new NotebookError('recovery_required');
+    validateNotebookFiles({ [path]: '' }, true);
+    await this.inspectRevisionAsync(headRevision);
+    const out = await this.gitAsync(['rev-list', headRevision, '--', `pages/${path}`]);
+    for (const candidate of out.split(/\r?\n/u).filter(Boolean)) {
+      if (!HEX_64_PATTERN.test(candidate)) throw new NotebookError('recovery_required');
+      const inspected = await this.inspectRevisionAsync(candidate);
+      if (Object.hasOwn(inspected.entries, path)) {
+        const read = await this.readRevisionAsync(candidate, [path]);
+        const content = read.files[path];
+        if (content !== undefined) return { revision: candidate, content };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Synchronously collects every non-navigation page that any revision reachable from
+   * `headRevision` ever held, paired with the newest revision and bytes for each page ID.
+   * Used by Workspace restore when live mask records cannot be read (Case 24, `A-KNW-28`).
+   */
+  listAllHistoricalPagesSync(
+    headRevision: string
+  ): ReadonlyMap<string, { readonly lastRevision: string; readonly content: string }> {
+    if (!HEX_64_PATTERN.test(headRevision)) throw new NotebookError('recovery_required');
+    this.assertPreparedRoot();
+    const out = this.git(['rev-list', headRevision]);
+    const commits = out.split(/\r?\n/u).filter(Boolean);
+    const found = new Map<string, { readonly lastRevision: string; readonly content: string }>();
+    for (const commit of commits) {
+      if (!HEX_64_PATTERN.test(commit)) throw new NotebookError('recovery_required');
+      const inspected = this.inspectRevision(commit);
+      const missingPaths = Object.keys(inspected.entries).filter(
+        (path) =>
+          !['index.md', 'log.md'].includes(basename(path)) &&
+          !found.has(path.slice(0, -'.md'.length))
+      );
+      if (missingPaths.length === 0) continue;
+      const read = this.readRevision(commit, missingPaths);
+      for (const path of missingPaths) {
+        const content = read.files[path];
+        if (content !== undefined) {
+          found.set(path.slice(0, -'.md'.length), { lastRevision: commit, content });
+        }
+      }
+    }
+    return found;
+  }
+
   /** Reads exact path-qualified content for edit and Proposal deltas; Page projections stay separate. */
   readContent(revision: string, paths?: readonly string[]): Readonly<Record<string, string>> {
     let selected: readonly string[] = [];

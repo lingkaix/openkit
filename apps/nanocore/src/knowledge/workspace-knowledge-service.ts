@@ -73,6 +73,7 @@ import {
   type NotebookHeadRecord,
   type NotebookProposalState,
   type NotebookProposalVersionRecord,
+  type NotebookSuppressionRecord,
   notebookAuditEventId,
   proposalVersionDigest,
 } from './knowledge-records.js';
@@ -81,6 +82,7 @@ import {
   KnowledgeNotebook,
   type NotebookCommitMetadata,
   NotebookError,
+  validateNotebookFiles,
 } from './notebook.js';
 import {
   assertPublishable,
@@ -95,11 +97,22 @@ import {
   type CheckedNotebookEdit,
   checkNotebookEdit,
   extractPageSourceRefs,
+  pageScopeOf,
   type ReadableWork,
   resolveReferenceChecks,
   validateNotebookOffMain,
 } from './notebook-edit.js';
 import { withNotebookGate } from './notebook-gate.js';
+import {
+  assertValidMaskReason,
+  computeSuppressionImpact,
+  findProposalSuppressedPageIds,
+  indexActiveSuppressions,
+  isNavigationFile,
+  navigationLinksSuppressedPage,
+  suppressedPageConflictError,
+  suppressionConfirmationRequiredError,
+} from './notebook-suppressions.js';
 import { pageDigest } from './notebook-validation.js';
 import { attributedNotebookPageBytes, createDefaultScopeKnowledgeSchemaText } from './okf.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
@@ -901,6 +914,24 @@ async function prepareNotebookEdit(
     baseFiles,
     readableSourcePointers: readablePointers,
   });
+  const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+  if (suppressions.records.length > 0) {
+    const blockedIds: string[] = [];
+    for (const [path, content] of Object.entries(changes)) {
+      if (path.startsWith('@sources/')) continue;
+      if (
+        suppressions.blocksWrite(path, content) ||
+        (content !== null &&
+          isNavigationFile(path) &&
+          navigationLinksSuppressedPage(path, content, suppressions.suppressedPageIds))
+      ) {
+        blockedIds.push(path.slice(0, -'.md'.length));
+      }
+    }
+    if (blockedIds.length > 0) {
+      throw suppressedPageConflictError(blockedIds);
+    }
+  }
   const paths = Object.keys(changes);
   assertNoReviewRequired(input.reviewRequiredPageIds?.() ?? [], paths);
   await assertPublishable(viewOf(dataRoot, loaded, context), {
@@ -1900,8 +1931,9 @@ export function createKnowledgeOperationImplementations(dependencies: {
           view.scope,
           allPages.map(({ origins }) => origins)
         );
+        const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
         const visible = allPages.flatMap(({ origins: _, ...page }, index) =>
-          readable[index] ? [page] : []
+          readable[index] && !suppressions.hidesPage(page.id, page.content) ? [page] : []
         );
         const filtered = input.cursor
           ? visible.filter((entry) => entry.id > input.cursor!)
@@ -2041,19 +2073,41 @@ export function createKnowledgeOperationImplementations(dependencies: {
             references: metadata.authority.kind === 'proposal' ? metadata.sourceReferences : [],
           }))
         );
-        const revisions = history.revisions.map(({ metadata, parentRevision, revision }, index) => {
+        const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+        const revisions = [];
+        for (const [index, { metadata, parentRevision, revision }] of history.revisions.entries()) {
           const change = compared[index];
           const identity = { revision, parentRevision };
-          return change?.isVisible
-            ? {
-                ...identity,
-                availability: 'available' as const,
-                summary: metadata.summary,
-                producer: metadata.producer,
-                changedPaths: [...change.changedPaths],
+          let hiddenByMask = false;
+          if (change?.isVisible && suppressions.records.length > 0) {
+            if (change.changedPaths.some((path) => suppressions.suppressedPaths.has(path))) {
+              hiddenByMask = true;
+            } else {
+              const navPaths = change.changedPaths.filter((path) => isNavigationFile(path));
+              if (navPaths.length > 0) {
+                const navAtRev = await loaded.notebook.readContentAsync(revision, navPaths);
+                hiddenByMask = navPaths.some((path) => {
+                  const text = navAtRev[path];
+                  return (
+                    text !== undefined &&
+                    navigationLinksSuppressedPage(path, text, suppressions.suppressedPageIds)
+                  );
+                });
               }
-            : { ...identity, availability: 'unavailable' as const };
-        });
+            }
+          }
+          revisions.push(
+            change?.isVisible && !hiddenByMask
+              ? {
+                  ...identity,
+                  availability: 'available' as const,
+                  summary: metadata.summary,
+                  producer: metadata.producer,
+                  changedPaths: [...change.changedPaths],
+                }
+              : { ...identity, availability: 'unavailable' as const }
+          );
+        }
         return KnowledgeNotebookHistoryResponseSchema.parse({
           notebookRevision: loaded.head.notebookCommit,
           revisions,
@@ -2083,11 +2137,28 @@ export function createKnowledgeOperationImplementations(dependencies: {
           loaded.notebook.readContentAsync(input.baseRevision),
           loaded.notebook.readContentAsync(input.fromRevision),
         ]);
+        const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+        const isSuppressedDiffPath = (path: string): boolean => {
+          if (suppressions.records.length === 0) return false;
+          if (suppressions.suppressedPaths.has(path)) return true;
+          if (!isNavigationFile(path)) return false;
+          const b = before[path];
+          const a = after[path];
+          return (
+            (b !== undefined &&
+              navigationLinksSuppressedPage(path, b, suppressions.suppressedPageIds)) ||
+            (a !== undefined &&
+              navigationLinksSuppressedPage(path, a, suppressions.suppressedPageIds))
+          );
+        };
         const selectedPaths = input.pageIds?.map((id) => `${id}.md`);
+        if (selectedPaths?.some((path) => isSuppressedDiffPath(path))) {
+          throw pageUnavailable();
+        }
         const paths =
           selectedPaths ??
           [...new Set([...Object.keys(before), ...Object.keys(after)])]
-            .filter((path) => before[path] !== after[path])
+            .filter((path) => before[path] !== after[path] && !isSuppressedDiffPath(path))
             .sort();
         if (paths.length > 256) throw new NotebookError('invalid_request');
         if (paths.some((path) => !Object.hasOwn(before, path) && !Object.hasOwn(after, path)))
@@ -2155,6 +2226,31 @@ export function createKnowledgeOperationImplementations(dependencies: {
             await notebook.assertPublishedAncestryAsync(input.fromRevision);
             const fromFiles = await notebook.readContentAsync(input.fromRevision);
             const ownerScope = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+            const currentSuppressions = indexActiveSuppressions(
+              'workspace',
+              (
+                await readHeadOffMain(dataRoot, input.workspaceId, context.caller, {
+                  signal: context.signal,
+                })
+              ).suppressions
+            );
+            const blockedRestoreIds = input.pageIds.filter((id) => {
+              const path = `${id}.md`;
+              const targetText = fromFiles[path];
+              return (
+                currentSuppressions.blocksWrite(path, targetText ?? null) ||
+                (targetText !== undefined &&
+                  isNavigationFile(path) &&
+                  navigationLinksSuppressedPage(
+                    path,
+                    targetText,
+                    currentSuppressions.suppressedPageIds
+                  ))
+              );
+            });
+            if (blockedRestoreIds.length > 0) {
+              throw suppressedPageConflictError(blockedRestoreIds);
+            }
             const selectedChanges = input.pageIds
               .map((id) => `${id}.md`)
               .map((path) => {
@@ -2386,6 +2482,19 @@ export function createKnowledgeOperationImplementations(dependencies: {
               ...extractPageSourceRefs(pagePath, attributedPageBytes),
             ]),
           ];
+          const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+          if (suppressions.records.length > 0) {
+            const blockedIds = findProposalSuppressedPageIds({
+              suppressions,
+              pageScopeId,
+              changedPaths: [pagePath],
+              afterFiles: { [pagePath]: attributedPageBytes },
+              sourceReferences: pageSourceRefs,
+            });
+            if (blockedIds.length > 0) {
+              throw suppressedPageConflictError(blockedIds);
+            }
+          }
           const refCheck = await resolveReferenceChecks({
             ownerScope,
             pageScopeId,
@@ -2525,7 +2634,25 @@ export function createKnowledgeOperationImplementations(dependencies: {
         // Nothing else tells of the Proposal before this check, also not that its base is old.
         const opened = await openProposal(dataRoot, input, context, target);
         if (!opened) throw pageUnavailable();
-        const { inspected, loaded, proposal } = opened;
+        const { inspected, loaded, proposal, suppressions } = opened;
+        const [before, after] = await Promise.all([
+          loaded.notebook.readContentAsync(inspected.version.baseRevision),
+          loaded.notebook.readContentAsync(inspected.version.proposedRevision),
+        ]);
+        if (
+          findProposalSuppressedPageIds({
+            suppressions,
+            pageScopeId: pageScopeOf(
+              { kind: 'workspace', workspaceId: input.workspaceId },
+              loaded.head.knowledgeBaseId
+            ),
+            changedPaths: inspected.changedPaths,
+            afterFiles: after,
+            sourceReferences: inspected.metadata.sourceReferences,
+          }).length > 0
+        ) {
+          throw pageUnavailable();
+        }
         const isAccepted = proposal.status === 'accepted' || proposal.status === 'reversed';
         if (!isAccepted && loaded.head.notebookCommit !== inspected.version.baseRevision) {
           throw new OperationError(
@@ -2534,10 +2661,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
             409
           );
         }
-        const [before, after] = await Promise.all([
-          loaded.notebook.readContentAsync(inspected.version.baseRevision),
-          loaded.notebook.readContentAsync(inspected.version.proposedRevision),
-        ]);
         const tuple = {
           proposalId: proposal.proposalId,
           proposalDigest: digestOfVersion(inspected.version),
@@ -2582,7 +2705,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           // A repeat shows the stored decision, so it asks for the same right as a new one.
           const opened = await openProposal(dataRoot, input, context, writeTarget);
           if (!opened) throw unknownProposal();
-          const { loaded, proposal, view } = opened;
+          const { loaded, proposal, view, suppressions } = opened;
           const matchedVersion =
             proposal.versions.find((entry) => entry.proposedRevision === input.candidateRevision) ??
             proposal.latestVersion;
@@ -2665,6 +2788,28 @@ export function createKnowledgeOperationImplementations(dependencies: {
           }
 
           let targetAbsentAtDecision: boolean | null = null;
+          if (input.decision !== 'rejected' && suppressions.records.length > 0) {
+            const afterFiles =
+              targetInspected.changedPaths.length > 0
+                ? await loaded.notebook.readContentAsync(
+                    targetInspected.version.proposedRevision,
+                    targetInspected.changedPaths.filter((path) => !path.startsWith('@sources/'))
+                  )
+                : {};
+            const blockedIds = findProposalSuppressedPageIds({
+              suppressions,
+              pageScopeId: pageScopeOf(
+                { kind: 'workspace', workspaceId },
+                loaded.head.knowledgeBaseId
+              ),
+              changedPaths: targetInspected.changedPaths,
+              afterFiles,
+              sourceReferences: targetInspected.metadata.sourceReferences,
+            });
+            if (blockedIds.length > 0) {
+              throw suppressedPageConflictError(blockedIds);
+            }
+          }
           if (input.decision === 'accepted') {
             if (loaded.head.notebookCommit !== targetInspected.version.baseRevision) {
               throw new NotebookError('conflict', loaded.head.notebookCommit);
@@ -2756,7 +2901,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           const pagePath = `${input.knowledgePageId}.md`;
           const opened = await openProposal(dataRoot, input, context, writeTarget);
           if (!opened) throw unknownProposal();
-          const { loaded, proposal } = opened;
+          const { loaded, proposal, suppressions } = opened;
           const inspected = await inspectProposalVersionWithDigestInGit(
             loaded.notebook,
             proposal.latestVersion
@@ -2854,6 +2999,9 @@ export function createKnowledgeOperationImplementations(dependencies: {
             inspected.version.baseRevision
           );
           const preProposalBytes = preProposalFiles[pagePath];
+          if (suppressions.blocksWrite(pagePath, preProposalBytes ?? null)) {
+            throw suppressedPageConflictError([input.knowledgePageId]);
+          }
           if (preProposalBytes === undefined && !input.confirmRemoval) {
             throw new OperationError(
               'invalid_request',
@@ -3027,9 +3175,10 @@ async function openProposal(
   readonly inspected: InspectedProposalVersion;
   readonly loaded: LoadedWorkspaceNotebook;
   readonly view: NotebookView;
+  readonly suppressions: ReturnType<typeof indexActiveSuppressions>;
 } | null> {
   const { caller, signal } = context;
-  const { proposal, head } = await getCoreStorageClient(dataRoot).read(
+  const { proposal, head, suppressions } = await getCoreStorageClient(dataRoot).read(
     target,
     workspaceNotebookStorageOperations.ops.read,
     { workspaceId, proposalId, caller },
@@ -3041,7 +3190,15 @@ async function openProposal(
   const inspected = await inspectProposalVersionInGit(loaded.notebook, proposal.latestVersion);
   const view = viewOf(dataRoot, loaded, context);
   const [seen] = await compareForReader(view, [inspected.comparison]);
-  return seen?.isVisible ? { proposal, inspected, loaded, view } : null;
+  return seen?.isVisible
+    ? {
+        proposal,
+        inspected,
+        loaded,
+        view,
+        suppressions: indexActiveSuppressions('workspace', suppressions),
+      }
+    : null;
 }
 
 const unknownProposal = () => new OperationError('not_found', 'Knowledge Proposal not found.', 404);
@@ -3122,12 +3279,63 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
       }
 
       if (healthy.length > 0) {
+        const suppressions = indexActiveSuppressions('workspace', listed.suppressions);
+        const pageScopeId = pageScopeOf(
+          { kind: 'workspace', workspaceId },
+          loaded.head.knowledgeBaseId
+        );
         const compared = await compareForReader(
           view,
           healthy.map(({ inspected }) => inspected.comparison)
         );
         for (const [index, { entry, inspected }] of healthy.entries()) {
           if (!compared[index]?.isVisible) continue;
+          let touchesMasked = false;
+          if (suppressions.records.length > 0) {
+            const candidatePaths = inspected.changedPaths.filter(
+              (path) => !path.startsWith('@sources/')
+            );
+            const presentPaths = candidatePaths.filter(
+              (path) => !suppressions.suppressedPaths.has(path)
+            );
+            const afterFiles =
+              presentPaths.length > 0
+                ? await loaded.notebook.readContentAsync(
+                    entry.latestVersion.proposedRevision,
+                    presentPaths
+                  )
+                : {};
+            touchesMasked =
+              findProposalSuppressedPageIds({
+                suppressions,
+                pageScopeId,
+                changedPaths: inspected.changedPaths,
+                afterFiles,
+                sourceReferences: inspected.metadata.sourceReferences,
+              }).length > 0;
+          }
+          if (touchesMasked) {
+            rows.push({
+              id: `knowledge-proposal:${entry.proposalId}`,
+              kind: 'knowledge_review',
+              workspaceId,
+              title: 'Knowledge review: unavailable page',
+              summary: 'This Knowledge Proposal references a masked page and can only be rejected.',
+              severity: 'needs_input',
+              createdAt: entry.latestVersion.createdAt,
+              source: {
+                type: 'knowledge',
+                knowledgeProposalId: entry.proposalId,
+                proposalDigest: digestOfVersion(entry.latestVersion),
+                baseRevision: entry.latestVersion.baseRevision,
+                candidateRevision: entry.latestVersion.proposedRevision,
+                workspaceId,
+                status: entry.status === 'deferred' ? 'deferred' : 'pending',
+              },
+              actions: [{ kind: 'reject_knowledge', label: 'Reject' }],
+            });
+            continue;
+          }
           const targetLabel =
             'knowledgePageId' in inspected.target
               ? inspected.target.knowledgePageId
@@ -3206,4 +3414,306 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
       mapKnowledgeError(error);
     }
   };
+}
+
+/**
+ * Masks one Workspace Knowledge page (live or history-only) after `cascade_confirmation_required`
+ * confirmation, removing the page and stripping links from `index.md` and `log.md` in one commit.
+ */
+export async function maskWorkspaceNotebookPageAsync(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly requestId: string;
+    readonly pageId: string;
+    readonly baseRevision: string;
+    readonly reason: string;
+    readonly confirmationDigest?: string | undefined;
+  },
+  context: AdmittedOperationContext
+): Promise<{
+  readonly workspaceId: string;
+  readonly notebookRevision: string;
+  readonly suppression: NotebookSuppressionRecord;
+}> {
+  try {
+    if (context.actorRef.kind !== 'user') {
+      throw new OperationError(
+        'human_review_required',
+        'A signed-in person must mask a Knowledge page.',
+        403
+      );
+    }
+    const actor = context.actorRef;
+    const reason = assertValidMaskReason(input.reason);
+    const pagePath = `${input.pageId}.md`;
+    if (isNavigationFile(pagePath)) {
+      throw new OperationError('invalid_request', 'Navigation pages cannot be masked.', 400);
+    }
+    validateNotebookFiles({ [pagePath]: '' }, true);
+
+    const semanticInput = {
+      workspaceId: input.workspaceId,
+      pageId: input.pageId,
+      baseRevision: input.baseRevision,
+      reason,
+      confirmationDigest: input.confirmationDigest ?? null,
+    };
+
+    return await withWorkspaceKnowledgeWrite(dataRoot, input.workspaceId, async () => {
+      const target = await workspaceTarget(dataRoot, input.workspaceId, {
+        access: 'write',
+        signal: context.signal,
+      });
+      const readRes = await readHeadOffMain(dataRoot, input.workspaceId, context.caller, {
+        target,
+        signal: context.signal,
+      });
+      if (!readRes.head) {
+        throw new OperationError('not_found', 'Knowledge Notebook is not initialized.', 404);
+      }
+      const workspaceRoot = workspaceRootPath(dataRoot, input.workspaceId);
+      const loaded = await loadNotebookForHead(
+        input.workspaceId,
+        workspaceRoot,
+        readRes.head,
+        context.signal
+      );
+
+      // Replay check before live state checks so repeats return the stored result cleanly.
+      const replay = await getCoreStorageClient(dataRoot).findReplay(
+        target,
+        workspaceNotebookStorageOperations.ops.suppressPages,
+        {
+          workspaceId: input.workspaceId,
+          caller: context.caller,
+          requestId: input.requestId,
+          actor,
+          pages: [
+            {
+              pageId: input.pageId,
+              lastRevision: input.baseRevision,
+              pageDigest: pageDigest(''),
+              sourceReferences: [],
+            },
+          ],
+          reason,
+          semanticInput,
+        },
+        { signal: context.signal }
+      );
+      if (replay) {
+        const entry = replay.value.suppressions.find((row) => row.pageId === input.pageId);
+        if (!entry) throw new NotebookError('recovery_required');
+        return {
+          workspaceId: input.workspaceId,
+          notebookRevision: replay.value.notebookRevision,
+          suppression: entry,
+        };
+      }
+
+      const activeSuppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+      if (activeSuppressions.suppressedPageIds.has(input.pageId)) {
+        throw new OperationError('conflict', 'Knowledge page is already masked.', 409);
+      }
+      await loaded.notebook.assertPublishedAncestryAsync(input.baseRevision);
+      const [seenAtBase, headFiles] = await Promise.all([
+        loaded.notebook.readContentAsync(input.baseRevision),
+        loaded.notebook.readContentAsync(loaded.head.notebookCommit),
+      ]);
+      const baseBytes = seenAtBase[pagePath];
+      const headBytes = headFiles[pagePath];
+      if (baseBytes !== headBytes) {
+        throw new NotebookError('conflict', loaded.head.notebookCommit);
+      }
+
+      let lastRevision: string;
+      let targetContent: string;
+      let removeFromHead: boolean;
+      if (headBytes !== undefined) {
+        lastRevision = loaded.head.notebookCommit;
+        targetContent = headBytes;
+        removeFromHead = true;
+      } else {
+        const latest = await loaded.notebook.findLatestPageRevisionInHistoryAsync(
+          loaded.head.notebookCommit,
+          pagePath
+        );
+        if (!latest) {
+          throw new OperationError('not_found', 'Knowledge page not found.', 404);
+        }
+        lastRevision = latest.revision;
+        targetContent = latest.content;
+        removeFromHead = false;
+      }
+
+      const targetDigest = pageDigest(targetContent);
+      const impact = computeSuppressionImpact({
+        action: 'knowledge.notebook.mask',
+        pageId: input.pageId,
+        lastRevision,
+        pageDigest: targetDigest,
+        files: headFiles,
+        pageScopeId: pageScopeOf(
+          { kind: 'workspace', workspaceId: input.workspaceId },
+          loaded.head.knowledgeBaseId
+        ),
+      });
+      if (input.confirmationDigest !== impact.confirmationDigest) {
+        throw suppressionConfirmationRequiredError(impact);
+      }
+
+      const sourceReferences = extractPageSourceRefs(pagePath, targetContent);
+      const changes: Record<string, string | null> = { ...impact.navigationChanges };
+      if (removeFromHead) changes[pagePath] = null;
+      let nextCommit = loaded.head.notebookCommit;
+      if (Object.keys(changes).length > 0) {
+        const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
+        nextCommit = await loaded.notebook.prepareAsync({
+          baseRevision: loaded.head.notebookCommit,
+          changes,
+          metadata: {
+            summary: 'Mask Workspace Knowledge page',
+            changeRequest: { requestId: input.requestId, inputDigest },
+            producer: actor,
+            authority: {
+              kind: 'direct',
+              instructionReference: `knowledge.notebook.mask:${input.requestId}`,
+            },
+            sourceReferences: [],
+            externallyInfluenced: false,
+          },
+        });
+        await loaded.notebook.verifyCandidateForPublishAsync({
+          baseRevision: loaded.head.notebookCommit,
+          candidateRevision: nextCommit,
+        });
+        await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), context.signal);
+      }
+
+      const committed = await getCoreStorageClient(dataRoot).write(
+        target,
+        workspaceNotebookStorageOperations.ops.suppressPages,
+        {
+          workspaceId: input.workspaceId,
+          caller: context.caller,
+          requestId: input.requestId,
+          actor,
+          expectedHead: loaded.head,
+          nextHead: { knowledgeBaseId: loaded.head.knowledgeBaseId, notebookCommit: nextCommit },
+          responseId: nextCommit,
+          pages: [
+            {
+              pageId: input.pageId,
+              lastRevision,
+              pageDigest: targetDigest,
+              sourceReferences,
+            },
+          ],
+          reason,
+          semanticInput,
+        },
+        { signal: context.signal }
+      );
+      if (!committed.replayed && nextCommit !== loaded.head.notebookCommit) {
+        await loaded.notebook.syncPublishedRefAsync(nextCommit).catch(() => undefined);
+      }
+      const entry = committed.value.suppressions.find((row) => row.pageId === input.pageId);
+      if (!entry) throw new NotebookError('recovery_required');
+      return {
+        workspaceId: input.workspaceId,
+        notebookRevision: committed.value.notebookRevision,
+        suppression: entry,
+      };
+    });
+  } catch (error) {
+    mapKnowledgeError(error);
+  }
+}
+
+/** Lifts one or more active Workspace Knowledge masks atomically without restoring page files. */
+export async function unmaskWorkspaceNotebookPagesAsync(
+  dataRoot: string,
+  input: {
+    readonly workspaceId: string;
+    readonly requestId: string;
+    readonly pageIds: readonly string[];
+  },
+  context: AdmittedOperationContext
+): Promise<{
+  readonly workspaceId: string;
+  readonly lifted: readonly NotebookSuppressionRecord[];
+}> {
+  try {
+    if (context.actorRef.kind !== 'user') {
+      throw new OperationError(
+        'human_review_required',
+        'A signed-in person must unmask Knowledge pages.',
+        403
+      );
+    }
+    const actor = context.actorRef;
+    const semanticInput = {
+      workspaceId: input.workspaceId,
+      pageIds: [...input.pageIds].sort(compareCodeUnits),
+    };
+    return await withWorkspaceKnowledgeWrite(dataRoot, input.workspaceId, async () => {
+      const target = await workspaceTarget(dataRoot, input.workspaceId, {
+        access: 'write',
+        signal: context.signal,
+      });
+      const committed = await getCoreStorageClient(dataRoot).write(
+        target,
+        workspaceNotebookStorageOperations.ops.liftSuppressions,
+        {
+          workspaceId: input.workspaceId,
+          caller: context.caller,
+          requestId: input.requestId,
+          actor,
+          pageIds: [...input.pageIds],
+          semanticInput,
+        },
+        { signal: context.signal }
+      );
+      return {
+        workspaceId: input.workspaceId,
+        lifted: committed.value.lifted,
+      };
+    });
+  } catch (error) {
+    mapKnowledgeError(error);
+  }
+}
+
+/** Lists active (or all) masks for a Workspace notebook without exposing page text. */
+export async function listWorkspaceNotebookMasksAsync(
+  dataRoot: string,
+  input: { readonly workspaceId: string; readonly includeLifted?: boolean | undefined },
+  context: AdmittedOperationContext
+): Promise<{
+  readonly workspaceId: string;
+  readonly masks: readonly NotebookSuppressionRecord[];
+}> {
+  try {
+    const target = await workspaceTarget(dataRoot, input.workspaceId, {
+      access: 'read',
+      signal: context.signal,
+    });
+    const res = await getCoreStorageClient(dataRoot).read(
+      target,
+      workspaceNotebookStorageOperations.ops.read,
+      {
+        workspaceId: input.workspaceId,
+        caller: context.caller,
+        includeAllSuppressions: input.includeLifted === true,
+      },
+      { signal: context.signal }
+    );
+    return {
+      workspaceId: input.workspaceId,
+      masks: res.suppressions,
+    };
+  } catch (error) {
+    mapKnowledgeError(error);
+  }
 }
