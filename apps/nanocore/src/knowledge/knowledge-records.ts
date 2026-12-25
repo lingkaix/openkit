@@ -214,19 +214,6 @@ export function notebookAuditEventId(input: {
   return deriveEntityId('aud', input);
 }
 
-/**
- * Interim deterministic digest of one Proposal version for current API wire responses until
- * Node 3C removes `proposalDigest` from `packages/app-api-schemas`. Never stored in SQL or files.
- */
-export function proposalVersionDigest(input: {
-  readonly proposalId: string;
-  readonly versionNumber: number;
-  readonly baseRevision: string;
-  readonly proposedRevision: string;
-}): string {
-  return `sha256:${sha256CanonicalJson(input)}`;
-}
-
 /** Derives a deterministic Knowledge Source entity ID for idempotent source registration. */
 export function deriveKnowledgeSourceId(scopeKey: string, requestId: string): string {
   return KnowledgeSourceIdSchema.parse(

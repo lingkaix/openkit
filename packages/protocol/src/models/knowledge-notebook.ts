@@ -42,22 +42,16 @@ export const KnowledgeMaintenanceOutcomeSchema = z
     notebookRevision: KnowledgeNotebookRevisionSchema,
     candidateRevision: KnowledgeNotebookRevisionSchema.optional(),
     proposalId: z.string().min(1).optional(),
+    versionNumber: z.number().int().min(1).optional(),
     summary: z.string().min(1),
   })
   .strict();
 
 /** Retained maintenance outcome stored on historical Status Items, keeping 40-hex revisions readable. */
-export const RetainedKnowledgeMaintenanceOutcomeSchema = z
-  .object({
-    threadId: ThreadIdSchema,
-    turnId: TurnIdSchema,
-    outcome: z.enum(['published', 'review-required', 'no-change', 'skipped', 'failed']),
-    notebookRevision: RetainedKnowledgeNotebookRevisionSchema,
-    candidateRevision: RetainedKnowledgeNotebookRevisionSchema.optional(),
-    proposalId: z.string().min(1).optional(),
-    summary: z.string().min(1),
-  })
-  .strict();
+export const RetainedKnowledgeMaintenanceOutcomeSchema = KnowledgeMaintenanceOutcomeSchema.extend({
+  notebookRevision: RetainedKnowledgeNotebookRevisionSchema,
+  candidateRevision: RetainedKnowledgeNotebookRevisionSchema.optional(),
+});
 
 /** Exact SHA-256 content identity, distinct from a Git notebook revision. */
 export const KnowledgeContentDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);

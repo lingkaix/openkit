@@ -196,7 +196,7 @@ export const KnowledgeHumanAttentionSourceSchema = z
   .object({
     type: z.literal('knowledge'),
     knowledgeProposalId: z.string().min(1),
-    proposalDigest: KnowledgeProposalContentDigestSchema.optional(),
+    versionNumber: z.number().int().min(1).optional(),
     baseRevision: KnowledgeNotebookRevisionSchema.optional(),
     candidateRevision: KnowledgeNotebookRevisionSchema.optional(),
     workspaceId: WorkspaceIdSchema,
@@ -205,7 +205,7 @@ export const KnowledgeHumanAttentionSourceSchema = z
   .strict()
   .superRefine((value, ctx) => {
     if (value.status !== 'recovery_required') {
-      for (const field of ['proposalDigest', 'baseRevision', 'candidateRevision'] as const) {
+      for (const field of ['versionNumber', 'baseRevision', 'candidateRevision'] as const) {
         if (value[field] === undefined) {
           ctx.addIssue({
             code: 'custom',
@@ -385,8 +385,6 @@ export const SubmitKnowledgeProposalDecisionRequestSchema = z
   .object({
     requestId: RequestIdSchema,
     decision: KnowledgeProposalDecisionSchema,
-    proposalDigest: KnowledgeProposalContentDigestSchema,
-    baseRevision: KnowledgeNotebookRevisionSchema,
     candidateRevision: KnowledgeNotebookRevisionSchema,
   })
   .strict();
@@ -395,10 +393,11 @@ export const SubmitKnowledgeProposalDecisionRequestSchema = z
 export const KnowledgeProposalApplicationSchema = z
   .object({
     knowledgePageId: KnowledgeProposalPageIdSchema.optional(),
-    changedPageIds: z.array(z.string().min(1)).max(256).optional(),
+    changedPageIds: z.array(z.string().min(1)).min(1).max(256).optional(),
     contentDigest: KnowledgeProposalContentDigestSchema,
     present: z.boolean(),
     notebookRevision: KnowledgeNotebookRevisionSchema,
+    decidedRevision: KnowledgeNotebookRevisionSchema.optional(),
   })
   .strict()
   .refine(

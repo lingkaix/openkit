@@ -32,7 +32,6 @@ import {
   type NotebookProposalVersionRecord,
   type NotebookSuppressionRecord,
   notebookAuditEventId,
-  proposalVersionDigest,
   SERVER_SCOPE,
 } from './knowledge-records.js';
 import {
@@ -48,6 +47,7 @@ import { type NotebookPages, openNotebook, readStoredNotebook } from './notebook
 import {
   assertValidMaskReason,
   computeSuppressionImpact,
+  decidingHumanActor,
   findProposalSuppressedPageIds,
   indexActiveSuppressions,
   isNavigationFile,
@@ -90,6 +90,7 @@ export type ServerKnowledgeScope = Pick<HistoryScope, 'dataRoot' | 'caller' | 's
 export interface ServerKnowledgeReviewRecord {
   readonly reviewId: string;
   readonly proposalId: string;
+  readonly versionNumber: number;
   readonly ownerScope: typeof SERVER_SCOPE;
   readonly requestId: string;
   readonly decision: 'accepted' | 'rejected' | 'deferred';
@@ -97,7 +98,6 @@ export interface ServerKnowledgeReviewRecord {
     readonly kind: 'user';
     readonly id: string;
   };
-  readonly proposalDigest: string;
   readonly baseRevision: string;
   readonly candidateRevision: string;
   readonly changedPageIds: string[];
@@ -756,6 +756,15 @@ export async function proposeMaintainedServerNotebook(
       },
       currentSuppressions
     );
+    if (
+      (await loaded.notebook.changedPagePathsAsync(baseRevision, candidateRevision)).length === 0
+    ) {
+      throw new OperationError(
+        'invalid_request',
+        'A Knowledge Proposal must change at least one page.',
+        400
+      );
+    }
     await fileWorkerSyncTree(repositoryOf(dataRoot), context.signal);
     const committed = await client.write(
       target,
@@ -838,6 +847,9 @@ async function readProposedVersionPages(
     throw new NotebookError('recovery_required');
   }
   const paths = await notebook.changedPagePathsAsync(baseRevision, proposedRevision);
+  if (paths.length === 0) {
+    throw new NotebookError('recovery_required');
+  }
   const textsAt = async (revision: string) => {
     const { entries } = await notebook.inspectRevisionAsync(revision);
     const there = paths.filter((path) => Object.hasOwn(entries, path));
@@ -861,15 +873,6 @@ async function loadProposal(scope: ServerKnowledgeScope, proposalId: string) {
   const loaded = await loadReadOnly(scope);
   if (!loaded) throw new NotebookError('recovery_required');
   return { proposal: row.proposal, loaded };
-}
-
-function digestOfVersion(version: NotebookProposalVersionRecord): string {
-  return proposalVersionDigest({
-    proposalId: version.proposalId,
-    versionNumber: version.versionNumber,
-    baseRevision: version.baseRevision,
-    proposedRevision: version.proposedRevision,
-  });
 }
 
 function projectServerReview(
@@ -902,6 +905,7 @@ function projectServerReview(
   return {
     reviewId: decision.decisionId,
     proposalId: proposal.proposalId,
+    versionNumber: version.versionNumber,
     ownerScope: SERVER_SCOPE,
     requestId: decision.requestId,
     decision: decision.decision,
@@ -909,7 +913,6 @@ function projectServerReview(
       kind: 'user',
       id: decision.actorId,
     },
-    proposalDigest: digestOfVersion(version),
     baseRevision: version.baseRevision,
     candidateRevision: version.proposedRevision,
     changedPageIds,
@@ -949,17 +952,35 @@ export async function readServerProposal(
   ) {
     throw new OperationError('not_found', 'Knowledge Proposal was not found.', 404);
   }
+  const previousVersionRow =
+    version.versionNumber > 1
+      ? proposal.versions.find((entry) => entry.versionNumber === version.versionNumber - 1)
+      : undefined;
+  const previousBaseFiles = previousVersionRow
+    ? await loaded.notebook.readContentAsync(previousVersionRow.baseRevision)
+    : undefined;
   return projectKnowledgeProposalPreview(
     {
       proposalId: version.proposalId,
-      proposalDigest: digestOfVersion(version),
+      versionNumber: version.versionNumber,
+      kind: proposal.kind,
       baseRevision: version.baseRevision,
       candidateRevision: version.proposedRevision,
+      ...(previousVersionRow
+        ? {
+            previousVersion: {
+              versionNumber: previousVersionRow.versionNumber,
+              baseRevision: previousVersionRow.baseRevision,
+              candidateRevision: previousVersionRow.proposedRevision,
+            },
+          }
+        : {}),
       paths: [...paths],
     },
     before,
     after,
-    asked
+    asked,
+    previousBaseFiles
   );
 }
 
@@ -969,8 +990,6 @@ export async function decideServerProposal(
   decision: {
     readonly proposalId: string;
     readonly requestId: string;
-    readonly proposalDigest: string;
-    readonly baseRevision: string;
     readonly candidateRevision: string;
     readonly decision: 'accepted' | 'rejected' | 'deferred';
   },
@@ -979,10 +998,7 @@ export async function decideServerProposal(
   readonly review: ServerKnowledgeReviewRecord;
   readonly notebookRevision: string | null;
 }> {
-  if (context.actorRef.kind !== 'user') {
-    throw new OperationError('human_review_required', 'A person must decide this Proposal.', 403);
-  }
-  const actor = context.actorRef;
+  const actor = decidingHumanActor(context);
   const { signal } = context;
   const scope = scopeOf(dataRoot, context);
   return withNotebookGate(dataRoot, SERVER_SCOPE, async () => {
@@ -991,13 +1007,11 @@ export async function decideServerProposal(
     const matchedVersion = existingRow.proposal?.versions.find(
       (entry) => entry.proposedRevision === decision.candidateRevision
     );
-    const versionNumber =
-      matchedVersion?.versionNumber ?? existingRow.proposal?.latestVersion.versionNumber ?? 1;
+    const inspectedVersion = matchedVersion ?? existingRow.proposal?.latestVersion;
+    const versionNumber = inspectedVersion?.versionNumber ?? 1;
     const semanticInput = {
       proposalId: decision.proposalId,
       versionNumber,
-      proposalDigest: decision.proposalDigest,
-      baseRevision: decision.baseRevision,
       candidateRevision: decision.candidateRevision,
       decision: decision.decision,
     };
@@ -1007,7 +1021,7 @@ export async function decideServerProposal(
       actor,
       proposalId: decision.proposalId,
       versionNumber,
-      baseRevision: decision.baseRevision,
+      baseRevision: inspectedVersion?.baseRevision ?? decision.candidateRevision,
       proposedRevision: decision.candidateRevision,
       decision: decision.decision,
       semanticInput,
@@ -1039,13 +1053,10 @@ export async function decideServerProposal(
     }
 
     const { loaded, proposal } = await loadProposal(scope, decision.proposalId);
-    const targetVersion = proposal.versions.find((entry) => entry.versionNumber === versionNumber);
-    if (
-      !targetVersion ||
-      digestOfVersion(targetVersion) !== decision.proposalDigest ||
-      targetVersion.baseRevision !== decision.baseRevision ||
-      targetVersion.proposedRevision !== decision.candidateRevision
-    ) {
+    const targetVersion = proposal.versions.find(
+      (entry) => entry.proposedRevision === decision.candidateRevision
+    );
+    if (!targetVersion || targetVersion.versionNumber !== proposal.latestVersion.versionNumber) {
       throw new NotebookError('conflict');
     }
 
@@ -1121,14 +1132,7 @@ export async function maskServerNotebookPageAsync(
   readonly notebookRevision: string;
   readonly suppression: NotebookSuppressionRecord;
 }> {
-  if (context.actorRef.kind !== 'user') {
-    throw new OperationError(
-      'human_review_required',
-      'A signed-in administrator must mask a Server Knowledge page.',
-      403
-    );
-  }
-  const actor = context.actorRef;
+  const actor = decidingHumanActor(context);
   const reason = assertValidMaskReason(input.reason);
   const pagePath = `${input.pageId}.md`;
   if (isNavigationFile(pagePath)) {
@@ -1311,14 +1315,7 @@ export async function unmaskServerNotebookPagesAsync(
 ): Promise<{
   readonly lifted: readonly NotebookSuppressionRecord[];
 }> {
-  if (context.actorRef.kind !== 'user') {
-    throw new OperationError(
-      'human_review_required',
-      'A signed-in administrator must unmask Server Knowledge pages.',
-      403
-    );
-  }
-  const actor = context.actorRef;
+  const actor = decidingHumanActor(context);
   const scope = scopeOf(dataRoot, context);
   const semanticInput = {
     pageIds: [...input.pageIds].sort(compareCodeUnits),
@@ -1396,13 +1393,6 @@ export async function restoreServerNotebookPagesAsync(
     readonly ownerScope: typeof SERVER_SCOPE;
   };
 }> {
-  if (context.actorRef.kind !== 'user') {
-    throw new OperationError(
-      'human_review_required',
-      'A signed-in administrator must restore Server Knowledge pages.',
-      403
-    );
-  }
   const actor = context.actorRef;
   const scope = scopeOf(dataRoot, context);
   const commandName = 'knowledge.notebook.restore' as const;

@@ -216,8 +216,6 @@ it('Case 28: stored conversations, Audit admissions, and retrieval traces with 4
       {
         workspaceId,
         proposalId: maintained.proposalId,
-        proposalDigest: proposal.proposalDigest,
-        baseRevision: proposal.baseRevision,
         candidateRevision: proposal.candidateRevision,
         decision: 'accepted',
       },

@@ -1,6 +1,6 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
-import { MEMORY_OPERATION_DEFINITIONS, PrepareMemoryForgetRequestSchema } from './memory.js';
+import { ForgetMemoryPageRequestSchema, MEMORY_OPERATION_DEFINITIONS } from './memory.js';
 
 describe('explicit self Memory contracts', () => {
   it('keeps KM ask and tell bound to self, with no model-selected scope or publication authority', () => {
@@ -53,7 +53,15 @@ describe('explicit self Memory contracts', () => {
       MEMORY_OPERATION_DEFINITIONS['memory.list'].inputSchema.safeParse({ userId: 'another' })
         .success
     ).toBe(false);
-    expect(PrepareMemoryForgetRequestSchema.safeParse({ confirmed: true }).success).toBe(false);
+    expect(ForgetMemoryPageRequestSchema.safeParse({ confirmed: true }).success).toBe(false);
+    expect(
+      ForgetMemoryPageRequestSchema.safeParse({
+        requestId: '00000000-0000-4000-8000-000000000001',
+        pageId: 'tea',
+        baseRevision: 'a'.repeat(64),
+        confirmed: true,
+      }).success
+    ).toBe(false);
     for (const operation of Object.values(MEMORY_OPERATION_DEFINITIONS)) {
       expect(operation.scope).toEqual({ kind: 'user' });
       expect(operation.credentials).not.toContain('worker-package');

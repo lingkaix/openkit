@@ -53,13 +53,13 @@ const rev2 = '2'.repeat(64);
 
 const baseReview = {
   proposalId,
+  versionNumber: 1,
   baseRevision: rev1,
   candidateRevision: rev2,
   reviewId: 'kr_00000000-0000-7000-8000-000000000001',
   requestId,
   decision: 'accepted' as const,
   actor: { kind: 'user' as const, id: userId },
-  proposalDigest: digest,
   changedPageIds: ['architecture/overview'],
   contentDigest: digest,
   targetAbsentAtDecision: null,
@@ -137,6 +137,7 @@ describe('server thread and server knowledge schemas', () => {
   it('requires ServerKnowledgeProposalSchema to carry a server ownerScope and exactly one complete candidate shape', () => {
     const validMultiPage = {
       id: proposalId,
+      versionNumber: 1,
       operation: 'notebook-change' as const,
       ownerScope: { kind: 'server' as const },
       baseRevision: rev1,
@@ -214,8 +215,6 @@ describe('server thread and server knowledge schemas', () => {
       SERVER_THREAD_OPERATION_DEFINITIONS['knowledge.server.proposal.decide'].inputSchema.parse({
         proposalId,
         requestId,
-        proposalDigest: digest,
-        baseRevision: rev1,
         candidateRevision: rev2,
         decision: 'rejected',
       }).decision
@@ -225,9 +224,7 @@ describe('server thread and server knowledge schemas', () => {
       DecideServerKnowledgeProposalRequestSchema.safeParse({
         proposalId,
         requestId,
-        proposalDigest: 'sha256:not-hex',
-        baseRevision: rev1,
-        candidateRevision: rev2,
+        candidateRevision: 'not-hex',
         decision: 'rejected',
       }).success
     ).toBe(false);

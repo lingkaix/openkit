@@ -709,6 +709,7 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
     expect(
       KnowledgeManagerDraftedProposalSchema.parse({
         id: 'prop-1',
+        versionNumber: 1,
         workspaceId: wsId,
         operation: 'notebook-change',
         ownerScope: { kind: 'workspace', workspaceId: wsId },
@@ -726,6 +727,7 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
     expect(
       KnowledgeProposalReviewSchema.parse({
         proposalId: 'prop-1',
+        versionNumber: 1,
         workspaceId: wsId,
         ownerScope: { kind: 'workspace', workspaceId: wsId },
         baseRevision: rev1,
@@ -734,7 +736,6 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
         requestId: reqId,
         decision: 'accepted',
         actor: { kind: 'user', id: usrId },
-        proposalDigest: digest,
         changedPageIds: ['notes'],
         contentDigest: digest,
         targetAbsentAtDecision: null,

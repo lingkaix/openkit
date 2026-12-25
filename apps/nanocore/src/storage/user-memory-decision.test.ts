@@ -7,7 +7,7 @@ import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import { knowledgeProposalId, proposalVersionDigest } from '../knowledge/knowledge-records.js';
+import { knowledgeProposalId } from '../knowledge/knowledge-records.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
   createUserMemoryOperationImplementations,
@@ -146,8 +146,6 @@ function decisionOf(draft: Draft, decision: 'accepted' | 'rejected' | 'deferred'
     proposalId: draft.proposalId,
     requestId: randomUUID(),
     decision,
-    proposalDigest: draft.proposalDigest,
-    baseRevision: draft.baseRevision,
     candidateRevision: draft.candidateRevision,
   };
 }
@@ -579,13 +577,6 @@ describe('A damaged record of an accepted Memory Proposal', () => {
           proposalId,
           requestId: randomUUID(),
           decision: 'accepted',
-          proposalDigest: proposalVersionDigest({
-            proposalId,
-            versionNumber: 1,
-            baseRevision: base.notebookRevision,
-            proposedRevision,
-          }),
-          baseRevision: base.notebookRevision,
           candidateRevision: proposedRevision,
         },
         context

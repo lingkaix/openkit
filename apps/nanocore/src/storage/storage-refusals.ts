@@ -9,7 +9,7 @@ export const APPROVED_STORAGE_REFUSALS = {
   invalid_request: { status: 400, message: 'Invalid request.' },
   cascade_confirmation_required: {
     status: 409,
-    message: 'Confirmation is required before stopping running work.',
+    message: 'This also affects other work or pages. Look at what is affected and confirm.',
   },
   goal_closed: { status: 409, message: 'The Goal is stopping or has ended.' },
   goal_not_active: {

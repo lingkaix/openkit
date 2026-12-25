@@ -243,30 +243,18 @@ describe('A-POL-59, A-POL-123: an answer stays, and the model is told what chang
       await remember(pageId, LANTERN);
       await answerFrom(FOUND, 'memory_ask');
       const change = async () => {
-        const { notebookRevision, pages } = await memory();
-        const { digest } = pages.find(({ id }: Any) => id === pageId);
-        const requestId = randomUUID();
-        const target = { pageId, notebookRevision, digest };
-        const asked = ok(await call('memory.forget.prepare', target, requestId));
-        const { pendingRequestId } = asked;
-        ok(
-          await call('approval.respond', {
-            threadId: asked.threadId,
-            turnId: asked.turnId,
-            approvalRequestId: pendingRequestId,
-            decision: 'granted',
-          })
-        );
-        ok(await call('memory.forget', { threadId: asked.threadId, pendingRequestId }, requestId));
+        const { notebookRevision: baseRevision } = await memory();
+        const preview = await core.call('memory.forget', { pageId, baseRevision }, session);
+        expect(preview.status).toBe(409);
+        expect(preview.body.code).toBe('cascade_confirmation_required');
+        const confirmationDigest = preview.body.details.confirmationDigest as string;
+        ok(await core.call('memory.forget', { pageId, baseRevision, confirmationDigest }, session));
       };
-      // The overview of a Memory is written anew without the page.
+      // The overview stays readable and drops only links to the forgotten page; the forgotten page itself is withdrawn.
       const gone = { notebook: 'user', state: 'withdrawn' };
       return {
         change,
-        pages: [
-          { ...gone, pageId: 'index' },
-          { ...gone, pageId },
-        ],
+        pages: [{ ...gone, pageId }],
       };
     },
     'the page has another text': async () => {

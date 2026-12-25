@@ -13,6 +13,7 @@ export const PRODUCT_OPERATION_ACCESS_RIGHTS = {
   'audit.read': 'ar:audit-read',
   'deployment.recover': 'ar:deployment-recover',
   'invitation.respond': 'ar:invitation-respond',
+  'knowledge.mask': 'ar:knowledge-mask',
   'knowledge.propose': 'ar:knowledge-propose',
   'knowledge.read': 'ar:knowledge-read',
   'knowledge.write': 'ar:knowledge-write',

@@ -575,7 +575,7 @@ const KNOWLEDGE_PROPOSAL_ROW = {
   source: {
     type: 'knowledge',
     knowledgeProposalId: 'kp_exact',
-    proposalDigest: `sha256:${'a'.repeat(64)}`,
+    versionNumber: 1,
     baseRevision: 'saved-base-commit',
     candidateRevision: 'saved-candidate-commit',
     workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
@@ -719,7 +719,8 @@ function makeClient(
               : KNOWLEDGE_PROPOSAL_ROW.source;
           return {
             proposalId,
-            proposalDigest: source.proposalDigest,
+            versionNumber: source.versionNumber,
+            kind: 'edit' as const,
             baseRevision: source.baseRevision,
             candidateRevision: source.candidateRevision,
             paths: ['writing/weekly-updates.md'],
@@ -6109,8 +6110,6 @@ describe('Knowledge (board 14)', () => {
         expect(submitKnowledgeProposalDecision).toHaveBeenCalledWith({
           workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
           proposalId: 'kp_exact',
-          proposalDigest: KNOWLEDGE_PROPOSAL_ROW.source.proposalDigest,
-          baseRevision: KNOWLEDGE_PROPOSAL_ROW.source.baseRevision,
           candidateRevision: KNOWLEDGE_PROPOSAL_ROW.source.candidateRevision,
           ...{
             decision,

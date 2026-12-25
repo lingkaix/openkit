@@ -12,11 +12,14 @@ import {
   KnowledgeNotebookHistoryResponseSchema,
   ListKnowledgeNotebookResponseSchema,
   ListKnowledgeSourcesResponseSchema,
+  ListWorkspaceNotebookMasksResponseSchema,
+  MaskWorkspaceNotebookPageResponseSchema,
   ReadKnowledgeSourceResponseSchema,
   RegisterKnowledgeSourceResponseSchema,
   RestoreKnowledgeNotebookResponseSchema,
   ReverseKnowledgeProposalResponseSchema,
   SubmitKnowledgeProposalDecisionResponseSchema,
+  UnmaskWorkspaceNotebookPagesResponseSchema,
   UpdateKnowledgeNotebookResponseSchema,
 } from '@openkit/app-api-schemas';
 import {
@@ -75,7 +78,6 @@ import {
   type NotebookProposalVersionRecord,
   type NotebookSuppressionRecord,
   notebookAuditEventId,
-  proposalVersionDigest,
 } from './knowledge-records.js';
 import {
   DEFAULT_NOTEBOOK_INDEX,
@@ -106,10 +108,12 @@ import { withNotebookGate } from './notebook-gate.js';
 import {
   assertValidMaskReason,
   computeSuppressionImpact,
+  decidingHumanActor,
   findProposalSuppressedPageIds,
   indexActiveSuppressions,
   isNavigationFile,
   navigationLinksSuppressedPage,
+  projectNotebookMaskRecord,
   suppressedPageConflictError,
   suppressionConfirmationRequiredError,
 } from './notebook-suppressions.js';
@@ -142,6 +146,9 @@ type CoreKnowledgeHandlers = Pick<
     | 'knowledge.notebook.history'
     | 'knowledge.notebook.diff'
     | 'knowledge.notebook.restore'
+    | 'knowledge.notebook.mask'
+    | 'knowledge.notebook.unmask'
+    | 'knowledge.notebook.masks'
   >;
 
 /** Proof token showing the caller is already in the Workspace and has the Knowledge write gate. */
@@ -1243,6 +1250,15 @@ export async function proposeMaintainedNotebook(
         ),
       },
     });
+    if (
+      (await loaded.notebook.changedPagePathsAsync(baseRevision, candidateRevision)).length === 0
+    ) {
+      throw new OperationError(
+        'invalid_request',
+        'A Knowledge Proposal must change at least one page.',
+        400
+      );
+    }
     const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
     await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), signal);
     const committed = await getCoreStorageClient(dataRoot).write(
@@ -1281,19 +1297,11 @@ export async function proposeMaintainedNotebook(
   });
 }
 
-function digestOfVersion(version: NotebookProposalVersionRecord): string {
-  return proposalVersionDigest({
-    proposalId: version.proposalId,
-    versionNumber: version.versionNumber,
-    baseRevision: version.baseRevision,
-    proposedRevision: version.proposedRevision,
-  });
-}
-
 interface InspectedProposalVersion {
   readonly version: NotebookProposalVersionRecord;
   readonly metadata: NotebookCommitMetadata;
   readonly changedPaths: readonly string[];
+  readonly entries: Readonly<Record<string, string>>;
   readonly target:
     | { readonly knowledgePageId: string }
     | { readonly changedPageIds: readonly string[] };
@@ -1321,6 +1329,9 @@ async function inspectProposalVersionInGit(
     version.baseRevision,
     version.proposedRevision
   );
+  if (changedPaths.length === 0) {
+    throw new NotebookError('recovery_required');
+  }
   const target: { readonly knowledgePageId: string } | { readonly changedPageIds: string[] } =
     changedPaths.length === 1
       ? { knowledgePageId: changedPaths[0]!.slice(0, -'.md'.length) }
@@ -1337,6 +1348,7 @@ async function inspectProposalVersionInGit(
     version,
     metadata: inspected.metadata,
     changedPaths,
+    entries: inspected.entries,
     target,
     comparison,
   };
@@ -1347,48 +1359,25 @@ async function inspectProposalVersionWithDigestInGit(
   notebook: KnowledgeNotebook,
   version: NotebookProposalVersionRecord
 ): Promise<InspectedProposalVersionWithDigest> {
-  const inspected = await notebook.inspectRevisionAsync(version.proposedRevision);
-  if (
-    inspected.parentRevision !== version.baseRevision ||
-    inspected.metadata.authority.kind !== 'proposal' ||
-    inspected.metadata.authority.proposalId !== version.proposalId
-  ) {
-    throw new NotebookError('recovery_required');
-  }
-  const changedPaths = await notebook.changedPagePathsAsync(
-    version.baseRevision,
-    version.proposedRevision
+  const inspected = await inspectProposalVersionInGit(notebook, version);
+  const presentChangedPaths = inspected.changedPaths.filter((path) =>
+    Object.hasOwn(inspected.entries, path)
   );
-  const presentChangedPaths = changedPaths.filter((path) => Object.hasOwn(inspected.entries, path));
   const afterFiles =
     presentChangedPaths.length > 0
       ? await notebook.readContentAsync(version.proposedRevision, presentChangedPaths)
       : {};
   const contentDigest =
-    changedPaths.length === 1
-      ? pageDigest(afterFiles[changedPaths[0]!] ?? '')
+    inspected.changedPaths.length === 1
+      ? pageDigest(afterFiles[inspected.changedPaths[0]!] ?? '')
       : pageDigest(
-          JSON.stringify(changedPaths.map((path) => ({ path, content: afterFiles[path] ?? null })))
+          JSON.stringify(
+            inspected.changedPaths.map((path) => ({ path, content: afterFiles[path] ?? null }))
+          )
         );
-  const target: { readonly knowledgePageId: string } | { readonly changedPageIds: string[] } =
-    changedPaths.length === 1
-      ? { knowledgePageId: changedPaths[0]!.slice(0, -'.md'.length) }
-      : { changedPageIds: changedPaths.map((path) => path.slice(0, -'.md'.length)) };
-  const comparison = comparisonOfProposal(
-    {
-      baseRevision: version.baseRevision,
-      proposedRevision: version.proposedRevision,
-      changedPaths,
-    },
-    { sourceReferences: inspected.metadata.sourceReferences }
-  );
   return {
-    version,
-    metadata: inspected.metadata,
-    changedPaths,
+    ...inspected,
     contentDigest,
-    target,
-    comparison,
   };
 }
 
@@ -1403,6 +1392,7 @@ function projectWorkspaceReview(
   }
   return {
     proposalId: inspected.version.proposalId,
+    versionNumber: inspected.version.versionNumber,
     workspaceId,
     ownerScope: { kind: 'workspace', workspaceId },
     baseRevision: inspected.version.baseRevision,
@@ -1414,7 +1404,6 @@ function projectWorkspaceReview(
       kind: 'user',
       id: decision.actorId,
     },
-    proposalDigest: digestOfVersion(inspected.version),
     ...('knowledgePageId' in inspected.target
       ? { knowledgePageId: inspected.target.knowledgePageId }
       : { changedPageIds: [...inspected.target.changedPageIds] }),
@@ -2208,13 +2197,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
 
     'knowledge.notebook.restore': async (input, context) => {
       try {
-        if (context.actorRef.kind !== 'user') {
-          throw new OperationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            'Notebook restore requires human authority.',
-            WORKSPACE_ACCESS_DENIED.status
-          );
-        }
         const result = await publishNotebookEdit(dataRoot, {
           workspaceId: input.workspaceId,
           requestId: input.requestId,
@@ -2305,6 +2287,31 @@ export function createKnowledgeOperationImplementations(dependencies: {
       } catch (error) {
         mapKnowledgeError(error);
       }
+    },
+
+    'knowledge.notebook.mask': async (input, context) => {
+      const result = await maskWorkspaceNotebookPageAsync(dataRoot, input, context);
+      return MaskWorkspaceNotebookPageResponseSchema.parse({
+        workspaceId: result.workspaceId,
+        notebookRevision: result.notebookRevision,
+        mask: projectNotebookMaskRecord(result.suppression),
+      });
+    },
+
+    'knowledge.notebook.unmask': async (input, context) => {
+      const result = await unmaskWorkspaceNotebookPagesAsync(dataRoot, input, context);
+      return UnmaskWorkspaceNotebookPagesResponseSchema.parse({
+        workspaceId: result.workspaceId,
+        lifted: result.lifted.map(projectNotebookMaskRecord),
+      });
+    },
+
+    'knowledge.notebook.masks': async (input, context) => {
+      const result = await listWorkspaceNotebookMasksAsync(dataRoot, input, context);
+      return ListWorkspaceNotebookMasksResponseSchema.parse({
+        workspaceId: result.workspaceId,
+        masks: result.masks.map(projectNotebookMaskRecord),
+      });
     },
 
     'knowledge.proposal.draft': async (input, context) => {
@@ -2403,6 +2410,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
               caller: managerCallerKind(context),
               proposal: {
                 id: version.proposalId,
+                versionNumber: version.versionNumber,
                 workspaceId,
                 operation: 'notebook-change',
                 ownerScope,
@@ -2474,6 +2482,13 @@ export function createKnowledgeOperationImplementations(dependencies: {
             'accepted',
             { actor, at: createdAt, previousContent: baseFiles[pagePath] ?? null }
           );
+          if (attributedPageBytes === baseFiles[pagePath]) {
+            throw new OperationError(
+              'invalid_request',
+              'A Knowledge Proposal must change its page; the submitted page matches the base revision.',
+              400
+            );
+          }
           const attributedContentDigest = pageDigest(attributedPageBytes);
           const candidateFiles: Record<string, string> = {
             ...baseFiles,
@@ -2598,6 +2613,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
 
           const proposalRecord: KnowledgeProposalRecord = {
             id: proposalId,
+            versionNumber: committed.value.version.versionNumber,
             workspaceId,
             operation: 'notebook-change',
             ownerScope,
@@ -2672,17 +2688,42 @@ export function createKnowledgeOperationImplementations(dependencies: {
             409
           );
         }
+        const previousVersionRow =
+          inspected.version.versionNumber > 1
+            ? proposal.versions.find(
+                (entry) => entry.versionNumber === inspected.version.versionNumber - 1
+              )
+            : undefined;
+        const previousBaseFiles = previousVersionRow
+          ? await loaded.notebook.readContentAsync(previousVersionRow.baseRevision)
+          : undefined;
         const tuple = {
           proposalId: proposal.proposalId,
-          proposalDigest: digestOfVersion(inspected.version),
+          versionNumber: inspected.version.versionNumber,
+          kind: proposal.kind,
           baseRevision: inspected.version.baseRevision,
           candidateRevision: inspected.version.proposedRevision,
+          ...(previousVersionRow
+            ? {
+                previousVersion: {
+                  versionNumber: previousVersionRow.versionNumber,
+                  baseRevision: previousVersionRow.baseRevision,
+                  candidateRevision: previousVersionRow.proposedRevision,
+                },
+              }
+            : {}),
           paths: [...inspected.changedPaths],
         };
-        return projectKnowledgeProposalPreview(tuple, before, after, {
-          path: input.path,
-          offset: input.offset,
-        });
+        return projectKnowledgeProposalPreview(
+          tuple,
+          before,
+          after,
+          {
+            path: input.path,
+            offset: input.offset,
+          },
+          previousBaseFiles
+        );
       } catch (error) {
         mapKnowledgeError(error);
       }
@@ -2690,21 +2731,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
 
     'knowledge.proposal.decide': async (input, context) => {
       try {
-        const actor = context.actorRef;
-        if (actor.kind !== 'user') {
-          throw new OperationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            'Knowledge Proposal decision requires human authority.',
-            WORKSPACE_ACCESS_DENIED.status
-          );
-        }
+        const actor = decidingHumanActor(context);
         const { workspaceId, proposalId, requestId } = input;
         const semanticInput: Record<string, unknown> = {
           workspaceId,
           proposalId,
           decision: input.decision,
-          proposalDigest: input.proposalDigest,
-          baseRevision: input.baseRevision,
           candidateRevision: input.candidateRevision,
         };
 
@@ -2717,12 +2749,13 @@ export function createKnowledgeOperationImplementations(dependencies: {
           const opened = await openProposal(dataRoot, input, context, writeTarget);
           if (!opened) throw unknownProposal();
           const { loaded, proposal, view, suppressions } = opened;
-          const matchedVersion =
-            proposal.versions.find((entry) => entry.proposedRevision === input.candidateRevision) ??
-            proposal.latestVersion;
+          const matchedVersion = proposal.versions.find(
+            (entry) => entry.proposedRevision === input.candidateRevision
+          );
+          const inspectedVersion = matchedVersion ?? proposal.latestVersion;
           const targetInspected = await inspectProposalVersionWithDigestInGit(
             loaded.notebook,
-            matchedVersion
+            inspectedVersion
           );
 
           const baseCommand = {
@@ -2731,8 +2764,8 @@ export function createKnowledgeOperationImplementations(dependencies: {
             requestId,
             actor,
             proposalId,
-            versionNumber: matchedVersion.versionNumber,
-            baseRevision: input.baseRevision,
+            versionNumber: inspectedVersion.versionNumber,
+            baseRevision: inspectedVersion.baseRevision,
             proposedRevision: input.candidateRevision,
             decision: input.decision,
             semanticInput,
@@ -2749,13 +2782,13 @@ export function createKnowledgeOperationImplementations(dependencies: {
             if (decision.decision === 'accepted' && decision.publishedRevision) {
               await verifyPublishedGitRevisionAsync(loaded.notebook, decision.publishedRevision, {
                 proposalId,
-                baseRevision: matchedVersion.baseRevision,
+                baseRevision: inspectedVersion.baseRevision,
                 producer: replay.value.admittedProducer,
                 sourceReferences: replay.value.sourceReferences,
               });
               if ('knowledgePageId' in targetInspected.target) {
                 const baseFiles = await loaded.notebook.readContentAsync(
-                  matchedVersion.baseRevision
+                  inspectedVersion.baseRevision
                 );
                 targetAbsentAtDecision = !Object.hasOwn(
                   baseFiles,
@@ -2787,13 +2820,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
             );
           }
           if (
-            digestOfVersion(targetInspected.version) !== input.proposalDigest ||
-            targetInspected.version.baseRevision !== input.baseRevision ||
-            targetInspected.version.proposedRevision !== input.candidateRevision
+            !matchedVersion ||
+            matchedVersion.versionNumber !== proposal.latestVersion.versionNumber
           ) {
             throw new OperationError(
               'conflict',
-              'Proposal decision parameters do not match the stored Proposal.',
+              'Proposal decision parameters do not match the latest stored Proposal version.',
               409
             );
           }
@@ -2883,14 +2915,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
 
     'knowledge.proposal.reverse': async (input, context) => {
       try {
-        const actor = context.actorRef;
-        if (actor.kind !== 'user') {
-          throw new OperationError(
-            WORKSPACE_ACCESS_DENIED.code,
-            'Knowledge Proposal reversal requires human authority.',
-            WORKSPACE_ACCESS_DENIED.status
-          );
-        }
+        const actor = decidingHumanActor(context);
         const { workspaceId, proposalId, requestId } = input;
         const ownerScope = { kind: 'workspace' as const, workspaceId };
         const semanticInput: Record<string, unknown> = {
@@ -3337,7 +3362,7 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
               source: {
                 type: 'knowledge',
                 knowledgeProposalId: entry.proposalId,
-                proposalDigest: digestOfVersion(entry.latestVersion),
+                versionNumber: entry.latestVersion.versionNumber,
                 baseRevision: entry.latestVersion.baseRevision,
                 candidateRevision: entry.latestVersion.proposedRevision,
                 workspaceId,
@@ -3362,7 +3387,7 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
             source: {
               type: 'knowledge',
               knowledgeProposalId: entry.proposalId,
-              proposalDigest: digestOfVersion(entry.latestVersion),
+              versionNumber: entry.latestVersion.versionNumber,
               baseRevision: entry.latestVersion.baseRevision,
               candidateRevision: entry.latestVersion.proposedRevision,
               workspaceId,
@@ -3448,14 +3473,7 @@ export async function maskWorkspaceNotebookPageAsync(
   readonly suppression: NotebookSuppressionRecord;
 }> {
   try {
-    if (context.actorRef.kind !== 'user') {
-      throw new OperationError(
-        'human_review_required',
-        'A signed-in person must mask a Knowledge page.',
-        403
-      );
-    }
-    const actor = context.actorRef;
+    const actor = decidingHumanActor(context);
     const reason = assertValidMaskReason(input.reason);
     const pagePath = `${input.pageId}.md`;
     if (isNavigationFile(pagePath)) {
@@ -3656,14 +3674,7 @@ export async function unmaskWorkspaceNotebookPagesAsync(
   readonly lifted: readonly NotebookSuppressionRecord[];
 }> {
   try {
-    if (context.actorRef.kind !== 'user') {
-      throw new OperationError(
-        'human_review_required',
-        'A signed-in person must unmask Knowledge pages.',
-        403
-      );
-    }
-    const actor = context.actorRef;
+    const actor = decidingHumanActor(context);
     const semanticInput = {
       workspaceId: input.workspaceId,
       pageIds: [...input.pageIds].sort(compareCodeUnits),

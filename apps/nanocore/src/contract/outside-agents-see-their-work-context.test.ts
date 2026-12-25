@@ -238,14 +238,9 @@ describe('the guide of an outside agent', () => {
     const call = async (operation: string, input: object) =>
       ok(await core.call(operation, { ...input }, team.administrator.session));
     const { proposalId } = await call('knowledge.server.maintain', { instruction: 'Go.' });
-    const { proposalDigest, baseRevision, candidateRevision } = await call(
-      'knowledge.server.proposal.read',
-      { proposalId }
-    );
+    const { candidateRevision } = await call('knowledge.server.proposal.read', { proposalId });
     await call('knowledge.server.proposal.decide', {
       proposalId,
-      proposalDigest,
-      baseRevision,
       candidateRevision,
       decision: 'accepted',
     });

@@ -21,7 +21,7 @@ type Preview = Awaited<ReturnType<CoreClient['operations']['knowledge.proposal.r
 function assertIdentity(preview: Preview, source: Source): Preview {
   if (
     preview.proposalId !== source.knowledgeProposalId ||
-    preview.proposalDigest !== source.proposalDigest ||
+    preview.versionNumber !== source.versionNumber ||
     preview.baseRevision !== source.baseRevision ||
     preview.candidateRevision !== source.candidateRevision
   )
@@ -49,7 +49,7 @@ function previewKey(source: Source) {
     'knowledge-proposal-preview',
     source.workspaceId,
     source.knowledgeProposalId,
-    source.proposalDigest ?? '',
+    String(source.versionNumber ?? ''),
     source.baseRevision ?? '',
     source.candidateRevision ?? '',
   ];
@@ -161,7 +161,7 @@ export function KnowledgeProposalRow({
   const source = row.source as Source;
   const inspectable =
     source.status !== 'recovery_required' &&
-    Boolean(source.proposalDigest && source.baseRevision && source.candidateRevision);
+    Boolean(source.versionNumber && source.baseRevision && source.candidateRevision);
   const key = previewKey(source);
   const preview = useQuery({
     queryKey: key,

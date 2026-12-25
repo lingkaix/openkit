@@ -86,17 +86,14 @@ async function personalWorkspace(person: Person): Promise<string> {
   return items.find(({ workspace }: Any) => workspace.kind === 'personal').workspace.id;
 }
 
-/** Forgets one page, with the consent that the person gives for it. */
+/** Forgets one page directly through the two-step cascade confirmation contract. */
 async function forget(pageId: string) {
-  const { pages, notebookRevision } = await memory();
-  const { digest } = pages.find(({ id }: Any) => id === pageId);
-  const requestId = randomUUID();
-  const target = { pageId, notebookRevision, digest };
-  const asked = ok(await call('memory.forget.prepare', target, team.owner, requestId));
-  const { pendingRequestId, threadId, turnId } = asked;
-  const decision = { threadId, turnId, approvalRequestId: pendingRequestId, decision: 'granted' };
-  ok(await call('approval.respond', decision));
-  ok(await call('memory.forget', { threadId, pendingRequestId }, team.owner, requestId));
+  const { notebookRevision: baseRevision } = await memory();
+  const preview = await self('memory.forget', { pageId, baseRevision });
+  expect(preview.status).toBe(409);
+  expect(preview.body.code).toBe('cascade_confirmation_required');
+  const confirmationDigest = preview.body.details.confirmationDigest as string;
+  ok(await self('memory.forget', { pageId, baseRevision, confirmationDigest }));
 }
 
 it('Personal Memory: takes nothing from somebody without a private conversation in the Workspace', async () => {
@@ -147,8 +144,8 @@ it('Personal Memory: keeps what the person told as a Proposal, in a run that no 
 
   // The person decides exactly this change.
   const proposal = ok(await self('memory.proposal.read', { proposalId }));
-  const { proposalDigest, baseRevision, candidateRevision } = proposal;
-  const decision = { proposalId, proposalDigest, baseRevision, candidateRevision };
+  const { candidateRevision } = proposal;
+  const decision = { proposalId, candidateRevision };
   const accepted = { ...decision, decision: 'accepted' };
   ok(await self('memory.proposal.decide', accepted));
   const tea = await read('tea');
@@ -224,8 +221,8 @@ it('A-POL-59: what comes from something that the person forgot is not shown, not
     const { proposalId } = ok(await call('memory.maintain', { instruction: 'Sort it.' }));
     const shown = await self('memory.proposal.read', { proposalId, path: `${id}.md` });
     expect(JSON.stringify(ok(shown))).toContain('31 metres');
-    const { proposalDigest, candidateRevision, baseRevision } = ok(shown);
-    const exact = { proposalId, proposalDigest, candidateRevision, baseRevision };
+    const { candidateRevision } = ok(shown);
+    const exact = { proposalId, candidateRevision };
     drafts.push({
       proposalId,
       path: `${id}.md`,

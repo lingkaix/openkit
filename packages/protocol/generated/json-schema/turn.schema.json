@@ -2680,6 +2680,11 @@
                     "type": "string",
                     "minLength": 1
                   },
+                  "versionNumber": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
                   "summary": {
                     "type": "string",
                     "minLength": 1
