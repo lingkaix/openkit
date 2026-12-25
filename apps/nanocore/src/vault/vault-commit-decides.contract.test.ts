@@ -388,7 +388,12 @@ async function restoreWorkspaceWithImportedVault(): Promise<void> {
     purpose: 'backup',
     requestId: randomUUID(),
   });
-  await archiveWorkspaceOffMain(dataRoot, { caller, workspaceId, requestId: randomUUID() });
+  await archiveWorkspaceOffMain(dataRoot, {
+    caller,
+    workspaceId,
+    requestId: randomUUID(),
+    modelRole: null,
+  });
   await restoreWorkspaceBackupOffMain(dataRoot, {
     caller,
     workspaceId,
