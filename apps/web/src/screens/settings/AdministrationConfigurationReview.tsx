@@ -4,6 +4,7 @@ import type {
   PolicyConfigurationWarning,
   ShippedContextPreset,
 } from '@openkit/app-api-schemas';
+import { ApiCallError } from '@openkit/core-client';
 import { useMutation, useMutationState, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
 import {
@@ -68,16 +69,19 @@ export function AdministrationConfigurationReview({
         },
         requestId: await configurationRequestId(workspaceId, threadId, candidate.candidate),
       }),
-    onSuccess: () => {
+    // Core also records a refusal, so after an error the record tells more than the answer did.
+    onSettled: () => {
       void queryClient.invalidateQueries({
         queryKey: chatKeys.items(workspaceId, threadId),
       });
     },
   });
+  // This page can mount the review again after the answer, so the error comes from the shared state.
   const priorAttempts = useMutationState({
     filters: { exact: true, mutationKey },
-    select: (mutation) => mutation.state.status,
+    select: (mutation) => mutation.state.error,
   });
+  const lastError = priorAttempts.at(-1);
   const recorded = candidate.outcome ?? apply.data ?? null;
   const attempted = priorAttempts.length > 0 || recorded !== null;
   const blocked = hidden || confirmationBlocked || attempted;
@@ -139,10 +143,10 @@ export function AdministrationConfigurationReview({
         </Modal>
       </div>
       {hidden ? null : <CandidateFacts candidate={candidate} />}
-      {apply.isError ? (
+      {lastError && !recorded ? (
         <InlineAlert message="Configuration application could not be confirmed. Inspect persistence and reload, then prepare a fresh candidate." />
       ) : null}
-      {recorded && !hidden ? <ApplyResultCard result={recorded} /> : null}
+      {recorded && !hidden ? <ApplyResultCard result={recorded} error={lastError} /> : null}
     </Card>
   );
 }
@@ -248,16 +252,19 @@ function MetadataBlock({ label, value }: { label: string; value: Record<string, 
 }
 
 /** Separates persistence from reload and restart outcomes without implying readiness. */
-function ApplyResultCard({ result }: { result: ApplyAdministrationConfigurationResponse }) {
+function ApplyResultCard({
+  result,
+  error,
+}: {
+  result: ApplyAdministrationConfigurationResponse;
+  error: unknown;
+}) {
+  if (!result.persisted) return <NotWritten error={error} />;
   const unknownReload = result.reload !== 'applied';
   const body = (
     <>
       <p className="text-sm font-bold text-fg-strong">Configuration command result</p>
-      <p className="text-xs text-fg-muted">
-        {result.persisted
-          ? 'Configuration write persisted'
-          : 'Configuration write was not persisted'}
-      </p>
+      <p className="text-xs text-fg-muted">Configuration write persisted</p>
       {result.revision ? (
         <p className="break-all text-xs text-fg-muted">Revision {result.revision}</p>
       ) : (
@@ -290,6 +297,25 @@ function ApplyResultCard({ result }: { result: ApplyAdministrationConfigurationR
   );
 }
 
+/** Core recorded that it refused before the write. Its reason is in the answer of this visit only. */
+function NotWritten({ error }: { error: unknown }) {
+  return (
+    <div
+      role="alert"
+      aria-label="Configuration command result"
+      className="rounded-ok border border-border bg-sunken p-3"
+    >
+      <p className="text-sm font-bold text-negative-fg">The configuration was not written</p>
+      {error instanceof ApiCallError && error.code ? (
+        <p className="text-sm text-fg">{error.message}</p>
+      ) : null}
+      <p className="text-sm text-fg">
+        Nothing was changed by this command. Prepare a new candidate from the current configuration.
+      </p>
+    </div>
+  );
+}
+
 /** Projects recorded application facts without marking an attempted command as ready. */
 function configurationStatus(
   recorded: ApplyAdministrationConfigurationResponse | null,
@@ -300,7 +326,7 @@ function configurationStatus(
       return { label: 'Applied', tone: 'positive' };
     }
     if (recorded.persisted) return { label: 'Persisted', tone: 'notice' };
-    return { label: 'Not persisted', tone: 'negative' };
+    return { label: 'Not written', tone: 'negative' };
   }
   if (attempted) return { label: 'Apply not confirmed', tone: 'negative' };
   return { label: 'Ready for review', tone: 'notice' };

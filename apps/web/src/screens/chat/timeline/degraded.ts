@@ -1,4 +1,4 @@
-import { ApiCallError, type Thread } from '@openkit/core-client';
+import { ApiCallError } from '@openkit/core-client';
 import { fillCopy, timelineCopy } from './copy';
 import { formatRelativeAge } from './time';
 
@@ -12,8 +12,10 @@ export type ConnectionPosture =
   | 'out-of-date'
   | 'unreachable';
 
-/** How a failed send is shown. The client does not queue it. */
-export type SendFailureKind = 'not-sent' | 'unknown' | 'kept';
+/** How a failed send is shown. The client does not queue it. A repeat cannot help one that is refused. */
+export type SendFailureKind = 'not-sent' | 'unknown' | 'kept' | 'refused';
+
+const ASSISTANT_TARGET_REF = 'internal-role:assistant';
 
 /** Server error class. Unmapped codes stay neutral. */
 export type RunErrorClass = 'work' | 'system' | 'needs-you' | 'unknown' | 'unmapped';
@@ -270,13 +272,18 @@ export function isDeniedRead(error: unknown): boolean {
   return error instanceof ApiCallError && (error.status === 401 || error.status === 403);
 }
 
-/** Classifies a send failure. A transport loss is unknown, not a confirmed refusal. */
-export function classifySendFailure(error: unknown): SendFailureKind {
-  if (error instanceof ApiCallError && error.code === 'thread_busy') return 'kept';
+/**
+ * Classifies a send failure. A transport loss is unknown, not a confirmed refusal.
+ *
+ * @param targetRef Who the message was for. Only for the Assistant does Core always check its Policy
+ *   before it stores the message, so only there is an unusable Policy a refusal and not an unknown end.
+ */
+export function classifySendFailure(error: unknown, targetRef?: string): SendFailureKind {
   if (error instanceof ApiCallError) {
-    if (error.status === 0 || error.status === 408 || error.status === 504 || error.status >= 500) {
-      return 'unknown';
-    }
+    if (error.code === 'thread_busy') return 'kept';
+    if (error.status === 403 && error.code === 'context_permission_denied') return 'refused';
+    if (isPolicyUnavailable(error) && targetRef === ASSISTANT_TARGET_REF) return 'refused';
+    if (error.status === 0 || error.status === 408 || error.status >= 500) return 'unknown';
     return 'not-sent';
   }
   if (error instanceof TypeError) return 'unknown';
@@ -286,23 +293,17 @@ export function classifySendFailure(error: unknown): SendFailureKind {
   return 'not-sent';
 }
 
-/** Copy only for Core's private-context refusal; every other failure stays with its existing class. */
-export function privateContextPermissionDeniedCopy(
-  error: unknown,
-  threadVisibility?: Thread['visibility']
-): string | null {
-  return threadVisibility === 'private' &&
-    error instanceof ApiCallError &&
-    error.status === 403 &&
-    error.code === 'context_permission_denied'
-    ? timelineCopy.privateContextPermissionDenied
-    : null;
-}
+const isPolicyUnavailable = (error: unknown): boolean =>
+  error instanceof ApiCallError &&
+  error.status === 503 &&
+  error.code === 'policy_admission_unavailable';
 
 /** Copy for a send failure. Never describes the failure as a worker report. */
-export function sendFailureCopy(kind: SendFailureKind): string {
+export function sendFailureCopy(kind: SendFailureKind, error: unknown): string {
   if (kind === 'kept') return timelineCopy.keepDraft;
   if (kind === 'unknown') return timelineCopy.sendUnknown;
+  if (kind === 'refused')
+    return isPolicyUnavailable(error) ? timelineCopy.policyUnusable : timelineCopy.policyRefuses;
   return timelineCopy.notSent;
 }
 

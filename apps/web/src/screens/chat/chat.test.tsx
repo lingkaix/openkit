@@ -801,7 +801,7 @@ describe('conversation failure identity', () => {
     await user.click(screen.getByRole('button', { name: 'Send message' }));
     expect(
       await screen.findByText(
-        "OpenKit can't reply in this private conversation because the owner-direct context preset is unavailable. An administrator can review and apply Policy in Settings → Administration."
+        "The Policy of this server doesn't let OpenKit answer in this conversation. Sending the message again won't help. An administrator can change the Policy in Settings, Administration."
       )
     ).toBeInTheDocument();
     expect(screen.queryByText("Couldn't send that message. Try again.")).not.toBeInTheDocument();
@@ -1693,7 +1693,7 @@ describe('chat starter (board 01)', () => {
 
     expect(
       await screen.findByText(
-        "OpenKit can't reply in this private conversation because the owner-direct context preset is unavailable. An administrator can review and apply Policy in Settings → Administration."
+        "The Policy of this server doesn't let OpenKit answer in this conversation. Sending the message again won't help. An administrator can change the Policy in Settings, Administration."
       )
     ).toBeInTheDocument();
     expect(screen.queryByText("Couldn't send that message. Try again.")).not.toBeInTheDocument();

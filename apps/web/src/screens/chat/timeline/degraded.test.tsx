@@ -217,47 +217,53 @@ describe('send states', () => {
     expect(submit.mock.calls[1]?.[0].requestId).toBe('req-original');
   });
 
-  it('names the administrator route for a private context permission refusal', () => {
+  const ASSISTANT = 'internal-role:assistant';
+  const refusedByPolicy = new ApiCallError(403, 'Internal words about a context preset.', {
+    code: 'context_permission_denied',
+  });
+  const policyUnusable = new ApiCallError(503, 'Internal words about a Policy revision.', {
+    code: 'policy_admission_unavailable',
+  });
+
+  it.each([
+    [
+      'the Policy does not let OpenKit answer',
+      refusedByPolicy,
+      "The Policy of this server doesn't let OpenKit answer in this conversation. Sending the message again won't help. An administrator can change the Policy in Settings, Administration.",
+    ],
+    [
+      'the Policy cannot be used',
+      policyUnusable,
+      "OpenKit can't answer because the Policy of this server can't be used right now. Sending the message again won't help. An administrator has to check the Policy in Settings, Administration.",
+    ],
+  ])('says who can help and offers no repeat when %s', (_reason, error, text) => {
     render(
       <SendFailure
-        error={
-          new ApiCallError(403, 'Conversation context permission is unavailable.', {
-            code: 'context_permission_denied',
-          })
-        }
-        threadVisibility="private"
+        error={error}
+        targetRef={ASSISTANT}
+        requestId="req-original"
+        onRetry={() => {}}
+        onEdit={() => {}}
+      />
+    );
+    expect(screen.getByRole('alert').textContent).toBe(text);
+    expect(screen.getAllByRole('button').map((button) => button.textContent)).toEqual(['Edit']);
+  });
+
+  it('keeps an unusable Policy unknown for a Worker, whose message can be stored by then', () => {
+    render(
+      <SendFailure
+        error={policyUnusable}
+        targetRef="workspace-worker:codex"
         requestId="req-original"
         onRetry={() => {}}
         onEdit={() => {}}
       />
     );
     expect(screen.getByRole('alert')).toHaveTextContent(
-      "OpenKit can't reply in this private conversation because the owner-direct context preset is unavailable. An administrator can review and apply Policy in Settings → Administration."
+      "We couldn't confirm OpenKit received this. Check."
     );
-    expect(screen.getByRole('alert')).not.toHaveTextContent(
-      "Couldn't send that message. Try again."
-    );
-    expect(screen.getByRole('alert')).not.toHaveTextContent(
-      'Conversation context permission is unavailable.'
-    );
-  });
-
-  it('does not attribute a workspace context permission refusal to owner-direct', () => {
-    render(
-      <SendFailure
-        error={
-          new ApiCallError(403, 'Conversation context permission is unavailable.', {
-            code: 'context_permission_denied',
-          })
-        }
-        threadVisibility="workspace"
-        requestId="req-original"
-        onRetry={() => {}}
-        onEdit={() => {}}
-      />
-    );
-    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't send that message. Try again.");
-    expect(screen.getByRole('alert')).not.toHaveTextContent('owner-direct');
+    expect(screen.getByRole('button', { name: 'Check' })).toBeInTheDocument();
   });
 
   it('keeps the draft when the task is busy', () => {

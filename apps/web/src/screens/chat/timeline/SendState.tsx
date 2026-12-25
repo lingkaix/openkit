@@ -1,10 +1,5 @@
-import type { Thread } from '@openkit/core-client';
 import { timelineCopy } from './copy';
-import {
-  classifySendFailure,
-  privateContextPermissionDeniedCopy,
-  sendFailureCopy,
-} from './degraded';
+import { classifySendFailure, sendFailureCopy } from './degraded';
 
 /** Sending is its own state and is never styled as a sent message. */
 export function SendPending() {
@@ -15,26 +10,25 @@ export function SendPending() {
   );
 }
 
-/** Sending, not-sent, unknown, or a kept draft. A retry reuses the caller's request id. */
+/** Not-sent, refused, unknown, or a kept draft. A retry reuses the caller's request id. */
 export function SendFailure({
   error,
-  threadVisibility,
+  targetRef,
   requestId,
   onRetry,
   onEdit,
 }: {
   error: unknown;
-  threadVisibility?: Thread['visibility'];
+  targetRef?: string;
   requestId?: string;
   onRetry?: () => void;
   onEdit: () => void;
 }) {
-  const kind = classifySendFailure(error);
-  const copy = privateContextPermissionDeniedCopy(error, threadVisibility) ?? sendFailureCopy(kind);
+  const kind = classifySendFailure(error, targetRef);
   return (
     <div className="mb-2 flex flex-col gap-2" data-send-state={kind} data-request-id={requestId}>
       <p role="alert" className="text-xs font-medium text-negative-fg">
-        {copy}
+        {sendFailureCopy(kind, error)}
       </p>
       <div className="flex gap-2">
         {kind === 'unknown' && onRetry ? (

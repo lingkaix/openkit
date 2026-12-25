@@ -1448,6 +1448,55 @@ describe('Administration', () => {
     expect(applyAdministrationConfiguration).toHaveBeenCalledTimes(1);
   });
 
+  it('says that a refused Apply wrote nothing, and why, once Core has recorded it', async () => {
+    const user = userEvent.setup();
+    const reason = 'The configuration file changed since this candidate was prepared.';
+    let items: Array<typeof CONFIG_ITEM | typeof CONFIG_OUTCOME_ITEM> = [CONFIG_ITEM];
+    const applyAdministrationConfiguration = vi.fn().mockImplementation(async () => {
+      items = [CONFIG_ITEM, CONFIG_OUTCOME_ITEM];
+      throw new ApiCallError(409, reason, { code: 'config_revision_conflict' });
+    });
+    const refused = {
+      ...CONFIG_OUTCOME_ARTIFACT,
+      content: {
+        format: 'json' as const,
+        body: JSON.stringify({
+          candidate: CONFIG_CANDIDATE,
+          persisted: false,
+          revision: null,
+          reload: 'not-attempted',
+          restartRequired: false,
+        }),
+      },
+    };
+    const client = makeClient(
+      { 'administration.configuration-apply': applyAdministrationConfiguration },
+      {
+        'artifact.read': vi
+          .fn()
+          .mockImplementation(({ artifactId }: { artifactId: string }) =>
+            Promise.resolve(
+              artifactId === CONFIG_OUTCOME_ITEM.artifactId ? refused : CONFIG_ARTIFACT
+            )
+          ),
+        'thread.items': vi.fn().mockImplementation(() => Promise.resolve({ items })),
+        'thread.list': vi.fn().mockResolvedValue({ items: [ADMIN_THREAD] }),
+      }
+    );
+    renderScreen(client);
+
+    await user.click(await screen.findByRole('button', { name: 'Review configuration' }));
+    await user.click(screen.getByRole('button', { name: 'Apply configuration' }));
+
+    const result = await screen.findByRole('alert', { name: 'Configuration command result' });
+    expect(result).toHaveTextContent('The configuration was not written');
+    expect(result).toHaveTextContent(reason);
+    expect(result).toHaveTextContent('Prepare a new candidate');
+    expect(screen.getByText('Not written')).toBeInTheDocument();
+    expect(screen.queryByText(/could not be confirmed/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Review configuration' })).toBeDisabled();
+  });
+
   it('fences a failed Apply without a retry control', async () => {
     const user = userEvent.setup();
     const applyAdministrationConfiguration = vi

@@ -23,8 +23,7 @@ import {
   useCreateThread,
   useSendTurn,
 } from '../screens/chat/data';
-import { timelineCopy } from '../screens/chat/timeline/copy';
-import { classifySendFailure } from '../screens/chat/timeline/degraded';
+import { classifySendFailure, sendFailureCopy } from '../screens/chat/timeline/degraded';
 import { useCoreClient } from './core-client';
 
 type ConversationTarget = ConversationTargetCatalog['targets'][number];
@@ -273,9 +272,13 @@ export function NewTaskDialog({
         setError("The task started, but OpenKit couldn't open it. Try again.");
         return;
       }
-      const unknown = classifySendFailure(error) === 'unknown';
-      setSubmissionHold(unknown ? { kind: 'unknown', draft } : null);
-      setError(unknown ? timelineCopy.sendUnknown : "Couldn't start that task. Try again.");
+      const kind = classifySendFailure(error, draft.targetRef);
+      setSubmissionHold(kind === 'unknown' ? { kind: 'unknown', draft } : null);
+      setError(
+        kind === 'unknown' || kind === 'refused'
+          ? sendFailureCopy(kind, error)
+          : "Couldn't start that task. Try again."
+      );
     } finally {
       if (stillHere(origin)) setPending(false);
     }

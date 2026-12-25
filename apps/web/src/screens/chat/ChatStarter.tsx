@@ -23,7 +23,7 @@ import {
   useSendTurn,
   useWorkspaces,
 } from './data';
-import { classifySendFailure, privateContextPermissionDeniedCopy } from './timeline/degraded';
+import { classifySendFailure } from './timeline/degraded';
 import { composerDraftKey } from './timeline/draft-undo';
 import { SendFailure } from './timeline/SendState';
 import { composerVoice } from './voice';
@@ -69,14 +69,9 @@ export function ChatStarter() {
     stage: 'create' | 'submit';
   } | null>(null);
   const { failed: disconnected, retry: retryConnection } = useConnection();
-  const starterRefusalCopy =
-    create.isSuccess &&
-    send.isError &&
-    create.variables?.workspaceId === workspaceId &&
-    send.variables?.workspaceId === workspaceId &&
-    send.variables?.threadId === create.data?.id &&
-    create.variables?.draft.requestId === send.variables?.draft.requestId
-      ? privateContextPermissionDeniedCopy(send.error, create.data.visibility)
+  const failureKind =
+    commandFailure?.workspaceId === workspaceId
+      ? classifySendFailure(commandFailure?.error, commandFailure?.draft.targetRef)
       : null;
   const conversations = navigation.data ?? [];
   // Retry the read that prevented authorized Workspace resolution, never navigation with a null ID.
@@ -165,11 +160,7 @@ export function ChatStarter() {
     if (!workspaceId) return;
     const original = commandFailure?.draft;
     const exactDraft =
-      commandFailure?.workspaceId === workspaceId &&
-      classifySendFailure(commandFailure.error) === 'unknown' &&
-      original?.requestId === draft.requestId
-        ? original
-        : draft;
+      failureKind === 'unknown' && original?.requestId === draft.requestId ? original : draft;
     const origin = workspaceId;
     // A missing or failed navigation read is not proof that the Workspace has no Assistant.
     if (!navigation.isSuccess) {
@@ -222,7 +213,7 @@ export function ChatStarter() {
   function retryCommand() {
     const failure = commandFailure;
     if (!failure || failure.workspaceId !== workspaceId) return;
-    if (classifySendFailure(failure.error) === 'unknown') {
+    if (failureKind === 'unknown') {
       void start(failure.draft);
       return;
     }
@@ -233,9 +224,7 @@ export function ChatStarter() {
     if (startInFlight.current) return;
     startInFlight.current = true;
     const unknownRetry =
-      commandFailure?.workspaceId === workspaceId &&
-      classifySendFailure(commandFailure.error) === 'unknown' &&
-      commandFailure.draft.requestId === draft.requestId;
+      failureKind === 'unknown' && commandFailure?.draft.requestId === draft.requestId;
     if (unknownRetry) setRetryRequestId(draft.requestId);
     setStartPending(true);
     try {
@@ -256,11 +245,8 @@ export function ChatStarter() {
         </p>
       </div>
 
-      {starterRefusalCopy ? (
-        <InlineAlert message={starterRefusalCopy} />
-      ) : commandFailure?.workspaceId === workspaceId ? (
-        commandFailure.stage === 'create' &&
-        classifySendFailure(commandFailure.error) !== 'unknown' ? (
+      {commandFailure?.workspaceId === workspaceId ? (
+        commandFailure.stage === 'create' && failureKind === 'not-sent' ? (
           <InlineAlert
             message="Couldn't start that chat. Try again."
             onRetry={() => retryCommand()}
@@ -268,6 +254,7 @@ export function ChatStarter() {
         ) : (
           <SendFailure
             error={commandFailure.error}
+            targetRef={commandFailure.draft.targetRef}
             requestId={commandFailure.draft.requestId}
             onRetry={() => retryCommand()}
             onEdit={() => document.querySelector<HTMLTextAreaElement>('textarea')?.focus()}
@@ -308,9 +295,8 @@ export function ChatStarter() {
               : undefined
         }
         frozenRequestId={
-          commandFailure?.workspaceId === workspaceId &&
-          classifySendFailure(commandFailure.error) === 'unknown'
-            ? commandFailure.draft.requestId
+          failureKind === 'unknown'
+            ? commandFailure?.draft.requestId
             : (retryRequestId ??
               (routeFailure?.workspaceId === workspaceId ? routeFailure.requestId : undefined))
         }

@@ -286,7 +286,9 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
         }
       : undefined;
   const submissionFailureKind =
-    submission?.status === 'error' ? classifySendFailure(submission.error) : undefined;
+    submission?.status === 'error'
+      ? classifySendFailure(submission.error, submission.variables?.draft.targetRef)
+      : undefined;
   const newTurnHeld = useSteerController()?.live != null;
   // Holds the unknown request across the pending Check. The mutation itself is pending
   // then, so its error class cannot keep the freeze. A later unknown error restores it.
@@ -436,8 +438,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
 
   const composerDisabledReason = disconnected
     ? 'OpenKit needs a connection.'
-    : submission?.status === 'error' &&
-        classifySendFailure(submission.error) === 'kept' &&
+    : submissionFailureKind === 'kept' &&
         (latestTurn?.status === 'running' || latestTurn?.status === 'pending')
       ? timelineCopy.keepDraft
       : targets.isError
@@ -844,7 +845,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                 ) : (
                   <SendFailure
                     error={submission.error}
-                    threadVisibility={thread.data?.visibility}
+                    targetRef={submission.variables?.draft.targetRef}
                     requestId={submission.variables?.draft.requestId}
                     onRetry={
                       submissionFailureKind === 'unknown'
