@@ -19,9 +19,7 @@ import type {
   MaintenanceOutcome,
 } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
-import { createHistoryReader } from '../internal-agents/history-tool.js';
 import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
-import { createSkillReadTool } from '../internal-agents/skill-tool.js';
 import { openGivenKnowledge, recordGivenPages } from '../knowledge/knowledge-given.js';
 import { OVERVIEW_PAGE_ID } from '../knowledge/notebook-pages.js';
 import { admitRequest, workspaceAuthority } from '../operation-admission.js';
@@ -88,7 +86,6 @@ export function createAssistantReplies(
     const { actor, actorRef, authentication, history, request, thread } = message;
     const { workspaceId } = history.owner;
     const { turn, signal } = run;
-    const work = handoffs.toolsFor(actor, workspaceId);
     const asPerson = (callSignal: AbortSignal) => ({
       kind: 'public' as const,
       actor,
@@ -98,29 +95,6 @@ export function createAssistantReplies(
     });
     const knowledge = openGivenKnowledge({ ...history, signal }, thread.id, actor.userId);
     const running = knowledge.follow({ threadId: thread.id, turnId: turn.id });
-    const reader = createHistoryReader({
-      turnId: turn.id,
-      outputThreadId: thread.id,
-      readAs: (use, callSignal) => {
-        const { policyOperation, mutating } = OPERATION_DEFINITIONS['thread.items'];
-        const access = { workspaceId, policyOperation, mutating };
-        return admitRequest(admission, actor, access, (caller) =>
-          use({ ...workspaceHistory(dataRoot, workspaceId, caller), signal: callSignal })
-        );
-      },
-      openGiven: (readable) => openGivenKnowledge(readable, thread.id, actor.userId),
-      recordGiven: async (query, pages) => {
-        const asker = {
-          scope: { ...history, signal },
-          actor: actorRef,
-          serverId: services.deploymentId,
-          caller: 'assistant' as const,
-          work: { threadId: thread.id, turnId: turn.id },
-        };
-        // The answers that rest on them are published already.
-        running.ignore(await recordGivenPages(asker, query, pages));
-      },
-    });
     const invokeAsPerson = async (id: JsonOperationId, value: unknown, callSignal: AbortSignal) => {
       const result = await invoke(id, value, asPerson(callSignal));
       const told = id === 'knowledge.tell' ? 'workspace' : id === 'memory.tell' ? 'user' : null;
@@ -130,6 +104,42 @@ export function createAssistantReplies(
       }
       return result;
     };
+    const assistant = createAssistantTools({
+      workspaceId,
+      threadId: thread.id,
+      turnId: turn.id,
+      privateConversation: thread.visibility === 'private',
+      // Each call is admitted again, and never counts as one that a person made.
+      invoke: invokeAsPerson,
+      history: {
+        readAs: (use, callSignal) => {
+          const { policyOperation, mutating } = OPERATION_DEFINITIONS['thread.items'];
+          const access = { workspaceId, policyOperation, mutating };
+          return admitRequest(admission, actor, access, (caller) =>
+            use({ ...workspaceHistory(dataRoot, workspaceId, caller), signal: callSignal })
+          );
+        },
+        openGiven: (readable) => openGivenKnowledge(readable, thread.id, actor.userId),
+        recordGiven: async (query, pages) => {
+          const asker = {
+            scope: { ...history, signal },
+            actor: actorRef,
+            serverId: services.deploymentId,
+            caller: 'assistant' as const,
+            work: { threadId: thread.id, turnId: turn.id },
+          };
+          // The answers that rest on them are published already.
+          running.ignore(await recordGivenPages(asker, query, pages));
+        },
+      },
+      admitHandoff: (handoff, callSignal) => handoffs.admitProposal(actor, handoff, callSignal),
+      skill: {
+        skillIds:
+          findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace.assistant
+            ?.resources?.skillIds ?? [],
+        invoke: (id, value, callSignal) => invoke(id, value, asPerson(callSignal)),
+      },
+    });
     const outcome = await answerWithModel(services, gateway, run, {
       name: NAME,
       actorRef,
@@ -143,23 +153,7 @@ export function createAssistantReplies(
       reasoningEffort: request.reasoningEffort,
       systemPrompt: assembleBuiltInSystemPrompt('quick-chat'),
       text: await messageText({ ...history, signal }, request, turn),
-      tools: createAssistantTools({
-        workspaceId,
-        threadId: thread.id,
-        turnId: turn.id,
-        privateConversation: thread.visibility === 'private',
-        // Each call is admitted again, and never counts as one that a person made.
-        invoke: invokeAsPerson,
-        history: reader.tool,
-        handoff: work.tools,
-        skill: createSkillReadTool({
-          workspaceId,
-          skillIds:
-            findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace.assistant
-              ?.resources?.skillIds ?? [],
-          invoke: (id, value, callSignal) => invoke(id, value, asPerson(callSignal)),
-        }),
-      }).map(
+      tools: assistant.tools.map(
         (tool): AgentTool => ({
           ...tool,
           execute: (value, options) => running.call(() => tool.execute(value, options)),
@@ -168,10 +162,10 @@ export function createAssistantReplies(
       // The question says it all when the model adds nothing to its proposal.
       readAnswer: (messages) =>
         lastAnswerText(messages) ||
-        (work.proposed() ? 'I propose this work. It starts when you confirm it.' : ''),
+        (assistant.proposedHandoff() ? 'I propose this work. It starts when you confirm it.' : ''),
       assertCurrent: async () => {
         await requireConversation(actor, await getThread(history, thread.id));
-        if (!(await reader.mayStillUse(signal)))
+        if (!(await assistant.mayStillUseHistory(signal)))
           throw new OperationError(
             'context_permission_denied',
             'Earlier messages that the Assistant read may not be shown here any more.',
@@ -217,7 +211,9 @@ export function createAssistantReplies(
         endpoint: 'quick_chat',
       },
     });
-    return outcome.kind === 'answered' ? { ...outcome, proposal: work.proposed() } : outcome;
+    return outcome.kind === 'answered'
+      ? { ...outcome, proposal: assistant.proposedHandoff() }
+      : outcome;
   }
 
   return {

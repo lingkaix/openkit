@@ -5,7 +5,7 @@ import { createAssistantTools } from './assistant-tools.js';
 /** Collects what the Tools ask Core to run. */
 function arrange(privateConversation: boolean, answer: () => unknown = () => ({ ok: true })) {
   const calls: { id: string; value: Record<string, unknown> }[] = [];
-  const tools = createAssistantTools({
+  const { tools } = createAssistantTools({
     workspaceId: 'ws_own',
     threadId: 'th_conversation',
     turnId: 'tu_own',
