@@ -162,6 +162,7 @@ export type HostReport =
       readonly kind: 'participant-dispose';
       readonly sandboxIncarnation: string;
       readonly participantId: string;
+      readonly closeRef?: string | undefined;
       readonly workspaceCleanupVerified: true;
       readonly proof:
         | {
@@ -1982,6 +1983,35 @@ export const SANDBOX_PARTICIPANT_BINDING: DeclarativeLifecycleBinding<'SandboxPa
         return 'verified Workspace cleanup and a positive J2 disposal proof for this participant';
       }
       const { proof } = evidence;
+      if (proof.kind === 'never-sent-pre-t1' || proof.kind === 'member-stopped') {
+        const j1Row = tx.get<{ readonly intent_json: string }>(
+          `SELECT intent_json
+           FROM lifecycle_original_commits
+           WHERE owner_module = 'Execution'
+             AND object_name = 'SandboxParticipant'
+             AND edge_id = 'J1'
+             AND (original_key LIKE ? OR original_key = ? OR original_key = ?)
+           ORDER BY committed_at DESC
+           LIMIT 1`,
+          `sp-j1:${current.sandbox_incarnation}:${current.participant_id}:%`,
+          `sp-j1-stop:${current.sandbox_incarnation}:${current.participant_id}`,
+          `sp-j1-lost:${current.sandbox_incarnation}:${current.participant_id}`
+        );
+        if (j1Row) {
+          let recordedCloseRef: string | null = null;
+          try {
+            const parsed = JSON.parse(j1Row.intent_json) as { readonly closeRef?: unknown };
+            if (typeof parsed.closeRef === 'string' && parsed.closeRef.trim().length > 0) {
+              recordedCloseRef = parsed.closeRef;
+            }
+          } catch {
+            recordedCloseRef = null;
+          }
+          if (recordedCloseRef === null || evidence.closeRef !== recordedCloseRef) {
+            return 'a close reference matching the recorded participant close';
+          }
+        }
+      }
       if (proof.kind === 'never-sent-pre-t1') {
         return proof.noAuthorizedLaunchProved === true
           ? null

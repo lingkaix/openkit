@@ -758,11 +758,11 @@ export function parseParticipantDisposeIntent(rawJson: string): DecodedParticipa
   refuseExecution('recovery_required', 'participant-dispose-intent-schema', 'load');
 }
 
-function readParticipantCloseDeadlineInTx(
+function readParticipantCloseCommitInTx(
   nanohostTx: StorageReadTx,
   sandboxRuntimeId: string,
   participantId: string
-): string | null {
+): ReturnType<typeof parseParticipantCloseIntent> | null {
   const row = nanohostTx.get<{ readonly intentJson: string }>(
     `SELECT intent_json AS intentJson
      FROM lifecycle_original_commits
@@ -777,8 +777,16 @@ function readParticipantCloseDeadlineInTx(
     `sp-j1-lost:${sandboxRuntimeId}:${participantId}`
   );
   if (!row) return null;
-  const decoded = parseParticipantCloseIntent(row.intentJson);
-  return decoded.kind === 'v1' ? decoded.intent.closeDeadlineAt : null;
+  return parseParticipantCloseIntent(row.intentJson);
+}
+
+function readParticipantCloseDeadlineInTx(
+  nanohostTx: StorageReadTx,
+  sandboxRuntimeId: string,
+  participantId: string
+): string | null {
+  const decoded = readParticipantCloseCommitInTx(nanohostTx, sandboxRuntimeId, participantId);
+  return decoded?.kind === 'v1' ? decoded.intent.closeDeadlineAt : null;
 }
 
 function validateParticipantDisposeIntentInTx(
@@ -4003,6 +4011,22 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         if (participant.state !== 'closing') {
           refuseExecution('worker_storage_fenced', 'participant-dispose-not-closing', 'execute');
         }
+        const closeCommit = readParticipantCloseCommitInTx(
+          ctx.readTx,
+          input.sandboxRuntimeId,
+          participant.participantId
+        );
+        if (
+          !closeCommit ||
+          closeCommit.kind !== 'v1' ||
+          closeCommit.intent.closeRef !== input.closeRef
+        ) {
+          refuseExecution(
+            'worker_storage_fenced',
+            'participant-dispose-close-ref-mismatch',
+            'execute'
+          );
+        }
         if (!ctx.coreTx) {
           refuseExecution('recovery_required', 'participant-dispose-core-view', 'load');
         }
@@ -4159,6 +4183,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             kind: 'participant-dispose',
             sandboxIncarnation: input.sandboxRuntimeId,
             participantId: participant.participantId,
+            closeRef: input.closeRef,
             workspaceCleanupVerified: true,
             proof:
               input.proof.kind === 'never-sent-pre-t1'
