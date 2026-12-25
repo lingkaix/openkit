@@ -47,6 +47,10 @@ export function createApp(input: {
     const known = projectOperationError(error) ?? projectOperationError(error.cause);
     if (known) return asOperationError(error, known);
     if (error instanceof HTTPException) return error.getResponse();
+    // The client closed the connection, and the work for it stopped. That is no fault of Core, and nobody
+    // reads the answer. The request log keeps the status that proxies use for it.
+    if (error.name === 'AbortError' && c.req.raw.signal.aborted)
+      return new Response(null, { status: 499 });
     console.error(error);
     return c.text('Internal Server Error', 500);
   });
