@@ -36,7 +36,8 @@ export interface AuthorityFactReader {
   readOwnedServerAdminTokens(userId: string): {
     readonly active: boolean;
     readonly tokens: readonly OpenKitAccessTokenRecord[];
-    readonly defaultTokenId: string | null;
+    /** Read only when a usable Token exists, because a stored default can be unreadable. */
+    readonly defaultTokenId: () => string | null;
   };
   readToken(tokenId: string): OpenKitAccessTokenRecord | null;
   readLineageToken(tokenId: string): OpenKitAccessTokenRecord | null;
@@ -118,8 +119,8 @@ export function resolveSessionAdminToken(
       readTokenLineage(reader, token, now) !== null
   );
   if (usable.length === 0) return null;
-  if (defaultTokenId && usable.some((token) => token.tokenId === defaultTokenId))
-    return defaultTokenId;
+  const chosen = defaultTokenId();
+  if (chosen && usable.some((token) => token.tokenId === chosen)) return chosen;
   return usable[0]?.tokenId ?? null;
 }
 

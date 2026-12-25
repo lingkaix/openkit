@@ -211,11 +211,11 @@ function txAuthorityReader(tx: StorageReadTx): AuthorityFactReader {
       tx.get<{ kind: string }>('SELECT kind FROM users WHERE id = ?', userId)?.kind ?? null,
     readOwnedServerAdminTokens: (userId) => {
       if (!isCanonicalUserActiveInTx(tx, userId))
-        return { active: false, tokens: [], defaultTokenId: null };
+        return { active: false, tokens: [], defaultTokenId: () => null };
       return {
         active: true,
         tokens: listOwnedServerAdminTokenRecordsInTx(tx, userId),
-        defaultTokenId: readDefaultServerAdminTokenIdInTx(tx, userId),
+        defaultTokenId: () => readDefaultServerAdminTokenIdInTx(tx, userId),
       };
     },
     readToken,

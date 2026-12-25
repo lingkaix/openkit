@@ -10,6 +10,7 @@ import {
 import { isCanonicalUserActive } from '../auth/canonical-user-records.js';
 import {
   insertOpenKitAccessTokenRecordInTx,
+  resolveSessionDeploymentAdminTokenIdInTx,
   revokeOpenKitAccessTokenRecordInTx,
   rotateOpenKitAccessTokenRecordInTx,
 } from '../auth/identity-tx.js';
@@ -81,6 +82,27 @@ describe('canonical user lifecycle', () => {
         .run('2026-07-19T01:02:03.000Z', 'usr_00000000-0000-745a-abae-746e1401d9c4');
 
       expect(isCanonicalUserActive(coreDb, 'usr_00000000-0000-745a-abae-746e1401d9c4')).toBe(false);
+    } finally {
+      coreDb.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('finds no administrator, and no error, when a person without a usable Token has an unreadable default', () => {
+    const root = mkdtempSync(join(tmpdir(), 'openkit-user-default-token-'));
+    const coreDb = openCoreDb(root);
+    const userId = 'usr_00000000-0000-745a-abae-746e1401d9c4';
+
+    try {
+      applyMigrations(coreDb);
+      insertUser(coreDb);
+      coreDb.sqlite
+        .prepare(
+          'INSERT INTO server_settings (key, value, updated_at, schema_version) VALUES (?, ?, ?, 99)'
+        )
+        .run(`auth.default_server_admin_token.${userId}`, '{}', '2026-07-19T00:00:00.000Z');
+
+      expect(resolveSessionDeploymentAdminTokenIdInTx(txAdapter(coreDb), userId)).toBeNull();
     } finally {
       coreDb.sqlite.close();
       rmSync(root, { recursive: true, force: true });

@@ -273,7 +273,7 @@ function snapshotAuthorityReader(
       return {
         active: user.active,
         tokens: user.ownedServerAdminTokens,
-        defaultTokenId: user.defaultServerAdminTokenId ?? null,
+        defaultTokenId: () => user.defaultServerAdminTokenId ?? null,
       };
     },
     readToken: (tokenId) => readTokenFromAuthority(authority, tokenId),
