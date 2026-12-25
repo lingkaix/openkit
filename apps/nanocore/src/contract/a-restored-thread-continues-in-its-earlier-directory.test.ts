@@ -12,16 +12,14 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import {
   completeTurn,
   endOfTask,
-  eventually,
   type OutsideHost,
   openWorkers,
   seedWorkers,
   startTask,
   type WorkerSeed,
   type WorkerTask,
-  workerTurn,
 } from '../test-support/outside-host.js';
-import { heldSandboxes, PATIENCE, released, restart } from '../test-support/worker-files.js';
+import { PATIENCE, released, restart } from '../test-support/worker-files.js';
 
 /*
  * After a Workspace restore, a person may choose the earlier directory of a Thread even when the
@@ -631,8 +629,9 @@ describe('a restored Thread continues in its earlier directory', () => {
 
       await restoreBackup(core, backup);
 
-      // Pause Host reading so the Worker completes while no capture has gone out yet.
-      host.reads = false;
+      // Return transient effect_failed on the first pass so the Turn ends with the Sandbox still
+      // held for post-done retry and the cursor still at the pruned backup base.
+      host.collected = (mode) => (mode === 'capture' ? { outcome: 'effect_failed' } : undefined);
       host.worker = completeTurn;
       const choice = await earlierDirectoryChoice(core);
       const lateTask: WorkerTask = {
@@ -646,14 +645,8 @@ describe('a restored Thread continues in its earlier directory', () => {
           )
         ).turn.id as string,
       };
-      await workerTurn(host, lateTask);
-      await eventually(
-        'Sandbox waiting for collection',
-        async () => (await heldSandboxes(core, seed))[0],
-        host
-      );
-      // Wait for Worker completion to settle so Core is strictly in post-done collection.
-      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      const lateEnd = await endOfTask(core, host, lateTask, owner);
+      expect(lateEnd.error?.code).toBe('workspace_collection_failed');
       await core.kill();
       await host.disconnect();
 
@@ -667,15 +660,12 @@ describe('a restored Thread continues in its earlier directory', () => {
           ? hostPatch('now')
           : undefined;
       const beforeLate = host.collections.length;
-      host.reads = true;
       await host.connect();
-      const lateEnd = await endOfTask(lateCore, host, lateTask, owner);
       await released(lateCore, seed);
       // Late start sent ONLY the 1 allowed request (which returned accepted_base_unknown), moved cursor to EMPTY_DIRECTORY, and ended without a second request.
       const lateCalls = host.collections.slice(beforeLate);
       expect(lateCalls).toHaveLength(1);
       expect(lateCalls[0]?.acceptedBase).not.toEqual(EMPTY_DIRECTORY);
-      expect(lateEnd.error?.code).toBe('workspace_collection_failed');
 
       // The next Task now finds the cursor already at EMPTY_DIRECTORY and collects on its first request.
       const beforeFollow = host.collections.length;
