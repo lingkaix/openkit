@@ -59613,8 +59613,7 @@
                                 "type": "string",
                                 "enum": [
                                   "allowed",
-                                  "denied",
-                                  "waiting-approval"
+                                  "denied"
                                 ]
                               },
                               "permissionDecisionId": {
@@ -59624,24 +59623,12 @@
                               "capabilityCallId": {
                                 "type": "string",
                                 "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                              },
-                              "connectionRef": {
-                                "anyOf": [
-                                  {
-                                    "type": "string",
-                                    "maxLength": 512
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ]
                               }
                             },
                             "required": [
                               "outcome",
                               "permissionDecisionId",
-                              "capabilityCallId",
-                              "connectionRef"
+                              "capabilityCallId"
                             ],
                             "additionalProperties": false
                           },
@@ -62981,8 +62968,7 @@
                                   "type": "string",
                                   "enum": [
                                     "allowed",
-                                    "denied",
-                                    "waiting-approval"
+                                    "denied"
                                   ]
                                 },
                                 "permissionDecisionId": {
@@ -62992,24 +62978,12 @@
                                 "capabilityCallId": {
                                   "type": "string",
                                   "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                                },
-                                "connectionRef": {
-                                  "anyOf": [
-                                    {
-                                      "type": "string",
-                                      "maxLength": 512
-                                    },
-                                    {
-                                      "type": "null"
-                                    }
-                                  ]
                                 }
                               },
                               "required": [
                                 "outcome",
                                 "permissionDecisionId",
-                                "capabilityCallId",
-                                "connectionRef"
+                                "capabilityCallId"
                               ],
                               "additionalProperties": false
                             },
@@ -66807,8 +66781,7 @@
                           "type": "string",
                           "enum": [
                             "allowed",
-                            "denied",
-                            "waiting-approval"
+                            "denied"
                           ]
                         },
                         "permissionDecisionId": {
@@ -66818,24 +66791,12 @@
                         "capabilityCallId": {
                           "type": "string",
                           "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                        },
-                        "connectionRef": {
-                          "anyOf": [
-                            {
-                              "type": "string",
-                              "maxLength": 512
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
                         }
                       },
                       "required": [
                         "outcome",
                         "permissionDecisionId",
-                        "capabilityCallId",
-                        "connectionRef"
+                        "capabilityCallId"
                       ],
                       "additionalProperties": false
                     },
@@ -70209,8 +70170,7 @@
                                   "type": "string",
                                   "enum": [
                                     "allowed",
-                                    "denied",
-                                    "waiting-approval"
+                                    "denied"
                                   ]
                                 },
                                 "permissionDecisionId": {
@@ -70220,24 +70180,12 @@
                                 "capabilityCallId": {
                                   "type": "string",
                                   "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                                },
-                                "connectionRef": {
-                                  "anyOf": [
-                                    {
-                                      "type": "string",
-                                      "maxLength": 512
-                                    },
-                                    {
-                                      "type": "null"
-                                    }
-                                  ]
                                 }
                               },
                               "required": [
                                 "outcome",
                                 "permissionDecisionId",
-                                "capabilityCallId",
-                                "connectionRef"
+                                "capabilityCallId"
                               ],
                               "additionalProperties": false
                             },
@@ -80283,8 +80231,7 @@
                             "type": "string",
                             "enum": [
                               "allowed",
-                              "denied",
-                              "waiting-approval"
+                              "denied"
                             ]
                           },
                           "permissionDecisionId": {
@@ -80294,24 +80241,12 @@
                           "capabilityCallId": {
                             "type": "string",
                             "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                          },
-                          "connectionRef": {
-                            "anyOf": [
-                              {
-                                "type": "string",
-                                "maxLength": 512
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
                           }
                         },
                         "required": [
                           "outcome",
                           "permissionDecisionId",
-                          "capabilityCallId",
-                          "connectionRef"
+                          "capabilityCallId"
                         ],
                         "additionalProperties": false
                       },
@@ -193932,5 +193867,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:6e45b5ae4dfc191e2b5dc61fb29960f2598d35453cfa81433ebea31d1a2585ba"
+  "x-openkit-source-digest": "sha256:42912828a2382213d028b119255739126af262e9a168930ce387e5caad5fc6a6"
 }

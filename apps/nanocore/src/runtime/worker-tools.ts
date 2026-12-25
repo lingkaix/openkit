@@ -69,7 +69,7 @@ import {
   createOpenkitWorkTools,
   pendingResult,
 } from './openkit-work-tools.js';
-import type { ShownCall } from './server-call-item.js';
+import { type ShownCall, serverCallDecisionId } from './server-call-item.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';
 import { createSecretCheck } from './worker-file-secrets.js';
 import {
@@ -759,7 +759,7 @@ export function createWorkerTools(
       { policyRevision, refusal }: Checked<unknown>,
       isFirst: boolean
     ): PreparedControlPermissionDecision => ({
-      decisionId: isFirst ? deriveEntityId('pd', ['tool_call', id]) : allocateEntityId('pd'),
+      decisionId: isFirst ? serverCallDecisionId(id) : allocateEntityId('pd'),
       action: 'tool.use',
       result: refusal ? 'deny' : 'allow',
       reasonCode: refusal ? (refusal.code ?? 'mcp_call_denied') : 'workspace_role_allows_tool_use',

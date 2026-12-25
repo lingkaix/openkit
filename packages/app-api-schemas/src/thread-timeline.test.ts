@@ -167,10 +167,9 @@ describe('bounded Thread timeline contract', () => {
 
   it('requires exact typed policy references and a recorded outcome', () => {
     const badge = {
-      outcome: 'waiting-approval',
+      outcome: 'allowed',
       permissionDecisionId: 'pd_00000000-0000-7000-8000-000000000001',
       capabilityCallId: 'cap_00000000-0000-7000-8000-000000000001',
-      connectionRef: null,
     };
     expect(TimelinePolicyBadgeSchema.safeParse(badge).success).toBe(true);
     expect(

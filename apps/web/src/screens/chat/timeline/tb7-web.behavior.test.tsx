@@ -26,7 +26,7 @@ function item(extra: Record<string, unknown>): ThreadItem {
 }
 
 function badge(
-  outcome: 'allowed' | 'denied' | 'waiting-approval',
+  outcome: 'allowed' | 'denied',
   capabilityCallId: string,
   permissionDecisionId: string
 ): NonNullable<TimelineItem['policy']> {
@@ -34,7 +34,6 @@ function badge(
     outcome,
     capabilityCallId,
     permissionDecisionId,
-    connectionRef: 'do-not-show-connection',
   };
 }
 
@@ -53,15 +52,6 @@ function renderRun(lens: 'work' | 'full', coverage: 'complete' | 'partial') {
     result: 'ok',
     error: null,
     durationMs: 10,
-  });
-  const waiting = item({
-    type: 'tool-call',
-    tool: 'lint',
-    server: null,
-    arguments: null,
-    result: null,
-    error: null,
-    durationMs: null,
   });
   const denied = item({
     type: 'tool-call',
@@ -89,7 +79,7 @@ function renderRun(lens: 'work' | 'full', coverage: 'complete' | 'partial') {
     exitCode: 0,
     durationMs: 10,
   });
-  const items = [plan, allowed, waiting, denied, unlabeled, command];
+  const items = [plan, allowed, denied, unlabeled, command];
   const turn: TimelineTurn = {
     id: turnId,
     status: 'completed',
@@ -122,7 +112,6 @@ function renderRun(lens: 'work' | 'full', coverage: 'complete' | 'partial') {
   };
   const policies = [
     { id: allowed.id, policy: badge('allowed', 'call-allowed', 'decision-allowed') },
-    { id: waiting.id, policy: badge('waiting-approval', 'call-waiting', 'decision-waiting') },
     { id: denied.id, policy: badge('denied', 'call-denied', 'decision-denied') },
     { id: unlabeled.id, policy: null },
     { id: command.id, policy: badge('allowed', 'call-command', 'decision-command') },
@@ -165,20 +154,13 @@ describe('timeline evidence, policy, and plan segments', () => {
     );
   });
 
-  it('shows waiting, denied, and allowed badges only for full tool calls', () => {
+  it('shows denied and allowed badges only for full tool calls', () => {
     renderRun('work', 'complete');
-    expect(screen.queryByRole('link', { name: 'Waiting for approval' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Denied by policy' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Allowed by policy' })).not.toBeInTheDocument();
 
     cleanup();
     renderRun('full', 'complete');
-    const waiting = screen.getByRole('link', { name: 'Waiting for approval' });
-    expect(waiting).toHaveAttribute(
-      'href',
-      '/workspace/usage?capabilityCallId=call-waiting&decision=decision-waiting'
-    );
-    expect(waiting.textContent).not.toMatch(/denied/i);
     expect(screen.getByRole('link', { name: 'Denied by policy' })).toHaveAttribute(
       'href',
       '/workspace/usage?capabilityCallId=call-denied&decision=decision-denied'
@@ -189,8 +171,7 @@ describe('timeline evidence, policy, and plan segments', () => {
     );
     expect(screen.getByText('preview')).toBeInTheDocument();
     expect(screen.getByText('npm test')).toBeInTheDocument();
-    expect(screen.getAllByRole('link', { name: /policy|approval/ })).toHaveLength(3);
-    expect(screen.queryByText('do-not-show-connection')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('link', { name: /policy|approval/ })).toHaveLength(2);
   });
 
   it('shows recorded segment counts and says when coverage is partial', () => {

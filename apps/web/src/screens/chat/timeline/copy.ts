@@ -125,7 +125,6 @@ export const timelineCopy = {
   auditRecords: 'Audit records for this run',
   allowedByPolicy: 'Allowed by policy',
   deniedByPolicy: 'Denied by policy',
-  waitingForApproval: 'Waiting for approval',
   planSegments: 'Plan progress',
   segmentSteps: '{title} · {count} steps',
   segmentsPartial: 'These counts are incomplete.',

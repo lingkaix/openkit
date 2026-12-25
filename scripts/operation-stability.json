@@ -1212,7 +1212,7 @@
     "thread.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:d0f792ead15dda2b71834bc32d0b862ca3483dc6e226627a1a068b4082e15b3e"
+      "digest": "sha256:2f6c558af4cee31e70008aa8d0f71d26727e38ebf344a8626da8231feed8da0a"
     },
     "thread.item-body": {
       "stability": "release-coupled",

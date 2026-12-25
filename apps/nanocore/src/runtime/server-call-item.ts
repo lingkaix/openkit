@@ -37,6 +37,10 @@ export interface ShownCall {
 export const serverCallItemId = (callId: string): string =>
   deriveEntityId('it', [callId, 'tool-call']);
 
+/** The decision with which Policy let a call start or refused it. A later refusal has another ID. */
+export const serverCallDecisionId = (callId: string): string =>
+  deriveEntityId('pd', ['tool_call', callId]);
+
 /**
  * The Item for a call that ends now, or null when its Thread shows the call in another way or its Turn
  * takes no Item any more.

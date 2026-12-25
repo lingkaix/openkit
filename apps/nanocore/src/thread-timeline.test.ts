@@ -11,8 +11,10 @@ import {
 } from './capability/usage-ledger.js';
 import { pendingRequestAttention } from './history-attention.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
+import { recordPermissionDecisionOffMain } from './policy/policy-storage.js';
 import { createGate } from './runtime/gate.js';
 import { readReadableCounts } from './runtime/readable-counts.js';
+import { serverCallDecisionId, serverCallItemId } from './runtime/server-call-item.js';
 import { openThread } from './runtime/thread-commands.js';
 import { mayReadItem, workspaceHistory } from './runtime/work-history.js';
 import { createTurn, endTurn, recordTurn } from './runtime/work-history-writes.js';
@@ -366,6 +368,70 @@ it('adds up what every call of a run used, and says when that is not all', async
 
   auditOpen = false;
   expect(await run(turnId, MEMBER)).toEqual({ usage: null, fallback: null });
+});
+
+it('says what Policy decided about a Tool call only when the record and the end of the call agree', async () => {
+  const { dataRoot, workspaceId } = fixture;
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+  const calls = [
+    { status: 'completed', result: 'allow', outcome: 'allowed' },
+    { status: 'declined', result: 'deny', outcome: 'denied' },
+    // Policy stopped it after its start, or the server failed. The call does not name which.
+    { status: 'failed', result: 'allow', outcome: null },
+    { status: 'declined', result: 'allow', outcome: null },
+    { status: 'completed', result: 'deny', outcome: null },
+    { status: 'completed', result: null, outcome: null },
+  ] as const;
+  const known = calls.map((call) => ({ ...call, callId: allocateEntityId('cap') }));
+  for (const { callId, result } of known) {
+    if (!result) continue;
+    const decision = {
+      decisionId: serverCallDecisionId(callId),
+      action: 'tool.use',
+      result,
+      reasonCode: 'test',
+      subjectSummary: {},
+      resourceSummary: {},
+      contextSummary: { capabilityCallId: callId },
+      enforcementPoint: 'worker.tool-call',
+      policyEngineVersion: 'test',
+      policySnapshotId: 'pol_v1',
+      now: TIME,
+    };
+    await recordPermissionDecisionOffMain(dataRoot, target, {
+      ownerScope: 'workspace',
+      workspaceId,
+      decision,
+    });
+  }
+  const turnId = await finishedTurn((turn) =>
+    known.map(({ callId, status }) =>
+      item(turn, {
+        id: serverCallItemId(callId),
+        causationId: callId,
+        type: 'tool-call',
+        server: 'team-tool',
+        tool: 'echo',
+        status,
+        ...{ arguments: null, result: null, error: null, durationMs: 1 },
+      })
+    )
+  );
+  const shown = async () =>
+    (await timeline({ view: 'items', turnId })).items.map(({ policy }) => policy ?? null);
+  expect(await shown()).toEqual(
+    known.map(({ callId, outcome }) =>
+      outcome === null
+        ? null
+        : {
+            outcome,
+            permissionDecisionId: serverCallDecisionId(callId),
+            capabilityCallId: callId,
+          }
+    )
+  );
+  auditOpen = false;
+  expect(await shown()).toEqual(known.map(() => null));
 });
 
 it('stays inside its size limit when every run holds long texts', async () => {

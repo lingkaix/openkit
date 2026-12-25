@@ -140,12 +140,11 @@ export const TimelineSteerStateSchema = z.object({
     .optional(),
 });
 
-/** Recorded MCP policy only; absence is not permission and a pending approval is not denial. */
+/** What Policy decided about a call to a tool server of the team. Absence is not permission. */
 export const TimelinePolicyBadgeSchema = z.object({
-  outcome: z.enum(['allowed', 'denied', 'waiting-approval']),
+  outcome: z.enum(['allowed', 'denied']),
   permissionDecisionId: PermissionDecisionIdSchema,
   capabilityCallId: CapabilityCallIdSchema,
-  connectionRef: z.string().max(512).nullable(),
 });
 
 /** One recorded plan-step interval, counted by original publication positions rather than clocks. */

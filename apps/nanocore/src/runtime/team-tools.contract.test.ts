@@ -289,7 +289,19 @@ const shownIn = async (core: Core, task: WorkerTask) =>
     ({ type }: { type: string }) => type === 'tool-call'
   );
 
-it('shows each call of the server once in the Thread, with how it ended', async () => {
+/** What the page of the Thread says that Policy decided about each Tool call of one Turn. */
+const policyIn = async (core: Core, { workspaceId, threadId, turnId }: WorkerTask) =>
+  ok(
+    await core.call(
+      'thread.timeline',
+      { workspaceId, threadId, turnId, view: 'items' },
+      seed.team.owner.session
+    )
+  )
+    .items.filter(({ type }: { type: string }) => type === 'tool-call')
+    .map(({ id, policy }: { id: string; policy?: object }) => ({ id, policy }));
+
+it('shows each call of the server once in the Thread, with how it ended and what Policy decided', async () => {
   const { core, host, task, worker } = await running();
   const { workspaceId, owner } = seed.team;
   await call(worker, 'hello', 1);
@@ -349,10 +361,31 @@ it('shows each call of the server once in the Thread, with how it ended', async 
     expect(capabilityCalls).toContainEqual(
       expect.objectContaining({ id: causationId, itemId: id })
     );
-  const { threadId, turnId } = task;
-  const run = { workspaceId, threadId, turnId, view: 'items' };
-  const timeline = await core.call('thread.timeline', run, owner.session);
-  for (const { id } of shown) expect(JSON.stringify(ok(timeline))).toContain(id);
+  const page = await policyIn(core, task);
+  expect(page).toEqual(
+    shown.map(({ id, status, causationId }: Record<string, string>) => ({
+      id,
+      policy:
+        status === 'completed'
+          ? {
+              outcome: 'allowed',
+              capabilityCallId: causationId,
+              permissionDecisionId: expect.any(String),
+            }
+          : undefined,
+    }))
+  );
+  // The Policy result leads to a decision that the person can open.
+  const { permissionDecisions } = ok(
+    await core.call('permission.workspace-list', { workspaceId }, owner.session)
+  );
+  expect(permissionDecisions).toContainEqual(
+    expect.objectContaining({
+      decisionId: page[0].policy.permissionDecisionId,
+      result: 'allow',
+      contextSummary: expect.objectContaining({ capabilityCallId: shown[0].causationId }),
+    })
+  );
 
   accepted(await worker.finish());
   await endOfTask(core, host, task, owner);
@@ -555,6 +588,9 @@ it('shows a call that Policy refuses as declined, and one that waits for a perso
   await call(refusing.worker, 'no');
   expect(await shownIn(refusing.core, refusing.task)).toMatchObject([
     { status: 'declined', arguments: { message: 'no' }, result: null, error: expect.any(String) },
+  ]);
+  expect(await policyIn(refusing.core, refusing.task)).toMatchObject([
+    { policy: { outcome: 'denied' } },
   ]);
 
   const asking = await running(await restrictTool(seed, 'echo', 'require_approval', SERVER));

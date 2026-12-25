@@ -11,25 +11,16 @@ import { useRunItemWindow } from './use-timeline-window';
 
 type RecordedPlan = NonNullable<TimelineRunEntry['planSegments']>;
 
-function policyLabel(outcome: string): string | null {
-  if (outcome === 'allowed') return timelineCopy.allowedByPolicy;
-  if (outcome === 'denied') return timelineCopy.deniedByPolicy;
-  if (outcome === 'waiting-approval') return timelineCopy.waitingForApproval;
-  return null;
-}
-
 /** Full-lens tool-call badge. A missing or null policy renders nothing. */
 export function PolicyBadge({ policy }: { policy: TimelineItem['policy'] }) {
-  const label = policy ? policyLabel(policy.outcome) : null;
-  if (!policy || !label) return null;
-  const params = new URLSearchParams();
-  if (policy.capabilityCallId.length > 0) params.set('capabilityCallId', policy.capabilityCallId);
-  if (policy.permissionDecisionId.length > 0) params.set('decision', policy.permissionDecisionId);
-  const search = params.toString();
-  if (search.length === 0) return <span>{label}</span>;
+  if (!policy) return null;
+  const params = new URLSearchParams({
+    capabilityCallId: policy.capabilityCallId,
+    decision: policy.permissionDecisionId,
+  });
   return (
-    <Link to={`/workspace/usage?${search}`} className="text-accent-content underline">
-      {label}
+    <Link to={`/workspace/usage?${params}`} className="text-accent-content underline">
+      {policy.outcome === 'allowed' ? timelineCopy.allowedByPolicy : timelineCopy.deniedByPolicy}
     </Link>
   );
 }

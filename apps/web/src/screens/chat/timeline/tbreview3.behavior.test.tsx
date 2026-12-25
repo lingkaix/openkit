@@ -224,7 +224,6 @@ function fixture() {
                     outcome: 'allowed',
                     capabilityCallId,
                     permissionDecisionId,
-                    connectionRef: null,
                   }
                 : null
             ),

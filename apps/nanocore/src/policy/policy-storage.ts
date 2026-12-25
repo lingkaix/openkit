@@ -472,6 +472,21 @@ function permissionAuditSeverity(result: PermissionDecisionResult): 'info' | 'wa
   return result === 'error' ? 'error' : 'warning';
 }
 
+/** The result of one decision about this Workspace, or null when no such decision is stored. */
+export function readPermissionDecisionResultInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  decisionId: string
+): PermissionDecisionResult | null {
+  const row = tx.get<PermissionDecisionRow>(
+    `SELECT ${PERMISSION_DECISION_COLUMNS} FROM permission_decisions
+     WHERE decision_id = ? AND owner_scope = 'workspace' AND workspace_id = ?`,
+    decisionId,
+    workspaceId
+  );
+  return row ? readPermissionDecisionRowV1(row).result : null;
+}
+
 /** Counts exact statement consumption from immutable final allows inside a read or write tx. */
 export function readPolicyStatementUseCountInTx(
   tx: StorageReadTx,

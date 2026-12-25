@@ -3,12 +3,14 @@ import type { TimelineItem } from '@openkit/app-api-schemas';
 import { contractsPort, type Item, ItemSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { previewUtf8 } from '../bounded-read-text.js';
+import { readPermissionDecisionResultInTx } from '../policy/policy-storage.js';
 import {
   StoredTaskSteerDispositionV1ReaderSchema,
   StoredTaskSteerReportV1Schema,
 } from '../storage/retained-work-items-v1.js';
 import { itemBodyText } from '../thread-item-body.js';
 import { readSteerMembers } from './history-items.js';
+import { serverCallDecisionId, serverCallItemId } from './server-call-item.js';
 import { type ItemPlace, readItemPlace, type TimelineReader } from './thread-timeline-windows.js';
 import { steerRefusalOf } from './turn-execution.js';
 
@@ -37,6 +39,7 @@ export function presentItem(
     actor: 'actor' in item ? item.actor : null,
     argumentDigest: argumentDigest(item),
     steer: steerState(reader, item),
+    ...policyResult(reader, item),
   };
   const complete = { ...base, detail: { kind: 'complete' as const, value: item } };
   const { previewBytes } = reader.shape.limits;
@@ -66,6 +69,29 @@ export function presentItem(
     };
     if (size === 0 || jsonBytes(result) <= budget) return result;
   }
+}
+
+/**
+ * What Policy decided about a call to a tool server of the team, for a reader of the audit records.
+ * Only a call that completed was surely allowed, and only a declined one refused: Policy can also stop
+ * a call that it let start, and that later decision is not named by the call. Silence is no permission.
+ */
+function policyResult(
+  { tx, owner, mayReadAudit }: TimelineReader,
+  item: Item
+): Pick<TimelineItem, 'policy'> {
+  const callId = item.causationId;
+  if (!mayReadAudit || item.type !== 'tool-call' || !callId || item.id !== serverCallItemId(callId))
+    return {};
+  const permissionDecisionId = serverCallDecisionId(callId);
+  const result = readPermissionDecisionResultInTx(tx, owner.workspaceId, permissionDecisionId);
+  const outcome =
+    result === 'allow' && item.status === 'completed'
+      ? 'allowed'
+      : result === 'deny' && item.status === 'declined'
+        ? 'denied'
+        : null;
+  return outcome ? { policy: { outcome, permissionDecisionId, capabilityCallId: callId } } : {};
 }
 
 /** Identifies the complete input of a call, so that a reader can tell a retry from another call. */
