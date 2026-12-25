@@ -4,7 +4,6 @@ import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
-import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { switchOf } from '../test-support/conversation-policy.js';
 import {
   type Core,
@@ -22,6 +21,7 @@ import {
   startModelProvider,
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
+import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 // A-POL-15: a new installation answers in private and shared conversations until somebody decides otherwise.
 
