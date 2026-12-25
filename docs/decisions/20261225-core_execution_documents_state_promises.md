@@ -28,7 +28,7 @@ Engineering Doctrine D-P6, D-P9, D-P11 and D-P12; the Keep Test, the placement t
 
 A create or a delete of one Sandbox whose result is not proved holds that Sandbox only. The transition S10 of the lifecycle contract and the promises A-SBX-43, A-SBX-78, A-FLT-37 and A-FLT-53 already said so, while the runtime model ended the whole Host Epoch. The runtime model now says the same as they do. A proved fault of the shared parts of the Host still ends the Epoch. The sentence that ended the Epoch when the stop of a Sandbox could not start in time contradicted the same rule and is replaced: a stop of the Sandbox ends a read of its files. This changes one statement that `docs/decisions/20261223-turn_and_sandbox_end_separately.md` introduced.
 
-The code of the Host does not follow this rule yet, because it followed the earlier text. This is an open gap of the product, not of the rule. `apps/nanohost/src/workers/sandbox_worker.rs` ends the Epoch when the create of one Sandbox has no usable result, and `apps/nanohost/src/exec_core/host_control.rs` ends it when a stop waits too long for its start. `apps/nanohost/README.md` describes that behaviour and changes together with the code.
+The code of the Host followed the earlier text and ended the Epoch when the create of one Sandbox had no usable result, or when a stop waited too long for its start. The commit 4f30cd1af closes this gap: an open start or stop holds only its own Sandbox. `apps/nanohost/src/boundary_tests/one_open_result_tests.rs` observes it, and `apps/nanohost/README.md` describes it.
 
 Each of the 138 promises names the cases that observe it. "review" stays where these cases do not cover the whole promise. No text and no tier of a numbered promise changes.
 
