@@ -1065,8 +1065,8 @@ export class KnowledgeNotebook {
     let mergeBase: string;
     try {
       mergeBase = (await this.gitAsync(['merge-base', revision, published])).trim();
-    } catch {
-      throw new NotebookError('invalid_request');
+    } catch (error) {
+      throw new NotebookError('invalid_request', undefined, undefined, undefined, { cause: error });
     }
     if (mergeBase !== revision) throw new NotebookError('invalid_request');
     await this.inspectRevisionAsync(revision);

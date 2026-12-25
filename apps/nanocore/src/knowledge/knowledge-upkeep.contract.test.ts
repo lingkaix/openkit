@@ -633,6 +633,9 @@ it('knowledge.schema.preview: omits masked pages and open Proposals targeting ma
   expect(report.inventoryComplete).toBe(true);
   expect(report.records.map((entry: { path: string }) => entry.path)).not.toContain('hidden.md');
   expect(report.records.map((entry: { path: string }) => entry.path)).toContain('visible.md');
-  const proposalIds = family(report, 'proposals').records.map((entry: { id: string }) => entry.id);
+  const proposalFamily = family(report, 'proposals') as unknown as {
+    readonly records: readonly { readonly id: string }[];
+  };
+  const proposalIds = proposalFamily.records.map((entry) => entry.id);
   expect(proposalIds).not.toContain(hiddenProposalId);
 });
