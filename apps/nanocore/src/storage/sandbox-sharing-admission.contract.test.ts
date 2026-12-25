@@ -22,19 +22,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import {
-  mutateExecutionSandboxLifecycleOffMain,
-  type OpenExecutionSandboxSummary,
-} from '../storage/execution-turn-storage-ops.js';
-import { coreDbPath, serverStoragePath } from '../storage/fs-layout.js';
-import { applyServerOwnerJournal } from '../storage/migrate.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { createStorageFixture } from '../storage/test-support/storage-fixture.js';
-import { recordNanoHostDatabase } from '../storage/user-database.js';
-import { mutateWorkerStorageBindingOffMain } from '../storage/worker-storage-binding-storage-ops.js';
-import { createVaultGrantOffMain, createVaultReferenceOffMain } from '../vault/vault-storage.js';
-import { mutateNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
+import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
 import {
   computeSandboxCompatibilityKeyV2,
   evaluateSandboxSharingAdmission,
@@ -43,13 +31,25 @@ import {
   SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
   SHARED_SANDBOX_EXPOSURE_VERSION,
   type SharingWorkerContext,
-} from './sandbox-sharing-admission.js';
-import { workspaceHistory } from './work-history.js';
-import { createThread } from './work-history-writes.js';
+} from '../runtime/sandbox-sharing-admission.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createThread } from '../runtime/work-history-writes.js';
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
-} from './worker-storage-binding-records.js';
+} from '../runtime/worker-storage-binding-records.js';
+import { createVaultGrantOffMain, createVaultReferenceOffMain } from '../vault/vault-storage.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import {
+  mutateExecutionSandboxLifecycleOffMain,
+  type OpenExecutionSandboxSummary,
+} from './execution-turn-storage-ops.js';
+import { coreDbPath, serverStoragePath } from './fs-layout.js';
+import { applyServerOwnerJournal } from './migrate.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture } from './test-support/storage-fixture.js';
+import { recordNanoHostDatabase } from './user-database.js';
+import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 
 const BASE_TIME = '2026-12-25T10:00:00.000Z';
 const IMAGE_DIGEST = `sha256:${'a'.repeat(64)}`;
