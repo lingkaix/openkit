@@ -171569,7 +171569,8 @@
                     "type": "object",
                     "properties": {
                       "content": {
-                        "type": "string"
+                        "type": "string",
+                        "maxLength": 262144
                       },
                       "digest": {
                         "type": "string",
@@ -195009,5 +195010,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:a4fea318d97d1aba27fb6bcd4a35310c2f59524cea7da4842482d79e6bfda327"
+  "x-openkit-source-digest": "sha256:045722df260fcd8be6c0bec413ce8a28a08b397408ccec63e0cd4294a278c2a7"
 }
