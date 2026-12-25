@@ -185,7 +185,7 @@ export function createCommunicationCredentialOperationImplementations(
   const communicationUnavailable = () =>
     new OperationError('channel_storage_unavailable', 'Communication storage is unavailable.', 503);
   const runs = async (userId: string) => {
-    const owned = [];
+    const owned: ReturnType<WorkerControlGateway['listCredentialRuns']> = [];
     for (const run of owners.workerControlGateway?.listCredentialRuns() ?? []) {
       const admission = await findSchedulerAdmissionForTurnOffMain(storage().dataRoot, run);
       if (admission && responsibleUserIdForActor(admission.triggerActor) === userId)
