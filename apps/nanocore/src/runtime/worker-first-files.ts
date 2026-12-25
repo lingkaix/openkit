@@ -1,5 +1,6 @@
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import type { AttachedWorkerGitSourceState } from '../storage/execution-turn-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import type { workspaceTarget } from '../storage/workspace-target.js';
 import {
@@ -39,17 +40,25 @@ export async function acceptFirstFiles(
     readonly commit: string | null;
     /** The commit that the Worker checked out now, or null when it checked out none. */
     readonly checkedOut: string | null;
-    /** Whether an earlier Worker already worked in this directory without a cursor in this Workspace (after a backup). */
+    /** Whether an earlier Worker already worked in this directory without a cursor. */
     readonly hasEarlierWorkers?: boolean | undefined;
+    /** Whether earlier Workers in this directory used Git, had none, or could not be verified. */
+    readonly earlierGitSourceState?: AttachedWorkerGitSourceState | undefined;
     /** Lets the Host read the directory. */
     readonly collect: () => Promise<Readonly<Record<string, unknown>>>;
   },
   signal: AbortSignal
 ): Promise<WorkspaceSnapshotPair> {
-  const { identity, commit, checkedOut, hasEarlierWorkers, collect } = input;
+  const { identity, commit, checkedOut, hasEarlierWorkers, earlierGitSourceState, collect } = input;
   if (hasEarlierWorkers) {
-    if (commit !== null || checkedOut !== null)
-      throw unknownStart('The earlier directory has Git work that began after the backup.');
+    if (commit !== null || checkedOut !== null || earlierGitSourceState === 'git')
+      throw unknownStart(
+        'The earlier directory already has Git work, and Core has no record of the commit with which it began.'
+      );
+    if (earlierGitSourceState === 'unknown')
+      throw unknownStart(
+        'The earlier directory already has work whose repository source Core cannot verify, and Core has no record of the commit with which it began.'
+      );
     const publish = (baseline: FilesBaselinePublishInput) =>
       getCoreStorageClient(dataRoot).write(
         target,

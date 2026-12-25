@@ -1049,7 +1049,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
     op: 'files.sync.list',
     families: ['workspace'],
     readsCore: true,
-    readsNanoHost: true,
+    readsNanoHost: 'optional',
     validateInput: (payload: unknown) => {
       const workspaceId = requireField(payload, 'workspaceId');
       const caller = parseStorageCaller((payload as { caller?: unknown } | null)?.caller);
@@ -1204,7 +1204,11 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
               input.query.threadId,
               input.query.turnId,
               visibility.canReadThread,
-              { coreTx: ctx.coreTx, nanohostTx: ctx.nanohostTx }
+              {
+                coreTx: ctx.coreTx,
+                nanohostTx: ctx.nanohostTx,
+                nanohostUnavailable: ctx.nanohostUnavailable,
+              }
             );
           case 'input-snapshots':
             return listWorkspaceInputSnapshots(ctx.tx, input.workspaceId).filter((snapshot) =>

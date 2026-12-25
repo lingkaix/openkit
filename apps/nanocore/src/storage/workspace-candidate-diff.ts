@@ -1031,6 +1031,7 @@ export interface ReviewProjectionMeta {
 export interface TurnChangesExtraReads {
   readonly coreTx?: StorageReadTx | undefined;
   readonly nanohostTx?: StorageReadTx | undefined;
+  readonly nanohostUnavailable?: boolean | undefined;
 }
 
 function comparisonScopeOf(
@@ -1075,17 +1076,50 @@ function readEmptiedDirectoryOutcome(
   row: {
     readonly rowid: number;
     readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly launchId: string;
+    readonly packageSnapshotId: string;
+    readonly sandboxId: string;
     readonly storageRef: string;
     readonly workSlot: string;
     readonly collectionId: string;
   }
 ): EmptiedDirectoryOutcome | null {
   if (!extra?.coreTx) return null;
-  const spec = readCommittedNoNewHeadSpecInTx(extra.coreTx, {
-    storageRef: row.storageRef,
-    workSlot: row.workSlot,
-    collectionId: row.collectionId,
-  });
+  // Cheap Workspace check first: without an earlier accepted review, an emptied directory has no missing accepted files.
+  const hasPriorAccepted = tx.get<{ readonly found: 1 }>(
+    `SELECT 1 AS found
+     FROM workspace_snapshot_collections c
+     JOIN staged_workspace_reviews r
+       ON r.workspace_id = c.workspace_id AND r.change_set_id = c.change_set_id
+     WHERE c.workspace_id = ?
+       AND c.storage_ref = ?
+       AND c.work_slot = ?
+       AND c.rowid < ?
+       AND r.status = 'accepted'
+     LIMIT 1`,
+    row.workspaceId,
+    row.storageRef,
+    row.workSlot,
+    row.rowid
+  );
+  if (!hasPriorAccepted) return null;
+  const spec = readCommittedNoNewHeadSpecInTx(
+    extra.coreTx,
+    {
+      workspaceId: row.workspaceId,
+      threadId: row.threadId,
+      turnId: row.turnId,
+      launchId: row.launchId,
+      packageSnapshotId: row.packageSnapshotId,
+      sandboxId: row.sandboxId,
+      storageRef: row.storageRef,
+      workSlot: row.workSlot,
+      collectionId: row.collectionId,
+    },
+    extra.nanohostTx
+  );
   if (
     !spec ||
     !sameWorkspaceSnapshot(spec.acceptedBase, EMPTY_DIRECTORY) ||
@@ -1320,6 +1354,11 @@ function computeTurnAttribution(
     current.rowid
   );
 
+  // A lost or unreadable Host store keeps Threads open, but attribution cannot claim exactness (A-STO-25).
+  if (extra?.nanohostUnavailable) {
+    return { turnAttribution: 'unavailable_prior_turn', turnChangedPaths: [] };
+  }
+
   // Check whether any unrecorded Worker may have worked in this directory between the preceding
   // recorded collection and this one (e.g. after a restore), even when the Host still has both states.
   if (
@@ -1332,20 +1371,45 @@ function computeTurnAttribution(
       ? (readAttachmentGeneration(priorRows[0].identity_json) ?? 0)
       : 0;
     if (current.attachmentGeneration > afterGeneration) {
-      const unrecorded = listAttachedWorkersInTx(
-        extra.coreTx,
-        extra.nanohostTx,
-        {
-          workspaceId,
-          storageRef: current.storageRef,
-          workSlot: current.workSlot,
-          afterGeneration,
-          beforeGeneration: current.attachmentGeneration,
-        },
-        { onUnknownAttempt: 'include' }
-      );
-      if (unrecorded.length > 0) {
+      let unrecorded: ReturnType<typeof listAttachedWorkersInTx>;
+      try {
+        unrecorded = listAttachedWorkersInTx(
+          extra.coreTx,
+          extra.nanohostTx,
+          {
+            workspaceId,
+            storageRef: current.storageRef,
+            workSlot: current.workSlot,
+            afterGeneration,
+            beforeGeneration: current.attachmentGeneration,
+          },
+          { onUnknownAttempt: 'include' }
+        );
+      } catch {
         return { turnAttribution: 'unavailable_prior_turn', turnChangedPaths: [] };
+      }
+      if (unrecorded.length > 0) {
+        // Exclude every launch that already has its own collection row (e.g. out-of-order collection).
+        const recordedLaunchIds = new Set<string>();
+        const allSlotRows = tx.all<{ readonly identity_json: string }>(
+          `SELECT identity_json
+           FROM workspace_snapshot_collections
+           WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ?`,
+          workspaceId,
+          current.storageRef,
+          current.workSlot
+        );
+        for (const slotRow of allSlotRows) {
+          try {
+            const parsedId = JSON.parse(slotRow.identity_json) as { readonly launchId?: unknown };
+            if (typeof parsedId.launchId === 'string') recordedLaunchIds.add(parsedId.launchId);
+          } catch {
+            // Ignore malformed rows; they cannot match a recorded launch.
+          }
+        }
+        if (unrecorded.some((worker) => !recordedLaunchIds.has(worker.launchId))) {
+          return { turnAttribution: 'unavailable_prior_turn', turnChangedPaths: [] };
+        }
       }
     }
   }
@@ -1452,6 +1516,7 @@ export function countTurnCollectedFilesInTx(
 ): number {
   const row = tx.get<{
     readonly rowid: number;
+    readonly schemaVersion: unknown;
     readonly storage_ref: string;
     readonly work_slot: string;
     readonly collection_id: string;
@@ -1459,7 +1524,7 @@ export function countTurnCollectedFilesInTx(
     readonly result_json: string;
     readonly candidate: Buffer | null;
   }>(
-    `SELECT rowid, storage_ref, work_slot, collection_id, identity_json, result_json, candidate
+    `SELECT rowid, schema_version AS schemaVersion, storage_ref, work_slot, collection_id, identity_json, result_json, candidate
      FROM workspace_snapshot_collections
      WHERE workspace_id = ?
        AND json_extract(identity_json, '$.threadId') = ?
@@ -1498,13 +1563,28 @@ export function countTurnCollectedFilesInTx(
     ).turnChangedPaths.length;
   }
   if (outcome === 'no_new_head' && typeof result.acceptedCommit !== 'string') {
-    const emptied = readEmptiedDirectoryOutcome(tx, extra, {
-      rowid: row.rowid,
-      workspaceId,
-      storageRef: row.storage_ref,
-      workSlot: row.work_slot,
-      collectionId: row.collection_id,
-    });
+    let parsedIdentity: z.infer<typeof WorkspaceCollectionIdentitySchema> | null = null;
+    try {
+      parsedIdentity = readRetainedV1(row, () =>
+        WorkspaceCollectionIdentitySchema.parse(JSON.parse(row.identity_json))
+      );
+    } catch {
+      parsedIdentity = null;
+    }
+    const emptied = parsedIdentity
+      ? readEmptiedDirectoryOutcome(tx, extra, {
+          rowid: row.rowid,
+          workspaceId,
+          threadId: parsedIdentity.threadId,
+          turnId: parsedIdentity.turnId,
+          launchId: parsedIdentity.launchId,
+          packageSnapshotId: parsedIdentity.packageSnapshotId,
+          sandboxId: parsedIdentity.sandboxId,
+          storageRef: row.storage_ref,
+          workSlot: row.work_slot,
+          collectionId: row.collection_id,
+        })
+      : null;
     if (emptied?.kind !== 'known') return 0;
     const attribution = computeTurnAttribution(
       tx,
@@ -1710,6 +1790,11 @@ export function readTurnWorkspaceChangesInDb(
       const emptied = readEmptiedDirectoryOutcome(tx, extra, {
         rowid: row.rowid,
         workspaceId,
+        threadId: identity.threadId,
+        turnId: identity.turnId,
+        launchId: identity.launchId,
+        packageSnapshotId: identity.packageSnapshotId,
+        sandboxId: identity.sandboxId,
         storageRef: row.storage_ref,
         workSlot: row.work_slot,
         collectionId: row.collection_id,

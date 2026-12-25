@@ -1172,13 +1172,16 @@ export class OutsideHost {
     if (scripted && !Buffer.isBuffer(scripted)) return scripted;
 
     if (spec.mode === 'baseline') {
-      // Matches workspace_collect.rs baseline() (lines 1096, 1143-1145).
+      // Matches workspace_collect.rs baseline() (lines 1096, 1134-1145).
       if (worktree.retention?.accepted) return { outcome: 'effect_failed' };
       const source = Buffer.isBuffer(scripted) ? scripted : worktree.changes;
       if (source && hasCredential(source, checks)) {
         return remember({ outcome: 'credential_hit', file: CHANGED_FILE });
       }
       const head = source ? pairOf(source) : worktree.checkout ? REPOSITORY_HEAD : EMPTY_HEAD;
+      if (worktree.retention?.baseline && !samePair(worktree.retention.baseline, head)) {
+        return remember({ outcome: 'effect_failed' });
+      }
       worktree.retention = { baseline: head };
       return remember({ outcome: 'baseline', head });
     }
@@ -1232,12 +1235,23 @@ export class OutsideHost {
       });
     }
     if (!archive) {
-      return remember({ outcome: 'no_new_head', unstable: false });
+      throw new Error(
+        'OutsideHost cannot build a removal candidate for a cleared directory without a scripted diff buffer.'
+      );
     }
-    // Matches workspace_collect.rs finish_new() candidate + prune (lines 1243-1299).
-    const result = await this.#sendChanges(id, spec, archive, currentHead);
+    // Matches workspace_collect.rs finish_new() publish + prune BEFORE upload (lines 1243-1299).
+    const facts = { byteLength: archive.byteLength, sha256: sha256(archive), unstable: false };
+    const result = {
+      ...facts,
+      outcome: 'candidate',
+      head: currentHead,
+      previousHead,
+      acceptedBase,
+    };
     worktree.retention = { accepted: acceptedBase, head: previousHead, pending: currentHead };
-    return remember(result, { archive, spec, head: currentHead });
+    remember(result, { archive, spec, head: currentHead });
+    await this.#uploadArchive(id, spec, archive, currentHead);
+    return result;
   }
 
   /** Asks Core what to look for. The Host reads no directory without a complete answer. */
@@ -1274,14 +1288,6 @@ export class OutsideHost {
       'x-openkit-unstable': 'false',
     });
     if (status !== 204) throw new Error(`Core refused the changed files: ${status}`);
-  }
-
-  // biome-ignore lint/suspicious/noExplicitAny: The wire schema checked the object.
-  async #sendChanges(id: string, spec: any, archive: Buffer, head: SnapshotPair): Promise<Json> {
-    const facts = { byteLength: archive.byteLength, sha256: sha256(archive), unstable: false };
-    await this.#uploadArchive(id, spec, archive, head);
-    const { acceptedBase, lastCaptured: previousHead } = spec;
-    return { ...facts, outcome: 'candidate', head, previousHead, acceptedBase };
   }
 
   /** Opens a session as the Worker software does: first its directories, then its conversation. */

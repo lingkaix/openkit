@@ -1,12 +1,21 @@
 import { createHash } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createNanoHostEffectRequest } from '../runtime/nanohost-effect-identity.js';
 import { EMPTY_DIRECTORY, type WorkspaceSnapshotPair } from '../runtime/workspace-collect-wire.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import hostCandidates from '../test-support/host-workspace-candidates.json' with { type: 'json' };
 import { getCoreStorageClient } from './core-write-entry.js';
+import {
+  executionCaptureKey,
+  readSandboxCaptureStateOffMain,
+} from './execution-turn-storage-ops.js';
+import { serverStoragePath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { createNanoHostDatabase } from './user-database.js';
 import type { StoredTurnWorkspaceChanges } from './workspace-candidate-diff.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -27,12 +36,12 @@ const hostStep = (name: string) => {
   return found;
 };
 
-function identityOf(name: string) {
+function identityOf(name: string, overrides?: { readonly attachmentGeneration?: number }) {
   return {
     workspaceId: fixture.workspaceId,
     ...place,
     scopeDigest: `sha256:${'a'.repeat(64)}`,
-    attachmentGeneration: 1,
+    attachmentGeneration: overrides?.attachmentGeneration ?? 1,
     sandboxId: allocateEntityId('sbxi'),
     collectionId: `col_${name}`,
     launchId: allocateEntityId('launch'),
@@ -349,6 +358,56 @@ describe('a directory whose accepted files the Host no longer has', () => {
       });
       if (specPairs) {
         const now = '2026-12-25T07:00:00.000Z';
+        const attemptId = `att_${name}`;
+        const queueEntryId = `qe_${name}`;
+        const { requestId: transferId } = createNanoHostEffectRequest(
+          { backendSessionId: identity.sandboxId, packageSnapshotId: identity.packageSnapshotId },
+          attemptId,
+          'workspace.collect',
+          { mode: 'capture', collectionId: identity.collectionId }
+        );
+        fixture.core
+          .prepare(
+            `INSERT OR IGNORE INTO host_desired_revisions
+               (target_id, revision, updated_at, schema_version)
+             VALUES ('host_1', 1, ?, 1)`
+          )
+          .run(now);
+        fixture.core
+          .prepare(
+            `INSERT INTO scheduler_admission_entries (
+               backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
+               workspace_roots_json, workspace_id, thread_id, turn_id, input_id, input_digest,
+               requested_agent_id, enqueued_at, status, schema_version
+             ) VALUES ('nanohost', ?, ?, NULL, '{"kind":"user","id":"usr_1"}', '[]', ?, ?, ?, ?, ?, 'worker', ?, 'admitted', 1)`
+          )
+          .run(
+            `sha256:${'2'.repeat(64)}`,
+            queueEntryId,
+            identity.workspaceId,
+            identity.threadId,
+            identity.turnId,
+            `in_${name}`,
+            '3'.repeat(64),
+            now
+          );
+        fixture.core
+          .prepare(
+            `INSERT INTO scheduler_execution_attempts (
+               attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, launch_id, input_ref,
+               phase, disposition, created_at, schema_version
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'closed', 'accepted', ?, 1)`
+          )
+          .run(
+            attemptId,
+            queueEntryId,
+            identity.workspaceId,
+            identity.threadId,
+            identity.turnId,
+            identity.launchId,
+            identity.packageSnapshotId,
+            now
+          );
         const spec = {
           operation: 'collect',
           incarnationId: identity.sandboxId,
@@ -362,14 +421,23 @@ describe('a directory whose accepted files the Host no longer has', () => {
           acceptedBase: specPairs.acceptedBase,
           lastCaptured: specPairs.lastCaptured,
           hasCredentialChecks: true,
-          attemptNonce: `att_${name}`,
+          attemptNonce: attemptId,
         };
+        const epochId = allocateEntityId('hepoch');
         const status = {
-          id: `obj_${name}`,
+          id: transferId,
           kind: 'transfer',
           phase: 'succeeded',
           attempt: 1,
-          result: { requestId: `obj_${name}`, outcome: 'no_new_head', unstable: false },
+          result: { requestId: transferId, outcome: 'no_new_head', unstable: false },
+        };
+        const settlementMeta = {
+          stagedExport: null,
+          stagedCollect: null,
+          runSentRevision: 1,
+          absentSentRevision: null,
+          forgetSentRevision: null,
+          refusedEvidence: [],
         };
         fixture.core
           .prepare(
@@ -378,14 +446,16 @@ describe('a directory whose accepted files the Host no longer has', () => {
                desired_revision, ever_contacted, origin_epoch_id, settlement_meta_json,
                created_at, updated_at, last_observed_epoch, last_observed_seq,
                last_observed_attempt, last_status_json, settled_at, forgotten_at, schema_version
-             ) VALUES ('host_1', ?, 'transfer', 'run', ?, ?, 1, 1, NULL, NULL, ?, ?, 'hepoch_1', 1, 1, ?, ?, NULL, 1)`
+             ) VALUES ('host_1', ?, 'transfer', 'run', ?, ?, 1, 2, NULL, ?, ?, ?, ?, 1, 1, ?, ?, NULL, 1)`
           )
           .run(
-            `obj_${name}`,
+            transferId,
             JSON.stringify(spec),
-            `sha256:${'1'.repeat(64)}`,
+            sha256CanonicalJson(spec),
+            JSON.stringify(settlementMeta),
             now,
             now,
+            epochId,
             JSON.stringify(status),
             now
           );
@@ -470,5 +540,233 @@ describe('a directory whose accepted files the Host no longer has', () => {
       changedPaths: [],
       review: null,
     });
+  });
+
+  it('does not mark attribution unavailable when an intermediate generation already has its own collection row', async () => {
+    const now = '2026-12-25T08:00:00.000Z';
+    createNanoHostDatabase(fixture.core, fixture.dataRoot);
+    const nanohost = new Database(serverStoragePath(fixture.dataRoot, 'nanohost'));
+    nanohost.pragma('foreign_keys = OFF');
+
+    const registerWorker = (generation: number, identity: ReturnType<typeof identityOf>) => {
+      const queueEntryId = `qe_gen_${generation}`;
+      fixture.core
+        .prepare(
+          `INSERT INTO scheduler_admission_entries (
+             backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
+             workspace_roots_json, workspace_id, thread_id, turn_id, input_id, input_digest,
+             requested_agent_id, enqueued_at, status, schema_version
+           ) VALUES ('nanohost', ?, ?, NULL, '{"kind":"user","id":"usr_1"}', '[]', ?, ?, ?, ?, ?, 'worker', ?, 'admitted', 1)`
+        )
+        .run(
+          `sha256:${'4'.repeat(64)}`,
+          queueEntryId,
+          identity.workspaceId,
+          identity.threadId,
+          identity.turnId,
+          `in_gen_${generation}`,
+          '5'.repeat(64),
+          now
+        );
+      fixture.core
+        .prepare(
+          `INSERT INTO scheduler_execution_attempts (
+             attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, launch_id, input_ref,
+             phase, disposition, created_at, schema_version
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'closed', 'accepted', ?, 1)`
+        )
+        .run(
+          `att_gen_${generation}`,
+          queueEntryId,
+          identity.workspaceId,
+          identity.threadId,
+          identity.turnId,
+          identity.launchId,
+          identity.packageSnapshotId,
+          now
+        );
+      nanohost
+        .prepare(
+          `INSERT INTO worker_storage_contributors (
+             contributor_ref, storage_ref, attachment_generation, workspace_id,
+             responsible_user_id, thread_id, reservation_launch_id, purpose, work_slot_ref, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, 'work', ?, ?)`
+        )
+        .run(
+          `contrib_${generation}`,
+          place.storageRef,
+          generation,
+          fixture.workspaceId,
+          fixture.memberIds[0],
+          threadId,
+          identity.launchId,
+          place.workSlot,
+          now
+        );
+    };
+
+    const recordCandidate = async (stepName: string, identity: ReturnType<typeof identityOf>) => {
+      const { head, patch } = hostStep(stepName);
+      const bytes = Buffer.from(patch);
+      const cursor = readCursor();
+      await client().write(await target('write'), capturePublish, {
+        workspaceId: fixture.workspaceId,
+        caller: CORE_CALLER,
+        capture: {
+          action: 'accept',
+          identity,
+          source: null,
+          result: {
+            outcome: 'candidate',
+            head,
+            previousHead: cursor.head,
+            acceptedBase: cursor.base,
+            unstable: false,
+            byteLength: bytes.length,
+            sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+          },
+          idleAnchor: null,
+        },
+        candidateBytes: bytes,
+      });
+    };
+
+    try {
+      const gen3 = identityOf('gen3', { attachmentGeneration: 3 });
+      const gen4 = identityOf('gen4', { attachmentGeneration: 4 });
+      const gen5 = identityOf('gen5', { attachmentGeneration: 5 });
+      const gen6Unrecorded = identityOf('gen6_unrecorded', { attachmentGeneration: 6 });
+      const gen7 = identityOf('gen7', { attachmentGeneration: 7 });
+      registerWorker(3, gen3);
+      registerWorker(4, gen4);
+      registerWorker(5, gen5);
+      registerWorker(6, gen6Unrecorded);
+      registerWorker(7, gen7);
+      nanohost.close();
+
+      // Record in out-of-order rowid sequence: gen 4, then gen 3, then gen 5.
+      // Gen 4 already has its own collection row, so gen 5 must keep exact attribution.
+      await recordCandidate('first', gen4);
+      await recordCandidate('second', gen3);
+      await recordCandidate('now', gen5);
+      const gen5Changes = await readTurn(gen5.turnId);
+      expect(gen5Changes.turnAttribution).toBe('exact');
+
+      // Gen 6 truly has no collection row, so gen 7 must report unavailable_prior_turn.
+      await recordCandidate('later', gen7);
+      const gen7Changes = await readTurn(gen7.turnId);
+      expect(gen7Changes.turnAttribution).toBe('unavailable_prior_turn');
+    } finally {
+      if (nanohost.open) nanohost.close();
+    }
+  });
+
+  it('skips stale recovery_required capture requests only for cursor-recovery causes, never other final causes', async () => {
+    const now = '2026-12-25T08:10:00.000Z';
+    createNanoHostDatabase(fixture.core, fixture.dataRoot);
+    const worker = {
+      workspaceId: fixture.workspaceId,
+      sandboxRuntimeId: allocateEntityId('sbxi'),
+      sandboxBindingRef: 'sbb_1',
+      threadId,
+      turnId: allocateEntityId('tu'),
+      attemptId: 'att_req_1',
+      launchId: allocateEntityId('launch'),
+      packageSnapshotId: 'pkg_1',
+      storageRef: place.storageRef,
+      scopeDigest: `sha256:${'a'.repeat(64)}`,
+      attachmentGeneration: 2,
+      workSlot: place.workSlot,
+      runtimeTargetId: 'host_1',
+    };
+    const req1 = executionCaptureKey(worker, 1);
+    const req2 = executionCaptureKey(worker, 2);
+    const oldPair = hostStep('first').head;
+    const movedPair = hostStep('second').head;
+    setBase(movedPair, movedPair);
+
+    const spec = {
+      operation: 'collect',
+      incarnationId: worker.sandboxRuntimeId,
+      sandboxId: worker.sandboxRuntimeId,
+      mode: 'capture',
+      storageRef: worker.storageRef,
+      scopeDigest: `sha256:${'a'.repeat(64)}`,
+      attachmentGeneration: worker.attachmentGeneration,
+      workSlot: worker.workSlot,
+      collectionId: req1.collectionId,
+      acceptedBase: oldPair,
+      lastCaptured: oldPair,
+      hasCredentialChecks: true,
+      attemptNonce: worker.attemptId,
+    };
+    const epochId = allocateEntityId('hepoch');
+    const settlementMeta = {
+      stagedExport: null,
+      stagedCollect: null,
+      runSentRevision: 1,
+      absentSentRevision: null,
+      forgetSentRevision: null,
+      refusedEvidence: [],
+    };
+    const writeStatus = (cause: string) => {
+      const status = {
+        id: req1.transferId,
+        kind: 'transfer',
+        phase: 'succeeded',
+        attempt: 1,
+        result: { requestId: req1.transferId, outcome: 'recovery_required', cause },
+      };
+      fixture.core
+        .prepare(
+          `INSERT INTO host_desired_objects (
+             target_id, object_id, kind, want, spec_json, spec_digest,
+             desired_revision, ever_contacted, origin_epoch_id, settlement_meta_json,
+             created_at, updated_at, last_observed_epoch, last_observed_seq,
+             last_observed_attempt, last_status_json, settled_at, forgotten_at, schema_version
+           ) VALUES ('host_1', ?, 'transfer', 'run', ?, ?, 1, 2, NULL, ?, ?, ?, ?, 1, 1, ?, ?, NULL, 1)
+           ON CONFLICT(target_id, object_id) DO UPDATE SET last_status_json = excluded.last_status_json`
+        )
+        .run(
+          req1.transferId,
+          JSON.stringify(spec),
+          sha256CanonicalJson(spec),
+          JSON.stringify(settlementMeta),
+          now,
+          now,
+          epochId,
+          JSON.stringify(status),
+          now
+        );
+    };
+
+    // Non-cursor final cause must NOT be skipped when the cursor later moves.
+    writeStatus('unsafe_path');
+    const kept = await readSandboxCaptureStateOffMain(fixture.dataRoot, {
+      workspaceId: fixture.workspaceId,
+      storageRef: place.storageRef,
+      workSlot: place.workSlot,
+      worker,
+    });
+    expect(kept.capture?.request.transferId).toBe(req1.transferId);
+    expect(kept.capture?.request.transfer?.lastStatus?.phase).toBe('succeeded');
+    expect(
+      kept.capture?.request.transfer?.lastStatus?.phase === 'succeeded'
+        ? kept.capture.request.transfer.lastStatus.result.cause
+        : null
+    ).toBe('unsafe_path');
+
+    // The two cursor-recovery causes ARE skipped once the cursor moved away from their spec pairs.
+    for (const cause of ['accepted_base_unknown', 'snapshot_unavailable'] as const) {
+      writeStatus(cause);
+      const advanced = await readSandboxCaptureStateOffMain(fixture.dataRoot, {
+        workspaceId: fixture.workspaceId,
+        storageRef: place.storageRef,
+        workSlot: place.workSlot,
+        worker,
+      });
+      expect(advanced.capture?.request.transferId).toBe(req2.transferId);
+      expect(advanced.capture?.request.transfer).toBeNull();
+    }
   });
 });

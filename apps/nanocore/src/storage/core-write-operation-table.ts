@@ -158,6 +158,8 @@ export interface StorageWriteContext {
   readonly coreTx?: StorageReadTx | undefined;
   /** See `readsNanoHost`. */
   readonly nanohostTx?: StorageReadTx | undefined;
+  /** True when `readsNanoHost: 'optional'` observed a lost or unreadable NanoHost store. */
+  readonly nanohostUnavailable?: boolean | undefined;
   /** See `readsOwnerOf`. */
   readonly ownerTx?: StorageReadTx | undefined;
   readonly dataRoot?: string | undefined;
@@ -175,6 +177,8 @@ export interface StorageReadContext {
   readonly coreTx?: StorageReadTx | undefined;
   /** See `readsNanoHost`. */
   readonly nanohostTx?: StorageReadTx | undefined;
+  /** True when `readsNanoHost: 'optional'` observed a lost or unreadable NanoHost store. */
+  readonly nanohostUnavailable?: boolean | undefined;
   /** See `readsOwnerOf`. */
   readonly ownerTx?: StorageReadTx | undefined;
   /** The data root that the storage worker serves. Prefer it to a path in the payload. */
@@ -478,7 +482,7 @@ export type AnyStorageOperationSpec =
       readonly op: string;
       readonly families: readonly [StorageScope, ...StorageScope[]];
       readonly readsCore?: true | undefined;
-      readonly readsNanoHost?: true | undefined;
+      readonly readsNanoHost?: true | 'optional' | undefined;
       readonly readsOwnerOf?: ((payload: never) => StorageRecordOwner | null) | undefined;
       readonly validateInput: (payload: unknown) => unknown;
       readonly bindSubject: (payload: never) => string;
@@ -582,7 +586,7 @@ interface RegisteredReadEntry {
   readonly owner: CoreOwnerModuleId;
   readonly families: ReadonlySet<StorageScope>;
   readonly readsCore?: true | undefined;
-  readonly readsNanoHost?: true | undefined;
+  readonly readsNanoHost?: true | 'optional' | undefined;
   readonly readsOwnerOf?: ((payload: unknown) => StorageRecordOwner | null) | undefined;
   readonly validateInput: (payload: unknown) => unknown;
   readonly bindSubject: (payload: unknown) => string;
@@ -836,7 +840,7 @@ export function defineOwnerStorageOperations<
         owner,
         families: familySet,
         ...(spec.readsCore ? { readsCore: true as const } : {}),
-        ...(spec.readsNanoHost ? { readsNanoHost: true as const } : {}),
+        ...(spec.readsNanoHost ? { readsNanoHost: spec.readsNanoHost } : {}),
         ...(spec.readsOwnerOf
           ? { readsOwnerOf: spec.readsOwnerOf as RegisteredWriteEntry['readsOwnerOf'] }
           : {}),
@@ -1386,7 +1390,13 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
   options?: ControlStoreWriteOptions &
     Pick<
       StorageWriteContext,
-      'workspaceTx' | 'coreTx' | 'nanohostTx' | 'ownerTx' | 'dataRoot' | 'appStage'
+      | 'workspaceTx'
+      | 'coreTx'
+      | 'nanohostTx'
+      | 'nanohostUnavailable'
+      | 'ownerTx'
+      | 'dataRoot'
+      | 'appStage'
     > & {
       /** Decides everything up to the handler, and answers only a repeat. */
       readonly replayOnly?: boolean | undefined;
@@ -1409,7 +1419,8 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
       const readTx = asReadOnlyTx(tx);
       const now = new Date().toISOString();
       const nowMs = Date.parse(now);
-      const { workspaceTx, coreTx, nanohostTx, ownerTx, dataRoot } = options ?? {};
+      const { workspaceTx, coreTx, nanohostTx, nanohostUnavailable, ownerTx, dataRoot } =
+        options ?? {};
       const readCtx: StorageReadContext = {
         tx: readTx,
         dbKey,
@@ -1418,6 +1429,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         workspaceTx,
         coreTx,
         nanohostTx,
+        nanohostUnavailable,
         ownerTx,
         dataRoot,
       };
@@ -1431,6 +1443,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         workspaceTx,
         coreTx,
         nanohostTx,
+        nanohostUnavailable,
         ownerTx,
         dataRoot,
         appStage: options?.appStage,
@@ -1655,7 +1668,10 @@ export function executeRegisteredStorageRead<TResult = unknown>(
   op: string,
   payload: unknown,
   options?: ControlStoreReadOptions &
-    Pick<StorageReadContext, 'workspaceTx' | 'coreTx' | 'nanohostTx' | 'ownerTx' | 'dataRoot'>,
+    Pick<
+      StorageReadContext,
+      'workspaceTx' | 'coreTx' | 'nanohostTx' | 'nanohostUnavailable' | 'ownerTx' | 'dataRoot'
+    >,
   prepared?: PreparedStorageReadRequest
 ): TResult {
   const ready =
@@ -1672,6 +1688,7 @@ export function executeRegisteredStorageRead<TResult = unknown>(
         workspaceTx: options?.workspaceTx,
         coreTx: options?.coreTx,
         nanohostTx: options?.nanohostTx,
+        nanohostUnavailable: options?.nanohostUnavailable,
         ownerTx: options?.ownerTx,
         dataRoot: options?.dataRoot,
       };

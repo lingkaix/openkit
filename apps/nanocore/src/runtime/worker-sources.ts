@@ -10,6 +10,7 @@ import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import type { AgentManifest } from '../agents/manifest.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { OperationError } from '../operation-error.js';
+import type { AttachedWorkerGitSourceState } from '../storage/execution-turn-storage-ops.js';
 import {
   hasUnprovedWorkspaceSourcePolicy,
   requireWorkspaceRepositoryLocator,
@@ -191,12 +192,20 @@ export function assertAdmittedSource(admittedJson: string, source: WorkerSource 
 export function assertSourceFitsFiles(
   source: WorkerSource | null,
   cursor: WorkspaceSnapshotCursor | null,
-  earlier?: { readonly hadEarlierWorkers: boolean; readonly hadEarlierGitWorkers: boolean }
+  earlier?: {
+    readonly hadEarlierWorkers: boolean;
+    readonly earlierGitSourceState: AttachedWorkerGitSourceState;
+  }
 ): void {
   if (!cursor) {
-    if (earlier?.hadEarlierWorkers && (source !== null || earlier.hadEarlierGitWorkers)) {
+    if (
+      earlier?.hadEarlierWorkers &&
+      (source !== null || earlier.earlierGitSourceState !== 'none')
+    ) {
       blocked(
-        'The earlier directory has Git work that began after the backup, so Core cannot know its starting commit.',
+        earlier.earlierGitSourceState === 'unknown' && source === null
+          ? 'The earlier directory already has work whose repository source Core cannot verify, and Core has no record of the commit with which it began.'
+          : 'The earlier directory already has Git work, and Core has no record of the commit with which it began.',
         'Start a new Task to work in a new directory.'
       );
     }

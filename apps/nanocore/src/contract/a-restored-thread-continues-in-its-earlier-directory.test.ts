@@ -1,9 +1,11 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { EMPTY_DIRECTORY, sameWorkspaceSnapshot } from '../runtime/workspace-collect-wire.js';
+import { coreDbPath, serverStoragePath } from '../storage/fs-layout.js';
 import { type Core, disposeCores, ok, startCore, stopCores } from '../test-support/core-process.js';
 import hostCandidates from '../test-support/host-workspace-candidates.json' with { type: 'json' };
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -567,8 +569,16 @@ describe('a restored Thread continues in its earlier directory', () => {
       );
       expect(refused.end).toMatchObject({
         status: 'failed',
-        error: { code: 'workspace_data_source_blocked' },
+        error: {
+          code: 'workspace_data_source_blocked',
+          message: expect.stringContaining(
+            'already has Git work, and Core has no record of the commit with which it began'
+          ),
+        },
       });
+      expect(
+        String((refused.end.error as { message?: string } | undefined)?.message ?? '')
+      ).not.toContain('backup');
       expect(host.turns).toHaveLength(turnsBefore);
     }
   }, 240_000);
@@ -756,4 +766,103 @@ describe('a restored Thread continues in its earlier directory', () => {
       expect(crashChanges.unchangedAcceptedCount).toBe(2);
     }
   }, 240_000);
+
+  it('keeps Threads and Turn changes readable with unavailable_prior_turn attribution when the Host store is lost, while accept still refuses', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const first = await runAndLeave(core, host, hostPatch('first'));
+    expect(first.end.status).toBe('completed');
+    const beforeLoss = await readTurnChanges(core, first.task);
+    expect(beforeLoss.status).toBe('changed');
+    expect(beforeLoss.turnAttribution).toBe('exact');
+    const reviewId = (beforeLoss.review as { reviewId: string } | null)?.reviewId;
+    expect(reviewId).toBeTruthy();
+
+    const dataRoot = core.dataRoot;
+    await host.disconnect();
+    await core.stop();
+
+    // Lose the NanoHost store on disk (A-STO-25).
+    const nhPath = serverStoragePath(dataRoot, 'nanohost');
+    for (const suffix of ['', '-wal', '-shm']) {
+      await rm(`${nhPath}${suffix}`, { force: true });
+    }
+
+    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+    const thread = await restarted.call(
+      'thread.read',
+      { workspaceId, threadId: first.task.threadId },
+      owner.session
+    );
+    expect(thread.status).toBe(200);
+
+    const timeline = await restarted.call(
+      'thread.timeline',
+      { workspaceId, threadId: first.task.threadId },
+      owner.session
+    );
+    expect(timeline.status).toBe(200);
+
+    const afterLoss = await readTurnChanges(restarted, first.task);
+    expect(afterLoss.status).toBe('changed');
+    expect(afterLoss.turnAttribution).toBe('unavailable_prior_turn');
+
+    // Accept still refuses when the Host store is lost.
+    const acceptReply = await restarted.call(
+      'sync.apply',
+      {
+        workspaceId,
+        reviewId,
+        decision: 'accepted',
+        requestId: randomUUID(),
+      },
+      owner.session
+    );
+    expect(acceptReply.status).not.toBe(200);
+  }, 120_000);
+
+  it('refuses Route C when the repository source of an earlier Worker cannot be verified instead of treating it as non-Git', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const threadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Route C unknown source', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+    const backup = await sealBackup(core);
+
+    const first = await runAndLeave(core, host, hostPatch('first'), threadId);
+    expect(first.end.status).toBe('completed');
+    await restoreBackup(core, backup);
+
+    const choice = await earlierDirectoryChoice(core);
+    const dataRoot = core.dataRoot;
+    await host.disconnect();
+    await core.stop();
+
+    // Corrupt workspace_roots_json on the earlier Worker's admission entry so Core cannot verify whether it used Git.
+    const coreDb = new Database(coreDbPath(dataRoot));
+    const updated = coreDb
+      .prepare(
+        `UPDATE scheduler_admission_entries SET workspace_roots_json = 'not-json' WHERE workspace_id = ?`
+      )
+      .run(workspaceId);
+    coreDb.close();
+    expect(updated.changes).toBeGreaterThan(0);
+
+    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    const turnsBefore = host.turns.length;
+    const refused = await runAndLeave(restarted, host, null, threadId, choice);
+    expect(refused.end).toMatchObject({
+      status: 'failed',
+      error: {
+        code: 'workspace_data_source_blocked',
+        message: expect.stringContaining('repository source Core cannot verify'),
+      },
+    });
+    expect(host.turns).toHaveLength(turnsBefore);
+  }, 120_000);
 });

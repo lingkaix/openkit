@@ -2688,6 +2688,7 @@ export function createWorkerTurnRunner(deps: {
               commit: source?.source.commit ?? null,
               checkedOut: opened.workspaceGitBaseline?.commit ?? null,
               hasEarlierWorkers: place.hadEarlierWorkers,
+              earlierGitSourceState: place.earlierGitSourceState,
               collect: () =>
                 executeTurnTransferObject(hosts.objectExchange, 'workspace.collect', {
                   identity,

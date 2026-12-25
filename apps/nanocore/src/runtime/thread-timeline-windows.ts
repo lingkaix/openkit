@@ -33,6 +33,7 @@ export interface ItemsOnTheirWay {
 export interface TimelineReader extends HistoryReader {
   readonly coreTx?: StorageReadTx | undefined;
   readonly nanohostTx?: StorageReadTx | undefined;
+  readonly nanohostUnavailable?: boolean | undefined;
   readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
   readonly threadId: string;
   /** Whether the caller may see an Item. One that names another record can be hidden. */

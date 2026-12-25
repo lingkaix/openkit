@@ -734,7 +734,10 @@ export function wireStorageWorker(
     return ensureOpen('nanohost', path, 'nanohost', undefined, 'read');
   };
 
-  type OtherView = Pick<StorageReadContext, 'workspaceTx' | 'coreTx' | 'nanohostTx' | 'ownerTx'>;
+  type OtherView = Pick<
+    StorageReadContext,
+    'workspaceTx' | 'coreTx' | 'nanohostTx' | 'nanohostUnavailable' | 'ownerTx'
+  >;
 
   /**
    * Runs an operation inside one view of the other database that it reads, if it reads one.
@@ -758,18 +761,44 @@ export function wireStorageWorker(
     if (target.scope !== 'app' && !entry.readsCore && !entry.readsNanoHost && !owner)
       return run({});
     if (!configuredRoot) throw new ControlStoreWorkerError('not-open', 'not-committed');
-    const nanohostSqlite = entry.readsNanoHost ? (openNanoHost()?.sqlite ?? null) : null;
+    let nanohostSqlite: Database.Database | null = null;
+    let nanohostUnavailable = false;
+    if (entry.readsNanoHost) {
+      if (entry.readsNanoHost === 'optional') {
+        try {
+          nanohostSqlite = openNanoHost()?.sqlite ?? null;
+        } catch {
+          nanohostUnavailable = true;
+        }
+      } else {
+        nanohostSqlite = openNanoHost()?.sqlite ?? null;
+      }
+    }
     const runWithOptionalNanoHost = (baseView: OtherView): T => {
-      if (!nanohostSqlite) return run(baseView);
+      if (!nanohostSqlite) {
+        return run(nanohostUnavailable ? { ...baseView, nanohostUnavailable: true } : baseView);
+      }
       let nested: { readonly value: T } | undefined;
+      let innerError: { readonly error: unknown } | undefined;
       try {
         controlStoreFor(nanohostSqlite).read((nanohostTx) => {
-          nested = { value: run({ ...baseView, nanohostTx }) };
+          try {
+            nested = { value: run({ ...baseView, nanohostTx }) };
+          } catch (error) {
+            innerError = { error };
+          }
           return null;
         });
       } catch (error) {
-        if (!nested) throw error;
+        if (innerError) throw innerError.error;
+        if (!nested) {
+          if (entry.readsNanoHost === 'optional') {
+            return run({ ...baseView, nanohostUnavailable: true });
+          }
+          throw error;
+        }
       }
+      if (innerError) throw innerError.error;
       return nested!.value;
     };
     if (target.scope !== 'app' && !entry.readsCore && !owner) {

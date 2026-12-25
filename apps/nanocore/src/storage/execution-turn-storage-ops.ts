@@ -269,9 +269,12 @@ const AttachedWorkersInputSchema = ReadSandboxCaptureStateInputSchema.omit({ wor
 );
 type AttachedWorkersInput = z.output<typeof AttachedWorkersInputSchema>;
 
+/** Whether an earlier attached Worker had a Git repository source, had none, or could not be verified. */
+export type AttachedWorkerGitSourceState = 'none' | 'git' | 'unknown';
+
 /** One Worker that attached to a directory and may have worked there. */
 export interface AttachedWorker extends UncollectedWorker {
-  readonly hasGitSource: boolean;
+  readonly gitSourceState: AttachedWorkerGitSourceState;
 }
 
 /** The last known files of a work slot and, for one Worker, what Core already has of its files. */
@@ -997,6 +1000,11 @@ function captureSpecMatchesCursor(
   );
 }
 
+const CURSOR_RECOVERY_CAUSES: ReadonlySet<string> = new Set([
+  'snapshot_unavailable',
+  'accepted_base_unknown',
+]);
+
 function readCaptureRequest(
   coreTx: StorageReadTx,
   worker: Parameters<typeof executionCaptureKey>[0] & { readonly runtimeTargetId: string },
@@ -1010,9 +1018,10 @@ function readCaptureRequest(
     if (
       transfer.lastStatus?.phase === 'succeeded' &&
       transfer.lastStatus.result.outcome === 'recovery_required' &&
+      CURSOR_RECOVERY_CAUSES.has(String(transfer.lastStatus.result.cause ?? '')) &&
       !captureSpecMatchesCursor(transfer, cursor)
     ) {
-      // Core already moved the cursor after this refusal; the next request is immediately due.
+      // Core already moved the cursor after a cursor-recovery refusal; the next request is immediately due.
       notBefore = null;
       continue;
     }
@@ -1023,13 +1032,14 @@ function readCaptureRequest(
   }
 }
 
-function parseHasGitSource(workspaceRootsJson: string | null): boolean {
-  if (!workspaceRootsJson) return false;
+function parseGitSourceState(workspaceRootsJson: string | null): AttachedWorkerGitSourceState {
+  if (workspaceRootsJson === null) return 'unknown';
   try {
     const parsed = JSON.parse(workspaceRootsJson);
-    return Array.isArray(parsed) && parsed.length > 0;
+    if (!Array.isArray(parsed)) return 'unknown';
+    return parsed.length > 0 ? 'git' : 'none';
   } catch {
-    return false;
+    return 'unknown';
   }
 }
 
@@ -1078,7 +1088,7 @@ export function listAttachedWorkersInTx(
     );
     if (!attempt) {
       if (options?.onUnknownAttempt === 'include') {
-        return [{ launchId, packageSnapshotId: '', hasGitSource: false }];
+        return [{ launchId, packageSnapshotId: '', gitSourceState: 'unknown' as const }];
       }
       // Without it nobody knows which secrets this Worker had.
       refuseExecution('recovery_required', 'attached-worker-unknown', 'load');
@@ -1090,7 +1100,7 @@ export function listAttachedWorkersInTx(
           {
             launchId,
             packageSnapshotId,
-            hasGitSource: parseHasGitSource(attempt.workspaceRootsJson),
+            gitSourceState: parseGitSourceState(attempt.workspaceRootsJson),
           },
         ]
       : [];
@@ -1099,47 +1109,104 @@ export function listAttachedWorkersInTx(
 
 /**
  * Reads the exact `acceptedBase` and `lastCaptured` named by the succeeded `no_new_head` transfer
- * request for a committed collection in `core.sqlite:host_desired_objects`.
+ * request for a committed collection in `core.sqlite:host_desired_objects` using indexed primary-key
+ * lookups (never scanning `host_desired_objects`).
  */
 export function readCommittedNoNewHeadSpecInTx(
   coreTx: StorageReadTx,
   collection: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly launchId: string;
+    readonly packageSnapshotId: string;
+    readonly sandboxId: string;
     readonly storageRef: string;
     readonly workSlot: string;
     readonly collectionId: string;
-  }
+  },
+  nanohostTx?: StorageReadTx | undefined
 ): {
   readonly acceptedBase: WorkspaceSnapshotPair;
   readonly lastCaptured: WorkspaceSnapshotPair;
 } | null {
-  const row = coreTx.get<{ readonly specJson: string }>(
-    `SELECT spec_json AS specJson
-     FROM host_desired_objects
-     WHERE kind = 'transfer'
-       AND json_extract(spec_json, '$.operation') = 'collect'
-       AND json_extract(spec_json, '$.mode') = 'capture'
-       AND json_extract(spec_json, '$.storageRef') = ?
-       AND json_extract(spec_json, '$.workSlot') = ?
-       AND json_extract(spec_json, '$.collectionId') = ?
-       AND json_extract(last_status_json, '$.phase') = 'succeeded'
-       AND json_extract(last_status_json, '$.result.outcome') = 'no_new_head'
-     ORDER BY updated_at DESC, rowid DESC
-     LIMIT 1`,
-    collection.storageRef,
-    collection.workSlot,
-    collection.collectionId
+  const attempts = coreTx.all<{ readonly attemptId: string }>(
+    `SELECT attempt_id AS attemptId
+     FROM scheduler_execution_attempts
+     WHERE workspace_id = ? AND thread_id = ? AND turn_id = ? AND launch_id = ? AND input_ref = ?
+     ORDER BY created_at DESC`,
+    collection.workspaceId,
+    collection.threadId,
+    collection.turnId,
+    collection.launchId,
+    collection.packageSnapshotId
   );
-  if (!row) return null;
-  let spec: Record<string, unknown>;
-  try {
-    spec = JSON.parse(row.specJson) as Record<string, unknown>;
-  } catch {
-    return null;
+  if (attempts.length === 0) return null;
+
+  const targetIds: string[] = [];
+  if (nanohostTx) {
+    try {
+      const sandbox = readSandboxRow(nanohostTx, collection.sandboxId);
+      if (sandbox?.runtimeTargetId) targetIds.push(sandbox.runtimeTargetId);
+    } catch {
+      // Optional NanoHost store may be damaged; fall back to host_desired_revisions.
+    }
   }
-  const acceptedBase = WorkspaceSnapshotPairSchema.safeParse(spec.acceptedBase);
-  const lastCaptured = WorkspaceSnapshotPairSchema.safeParse(spec.lastCaptured);
-  if (!acceptedBase.success || !lastCaptured.success) return null;
-  return { acceptedBase: acceptedBase.data, lastCaptured: lastCaptured.data };
+  if (targetIds.length === 0) {
+    for (const row of coreTx.all<{ readonly targetId: string }>(
+      'SELECT target_id AS targetId FROM host_desired_revisions'
+    )) {
+      targetIds.push(row.targetId);
+    }
+  }
+  if (targetIds.length === 0) return null;
+
+  for (const { attemptId } of attempts) {
+    for (const targetId of targetIds) {
+      for (let request = 1; ; request += 1) {
+        const { requestId: transferId } = createNanoHostEffectRequest(
+          {
+            backendSessionId: collection.sandboxId,
+            packageSnapshotId: collection.packageSnapshotId,
+          },
+          attemptId,
+          'workspace.collect',
+          {
+            mode: 'capture',
+            collectionId: collection.collectionId,
+            ...(request > 1 ? { request } : {}),
+          }
+        );
+        const transfer = readNanoHostDesiredObject(coreTx, targetId, transferId);
+        if (!transfer) break;
+        if (
+          transfer.kind !== 'transfer' ||
+          transfer.lastStatus?.phase !== 'succeeded' ||
+          transfer.lastStatus.result.outcome !== 'no_new_head'
+        ) {
+          continue;
+        }
+        const spec = transfer.spec as Partial<
+          Extract<HostTransferObjectSpec, { readonly operation: 'collect' }>
+        >;
+        if (
+          spec.operation !== 'collect' ||
+          spec.mode !== 'capture' ||
+          spec.storageRef !== collection.storageRef ||
+          spec.workSlot !== collection.workSlot ||
+          spec.collectionId !== collection.collectionId
+        ) {
+          continue;
+        }
+        const acceptedBase = WorkspaceSnapshotPairSchema.safeParse(spec.acceptedBase);
+        const lastCaptured = WorkspaceSnapshotPairSchema.safeParse(spec.lastCaptured);
+        if (acceptedBase.success && lastCaptured.success) {
+          return { acceptedBase: acceptedBase.data, lastCaptured: lastCaptured.data };
+        }
+      }
+    }
+  }
+  return null;
 }
 
 /** Whether the Host may still read the files for this request, or its answer is not known. */

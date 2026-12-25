@@ -9,7 +9,10 @@ import {
   StorageOperationRefusalError,
   type StorageReadContext,
 } from '../storage/core-write-operation-table.js';
-import { readSandboxCaptureStateOffMain } from '../storage/execution-turn-storage-ops.js';
+import {
+  type AttachedWorkerGitSourceState,
+  readSandboxCaptureStateOffMain,
+} from '../storage/execution-turn-storage-ops.js';
 import {
   authorizeServerCaller,
   CORE_CALLER,
@@ -182,10 +185,10 @@ export interface WorkerWorkPlace {
   readonly resume: HarnessResume | null;
   /** The accepted files of the directory, or null when it never had any. */
   readonly cursor: WorkspaceSnapshotCursor | null;
-  /** Whether an earlier Worker may have worked in this directory (including after a backup). */
+  /** Whether an earlier Worker may have worked in this directory without a cursor. */
   readonly hadEarlierWorkers: boolean;
-  /** Whether an earlier Worker in this directory had a Git repository source. */
-  readonly hadEarlierGitWorkers: boolean;
+  /** Whether an earlier Worker in this directory used Git, had none, or could not be verified. */
+  readonly earlierGitSourceState: AttachedWorkerGitSourceState;
 }
 
 const NEW_TASK = 'Start a new Task to work without the earlier conversation.';
@@ -262,7 +265,11 @@ export async function selectWorkerPlace(
       resume,
       cursor: captureState.cursor,
       hadEarlierWorkers: attached.length > 0,
-      hadEarlierGitWorkers: attached.some((one) => one.hasGitSource),
+      earlierGitSourceState: attached.some((one) => one.gitSourceState === 'git')
+        ? 'git'
+        : attached.some((one) => one.gitSourceState === 'unknown')
+          ? 'unknown'
+          : 'none',
     };
   };
 
@@ -316,6 +323,6 @@ export async function selectWorkerPlace(
     resume: null,
     cursor: null,
     hadEarlierWorkers: false,
-    hadEarlierGitWorkers: false,
+    earlierGitSourceState: 'none',
   };
 }

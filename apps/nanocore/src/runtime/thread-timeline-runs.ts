@@ -165,7 +165,11 @@ function collectedFilesChangedCount(reader: TimelineReader, turnId: string): num
     reader.threadId,
     turnId,
     reader.canReadThread,
-    { coreTx: reader.coreTx, nanohostTx: reader.nanohostTx }
+    {
+      coreTx: reader.coreTx,
+      nanohostTx: reader.nanohostTx,
+      nanohostUnavailable: reader.nanohostUnavailable,
+    }
   );
 }
 
