@@ -18,6 +18,7 @@ import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { boundErrorText } from '../tool-input.js';
 import { connectWorker } from './openkit-work-tools.js';
 import { openToolCredentials, type ToolServerOperation } from './team-tool-credentials.js';
 import {
@@ -490,9 +491,10 @@ function requireArguments(
 ): Record<string, unknown> {
   // The dialect that a server names does not matter: only the common keywords are read.
   const { $schema: _dialect, ...rules } = schema;
-  let isValid: boolean;
+  const ajv = new Ajv2020({ allErrors: false, strict: false });
+  let validate: ReturnType<Ajv2020['compile']>;
   try {
-    isValid = new Ajv2020({ allErrors: false, strict: false }).validate(rules, input) === true;
+    validate = ajv.compile(rules);
   } catch (cause) {
     throw new OperationError(
       'mcp-server-unavailable',
@@ -501,10 +503,13 @@ function requireArguments(
       { cause }
     );
   }
-  if (!isValid || !input || typeof input !== 'object' || Array.isArray(input))
+  const isObject = Boolean(input) && typeof input === 'object' && !Array.isArray(input);
+  if (!isObject || validate(input) !== true)
     throw new OperationError(
       'mcp-invalid-arguments',
-      'These arguments do not fit the definition of the Tool.',
+      isObject
+        ? boundErrorText(ajv.errorsText(validate.errors, { dataVar: 'input' }))
+        : 'input must be object',
       400
     );
   return input as Record<string, unknown>;

@@ -56,6 +56,7 @@ import { getTurnMetadata, workspaceHistory } from './runtime/work-history.js';
 import { assertAgentWorkNotPaused } from './security/agent-work-pause.js';
 import { CORE_CALLER, mayReadLess, type StorageCaller } from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
+import { formatToolInputError } from './tool-input.js';
 
 export type PublicEntry = Extract<OperationInvocationContext, { kind: 'public' }>;
 type WorkerEntry = Extract<OperationInvocationContext, { kind: 'worker' }>;
@@ -301,7 +302,7 @@ export function parseOperationInput(
   );
   throw new OperationError(
     definition.invalidInputCode ?? 'invalid_request',
-    'Invalid operation input.',
+    formatToolInputError(parsed.error),
     400,
     fields.length ? { details: { fields } } : {}
   );

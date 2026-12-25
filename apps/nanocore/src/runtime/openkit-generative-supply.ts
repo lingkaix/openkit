@@ -14,7 +14,7 @@ import {
   VAULT_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
-import { z } from 'zod';
+import { modelToolInputSchema } from '../tool-input.js';
 import { OPENKIT_GENERATIVE_MCP_ID } from './built-in-tool-servers.js';
 
 /** Reserved built-in Worker MCP server id. */
@@ -34,19 +34,13 @@ export const OPENKIT_GENERATIVE_OPERATION_DEFINITIONS = composeOperationTables(
   }
 );
 
-function mcpInputSchema(schema: z.ZodType): Record<string, unknown> {
-  const projection = z.toJSONSchema(schema, { target: 'draft-2020-12' }) as Record<string, unknown>;
-  delete projection.$schema;
-  return projection;
-}
-
 /** Built-in tool descriptors used for ListTools and catalog digest. */
 export const OPENKIT_GENERATIVE_TOOLS = Object.entries(OPENKIT_GENERATIVE_OPERATION_DEFINITIONS)
   .filter(([, definition]) => operationMcpEligible(definition))
   .map(([id, definition]) => ({
     name: operationToolName(id),
     description: definition.description,
-    inputSchema: mcpInputSchema(
+    inputSchema: modelToolInputSchema(
       operationModelInput(definition.inputSchema, [
         'workspaceId',
         'requestId',

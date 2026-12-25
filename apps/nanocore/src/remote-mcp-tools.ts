@@ -12,6 +12,7 @@ import { z } from 'zod';
 import { OperationError } from './operation-error.js';
 import { REMOTE_MCP_INSTRUCTIONS } from './remote-mcp-guide.js';
 import { compactInputContract } from './remote-mcp-input-contract.js';
+import { modelToolInputSchema } from './tool-input.js';
 
 /*
  * What an outside agent sees of the operation catalog.
@@ -27,23 +28,19 @@ const NATIVE_LIMIT = 10;
 
 const definitions: Readonly<Record<string, OperationDefinition>> = OPERATION_DEFINITIONS;
 
-export const searchInput = z
-  .strictObject({
-    query: z.string().max(500),
-    kind: z.enum(['operation', 'skill']).optional(),
-    workspaceId: WorkspaceIdSchema.optional(),
-  })
-  .refine(({ kind, workspaceId }) => workspaceId === undefined || kind === 'skill', {
-    message: 'workspaceId applies to kind "skill" only.',
-  });
+export const searchInput = z.strictObject({
+  query: z.string().max(500),
+  kind: z.enum(['operation', 'skill']).optional(),
+  workspaceId: WorkspaceIdSchema.optional(),
+});
 export const describeInput = z.strictObject({ operation: z.string() });
 export const guideInput = z.strictObject({ workspaceId: WorkspaceIdSchema.optional() });
 const operationInput = z.record(z.string(), z.unknown());
 export const readInput = z.strictObject({ operation: z.string(), input: operationInput });
 export const callInput = readInput.extend({ requestId: RequestIdSchema.optional() });
 
-const toolInput = (schema: z.ZodObject) =>
-  ToolSchema.shape.inputSchema.parse(z.toJSONSchema(schema, { io: 'input' }));
+const toolInput = (schema: z.ZodType) =>
+  ToolSchema.shape.inputSchema.parse(modelToolInputSchema(schema));
 
 const effectOf = (mutating: boolean) => ({
   readOnlyHint: !mutating,
@@ -205,7 +202,7 @@ export const describeOperation = ({ id, definition }: OfferedOperation) => ({
   mutating: definition.mutating,
   credentials: definition.credentials,
   annotations: effectOf(definition.mutating),
-  inputSchema: z.toJSONSchema(definition.inputSchema, { io: 'input' }),
+  inputSchema: modelToolInputSchema(definition.inputSchema),
   outputSchema: z.toJSONSchema(definition.outputSchema),
 });
 

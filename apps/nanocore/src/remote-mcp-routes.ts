@@ -37,6 +37,7 @@ import {
 } from './remote-mcp-tools.js';
 import { createWorkContext, usableSkill } from './remote-mcp-work-context.js';
 import { requireRouteOn, requireRouteStillOn } from './route-exposure.js';
+import { formatToolInputError } from './tool-input.js';
 
 /** How many Workspaces one search for Skills reads at the same time. */
 const CATALOGS_AT_ONCE = 4;
@@ -188,7 +189,13 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
     const tell = async (): Promise<CallToolResult['content']> => {
       switch (name) {
         case 'openkit_search': {
-          const wanted = searchInput.parse(args);
+          const wanted = parseFixedInput(searchInput, args);
+          if (wanted.workspaceId !== undefined && wanted.kind !== 'skill')
+            throw new OperationError(
+              'invalid_request',
+              'workspaceId applies to kind "skill" only.',
+              400
+            );
           return [
             asText(
               wanted.kind === 'skill'
@@ -198,27 +205,27 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
           ];
         }
         case 'openkit_guide': {
-          const { workspaceId } = guideInput.parse(args);
+          const { workspaceId } = parseFixedInput(guideInput, args);
           const guide = { type: 'text' as const, text: REMOTE_MCP_GUIDE };
           const context = await workContext(entry, workspaceId);
           return context ? [guide, { type: 'text', text: context }] : [guide];
         }
         case 'openkit_describe': {
-          const operation = knownOperation(describeInput.parse(args).operation);
+          const operation = knownOperation(parseFixedInput(describeInput, args).operation);
           requireOffered(operation);
           requireCallable(operation, await callableNow(entry));
           requireFallback(operation);
           return [asText(describeOperation(operation))];
         }
         case 'openkit_read': {
-          const { operation: id, input } = readInput.parse(args);
+          const { operation: id, input } = parseFixedInput(readInput, args);
           const operation = use(id);
           requireFallback(operation);
           requireEffect(operation, false);
           return [asText(await run(operation, input))];
         }
         case 'openkit_call': {
-          const { operation: id, input, requestId } = callInput.parse(args);
+          const { operation: id, input, requestId } = parseFixedInput(callInput, args);
           const operation = use(id);
           requireFallback(operation);
           requireEffect(operation, true);
@@ -311,6 +318,12 @@ export function registerRemoteMcpRoutes(app: CoreApp, services: CoreServices): v
   }
 }
 
+function parseFixedInput<T>(schema: z.ZodType<T>, value: unknown): T {
+  const parsed = schema.safeParse(value);
+  if (parsed.success) return parsed.data;
+  throw new OperationError('invalid_request', formatToolInputError(parsed.error), 400);
+}
+
 const outcomeOf = ({ status }: { readonly status: number }) =>
   status === 401 || status === 403 ? 'denied' : 'failed';
 
@@ -321,9 +334,8 @@ function refusalOf(error: unknown) {
   if (error instanceof z.ZodError)
     return {
       code: 'invalid_request',
-      message: 'Invalid Tool input.',
+      message: formatToolInputError(error),
       status: 400,
-      details: { issues: error.issues.map(({ path, message }) => ({ path, message })) },
     };
   logRedactedErrorCause('remote_mcp_call_failed', error);
   return {

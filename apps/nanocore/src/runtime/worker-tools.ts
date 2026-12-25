@@ -1103,13 +1103,9 @@ export function createWorkerTools(
         const call = { toolName: name, input };
         return numberedCall(connection, refusingServer(code, message), discoveryNumber(id), call);
       };
-      const asked = readDiscoveryRequest(name, input);
-      if (!asked)
-        return refuse(
-          'mcp-invalid-arguments',
-          'These arguments do not fit the definition of the Tool.',
-          400
-        );
+      const parsed = readDiscoveryRequest(name, input);
+      if (!parsed.ok) return refuse('mcp-invalid-arguments', parsed.message, 400);
+      const asked = parsed.request;
       if (asked.kind === 'servers') return asText(await listServers());
       const server = serverOf(environment, asked.serverId);
       if (!server)

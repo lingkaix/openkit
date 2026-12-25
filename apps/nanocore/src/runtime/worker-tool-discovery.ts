@@ -1,6 +1,7 @@
 import { OPERATION_REGISTRY } from '@openkit/app-api-schemas';
 import { WorkspaceMcpServerIdSchema } from '@openkit/config-schema';
 import { z } from 'zod';
+import { formatToolInputError, modelToolInputSchema } from '../tool-input.js';
 import type { ToolDescription, ToolServer } from './worker-tool-server.js';
 
 /*
@@ -35,10 +36,11 @@ const TOOLS = {
 };
 
 export const DISCOVERY_TOOLS: readonly ToolDescription[] = Object.entries(TOOLS).map(
-  ([name, { description, input }]) => {
-    const { $schema: _dialect, ...inputSchema } = z.toJSONSchema(input, { io: 'input' });
-    return { name, description, inputSchema };
-  }
+  ([name, { description, input }]) => ({
+    name,
+    description,
+    inputSchema: modelToolInputSchema(input),
+  })
 );
 
 export type DiscoveryRequest =
@@ -51,21 +53,36 @@ export type DiscoveryRequest =
       readonly arguments: Readonly<Record<string, unknown>>;
     };
 
-/** Reads one use of these Tools, or answers null when the Tool or its arguments are wrong. */
-export function readDiscoveryRequest(name: string, input: unknown): DiscoveryRequest | null {
+export type DiscoveryParseResult =
+  | { readonly ok: true; readonly request: DiscoveryRequest }
+  | { readonly ok: false; readonly message: string };
+
+/** Reads one use of these Tools, or returns bounded input feedback when arguments are wrong. */
+export function readDiscoveryRequest(name: string, input: unknown): DiscoveryParseResult {
   switch (name) {
-    case 'mcp.list-servers':
-      return TOOLS[name].input.safeParse(input).success ? { kind: 'servers' } : null;
+    case 'mcp.list-servers': {
+      const parsed = TOOLS[name].input.safeParse(input);
+      return parsed.success
+        ? { ok: true, request: { kind: 'servers' } }
+        : { ok: false, message: formatToolInputError(parsed.error) };
+    }
     case 'mcp.list-tools': {
-      const { data } = TOOLS[name].input.safeParse(input);
-      return data ? { kind: 'tools', serverId: data.serverId } : null;
+      const parsed = TOOLS[name].input.safeParse(input);
+      return parsed.success
+        ? { ok: true, request: { kind: 'tools', serverId: parsed.data.serverId } }
+        : { ok: false, message: formatToolInputError(parsed.error) };
     }
     case 'mcp.call-tool': {
-      const { data } = TOOLS[name].input.safeParse(input);
-      return data ? { kind: 'call', ...data } : null;
+      const parsed = TOOLS[name].input.safeParse(input);
+      return parsed.success
+        ? { ok: true, request: { kind: 'call', ...parsed.data } }
+        : { ok: false, message: formatToolInputError(parsed.error) };
     }
     default:
-      return null;
+      return {
+        ok: false,
+        message: 'Unknown discovery Tool. Use mcp.list-servers, mcp.list-tools, or mcp.call-tool.',
+      };
   }
 }
 

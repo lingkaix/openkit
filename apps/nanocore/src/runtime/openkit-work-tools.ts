@@ -1,10 +1,7 @@
 import { createReadStream } from 'node:fs';
 import { posix } from 'node:path';
 import {
-  AdmitExternalTriggerRequestSchema,
   type JsonOperationId,
-  KnowledgeAskRequestSchema,
-  KnowledgeTellRequestSchema,
   OPERATION_DEFINITIONS,
   operationToolName,
 } from '@openkit/app-api-schemas';
@@ -26,6 +23,9 @@ import {
   OPENKIT_WORK_CATALOG_DIGEST,
   OPENKIT_WORK_TOOLS,
   parseToolArguments as parse,
+  WorkEventAdmitArgsSchema,
+  WorkKnowledgeAskArgsSchema,
+  WorkKnowledgeTellArgsSchema,
   WorkRequestInputArgsSchema,
   WorkSubmitArtifactArgsSchema,
 } from './openkit-work-supply.js';
@@ -57,16 +57,6 @@ const KNOWLEDGE_TOOLS = new Map(
     id,
   ])
 );
-const KnowledgeQuestionArgsSchema = KnowledgeAskRequestSchema.omit({ workspaceId: true });
-const KnowledgeInformationArgsSchema = KnowledgeTellRequestSchema.omit({
-  workspaceId: true,
-  requestId: true,
-});
-const EventAdmitArgsSchema = AdmitExternalTriggerRequestSchema.omit({
-  workspaceId: true,
-  threadId: true,
-  turnId: true,
-});
 
 /** One finished file that the Host copied out of the Sandbox of a running Worker. */
 export interface CapturedWorkerFile {
@@ -246,7 +236,7 @@ export function createOpenkitWorkTools(
   };
 
   const askKnowledge: Tool = ({ environment }, value, use) => {
-    const input = parse(KnowledgeQuestionArgsSchema, value);
+    const input = parse(WorkKnowledgeAskArgsSchema, value);
     const run = async (callId: string) => {
       const definition = OPERATION_DEFINITIONS['knowledge.ask'];
       const entry = workerEntry(environment, definition, requestOfCall(callId), use);
@@ -258,7 +248,7 @@ export function createOpenkitWorkTools(
   };
 
   const tellKnowledge: Tool = ({ environment }, value, use) => {
-    const input = parse(KnowledgeInformationArgsSchema, value);
+    const input = parse(WorkKnowledgeTellArgsSchema, value);
     const run = async (callId: string) => {
       const definition = OPERATION_DEFINITIONS['knowledge.tell'];
       const entry = workerEntry(environment, definition, requestOfCall(callId), use);
@@ -268,7 +258,7 @@ export function createOpenkitWorkTools(
   };
 
   const admitEvent: Tool = ({ environment }, value, use) => {
-    const input = parse(EventAdmitArgsSchema, value);
+    const input = parse(WorkEventAdmitArgsSchema, value);
     const run = async (callId: string) => {
       const definition = OPERATION_DEFINITIONS['automation.event-admit'];
       const entry = workerEntry(environment, definition, requestOfCall(callId), use);
