@@ -884,26 +884,19 @@ export class OutsideHost {
         result: { requestId: object.id, ...result },
       } as HostObjectStatus);
     if (object.kind === 'image') {
-      const inspects = object.spec.operation === 'inspect';
-      if (inspects && !this.#hasImage)
-        return this.#fail(object, 'private Docker inspection failed');
-      this.#hasImage = true;
-      const requestedDigest =
-        inspects && typeof object.spec.imageDigest === 'string'
-          ? object.spec.imageDigest
-          : undefined;
-      const acquiredDigest =
-        !inspects &&
-        object.spec.operation === 'acquire' &&
-        typeof object.spec.imageReference === 'string' &&
-        /^sha256:[0-9a-f]{64}$/.test(object.spec.imageReference)
-          ? object.spec.imageReference
-          : this.acquireDigest;
-      await done(
-        inspects
-          ? ((requestedDigest ? this.images.get(requestedDigest) : undefined) ?? this.image)
-          : { digest: acquiredDigest }
-      );
+      if (object.spec.operation === 'inspect') {
+        if (!this.#hasImage) return this.#fail(object, 'private Docker inspection failed');
+        this.#hasImage = true;
+        await done(this.images.get(object.spec.imageDigest) ?? this.image);
+      } else {
+        this.#hasImage = true;
+        const acquiredDigest =
+          object.spec.operation === 'acquire' &&
+          /^sha256:[0-9a-f]{64}$/.test(object.spec.imageReference)
+            ? object.spec.imageReference
+            : this.acquireDigest;
+        await done({ digest: acquiredDigest });
+      }
     } else if (object.kind === 'sandbox') {
       if (object.want === 'absent') await this.#remove(object.id, object.spec);
       else await this.#open(object.id, object.spec);
