@@ -88,8 +88,8 @@ async function observeEpochMounts() {
   ]);
 }
 
-/** Retry transient release-host failures (5xx, 429, network, abort); every other status fails at once (#988). */
-const DOWNLOAD_BACKOFF_MS = [2_000, 5_000];
+/** Retry transient release-host failures (5xx, 429, network, abort) over up to 87s; every other status fails at once (#988). */
+const DOWNLOAD_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000, 50_000];
 /** Bounded per-attempt timeout and retry waits for the pre-Worker check of the granted Git host. */
 const GRANTED_PROBE_TIMEOUT_MS = 30_000;
 const GRANTED_PROBE_BACKOFF_MS = [2_000, 5_000];
@@ -1191,7 +1191,13 @@ async function checkDownloadRetry() {
   await fs.mkdir(root, { recursive: true });
   const body = Buffer.from('release bytes');
   const digest = createHash('sha256').update(body).digest('hex');
-  const run = async (outcomes, expected, sha = digest) => {
+  const totalBackoffMs = DOWNLOAD_BACKOFF_MS.reduce((sum, wait) => sum + wait, 0);
+  assert.ok(
+    totalBackoffMs >= 60_000 && totalBackoffMs <= 90_000,
+    `Release download retry budget must span 60-90s (got ${totalBackoffMs}ms)`
+  );
+  const zeroBackoff = DOWNLOAD_BACKOFF_MS.map(() => 0);
+  const run = async (outcomes, expected, sha = digest, backoff = [0, 0]) => {
     let calls = 0;
     globalThis.fetch = async () => {
       const outcome = outcomes[Math.min(calls++, outcomes.length - 1)];
@@ -1199,9 +1205,9 @@ async function checkDownloadRetry() {
       return outcome === 200 ? new Response(body) : new Response('', { status: outcome });
     };
     try {
-      if (expected === 'ok') await download('http://fixture/asset', destination, sha, [0, 0]);
+      if (expected === 'ok') await download('http://fixture/asset', destination, sha, backoff);
       else
-        await assert.rejects(download('http://fixture/asset', destination, sha, [0, 0]), expected);
+        await assert.rejects(download('http://fixture/asset', destination, sha, backoff), expected);
     } finally {
       globalThis.fetch = realFetch;
     }
@@ -1209,11 +1215,26 @@ async function checkDownloadRetry() {
   };
   assert.equal(await run([503, 429, 200], 'ok'), 3, 'A 5xx then 429 must be retried to success');
   assert.equal(
+    await run([503, 503, 503, 503, 503, 200], 'ok', digest, zeroBackoff),
+    DOWNLOAD_BACKOFF_MS.length + 1,
+    'Transient 5xx responses must be retried through the full default schedule'
+  );
+  assert.equal(
     await run([new TypeError('fetch failed'), 200], 'ok'),
     2,
     'A network error must be retried'
   );
   assert.equal(await run([503, 503, 503, 200], /\(503\)/), 3, 'At most 3 attempts');
+  assert.equal(
+    await run(
+      [...Array(DOWNLOAD_BACKOFF_MS.length + 1).fill(503), 200],
+      /\(503\)/,
+      digest,
+      zeroBackoff
+    ),
+    DOWNLOAD_BACKOFF_MS.length + 1,
+    'Default retry cap stops after the configured schedule'
+  );
   assert.equal(await run([404], /\(404\)/), 1, 'A 404 must fail without retry');
   assert.equal(await run([403, 200], /\(403\)/), 1, 'A 403 must fail without retry');
   assert.equal(
