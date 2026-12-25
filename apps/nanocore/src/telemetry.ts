@@ -314,6 +314,317 @@ export interface LifecycleStageContext {
   readonly rejectionOutcome?: LifecycleOutcome;
 }
 
+/** Admitted Gateway operation names for one outbound model request. */
+export type ModelRequestOperation = 'chat' | 'responses';
+
+/** Closed outcome classes for one outbound model request span. */
+export type ModelRequestOutcome = 'success' | 'failure' | 'cancelled' | 'timeout';
+
+/** Known Core correlation and routing facts for one model request; never prompts, answers, or secrets. */
+export interface ModelRequestTelemetryContext {
+  readonly operation: ModelRequestOperation;
+  readonly model: string;
+  readonly providerId: string;
+  readonly providerVendor?: string | undefined;
+  readonly streaming: boolean;
+  readonly turnId?: string | undefined;
+  readonly threadId?: string | undefined;
+  readonly workspaceId?: string | undefined;
+  readonly capabilityCallId?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Normalized non-negative token counts reported by the provider for one model request. */
+export interface ModelRequestUsageSnapshot {
+  readonly inputTokens?: number | undefined;
+  readonly outputTokens?: number | undefined;
+}
+
+/** Optional usage hook bound to one in-flight model request span; telemetry faults are ignored. */
+export interface ModelRequestTelemetryObserver {
+  recordUsage(usage: ModelRequestUsageSnapshot): void;
+}
+
+const NOOP_MODEL_REQUEST_OBSERVER: ModelRequestTelemetryObserver = {
+  recordUsage: () => undefined,
+};
+
+const abandonedModelStreamRegistry = new FinalizationRegistry<() => void>((endAbandoned) => {
+  endAbandoned();
+});
+
+interface OpenModelRequestSpan {
+  readonly manager: AsyncLocalStorageContextManager;
+  readonly spanContext: Context;
+  readonly observer: ModelRequestTelemetryObserver;
+  readonly finish: (outcome: ModelRequestOutcome) => void;
+}
+
+/**
+ * Observes one non-streaming outbound model request without replacing its Promise, result, or error.
+ *
+ * Records only closed metadata, existing correlation IDs, and optional token counts; never prompts,
+ * answers, headers, credentials, or provider error text. Telemetry faults never change the answer.
+ * @param request Existing routing metadata and correlation IDs.
+ * @param operation Original provider call, invoked exactly once.
+ * @returns The original operation Promise, including when telemetry capture is disabled.
+ */
+export function withModelRequestTelemetry<T>(
+  request: ModelRequestTelemetryContext,
+  operation: (observer: ModelRequestTelemetryObserver) => Promise<T>
+): Promise<T> {
+  const handle = openModelRequestSpan(request);
+  if (!handle) return operation(NOOP_MODEL_REQUEST_OBSERVER);
+  const result = invokeInModelRequestSpan(handle, request.signal, operation);
+  try {
+    void result.then(
+      () => handle.finish('success'),
+      (error) => handle.finish(classifyModelRequestError(error, request.signal))
+    );
+  } catch {
+    /* A broken observation hook cannot replace the operation Promise. */
+  }
+  return result;
+}
+
+/**
+ * Observes one streaming outbound model request until stream completion, error, cancellation, or abort.
+ *
+ * Ends the span when the reader finishes, fails, cancels, aborts via signal, or is abandoned.
+ * Telemetry faults never alter streamed chunks, cancellation propagation, or provider errors.
+ * @param request Existing routing metadata and correlation IDs.
+ * @param operation Original streaming provider call, invoked exactly once.
+ * @returns Stream carrying identical bytes and errors, with span lifecycle attached.
+ */
+export function withModelRequestStreamTelemetry(
+  request: ModelRequestTelemetryContext,
+  operation: (observer: ModelRequestTelemetryObserver) => Promise<ReadableStream<Uint8Array>>
+): Promise<ReadableStream<Uint8Array>> {
+  const handle = openModelRequestSpan(request);
+  if (!handle) return operation(NOOP_MODEL_REQUEST_OBSERVER);
+  const result = invokeInModelRequestSpan(handle, request.signal, operation);
+  return result.then(
+    (source) => wrapObservedModelStream(source, handle.finish, request.signal),
+    (error) => {
+      handle.finish(classifyModelRequestError(error, request.signal));
+      throw error;
+    }
+  );
+}
+
+function openModelRequestSpan(
+  request: ModelRequestTelemetryContext
+): OpenModelRequestSpan | undefined {
+  const provider = activeProvider;
+  const manager = activeContextManager;
+  if (!provider || !manager) return undefined;
+  let span: Span;
+  let spanContext: Context;
+  try {
+    const parent = manager.active();
+    span = provider.getTracer(SERVICE_NAME).startSpan(
+      'llm.model.request',
+      {
+        kind: SpanKind.CLIENT,
+        attributes: {
+          'gen_ai.operation.name': request.operation,
+          'gen_ai.request.model': request.model,
+          'openkit.provider.id': request.providerId,
+          ...(request.providerVendor ? { 'gen_ai.provider.name': request.providerVendor } : {}),
+          'openkit.model.streaming': request.streaming,
+          'openkit.reporting.owner': 'core',
+          ...(request.turnId ? { 'openkit.turn.id': request.turnId } : {}),
+          ...(request.threadId ? { 'openkit.thread.id': request.threadId } : {}),
+          ...(request.workspaceId ? { 'openkit.workspace.id': request.workspaceId } : {}),
+          ...(request.capabilityCallId
+            ? { 'openkit.capability_call.id': request.capabilityCallId }
+            : {}),
+        },
+      },
+      parent
+    );
+    spanContext = trace.setSpan(parent, span);
+  } catch {
+    return undefined;
+  }
+  let ended = false;
+  const observer: ModelRequestTelemetryObserver = {
+    recordUsage(usage: ModelRequestUsageSnapshot): void {
+      if (ended) return;
+      try {
+        if (isSafeNonNegativeInteger(usage.inputTokens)) {
+          span.setAttribute('gen_ai.usage.input_tokens', usage.inputTokens);
+        }
+        if (isSafeNonNegativeInteger(usage.outputTokens)) {
+          span.setAttribute('gen_ai.usage.output_tokens', usage.outputTokens);
+        }
+      } catch {
+        /* Telemetry faults never alter provider usage callbacks. */
+      }
+    },
+  };
+  const finish = (outcome: ModelRequestOutcome): void => {
+    if (ended) return;
+    ended = true;
+    try {
+      span.setAttribute('openkit.outcome.class', outcome);
+      span.setStatus({
+        code:
+          outcome === 'success'
+            ? SpanStatusCode.OK
+            : outcome === 'failure' || outcome === 'timeout'
+              ? SpanStatusCode.ERROR
+              : SpanStatusCode.UNSET,
+      });
+    } catch {
+      /* Diagnostics cannot change product settlement. */
+    }
+    try {
+      span.end();
+    } catch {
+      /* Diagnostics cannot change product settlement. */
+    }
+  };
+  return { manager, spanContext, observer, finish };
+}
+
+function invokeInModelRequestSpan<T>(
+  handle: OpenModelRequestSpan,
+  signal: AbortSignal | undefined,
+  operation: (observer: ModelRequestTelemetryObserver) => Promise<T>
+): Promise<T> {
+  let invoked = false;
+  let operationThrew = false;
+  let operationError: unknown;
+  let result: Promise<T> | undefined;
+  const invoke = (): void => {
+    if (invoked) return;
+    invoked = true;
+    try {
+      result = operation(handle.observer);
+    } catch (error) {
+      operationThrew = true;
+      operationError = error;
+    }
+  };
+  try {
+    handle.manager.with(handle.spanContext, invoke);
+  } catch {
+    /* Context failure before or after the callback cannot replace its result. */
+  }
+  if (!invoked) invoke();
+  if (operationThrew) {
+    handle.finish(classifyModelRequestError(operationError, signal));
+    throw operationError;
+  }
+  return result!;
+}
+
+function wrapObservedModelStream(
+  source: ReadableStream<Uint8Array>,
+  finishSpan: (outcome: ModelRequestOutcome) => void,
+  signal: AbortSignal | undefined
+): ReadableStream<Uint8Array> {
+  const finalizationToken = {};
+  let spanClosed = false;
+  let streamCancelled = false;
+  let onAbort: (() => void) | undefined;
+  const finish = (outcome: ModelRequestOutcome): void => {
+    if (spanClosed) return;
+    spanClosed = true;
+    try {
+      abandonedModelStreamRegistry.unregister(finalizationToken);
+    } catch {
+      /* Ignore finalizer cleanup failures. */
+    }
+    if (signal && onAbort) {
+      try {
+        signal.removeEventListener('abort', onAbort);
+      } catch {
+        /* Ignore signal listener cleanup failures. */
+      }
+      onAbort = undefined;
+    }
+    finishSpan(outcome);
+  };
+  try {
+    if (signal) {
+      if (signal.aborted) {
+        finish(classifyAbortSignal(signal));
+      } else {
+        onAbort = () => finish(classifyAbortSignal(signal));
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+    let sourceReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const observed = new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          try {
+            sourceReader ??= source.getReader();
+            const chunk = await sourceReader.read();
+            if (streamCancelled) return;
+            if (chunk.done) {
+              finish('success');
+              controller.close();
+              return;
+            }
+            controller.enqueue(chunk.value);
+          } catch (error) {
+            finish(classifyModelRequestError(error, signal));
+            if (!streamCancelled) throw error;
+          }
+        },
+        cancel(reason) {
+          streamCancelled = true;
+          finish(signal?.aborted ? classifyAbortSignal(signal) : 'cancelled');
+          return sourceReader ? sourceReader.cancel(reason) : source.cancel(reason);
+        },
+      },
+      { highWaterMark: 0 }
+    );
+    if (!spanClosed) {
+      abandonedModelStreamRegistry.register(observed, () => finish('cancelled'), finalizationToken);
+    }
+    return observed;
+  } catch {
+    finish('failure');
+    return source;
+  }
+}
+
+function classifyAbortSignal(signal: AbortSignal): 'cancelled' | 'timeout' {
+  const reason = signal.reason;
+  if (reason && typeof reason === 'object' && 'name' in reason && reason.name === 'TimeoutError') {
+    return 'timeout';
+  }
+  return 'cancelled';
+}
+
+function classifyModelRequestError(
+  error: unknown,
+  signal: AbortSignal | undefined
+): Exclude<ModelRequestOutcome, 'success'> {
+  if (signal?.aborted) return classifyAbortSignal(signal);
+  if (error && typeof error === 'object') {
+    const record = error as { name?: unknown; code?: unknown };
+    if (
+      record.name === 'TimeoutError' ||
+      record.code === 'ETIMEDOUT' ||
+      record.code === 'UND_ERR_HEADERS_TIMEOUT' ||
+      record.code === 'UND_ERR_BODY_TIMEOUT'
+    ) {
+      return 'timeout';
+    }
+    if (record.name === 'AbortError') return 'cancelled';
+  }
+  return 'failure';
+}
+
+function isSafeNonNegativeInteger(value: number | undefined): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 /**
  * Observes one awaited invocation without replacing its Promise, result, error or controls.
  *

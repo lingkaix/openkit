@@ -1,9 +1,18 @@
 import type { Models } from '@earendil-works/pi-ai';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
 import {
+  type ModelRequestOperation,
+  type ModelRequestTelemetryContext,
+  type ModelRequestTelemetryObserver,
+  type ModelRequestUsageSnapshot,
+  withModelRequestStreamTelemetry,
+  withModelRequestTelemetry,
+} from '../telemetry.js';
+import {
   type GatewayUsageEndpoint,
   type GatewayUsageRecordInput,
   GatewayUsageTracker,
+  publicGatewayUsage,
 } from './gateway-usage.js';
 import { ModelCapture, type ModelCaptureContext } from './model-capture.js';
 import type { ModelSemanticEvent } from './model-semantic-content.js';
@@ -177,19 +186,24 @@ export class LLMGatewayProviderDispatcher {
       request,
       context.promptCacheScope
     );
-    return this.piAiClient.createChatCompletion(
-      provider,
-      keyedRequest,
-      (usage) =>
-        this.recordUsage(
+    return withModelRequestTelemetry(
+      modelRequestTelemetryContext('chat', provider, request.model, false, context),
+      (telemetry) =>
+        this.piAiClient.createChatCompletion(
           provider,
-          request.model,
-          context.usageEndpoint ?? 'chat_completions',
-          usage,
-          context.onUsage
-        ),
-      transport,
-      models
+          keyedRequest,
+          (usage) =>
+            this.recordUsage(
+              provider,
+              request.model,
+              context.usageEndpoint ?? 'chat_completions',
+              usage,
+              context.onUsage,
+              telemetry
+            ),
+          transport,
+          models
+        )
     );
   }
 
@@ -227,19 +241,24 @@ export class LLMGatewayProviderDispatcher {
       request,
       context.promptCacheScope
     );
-    return this.piAiClient.createChatCompletionStream(
-      provider,
-      keyedRequest,
-      (usage) =>
-        this.recordUsage(
+    return withModelRequestStreamTelemetry(
+      modelRequestTelemetryContext('chat', provider, request.model, true, context),
+      (telemetry) =>
+        this.piAiClient.createChatCompletionStream(
           provider,
-          request.model,
-          context.usageEndpoint ?? 'chat_completions',
-          usage,
-          context.onUsage
-        ),
-      transport,
-      models
+          keyedRequest,
+          (usage) =>
+            this.recordUsage(
+              provider,
+              request.model,
+              context.usageEndpoint ?? 'chat_completions',
+              usage,
+              context.onUsage,
+              telemetry
+            ),
+          transport,
+          models
+        )
     );
   }
 
@@ -283,12 +302,24 @@ export class LLMGatewayProviderDispatcher {
         admittedRequest,
         context.promptCacheScope
       );
-      const response = await this.piAiClient.createResponses(
-        provider,
-        keyedRequest,
-        (usage) => this.recordUsage(provider, request.model, endpoint, usage, context.onUsage),
-        transport,
-        models
+      const response = await withModelRequestTelemetry(
+        modelRequestTelemetryContext('responses', provider, request.model, false, context),
+        (telemetry) =>
+          this.piAiClient.createResponses(
+            provider,
+            keyedRequest,
+            (usage) =>
+              this.recordUsage(
+                provider,
+                request.model,
+                endpoint,
+                usage,
+                context.onUsage,
+                telemetry
+              ),
+            transport,
+            models
+          )
       );
 
       return response;
@@ -337,12 +368,24 @@ export class LLMGatewayProviderDispatcher {
         admittedRequest,
         context.promptCacheScope
       );
-      return this.piAiClient.createResponsesStream(
-        provider,
-        keyedRequest,
-        (usage) => this.recordUsage(provider, request.model, endpoint, usage, context.onUsage),
-        transport,
-        models
+      return withModelRequestStreamTelemetry(
+        modelRequestTelemetryContext('responses', provider, request.model, true, context),
+        (telemetry) =>
+          this.piAiClient.createResponsesStream(
+            provider,
+            keyedRequest,
+            (usage) =>
+              this.recordUsage(
+                provider,
+                request.model,
+                endpoint,
+                usage,
+                context.onUsage,
+                telemetry
+              ),
+            transport,
+            models
+          )
       );
     }
 
@@ -393,8 +436,13 @@ export class LLMGatewayProviderDispatcher {
     model: string,
     endpoint: GatewayUsageEndpoint,
     usage: unknown,
-    onUsage?: GatewayUsageRecordInput['onUsage']
+    onUsage?: GatewayUsageRecordInput['onUsage'],
+    telemetry?: ModelRequestTelemetryObserver
   ): void | Promise<void> {
+    if (telemetry) {
+      const snapshot = extractModelRequestUsage(usage);
+      if (snapshot) telemetry.recordUsage(snapshot);
+    }
     return this.usageTracker.recordUsage({
       endpoint,
       model,
@@ -403,6 +451,68 @@ export class LLMGatewayProviderDispatcher {
       usage,
     });
   }
+}
+
+function modelRequestTelemetryContext(
+  operation: ModelRequestOperation,
+  provider: ResolvedLLMProviderConfig,
+  model: string,
+  streaming: boolean,
+  context: LLMGatewayDispatchContext
+): ModelRequestTelemetryContext {
+  const capture = context.capture;
+  const workspaceId = capture?.owner.scope === 'workspace' ? capture.owner.workspaceId : undefined;
+  return {
+    operation,
+    model,
+    providerId: provider.id,
+    ...(provider.vendor ? { providerVendor: provider.vendor } : {}),
+    streaming,
+    ...(capture?.turnId ? { turnId: capture.turnId } : {}),
+    ...(capture?.threadId ? { threadId: capture.threadId } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(capture?.capabilityCallId ? { capabilityCallId: capture.capabilityCallId } : {}),
+    ...(context.transport?.signal ? { signal: context.transport.signal } : {}),
+  };
+}
+
+function extractModelRequestUsage(usage: unknown): ModelRequestUsageSnapshot | undefined {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined;
+  const record = usage as Record<string, unknown>;
+  const promptDetails = asUsageRecord(record.prompt_tokens_details);
+  const inputDetails = asUsageRecord(record.input_tokens_details);
+  const hasInput =
+    hasNonNegativeNumber(record.input) ||
+    hasNonNegativeNumber(record.prompt_tokens) ||
+    hasNonNegativeNumber(record.input_tokens) ||
+    hasNonNegativeNumber(record.cacheRead) ||
+    hasNonNegativeNumber(record.cache_read) ||
+    hasNonNegativeNumber(record.cacheWrite) ||
+    hasNonNegativeNumber(record.cache_write) ||
+    hasNonNegativeNumber(record.cached_tokens) ||
+    hasNonNegativeNumber(promptDetails.cached_tokens) ||
+    hasNonNegativeNumber(inputDetails.cached_tokens) ||
+    hasNonNegativeNumber(inputDetails.cache_write_tokens);
+  const hasOutput =
+    hasNonNegativeNumber(record.output) ||
+    hasNonNegativeNumber(record.completion_tokens) ||
+    hasNonNegativeNumber(record.output_tokens);
+  if (!hasInput && !hasOutput) return undefined;
+  const parsed = publicGatewayUsage(usage);
+  return {
+    ...(hasInput ? { inputTokens: parsed.inputTokens } : {}),
+    ...(hasOutput ? { outputTokens: parsed.completionTokens } : {}),
+  };
+}
+
+function asUsageRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function hasNonNegativeNumber(value: unknown): boolean {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
 /**
