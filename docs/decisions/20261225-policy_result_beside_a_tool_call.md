@@ -31,6 +31,8 @@ The Item of a call names the call, and the ID of its first decision is derived f
 
 A call that waits for a person has no Item of its own; its request shows it. A call that a person approved is shown as the outcome of that request, which names who decided, and has no Policy result beside it.
 
+A call that a required gate checked shows nothing either. The gate stores its own decision, and Core then writes no first decision for the call.
+
 ## Premises
 
 1. Policy can stop a call that it let start. That later decision has an ID that nobody can derive, and the call ends as failed. So a failed call says nothing about Policy.
