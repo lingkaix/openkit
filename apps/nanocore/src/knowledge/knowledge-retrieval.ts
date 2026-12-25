@@ -481,7 +481,7 @@ export async function keepTrace(
 }
 
 /** What every record of selected pages tells: who asked, for which work, and what of which notebook. */
-export function selectionFacts(
+export function selectionFacts<Scope extends string | null>(
   {
     scope,
     actor,
@@ -491,7 +491,7 @@ export function selectionFacts(
   }: Pick<WorkspaceKnowledgeAsker, 'scope' | 'actor' | 'caller' | 'serverId' | 'work'>,
   notebook: {
     readonly ownerKind: NotebookPages['ownerScope']['kind'];
-    readonly pageScopeId: string;
+    readonly pageScopeId: Scope;
     readonly revision: string | null;
   },
   request: z.output<typeof RetrieveKnowledgeRequestSchema>
@@ -506,9 +506,13 @@ export function selectionFacts(
   const retrievalParameters = {
     limit: request.limit,
     states: inOrder(request.states),
-    pinnedReferences: inOrder(request.pinnedReferences.map(({ objectId }) => objectId)).map(
-      (objectId) => ({ scopeId: pageScopeId, objectId })
-    ),
+    pinnedReferences:
+      pageScopeId === null
+        ? []
+        : inOrder(request.pinnedReferences.map(({ objectId }) => objectId)).map((objectId) => ({
+            scopeId: pageScopeId,
+            objectId,
+          })),
     sourceScope: ownerKind,
     ...(request.types ? { types: inOrder(request.types) } : {}),
     ...(request.appliesTo ? { appliesTo: inOrder(request.appliesTo) } : {}),
@@ -547,9 +551,9 @@ export async function retrieveKnowledge(
     throw invalid('This operation searches one notebook. It has no other source.');
   const pinned = notebook ?? (await requestedNotebook(asker, request));
   if (pinned === null) {
-    // Server Knowledge has never been written to; answer empty without creating files or a DB.
-    const unusedScopeId = 'page/server/kb_00000000-0000-7000-8000-000000000000';
-    if (request.cursor !== undefined) decodeCursor(request.cursor, unusedScopeId);
+    // Server Knowledge has never been written to: answer empty without creating files, a database,
+    // or a retrieval trace naming a non-existent notebook.
+    if (request.cursor !== undefined) throw invalid('Invalid retrieval cursor.');
     if (request.pinnedReferences.length > 0)
       throw invalid('A pinned page is outside this notebook.');
     const facts = {
@@ -557,23 +561,18 @@ export async function retrieveKnowledge(
         asker,
         {
           ownerKind: 'server',
-          pageScopeId: unusedScopeId,
+          pageScopeId: null,
           revision: null,
         },
         request
       ),
       excluded: [],
     };
-    const response = { ...facts, workspaceId, selected: [], nextCursor: null };
-    if (!work) return KnowledgeRetrievalResponseSchema.parse(response);
-    const reference = await keepTrace(scope, {
-      ...facts,
-      traceId: allocateEntityId('krt'),
-      selected: [],
-    });
     return KnowledgeRetrievalResponseSchema.parse({
-      ...response,
-      retrievalTraceRef: RetrievalTraceReferenceSchema.parse(reference),
+      ...facts,
+      workspaceId,
+      selected: [],
+      nextCursor: null,
     });
   }
   const { selected, excluded, nextCursor } = await selectPages(asker, request, pinned);

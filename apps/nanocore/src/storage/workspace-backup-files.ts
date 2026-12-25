@@ -10,7 +10,6 @@ import {
   syncCanonicalDirectory,
   verifyPrivateFileCopy,
 } from '@openkit/storage';
-import { BootConfigError } from '../config/mode.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
@@ -23,6 +22,8 @@ import {
   workspaceGenerationPath,
 } from './fs-layout.js';
 import {
+  DIFFERENT_VERSION_BACKUP_MESSAGE,
+  isDifferentVersionBackupError,
   isProvenSqliteSidecarPath,
   PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   readWorkspaceCopyDatabase,
@@ -400,15 +401,10 @@ export async function verifyReadableBackup(
     );
     return verified;
   } catch (error) {
-    if (
-      error instanceof BootConfigError &&
-      (error.code.startsWith('migration_unsupported_') || error.code === 'migration_failed')
-    ) {
-      throw new WorkerTaskError(
-        'recovery_required',
-        'This backup was made by an earlier version of OpenKit and this version cannot restore it.',
-        { cause: error }
-      );
+    if (isDifferentVersionBackupError(error)) {
+      throw new WorkerTaskError('recovery_required', DIFFERENT_VERSION_BACKUP_MESSAGE, {
+        cause: error,
+      });
     }
     throw error;
   }

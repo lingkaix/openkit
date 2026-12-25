@@ -1665,7 +1665,7 @@ describe('knowledge package off-Main export and import', () => {
       expect(untouched.pages).toEqual([]);
 
       // 2. Same Agent Token + semantically default schema (different created_at & comment) -> succeeds
-      //    and keeps the target notebook's own schema bytes (§8.21 point 3).
+      //    and keeps the target notebook's own schema bytes.
       const agentDefaultOk = await core.send(
         `${routeDef.path}?workspaceId=${encodeURIComponent(targetForAgentDefault)}`,
         {

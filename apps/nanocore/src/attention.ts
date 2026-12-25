@@ -74,7 +74,8 @@ export async function presentAttention(
     })
     .sort(
       (left, right) =>
-        compareCodeUnits(left.createdAt, right.createdAt) || compareCodeUnits(left.id, right.id)
+        compareCodeUnits(left.createdAt ?? '', right.createdAt ?? '') ||
+        compareCodeUnits(left.id, right.id)
     );
 }
 

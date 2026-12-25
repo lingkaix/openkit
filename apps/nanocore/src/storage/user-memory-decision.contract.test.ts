@@ -412,12 +412,17 @@ describe('User Memory decisions over public HTTP operations and persisted record
         db.close();
       }
     }
-    const readWithoutDecideAudit = await core.call(
-      'memory.read',
-      { pageId: 'cand' },
+    // Notebook pages remain readable; damage stays isolated to that Proposal (A-KNW-11).
+    const readAfterDecideAuditDeleted = ok(
+      await core.call('memory.read', { pageId: 'cand' }, person.session)
+    );
+    expect(readAfterDecideAuditDeleted.page?.content).toContain('Accepted memory.');
+    const proposalReadWithoutDecideAudit = await core.call(
+      'memory.proposal.read',
+      { proposalId: proposal.proposalId },
       person.session
     );
-    expect(readWithoutDecideAudit.body.code).toBe('recovery_required');
+    expect(proposalReadWithoutDecideAudit.body.code).toBe('recovery_required');
     const decideWithoutAudit = await core.call(
       'memory.proposal.decide',
       decideBody,

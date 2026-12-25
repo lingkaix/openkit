@@ -134,6 +134,7 @@ async function countListedNotebookPages(
   const head = await readHeadOffMain(dataRoot, workspaceId, caller, { signal });
   if (!head.head) return 0;
   const loaded = await loadNotebookForHead(
+    workspaceId,
     resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
     head.head,
     signal
@@ -753,6 +754,7 @@ export function createWorkspaceOperations(
         }> = [];
         if (headRes.head) {
           const loaded = await loadNotebookForHead(
+            workspaceId,
             resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
             headRes.head
           );

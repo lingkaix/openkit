@@ -27,7 +27,7 @@ export const ReadKnowledgeProposalResponseSchema = z
     proposalDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     baseRevision: KnowledgeNotebookRevisionSchema,
     candidateRevision: KnowledgeNotebookRevisionSchema,
-    paths: z.array(KnowledgeNotebookEditPathSchema).min(1).max(256),
+    paths: z.array(KnowledgeNotebookEditPathSchema).max(256),
     path: KnowledgeNotebookEditPathSchema.optional(),
     before: z.string().max(KNOWLEDGE_PROPOSAL_PREVIEW_CHUNK_UNITS).nullable().optional(),
     after: z.string().max(KNOWLEDGE_PROPOSAL_PREVIEW_CHUNK_UNITS).nullable().optional(),

@@ -982,7 +982,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     }
 
     case 'ensure-workspace-kb-config': {
-      const { workspaceRoot, workspaceId, workspaceName } = request;
+      const { workspaceRoot, workspaceId } = request;
       const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
       const repoPath = join(workspaceRoot, 'knowledge', 'notebook.git');
       if (!existsSync(configPath)) {
@@ -991,7 +991,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         mkdirSync(configDir, { recursive: true, mode: 0o700 });
         const document = writeRetainedV1({
           workspace: {
-            name: workspaceName?.trim() || workspaceId,
+            name: workspaceId,
             defaultKnowledgeBaseId: kbId,
             knowledgeMounts: [creationManagedKnowledgeMount(kbId)],
           },

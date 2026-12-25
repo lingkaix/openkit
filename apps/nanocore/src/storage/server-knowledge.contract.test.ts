@@ -119,11 +119,21 @@ it('Server Knowledge: is closed to everybody who does not administer the server'
   expect(existsSync(join(team.dataRoot, 'server', 'knowledge'))).toBe(false);
 });
 
-it('Server Knowledge: read-only calls on an unused deployment create no database or repository', async () => {
+it('Server Knowledge: read-only calls on an unused deployment create no database, repository, or retrieval trace', async () => {
   const proposalId = `kp_${'0'.repeat(64)}`;
   const retrieval = ok(await search('ferry'));
   expect(retrieval.selected).toEqual([]);
+  expect(retrieval.sourceScope).toBeNull();
   expect(retrieval.notebookRevision).toBeNull();
+  expect(retrieval.retrievalTraceRef).toBeUndefined();
+  expect(
+    await call('knowledge.retrieval', {
+      workspaceId,
+      query: 'ferry',
+      sourceScope: 'server',
+      cursor: 'invalid-cursor',
+    })
+  ).toMatchObject({ status: 400 });
   expect(await call('knowledge.server.proposal.read', { proposalId })).toMatchObject({
     status: 404,
   });

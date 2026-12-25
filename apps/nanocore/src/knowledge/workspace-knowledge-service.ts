@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { basename, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -54,19 +54,23 @@ import {
 } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
+import {
+  coreTarget,
+  workspaceTarget,
+  workspaceTargetOperations,
+} from '../storage/workspace-target.js';
 import {
   type KnowledgeThreadVisibility,
   type KnowledgeTurnVisibility,
   workspaceNotebookStorageOperations,
 } from '../storage-operations/knowledge.js';
 import {
-  type ControlKnowledgeHead,
   deriveKnowledgeSourceId,
   type KnowledgeProposalRecord,
   type KnowledgeProposalReviewRecord,
   knowledgeProposalId,
   type NotebookDecisionRecord,
+  type NotebookHeadRecord,
   type NotebookProposalState,
   type NotebookProposalVersionRecord,
   notebookAuditEventId,
@@ -467,10 +471,9 @@ async function initializeWorkspaceKnowledgeInsideWrite(
   dataRoot: string,
   workspaceId: string,
   caller: StorageCaller,
-  workspaceName: string | null,
   signal?: AbortSignal,
   writeTarget?: StorageDbTarget<'workspace'>
-): Promise<ControlKnowledgeHead> {
+): Promise<NotebookHeadRecord> {
   const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
   const repoPath = notebookRepoPath(workspaceRoot);
   const notebook = new KnowledgeNotebook({ repositoryPath: repoPath });
@@ -479,7 +482,7 @@ async function initializeWorkspaceKnowledgeInsideWrite(
   const target =
     writeTarget ?? (await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }));
   const { knowledgeBaseId } = await fileWorkerEnsureWorkspaceKnowledgeConfig(
-    { workspaceRoot, workspaceId, workspaceName },
+    { workspaceRoot, workspaceId },
     signal
   );
   const now = new Date().toISOString();
@@ -515,7 +518,7 @@ async function initializeWorkspaceKnowledgeInsideWrite(
   );
   await fileWorkerSyncTree(repoPath, signal);
 
-  const initialHead: ControlKnowledgeHead = {
+  const initialHead: NotebookHeadRecord = {
     knowledgeBaseId,
     notebookCommit: initialRevision,
   };
@@ -582,37 +585,36 @@ export async function ensureWorkspaceKnowledgeInitialized(
   dataRoot: string,
   workspaceId: string,
   caller: StorageCaller,
-  workspaceName: string | null,
   signal?: AbortSignal,
   admission?: WorkspaceKnowledgeWriteAdmission,
   writeTarget?: StorageDbTarget<'workspace'>
-): Promise<ControlKnowledgeHead> {
+): Promise<NotebookHeadRecord> {
   if (admission?.workspaceId === workspaceId) {
     return initializeWorkspaceKnowledgeInsideWrite(
       dataRoot,
       workspaceId,
       caller,
-      workspaceName,
       signal,
       writeTarget
     );
   }
   return withWorkspaceKnowledgeWrite(dataRoot, workspaceId, () =>
-    initializeWorkspaceKnowledgeInsideWrite(dataRoot, workspaceId, caller, workspaceName, signal)
+    initializeWorkspaceKnowledgeInsideWrite(dataRoot, workspaceId, caller, signal)
   );
 }
 
 export interface LoadedWorkspaceNotebook {
   readonly workspaceId: string;
   readonly workspaceRoot: string;
-  readonly head: ControlKnowledgeHead;
+  readonly head: NotebookHeadRecord;
   readonly scopeSchemaText: string;
   readonly notebook: KnowledgeNotebook;
 }
 
 export async function loadNotebookForHead(
+  workspaceId: string,
   workspaceRoot: string,
-  head: ControlKnowledgeHead,
+  head: NotebookHeadRecord,
   signal?: AbortSignal
 ): Promise<LoadedWorkspaceNotebook> {
   const notebook = new KnowledgeNotebook({
@@ -623,7 +625,7 @@ export async function loadNotebookForHead(
   const parsedSchema = await fileWorkerParseScopeSchema(scopeSchemaText, signal);
   if (!parsedSchema.ok) throw new NotebookError('recovery_required');
   return {
-    workspaceId: basename(workspaceRoot),
+    workspaceId,
     workspaceRoot,
     head,
     scopeSchemaText,
@@ -676,7 +678,7 @@ const SOURCES_PER_STEP = 4;
 /** Decodes every Source of one revision. A Source that does not fit its owner refuses them all. */
 export async function decodeWorkspaceSourcePointers(
   workspaceId: string,
-  head: ControlKnowledgeHead,
+  head: NotebookHeadRecord,
   scopeSchemaText: string,
   rawPointers: Readonly<Record<string, string>>
 ): Promise<Map<string, SourcePointer>> {
@@ -813,7 +815,7 @@ interface NotebookEdit {
     | { readonly delegation: NotebookDelegation }
     | { readonly reviewRequiredPageIds: () => readonly string[] };
   readonly computeChanges: (loaded: {
-    readonly head: ControlKnowledgeHead;
+    readonly head: NotebookHeadRecord;
     readonly scopeSchemaText: string;
     readonly notebook: KnowledgeNotebook;
     readonly baseFiles: Readonly<Record<string, string>>;
@@ -864,7 +866,12 @@ async function prepareNotebookEdit(
     throw new NotebookError('conflict', readRes.head?.notebookCommit);
   }
 
-  const loaded = await loadNotebookForHead(workspaceRoot, readRes.head, context.signal);
+  const loaded = await loadNotebookForHead(
+    workspaceId,
+    workspaceRoot,
+    readRes.head,
+    context.signal
+  );
   const baseFiles = await loaded.notebook.readContentAsync(baseRevision);
   const rawSources = await loaded.notebook.readSourcePointersAsync(baseRevision);
   const allPointers = await decodeWorkspaceSourcePointers(
@@ -952,7 +959,12 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
       { signal: context.signal }
     );
     if (replay) {
-      const loaded = await loadNotebookForHead(workspaceRoot, replay.value.head, context.signal);
+      const loaded = await loadNotebookForHead(
+        workspaceId,
+        workspaceRoot,
+        replay.value.head,
+        context.signal
+      );
       await verifyPublishedGitRevisionAsync(loaded.notebook, replay.value.notebookRevision, {
         requestId,
         inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
@@ -1002,7 +1014,7 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
     await loaded.notebook.verifyCandidateForPublishAsync({ baseRevision, candidateRevision });
     await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), context.signal);
 
-    const nextHead: ControlKnowledgeHead = {
+    const nextHead: NotebookHeadRecord = {
       ...loaded.head,
       notebookCommit: candidateRevision,
     };
@@ -1240,11 +1252,14 @@ interface InspectedProposalVersion {
   readonly version: NotebookProposalVersionRecord;
   readonly metadata: NotebookCommitMetadata;
   readonly changedPaths: readonly string[];
-  readonly contentDigest: string;
   readonly target:
     | { readonly knowledgePageId: string }
     | { readonly changedPageIds: readonly string[] };
   readonly comparison: ReturnType<typeof comparisonOfProposal>;
+}
+
+interface InspectedProposalVersionWithDigest extends InspectedProposalVersion {
+  readonly contentDigest: string;
 }
 
 /** Reads a Proposal version's diff, metadata, and target directly from its immutable Git commit. */
@@ -1264,10 +1279,49 @@ async function inspectProposalVersionInGit(
     version.baseRevision,
     version.proposedRevision
   );
-  if (changedPaths.length === 0) {
+  const target: { readonly knowledgePageId: string } | { readonly changedPageIds: string[] } =
+    changedPaths.length === 1
+      ? { knowledgePageId: changedPaths[0]!.slice(0, -'.md'.length) }
+      : { changedPageIds: changedPaths.map((path) => path.slice(0, -'.md'.length)) };
+  const comparison = comparisonOfProposal(
+    {
+      baseRevision: version.baseRevision,
+      proposedRevision: version.proposedRevision,
+      changedPaths,
+    },
+    { sourceReferences: inspected.metadata.sourceReferences }
+  );
+  return {
+    version,
+    metadata: inspected.metadata,
+    changedPaths,
+    target,
+    comparison,
+  };
+}
+
+/** Reads a Proposal version together with the content digest of its changed pages. */
+async function inspectProposalVersionWithDigestInGit(
+  notebook: KnowledgeNotebook,
+  version: NotebookProposalVersionRecord
+): Promise<InspectedProposalVersionWithDigest> {
+  const inspected = await notebook.inspectRevisionAsync(version.proposedRevision);
+  if (
+    inspected.parentRevision !== version.baseRevision ||
+    inspected.metadata.authority.kind !== 'proposal' ||
+    inspected.metadata.authority.proposalId !== version.proposalId
+  ) {
     throw new NotebookError('recovery_required');
   }
-  const afterFiles = await notebook.readContentAsync(version.proposedRevision);
+  const changedPaths = await notebook.changedPagePathsAsync(
+    version.baseRevision,
+    version.proposedRevision
+  );
+  const presentChangedPaths = changedPaths.filter((path) => Object.hasOwn(inspected.entries, path));
+  const afterFiles =
+    presentChangedPaths.length > 0
+      ? await notebook.readContentAsync(version.proposedRevision, presentChangedPaths)
+      : {};
   const contentDigest =
     changedPaths.length === 1
       ? pageDigest(afterFiles[changedPaths[0]!] ?? '')
@@ -1298,7 +1352,7 @@ async function inspectProposalVersionInGit(
 
 function projectWorkspaceReview(
   workspaceId: string,
-  inspected: InspectedProposalVersion,
+  inspected: InspectedProposalVersionWithDigest,
   decision: NotebookDecisionRecord,
   targetAbsentAtDecision: boolean | null
 ): KnowledgeProposalReviewRecord {
@@ -1329,7 +1383,7 @@ function projectWorkspaceReview(
 }
 
 function projectProposalApplication(
-  inspected: InspectedProposalVersion,
+  inspected: InspectedProposalVersion & { readonly contentDigest: string },
   decision: NotebookDecisionRecord
 ) {
   if (decision.decision !== 'accepted' || !decision.publishedRevision) return null;
@@ -1413,6 +1467,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           );
           if (replay) {
             const loaded = await loadNotebookForHead(
+              workspaceId,
               workspaceRoot,
               replay.value.head,
               context.signal
@@ -1505,12 +1560,16 @@ export function createKnowledgeOperationImplementations(dependencies: {
               dataRoot,
               workspaceId,
               context.caller,
-              readRes.workspaceName,
               context.signal,
               admission,
               writeTarget
             ));
-          const loaded = await loadNotebookForHead(workspaceRoot, head, context.signal);
+          const loaded = await loadNotebookForHead(
+            workspaceId,
+            workspaceRoot,
+            head,
+            context.signal
+          );
           const existingSources = await loaded.notebook.readSourcePointersAsync(
             loaded.head.notebookCommit
           );
@@ -1591,7 +1650,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           });
           await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), context.signal);
 
-          const nextHead: ControlKnowledgeHead = {
+          const nextHead: NotebookHeadRecord = {
             ...loaded.head,
             notebookCommit: candidateRevision,
           };
@@ -1698,6 +1757,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           return ListKnowledgeSourcesResponseSchema.parse({ items: [] });
         }
         const loaded = await loadNotebookForHead(
+          input.workspaceId,
           workspaceRootPath(dataRoot, input.workspaceId),
           readRes.head,
           context.signal
@@ -1746,6 +1806,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           throw new OperationError('not_found', 'Knowledge Source not found.', 404);
         }
         const loaded = await loadNotebookForHead(
+          input.workspaceId,
           workspaceRootPath(dataRoot, input.workspaceId),
           readRes.head,
           context.signal
@@ -1812,7 +1873,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
                   dataRoot,
                   input.workspaceId,
                   context.caller,
-                  recheck.workspaceName,
                   context.signal,
                   admission,
                   writeTarget
@@ -1822,6 +1882,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           );
         }
         const loaded = await loadNotebookForHead(
+          input.workspaceId,
           workspaceRootPath(dataRoot, input.workspaceId),
           head,
           context.signal
@@ -1963,6 +2024,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           throw new OperationError('not_found', 'Knowledge Notebook is not initialized.', 404);
         }
         const loaded = await loadNotebookForHead(
+          input.workspaceId,
           workspaceRootPath(dataRoot, input.workspaceId),
           readRes.head
         );
@@ -2011,6 +2073,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           throw new OperationError('not_found', 'Knowledge Notebook is not initialized.', 404);
         }
         const loaded = await loadNotebookForHead(
+          input.workspaceId,
           workspaceRootPath(dataRoot, input.workspaceId),
           readRes.head
         );
@@ -2197,6 +2260,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           if (replay) {
             const { version } = replay.value;
             const loaded = await loadNotebookForHead(
+              workspaceId,
               workspaceRoot,
               replay.value.head,
               context.signal
@@ -2214,11 +2278,13 @@ export function createKnowledgeOperationImplementations(dependencies: {
             if (inspected.metadata.changeRequest.inputDigest !== expectedInputDigest) {
               throw new IdempotencyKeyConflictError();
             }
-            const candidateFiles = await loaded.notebook.readContentAsync(version.proposedRevision);
             const pagePath =
               'knowledgePageId' in inspected.target
                 ? `${inspected.target.knowledgePageId}.md`
                 : null;
+            const candidateFiles = pagePath
+              ? await loaded.notebook.readContentAsync(version.proposedRevision, [pagePath])
+              : {};
             const pageBytes = pagePath ? candidateFiles[pagePath] : undefined;
             if (!pagePath || pageBytes === undefined) {
               throw new NotebookError('recovery_required');
@@ -2264,7 +2330,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
             throw new NotebookError('conflict', readRes.head.notebookCommit);
           }
 
-          const loaded = await loadNotebookForHead(workspaceRoot, readRes.head, context.signal);
+          const loaded = await loadNotebookForHead(
+            workspaceId,
+            workspaceRoot,
+            readRes.head,
+            context.signal
+          );
           const baseFiles = await loaded.notebook.readContentAsync(input.baseRevision);
           const rawSources = await loaded.notebook.readSourcePointersAsync(input.baseRevision);
           const allPointers = await decodeWorkspaceSourcePointers(
@@ -2511,14 +2582,14 @@ export function createKnowledgeOperationImplementations(dependencies: {
           // A repeat shows the stored decision, so it asks for the same right as a new one.
           const opened = await openProposal(dataRoot, input, context, writeTarget);
           if (!opened) throw unknownProposal();
-          const { inspected, loaded, proposal, view } = opened;
+          const { loaded, proposal, view } = opened;
           const matchedVersion =
             proposal.versions.find((entry) => entry.proposedRevision === input.candidateRevision) ??
             proposal.latestVersion;
-          const targetInspected =
-            matchedVersion.versionNumber === inspected.version.versionNumber
-              ? inspected
-              : await inspectProposalVersionInGit(loaded.notebook, matchedVersion);
+          const targetInspected = await inspectProposalVersionWithDigestInGit(
+            loaded.notebook,
+            matchedVersion
+          );
 
           const baseCommand = {
             workspaceId,
@@ -2685,7 +2756,11 @@ export function createKnowledgeOperationImplementations(dependencies: {
           const pagePath = `${input.knowledgePageId}.md`;
           const opened = await openProposal(dataRoot, input, context, writeTarget);
           if (!opened) throw unknownProposal();
-          const { inspected, loaded, proposal } = opened;
+          const { loaded, proposal } = opened;
+          const inspected = await inspectProposalVersionWithDigestInGit(
+            loaded.notebook,
+            proposal.latestVersion
+          );
           const replay = await getCoreStorageClient(dataRoot).findReplay(
             writeTarget,
             workspaceNotebookStorageOperations.ops.reverseProposal,
@@ -2962,7 +3037,7 @@ async function openProposal(
   );
   if (!proposal || !head) return null;
   const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
-  const loaded = await loadNotebookForHead(workspaceRoot, head, signal);
+  const loaded = await loadNotebookForHead(workspaceId, workspaceRoot, head, signal);
   const inspected = await inspectProposalVersionInGit(loaded.notebook, proposal.latestVersion);
   const view = viewOf(dataRoot, loaded, context);
   const [seen] = await compareForReader(view, [inspected.comparison]);
@@ -2970,6 +3045,29 @@ async function openProposal(
 }
 
 const unknownProposal = () => new OperationError('not_found', 'Knowledge Proposal not found.', 404);
+
+function isProposalDamageError(error: unknown): boolean {
+  return (
+    (error instanceof NotebookError && error.code === 'recovery_required') ||
+    (error instanceof StorageOperationRefusalError && error.code === 'recovery_required')
+  );
+}
+
+async function callerAdministersWorkspace(
+  dataRoot: string,
+  workspaceId: string,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (caller.kind === 'core' || caller.isDeploymentAdministrator) return true;
+  const selection = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceTargetOperations.ops.selection,
+    { workspaceId },
+    { signal }
+  );
+  return selection?.ownerUserId === caller.userId;
+}
 
 /** Projects pending/deferred Knowledge Proposals into the unified Human Attention Action Center. */
 export function createKnowledgeReviewAttentionSource(dataRoot: string): AttentionSource {
@@ -2993,7 +3091,12 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
       );
       if (open.length === 0 && listed.damagedProposalIds.length === 0) return [];
       const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
-      const loaded = await loadNotebookForHead(workspaceRoot, listed.head, context.signal);
+      const loaded = await loadNotebookForHead(
+        workspaceId,
+        workspaceRoot,
+        listed.head,
+        context.signal
+      );
       const view = viewOf(dataRoot, loaded, context);
 
       const rows: HumanAttentionRow[] = [];
@@ -3001,30 +3104,19 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
         readonly entry: NotebookProposalState;
         readonly inspected: InspectedProposalVersion;
       }> = [];
+      const damagedOpen: Array<{
+        readonly proposalId: string;
+        readonly createdAt: string;
+      }> = [];
       for (const entry of open) {
         try {
           const inspected = await inspectProposalVersionInGit(loaded.notebook, entry.latestVersion);
           healthy.push({ entry, inspected });
-        } catch {
-          // A damaged Proposal shows as needing recovery without blocking other open decisions (§7.14).
-          rows.push({
-            id: `knowledge-proposal:${entry.proposalId}`,
-            kind: 'knowledge_review',
-            workspaceId,
-            title: 'Knowledge proposal needs recovery',
-            summary: 'This Knowledge Proposal cannot be read from storage and requires recovery.',
-            severity: 'blocked',
+        } catch (error) {
+          if (!isProposalDamageError(error)) throw error;
+          damagedOpen.push({
+            proposalId: entry.proposalId,
             createdAt: entry.latestVersion.createdAt,
-            source: {
-              type: 'knowledge',
-              knowledgeProposalId: entry.proposalId,
-              proposalDigest: digestOfVersion(entry.latestVersion),
-              baseRevision: entry.latestVersion.baseRevision,
-              candidateRevision: entry.latestVersion.proposedRevision,
-              workspaceId,
-              status: 'recovery_required',
-            },
-            actions: [],
           });
         }
       }
@@ -3066,26 +3158,48 @@ export function createKnowledgeReviewAttentionSource(dataRoot: string): Attentio
         }
       }
 
-      for (const proposalId of listed.damagedProposalIds) {
-        rows.push({
-          id: `knowledge-proposal:${proposalId}`,
-          kind: 'knowledge_review',
-          workspaceId,
-          title: 'Knowledge proposal needs recovery',
-          summary: 'This Knowledge Proposal record is damaged and requires recovery.',
-          severity: 'blocked',
-          createdAt: new Date(0).toISOString(),
-          source: {
-            type: 'knowledge',
-            knowledgeProposalId: proposalId,
-            proposalDigest: `sha256:${'0'.repeat(64)}`,
-            baseRevision: listed.head.notebookCommit,
-            candidateRevision: listed.head.notebookCommit,
-            workspaceId,
-            status: 'recovery_required',
-          },
-          actions: [],
-        });
+      // Only people who administer the Workspace learn that a Proposal needs recovery; unknown
+      // fields stay absent rather than carrying fabricated dates, digests, or revisions.
+      if (damagedOpen.length > 0 || listed.damagedProposalIds.length > 0) {
+        if (
+          await callerAdministersWorkspace(dataRoot, workspaceId, context.caller, context.signal)
+        ) {
+          for (const entry of damagedOpen) {
+            rows.push({
+              id: `knowledge-proposal:${entry.proposalId}`,
+              kind: 'knowledge_review',
+              workspaceId,
+              title: 'Knowledge proposal needs recovery',
+              summary: 'This Knowledge Proposal cannot be read from storage and requires recovery.',
+              severity: 'blocked',
+              createdAt: entry.createdAt,
+              source: {
+                type: 'knowledge',
+                knowledgeProposalId: entry.proposalId,
+                workspaceId,
+                status: 'recovery_required',
+              },
+              actions: [],
+            });
+          }
+          for (const proposalId of listed.damagedProposalIds) {
+            rows.push({
+              id: `knowledge-proposal:${proposalId}`,
+              kind: 'knowledge_review',
+              workspaceId,
+              title: 'Knowledge proposal needs recovery',
+              summary: 'This Knowledge Proposal record is damaged and requires recovery.',
+              severity: 'blocked',
+              source: {
+                type: 'knowledge',
+                knowledgeProposalId: proposalId,
+                workspaceId,
+                status: 'recovery_required',
+              },
+              actions: [],
+            });
+          }
+        }
       }
       return rows;
     } catch (error) {

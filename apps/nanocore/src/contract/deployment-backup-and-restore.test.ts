@@ -440,7 +440,6 @@ describe('a backup of the whole deployment', () => {
   });
 
   it('restores a pre-Server-Knowledge backup over a deployment that used Server Knowledge, and refuses a backup missing a recorded Server Knowledge store even on an empty target', async () => {
-    // §8.22 point 4, Case 16
     const dataRoot = await copyRoot(made.dataRoot);
     await useModelProvider(dataRoot, provider);
     await arrangeConversationPolicy(dataRoot, team.administrator.userId);
@@ -481,6 +480,7 @@ describe('a backup of the whole deployment', () => {
     const { backupId: postUseBackupId } = ok(await call(core, 'backup.create', {}));
     await core.stop();
     expect(existsSync(join(dataRoot, 'server', 'knowledge', 'knowledge.sqlite'))).toBe(true);
+    const liveMissingSk = await copyRoot(dataRoot);
 
     // 1. Restoring the earlier backup (taken before Server Knowledge was ever used) over the
     //    live deployment that used Server Knowledge succeeds and leaves Server Knowledge unused.
@@ -527,22 +527,37 @@ describe('a backup of the whole deployment', () => {
     const emptyTarget = join(dirname(postUseBackupCopy), 'restored-missing-sk');
     const refused = await restore({ backupRoot: postUseBackupCopy, dataRoot: emptyTarget });
     expect(refused.code, refused.output).not.toBe(0);
+    expect(refused.output).toContain('server/knowledge/knowledge.sqlite');
+    expect(refused.output).not.toContain('server/db/core.sqlite');
     expect(await filesIn(emptyTarget)).toEqual([]);
+
+    // 3. Creating a backup when a recorded Server Knowledge database file is missing refuses with
+    //    the missing Server Knowledge path rather than blaming core.sqlite.
+    await unlink(join(liveMissingSk, 'server', 'knowledge', 'knowledge.sqlite'));
+    const missingSkCore = await start(liveMissingSk);
+    try {
+      const createRefused = await call(missingSkCore, 'backup.create', {});
+      expect(createRefused.status).not.toBe(200);
+      expect(createRefused.raw).toContain('server/knowledge/knowledge.sqlite');
+      expect(createRefused.raw).not.toContain('server/db/core.sqlite');
+    } finally {
+      await missingSkCore.stop();
+    }
   });
 
-  it('refuses a deployment backup made by an earlier version with a plain message before any change, keeping the backup intact (§8.23)', async () => {
+  it('refuses deployment backups made by an earlier version with a plain message before any change, keeping the backup intact', async () => {
     const target = await workCopy();
     const archive = fileURLToPath(
       new URL('../test-support/older-data-roots/v0.2.0-rc.4.tar.gz', import.meta.url)
     );
-    const { stdout: coreBytes } = await promisify(execFile)(
+    const { stdout: earlierCoreBytes } = await promisify(execFile)(
       'tar',
       ['-xOzf', archive, './server/db/core.sqlite'],
       { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 }
     );
     const coreDbFile = join(target.backupRoot, 'server', 'db', 'core.sqlite');
-    await writeFile(coreDbFile, coreBytes);
-    const coreDigest = `sha256:${createHash('sha256').update(coreBytes).digest('hex')}`;
+    await writeFile(coreDbFile, earlierCoreBytes);
+    const coreDigest = `sha256:${createHash('sha256').update(earlierCoreBytes).digest('hex')}`;
     const manifestPath = join(target.backupRoot, 'openkit-data-root-backup.json');
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
       contentInventory: Array<{ path: string; bytes: number; digest: string }>;
@@ -552,7 +567,7 @@ describe('a backup of the whole deployment', () => {
       (entry) => entry.path === 'server/db/core.sqlite'
     );
     expect(coreEntry).toBeDefined();
-    coreEntry!.bytes = coreBytes.byteLength;
+    coreEntry!.bytes = earlierCoreBytes.byteLength;
     coreEntry!.digest = coreDigest;
     manifest.contentDigest = `sha256:${createHash('sha256')
       .update(JSON.stringify(manifest.contentInventory))
@@ -563,10 +578,10 @@ describe('a backup of the whole deployment', () => {
     const refused = await restore(target);
     expect(refused.code, refused.output).not.toBe(0);
     expect(refused.output).toContain(
-      'This backup was made by an earlier version of OpenKit and this version cannot restore it.'
+      'This backup was made by a different version of OpenKit and this version cannot restore it.'
     );
     expect(await filesIn(target.dataRoot)).toEqual([]);
     expect((await readFile(manifestPath)).equals(manifestBefore)).toBe(true);
-    expect((await readFile(coreDbFile)).equals(coreBytes)).toBe(true);
+    expect((await readFile(coreDbFile)).equals(earlierCoreBytes)).toBe(true);
   });
 });

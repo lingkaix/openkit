@@ -63,7 +63,7 @@ import type { StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { workspaceNotebookStorageOperations } from '../storage-operations/knowledge.js';
 import type { PackageOriginal } from './knowledge-package-remint.js';
-import type { ControlKnowledgeHead } from './knowledge-records.js';
+import type { NotebookHeadRecord } from './knowledge-records.js';
 import {
   DEFAULT_NOTEBOOK_INDEX,
   type KnowledgeNotebook,
@@ -242,7 +242,7 @@ async function verifyExportDisclosureOffMain(input: {
   readonly dataRoot: string;
   readonly workspaceId: string;
   readonly caller: StorageCaller;
-  readonly expectedHead: ControlKnowledgeHead;
+  readonly expectedHead: NotebookHeadRecord;
   readonly expectedMounts: readonly KnowledgeMount[];
   /** The work that the pages and Sources of the package came from. */
   readonly origins: readonly (WorkSources | null)[];
@@ -313,7 +313,6 @@ export async function exportKnowledgePackageOffMain(input: {
           dataRoot,
           workspaceId,
           caller,
-          recheck.workspaceName,
           signal,
           admission,
           writeTarget
@@ -324,7 +323,7 @@ export async function exportKnowledgePackageOffMain(input: {
   const workspaceRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
   const knowledgeRoot = join(workspaceRoot, 'knowledge');
   await fileWorkerAssertCanonicalDirs([knowledgeRoot], signal);
-  const loaded = await loadNotebookForHead(workspaceRoot, head, signal);
+  const loaded = await loadNotebookForHead(workspaceId, workspaceRoot, head, signal);
   const ownerScope = { kind: 'workspace' as const, workspaceId };
   const mounts = await fileWorkerReadWorkspaceKnowledgeMounts({ dataRoot, workspaceId }, signal);
   const revision = loaded.head.notebookCommit;
@@ -441,7 +440,7 @@ async function requireBootstrapSeedOffMain(input: {
   readonly dataRoot: string;
   readonly workspaceId: string;
   readonly caller: StorageCaller;
-  readonly head: ControlKnowledgeHead;
+  readonly head: NotebookHeadRecord;
   readonly scopeSchemaText: string;
   readonly notebook: KnowledgeNotebook;
   readonly knowledgeRoot: string;
@@ -594,7 +593,12 @@ export async function importKnowledgePackageOffMain(input: {
       { signal }
     );
     if (replay) {
-      const loadedReplay = await loadNotebookForHead(workspaceRoot, replay.value.head, signal);
+      const loadedReplay = await loadNotebookForHead(
+        workspaceId,
+        workspaceRoot,
+        replay.value.head,
+        signal
+      );
       await verifyPublishedGitRevisionAsync(loadedReplay.notebook, replay.value.notebookRevision, {
         requestId,
         inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
@@ -620,13 +624,12 @@ export async function importKnowledgePackageOffMain(input: {
         dataRoot,
         workspaceId,
         caller,
-        readRes.workspaceName,
         signal,
         admission,
         writeTarget
       ));
     const knowledgeRoot = join(workspaceRoot, 'knowledge');
-    const loaded = await loadNotebookForHead(workspaceRoot, head, signal);
+    const loaded = await loadNotebookForHead(workspaceId, workspaceRoot, head, signal);
     const knowledgeBaseId = loaded.head.knowledgeBaseId;
 
     const seed = await requireBootstrapSeedOffMain({
@@ -666,7 +669,7 @@ export async function importKnowledgePackageOffMain(input: {
       );
     }
     // Callers who may not change the schema keep the notebook's own schema text rather than
-    // adopting comments or formatting from an imported package (§8.21 point 3).
+    // adopting comments or formatting from an imported package.
     const effectiveSchema = mayChangeSchema ? schema : loaded.scopeSchemaText;
 
     const pageFiles: Record<string, string> = Object.create(null);
@@ -819,7 +822,7 @@ export async function importKnowledgePackageOffMain(input: {
       });
       await fileWorkerSyncTree(join(knowledgeRoot, 'notebook.git'), signal);
 
-      const nextHead: ControlKnowledgeHead = {
+      const nextHead: NotebookHeadRecord = {
         knowledgeBaseId,
         notebookCommit: candidateRevision,
       };

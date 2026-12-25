@@ -196,8 +196,9 @@ const RetrievalSelectionMetadataSchema = z.object({
   createdAt: z.string().min(1),
 });
 
-/** Fresh selection result; threadless calls carry no trace id or reference. */
+/** Fresh selection result; threadless calls and unused notebooks carry no trace id or reference. */
 export const KnowledgeRetrievalResponseSchema = RetrievalSelectionMetadataSchema.extend({
+  sourceScope: PageReferenceSchema.shape.scopeId.nullable(),
   workspaceId: WorkspaceIdSchema,
   selected: z.array(KnowledgeRetrievalCandidateSchema),
   excluded: z.array(KnowledgeRetrievalExclusionSchema),
@@ -353,7 +354,7 @@ export const KnowledgeProposalReviewSchema = z
     actor: ActorRefSchema,
     proposalDigest: KnowledgeProposalContentDigestSchema,
     knowledgePageId: KnowledgeProposalPageIdSchema.optional(),
-    changedPageIds: z.array(z.string().min(1)).min(1).max(256).optional(),
+    changedPageIds: z.array(z.string().min(1)).max(256).optional(),
     contentDigest: KnowledgeProposalContentDigestSchema,
     targetAbsentAtDecision: z.boolean().nullable(),
     decidedAt: TimestampSchema,

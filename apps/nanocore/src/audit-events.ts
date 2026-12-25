@@ -534,9 +534,23 @@ export async function recordUserAuditEvent(
   return await recordStandalone(dataRoot, userTarget(dataRoot, userId), prepareAuditEvent(input));
 }
 
+const SERVER_KNOWLEDGE_DAMAGE_CODES = new Set<ControlStoreWorkerError['code']>([
+  'integrity',
+  'owner-missing',
+  'owner-unsupported',
+  'owner-recovery-required',
+  'migration_missing',
+  'migration_failed',
+  'migration_unsupported_core',
+  'migration_unsupported_user',
+  'migration_unsupported_workspace',
+  'migration_unsupported_app',
+]);
+
 /**
- * Reads from the Server Knowledge Audit store when it exists, creating nothing when never created,
- * and failing closed with `recovery_required` when damaged, lost, or quarantined (Committee K8).
+ * Reads from the Server Knowledge Audit store when it exists, creating nothing when never created.
+ * Converts only storage damage and loss to `recovery_required`; transient busy, unavailable, and
+ * full-disk errors propagate unchanged.
  */
 async function readServerKnowledgeAuditOrAbsent<T>(
   work: () => Promise<T>,
@@ -545,16 +559,18 @@ async function readServerKnowledgeAuditOrAbsent<T>(
   try {
     return await work();
   } catch (error) {
-    if (error instanceof ControlStoreWorkerError && error.code === 'not-open') {
-      return whenAbsent;
+    if (error instanceof ControlStoreWorkerError) {
+      if (error.code === 'not-open') return whenAbsent;
+      if (SERVER_KNOWLEDGE_DAMAGE_CODES.has(error.code)) {
+        throw new OperationError(
+          'recovery_required',
+          'Server Knowledge audit store requires recovery.',
+          503,
+          { cause: error }
+        );
+      }
     }
-    if (error instanceof OperationError) throw error;
-    throw new OperationError(
-      'recovery_required',
-      'Server Knowledge audit store requires recovery.',
-      503,
-      { cause: error }
-    );
+    throw error;
   }
 }
 

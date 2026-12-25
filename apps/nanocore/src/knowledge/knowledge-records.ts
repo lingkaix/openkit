@@ -37,9 +37,6 @@ export const NotebookHeadRecordSchema = z
   .strict();
 export type NotebookHeadRecord = z.infer<typeof NotebookHeadRecordSchema>;
 
-/** Backwards-compatible alias for Workspace head consumers (`knowledgeBaseId`, `notebookCommit`). */
-export type ControlKnowledgeHead = NotebookHeadRecord;
-
 /** One immutable Proposal version row in `notebook_proposals`. */
 export const NotebookProposalVersionRecordSchema = z
   .object({
@@ -91,7 +88,7 @@ export type NotebookDecisionRecord = z.infer<typeof NotebookDecisionRecordSchema
 /** One forget (User Memory) or mask (Workspace/Server) row in `notebook_suppressions`. */
 export const NotebookSuppressionRecordSchema = z
   .object({
-    suppressionId: z.string().regex(entityIdPattern('ks')),
+    suppressionId: z.string().regex(entityIdPattern('ksup')),
     knowledgeBaseId: KnowledgeBaseIdSchema,
     pageId: z.string().min(1),
     kind: z.enum(['forget', 'mask']),
@@ -161,7 +158,7 @@ export type KnowledgeProposalReviewRecord = z.infer<typeof KnowledgeProposalRevi
 
 /**
  * Deterministic Proposal identity for version 1, hashing full `ActorRef` so two people whose
- * Knowledge Managers reuse one `requestId` never collide (Format Committee Point 4 / K6).
+ * Knowledge Managers reuse one `requestId` never collide.
  */
 export function knowledgeProposalId(
   ownerScope: KnowledgeOwnerScope,
@@ -173,8 +170,8 @@ export function knowledgeProposalId(
 }
 
 /**
- * Deterministic decision/reversal identity including `command` so deciding and reversing with
- * the same `requestId` never collide (Format Committee Point 5).
+ * Deterministic decision or reversal identity including `command` so deciding and reversing with
+ * the same `requestId` never collide.
  */
 export function notebookDecisionId(input: {
   readonly ownerScope: KnowledgeOwnerScope;
@@ -195,7 +192,7 @@ function deriveUuidv7Id(prefix: string, input: unknown): string {
   return `${prefix}_${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-/** Deterministic suppression identity (`ks_...`) used as Audit `resource` so no page name leaks. */
+/** Deterministic suppression identity (`ksup_...`) used as Audit `resource` so no page name leaks. */
 export function notebookSuppressionId(input: {
   readonly ownerScope: KnowledgeOwnerScope;
   readonly knowledgeBaseId: string;
@@ -203,13 +200,10 @@ export function notebookSuppressionId(input: {
   readonly actorId: string;
   readonly requestId: string;
 }): string {
-  return deriveUuidv7Id('ks', { kind: 'notebook-suppression-id/v1', ...input });
+  return deriveEntityId('ksup', input);
 }
 
-/**
- * Deterministic Audit event ID hashing full `ActorRef`, action, resource, and requestId
- * (Format Committee Point 4 & `28e5fe96` point 2).
- */
+/** Deterministic Audit event ID hashing full `ActorRef`, action, resource, and requestId. */
 export function notebookAuditEventId(input: {
   readonly ownerScope: KnowledgeOwnerScope;
   readonly action: string;

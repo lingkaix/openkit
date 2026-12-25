@@ -111,7 +111,7 @@ export const notebookDecisions = sqliteTable(
       table.decidedAt,
       table.decisionId
     ),
-    check('notebook_decisions_actor_check', sql`${table.actorId} LIKE 'usr_%'`),
+    check('notebook_decisions_actor_check', sql`${table.actorId} GLOB 'usr_?*'`),
     check(
       'notebook_decisions_decision_check',
       sql`${table.decision} IN ('accepted', 'rejected', 'deferred', 'reversed')`
@@ -164,16 +164,16 @@ export const notebookSuppressions = sqliteTable(
     check('notebook_suppressions_last_revision_check', sha256CommitCheck(table.lastRevision)),
     check(
       'notebook_suppressions_page_digest_check',
-      sql`length(${table.pageDigest}) = 71 AND ${table.pageDigest} LIKE 'sha256:%' AND substr(${table.pageDigest}, 8) NOT GLOB '*[^0-9a-f]*'`
+      sql`length(${table.pageDigest}) = 71 AND ${table.pageDigest} GLOB 'sha256:*' AND substr(${table.pageDigest}, 8) NOT GLOB '*[^0-9a-f]*'`
     ),
     check(
       'notebook_suppressions_sources_check',
       sql`json_valid(${table.sourceReferencesJson}) AND json_type(${table.sourceReferencesJson}) = 'array'`
     ),
-    check('notebook_suppressions_actor_check', sql`${table.actorId} LIKE 'usr_%'`),
+    check('notebook_suppressions_actor_check', sql`${table.actorId} GLOB 'usr_?*'`),
     check(
       'notebook_suppressions_lifted_by_check',
-      sql`${table.liftedBy} IS NULL OR ${table.liftedBy} LIKE 'usr_%'`
+      sql`${table.liftedBy} IS NULL OR ${table.liftedBy} GLOB 'usr_?*'`
     ),
     check('notebook_suppressions_schema_version_check', sql`${table.schemaVersion} = 1`),
   ]

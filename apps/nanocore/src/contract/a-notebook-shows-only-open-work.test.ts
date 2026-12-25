@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -51,9 +51,14 @@ async function writeChain(name: string) {
 
 /** What the schema in force would do to everything that this person may see. */
 async function previewSchema(person: typeof team.owner) {
-  const kept = ['workspaces', team.workspaceId, 'knowledge', 'schema', 'scope-schema.yaml'];
-  const schemaText = await readFile(join(team.dataRoot, ...kept), 'utf8');
-  const asked = { requestId: randomUUID(), baseRevision: await notebook.revision(), schemaText };
+  const baseRevision = await notebook.revision();
+  const repoPath = join(team.dataRoot, 'workspaces', team.workspaceId, 'knowledge', 'notebook.git');
+  const schemaText = execFileSync(
+    'git',
+    ['--git-dir', repoPath, 'cat-file', '-p', `${baseRevision}:schema/scope-schema.yaml`],
+    { encoding: 'utf8' }
+  );
+  const asked = { requestId: randomUUID(), baseRevision, schemaText };
   return ok(await notebook.call('knowledge.schema.preview', asked, person));
 }
 

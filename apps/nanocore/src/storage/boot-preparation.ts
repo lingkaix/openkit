@@ -55,8 +55,8 @@ export async function prepareDatabases(
   try {
     applyMigrations(core);
     assertCurrentCoreSchema(core.sqlite, () => new Database(':memory:'));
-    prepareNanoHostDatabase(core, options);
-    prepareServerKnowledgeDatabase(core);
+    prepareServerOwnerDatabase(core, 'nanohost', options);
+    prepareServerOwnerDatabase(core, 'server-knowledge', { freshInitialization: false });
     holdUnusableWorkspaces(core);
     for (const userId of knownUsers(core)) {
       const state = userDatabaseState(core.sqlite, dataRoot, userId);
@@ -97,35 +97,53 @@ function classifyExtensionFailure(error: unknown): ScopeFailureCategory {
   return 'corrupt';
 }
 
+const SERVER_OWNER_BOOT = {
+  nanohost: {
+    scope: 'extension' as const,
+    migrationScope: 'extensions/nanohost' as const,
+    stateOf: nanoHostDatabaseState,
+    create: createNanoHostDatabase,
+    record: recordNanoHostDatabase,
+  },
+  'server-knowledge': {
+    scope: 'service' as const,
+    migrationScope: 'services/server-knowledge' as const,
+    stateOf: serverKnowledgeDatabaseState,
+    create: null,
+    record: recordServerKnowledgeDatabase,
+  },
+};
+
 /**
- * Prepares the NanoHost extension database without recreating a lost one (A-STO-24), without
- * provisioning on an existing unmarked root when `freshInitialization` is false, verifying the
- * exact owner journal and schema read-only before any migration or writable open, and containing
- * extension failures so independent Core services still boot (A-STO-25).
+ * Prepares one split server-owner database without recreating a lost one (A-STO-24), verifies its
+ * journal and schema read-only before any writable open, and holds only that owner on failure so
+ * independent Core services still boot (A-STO-25).
  */
-function prepareNanoHostDatabase(
+function prepareServerOwnerDatabase(
   core: CoreDb,
+  owner: keyof typeof SERVER_OWNER_BOOT,
   options: { readonly freshInitialization: boolean }
 ): void {
   const { dataRoot } = core;
-  const state = nanoHostDatabaseState(core.sqlite, dataRoot);
+  const entry = SERVER_OWNER_BOOT[owner];
+  const state = entry.stateOf(core.sqlite, dataRoot);
   if (state === 'lost') {
     refuseScope(dataRoot, {
-      scope: 'extension',
-      id: 'nanohost',
+      scope: entry.scope,
+      id: owner,
       check: 'database',
       reasonCategory: 'missing',
     });
     return;
   }
   if (state === 'never-created') {
-    if (!options.freshInitialization) return;
+    if (!options.freshInitialization || entry.create === null) return;
     try {
-      createNanoHostDatabase(core.sqlite, dataRoot);
+      entry.create(core.sqlite, dataRoot);
     } catch (error) {
       refuseScope(dataRoot, {
-        scope: 'extension',
-        id: 'nanohost',
+        scope: entry.scope,
+        id: owner,
         check: 'database',
         reasonCategory: classifyExtensionFailure(error),
         cause: error,
@@ -133,7 +151,7 @@ function prepareNanoHostDatabase(
     }
     return;
   }
-  const path = serverStoragePath(dataRoot, 'nanohost');
+  const path = serverStoragePath(dataRoot, owner);
   try {
     assertSqliteIntegrity(path);
     let journalCurrent = false;
@@ -142,7 +160,7 @@ function prepareNanoHostDatabase(
       inspect.pragma('query_only = ON');
       journalCurrent = readServerOwnerJournal(
         inspect,
-        'nanohost',
+        owner,
         () => new Database(':memory:')
       ).current;
     } finally {
@@ -151,72 +169,18 @@ function prepareNanoHostDatabase(
     if (!journalCurrent) {
       const sqlite = new Database(path, { fileMustExist: true, timeout: 5 });
       try {
-        applyNativeScopeMigrations(sqlite, 'extensions/nanohost');
-        assertCurrentServerOwnerSchema(sqlite, 'nanohost', () => new Database(':memory:'));
+        applyNativeScopeMigrations(sqlite, entry.migrationScope);
+        assertCurrentServerOwnerSchema(sqlite, owner, () => new Database(':memory:'));
         sqlite.pragma('wal_checkpoint(TRUNCATE)');
       } finally {
         sqlite.close();
       }
     }
-    recordNanoHostDatabase(core.sqlite);
+    entry.record(core.sqlite);
   } catch (error) {
     refuseScope(dataRoot, {
-      scope: 'extension',
-      id: 'nanohost',
-      check: 'database',
-      reasonCategory: classifyExtensionFailure(error),
-      cause: error,
-    });
-  }
-}
-
-/**
- * Prepares the Server Knowledge database when present, holds only Server Knowledge on loss or
- * damage (Case 15, A-STO-25), and leaves an unused deployment without creating the file.
- */
-function prepareServerKnowledgeDatabase(core: CoreDb): void {
-  const { dataRoot } = core;
-  const state = serverKnowledgeDatabaseState(core.sqlite, dataRoot);
-  if (state === 'lost') {
-    refuseScope(dataRoot, {
-      scope: 'service',
-      id: 'server-knowledge',
-      check: 'database',
-      reasonCategory: 'missing',
-    });
-    return;
-  }
-  if (state === 'never-created') return;
-  const path = serverStoragePath(dataRoot, 'server-knowledge');
-  try {
-    assertSqliteIntegrity(path);
-    let journalCurrent = false;
-    const inspect = new Database(path, { fileMustExist: true, readonly: true, timeout: 5 });
-    try {
-      inspect.pragma('query_only = ON');
-      journalCurrent = readServerOwnerJournal(
-        inspect,
-        'server-knowledge',
-        () => new Database(':memory:')
-      ).current;
-    } finally {
-      inspect.close();
-    }
-    if (!journalCurrent) {
-      const sqlite = new Database(path, { fileMustExist: true, timeout: 5 });
-      try {
-        applyNativeScopeMigrations(sqlite, 'services/server-knowledge');
-        assertCurrentServerOwnerSchema(sqlite, 'server-knowledge', () => new Database(':memory:'));
-        sqlite.pragma('wal_checkpoint(TRUNCATE)');
-      } finally {
-        sqlite.close();
-      }
-    }
-    recordServerKnowledgeDatabase(core.sqlite);
-  } catch (error) {
-    refuseScope(dataRoot, {
-      scope: 'service',
-      id: 'server-knowledge',
+      scope: entry.scope,
+      id: owner,
       check: 'database',
       reasonCategory: classifyExtensionFailure(error),
       cause: error,

@@ -7,7 +7,7 @@ import { fileWorkerReadNotebookPages } from '../storage/file-worker-client.js';
 import type { FileWorkerStoredNotebook } from '../storage/file-worker-protocol.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { unresolvedNotebookSubjects } from './conflicts.js';
-import type { ControlKnowledgeHead } from './knowledge-records.js';
+import type { NotebookHeadRecord } from './knowledge-records.js';
 import type { KnowledgeNotebook, NotebookCommitMetadata } from './notebook.js';
 import { mayRead, originsAtRevision } from './notebook-audience.js';
 import { pageScopeOf } from './notebook-edit.js';
@@ -281,23 +281,22 @@ export async function readNotebookPages(
 async function readCurrent(
   scope: WorkspaceHistoryScope,
   outputThreadId: string | null,
-  earlier: { readonly head: ControlKnowledgeHead; readonly stored: StoredNotebook } | null
+  earlier: { readonly head: NotebookHeadRecord; readonly stored: StoredNotebook } | null
 ): Promise<NotebookPages> {
   const { dataRoot, caller, owner, signal } = scope;
   const { workspaceId } = owner;
   const current = await readHeadOffMain(dataRoot, workspaceId, caller, { signal });
   const head =
     current.head ??
-    (await ensureWorkspaceKnowledgeInitialized(
-      dataRoot,
-      workspaceId,
-      caller,
-      current.workspaceName,
-      signal
-    ));
+    (await ensureWorkspaceKnowledgeInitialized(dataRoot, workspaceId, caller, signal));
   const ownerRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
   async function read(): Promise<StoredNotebook> {
-    const { notebook, scopeSchemaText } = await loadNotebookForHead(ownerRoot, head, signal);
+    const { notebook, scopeSchemaText } = await loadNotebookForHead(
+      workspaceId,
+      ownerRoot,
+      head,
+      signal
+    );
     return readStoredNotebook(
       {
         ownerRoot,

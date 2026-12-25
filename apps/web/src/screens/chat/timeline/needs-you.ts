@@ -46,7 +46,7 @@ export interface NeedsYouRow {
   title: string;
   blocking: boolean;
   ageSeconds?: number;
-  createdAt: string;
+  createdAt?: string | undefined;
   /** Recorded run start from origin.startedAt. Null or absent means no run clock. */
   startedAt?: string | null;
   threadId?: string;
@@ -77,14 +77,17 @@ function unloadedQuestionTitle(
 }
 
 /** Blocking rows first, then oldest. Both facts are already on the row. */
-export function orderNeedsYou<T extends { blocking?: boolean; createdAt: string }>(
+export function orderNeedsYou<T extends { blocking?: boolean; createdAt?: string | undefined }>(
   rows: readonly T[]
 ): T[] {
   return rows.toSorted((left, right) => {
     const leftRank = left.blocking === true ? 0 : 1;
     const rightRank = right.blocking === true ? 0 : 1;
     if (leftRank !== rightRank) return leftRank - rightRank;
-    return Date.parse(left.createdAt) - Date.parse(right.createdAt);
+    return (
+      (left.createdAt ? Date.parse(left.createdAt) : 0) -
+      (right.createdAt ? Date.parse(right.createdAt) : 0)
+    );
   });
 }
 

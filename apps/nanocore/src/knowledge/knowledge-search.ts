@@ -35,6 +35,7 @@ export function searchWorkspaceKnowledge(dataRoot: string): SearchSource {
       if (!headRes.head) return [];
 
       const loaded = await loadNotebookForHead(
+        workspaceId,
         resolveDataRootPath(dataRoot, 'workspaces', workspaceId),
         headRes.head,
         context.signal
