@@ -59,10 +59,12 @@ import {
   useSubmitKnowledgeProposalDecision,
   useSuggestKnowledgeRepairs,
   useUpdateKnowledge,
+  useWorkspaceNotebookMasks,
   withoutDeniedReadData,
   workspaceKeys,
   workspaceKnowledgePageScopeId,
 } from './data';
+import { KnowledgeMasksPanel, MaskKnowledgePageModal } from './KnowledgeMasksPanel';
 import { KnowledgeProposalReview } from './KnowledgeProposalRow';
 import { useOpenKitKnowledgeClient } from './knowledge-client';
 import {
@@ -239,7 +241,10 @@ export function KnowledgeScreen() {
   const update = useUpdateKnowledge();
   const remove = useDeleteKnowledge();
   const attention = withoutDeniedReadData(useHumanAttention(workspaceId));
+  const masks = withoutDeniedReadData(useWorkspaceNotebookMasks(workspaceId));
   const proposalDecision = useSubmitKnowledgeProposalDecision();
+  const [maskingPageId, setMaskingPageId] = useWorkspaceScoped<string | null>(workspaceId, null);
+  const [maskedNotice, setMaskedNotice] = useWorkspaceScoped<string | null>(workspaceId, null);
   const { checking, failed } = useConnection();
   const queryClient = useQueryClient();
   const [addDraft, setAddDraft, clearAddDraft] = useWorkspaceScoped(workspaceId, EMPTY_ADD_DRAFT);
@@ -686,6 +691,20 @@ export function KnowledgeScreen() {
                         >
                           Details
                         </ActionButton>
+                        {masks.isSuccess ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            aria-label={`Mask ${display.title}`}
+                            isDisabled={entryWriteBlocked}
+                            onPress={() => {
+                              setMaskedNotice(null);
+                              setMaskingPageId(page.id);
+                            }}
+                          >
+                            Mask
+                          </Button>
+                        ) : null}
                       </div>
                       {detailsOpen ? (
                         <div>
@@ -755,6 +774,41 @@ export function KnowledgeScreen() {
             />
           </section>
         )}
+
+        {maskedNotice ? (
+          <p role="status" className="text-sm text-fg">
+            {maskedNotice}
+          </p>
+        ) : null}
+
+        {masks.isSuccess && workspaceId ? (
+          <KnowledgeMasksPanel
+            key={workspaceId}
+            workspaceId={workspaceId}
+            notebookRevision={knowledge.data?.notebookRevision ?? null}
+            masks={masks.data.masks}
+            blocked={entryWriteBlocked}
+          />
+        ) : null}
+
+        <MaskKnowledgePageModal
+          workspaceId={workspaceId}
+          page={pages.find((candidate) => candidate.id === maskingPageId) ?? null}
+          pageTitle={(() => {
+            const target = pages.find((candidate) => candidate.id === maskingPageId);
+            return target ? readKnowledgePageDisplay(target.path, target.content).title : '';
+          })()}
+          baseRevision={knowledge.data?.notebookRevision ?? null}
+          blocked={entryWriteBlocked}
+          isOpen={Boolean(maskingPageId)}
+          onOpenChange={(open) => {
+            if (!open) setMaskingPageId(null);
+          }}
+          onMasked={(pageId) => {
+            setMaskingPageId(null);
+            setMaskedNotice(`Masked ${pageId}.`);
+          }}
+        />
 
         <div className="flex flex-col gap-2">
           <DisclosureButton

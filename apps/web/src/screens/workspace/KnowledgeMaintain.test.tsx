@@ -99,6 +99,15 @@ function renderKnowledgeScreen(page = PAGE) {
         case operationHttpPath('attention.list'):
           body = { items: [] };
           break;
+        case operationHttpPath('knowledge.notebook.masks'):
+          return new Response(
+            JSON.stringify({
+              protocolVersion: PROTOCOL_VERSION,
+              code: 'workspace_access_denied',
+              message: 'Access denied.',
+            }),
+            { status: 403, headers: { 'content-type': 'application/json' } }
+          );
         default:
           throw new Error(`Unexpected HTTP request: ${path}`);
       }
@@ -387,6 +396,15 @@ function register_knowledge_citations_test_tsx_1() {
           case operationHttpPath('attention.list'):
             body = { items: [] };
             break;
+          case operationHttpPath('knowledge.notebook.masks'):
+            return new Response(
+              JSON.stringify({
+                protocolVersion: PROTOCOL_VERSION,
+                code: 'workspace_access_denied',
+                message: 'Access denied.',
+              }),
+              { status: 403, headers: { 'content-type': 'application/json' } }
+            );
           default:
             throw new Error(`Unexpected HTTP request: ${path}`);
         }
@@ -751,6 +769,15 @@ function register_knowledge_source_link_test_tsx_2() {
           case operationHttpPath('attention.list'):
             body = { items: [] };
             break;
+          case operationHttpPath('knowledge.notebook.masks'):
+            return new Response(
+              JSON.stringify({
+                protocolVersion: PROTOCOL_VERSION,
+                code: 'workspace_access_denied',
+                message: 'Access denied.',
+              }),
+              { status: 403, headers: { 'content-type': 'application/json' } }
+            );
           default:
             throw new Error(`Unexpected HTTP request: ${path}`);
         }
@@ -1259,6 +1286,15 @@ function register_notebook_history_test_tsx_3() {
             },
           });
         }
+        case operationHttpPath('knowledge.notebook.masks'):
+          return Response.json(
+            {
+              protocolVersion: PROTOCOL_VERSION,
+              code: 'workspace_access_denied',
+              message: 'Access denied.',
+            },
+            { status: 403 }
+          );
         default:
           throw new Error(`Unexpected HTTP request: ${path}`);
       }

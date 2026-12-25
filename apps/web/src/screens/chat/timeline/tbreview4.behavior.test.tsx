@@ -302,6 +302,7 @@ function fixture(options: { sameTurn?: boolean; recordedEnvironment?: boolean } 
       pages: [],
     }),
     'knowledge.source.list': () => ({ items: [] }),
+    'knowledge.notebook.masks': () => refused(),
     'knowledge.indexes': (input) => ({
       linkGraph: { schemaVersion: 1, workspaceId: input.workspaceId, rebuiltAt: at, edges: [] },
       validation: { schemaVersion: 1, workspaceId: input.workspaceId, rebuiltAt: at, records: [] },

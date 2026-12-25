@@ -1,4 +1,8 @@
 import {
+  type SuppressionConfirmationDetails,
+  SuppressionConfirmationDetailsSchema,
+} from '@openkit/app-api-schemas';
+import {
   ApiCallError,
   type CoreClient,
   createRequestId,
@@ -99,6 +103,7 @@ export const workspaceKeys = {
   agents: (workspaceId: string) => ['agents', workspaceId] as const,
   workers: (workspaceId: string) => ['workspace-workers', workspaceId] as const,
   knowledge: (workspaceId: string) => ['knowledge', workspaceId] as const,
+  knowledgeMasks: (workspaceId: string) => ['knowledge-masks', workspaceId] as const,
   knowledgeSources: (workspaceId: string) => ['knowledge-sources', workspaceId] as const,
   knowledgeIndexes: (workspaceId: string) => ['knowledge-indexes', workspaceId] as const,
   catalog: (workspaceId: string) => ['catalog', workspaceId] as const,
@@ -151,6 +156,25 @@ export type UpdateKnowledgeCommand = {
 export type DeleteKnowledgeCommand = {
   workspaceId: string;
   input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.delete']>[0], 'workspaceId'>;
+};
+/** Active or lifted Notebook mask metadata returned by `knowledge.notebook.masks`. */
+export type WorkspaceNotebookMask = Awaited<
+  ReturnType<CoreClient['operations']['knowledge.notebook.masks']>
+>['masks'][number];
+/** Exact replayable Workspace Knowledge mask command. */
+export type MaskKnowledgePageCommand = {
+  workspaceId: string;
+  input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.mask']>[0], 'workspaceId'>;
+};
+/** Exact replayable Workspace Knowledge bulk unmask command. */
+export type UnmaskKnowledgePagesCommand = {
+  workspaceId: string;
+  input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.unmask']>[0], 'workspaceId'>;
+};
+/** Exact replayable Workspace Knowledge restore command. */
+export type RestoreKnowledgeNotebookCommand = {
+  workspaceId: string;
+  input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.restore']>[0], 'workspaceId'>;
 };
 /** Exact replayable Knowledge Source registration bound to one Workspace. */
 export type RegisterKnowledgeSourceCommand = {
@@ -536,6 +560,92 @@ export function knowledgeActionErrorMessage(error: unknown, fallback: string): s
     : fallback;
 }
 
+/**
+ * Extracts Core's structured `cascade_confirmation_required` details for a forget or mask preview.
+ * Returns null for any other error or malformed details.
+ */
+export function parseSuppressionConfirmation(
+  error: unknown
+): SuppressionConfirmationDetails | null {
+  if (
+    !(error instanceof ApiCallError) ||
+    error.status !== 409 ||
+    error.code !== 'cascade_confirmation_required'
+  ) {
+    return null;
+  }
+  const parsed = SuppressionConfirmationDetailsSchema.safeParse(error.details);
+  return parsed.success ? parsed.data : null;
+}
+
+/**
+ * Maps a Knowledge Proposal decision failure to plain copy and whether Core's write outcome is
+ * uncertain (network or 5xx on acceptance) versus a definitive pre-commit refusal (4xx).
+ */
+export function knowledgeProposalDecisionErrorMessage(
+  error: unknown,
+  decision: KnowledgeProposalDecision
+): { readonly message: string; readonly uncertain: boolean } {
+  if (decision === 'accepted' && error instanceof ApiCallError && error.status < 500) {
+    if (error.status === 409) {
+      const reason =
+        error.details && typeof error.details === 'object' && 'reason' in error.details
+          ? (error.details as { readonly reason?: unknown }).reason
+          : undefined;
+      if (reason === 'changed_page_conflict') {
+        return {
+          message:
+            'Another change updated this page before your decision. Refresh to inspect the latest version.',
+          uncertain: false,
+        };
+      }
+      if (reason === 'suppressed_page_conflict') {
+        return {
+          message: 'A page in this proposal is masked and cannot be accepted.',
+          uncertain: false,
+        };
+      }
+      if (reason === 'head_check_failed') {
+        return {
+          message: 'This proposal could not be published on the current notebook revision.',
+          uncertain: false,
+        };
+      }
+      return {
+        message: 'This proposal could not be accepted on the current notebook revision.',
+        uncertain: false,
+      };
+    }
+    return {
+      message: knowledgeActionErrorMessage(error, "Couldn't submit that proposal decision."),
+      uncertain: false,
+    };
+  }
+  if (decision === 'accepted') {
+    return {
+      message: "We couldn't confirm the change. Check the proposal before deciding again.",
+      uncertain: true,
+    };
+  }
+  return { message: "Couldn't submit that proposal decision.", uncertain: false };
+}
+
+/** List active Workspace Knowledge masks when the caller holds administrator mask access. */
+export function useWorkspaceNotebookMasks(workspaceId: string | null) {
+  const client = useCoreClient();
+  const operation = client.operations['knowledge.notebook.masks'];
+  return useQuery({
+    queryKey: workspaceKeys.knowledgeMasks(workspaceId ?? ''),
+    queryFn: () =>
+      operation({
+        workspaceId: workspaceId as string,
+        includeLifted: false,
+      }),
+    enabled: Boolean(workspaceId && typeof operation === 'function'),
+    ...knowledgeListQuery,
+  });
+}
+
 const knowledgeListQuery = {
   retry: false,
   refetchOnMount: 'always' as const,
@@ -712,6 +822,45 @@ export function useDeleteKnowledge() {
   return useMutation({
     mutationFn: (command: DeleteKnowledgeCommand) =>
       client.operations['knowledge.notebook.delete']({
+        workspaceId: command.workspaceId,
+        ...command.input,
+      }),
+    retry: false,
+  });
+}
+
+/** @returns Mutation that masks one Workspace Knowledge page (preview or confirmed write). */
+export function useMaskKnowledgePage() {
+  const client = useCoreClient();
+  return useMutation({
+    mutationFn: (command: MaskKnowledgePageCommand) =>
+      client.operations['knowledge.notebook.mask']({
+        workspaceId: command.workspaceId,
+        ...command.input,
+      }),
+    retry: false,
+  });
+}
+
+/** @returns Mutation that lifts one or more active Workspace Knowledge masks. */
+export function useUnmaskKnowledgePages() {
+  const client = useCoreClient();
+  return useMutation({
+    mutationFn: (command: UnmaskKnowledgePagesCommand) =>
+      client.operations['knowledge.notebook.unmask']({
+        workspaceId: command.workspaceId,
+        ...command.input,
+      }),
+    retry: false,
+  });
+}
+
+/** @returns Mutation that restores selected historical Workspace Knowledge pages. */
+export function useRestoreKnowledgeNotebook() {
+  const client = useCoreClient();
+  return useMutation({
+    mutationFn: (command: RestoreKnowledgeNotebookCommand) =>
+      client.operations['knowledge.notebook.restore']({
         workspaceId: command.workspaceId,
         ...command.input,
       }),
