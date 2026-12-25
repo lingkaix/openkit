@@ -46,17 +46,15 @@ COPY packages/worker-shim packages/worker-shim
 COPY packages/codex-app-server-schema packages/codex-app-server-schema
 COPY packages/pi-runtime-host packages/pi-runtime-host
 
-# Legacy deploy prunes Core-only patched dependencies; absent patches are allowed only after strict install/build.
+# Deploy production trees directly from pnpm-lock.yaml and the local store without legacy re-resolution.
 RUN pnpm --filter @openkit/protocol build \
   && pnpm --filter @openkit/storage build \
   && pnpm --filter @openkit/worker-protocol build \
   && pnpm --filter @openkit/config-schema build \
   && pnpm --filter @openkit/worker-shim build \
   && pnpm --filter @openkit/pi-runtime-host build \
-  && rm package.json \
-  && printf '\nallowUnusedPatches: true\n' >> pnpm-workspace.yaml \
-  && pnpm --filter @openkit/worker-shim deploy --prod --legacy /deploy/worker-shim \
-  && pnpm --filter @openkit/pi-runtime-host deploy --prod --legacy /deploy/pi-runtime-host
+  && pnpm --config.inject-workspace-packages=true --filter @openkit/worker-shim deploy --prod --offline /deploy/worker-shim \
+  && pnpm --config.inject-workspace-packages=true --filter @openkit/pi-runtime-host deploy --prod --offline /deploy/pi-runtime-host
 
 FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS worker-common
 

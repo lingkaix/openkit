@@ -72,9 +72,8 @@ RUN pnpm install --frozen-lockfile
 
 RUN pnpm --filter @openkit/nanocore... --filter @openkit/web... build
 
-# The workspace does not enable injected workspace packages, so pnpm v10 needs legacy deploy for a production nanocore tree.
-# Pin Zod exactly across the workspace because legacy deploy re-resolves schema-package ranges independently of NanoCore's locked converter; remove the pin once App deploy uses the shared lockfile.
-RUN pnpm --filter @openkit/nanocore deploy --prod --legacy /deploy/nanocore
+# Deploy NanoCore directly from pnpm-lock.yaml and the local store without legacy re-resolution.
+RUN pnpm --config.inject-workspace-packages=true --filter @openkit/nanocore deploy --prod --offline /deploy/nanocore
 
 FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS runtime-base
 

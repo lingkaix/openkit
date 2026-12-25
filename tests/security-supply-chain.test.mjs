@@ -299,3 +299,85 @@ test('every workflow pins each action to a full commit sha', () => {
     }
   }
 });
+
+/** Unscoped minimum-version floors declared in `pnpm-workspace.yaml` `overrides`. */
+function dependencyFloors(overrides) {
+  const floors = [];
+  for (const [selector, range] of Object.entries(overrides ?? {})) {
+    if (selector.includes('>')) continue;
+    const target = selector.match(/^(@?[^@]+)(?:@(\d+(?:\.\d+)?))?$/u);
+    const minimum = String(range).match(/^\^(\d+\.\d+\.\d+)$/u);
+    if (!target || !minimum) continue;
+    const [, name, explicitLine] = target;
+    const [major, minor] = minimum[1].split('.');
+    const line = explicitLine ?? (major === '0' ? `0.${minor}` : major);
+    floors.push({ name, line, minimum: minimum[1] });
+  }
+  return floors;
+}
+
+/** Reports every locked package whose version falls below its matching repository floor. */
+function belowFloorVersions(floors, entries) {
+  const violations = [];
+  for (const { name, version, source } of entries) {
+    for (const floor of floors) {
+      if (name !== floor.name) continue;
+      if (version !== floor.line && !version.startsWith(`${floor.line}.`)) continue;
+      if (!versionAtLeast(version, floor.minimum)) {
+        violations.push(`${source}: ${name}@${version} is below minimum ${floor.minimum}`);
+      }
+    }
+  }
+  return violations;
+}
+
+/** Extracts `(name, version)` entries from a `pnpm-lock.yaml` or npm `package-lock.json`. */
+function lockedPackageEntries(relativePath) {
+  const content = readFileSync(join(process.cwd(), relativePath), 'utf8');
+  if (relativePath.endsWith('.yaml')) {
+    const lock = parse(content);
+    const entries = [];
+    for (const key of Object.keys(lock.packages ?? {})) {
+      const match = key.match(/^(@?[^@]+)@(\d+\.\d+\.\d+)(?:$|[(-])/u);
+      if (match) entries.push({ name: match[1], version: match[2], source: relativePath });
+    }
+    return entries;
+  }
+  const lock = JSON.parse(content);
+  const entries = [];
+  for (const [location, meta] of Object.entries(lock.packages ?? {})) {
+    if (!location || !meta?.version) continue;
+    const match = location.match(/(?:^|\/)node_modules\/(@[^/]+\/[^/]+|[^/]+)$/u);
+    if (match) entries.push({ name: match[1], version: meta.version, source: relativePath });
+  }
+  return entries;
+}
+
+test('every JS lockfile meets repository dependency floors declared solely in pnpm-workspace.yaml', () => {
+  const rootPkg = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'));
+  assert.equal(
+    rootPkg.pnpm?.overrides,
+    undefined,
+    'repository dependency overrides live solely in pnpm-workspace.yaml so Docker deploys inherit them'
+  );
+  const floors = dependencyFloors(settings.overrides);
+  assert.ok(floors.length > 0, 'pnpm-workspace.yaml declares repository minimum-version overrides');
+
+  const sampleFloor = floors.find((floor) => floor.name === 'cross-spawn' && floor.line === '7');
+  assert.ok(sampleFloor, 'cross-spawn@7 floor stays declared in pnpm-workspace.yaml');
+  assert.deepEqual(
+    belowFloorVersions(floors, [
+      { name: 'cross-spawn', version: '7.0.6', source: 'fixture' },
+      { name: 'cross-spawn', version: sampleFloor.minimum, source: 'fixture' },
+    ]),
+    [`fixture: cross-spawn@7.0.6 is below minimum ${sampleFloor.minimum}`],
+    'floor check must reject versions below a repository minimum'
+  );
+
+  const violations = [
+    'pnpm-lock.yaml',
+    'containers/workers/runtime-supply/package-lock.json',
+    'containers/test-env/browser-tools/package-lock.json',
+  ].flatMap((lockfile) => belowFloorVersions(floors, lockedPackageEntries(lockfile)));
+  assert.deepEqual(violations, []);
+});

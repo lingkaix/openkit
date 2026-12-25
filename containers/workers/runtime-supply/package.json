@@ -6,5 +6,11 @@
     "@deepseek-ai/dsh": "0.2.1-rc.5",
     "@opencode/cli": "2.3.0",
     "@opencode/client": "2.3.0"
+  },
+  "overrides": {
+    "@modelcontextprotocol/client": "^2.6.0",
+    "cross-spawn": "^7.1.2",
+    "fflate": "^0.8.4",
+    "undici": "^8.14.1"
   }
 }
