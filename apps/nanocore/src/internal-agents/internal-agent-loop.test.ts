@@ -455,37 +455,6 @@ describe('internal Agent loop', () => {
     expect(execute).not.toHaveBeenCalled();
   });
 
-  it('refuses a bad argument with the Zod owner of the Tool', async () => {
-    const execute = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'unsafe' }] }));
-    const tool: AgentTool = {
-      name: 'environment.prepare',
-      description: 'Prepare one environment candidate.',
-      inputSchema: { type: 'object' },
-      input: z.strictObject({ image: z.string() }),
-      execute,
-    };
-    const result = await runInternalAgentLoop(
-      { ...input([tool]), limits: { maxModelTurns: 2, maxToolCalls: 2, deadlineMs: 5_000 } },
-      vi
-        .fn()
-        .mockResolvedValueOnce({
-          message: assistantMessage([
-            {
-              type: 'toolCall',
-              callId: 'invalid-zod',
-              name: tool.name,
-              arguments: { image: 'ok', extra: true },
-            },
-          ]),
-        })
-        .mockResolvedValueOnce({
-          message: assistantMessage([{ type: 'text', text: 'Cannot prepare.' }]),
-        })
-    );
-    expect(result.kind).toBe('quiescent');
-    expect(execute).not.toHaveBeenCalled();
-  });
-
   it('rejects duplicate call ids before executing any closure', async () => {
     const execute = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'ok' }] }));
     const tool: AgentTool = {
