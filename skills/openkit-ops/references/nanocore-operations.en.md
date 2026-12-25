@@ -361,7 +361,7 @@ When the machine of a NanoHost cannot come back, for example because its disk is
 
 NanoCore refuses the decision while the NanoHost works or is connected, and until it has heard nothing from it for ten minutes. NanoCore itself has to run for ten minutes first. When a machine still calls and nobody can switch it off, end its Tokens with `nanohost.decommission`, or with `credential.revoke` when it is not the configured NanoHost, and then wait the ten minutes. What the machine calls after that does not count. These two operations also need the session of a signed-in administrator.
 
-NanoCore cannot stop a machine that runs after all. Its Workers could still use secrets that they received, so replace those secrets at their providers when you are not sure. The disk of the machine can still hold data, also of Workspaces that were deleted.
+NanoCore cannot stop a machine that runs after all. Its Workers could still use secrets that they received, so replace those secrets at their providers when you are not sure. The disk of the machine can still hold data, also of Workspaces that were deleted. The permanent deletion of a Workspace that had files on that NanoHost stays `deleted` and never becomes `cleaned`, because nobody can prove that the data on that machine is gone.
 
 ### Maintain Local Worker Images
 
