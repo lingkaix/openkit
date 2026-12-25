@@ -64,9 +64,13 @@ Artifacts may become Knowledge Sources, but artifacts are not required between o
 
 The Knowledge Manager only manages and queries its notebook scope. It has no network tools or effects outside that purpose. Claim confidence retains its numeric 0..1 meaning. A Policy-bound evidence assessor supplies evidence and never publication authority. Current authority and required human decisions still apply.
 
-Claim MUST be an OKF page managed and queried by the Knowledge Manager, without a separate canonical claims ledger. Reusable observations and conflict analysis use OKF Observation pages under the same Notebook lifecycle. Operational event identity, actual decisions and Audit retain their existing owners. Solidified reusable procedures belong in Skills; all other reusable understanding belongs in the owner-scoped Knowledge Base. Governed Knowledge publication refuses competing Procedure page authority; descriptive context and exact Skill references may remain. Operational history, raw Sources, candidates, app records and authority configuration retain their owners and MUST NOT become extra curated grounding stores.
+- A Claim MUST be an OKF page that the Knowledge Manager manages and queries. A separate canonical ledger of claims MUST NOT exist. (`A-KNW-1`; tier 2; enforced by: review)
 
-Rule, Effect and business Objective pages use governed Scope Schema types and applicability metadata for type-aware retrieval; an Objective page does not own Goal execution. An Effect states its basis and last check. Retrieved rules and confidence MUST NOT grant authority; safety-critical rules use a pinned Skill or a Policy-bound independent validator.
+Reusable observations and conflict analysis use OKF Observation pages under the same Notebook lifecycle. Operational event identity, actual decisions and Audit retain their existing owners. Solidified reusable procedures belong in Skills; all other reusable understanding belongs in the owner-scoped Knowledge Base. Governed Knowledge publication refuses competing Procedure page authority; descriptive context and exact Skill references may remain.
+
+- Operational history, raw Sources, candidates, app records and authority configuration MUST keep their owners and MUST NOT become extra curated grounding stores. (`A-KNW-2`; tier 2; enforced by: review)
+
+Rule, Effect and business Objective pages use governed Scope Schema types and applicability metadata for type-aware retrieval; an Objective page does not own Goal execution. An Effect states its basis and last check. Knowledge grants no authority (A-SEC-2 in [Security](security.md)); this holds also for a retrieved rule and for a confidence value. Safety-critical rules use a pinned Skill or a Policy-bound independent validator.
 
 The Server Knowledge maintenance Thread is Server-owned and visible under current Server administration authority. Workspace membership does not admit its history. A run uses explicit Server inputs and human notebook changes. It does not learn automatically across Workspaces.
 
@@ -90,13 +94,17 @@ A Knowledge selection or preparation result, workspace record, imported record, 
 
 ## Artifact Derived Views
 
-An Artifact with an admitted document media type (such as PDF or structured office, ebook, and HTML document formats) MAY receive a bounded, derived plain-text representation in the existing Context Package representation slot so agents can read it through bounded byte-range views without mutating or replacing the canonical original. The derived representation keeps its own representation identity, digest, and byte length distinct from the canonical original digest and size, and never claims complete body absence because non-text or embedded visual content is not proved absent. PDF retains per-page text-layer locators; non-PDF document plain-text representations expose byte-range chunks without synthetic page locators. Document readers run isolated from Core authority and external resources; when a reader binary is unavailable, derivation fails closed and the Artifact stays an unavailable unsupported descriptor rather than crashing or substituting unverified bytes.
+- An Artifact with an admitted document media type (such as PDF or structured office, ebook, and HTML document formats) MAY receive a bounded, derived plain-text representation in the existing Context Package representation slot, so that agents can read it through bounded byte-range views. This MUST NOT mutate or replace the canonical original. (`A-KNW-3`; tier 1; enforced by: review)
+
+The derived representation keeps its own representation identity, digest, and byte length distinct from the canonical original digest and size, and never claims complete body absence because non-text or embedded visual content is not proved absent. PDF retains per-page text-layer locators; non-PDF document plain-text representations expose byte-range chunks without synthetic page locators. Document readers run isolated from Core authority and external resources; when a reader binary is unavailable, derivation fails closed and the Artifact stays an unavailable unsupported descriptor rather than crashing or substituting unverified bytes.
 
 ## Lifecycle
 
 Sources and interactions supply evidence; human and Agent edits work from one fixed notebook revision; the Knowledge Store validates the complete candidate and current authority before publishing a new revision. A human Review is an additional path when required, not the mandatory intermediary for every ordinary delegated edit. Default retrieval selects valid active pages, then the existing Context Package and worker-delivery owners project and prove exact delivered content.
 
-One published notebook revision owns the current OKF content tree and retained history. An editing workspace is temporary, and indexes, summaries and materialized directories are rebuildable projections. Multiple file changes publish as one revision after an exact-base check; a stale writer cannot overwrite a newer edit. Creation, editing, merge, split, archive and restoration use this same boundary. Restoration appends a new revision; it never erases intervening history or reverses external effects.
+One published notebook revision owns the current OKF content tree and retained history. An editing workspace is temporary, and indexes, summaries and materialized directories are rebuildable projections. Multiple file changes publish as one revision after an exact-base check; a stale writer cannot overwrite a newer edit. Creation, editing, merge, split, archive and restoration use this same boundary.
+
+- An edit, a restoration and a reversal MUST start from the current revision and MUST create a new one. They MUST NOT silently overwrite a later edit, erase old evidence or the history between, or undo external effects. (`A-KNW-4`; tier 1; enforced by: `apps/nanocore/src/contract/knowledge-edits-need-the-current-revision.test.ts` cases "is applied once and refused once when two edits start from the same revision" and "is refused without effect when it starts from an older revision, also after a crash", review)
 
 Capture, successful no-op, draft, required Review, publication, conflict and incomplete command evidence are distinct outcomes. Restart reads published content and existing evidence; it never resumes a hidden editor or infers publication from a candidate.
 
@@ -116,17 +124,13 @@ OKF front matter has a closed core and open extensions. Required fields retain s
 
 Raw sources remain source material until an authorized notebook publication creates curated interpretation. Human-authored, human-reviewed and delegated Agent-authored content remain visibly distinguishable.
 
-An explicit bounded inspection of exact completed work history MAY produce a source-linked pending Knowledge Proposal.
+- An explicit bounded inspection of exact completed work history MAY produce a source-linked pending Knowledge Proposal. (`A-KNW-5`; tier 1; enforced by: review)
 
 That inspection is not a Knowledge Review. It may draft a candidate or, under separately admitted notebook maintenance authority, publish an ordinary validated edit.
 
-Generated learning MUST have explicit current maintenance or exact human decision authority before publication. Required Reviews cannot be supplied by the generating model.
-
-Citation count, elapsed time, repeated generation, absence of rejection, schedule execution, or later agent use MUST NOT confirm or promote generated learning.
-
-Worker-output provenance requires the exact completed worker Turn and its owning delivery trace.
-
-Workspace-only work, imported history, reconstructed history, standalone Knowledge operations, and records without accepted worker-delivery proof MUST NOT masquerade as worker output.
+- Generated learning MUST keep its source lineage, and it MUST have explicit current maintenance authority or the exact decision of a human before publication. Only an authorized human can supply a required Review, and content that needs one MUST NOT be published without it. A model MUST NOT authorize or confirm its own factual claims. (`A-KNW-6`; tier 1; enforced by: `apps/nanocore/src/knowledge/knowledge-maintenance.contract.test.ts` cases "Knowledge Manager: keeps an edit as a Proposal, and a person puts exactly it into the notebook" and "Knowledge Manager: publishes on the authority that the Workspace gave, except protected and removed pages", review)
+- Citation count, elapsed time, repeated generation, absence of rejection, schedule execution, or later agent use MUST NOT confirm or promote generated learning. (`A-KNW-7`; tier 1; enforced by: review)
+- Workspace-only work, imported history, reconstructed history, standalone Knowledge operations, and records without accepted proof of delivery to a Worker MUST NOT masquerade as the output of a completed Worker. Such provenance requires the exact completed Worker Turn and its owning delivery trace. (`A-KNW-8`; tier 1; enforced by: review)
 
 ## Proposal Review, Application, And Reversal
 
@@ -134,9 +138,17 @@ Humans own maintenance delegation and required decisions. The Knowledge Store ow
 
 One fixed-base edit can change several files, repair links and update page states. Final validation prevents invalid active content, broken affected references, source disclosure and silent overwrites; temporary draft inconsistencies are allowed. Notebook history retains exact old/new content and responsible actor/producer history. There is no separate page-counter/full-byte archive or merge/split workflow. A content version is not proof of truth or authorization for future operations.
 
+- Reviewed Knowledge MUST stay under human authority and MUST NOT become agent-owned. (`A-KNW-9`; tier 1; enforced by: review)
+- A direct change by a human MUST pass the current validation, and it MUST NOT keep the acceptance label of a reviewed Proposal across changed bytes. (`A-KNW-10`; tier 1; enforced by: review)
+- A required Review alone does not prove publication. The published revision, the exact content, the required Audit and the command evidence MUST agree, also when the content ref already advanced. (`A-KNW-11`; tier 1; enforced by: review)
+
+[Command Idempotency](protocol.md#command-idempotency) governs the validity and the replay of receipts.
+
 Failure before publication leaves the earlier version intact. Exact historical reads still require current scope/source permissions.
 
-Archival excludes a retained page from ordinary retrieval. Explicit removal/forgetting retains its required human confirmation. Forgetting blocks active and normal historical retrieval, stale candidate application and automatic resurrection from the same sources; independently retained evidence and backup bytes remain subject to their disclosed retention. Ordinary forgetting does not promise physical erasure. User restoration and import cannot bypass suppression or revoked source authority.
+Archival excludes a retained page from ordinary retrieval. Explicit removal/forgetting retains its required human confirmation. Forgetting blocks active and normal historical retrieval and the application of stale candidates before the cleanup of derived data (A-POL-59 in [Policy](policy.md)); independently retained evidence and backup bytes remain subject to their disclosed retention. Ordinary forgetting does not promise physical erasure.
+
+- What was forgotten MUST NOT come back automatically from the same source versions. A restoration or an import by a user MUST NOT bypass this suppression or a revoked source authority. (`A-KNW-12`; tier 1; enforced by: `apps/nanocore/src/knowledge/memory-maintenance.contract.test.ts` case "A-POL-59: what comes from something that the person forgot is not shown, not kept and not published", review)
 
 Administrator masking records a tombstone through an ordinary notebook commit. Notebook reads and references honor current masks across retained history without rewriting Git history. Items and backups remain outside this mechanism.
 
@@ -144,11 +156,17 @@ Administrator masking records a tombstone through an ordinary notebook commit. N
 
 Consolidation and learning from the scope's recent authorized Threads are part of Knowledge Manager maintenance. Daily scheduling has one on/off setting per Server, User and Workspace scope, default off; enable it only for acceptance, testing and evaluation. Explicit run requests remain available. Each run starts with fresh context, retains its inputs and produces fixed-base candidate commits. Current maintenance delegation or required proposal approval governs publication; the diff is the review surface. Existing trigger and work owners retain scheduling and outcomes; no separate learning scheduler is introduced.
 
-Knowledge Manager run records MUST NOT become later learning inputs. Human edits since the prior run MUST be included as inputs and MUST NOT be overwritten; stale-base publication fails. Failed or skipped scheduled runs MUST have a visible outcome. Usage aging and AI evidence assessment are outside this maintenance.
+- Records of a Knowledge Manager run MUST NOT become later learning inputs. (`A-KNW-13`; tier 1; enforced by: review)
+- Human edits since the prior run MUST be inputs of the next run and MUST NOT be overwritten. Publication on a stale base MUST fail. (`A-KNW-14`; tier 1; enforced by: `apps/nanocore/src/knowledge/knowledge-maintenance.contract.test.ts` cases "Knowledge Manager: publishes on the authority that the Workspace gave, except protected and removed pages" and "Knowledge Manager: does not use its edits when a person changed the notebook meanwhile", review)
+- A failed or skipped scheduled run MUST have a visible outcome. (`A-KNW-15`; tier 1; enforced by: `apps/nanocore/src/knowledge/daily-maintenance.contract.test.ts` case "records a pause and calls no model", `apps/nanocore/src/knowledge/daily-maintenance.test.ts` case "audits a Server skip when no administrator is eligible, without listing Workspaces", review)
+
+Usage aging and AI evidence assessment are outside this maintenance.
 
 Users may explicitly save, inspect, edit or forget personal Memory and eligible Knowledge. A current task instruction overrides a remembered preference for that task without silently rewriting it. Direct user expression is distinguishable from a model inference; inferred learning follows current notebook maintenance authority and any required review. Existing source, candidate, review, page and evidence owners preserve the difference between a proposal, an assessment and an applied change.
 
-The deferred optional AI prove is source-grounded evidence assessment of an exact claim or candidate. It records support, contradiction or insufficient evidence and its limitations; it is neither mathematical proof nor an authorization grant. An authored scope policy may require this assessment for critical generated content, but a positive result never grants maintenance authority or substitutes for a required human Review. Changed content or evidence invalidates the old assessment. User editing remains available without falsely preserving a verified label.
+The deferred optional AI prove is source-grounded evidence assessment of an exact claim or candidate. It records support, contradiction or insufficient evidence and its limitations; it is neither mathematical proof nor an authorization grant. An authored scope policy may require this assessment for critical generated content, but a positive result never grants maintenance authority or substitutes for a required human Review. User editing remains available without falsely preserving a verified label.
+
+- An AI assessment MUST stay evidence. It is never permission or a human Review. A changed candidate or changed evidence MUST invalidate the assessment. (`A-KNW-16`; tier 1; enforced by: review)
 
 Learning that yields a reusable procedure may submit a Skill candidate through Agent Supply. Skill version comparison and rollback retain that owner; factual Memory/Knowledge, procedural Skills, model-generated candidate claims and observed evaluation results remain distinguishable.
 
@@ -156,43 +174,36 @@ Learning that yields a reusable procedure may submit a Skill candidate through A
 
 Retrieval selects candidate knowledge or source material; policy filtering decides what remains eligible; the owning Context Package projection records the selected bounded result.
 
-Workers MUST NOT silently read all knowledge.
+- A Worker MUST NOT read the Knowledge Store directly and MUST NOT silently read all Knowledge. Core MUST supply selected Knowledge through a prepared Context Package or through the capability and Knowledge boundaries that Core governs. (`A-KNW-17`; tier 1; enforced by: review)
+- Knowledge selection MUST keep source references, the exact content digest of each page, freshness, sensitivity, conflict state, and exclusion reasons in the governed retrieval evidence. (`A-KNW-18`; tier 2; enforced by: `apps/nanocore/src/knowledge/knowledge-retrieval.contract.test.ts` cases "A-STO-48: ranks the pages that answer a query, and names the exact bytes of each" and "Retrieval And Context: tells why a page is no fact, and nothing more about a sensitive one", review)
 
-Knowledge selection MUST preserve source references, exact page content digest, freshness, sensitivity, conflict state, and exclusion reasons in the governed retrieval evidence; the owning package trace preserves only its retrieval linkage, delivered page identity and bytes, and any exclusion caused by package-stage budgeting.
+The owning package trace preserves only its retrieval linkage, delivered page identity and bytes, and any exclusion caused by package-stage budgeting.
 
 The owning worker delivery trace proves the bytes and references delivered in its Context Package. For a Knowledge Manager tool answer, the existing capability call records the exact delivered answer bytes. Neither record proves that the Worker used the material.
 
-Later citations, evaluation or learning claims MUST resolve to the applicable delivery evidence. A current Knowledge Page, mutable index, standalone selection trace or imported history cannot substitute for delivered bytes.
+- A claim that a Worker received selected Knowledge, and each later citation, evaluation or learning claim, MUST resolve to the applicable delivery evidence: the delivery trace of the Context Package, or the exact answer bytes in the capability call of the Knowledge Manager. A current Knowledge Page, a mutable index, a standalone selection trace or imported history MUST NOT substitute for delivered bytes. (`A-KNW-19`; tier 1; enforced by: review)
 
 ## Scope And Relationships
 
-Every Memory or Knowledge record has one explicit owner scope. Personal Memory may serve its User across authorized private work contexts; it MUST NOT silently enter shared work. Workspace and Server Knowledge do not leak across scopes through sessions, manifests, caches, embeddings, indexes, traces or Context Packages. Current source restrictions survive capture, derivation, assessment and promotion, including when the destination is privately owned.
+Every Memory or Knowledge record has one explicit owner scope. Personal Memory may serve its User across authorized private work contexts. Workspace and Server Knowledge do not leak across scopes through sessions, manifests, caches, embeddings, indexes, traces or Context Packages. Current source restrictions survive capture, derivation, assessment and promotion, including when the destination is privately owned.
+
+- User Memory, Workspace Knowledge and Server Knowledge MUST stay isolated by current owner and source authority. Personal material MUST NOT silently enter shared work or another scope. (`A-KNW-20`; tier 1; enforced by: `apps/nanocore/src/contract/memory-belongs-to-one-person.test.ts` case "is shown to that person, and to nobody else", `apps/nanocore/src/contract/private-material-stays-out-of-shared-work.test.ts` case "does not reach the agent that coordinates a shared Goal of that person", `apps/nanocore/src/contract/workspaces-are-separate.test.ts` case "does not show its Knowledge through another Workspace, not even to a person who owns both", review)
+- A Workspace notebook MUST have one typed OKF page contract for the direct list, create, edit, delete and history operations of a human. A second type system for the same pages MUST NOT exist; the existing OKF type owns the meaning of a page. (`A-KNW-21`; tier 2; enforced by: review)
+
+The Notebook owner defines public projections and one publication mechanism.
 
 Items and work history may be Knowledge Sources, but they are not knowledge by themselves.
 
 Artifacts may become Knowledge Sources, but they are not the ordinary ingest-to-knowledge middle step.
 
-Vault owns secret values; Knowledge Pages MUST NOT store them.
+Vault owns secret values. That a Knowledge Page stores none is A-VLT-24 in [Vault](vault.md).
 
-External domain systems own their raw source-of-truth records; OpenKit may cite, summarize, and contextualize those records without replacing their authority.
+- A raw external record MUST stay owned by its external system unless it is explicitly captured as OpenKit source material. OpenKit MAY cite, summarize, and contextualize such a record without replacing the authority of its system. (`A-KNW-22`; tier 2; enforced by: review)
 
 ## Carried External Influence
 
-Knowledge and personal Memory written from an externally influenced agent context MUST carry its influence bit. Governed retrieval of that material MUST set the reading agent context's sticky bit before use. Summaries and derived representations MUST preserve it; absent or unknown ancestry counts as influenced. A Review MUST NOT erase influence or grant authority. [Protocol](protocol.md) and [Worker continuity](runtime-model.md) own the reading context's state; [Security](security.md) coordinates the rule.
+- Knowledge and personal Memory written from an externally influenced agent context MUST carry its influence bit. Summaries and derived representations MUST keep it, and absent or unknown ancestry counts as influenced. (`A-KNW-23`; tier 1; enforced by: `apps/nanocore/src/storage/remote-mcp-routes.test.ts` case "marks Knowledge that an outside agent writes as influenced from outside", `apps/nanocore/src/storage/knowledge-package-service.test.ts` case "A1 + A4: imports and streams off-Main, marks imported revision externallyInfluenced=true, and inherits influence on subsequent human edits", review)
+- Governed retrieval of influenced material MUST set the sticky bit of the reading agent context before use. (`A-KNW-24`; tier 1; enforced by: review)
+- A Review MUST NOT erase influence or grant authority. (`A-KNW-25`; tier 1; enforced by: review)
 
-## Invariants
-
-- User Memory, Workspace Knowledge and Server Knowledge MUST remain isolated by current owner and source authority; personal material MUST NOT silently enter shared work or another scope.
-- Forgetting MUST stop retrieval and stale candidate application before derived cleanup and MUST prevent automatic resurrection from the same source versions.
-- AI assessment MUST remain evidence, never permission or human Review; content-bound assessment MUST be invalidated by a changed candidate or evidence.
-- Reviewed knowledge MUST remain human-authoritative and MUST NOT become agent-owned.
-- Direct human creates and edits MUST pass current validation and MUST NOT preserve a reviewed-proposal acceptance label across changed bytes.
-- Workspace Knowledge MUST expose one typed OKF Notebook page contract for direct human list/create/edit/delete and history. A second type system for the same pages MUST NOT exist; the existing OKF type owns page meaning. The Notebook owner defines public projections and one publication mechanism.
-- Generated learning MUST retain source lineage and explicit publication authority; a model MUST NOT self-authorize or self-confirm its factual claims.
-- Ordinary delegated publication requires explicit current maintenance authority; only an authorized human can supply a required Knowledge Review.
-- A required Review alone cannot prove publication. The published revision, exact content, required Audit and command evidence MUST agree even when the content ref advanced. [Command Idempotency](protocol.md#command-idempotency) governs receipt validity and replay.
-- Restore and reversal create new exact-base revisions; they preserve old evidence and cannot silently overwrite later edits or undo external effects.
-- Workspace-only, imported, reconstructed, or standalone Knowledge provenance MUST NOT masquerade as completed worker output.
-- Worker receipt of selected Knowledge requires its owning Context Package delivery trace or the exact answer bytes in its existing Knowledge Manager capability call.
-- Knowledge Pages MUST NOT store secret values.
-- Raw external records MUST remain owned by their external system unless explicitly captured as OpenKit source material.
+[Protocol](protocol.md) and [Worker continuity](runtime-model.md) own the reading context's state; [Security](security.md) coordinates the rule.

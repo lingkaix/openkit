@@ -49,7 +49,7 @@ Goal Mode is OpenKit's default workflow setup over those mechanisms: the person 
 - Treat channels as projections. Web UI, desktop apps, automations, and future integrations may operate the same workflow mechanisms, but they do not redefine them. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the remote MCP and administrator CLI rule.
 - Keep agent-private loops private until Core needs them. Tool retries, model self-reflection, private planner traces, and runtime-native task graphs should not become core records unless Core must schedule, retry, show, approve, audit, or attach artifacts to them.
 - Avoid a `Core Agent` concept by default. Workflow orchestration is a Core responsibility, not a separate canonical agent unless a future design proves that abstraction is necessary.
-- Delegated work is a tree, not a mesh. Threads are its nodes and delegations its edges. Control, such as dispatching work, answering a pending request, or cancelling, flows only between a parent and its child through Core. Each scope has one director. A person directs a Task. The Goal Coordinator directs a Goal. Worker execution is always a leaf: a worker cannot spawn Threads, start other workers, or control a sibling. Read-only views of peers create no control edge.
+- Delegated work is a tree, not a mesh. Threads are its nodes and delegations its edges. Control, such as dispatching work, answering a pending request, or cancelling, flows only between a parent and its child through Core. Each scope has one director. A person directs a Task. The Goal Coordinator directs a Goal. Worker execution is always a leaf: a worker cannot spawn Threads, start other workers, or control a sibling (A-COM-33 in [Communication](communication.md)). Read-only views of peers create no control edge.
 
 ## Canonical Terms
 
@@ -130,11 +130,13 @@ Core Concepts owns the canonical meanings of Workspace, Thread, Turn, Item, Arti
 - Turns make execution progress and boundaries understandable without exposing runtime internals.
 - Items supply the ordered history from which visible messages, status, decisions, reviews, and outputs are projected.
 
-A product projection may summarize or reorganize these records, but it must preserve their identity, order, lineage, and owning authority.
+- A product projection MAY summarize or reorganize these records. It MUST preserve their identity, order, lineage, and owning authority, and it MUST NOT independently accept, apply, recover, or terminalize work. (`A-WRK-1`; tier 1; enforced by: review)
 
 Server work can use a Server-owned Thread under [Core Concepts](core-concepts.md#thread). Its narrative, Turns and Items retain the same product meaning. It does not appear as work owned by a Workspace.
 
-Product surfaces present parallel work as related execution Threads linked from the originating or Coordinator Thread. They keep worker Items in the execution narrative that produced them instead of interleaving several agents' work into one conversation, while still making status, results, evidence, and navigation understandable from the parent surface.
+- Parallel work of Workers MUST appear as related execution Threads that are linked from the originating or Coordinator Thread, and MUST NOT appear as several agents that write inside one Thread. (`A-WRK-2`; tier 2; enforced by: review)
+
+Product surfaces keep worker Items in the execution narrative that produced them instead of interleaving several agents' work into one conversation, while still making status, results, evidence, and navigation understandable from the parent surface.
 
 ## Mechanism Layer
 
@@ -161,17 +163,21 @@ intent or objective
   -> continue, refine, retry, handoff, pause, block, accept, or close
 ```
 
+Agent Workflow keeps the `Workspace -> Thread -> Turn -> Item[]` backbone, which [Core Concepts](core-concepts.md#work-backbone) owns.
+
+- Core MUST remain the source of truth for workflow mechanisms, the state of a workflow mode, gates, decisions, checkpoints, artifacts, evidence, and terminal workflow decisions. A Worker agent MUST NOT be treated as the canonical owner of workflow state because it executed a step. (`A-WRK-3`; tier 1; enforced by: review)
+
 A workflow mode may use all of these mechanisms or only a subset. A small workflow may skip explicit planning. A high-risk workflow may require plan approval, review gates, evidence collection, and explicit closeout.
 
 ## Relationship To TaskRun
 
 OpenKit does not use `TaskRun` as a default core concept.
 
-Agent-private task graphs should stay private unless Core needs to schedule, retry, show, approve, audit, or attach artifacts to them.
+- Agent-private graphs, traces, retries, and hidden reasoning MUST NOT become core records unless Core needs them for scheduling, retry, visibility, approval, audit, artifact lineage, or recovery. (`A-WRK-4`; tier 2; enforced by: review)
 
 ## Personal Workspace
 
-As a convenience, the system creates a personal Workspace for a User who may create Workspaces. Core does not require one: a deployment may turn this default off, and a User restricted from Workspace creation gets none. A personal Workspace is an ordinary Workspace with Task, Goal, Artifact, Sandbox, repository, and data-source capability under their existing owners. It cannot add members. User Memory belongs to the User independently of that Workspace.
+As a convenience, the system creates a personal Workspace for a User who may create Workspaces. Core does not require one: a deployment may turn this default off, and a User restricted from Workspace creation gets none. A personal Workspace is an ordinary Workspace with Task, Goal, Artifact, Sandbox, repository, and data-source capability under their existing owners. Ordinary work in it follows its ordinary owners, without a restriction that exists only because the Workspace is personal. It stays with its owner only and cannot add members. User Memory belongs to the User independently of that Workspace.
 
 Exact kinds, provisioning, migration, and client selection belong to implementation-facing contracts.
 
@@ -193,11 +199,20 @@ Agent Workflow coordinates internal Core roles without turning those roles into 
 
 [Architecture](architecture.md#internal-core-roles) owns the internal role table.
 
-The Core Assistant may handle quick replies, clarification, simple state reads, and triage. When the request becomes bounded worker work, it should hand the workflow to the Workflow Coordinator instead of directly calling worker agents. When the request becomes a Goal, it calls the Goal owner's create operation.
+The Core Assistant may handle quick replies, clarification, simple state reads, and triage.
+
+- The Core Assistant MUST NOT directly call Worker agents for work that is not trivial. When a request becomes bounded worker work, it SHOULD hand the workflow to the Workflow Coordinator. (`A-WRK-5`; tier 1; enforced by: review)
+
+When the request becomes a Goal, it calls the Goal owner's create operation.
 
 The Assistant chooses conversational mode within its admitted authority. Workflow Coordinator accepts only trusted explicit Task delegation, selects an eligible worker and composes the exact request without semantic reclassification; its outcomes are `worker_turn` and `blocked`. The mode service derives entry intent from the operation or accepted handoff, never from prose, and validates and applies effects under the existing admission and safety owners. Workflow Coordinator does not own Goal truth, a Goal Plan, or a Goal stop. It does not persist mode state, execute progression effects, or materialize and deliver worker context. The owning workflow boundary performs those effects through Core-owned records and services.
 
 The Knowledge Manager owns knowledge retrieval support and knowledge maintenance. Before a bounded step, the owning workflow boundary may ask the Knowledge Manager for relevant knowledge or source material and supply the authorized result to the Workflow Coordinator. The Knowledge Manager returns source-traceable material, exclusions, uncertainty, or proposals; the Workflow Coordinator owns semantic inclusion and composition, while the workflow boundary owns persistence, materialization, and delivery.
+
+- The execution of a workflow MUST NOT bypass the Knowledge Manager or the Knowledge boundary that Core governs when the context of a Worker needs reusable Knowledge. (`A-WRK-6`; tier 1; enforced by: review)
+- The Knowledge Manager MUST NOT own the whole workflow of a Task. (`A-WRK-7`; tier 1; enforced by: review)
+
+What the Knowledge Manager may publish without a human, and how selected Knowledge reaches a Worker, are the rules of [Knowledge](knowledge.md) (A-KNW-6 and A-KNW-17).
 
 Worker agents request additional knowledge through the MCP capability plane. Knowledge ask and tell use that plane and CapabilityCall evidence, and they route through the Knowledge Manager rather than letting the worker read the Knowledge Store directly. Full content-delivery acceptance remains separate. A selected Knowledge reference becomes worker-visible only when Core explicitly binds it into the worker input or a materialized Context Package; selection alone does not imply delivery.
 
@@ -216,7 +231,9 @@ Product modes are user-facing projections over the same Core work backbone.
 | Goal Mode | One continuous outcome. The person states the outcome and its work-intent cards, approves one exact Plan version, and accepts an evidence-backed completion. A Coordinator admits ordinary Tasks inside that version. The board is a projection. There is no invisible autonomous loop. |
 | Plan Mode | A product label for planning-heavy interaction. It does not require every workflow to begin with a plan or create a separate runtime. |
 
-Transitions between modes must remain visible in Thread history.
+- Chat Mode MUST NOT hide the execution of a Worker. Entry into Task Mode or Goal Mode MUST be explicit in Thread history, and each transition between modes MUST stay visible there. (`A-WRK-8`; tier 1; enforced by: review)
+- Task Mode MUST remain bounded delegated work. Goal Mode MUST remain one durable outcome, and its completion is the decision of a human. (`A-WRK-9`; tier 1; enforced by: `apps/nanocore/src/internal-agents/goal-coordinator.test.ts` case "A-FLT-58: only a person ends a Goal as complete, and only by the exact result that still holds", review)
+- A product action that delegates new work to a Worker MUST create a Task execution Thread and MUST NOT create a parallel task lifecycle. (`A-WRK-10`; tier 2; enforced by: review)
 
 Task Mode is a non-trivial work path. It should route to a Workflow Coordinator and use bounded worker steps when worker-agent execution is required. A Task is its Thread and all of its Turns. A pending request's outcome, a later user message, or, when the Task was admitted under a Goal, an authorized Coordinator request, continues the same Task on a new Turn. Standalone Task Mode does not gain a loop.
 
@@ -234,7 +251,7 @@ OpenKit may provide built-in modes, and future workspaces, Skills, automations, 
 
 A workflow recipe is the operating playbook for a mode. It may define the expected phase order, default gates, required evidence, retry policy, review policy, stop condition, and channel guidance.
 
-Modes and recipes must not bypass Core ownership. They should compose stable mechanisms rather than inventing private product state.
+- A workflow mode or a recipe MUST compose mechanisms that Core owns. It MUST NOT bypass that ownership or make state that is local to a channel or private to an agent the source of truth of the product. (`A-WRK-11`; tier 1; enforced by: review)
 
 ## Default Workflow Setup
 
@@ -271,7 +288,8 @@ Remote MCP and the administrator CLI can operate Agent Workflow mechanisms throu
 
 The remote MCP guide provides setup guidance, safe workflow policy, operation ordering, review expectations, and recovery playbooks alongside bounded operation discovery.
 
-They do not own workflow state and must not bypass Core-owned workflow mechanisms, approval gates, user-input gates, artifacts, evidence, repository readiness when a Git source is selected, human decisions, or App API Action Center projections.
+- A channel, also remote MCP and the administrator CLI, does not own workflow state. It MUST NOT bypass workflow mechanisms that Core owns, approval gates, user-input gates, artifacts, evidence, repository readiness when a Git source is selected, human decisions, or Action Center projections of the App API. (`A-WRK-12`; tier 1; enforced by: review)
+- A channel MUST NOT advance workflow state by directly changing internals of the worker runtime, internals of the storage, or state that is private to an agent. (`A-WRK-13`; tier 1; enforced by: review)
 
 The bundled CLI is a deterministic channel facade over public Core or App API contracts. Worker-side MCP capability supply belongs to Mediation.
 
@@ -304,9 +322,8 @@ A bounded step should have:
 - expected evidence or artifact output when applicable
 - a return path to Core with status and observations
 
-A bounded step must not hide an unbounded worker loop behind one product action.
-
-After a bounded step, Core should read the resulting items, artifacts, evidence, pending gates, audit projections, and checkpoint state before another step is run.
+- A bounded step MUST NOT hide an unbounded worker loop behind one product action. It MUST return an observable status to Core before the next bounded step runs, and Core SHOULD first read the resulting Items, artifacts, evidence, pending gates, audit projections, and checkpoint state. (`A-WRK-14`; tier 2; enforced by: review)
+- Once a workflow accepts an immutable execution request, that accepted record MUST own every fact of the worker request that is specific to the task. A coordinator, a channel, a caller payload, a default, or a mutable projection MUST NOT replace or reconstruct those accepted facts. (`A-WRK-15`; tier 1; enforced by: review)
 
 ## Active Work Semantics
 
@@ -320,9 +337,16 @@ After a bounded step, Core should read the resulting items, artifacts, evidence,
 | Context compact | A traceable summary used for continuation, handoff, retry, recovery, or worker execution without replacing its source history. |
 | Interruption | A truthful stop when execution or its external outcome cannot be proved. It preserves the prior attempt and may require inspection or a new authorized Turn; it does not promise transparent resume or automatic repair. |
 
-The work owner MUST commit the exact input before it acknowledges acceptance. The Workspace owns the input of its Threads, and the Server work service owns the input of Server work. Input stays with its owner while it waits. Core MUST hold the dispatch when the owner cannot supply exactly the accepted content.
+- Redo and refinement MUST create new traceable work and MUST NOT change or delete prior attempts. Refinement MUST explicitly carry the selected prior result as context. (`A-WRK-16`; tier 1; enforced by: review)
+- An accepted Steering Input MUST have one current owning delivery path and an authoritative outcome. If neither immediate receipt nor durable later delivery can be proved, the input MUST NOT be accepted as Steering Input or shown as delivered. (`A-WRK-17`; tier 1; enforced by: `apps/nanocore/src/contract/steering-tells-what-happened.test.ts` cases "is reported as the Worker took it, keeps that result, and is delivered once" and "keeps its result through a crash; one that was on its way needs an inspection and is not sent again", review)
+- The work owner MUST commit the exact input before it acknowledges acceptance. Core MUST hold the dispatch when the owner cannot supply exactly the accepted content. (`A-WRK-18`; tier 1; enforced by: review)
+- An occurrence of a schedule, its request and its exact input MUST be stored together, and one occurrence MUST start at most one Turn. Before it submits a request again, recovery MUST look for the original request. (`A-WRK-19`; tier 1; enforced by: `apps/nanocore/src/storage/automation-storage-contract.test.ts` case "deciding checks: lost reply at creation, refusal without proof vs worker-proved refusal, cancelled before and after creation, and unknown-field guard preservation", review)
+- Concurrent and replayed commands MUST stay bound to the Workspace, Thread, subject, and work lineage that were originally accepted. A newer current projection MUST NOT retarget them or create duplicate Turns, Items, decisions, or side effects. (`A-WRK-20`; tier 1; enforced by: `apps/nanocore/src/contract/one-request-has-one-effect.test.ts` cases "creates $name once when the same request arrives twice at the same time" and "refuses a different content for $name under a used request identity", review)
+- After acceptance, a failure or a restart MUST leave work durably pending, explicitly interrupted or uncertain, or terminal under its owning records. Accepted input, decisions, lineage, and prior attempts MUST NOT be silently dropped, duplicated, or reconstructed from runtime memory or from a projection of the latest state. (`A-WRK-21`; tier 1; enforced by: `apps/nanocore/src/contract/steering-tells-what-happened.test.ts` case "keeps its result through a crash; one that was on its way needs an inspection and is not sent again", review)
 
-An occurrence of a schedule, its request and its exact input MUST be stored together, and one occurrence MUST start at most one Turn. Before it submits a request again, recovery MUST look for the original request. A refusal is recorded with its reason, and an uncertain result stays open until it is known. A dispatch requires proof that the owner published the work. The final content of a Turn is published once. The decision to contain or to withdraw a secret is stored even when its evidence can be stored only later.
+Automatic recovery is not required when a safe path to inspect or to start a new attempt is explicit. That a failed mutation leaves no partial truth is A-FLT-58 in [Fault Tolerance](fault-tolerance.md).
+
+The Workspace owns the input of its Threads, and the Server work service owns the input of Server work. Input stays with its owner while it waits. A refusal is recorded with its reason, and an uncertain result stays open until it is known. A dispatch requires proof that the owner published the work. The final content of a Turn is published once. The decision to contain or to withdraw a secret is stored even when its evidence can be stored only later.
 
 Keep the original bytes through proved consumption or governed resolution, then apply ordinary retention. The [kernel obligation](runtime-model.md#scheduling-model) tracks the exact delivery and its proof. Public steer success continues to mean native acceptance for the addressed Turn. Proving consumption requires receiver read-back. An unsupported steer refuses before contact. Worker Pending Request delivery requires read-back.
 
@@ -332,7 +356,7 @@ Context compaction is a workflow mechanism for continuing work without carrying 
 
 It may be useful before long-running continuation, handoff, retry, recovery, worker restart, or context-limited execution.
 
-Context compaction must preserve traceability to the underlying thread items, artifacts, evidence, knowledge pages, source references, decisions, and checkpoints that justify the compacted context.
+- Review, handoff and context compaction MUST keep the work traceable to the prior Thread history and Artifacts. Context compaction MUST also keep the trace to the evidence, Knowledge Pages, source references, decisions, and checkpoints that justify the compacted context. (`A-WRK-22`; tier 2; enforced by: review)
 
 When compaction captures runtime continuity, `runtime-model.md` owns the session and resume boundary.
 
@@ -367,7 +391,10 @@ OpenKit uses four human-attention kinds:
 
 Only Approval Gate and Elicitation Gate are pending human requests. When a step requests a blocking Gate, the Turn enters `Waiting`; approval or a continuable denial returns it to `Queued`, gate expiry fails it, and cancellation cancels it. A Gate carries an expiry bounded by its Turn deadline. Its outcome re-enters the same Turn when the lifecycle contract requeues it, as `docs/core/protocol.md` defines. The four kinds may compose without becoming four new Core objects or a parallel workflow engine.
 
-Action Center is a product and App API projection over pending human attention across these kinds. Plan approval and completion acceptance appear as pending requests. It helps users find required attention but must not replace Thread narrative, Item history, or the owning decision records.
+Action Center is a product and App API projection over pending human attention across these kinds. Plan approval and completion acceptance appear as pending requests. It helps users find required attention.
+
+- Human attention MUST use the four kinds. Action Center MUST NOT become a new authority or replace the Thread narrative, the Item history, or the owning decision records. (`A-WRK-23`; tier 1; enforced by: review)
+- A human decision MUST be represented through visible workflow state, approval records, user-input records, review records, or other promoted projections of human attention. (`A-WRK-24`; tier 1; enforced by: review)
 
 Concrete gate fields, Item types, delivery policies, row kinds, actions, and API shapes belong to implementation-facing contracts.
 
@@ -386,7 +413,9 @@ An agent workflow may wait for the following. A pending approval or user-input r
 - recovery choice after failure
 - acceptance, rejection, retry, or refinement
 
-The canonical workflow state remains item-backed, objective-backed, approval-backed, artifact-backed, review-backed, evidence-backed, and checkpoint-backed records owned by Core. Audit records are derived evidence projections and MUST NOT become workflow authority.
+The canonical workflow state remains item-backed, objective-backed, approval-backed, artifact-backed, review-backed, evidence-backed, and checkpoint-backed records owned by Core.
+
+- Audit records are derived projections of evidence and MUST NOT become workflow authority. (`A-WRK-25`; tier 1; enforced by: review)
 
 ## Conversation And Grounded Collaboration
 
@@ -394,9 +423,11 @@ Conversation is the narrative and coordination layer. When a product surface kno
 
 A conversation composer may let the user choose an applicable internal Core role, Agent supply and profile, logical model preference, and referenced Artifact or uploaded resource before submission. Those are product selections over their existing owners: the composer is not a provider router, runtime scheduler, attachment store, Sandbox participant picker, or workflow authority.
 
+- The controls for the conversation target and for the logical model MUST stay independent product selections. They MUST NOT expose or derive Provider routes, account slots, Sandbox participants, Harnesses, Sandboxes, RuntimeTargets, or native processes. (`A-WRK-26`; tier 2; enforced by: review)
+
 Choosing an existing Worker continues the Thread that owns the current participant.
 
-Grounded interaction must flow through ordinary input, Steering Input, Review And Acceptance, Elicitation Gate, or Approval Gate. It must not create a global strong-interaction mode, universal Resource entity, universal Artifact model, or hidden feedback log.
+- Grounded collaboration MUST keep the exact context of subject and version through the owning records. It MUST go through ordinary input, Steering Input, Review And Acceptance, Elicitation Gate, or Approval Gate, and it MUST NOT create a global strong-interaction mode, a universal Resource entity, a universal Artifact model, or a hidden feedback log. (`A-WRK-27`; tier 2; enforced by: review)
 
 Product terms such as compare, select, annotate, adjust, patch, accept, reject, and redo describe intent. Exact Work Resource Classes, payload envelopes, locators, revision handling, delivery receipts, conflict checks, and editor controls belong to implementation-facing contracts.
 
@@ -404,17 +435,19 @@ Product terms such as compare, select, annotate, adjust, patch, accept, reject, 
 
 Product surfaces may show the selected Agent, current work status, product-safe runtime availability, and effective capability and Sandbox summaries when those details help users understand responsibility or risk.
 
-Users can continue the current Thread or create a Thread. Worker inventory can show participant state and Turn occupancy. Users cannot select a participant or a native handle to resume a conversation.
+Worker inventory can show participant state and Turn occupancy.
 
-Product surfaces must not expose raw adapter internals, process handles, provider payloads, secret-bearing diagnostics, or hidden Agent-private task graphs as normal user concepts.
+- Product surfaces MUST express the continuity of a conversation as continuing a Thread or creating a new Thread. They MUST NOT offer a Sandbox participant or a native handle for selection to resume a conversation. (`A-WRK-28`; tier 2; enforced by: review)
+- Product surfaces MUST NOT expose raw adapter internals, process handles, provider payloads, diagnostics that contain secrets, or hidden task graphs that are private to an Agent as normal user concepts. (`A-WRK-29`; tier 1; enforced by: review)
 
 ## Artifacts And Deliverables
 
 Product surfaces present an Artifact as a durable user-visible output that can be inspected, reused, exported, or referenced later. Artifact is an output role, not the universal identity for every editable material, source, external record, or piece of feedback. An Artifact reaches people without membership or administrator authority only through an [External Share](policy.md#external-shares).
 
-When work creates or changes an Artifact, that mutation must be represented in ordered Item history and remain traceable to its Workspace, Thread, Turn, and Item lineage. Artifact indexes, read models, and byte stores must not become a competing work log.
+When work creates or changes an Artifact, that change stands in the ordered Item history with its Workspace, Thread, Turn, and Item lineage. A-PRT-81 and A-PRT-82 in [Protocol](protocol.md) state this rule, and also when an import or a registration may have no Thread and Turn.
 
-A Workspace-only Artifact import or registration may omit an originating Thread and Turn only when it preserves explicit source and provenance. It must remain visibly imported or registered, must not masquerade as user or agent work output, and any later work-produced mutation must become Item-backed.
+- Artifact indexes, read models, and byte stores MUST NOT become a competing work log. (`A-WRK-30`; tier 2; enforced by: review)
+- An imported or registered Artifact MUST stay visibly imported or registered and MUST NOT masquerade as the work output of a user or an agent. (`A-WRK-31`; tier 1; enforced by: review)
 
 Deliverable, task, job, and goal are product-facing terms. A Deliverable normally projects one or more Artifacts plus Item-backed status or summary, and none of these labels creates parallel durable truth.
 
@@ -429,7 +462,10 @@ The four properties have these meanings:
 - Executable: the accepted forms are assessment, correction, and selection.
 - Replayable: an accepted Judgement is immutable and retains its exact target and typed choice. A later step, a review, or an evaluation reads the same input after restart and after Workspace export.
 
-A Judgement starts no work. An explicit next-step submission carries the selected candidate as an exact pinned Artifact version. Other Judgement kinds become Agent input only through their owning contract. A later Judgement or a newer version MUST NOT change an input that a step already pinned. When the pinned content is missing or current admission fails, Core MUST block that input. Core MUST NOT substitute another candidate or version.
+A Judgement starts no work. Other Judgement kinds than a selection become Agent input only through their owning contract.
+
+- A Judgement MUST name one exact target. (`A-WRK-32`; tier 2; enforced by: `apps/nanocore/src/storage/evaluation.contract.test.ts` case "supports candidate-set create/list/read/select and judgement-add across all three targets over HTTP with replay, conflict after expiry/pruning, file-digest enforcement, restart durability, and archive refusal", review)
+- An explicit next-step submission that uses a selected candidate MUST pin that exact Artifact version. A later Judgement or a newer version MUST NOT change an input that a step already pinned. When the pinned content is missing or current admission fails, Core MUST block that input, and it MUST NOT substitute another candidate or version. (`A-WRK-33`; tier 1; enforced by: review)
 
 Judgement Grounding uses the existing records and the four human-attention kinds. It adds no interaction kind, feedback log, workflow object, or universal Resource model. [Conversation And Grounded Collaboration](#conversation-and-grounded-collaboration) owns the product projection.
 
@@ -441,7 +477,9 @@ A `Judgement` records one human assessment of one exact target. It retains the a
 
 A `Candidate Set` retains an ordered collection of at least two distinct exact Artifact-version references from one Workspace. Each reference includes its content digest. The set also retains its creator and creation time. Its identity and membership are immutable. A different membership creates a different set. A human selects one member through an attributable `select` judgement. Selection alone starts no work.
 
-Candidates come from ordinary work under the existing Thread and Turn rules. One Thread has no simultaneous Turns. A request for several candidates runs as parallel work in separate Threads, or as repeated work with the same configuration or with a different Skill version, model, or prompt. Each candidate is an exact Artifact version that its own execution produced. The Candidate Set records those versions after they exist. Candidate production adds no workflow mechanism, run object, or strategy record. The configuration that produced a candidate is descriptive provenance and grants no authority.
+Candidates come from ordinary work under the existing Thread and Turn rules. One Thread has no simultaneous Turns. A request for several candidates runs as parallel work in separate Threads, or as repeated work with the same configuration or with a different Skill version, model, or prompt. Each candidate is an exact Artifact version that its own execution produced. The Candidate Set records those versions after they exist. The configuration that produced a candidate is descriptive provenance and grants no authority.
+
+- Candidate production and improvement MUST use the existing work records. They MUST NOT add a workflow mechanism, a run object, a strategy record, or a second ledger. (`A-WRK-34`; tier 2; enforced by: review)
 
 ### Improvement Inputs
 
@@ -453,42 +491,6 @@ An `Improvement Input` is a retained record that an improvement proposal may cit
 - the exact Agent setup and the delivered context of that work
 - measured usage
 
-An improvement proposal MUST cite the exact inputs that support it through their record owners. Acceptance of a proposal remains with the owner of the changed resource. Knowledge owns a Knowledge change. Agent Supply owns a Skill version. The Task Evaluator remains a reserved role without an evaluation model.
+- An improvement proposal MUST cite the exact inputs that support it through their record owners. (`A-WRK-35`; tier 2; enforced by: review)
 
-## Invariants
-
-- Product projections MUST preserve canonical identity, order, lineage, and owning authority; they MUST NOT independently accept, apply, recover, or terminalize work.
-- A personal Workspace remains owner-only and cannot add members. Ordinary work in it follows its ordinary owners, without a restriction that exists only because the Workspace is personal.
-- Chat Mode MUST NOT hide worker execution; entry into Task Mode or Goal Mode MUST be explicit in Thread history.
-- Task Mode MUST remain bounded delegated work. Goal Mode MUST remain one durable outcome whose completion is a human decision.
-- Parallel worker activity MUST appear as linked execution narratives rather than several agents writing inside one Thread.
-- Product surfaces MUST express conversation continuity as continuing a Thread or creating a new Thread and MUST NOT expose Sandbox participant as a user-selectable conversation concept.
-- Conversation target and logical-model controls MUST remain independent product selections and MUST NOT expose or derive Provider routes, account slots, Sandbox participants, Harnesses, Sandboxes, RuntimeTargets, or native processes.
-- A product action that delegates new work to a Worker MUST create a Task execution Thread and MUST NOT create a parallel task lifecycle.
-- Once a workflow accepts an immutable execution request, that accepted record MUST own every task-specific worker-request fact. A coordinator, channel, caller payload, default, or mutable projection MUST NOT replace or reconstruct those accepted facts.
-- Human attention MUST use the four human-attention kinds without turning Action Center into a new authority.
-- Grounded collaboration MUST preserve exact subject and version context through owning records without creating a hidden feedback log.
-- A Judgement MUST name one exact target. An explicit next-step submission that uses a selected candidate MUST pin that exact Artifact version. Core MUST NOT substitute another candidate or version when that input is unavailable.
-- Candidate production and improvement MUST use existing work records. They MUST NOT add a run object, a strategy record, or a second ledger. One Thread has no simultaneous Turns.
-- Work-produced Artifact mutations MUST remain Item-backed. A Workspace-only import or registration MAY omit Thread and Turn lineage only with explicit provenance; its first introduction into a Thread and every later work-produced mutation MUST create exact Item-backed lineage.
-- Redo and refinement MUST create new traceable work without mutating or deleting prior attempts; refinement MUST explicitly carry the selected prior result as context.
-- Accepted Steering Input MUST have one current owning delivery path and an authoritative outcome. If immediate receipt or durable later delivery cannot be proven, the input MUST NOT be accepted as Steering Input or represented as delivered.
-- Concurrent and replayed commands MUST remain bound to their originally accepted Workspace, Thread, subject, and work lineage; a newer current projection MUST NOT retarget them or create duplicate Turns, Items, decisions, or side effects.
-- After acceptance, failure or restart MUST leave work durably pending, explicitly interrupted or uncertain, or terminal under its owning records; accepted input, decisions, lineage, and prior attempts MUST NOT be silently dropped, duplicated, or reconstructed from runtime memory or a latest-current projection. Automatic recovery is not required when a safe inspect or new-attempt path is explicit.
-- A failed mutation MUST NOT leave partially applied or contradictory durable truth visible as authoritative.
-- Review, handoff, and context compact MUST preserve traceability to prior Thread history and Artifacts.
-- Agent Workflow MUST preserve the `Workspace -> Thread -> Turn -> Item[]` backbone unless a later core revision explicitly replaces it.
-- Core MUST remain the source of truth for workflow mechanisms, workflow mode state, gates, decisions, checkpoints, artifacts, evidence, and terminal workflow decisions.
-- A workflow mode MUST compose Core-owned mechanisms instead of making channel-local or agent-private state the product source of truth.
-- The default workflow setup MUST NOT be treated as the only valid workflow shape.
-- The Core Assistant MUST NOT directly call worker agents for non-trivial work; it should route that work to the Workflow Coordinator.
-- Workflow execution MUST NOT bypass the Knowledge Manager or Core-governed knowledge boundary when worker context needs reusable knowledge.
-- The Knowledge Manager MUST NOT own the whole task workflow or silently update high-impact knowledge without the required review gate.
-- Worker agents MUST NOT read the Knowledge Store directly. Core MUST supply selected Knowledge through prepared context packages or through Core-governed capability and knowledge boundaries.
-- Context packages MUST remain data projections, not Internal Core Roles.
-- A channel MUST NOT advance workflow state by mutating worker runtime internals, storage internals, or agent-private state directly.
-- A worker agent MUST NOT be treated as the canonical owner of workflow state merely because it executed a step.
-- A bounded step MUST return observable status to Core before the next bounded step is run.
-- A worker MUST NOT hold a control edge to another worker; control edges run only between a parent and its child through Core.
-- Human decisions MUST be represented through visible workflow state, approval records, user-input records, review records, or other promoted human-attention projections.
-- Agent-private graphs, traces, retries, and hidden reasoning MUST NOT become core records unless Core needs them for scheduling, retry, visibility, approval, audit, artifact lineage, or recovery.
+Acceptance of a proposal remains with the owner of the changed resource. Knowledge owns a Knowledge change. Agent Supply owns a Skill version. The Task Evaluator remains a reserved role without an evaluation model.
