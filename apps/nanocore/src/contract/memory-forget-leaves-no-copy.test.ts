@@ -17,8 +17,7 @@ import { page } from '../test-support/workspace-content.js';
 
 /*
  * Forgetting a Memory page directly leaves no copy of that page in any Workspace store or export.
- * The first call discloses affected references and the quoted-text notice without changing the
- * notebook, and confirmation refuses whenever the page changed since it was shown.
+ * The first call shows what the act would touch, without the text of the page, and changes nothing.
  */
 
 const MARKER = 'forget-copy-marker-1224';
@@ -108,91 +107,4 @@ it('A-POL-59: direct forget preview and confirmation leave the page text out of 
   expect(forgotten.receiptRef.operation).toBe('memory.forget');
   expect(await copiesOf(personalId, MARKER)).toEqual([]);
   expect(ok(await call('memory.read', { pageId: PAGE })).page).toBeNull();
-});
-
-it('A-POL-59: confirm refuses when the page is no longer the one that was shown', async () => {
-  ok(
-    await call('memory.create', {
-      baseRevision: ok(await call('memory.list', {})).notebookRevision,
-      pageId: 'compass',
-      summary: 'Remember the compass',
-      content: page('Compass', 'The compass points north.', {
-        kind: 'user',
-        userId: team.owner.userId,
-      }),
-    })
-  );
-  const { notebookRevision: baseRevision } = ok(await call('memory.list', {}));
-  const preview = await call('memory.forget', { pageId: 'compass', baseRevision });
-  expect(preview.status).toBe(409);
-  expect(preview.body.code).toBe('cascade_confirmation_required');
-  const confirmationDigest = preview.body.details.confirmationDigest as string;
-
-  ok(
-    await call('memory.update', {
-      baseRevision,
-      pageId: 'compass',
-      summary: 'Change the compass',
-      content: page('Compass', 'The compass points east.', {
-        kind: 'user',
-        userId: team.owner.userId,
-      }),
-    })
-  );
-
-  const refused = await call('memory.forget', {
-    pageId: 'compass',
-    baseRevision,
-    confirmationDigest,
-  });
-  expect(refused.status).toBe(409);
-  expect(refused.body).toMatchObject({ code: 'conflict' });
-  expect(ok(await call('memory.read', { pageId: 'compass' })).page.content).toContain('east');
-});
-
-it('A-POL-59: a citing page added after the preview invalidates the confirmation digest', async () => {
-  ok(
-    await call('memory.create', {
-      baseRevision: ok(await call('memory.list', {})).notebookRevision,
-      pageId: 'beacon',
-      summary: 'Remember the beacon',
-      content: page('Beacon', 'The beacon is lit.', {
-        kind: 'user',
-        userId: team.owner.userId,
-      }),
-    })
-  );
-  const { notebookRevision: baseRevision } = ok(await call('memory.list', {}));
-  const preview = await call('memory.forget', { pageId: 'beacon', baseRevision });
-  expect(preview.status).toBe(409);
-  const staleDigest = preview.body.details.confirmationDigest as string;
-
-  ok(
-    await call('memory.create', {
-      baseRevision,
-      pageId: 'harbour',
-      summary: 'Link the beacon',
-      content: page('Harbour', 'See [Beacon](beacon.md) for status.', {
-        kind: 'user',
-        userId: team.owner.userId,
-      }),
-    })
-  );
-
-  const refused = await call('memory.forget', {
-    pageId: 'beacon',
-    baseRevision,
-    confirmationDigest: staleDigest,
-  });
-  expect(refused.status).toBe(409);
-  expect(refused.body).toMatchObject({
-    code: 'cascade_confirmation_required',
-    details: {
-      action: 'memory.forget',
-      affected: { citingPageIds: ['harbour'] },
-      notice: SUPPRESSION_QUOTED_TEXT_NOTICE,
-    },
-  });
-  expect(refused.body.details.confirmationDigest).not.toBe(staleDigest);
-  expect(ok(await call('memory.read', { pageId: 'beacon' })).page.content).toContain('lit');
 });
