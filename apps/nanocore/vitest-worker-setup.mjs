@@ -3,7 +3,7 @@ import { globSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build, stop } from 'esbuild';
 import { prepareNativeCredentialHelper } from '../../tests/support/native-credential-helper.mjs';
 import { buildControlStoreWorker, buildFileWorker } from './scripts/build-control-store-worker.mjs';
 import { rewriteTestBuildSourceMaps } from './src/test-support/test-build-source-maps.mjs';
@@ -53,33 +53,37 @@ export default async function setup() {
     assetCopies.push(copyVerifiedFile({ sourcePath: source, destinationPath: output }));
   }
   await Promise.all(assetCopies);
-  await Promise.all([
-    build({
-      absWorkingDir: appRoot,
-      entryPoints: sourceEntries,
-      outbase: 'src',
-      outdir: join(root, 'dist'),
-      bundle: false,
-      platform: 'node',
-      target: 'node24',
-      format: 'esm',
-      logLevel: 'warning',
-      // The shipped build stays without these maps. Coverage reads only this temporary test build.
-      sourcemap: true,
-      sourcesContent: true,
-    }),
-    buildControlStoreWorker(join(root, 'dist', 'storage', 'storage-worker-entry.bundle.mjs')),
-    buildFileWorker(join(root, 'dist', 'storage', 'file-worker-entry.bundle.mjs')),
-    build({
-      ...options,
-      entryPoints: ['src/storage-worker-entry.ts'],
-      outfile: join(root, 'dist', 'storage', 'storage-worker-entry.mjs'),
-    }),
-    build({
-      ...options,
-      entryPoints: ['src/storage/file-worker-entry.ts'],
-      outfile: join(root, 'dist', 'storage', 'file-worker-entry.mjs'),
-    }),
-  ]);
+  try {
+    await Promise.all([
+      build({
+        absWorkingDir: appRoot,
+        entryPoints: sourceEntries,
+        outbase: 'src',
+        outdir: join(root, 'dist'),
+        bundle: false,
+        platform: 'node',
+        target: 'node24',
+        format: 'esm',
+        logLevel: 'warning',
+        // The shipped build stays without these maps. Coverage reads only this temporary test build.
+        sourcemap: true,
+        sourcesContent: true,
+      }),
+      buildControlStoreWorker(join(root, 'dist', 'storage', 'storage-worker-entry.bundle.mjs')),
+      buildFileWorker(join(root, 'dist', 'storage', 'file-worker-entry.bundle.mjs')),
+      build({
+        ...options,
+        entryPoints: ['src/storage-worker-entry.ts'],
+        outfile: join(root, 'dist', 'storage', 'storage-worker-entry.mjs'),
+      }),
+      build({
+        ...options,
+        entryPoints: ['src/storage/file-worker-entry.ts'],
+        outfile: join(root, 'dist', 'storage', 'file-worker-entry.mjs'),
+      }),
+    ]);
+  } finally {
+    await stop();
+  }
   rewriteTestBuildSourceMaps(join(root, 'dist'));
 }
