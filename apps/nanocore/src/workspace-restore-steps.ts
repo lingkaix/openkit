@@ -97,7 +97,7 @@ export async function placeRestore(
     readonly verified: { readonly manifestDigest: string; readonly totalBytes: number };
     readonly preservationBackupId: string;
     readonly preservationManifestDigest: string;
-    readonly peopleReadable: boolean;
+    readonly failedChecks: readonly string[];
     readonly fileAdmission: FileStorageAdmission | undefined;
     readonly budget: ReturnType<typeof restoreBudget>;
   }
@@ -143,7 +143,7 @@ export async function placeRestore(
         nextGeneration,
         restoredBy: { userId: restoredFor, requestId },
         ownerUserId: replaced.ownerUserId,
-        peopleReadable: input.peopleReadable,
+        failedChecks: input.failedChecks,
         expectedPurposes: RESTORABLE_PURPOSES,
         ...(reservation ? { maxAllowedBytes: verified.totalBytes + changesReserve } : {}),
       },

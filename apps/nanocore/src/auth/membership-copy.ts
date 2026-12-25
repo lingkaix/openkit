@@ -15,8 +15,9 @@ import {
  */
 function keepCurrentPeople({ copy, replaced, ownerUserId, now }: WorkspaceRestore): void {
   const { workspaceId, tx } = copy;
+  const live = replaced?.isReadable(people.name) ? replaced.tx : null;
   const invitations =
-    replaced?.all<WorkspaceInvitationRowData>(
+    live?.all<WorkspaceInvitationRowData>(
       'SELECT * FROM workspace_invitations WHERE workspace_id = ?',
       workspaceId
     ) ?? [];
@@ -31,7 +32,7 @@ function keepCurrentPeople({ copy, replaced, ownerUserId, now }: WorkspaceRestor
   );
   for (const row of invitations) upsert(tx, 'workspace_invitations', ['invitation_id'], row);
 
-  const members = replaced?.all<WorkspaceMemberRowData>(
+  const members = live?.all<WorkspaceMemberRowData>(
     'SELECT * FROM workspace_members WHERE workspace_id = ?',
     workspaceId
   );
@@ -84,6 +85,8 @@ const people: WorkspaceRecords = {
   tables: ['workspace_members', 'workspace_invitations'],
   paths: [],
   restore: keepCurrentPeople,
+  restoreWarning: (isReadable) =>
+    isReadable(people.name) ? null : 'Its members cannot be read, so only its owner keeps access.',
   verify: (copy) => {
     // Which member owns the Workspace is decided outside a copy.
     for (const row of copy.rows<WorkspaceMemberRowData>('workspace_members'))

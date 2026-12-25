@@ -1148,7 +1148,7 @@ export function fileWorkerStageWorkspaceRestoreTree(
     readonly previousGeneration: number;
     readonly nextGeneration: number;
     readonly ownerUserId: string;
-    readonly peopleReadable: boolean;
+    readonly failedChecks: readonly string[];
     readonly restoredBy: { readonly userId: string; readonly requestId: string };
     readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
     readonly maxAllowedBytes?: number | undefined;

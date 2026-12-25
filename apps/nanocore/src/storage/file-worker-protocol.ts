@@ -427,7 +427,8 @@ export type FileWorkerRequest =
       readonly previousGeneration: number;
       readonly nextGeneration: number;
       readonly ownerUserId: string;
-      readonly peopleReadable: boolean;
+      /** Checks that the replaced live Workspace failed; empty when healthy. */
+      readonly failedChecks: readonly string[];
       readonly restoredBy: { readonly userId: string; readonly requestId: string };
       readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
       readonly maxAllowedBytes?: number | undefined;
@@ -632,8 +633,6 @@ export interface FileWorkerWorkspaceDamage {
   readonly damageDigest: string;
   /** What cannot be read, in words for a person. */
   readonly failedChecks: readonly string[];
-  /** Whether Core can still read who belongs to the Workspace. */
-  readonly peopleReadable: boolean;
   /** The room that a copy of the state needs. */
   readonly keptBytes: number;
 }

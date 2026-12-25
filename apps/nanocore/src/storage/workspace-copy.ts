@@ -121,11 +121,20 @@ export function readPayload<T>(
   );
 }
 
+/** The live Workspace that a restore replaces, read-only while frozen. */
+export interface ReplacedWorkspace {
+  readonly tx: StorageReadTx;
+  /** Directory with the layout of the live Workspace. It never appears in a message. */
+  readonly root: string;
+  /** Whether the named record family was readable in the replaced Workspace. */
+  isReadable(familyName: string): boolean;
+}
+
 /** A restore that no reader can see yet. Its files and its database are private. */
 export interface WorkspaceRestore {
   readonly copy: WorkspaceCopy<StorageWriteTx>;
-  /** The database of the Workspace that the restore replaces, unless nobody can read it. */
-  readonly replaced: StorageReadTx | null;
+  /** The live Workspace that the restore replaces, null only when its database cannot be read. */
+  readonly replaced: ReplacedWorkspace | null;
   /** Who owns the Workspace now. */
   readonly ownerUserId: string;
   readonly now: string;
@@ -189,6 +198,13 @@ export interface WorkspaceRecords {
    * after the backup. It runs in a write of its own, before `verify` reads the restore.
    */
   readonly restore?: ((restore: WorkspaceRestore) => void) | undefined;
+  /**
+   * Sentence shown in the `workspace_damaged` refusal before a person accepts restoring over a
+   * damaged Workspace, decided from which record families of the live Workspace can still be read.
+   */
+  readonly restoreWarning?:
+    | ((isReadable: (familyName: string) => boolean) => string | null)
+    | undefined;
   /** Says for every table and path of this owner what an export does with it. */
   readonly exports: WorkspaceRecordsExport;
 }
@@ -275,6 +291,23 @@ export async function verifyWorkspaceCopy(
   const [first] = await findUnreadableRecords(all, copy);
   if (first) throw first;
   return copy.lostWorkerFiles;
+}
+
+/** Collects the family-owned restore warnings for a damaged live Workspace. */
+export function collectRestoreWarnings(
+  all: readonly WorkspaceRecords[],
+  failedChecks: readonly string[],
+  databaseCheck: string
+): string[] {
+  const failed = new Set(failedChecks);
+  const databaseReadable = !failed.has(databaseCheck);
+  const isReadable = (familyName: string) => databaseReadable && !failed.has(familyName);
+  const warnings: string[] = [];
+  for (const family of all) {
+    const warning = family.restoreWarning?.(isReadable);
+    if (warning) warnings.push(warning);
+  }
+  return warnings;
 }
 
 /** Lets every owner change its records in a private restore, each in a write of its own. */

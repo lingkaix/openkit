@@ -8,7 +8,6 @@ import {
   verifyPrivateFileCopy,
 } from '@openkit/storage';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
-import type { StorageReadTx } from './core-write-operation-table.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
   FileWorkerRetireRestoreSlotInput,
@@ -43,12 +42,13 @@ import {
   syncTreeBottomUpSync,
 } from './stored-trees.js';
 import {
+  DATABASE_CHECK,
   isLiveLightAppBackupDbPath,
   type ServerWorkspaceBackupPurpose,
   verifyServerWorkspaceBackupSealSync,
 } from './workspace-backup-bundle.js';
 import { requireReadableCopy, verifyReadableBackup } from './workspace-backup-files.js';
-import { restoreWorkspaceRecords } from './workspace-copy.js';
+import { type ReplacedWorkspace, restoreWorkspaceRecords } from './workspace-copy.js';
 import { verifyKeptWorkspace } from './workspace-damage.js';
 
 /**
@@ -63,8 +63,8 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
   readonly previousGeneration: number;
   readonly nextGeneration: number;
   readonly ownerUserId: string;
-  /** Whether Core can read who belongs to the Workspace that the restore replaces. */
-  readonly peopleReadable: boolean;
+  /** Checks that the replaced live Workspace failed; empty when healthy. */
+  readonly failedChecks: readonly string[];
   readonly restoredBy: { readonly userId: string; readonly requestId: string };
   readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
   readonly maxAllowedBytes?: number | undefined;
@@ -155,7 +155,8 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
   ensureWorkspaceLayoutRoot(stageDir);
 
   const interruptedTurnIds: string[] = [];
-  const restore = (replaced: StorageReadTx | null) =>
+  const failed = new Set(input.failedChecks);
+  const restore = (replaced: ReplacedWorkspace | null) =>
     finishRestoredWorkspaceGeneration(databasePath, (write) =>
       restoreWorkspaceRecords(WORKSPACE_RECORDS, write, {
         workspaceId: input.workspaceId,
@@ -168,11 +169,16 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
         interruptedTurnIds,
       })
     );
-  if (input.peopleReadable) {
+  if (!failed.has(DATABASE_CHECK)) {
     const liveDir = workspaceLiveDir(input.dataRoot, input.workspaceId);
     withReadOnlyTxInWorker(
       workspaceGenerationPath(liveDir, input.workspaceId, input.previousGeneration),
-      restore
+      (tx) =>
+        restore({
+          tx,
+          root: liveDir,
+          isReadable: (familyName) => !failed.has(familyName),
+        })
     );
   } else restore(null);
 
