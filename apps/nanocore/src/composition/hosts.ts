@@ -523,8 +523,6 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
         await listener(observed);
       }
     },
-    createNotEnqueuedError: (operation, objectId, message) =>
-      new NanoHostEffectNotEnqueuedError(operation, objectId, message),
   });
 
   return {

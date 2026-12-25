@@ -987,31 +987,25 @@ function recoveryRequired(
   return new WorkerEnvironmentOperationError('recovery_required', message, options);
 }
 
-const NON_LASTING_EXCHANGE_409_CODES = new Set([
-  'recovery_required',
-  'nanohost_object_session_mismatch',
-  'nanohost_object_reply_not_retained',
+const LASTING_ADMISSION_REFUSAL_CODES = new Set([
+  'invalid_request',
+  'nanohost_build_input_invalid',
+  'nanohost_object_payload_too_large',
+  'nanohost_object_spec_conflict',
 ]);
 
-/** True only when admission failed for a permanent contract/input reason that retrying cannot cure. */
+/** True only when admission failed for a named permanent input or contract refusal that retrying cannot cure. */
 function isLastingAdmissionRefusal(error: unknown): boolean {
   if (error instanceof NanoHostEffectNotEnqueuedError) return false;
   if (error instanceof WorkerReleaseIncompatibleError) return true;
   if (error instanceof ZodError) return true;
-  if (error instanceof WorkerEnvironmentOperationError) {
-    return !['recovery_required', 'unavailable'].includes(error.code);
-  }
-  if (error instanceof NanoHostObjectExchangeError) {
-    if (error.status === 409 && NON_LASTING_EXCHANGE_409_CODES.has(error.code)) return false;
-    return (
-      error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429
-    );
-  }
-  if (error instanceof OperationError || error instanceof StorageOperationRefusalError) {
-    if (error.code === 'recovery_required') return false;
-    return (
-      error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429
-    );
+  if (
+    error instanceof WorkerEnvironmentOperationError ||
+    error instanceof NanoHostObjectExchangeError ||
+    error instanceof OperationError ||
+    error instanceof StorageOperationRefusalError
+  ) {
+    return LASTING_ADMISSION_REFUSAL_CODES.has(error.code);
   }
   return false;
 }

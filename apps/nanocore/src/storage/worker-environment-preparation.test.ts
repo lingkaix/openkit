@@ -25,6 +25,7 @@ import type { PreparedWorkerEnvironmentImage } from '../runtime/worker-environme
 import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
 import { createWorkerEnvironmentActivation } from '../worker-environments/worker-environment-activation.js';
 import {
+  type CreateWorkerEnvironmentPreparationInput,
   createWorkerEnvironmentPreparation,
   materializeRuntimeImage,
   readWorkerEnvironmentTargetManifest,
@@ -1150,6 +1151,142 @@ describe('The preparation of a Worker environment', () => {
     expect(observed?.turn.status).toBe('failed');
     expect(observed?.turn.error?.message).toContain('300000');
     expect(observed?.turn.error?.message).toContain('262144');
+    shutdown.abort();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+
+  it('keeps a preparation pending when Host store stays busy until deadline (nanohost_object_write_cancelled) and resolves on next resume', async () => {
+    const env = await setupAdminFixture();
+    const { fixture, actor, caller, adminThreadId } = env;
+    const expectedRevision = `sha256:${'4'.repeat(64)}`;
+    const readFileMock = vi.fn(async () => ({
+      file: {
+        id: 'agents/codex.agent.jsonc',
+        kind: 'agent' as const,
+        path: 'config/agents/codex.agent.jsonc',
+        exists: true,
+        revision: expectedRevision,
+        updatedAt: null,
+      },
+      content: sampleAgentManifestJson(),
+    }));
+
+    let storeBusy = true;
+    let admittedRecord: Awaited<
+      ReturnType<CreateWorkerEnvironmentPreparationInput['imageObjects']['read']>
+    > = null;
+    const imageObjects: CreateWorkerEnvironmentPreparationInput['imageObjects'] = {
+      waitForReady: vi.fn(async () => {}),
+      describe: vi.fn((_op: 'image.acquire' | 'image.build') => ({
+        spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:latest' },
+      })),
+      read: vi.fn(async () => admittedRecord),
+      admit: vi.fn(async (binding) => {
+        if (storeBusy) {
+          throw new NanoHostObjectExchangeError(
+            409,
+            'nanohost_object_write_cancelled',
+            'NanoHost desired-object write timed out before commit because storage remained busy.'
+          );
+        }
+        admittedRecord = {
+          objectId: binding.objectId,
+          targetId: 'nh_target_1',
+          kind: 'image',
+          spec: binding.spec,
+          settlementMeta: binding.settlementMeta,
+          settledAt: '2026-12-25T18:25:00.000Z',
+          lastStatus: {
+            id: binding.objectId,
+            kind: 'image',
+            phase: 'succeeded',
+            attempt: 1,
+            result: { digest: IMAGE_DIGEST },
+          },
+        };
+      }),
+      result: vi.fn(async () => ({ digest: IMAGE_DIGEST })),
+    };
+
+    const shutdown = new AbortController();
+    const preparation = createWorkerEnvironmentPreparation({
+      dataRoot: fixture.dataRoot,
+      imageObjects,
+      shutdown: shutdown.signal,
+      requireCurrentAdministrator: async () => {},
+      resumeActor: async (_ws, _uid, originalAuth) =>
+        originalAuth.kind === 'session' && originalAuth.id === env.sessionId
+          ? { actor, caller }
+          : null,
+      resolvePersonalWorkspaceId: async () => fixture.workspaceId,
+      deriveAffectedStorage: async () => [],
+      configFilesForUser: () => ({ readFile: readFileMock }),
+      runtimeEffects: {
+        prepareImage: vi.fn(),
+        inspectImage: vi.fn(
+          async (): Promise<PreparedWorkerEnvironmentImage> => ({
+            imageDigest: IMAGE_DIGEST,
+            layout: SAMPLE_LAYOUT,
+            layoutDigest: `sha256:${'c'.repeat(64)}`,
+            environmentDefaults: {
+              defaultsDigest: DEFAULTS_DIGEST,
+              values: { NODE_ENV: 'test' },
+            },
+          })
+        ),
+        recoverImageEffect: vi.fn(),
+        inspectStorage: vi.fn(),
+        purgeStorage: vi.fn(),
+      },
+    });
+
+    const accepted = await preparation.accept(
+      { actor, caller },
+      {
+        mode: 'prepare',
+        administrationThreadId: adminThreadId,
+        configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision },
+        declaration: {
+          kind: 'reference',
+          pullPolicy: 'if-not-present',
+          ref: 'openkit/codex:latest',
+        },
+        replaceNow: null,
+        requestId: randomUUID(),
+        target: { kind: 'agent', agentId: 'agent_codex_host' },
+      }
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const whileBusy = await preparation.observe(
+      { actor, caller },
+      {
+        workspaceId: accepted.workspaceId,
+        threadId: adminThreadId,
+        turnId: accepted.turnId,
+      }
+    );
+    expect(whileBusy?.preparation).toEqual({ state: 'pending' });
+    expect(whileBusy?.turn.status).toBe('running');
+
+    // Once storage is no longer busy, the next resume completes and resolves the preparation.
+    storeBusy = false;
+    await preparation.resumePendingInWorkspaces([fixture.workspaceId]);
+
+    let resolved: Awaited<ReturnType<typeof preparation.observe>>;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      resolved = await preparation.observe(
+        { actor, caller },
+        {
+          workspaceId: accepted.workspaceId,
+          threadId: adminThreadId,
+          turnId: accepted.turnId,
+        }
+      );
+      if (resolved && resolved.preparation.state !== 'pending') break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(resolved?.preparation.state).toBe('resolved');
     shutdown.abort();
     await new Promise((resolve) => setTimeout(resolve, 50));
   });

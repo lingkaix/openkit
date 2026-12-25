@@ -58,7 +58,6 @@ import {
   freezePlainEntryValue,
   type HostTenureBinding,
 } from '../storage/nanohost-transport-utils.js';
-import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
 
 /** Minimal Core data-root handle required by off-Main desired-object operations. */
 type CoreDataRoot = { readonly dataRoot: string };
@@ -67,6 +66,7 @@ import {
   WorkerImageSettlementDeferred,
   WorkerImageSettlementIdentitySchema,
 } from './execution-step-journal.js';
+import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
 import { readNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
 
 export {
@@ -604,8 +604,6 @@ export interface CreateNanoHostObjectExchangeInput {
     readonly acceptedBase: { readonly tree: string; readonly manifest: string };
     readonly unstable: boolean;
   }>;
-  /** Throws the exact pre-admission not-enqueued error expected by existing callers. */
-  readonly createNotEnqueuedError: (operation: string, objectId: string, message: string) => Error;
   /** Optional clock override for deterministic tests. */
   readonly now?: () => string;
 }
@@ -1000,7 +998,7 @@ export function createNanoHostObjectExchange(
     objectId: string
   ): void {
     if (entry.signal?.aborted || remainingTimeMs(entry.deadline) <= 0) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         operation,
         objectId,
         'NanoHost operation allowance ended before commit.'
@@ -2511,7 +2509,7 @@ export function createNanoHostObjectExchange(
     const readiness = entry.readiness;
     const targetId = entry.targetId;
     if (!targetId || (!readiness && request.imageExecution)) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         request.operation,
         request.objectId,
         'NanoHost is not ready for image object admission.'
@@ -2565,7 +2563,7 @@ export function createNanoHostObjectExchange(
       request.imageExecution
     ) {
       if (!deps.admitCoreImageJournal || !readiness) {
-        throw deps.createNotEnqueuedError(
+        throw new NanoHostEffectNotEnqueuedError(
           request.operation,
           request.objectId,
           'Core image execution journal admission is unavailable.'
@@ -2847,7 +2845,7 @@ export function createNanoHostObjectExchange(
     const readiness = entry.readiness;
     const targetId = entry.targetId;
     if (!targetId || (readiness && readiness.physicalEpoch !== spec.originPhysicalEpoch)) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         'sandbox.create',
         spec.createRequestId,
         'NanoHost is not ready on the selected physical Epoch for Sandbox admission.'
@@ -2952,7 +2950,7 @@ export function createNanoHostObjectExchange(
     const opLabel = frozen.operationLabel;
     const opId = frozen.deleteRequestId ?? frozen.incarnationId;
     if (!targetId) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         opLabel,
         opId,
         'NanoHost is not ready for Sandbox withdrawal.'
@@ -2985,7 +2983,7 @@ export function createNanoHostObjectExchange(
     assertFrozenEntryActive(entry, opLabel, opId);
     if (!durable) {
       if (!frozen.spec) {
-        throw deps.createNotEnqueuedError(
+        throw new NanoHostEffectNotEnqueuedError(
           opLabel,
           opId,
           `NanoHost Sandbox object ${frozen.incarnationId} is absent from durable desired state.`
@@ -3013,7 +3011,7 @@ export function createNanoHostObjectExchange(
       return { targetId, objectId: frozen.incarnationId, revision };
     }
     if (durable.kind !== 'sandbox') {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         opLabel,
         opId,
         `NanoHost object ${frozen.incarnationId} is not a Sandbox object.`
@@ -3195,7 +3193,7 @@ export function createNanoHostObjectExchange(
     request = freezeEntry(request);
     const readiness = deps.readCurrentReadiness();
     if (!readiness) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         'bridge.open',
         request.incarnationId,
         'NanoHost is not ready for Sandbox bridge observation.'
@@ -3243,14 +3241,14 @@ export function createNanoHostObjectExchange(
       typeof input.originPhysicalEpoch !== 'string' ||
       input.originPhysicalEpoch.length === 0
     ) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         opLabel,
         opId,
         `NanoHost idle ${opLabel} requires an active target and original physical Epoch.`
       );
     }
     if (action === 'sandbox-stop' && input.idleDeleteReceiptRequired !== true) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         opLabel,
         opId,
         `NanoHost idle ${opLabel} ${input.incarnationId} requires idleDeleteReceiptRequired.`
@@ -3261,7 +3259,7 @@ export function createNanoHostObjectExchange(
     const durable = await readDesiredObject(targetId, input.incarnationId, entry.signal);
     assertFrozenEntryActive(entry, opLabel, opId);
     if (!durable || durable.kind !== 'sandbox' || durable.want === 'run') {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         opLabel,
         opId,
         `NanoHost Sandbox object ${input.incarnationId} is not durably withdrawn for idle ${opLabel}.`
@@ -3296,7 +3294,7 @@ export function createNanoHostObjectExchange(
           originPhysicalEpoch: input.originPhysicalEpoch,
         });
       if (!hasIdleBridgeRegistrations && !hasCoveredForgetProof) {
-        throw deps.createNotEnqueuedError(
+        throw new NanoHostEffectNotEnqueuedError(
           opLabel,
           opId,
           `NanoHost Sandbox object ${input.incarnationId} is not durably registered for idle ${opLabel}.`
@@ -3308,7 +3306,7 @@ export function createNanoHostObjectExchange(
       durable.settlementMeta?.stopMode !== 'idle' ||
       durable.settlementMeta.idleDeleteReceiptRequired !== true
     ) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         opLabel,
         opId,
         `NanoHost Sandbox object ${input.incarnationId} is not durably registered for idle ${opLabel}.`
@@ -3550,7 +3548,7 @@ export function createNanoHostObjectExchange(
     const readiness = entry.readiness;
     const targetId = entry.targetId;
     if (!targetId || (!readiness && (frozen.volumeTarget || frozen.retirementInspection))) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         frozen.operation,
         frozen.objectId,
         'NanoHost object exchange has no ready physical Epoch.'
@@ -3559,7 +3557,7 @@ export function createNanoHostObjectExchange(
     const spec = HostStorageObjectSpecSchema.parse(frozen.spec);
     const expectedOp = frozen.operation === 'storage.inspect' ? 'inspect' : 'purge';
     if (spec.operation !== expectedOp) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         frozen.operation,
         frozen.objectId,
         `Storage spec operation ${spec.operation} does not match ${frozen.operation}.`
@@ -3573,7 +3571,7 @@ export function createNanoHostObjectExchange(
         frozen.retirementInspection.attachmentGeneration !== spec.attachmentGeneration ||
         frozen.retirementInspection.target.targetId !== targetId)
     ) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         frozen.operation,
         frozen.objectId,
         'NanoHost retirement inspection request disagrees with its admitted intent.'
@@ -3614,7 +3612,7 @@ export function createNanoHostObjectExchange(
         record.spec.attachmentGeneration !== frozen.retirementInspection.attachmentGeneration ||
         record.originEpochId !== frozen.retirementInspection.target.physicalEpoch
       ) {
-        throw deps.createNotEnqueuedError(
+        throw new NanoHostEffectNotEnqueuedError(
           frozen.operation,
           frozen.objectId,
           'NanoHost retirement inspection is not durably admitted in Core.'
@@ -3862,7 +3860,7 @@ export function createNanoHostObjectExchange(
     });
     const targetId = entry.targetId;
     if (!targetId) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         frozen.operation,
         frozen.objectId,
         'NanoHost object exchange has no ready physical Epoch.'
@@ -3876,7 +3874,7 @@ export function createNanoHostObjectExchange(
           ? 'export'
           : 'collect';
     if (spec.operation !== expectedOp) {
-      throw deps.createNotEnqueuedError(
+      throw new NanoHostEffectNotEnqueuedError(
         frozen.operation,
         frozen.objectId,
         `Transfer spec operation ${spec.operation} does not match ${frozen.operation}.`

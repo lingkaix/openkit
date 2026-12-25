@@ -1521,8 +1521,6 @@ describe('The deletion of a Worker storage', () => {
       onHealthySync: () => {},
       readSettledPreparedImage: async () => null,
       settlePreparedImage: async () => {},
-      createNotEnqueuedError: (operation, objectId, message) =>
-        new NanoHostEffectNotEnqueuedError(operation, objectId, message),
     });
     const fakeConn = {};
     await firstExchange.admitStorageObject({
@@ -1596,6 +1594,9 @@ describe('The deletion of a Worker storage', () => {
 
     // Brand-new NanoHostObjectExchange after restart (zero in-memory proof cache) resolves original proof durably (B1)!
     const replacementExchange = createNanoHostObjectExchange({
+      requireExchangeReadiness: () => {
+        throw new Error('no live readiness expected for offline purge proof read');
+      },
       readCurrentReadiness: () => null,
       readFallbackTargetId: () => targetId,
       readNativeStorage: () => undefined,
@@ -1713,8 +1714,6 @@ describe('The deletion of a Worker storage', () => {
       onHealthySync: () => {},
       readSettledPreparedImage: async () => null,
       settlePreparedImage: async () => {},
-      createNotEnqueuedError: (operation, objectId, message) =>
-        new NanoHostEffectNotEnqueuedError(operation, objectId, message),
     });
     const fakeConn = {};
     let exchangeSeq = 0;
@@ -1983,8 +1982,6 @@ describe('The deletion of a Worker storage', () => {
       onHealthySync: () => {},
       readSettledPreparedImage: async () => null,
       settlePreparedImage: async () => {},
-      createNotEnqueuedError: (operation, objectId, message) =>
-        new NanoHostEffectNotEnqueuedError(operation, objectId, message),
     });
     const proofAfterRestart = await exchangeAfterRestart.readStoragePurgeProof(
       objSameStore,

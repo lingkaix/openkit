@@ -25,28 +25,28 @@ const DIGEST = `sha256:${'a'.repeat(64)}`;
 const HEX_OBJ_ID = '1'.repeat(64);
 const PHYSICAL_EPOCH = 'hepoch_01960000-0000-7000-8000-000000000001';
 
-function makeExchange() {
+function makeExchange(leaseEpoch = PHYSICAL_EPOCH) {
   const readiness = {
     targetId: 'nh_target_1',
     identityId: 'nh_target_1',
     deploymentId: 'dep_01960000-0000-7000-8000-000000000001',
     connectionGeneration: 1,
     connectionId: 'conn_1',
-    physicalEpoch: PHYSICAL_EPOCH,
+    physicalEpoch: leaseEpoch,
     receiptStoreId: 'store_1',
   };
+  const leaseLoss = new AbortController();
   return createNanoHostObjectExchange({
     now: () => '2026-12-25T16:00:00.000Z',
     requireExchangeReadiness: () => readiness,
     readCurrentReadiness: () => readiness,
+    readHostLease: () => ({ physicalEpoch: leaseEpoch, loss: leaseLoss.signal }),
     readFallbackTargetId: () => readiness.targetId,
     readNativeStorage: () => undefined,
     readCoreDb: () => ({ dataRoot: '/tmp/unused-unknown-commit-test' }),
     onHealthySync: () => {},
     readSettledPreparedImage: async () => null,
     settlePreparedImage: async () => {},
-    createNotEnqueuedError: (operation, objectId, message) =>
-      new NanoHostEffectNotEnqueuedError(operation, objectId, message),
   });
 }
 
@@ -170,5 +170,69 @@ describe('NanoHost desired-object admission commit-certainty (S-2, A-FLT-26)', (
         signal: abort.signal,
       })
     ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
+  });
+
+  it('N2 control: waitForImageObject returns a settled result even when a successor Epoch is already Ready (A-FLT-57)', async () => {
+    const successorEpoch = 'hepoch_01960000-0000-7000-8000-000000000002';
+    const exchange = makeExchange(successorEpoch);
+    const baseRecord = {
+      targetId: 'nh_target_1',
+      objectId: HEX_OBJ_ID,
+      kind: 'image' as const,
+      want: 'run' as const,
+      spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:latest' },
+      originEpochId: PHYSICAL_EPOCH,
+      desiredRevision: 3,
+      contactLevel: 'reported' as const,
+      settlementMeta: null,
+    };
+    const settledRecord = {
+      ...baseRecord,
+      settledAt: '2026-12-25T16:00:00.000Z',
+      lastStatus: {
+        phase: 'succeeded' as const,
+        result: { digest: DIGEST },
+      },
+    };
+    const unsettledRecord = {
+      ...baseRecord,
+      settledAt: null,
+      lastStatus: {
+        phase: 'attempting' as const,
+        step: 'acquire',
+      },
+    };
+
+    // Case A: Host already settled the image on Epoch 1 before resume starts while Epoch 2 is Ready.
+    readObjectMock.mockResolvedValueOnce(settledRecord);
+    const directResult = await exchange.waitForImageObject({
+      targetId: 'nh_target_1',
+      objectId: HEX_OBJ_ID,
+      requireDurableSettlement: true,
+      observeHostLoss: true,
+    });
+    expect(directResult).toEqual({ digest: DIGEST });
+
+    // Case B: Initial read sees Epoch 1 unsettled while Epoch 2 is Ready (originLost=true),
+    // and the post-originLost durable re-check observes the racing settlement and returns it.
+    readObjectMock.mockResolvedValueOnce(unsettledRecord).mockResolvedValueOnce(settledRecord);
+    const racedResult = await exchange.waitForImageObject({
+      targetId: 'nh_target_1',
+      objectId: HEX_OBJ_ID,
+      requireDurableSettlement: true,
+      observeHostLoss: true,
+    });
+    expect(racedResult).toEqual({ digest: DIGEST });
+
+    // Case C: Both reads see Epoch 1 unsettled while Epoch 2 is Ready -> 409 recovery_required.
+    readObjectMock.mockResolvedValueOnce(unsettledRecord).mockResolvedValueOnce(unsettledRecord);
+    await expect(
+      exchange.waitForImageObject({
+        targetId: 'nh_target_1',
+        objectId: HEX_OBJ_ID,
+        requireDurableSettlement: true,
+        observeHostLoss: true,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
   });
 });

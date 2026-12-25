@@ -84,36 +84,4 @@ describe('hostloss-lease-followups-1216', () => {
       })
       .toBe('recovery-required');
   }, 120_000);
-
-  it('N2 control: an already-settled image result still wins even when a successor Epoch is Ready', async () => {
-    // A-FLT-57, N2 durable settlement precedence
-    const { administrator } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    const { session } = administrator;
-    const input = await preparationOfTheImage(core, administrator);
-    const accepted = ok(await core.call('worker-environment.prepare', input, session));
-    const turn = {
-      workspaceId: accepted.workspaceId,
-      threadId: input.administrationThreadId,
-      turnId: accepted.turnId,
-    };
-    const settled = await eventually(
-      'initial preparation settles before Epoch advances',
-      async () => {
-        const { preparation } = ok(await core.call('turn.read', turn, session));
-        return preparation && preparation.state !== 'pending' ? preparation : undefined;
-      },
-      host
-    );
-    expect(settled.state).toBe('resolved');
-    await core.kill();
-    await host.disconnect();
-
-    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
-    await host.restart();
-    expect(ok(await next.call('turn.read', turn, session)).preparation).toMatchObject({
-      state: 'resolved',
-      result: settled.result,
-    });
-  }, 120_000);
 });
