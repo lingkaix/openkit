@@ -191,9 +191,10 @@ it('Server Knowledge: what an administrator tells waits for a decision, and is t
   expect(await found('ferry')).toEqual(['ferry']);
 });
 
-it('Server Knowledge: a rejected change stays out, and a change of an older notebook is refused', async () => {
+it('Server Knowledge: a rejected change stays out, a disjoint older Proposal succeeds, and a same-page older Proposal is refused', async () => {
   const rejected = await add('tram.md', 'Tram', 'The tram is yellow.');
-  const older = await add('bus.md', 'Bus', 'The bus is green.');
+  const disjoint = await add('bus.md', 'Bus', 'The bus is green.');
+  const competing = await add('boat.md', 'Boat', 'The boat is green.');
   expect(
     ok(await decide(await decisionOn(rejected.proposalId, 'rejected'))).notebookRevision
   ).toBeNull();
@@ -202,11 +203,12 @@ it('Server Knowledge: a rejected change stays out, and a change of an older note
   });
   const { proposalId } = await add('boat.md', 'Boat', 'The boat is red.');
   ok(await decide(await decisionOn(proposalId, 'accepted')));
-  expect(await decide(await decisionOn(older.proposalId, 'accepted'))).toMatchObject({
+  expect(await decide(await decisionOn(competing.proposalId, 'accepted'))).toMatchObject({
     status: 409,
   });
+  ok(await decide(await decisionOn(disjoint.proposalId, 'accepted')));
   expect(await found('tram')).toEqual([]);
-  expect(await found('bus')).toEqual([]);
+  expect(await found('bus')).toEqual(['bus']);
   expect(await found('boat')).toEqual(['boat']);
 });
 

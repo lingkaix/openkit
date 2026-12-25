@@ -3182,7 +3182,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
                 signal: context.signal,
               });
             } catch (error) {
-              if (error instanceof NotebookError && error.code === 'invalid_request') {
+              if (headMoved && error instanceof NotebookError && error.code === 'invalid_request') {
                 const detail = error.diagnostics?.length
                   ? ` (${error.diagnostics.join(', ')})`
                   : '';

@@ -139,6 +139,8 @@ describe('Proposal Review, Application, And Reversal: what enters the notebook o
     ])
       expect(refusal(reply), reply.raw).toEqual(REFUSED);
     expect(await notebook.revision()).toBe(before);
+    // Close the pending closed-origin Proposal so it does not remain acceptable under A-KNW-26 in later tests.
+    ok(await notebook.decide(pending, 'rejected'));
   });
 });
 
@@ -238,6 +240,8 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     ok(await read(team.owner));
     const { items } = ok(await notebook.call('attention.list', {}, team.member));
     expect(JSON.stringify(items)).not.toContain('coral');
+    // Close the pending closed-origin Proposal so it does not remain acceptable under A-KNW-26 in later tests.
+    ok(await notebook.decide(ok(await read(team.owner)), 'rejected'));
   });
 
   it('stays closed when only its accepted Proposal named that origin, also through other pages', async () => {
