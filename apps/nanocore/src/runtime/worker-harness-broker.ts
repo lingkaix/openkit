@@ -69,6 +69,7 @@ const HARNESS_POLL_SCHEMA = z
           .object({
             harnessInstanceId: z.string().min(1),
             nextSequence: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+            busy: z.boolean().optional(),
           })
           .strict()
       )
@@ -210,6 +211,15 @@ interface LiveHarnessSession {
   }>;
 }
 
+interface LiveSandboxHarnesses {
+  readonly sandboxBindingRef: string;
+  readonly sandboxIntegrationBindingRef: string;
+  readonly sessions: Map<string, LiveHarnessSession>;
+  pollCursor: number;
+  canonicalReport: string | null;
+  incompatibleError: WorkerReleaseIncompatibleError | null;
+}
+
 interface LiveControlSession {
   readonly snapshotId: string;
   readonly sandboxBindingRef: string;
@@ -243,9 +253,19 @@ export interface WorkerHarnessBroker {
     readonly requiredFeatures?: readonly string[] | undefined;
   }): void;
   unregisterHarness(sandboxBindingRef: string, reason?: Error): void;
-  waitForCompatiblePoll(sandboxBindingRef: string, signal?: AbortSignal): Promise<void>;
+  /** Unregisters one Harness instance in a shared Sandbox without disturbing its siblings. */
+  unregisterHarnessInstance(
+    sandboxBindingRef: string,
+    harnessInstanceId: string,
+    reason?: Error
+  ): void;
+  waitForCompatiblePoll(
+    sandboxBindingRef: string,
+    signal?: AbortSignal,
+    options?: { readonly harnessInstanceId?: string | undefined }
+  ): Promise<void>;
   /** Whether the running adapter has this optional feature, in a version that this release supports. */
-  hasFeature(sandboxBindingRef: string, feature: string): boolean;
+  hasFeature(sandboxBindingRef: string, feature: string, harnessInstanceId?: string): boolean;
   /**
    * Queues one command and answers with its result. It rejects with `HarnessCommandUnsentError` when
    * the Harness never got the command. After any other rejection the effect is unknown.
@@ -262,6 +282,7 @@ export interface WorkerHarnessBroker {
       | ((place: HarnessCommandPlace) => Promise<z.input<(typeof HarnessCommandBodySchemas)[Op]>>),
     signal?: AbortSignal,
     options?: {
+      readonly harnessInstanceId?: string | undefined;
       readonly operationId?: string | undefined;
       /** Takes the command back while it is still queued. It changes nothing after that. */
       readonly whileQueued?: AbortSignal | undefined;
@@ -274,7 +295,11 @@ export interface WorkerHarnessBroker {
     }
   ): Promise<BrokerHarnessResult>;
   /** Whether the Harness may still work on such a command, or has its result and may not forget it. */
-  isWorkingOn(sandboxBindingRef: string, operation: HarnessOperation): boolean;
+  isWorkingOn(
+    sandboxBindingRef: string,
+    operation: HarnessOperation,
+    harnessInstanceId?: string
+  ): boolean;
   registerWorkerSession(
     environmentPackage: AgentEnvironmentPackage,
     sandboxBindingRef: string,
@@ -389,7 +414,7 @@ export function createWorkerHarnessBroker(deps: {
     scope: Pick<WorkerLineage, 'workspaceId' | 'turnId'>
   ) => WorkerObservationKeeper;
 }): WorkerHarnessBroker {
-  const harnessesByBinding = new Map<string, LiveHarnessSession>();
+  const sandboxesByBinding = new Map<string, LiveSandboxHarnesses>();
   const controlBySnapshotId = new Map<string, LiveControlSession>();
   const workerControlGateway = new WorkerControlGateway({
     resolveTokenBinding: async ({ lineage, sandboxBindingRef }) => {
@@ -426,26 +451,50 @@ export function createWorkerHarnessBroker(deps: {
     onRawOutputStop: deps.onRawOutputStop,
   });
 
-  function findHarnessFromHeaders(
+  function findSandboxFromHeaders(
     integrationBinding: string | undefined,
     sandboxBinding: string | undefined
-  ): LiveHarnessSession | null {
+  ): LiveSandboxHarnesses | null {
     if (!integrationBinding || !sandboxBinding) return null;
-    const session = harnessesByBinding.get(sandboxBinding);
-    if (!session) return null;
-    if (!constantTimeHexEqual(session.sandboxIntegrationBindingRef, integrationBinding)) {
+    const sandbox = sandboxesByBinding.get(sandboxBinding);
+    if (!sandbox || sandbox.sessions.size === 0) return null;
+    if (!constantTimeHexEqual(sandbox.sandboxIntegrationBindingRef, integrationBinding)) {
       return null;
     }
-    return session;
+    return sandbox;
   }
 
   /** The Host names only the bridge beside a result. Each Sandbox has its own bridge. */
-  function findHarnessOfBridge(integrationBinding: string | undefined): LiveHarnessSession | null {
+  function findSandboxOfBridge(
+    integrationBinding: string | undefined
+  ): LiveSandboxHarnesses | null {
     if (!integrationBinding) return null;
-    for (const session of harnessesByBinding.values())
-      if (constantTimeHexEqual(session.sandboxIntegrationBindingRef, integrationBinding))
-        return session;
+    for (const sandbox of sandboxesByBinding.values())
+      if (
+        sandbox.sessions.size > 0 &&
+        constantTimeHexEqual(sandbox.sandboxIntegrationBindingRef, integrationBinding)
+      )
+        return sandbox;
     return null;
+  }
+
+  function resolveSession(
+    sandboxBindingRef: string,
+    harnessInstanceId: string | undefined
+  ):
+    | { readonly ok: true; readonly session: LiveHarnessSession }
+    | { readonly ok: false; readonly reason: 'missing' | 'ambiguous' } {
+    const sandbox = sandboxesByBinding.get(sandboxBindingRef);
+    if (!sandbox || sandbox.sessions.size === 0) return { ok: false, reason: 'missing' };
+    if (harnessInstanceId !== undefined) {
+      const session = sandbox.sessions.get(harnessInstanceId);
+      return session ? { ok: true, session } : { ok: false, reason: 'missing' };
+    }
+    if (sandbox.sessions.size === 1) {
+      const sole = sandbox.sessions.values().next().value;
+      return sole ? { ok: true, session: sole } : { ok: false, reason: 'missing' };
+    }
+    return { ok: false, reason: 'ambiguous' };
   }
 
   function findControlSessionByToken(token: string): LiveControlSession | null {
@@ -650,11 +699,36 @@ export function createWorkerHarnessBroker(deps: {
     gateway: workerControlGateway,
 
     registerHarness(input) {
-      const existing = harnessesByBinding.get(input.sandboxBindingRef);
+      let sandbox = sandboxesByBinding.get(input.sandboxBindingRef);
+      if (
+        sandbox &&
+        !constantTimeHexEqual(
+          sandbox.sandboxIntegrationBindingRef,
+          input.sandboxIntegrationBindingRef
+        )
+      ) {
+        if (sandbox.sessions.size > 0) {
+          throw new Error('Sandbox integration binding mismatch for registered Sandbox.');
+        }
+        sandboxesByBinding.delete(input.sandboxBindingRef);
+        sandbox = undefined;
+      }
+      if (!sandbox) {
+        sandbox = {
+          sandboxBindingRef: input.sandboxBindingRef,
+          sandboxIntegrationBindingRef: input.sandboxIntegrationBindingRef,
+          sessions: new Map(),
+          pollCursor: 0,
+          canonicalReport: null,
+          incompatibleError: null,
+        };
+        sandboxesByBinding.set(input.sandboxBindingRef, sandbox);
+      }
+      const existing = sandbox.sessions.get(input.harnessInstanceId);
       if (existing) {
         rejectHarness(existing, new Error('Harness session replaced.'));
       }
-      harnessesByBinding.set(input.sandboxBindingRef, {
+      sandbox.sessions.set(input.harnessInstanceId, {
         harnessInstanceId: input.harnessInstanceId,
         sandboxBindingRef: input.sandboxBindingRef,
         sandboxIntegrationBindingRef: input.sandboxIntegrationBindingRef,
@@ -663,7 +737,7 @@ export function createWorkerHarnessBroker(deps: {
         nextSequence: 0,
         canonicalReport: null,
         features: [],
-        incompatibleError: null,
+        incompatibleError: sandbox.incompatibleError,
         queue: [],
         inflight: null,
         resultRefused: false,
@@ -674,17 +748,40 @@ export function createWorkerHarnessBroker(deps: {
     },
 
     unregisterHarness(sandboxBindingRef, reason) {
-      const existing = harnessesByBinding.get(sandboxBindingRef);
+      const sandbox = sandboxesByBinding.get(sandboxBindingRef);
+      if (!sandbox) return;
+      sandboxesByBinding.delete(sandboxBindingRef);
+      const error = reason ?? new Error('Harness session closed.');
+      for (const session of sandbox.sessions.values()) {
+        rejectHarness(session, error);
+      }
+      sandbox.sessions.clear();
+    },
+
+    unregisterHarnessInstance(sandboxBindingRef, harnessInstanceId, reason) {
+      const sandbox = sandboxesByBinding.get(sandboxBindingRef);
+      if (!sandbox) return;
+      const existing = sandbox.sessions.get(harnessInstanceId);
       if (!existing) return;
-      harnessesByBinding.delete(sandboxBindingRef);
+      sandbox.sessions.delete(harnessInstanceId);
+      if (sandbox.sessions.size === 0) {
+        sandboxesByBinding.delete(sandboxBindingRef);
+      }
       rejectHarness(existing, reason ?? new Error('Harness session closed.'));
     },
 
-    waitForCompatiblePoll(sandboxBindingRef, signal) {
-      const session = harnessesByBinding.get(sandboxBindingRef);
-      if (!session) {
-        return Promise.reject(new Error('Harness session is not registered.'));
+    waitForCompatiblePoll(sandboxBindingRef, signal, options) {
+      const resolved = resolveSession(sandboxBindingRef, options?.harnessInstanceId);
+      if (!resolved.ok) {
+        return Promise.reject(
+          new Error(
+            resolved.reason === 'ambiguous'
+              ? 'Multiple Harnesses are registered for this Sandbox; harnessInstanceId is required.'
+              : 'Harness session is not registered.'
+          )
+        );
       }
+      const { session } = resolved;
       if (session.incompatibleError) {
         return Promise.reject(session.incompatibleError);
       }
@@ -715,17 +812,28 @@ export function createWorkerHarnessBroker(deps: {
       });
     },
 
-    hasFeature: (sandboxBindingRef, feature) =>
-      harnessesByBinding.get(sandboxBindingRef)?.features.includes(feature) ?? false,
+    hasFeature(sandboxBindingRef, feature, harnessInstanceId) {
+      const resolved = resolveSession(sandboxBindingRef, harnessInstanceId);
+      return resolved.ok ? resolved.session.features.includes(feature) : false;
+    },
 
-    isWorkingOn: (sandboxBindingRef, operation) =>
-      harnessesByBinding.get(sandboxBindingRef)?.inflight?.command.operation === operation,
+    isWorkingOn(sandboxBindingRef, operation, harnessInstanceId) {
+      const resolved = resolveSession(sandboxBindingRef, harnessInstanceId);
+      return resolved.ok ? resolved.session.inflight?.command.operation === operation : false;
+    },
 
     sendHarnessCommand(sandboxBindingRef, operation, body, signal, options = {}) {
-      const session = harnessesByBinding.get(sandboxBindingRef);
-      if (!session) {
-        return Promise.reject(new HarnessCommandUnsentError('Harness session is not registered.'));
+      const resolved = resolveSession(sandboxBindingRef, options.harnessInstanceId);
+      if (!resolved.ok) {
+        return Promise.reject(
+          new HarnessCommandUnsentError(
+            resolved.reason === 'ambiguous'
+              ? 'Multiple Harnesses are registered for this Sandbox; harnessInstanceId is required.'
+              : 'Harness session is not registered.'
+          )
+        );
       }
+      const { session } = resolved;
       if (session.incompatibleError) {
         return Promise.reject(session.incompatibleError);
       }
@@ -876,7 +984,7 @@ export function createWorkerHarnessBroker(deps: {
     },
 
     isFromSandboxOf: (snapshotId, integrationBinding) =>
-      findHarnessFromHeaders(
+      findSandboxFromHeaders(
         integrationBinding,
         controlBySnapshotId.get(snapshotId)?.sandboxBindingRef
       ) !== null,
@@ -885,8 +993,8 @@ export function createWorkerHarnessBroker(deps: {
       app.post('/worker-control/harness/poll', async (c) => {
         const integrationBinding = c.req.header('x-openkit-integration-binding');
         const sandboxBinding = c.req.header('x-openkit-sandbox-binding');
-        const session = findHarnessFromHeaders(integrationBinding, sandboxBinding);
-        if (!session) {
+        const sandbox = findSandboxFromHeaders(integrationBinding, sandboxBinding);
+        if (!sandbox) {
           if (
             integrationBinding &&
             sandboxBinding &&
@@ -912,105 +1020,169 @@ export function createWorkerHarnessBroker(deps: {
           );
         }
         try {
-          const liveReport = requireCompatibleWorkerContract(parsed.data.report, {
-            requiredAdapterKind: session.requiredAdapterKind,
-            ...(session.requiredFeatures.length > 0
-              ? { requiredFeatures: session.requiredFeatures }
-              : {}),
-            ...(session.canonicalReport !== null
-              ? { previousCanonicalReport: session.canonicalReport }
-              : {}),
-          });
-          session.canonicalReport = canonicalWorkerLiveReport(liveReport);
-          const adapter = liveReport.adapters.find(
-            ({ kind }) => kind === session.requiredAdapterKind
+          const baseReport = requireCompatibleWorkerContract(
+            parsed.data.report,
+            sandbox.canonicalReport !== null
+              ? { previousCanonicalReport: sandbox.canonicalReport }
+              : undefined
           );
-          const qualified =
-            adapter && findSupportedWorkerAdapterPair(adapter.kind, adapter.nativeVersion);
-          session.features = recognizedWorkerFeatures(adapter?.features ?? []).filter((feature) =>
-            qualified?.features.includes(feature)
-          );
-          const waiters = session.compatibleWaiters.splice(0);
-          for (const waiter of waiters) waiter.resolve();
+          sandbox.canonicalReport = canonicalWorkerLiveReport(baseReport);
         } catch (error) {
           const incompatible =
             error instanceof WorkerReleaseIncompatibleError
               ? error
               : new WorkerReleaseIncompatibleError();
-          session.incompatibleError = incompatible;
-          rejectHarness(session, incompatible);
+          sandbox.incompatibleError = incompatible;
+          for (const session of sandbox.sessions.values()) {
+            session.incompatibleError = incompatible;
+            rejectHarness(session, incompatible);
+          }
           return c.json(
             { code: incompatible.code, message: incompatible.message },
             incompatible.status
           );
         }
 
-        const harnesses = parsed.data.harnesses;
-        const advertised = harnesses?.find(
-          (entry) => entry.harnessInstanceId === session.harnessInstanceId
-        );
+        let firstIncompatible: WorkerReleaseIncompatibleError | null = null;
+        let compatibleCount = 0;
+        for (const session of sandbox.sessions.values()) {
+          if (session.incompatibleError) {
+            firstIncompatible ??= session.incompatibleError;
+            continue;
+          }
+          try {
+            const liveReport = requireCompatibleWorkerContract(parsed.data.report, {
+              requiredAdapterKind: session.requiredAdapterKind,
+              ...(session.requiredFeatures.length > 0
+                ? { requiredFeatures: session.requiredFeatures }
+                : {}),
+              ...(session.canonicalReport !== null
+                ? { previousCanonicalReport: session.canonicalReport }
+                : {}),
+            });
+            session.canonicalReport = canonicalWorkerLiveReport(liveReport);
+            const adapter = liveReport.adapters.find(
+              ({ kind }) => kind === session.requiredAdapterKind
+            );
+            const qualified =
+              adapter && findSupportedWorkerAdapterPair(adapter.kind, adapter.nativeVersion);
+            session.features = recognizedWorkerFeatures(adapter?.features ?? []).filter((feature) =>
+              qualified?.features.includes(feature)
+            );
+            const waiters = session.compatibleWaiters.splice(0);
+            for (const waiter of waiters) waiter.resolve();
+            compatibleCount += 1;
+          } catch (error) {
+            const incompatible =
+              error instanceof WorkerReleaseIncompatibleError
+                ? error
+                : new WorkerReleaseIncompatibleError();
+            session.incompatibleError = incompatible;
+            firstIncompatible ??= incompatible;
+            rejectHarness(session, incompatible);
+          }
+        }
+        if (compatibleCount === 0 && firstIncompatible) {
+          return c.json(
+            { code: firstIncompatible.code, message: firstIncompatible.message },
+            firstIncompatible.status
+          );
+        }
 
-        // The Harness works on one command at a time and reports the number that it expects next.
-        const expects = (sequence: number): boolean =>
-          harnesses !== undefined &&
-          (advertised === undefined ? sequence === 0 : advertised.nextSequence === sequence);
+        const harnesses = parsed.data.harnesses;
         const nothing = () => new Response(null, { status: 204 });
-        if (session.resultRefused || session.isPreparing || session.inflight?.result)
-          return nothing();
-        const lost = session.inflight;
-        if (lost?.command.abandoned) {
-          // Nobody waits for this command any more, so it never goes out again. A Harness that still
-          // expects its number did not get it, and the next command takes the number: otherwise no
-          // command, also no interrupt, could ever follow. A Harness that did get it after all refuses
-          // the number or gives a result that Core refuses. A peer without numbers asks for more work
-          // only after it is done with the last command.
-          if (expects(lost.envelope.sequence)) session.nextSequence = lost.envelope.sequence;
-          else if (harnesses !== undefined) return nothing();
-          session.inflight = null;
-        } else if (lost) {
-          // A command that did not arrive goes out again exactly as it was, never as another one.
-          if (!expects(lost.envelope.sequence)) return nothing();
-          const { sequence } = lost.envelope;
-          const { refusal } = await bodyFor(session, lost.command, sequence);
-          if (session.inflight !== lost) return nothing();
-          if (!refusal && !lost.command.abandoned) return c.json(lost.envelope, 200);
-          // It went out once already, so this is not a proof that it had no effect.
-          lost.command.abandoned = true;
-          lost.command.reject(
-            new Error(`Harness ${lost.command.operation} may not be sent again.`, refusal)
+        const sessions = [...sandbox.sessions.values()];
+        if (sessions.length === 0) return nothing();
+        const start = sandbox.pollCursor % sessions.length;
+        for (let offset = 0; offset < sessions.length; offset += 1) {
+          const index = (start + offset) % sessions.length;
+          const session = sessions[index]!;
+          if (
+            sandbox.sessions.get(session.harnessInstanceId) !== session ||
+            session.incompatibleError ||
+            session.resultRefused ||
+            session.isPreparing ||
+            session.inflight?.result
+          )
+            continue;
+          const advertised = harnesses?.find(
+            (entry) => entry.harnessInstanceId === session.harnessInstanceId
           );
-          return nothing();
+          // A Harness currently executing a command or retrying its result must not receive a
+          // duplicate or successor command, while sibling Harnesses in the Sandbox proceed freely.
+          if (advertised?.busy) continue;
+          // Each Harness works on one command at a time and reports the number that it expects next.
+          const expects = (sequence: number): boolean =>
+            harnesses !== undefined &&
+            (advertised === undefined ? sequence === 0 : advertised.nextSequence === sequence);
+          const lost = session.inflight;
+          if (lost?.command.abandoned) {
+            // Nobody waits for this command any more, so it never goes out again. A Harness that still
+            // expects its number did not get it, and the next command takes the number: otherwise no
+            // command, also no interrupt, could ever follow. A Harness that did get it after all refuses
+            // the number or gives a result that Core refuses. A peer without numbers asks for more work
+            // only after it is done with the last command.
+            if (expects(lost.envelope.sequence)) session.nextSequence = lost.envelope.sequence;
+            else if (harnesses !== undefined) continue;
+            session.inflight = null;
+          } else if (lost) {
+            // A command that did not arrive goes out again exactly as it was, never as another one.
+            if (!expects(lost.envelope.sequence)) continue;
+            const { sequence } = lost.envelope;
+            const { refusal } = await bodyFor(session, lost.command, sequence);
+            if (
+              sandbox.sessions.get(session.harnessInstanceId) !== session ||
+              session.inflight !== lost
+            )
+              continue;
+            if (!refusal && !lost.command.abandoned) {
+              sandbox.pollCursor = (index + 1) % sessions.length;
+              return c.json(lost.envelope, 200);
+            }
+            // It went out once already, so this is not a proof that it had no effect.
+            lost.command.abandoned = true;
+            lost.command.reject(
+              new Error(`Harness ${lost.command.operation} may not be sent again.`, refusal)
+            );
+            continue;
+          }
+          const sequence = session.nextSequence;
+          const command = session.queue[0];
+          if (!command || (harnesses !== undefined && !expects(sequence))) continue;
+          const { body, refusal } = await bodyFor(session, command, sequence);
+          // It was taken back, or the session ended, while its body was prepared.
+          if (
+            sandbox.sessions.get(session.harnessInstanceId) !== session ||
+            session.queue[0] !== command
+          )
+            continue;
+          session.queue.shift();
+          if (!body) {
+            command.reject(
+              new HarnessCommandUnsentError(`Harness ${command.operation} was not sent.`, refusal)
+            );
+            continue;
+          }
+          const envelope = HarnessCommandEnvelopeSchema.parse({
+            schemaVersion: 2,
+            harnessInstanceId: session.harnessInstanceId,
+            operationId: command.operationId,
+            sequence,
+            operation: command.operation,
+            body,
+          });
+          session.nextSequence = sequence + 1;
+          session.inflight = { command, envelope };
+          sandbox.pollCursor = (index + 1) % sessions.length;
+          return c.json(envelope, 200);
         }
-        const sequence = session.nextSequence;
-        const command = session.queue[0];
-        if (!command || (harnesses !== undefined && !expects(sequence))) return nothing();
-        const { body, refusal } = await bodyFor(session, command, sequence);
-        // It was taken back, or the session ended, while its body was prepared.
-        if (session.queue[0] !== command) return nothing();
-        session.queue.shift();
-        if (!body) {
-          command.reject(
-            new HarnessCommandUnsentError(`Harness ${command.operation} was not sent.`, refusal)
-          );
-          return nothing();
-        }
-        const envelope = HarnessCommandEnvelopeSchema.parse({
-          schemaVersion: 2,
-          harnessInstanceId: session.harnessInstanceId,
-          operationId: command.operationId,
-          sequence,
-          operation: command.operation,
-          body,
-        });
-        session.nextSequence = sequence + 1;
-        session.inflight = { command, envelope };
-        return c.json(envelope, 200);
+        return nothing();
       });
 
       app.post('/worker-control/harness/result', async (c) => {
         const integrationBinding = c.req.header('x-openkit-integration-binding');
-        const session = findHarnessOfBridge(integrationBinding);
-        if (!session) {
+        const sandbox = findSandboxOfBridge(integrationBinding);
+        if (!sandbox) {
           // The Core that gave the command is gone, and nobody waits for its result. A refusal would end
           // the software of the Worker while Core still gets its answer from the Sandbox.
           if (
@@ -1033,7 +1205,8 @@ export function createWorkerHarnessBroker(deps: {
           );
         }
         const data = parsed.data;
-        if (data.harnessInstanceId !== session.harnessInstanceId) {
+        const session = sandbox.sessions.get(data.harnessInstanceId);
+        if (!session) {
           return c.json(
             { code: 'harness_conflict', message: 'Harness instance identity mismatch.' },
             409

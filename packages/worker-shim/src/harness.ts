@@ -1722,28 +1722,115 @@ export async function runWorkerHarness(
   );
   const harnesses = new Map<
     string,
-    { readonly harness: WorkerHarness; nextSequence: number; resultRefused?: true }
+    { readonly harness: WorkerHarness; nextSequence: number; busy: boolean; resultRefused?: true }
   >();
+  const loopController = new AbortController();
+  const loopSignal = options.signal
+    ? AbortSignal.any([options.signal, loopController.signal])
+    : loopController.signal;
+  const activeTasks = new Set<Promise<void>>();
+  let fatalError: unknown;
+  let hasFatalError = false;
+  let pollWoken = false;
+  let wakePollWait: (() => void) | null = null;
+  const wakePoll = () => {
+    pollWoken = true;
+    wakePollWait?.();
+  };
+  const failLoop = (error: unknown) => {
+    if (!hasFatalError) {
+      hasFatalError = true;
+      fatalError = error;
+    }
+    if (!loopController.signal.aborted) loopController.abort(error);
+  };
+  const waitPollGap = async () => {
+    // Start after the response so request preparation cannot shorten the next empty-poll gap.
+    const pollDeadline = new LifecycleDeadline(LIFECYCLE_DEFAULTS.harnessPollMinimumMs);
+    // A timer may fire early against the monotonic clock, so wait until the minimum elapsed
+    // unless a running Harness finishes and becomes ready for its next command.
+    while (!pollWoken) {
+      const remaining = pollDeadline.remainingMs();
+      if (remaining <= 0) break;
+      const sleepAbort = new AbortController();
+      wakePollWait = () => sleepAbort.abort();
+      const sleepSignal = AbortSignal.any([loopSignal, sleepAbort.signal]);
+      try {
+        await delay(Math.ceil(remaining), undefined, { signal: sleepSignal });
+      } catch (error) {
+        if (loopSignal.aborted) throw error;
+      } finally {
+        wakePollWait = null;
+      }
+    }
+  };
+  const runHarnessCommand = (
+    owner: {
+      readonly harness: WorkerHarness;
+      nextSequence: number;
+      busy: boolean;
+      resultRefused?: true;
+    },
+    command: HarnessCommandEnvelope
+  ) => {
+    owner.busy = true;
+    const task = (async () => {
+      try {
+        const settled = HarnessResultEnvelopeSchema.parse(await owner.harness.handle(command));
+        if (!isHarnessResultBodyValid(command.operation, settled))
+          throw new Error('Harness emitted an invalid operation result.');
+        const resultResponse = await requestWithOutageBudget(
+          integration,
+          HARNESS_RESULT_PATH,
+          JSON.stringify(settled),
+          loopSignal
+        );
+        if (resultResponse.status === 409) {
+          // A definite refusal holds this Harness at its original sequence until Sandbox recovery.
+          // Other work still runs independently on the same Integration.
+          owner.resultRefused = true;
+          owner.busy = false;
+          wakePoll();
+          return;
+        }
+        if (resultResponse.status !== 204 || (await resultResponse.text()) !== '') {
+          throw new Error('Harness result was not accepted with an empty 204.');
+        }
+        owner.nextSequence += 1;
+        owner.busy = false;
+        wakePoll();
+      } catch (error) {
+        owner.busy = false;
+        if (!options.signal?.aborted) failLoop(error);
+      }
+    })();
+    activeTasks.add(task);
+    void task.finally(() => activeTasks.delete(task));
+  };
   try {
     process.stdout.write('OPENKIT_WORKER_SHIM_ENTRY_V1\n');
     await integration.ready;
-    while (!options.signal?.aborted) {
+    while (!loopSignal.aborted) {
+      pollWoken = false;
       const response = await requestWithOutageBudget(
         integration,
         HARNESS_POLL_PATH,
-        // This is one serial loop: a poll cannot overlap command execution or result acknowledgement.
+        // Each Harness executes and settles commands in its own serial order while the poll loop
+        // keeps polling Core so sibling Harnesses in the same Sandbox are never blocked.
         JSON.stringify({
           schemaVersion: 2,
           report,
-          // Advertising the held sequence would invite redelivery of an already executed command.
+          // Advertising a refused sequence would invite redelivery of an already executed command;
+          // advertising busy keeps Core from redelivering an in-flight sequence while serving peers.
           harnesses: [...harnesses]
             .filter(([, owner]) => !owner.resultRefused)
             .map(([harnessInstanceId, owner]) => ({
               harnessInstanceId,
               nextSequence: owner.nextSequence,
+              ...(owner.busy ? { busy: true } : {}),
             })),
         }),
-        options.signal
+        loopSignal
       );
       if (response.status !== 200 && response.status !== 204) {
         throw new Error(`Harness poll failed with HTTP ${response.status}.`);
@@ -1754,14 +1841,7 @@ export async function runWorkerHarness(
           : null;
       let owner = command ? harnesses.get(command.harnessInstanceId) : undefined;
       if (!command || owner?.resultRefused) {
-        // Start after the response so request preparation cannot shorten the next empty-poll gap.
-        const pollDeadline = new LifecycleDeadline(LIFECYCLE_DEFAULTS.harnessPollMinimumMs);
-        // A timer may fire early against the monotonic clock, so wait until the minimum elapsed.
-        for (;;) {
-          const remaining = pollDeadline.remainingMs();
-          if (remaining <= 0) break;
-          await delay(Math.ceil(remaining), undefined, { signal: options.signal });
-        }
+        await waitPollGap();
         continue;
       }
       if (!owner) {
@@ -1769,36 +1849,48 @@ export async function runWorkerHarness(
           harness: new WorkerHarness({
             environment: options.environment,
             integration,
-            ...(options.signal ? { signal: options.signal } : {}),
+            signal: loopSignal,
           }),
           nextSequence: 0,
+          busy: false,
         };
         harnesses.set(command.harnessInstanceId, owner);
       }
       if (owner.nextSequence !== command.sequence) {
         throw new Error('Harness command selected a stale or future sequence.');
       }
-      const settled = HarnessResultEnvelopeSchema.parse(await owner.harness.handle(command));
-      if (!isHarnessResultBodyValid(command.operation, settled))
-        throw new Error('Harness emitted an invalid operation result.');
-      const resultResponse = await requestWithOutageBudget(
-        integration,
-        HARNESS_RESULT_PATH,
-        JSON.stringify(settled),
-        options.signal
-      );
-      if (resultResponse.status === 409) {
-        // A definite refusal holds this Harness at its original sequence until Sandbox recovery.
-        // Other work still needs its own admitted poll on the same Integration.
-        owner.resultRefused = true;
+      if (owner.busy) {
+        await waitPollGap();
         continue;
       }
-      if (resultResponse.status !== 204 || (await resultResponse.text()) !== '') {
-        throw new Error('Harness result was not accepted with an empty 204.');
-      }
-      owner.nextSequence += 1;
+      runHarnessCommand(owner, command);
     }
+    if (options.signal?.aborted) {
+      throw options.signal.reason;
+    }
+    if (hasFatalError) {
+      throw fatalError;
+    }
+  } catch (error) {
+    if (options.signal?.aborted) {
+      throw options.signal.reason;
+    }
+    if (hasFatalError) {
+      throw fatalError;
+    }
+    failLoop(error);
+    throw error;
   } finally {
+    if (!loopController.signal.aborted) {
+      loopController.abort(
+        options.signal?.aborted
+          ? options.signal.reason
+          : hasFatalError
+            ? fatalError
+            : new Error('Harness loop closed.')
+      );
+    }
+    await Promise.allSettled(activeTasks);
     await integration.close();
   }
 }

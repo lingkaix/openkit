@@ -210,3 +210,202 @@ it('refuses a result and a command that do not fit the contract, and loses no co
   expect(await report(command)).toBe(204);
   expect(await sent).toEqual({ disposition: 'succeeded', body: CLOSED });
 });
+
+it('dispatches and settles multiple Harnesses concurrently on one Sandbox without blocking on a busy sibling', async () => {
+  const MULTI_REPORT = {
+    contract: 'openkit-worker-v2',
+    adapters: [
+      { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
+      { kind: 'pi', nativeVersion: '1.5.2', features: [] },
+    ],
+  };
+  const broker = createWorkerHarnessBroker({
+    dataRoot: '/nonexistent',
+    gateway: {} as GatewayModule,
+    runtimeConfig: {} as RuntimeConfigManager,
+    readWorkerAdmission: async () => null,
+    onRawOutputStop: async () => {},
+  });
+  const routes = new Hono();
+  broker.mountRoutes(routes as never);
+  const sandboxBindingRef = 'sbind_shared';
+  const sandboxIntegrationBindingRef = 'sibind_shared';
+  const headers = {
+    'content-type': 'application/json',
+    'x-openkit-sandbox-binding': sandboxBindingRef,
+    'x-openkit-integration-binding': sandboxIntegrationBindingRef,
+  };
+  const post = (route: 'poll' | 'result', body: object) =>
+    routes.request(`http://local/worker-control/harness/${route}`, {
+      method: 'POST',
+      headers: route === 'poll' ? headers : besideResult(headers),
+      body: JSON.stringify({ schemaVersion: 2, ...body }),
+    });
+  const poll = async (
+    harnesses: Array<{ harnessInstanceId: string; nextSequence: number; busy?: boolean }>,
+    reportPayload: object = MULTI_REPORT
+  ) => {
+    const reply = await post('poll', { report: reportPayload, harnesses });
+    if (reply.status === 204) return null;
+    expect(reply.status).toBe(200);
+    return (await reply.json()) as Command & { readonly body: Record<string, unknown> };
+  };
+  const report = async (
+    cmd: Command,
+    body: object = CLOSED,
+    disposition: 'succeeded' | 'refused' = 'succeeded'
+  ) => (await post('result', { ...cmd, disposition, body })).status;
+
+  broker.registerHarness({
+    harnessInstanceId: 'hinst_a',
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef,
+    requiredAdapterKind: 'codex',
+  });
+  broker.registerHarness({
+    harnessInstanceId: 'hinst_b',
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef,
+    requiredAdapterKind: 'pi',
+  });
+
+  // Ambiguous calls without harnessInstanceId fail closed when multiple Harnesses share a Sandbox.
+  await expect(
+    broker.sendHarnessCommand(sandboxBindingRef, 'harness.drain', {})
+  ).rejects.toBeInstanceOf(HarnessCommandUnsentError);
+  await expect(broker.waitForCompatiblePoll(sandboxBindingRef)).rejects.toThrow(
+    /harnessInstanceId/u
+  );
+  expect(broker.hasFeature(sandboxBindingRef, 'turn.steer')).toBe(false);
+
+  const waitA = broker.waitForCompatiblePoll(sandboxBindingRef, undefined, {
+    harnessInstanceId: 'hinst_a',
+  });
+  const waitB = broker.waitForCompatiblePoll(sandboxBindingRef, undefined, {
+    harnessInstanceId: 'hinst_b',
+  });
+
+  const cmdAPromise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_a0' },
+    undefined,
+    { harnessInstanceId: 'hinst_a' }
+  );
+  const cmdB0Promise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_b0' },
+    undefined,
+    { harnessInstanceId: 'hinst_b' }
+  );
+
+  // First poll delivers Harness A seq 0 and resolves compatibility for both A and B.
+  const cmdA = (await poll([]))!;
+  await Promise.all([waitA, waitB]);
+  expect(cmdA).toMatchObject({ harnessInstanceId: 'hinst_a', sequence: 0 });
+  expect(broker.hasFeature(sandboxBindingRef, 'turn.steer', 'hinst_a')).toBe(true);
+  expect(broker.hasFeature(sandboxBindingRef, 'turn.steer', 'hinst_b')).toBe(false);
+  expect(broker.isWorkingOn(sandboxBindingRef, 'session.close', 'hinst_a')).toBe(true);
+  expect(broker.isWorkingOn(sandboxBindingRef, 'session.close', 'hinst_b')).toBe(false);
+
+  // While A advertises busy: true on seq 0, Core MUST NOT redeliver A and MUST serve B immediately.
+  const cmdB0 = (await poll([{ harnessInstanceId: 'hinst_a', nextSequence: 0, busy: true }]))!;
+  expect(cmdB0).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 0 });
+
+  // While A stays busy, B completes seq 0 and runs seq 1 cleanly.
+  expect(await report(cmdB0)).toBe(204);
+  expect(await cmdB0Promise).toEqual({ disposition: 'succeeded', body: CLOSED });
+
+  const cmdB1Promise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_b1' },
+    undefined,
+    { harnessInstanceId: 'hinst_b' }
+  );
+  const cmdB1 = (await poll([
+    { harnessInstanceId: 'hinst_a', nextSequence: 0, busy: true },
+    { harnessInstanceId: 'hinst_b', nextSequence: 1 },
+  ]))!;
+  expect(cmdB1).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 1 });
+  expect(await report(cmdB1)).toBe(204);
+  expect(await cmdB1Promise).toEqual({ disposition: 'succeeded', body: CLOSED });
+
+  // If A's seq 0 was genuinely lost on the wire (A absent from harnesses, not busy), Core still redelivers A seq 0.
+  const redeliveredA = (await poll([{ harnessInstanceId: 'hinst_b', nextSequence: 2 }]))!;
+  expect(redeliveredA).toEqual(cmdA);
+  expect(await report(redeliveredA)).toBe(204);
+  expect(await cmdAPromise).toEqual({ disposition: 'succeeded', body: CLOSED });
+
+  // A 409 result conflict on A holds only A; B continues receiving and settling commands.
+  const conflictA = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_a1' },
+    undefined,
+    { harnessInstanceId: 'hinst_a', record: async () => null }
+  );
+  conflictA.catch(() => {});
+  const cmdA1 = (await poll([
+    { harnessInstanceId: 'hinst_a', nextSequence: 1 },
+    { harnessInstanceId: 'hinst_b', nextSequence: 2 },
+  ]))!;
+  expect(cmdA1).toMatchObject({ harnessInstanceId: 'hinst_a', sequence: 1 });
+  expect(await report(cmdA1)).toBe(409);
+  await expect(conflictA).rejects.toThrow('refused');
+
+  const cmdB2Promise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_b2' },
+    undefined,
+    { harnessInstanceId: 'hinst_b' }
+  );
+  const cmdB2 = (await poll([{ harnessInstanceId: 'hinst_b', nextSequence: 2 }]))!;
+  expect(cmdB2).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 2 });
+  expect(await report(cmdB2)).toBe(204);
+  expect(await cmdB2Promise).toEqual({ disposition: 'succeeded', body: CLOSED });
+
+  // Registering an incompatible third adapter rejects only that instance without killing B.
+  broker.registerHarness({
+    harnessInstanceId: 'hinst_bad',
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef,
+    requiredAdapterKind: 'opencode',
+  });
+  const waitBad = broker.waitForCompatiblePoll(sandboxBindingRef, undefined, {
+    harnessInstanceId: 'hinst_bad',
+  });
+  expect(await poll([{ harnessInstanceId: 'hinst_b', nextSequence: 3 }])).toBeNull();
+  await expect(waitBad).rejects.toThrow(/opencode/u);
+
+  // Unregistering A and bad leaves B fully operational; unregistering B closes the Sandbox binding.
+  broker.unregisterHarnessInstance(sandboxBindingRef, 'hinst_a');
+  broker.unregisterHarnessInstance(sandboxBindingRef, 'hinst_bad');
+  const cmdB3Promise = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_b3' },
+    undefined,
+    { harnessInstanceId: 'hinst_b' }
+  );
+  const cmdB3 = (await poll([{ harnessInstanceId: 'hinst_b', nextSequence: 3 }]))!;
+  expect(cmdB3).toMatchObject({ harnessInstanceId: 'hinst_b', sequence: 3 });
+  expect(await report(cmdB3)).toBe(204);
+  expect(await cmdB3Promise).toEqual({ disposition: 'succeeded', body: CLOSED });
+
+  // Report drift across polls rejects the whole Sandbox (A-SBX-48).
+  const drifted = await post('poll', {
+    report: {
+      contract: 'openkit-worker-v2',
+      adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: [] }],
+    },
+    harnesses: [{ harnessInstanceId: 'hinst_b', nextSequence: 4 }],
+  });
+  expect(drifted.status).toBe(409);
+
+  broker.unregisterHarnessInstance(sandboxBindingRef, 'hinst_b');
+  const afterClose = await post('poll', { report: MULTI_REPORT, harnesses: [] });
+  expect(afterClose.status).toBe(401);
+});

@@ -3309,12 +3309,26 @@ describe('Worker Harness loop', () => {
           results.push(JSON.parse(init.body) as Record<string, unknown>);
           return { ok: true, status: 204, text: async () => '' };
         }
-        const next = commands.shift();
-        if (!next) {
-          controller.abort(new Error('fixture-complete'));
-          return { ok: true, status: 204, text: async () => '' };
+        const poll = JSON.parse(init.body) as {
+          harnesses: Array<{ harnessInstanceId: string; nextSequence: number; busy?: boolean }>;
+        };
+        const readyIndex = commands.findIndex((candidate) => {
+          const advertised = poll.harnesses.find(
+            (entry) => entry.harnessInstanceId === candidate.harnessInstanceId
+          );
+          if (advertised?.busy) return false;
+          return advertised === undefined
+            ? candidate.sequence === 0
+            : advertised.nextSequence === candidate.sequence;
+        });
+        if (readyIndex >= 0) {
+          const [next] = commands.splice(readyIndex, 1);
+          return { ok: true, status: 200, text: async () => JSON.stringify(next) };
         }
-        return { ok: true, status: 200, text: async () => JSON.stringify(next) };
+        if (commands.length === 0 && poll.harnesses.every((entry) => !entry.busy)) {
+          controller.abort(new Error('fixture-complete'));
+        }
+        return { ok: true, status: 204, text: async () => '' };
       },
       ready: Promise.resolve(),
     } as unknown as SandboxIntegrationClient;
@@ -3322,42 +3336,48 @@ describe('Worker Harness loop', () => {
     await expect(
       runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT, signal: controller.signal })
     ).rejects.toThrow('fixture-complete');
-    expect(results).toEqual([
-      {
-        body: { activeTurns: 0, openSessions: 0, state: 'draining' },
-        disposition: 'succeeded',
-        harnessInstanceId: 'harness-one',
-        operationId: '0'.repeat(64),
-        schemaVersion: 2,
-        sequence: 0,
-      },
-      {
-        body: { activeTurns: 0, openSessions: 0, state: 'draining' },
-        disposition: 'succeeded',
-        harnessInstanceId: 'harness-two',
-        operationId: '0'.repeat(64),
-        schemaVersion: 2,
-        sequence: 0,
-      },
-      {
-        body: { reasonCode: 'missing' },
-        disposition: 'refused',
-        harnessInstanceId: 'harness-one',
-        operationId: `${'0'.repeat(63)}1`,
-        schemaVersion: 2,
-        sequence: 1,
-      },
-    ]);
+    expect(results).toEqual(
+      expect.arrayContaining([
+        {
+          body: { activeTurns: 0, openSessions: 0, state: 'draining' },
+          disposition: 'succeeded',
+          harnessInstanceId: 'harness-one',
+          operationId: '0'.repeat(64),
+          schemaVersion: 2,
+          sequence: 0,
+        },
+        {
+          body: { activeTurns: 0, openSessions: 0, state: 'draining' },
+          disposition: 'succeeded',
+          harnessInstanceId: 'harness-two',
+          operationId: '0'.repeat(64),
+          schemaVersion: 2,
+          sequence: 0,
+        },
+        {
+          body: { reasonCode: 'missing' },
+          disposition: 'refused',
+          harnessInstanceId: 'harness-one',
+          operationId: `${'0'.repeat(63)}1`,
+          schemaVersion: 2,
+          sequence: 1,
+        },
+      ])
+    );
+    expect(results).toHaveLength(3);
   });
 
   it('holds a conflicting result without replay or advance and keeps independent Harness work moving', async () => {
     const held = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-held' };
     const heldSuccessor = { ...command('harness.drain', 1, {}), harnessInstanceId: 'harness-held' };
     const allowed = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-allowed' };
-    const polls: unknown[] = [];
+    const polls: Array<Array<{ harnessInstanceId: string; nextSequence: number; busy?: boolean }>> =
+      [];
     const results: HarnessResultEnvelope[] = [];
     const close = vi.fn(async () => undefined);
     const handle = vi.spyOn(WorkerHarness.prototype, 'handle');
+    let heldSettled = false;
+    let allowedSettled = false;
     const commands = [held, held, heldSuccessor, allowed];
     loopFixture.client = {
       close,
@@ -3367,15 +3387,35 @@ describe('Worker Harness loop', () => {
         if (path.endsWith('/result')) {
           const result = JSON.parse(init.body) as HarnessResultEnvelope;
           results.push(result);
-          return {
-            status: result.harnessInstanceId === held.harnessInstanceId ? 409 : 204,
-            text: async () => '',
-          };
+          if (result.harnessInstanceId === held.harnessInstanceId) {
+            heldSettled = true;
+            return { status: 409, text: async () => '' };
+          }
+          allowedSettled = true;
+          return { status: 204, text: async () => '' };
         }
-        polls.push(JSON.parse(init.body).harnesses);
-        const next = commands.shift();
+        const harnesses = JSON.parse(init.body).harnesses as Array<{
+          harnessInstanceId: string;
+          nextSequence: number;
+          busy?: boolean;
+        }>;
+        polls.push(harnesses);
+        // Wait for the held 409 refusal before sending the refused replay/successor probes.
+        const next = commands[0];
+        if (next === held && results.length === 0 && polls.length === 1) {
+          return { status: 200, text: async () => JSON.stringify(commands.shift()) };
+        }
+        if (!heldSettled) {
+          return { status: 204, text: async () => '' };
+        }
+        if (commands.length > 0) {
+          return { status: 200, text: async () => JSON.stringify(commands.shift()) };
+        }
+        if (!allowedSettled || harnesses.some((entry) => entry.busy)) {
+          return { status: 204, text: async () => '' };
+        }
         // A genuine route refusal still closes the Integration after the allowed result.
-        return { status: next ? 200 : 409, text: async () => (next ? JSON.stringify(next) : '') };
+        return { status: 409, text: async () => '' };
       },
     } as unknown as SandboxIntegrationClient;
 
@@ -3397,12 +3437,8 @@ describe('Worker Harness loop', () => {
         sequence: 0,
       },
     ]);
-    expect(polls).toEqual([
-      [],
-      [],
-      [],
-      [],
-      [{ harnessInstanceId: allowed.harnessInstanceId, nextSequence: 1 }],
+    expect(polls.at(-1)).toEqual([
+      { harnessInstanceId: allowed.harnessInstanceId, nextSequence: 1 },
     ]);
     expect(close).toHaveBeenCalledTimes(1);
   });
@@ -3509,7 +3545,7 @@ describe('Worker Harness loop', () => {
     await expect(
       runWorkerHarness({ report: TEST_WORKER_LIVE_REPORT, signal: controller.signal })
     ).rejects.toThrow('fixture-complete');
-    expect(polls).toHaveLength(3);
+    expect(polls.length).toBeGreaterThanOrEqual(3);
     expect(results).toHaveLength(2);
     expect(results[1]).toBe(results[0]);
     expect(JSON.parse(results[0] as string)).toMatchObject({
@@ -3545,7 +3581,18 @@ describe('Worker Harness loop', () => {
         close: async () => undefined,
         harnessControlFetch: async (path, init) => {
           const isPoll = path.endsWith('/poll');
-          if (isPoll && ++pollCount > 1) return { ok: false, status: 404, text: async () => '' };
+          if (isPoll) {
+            const parsed = JSON.parse(init.body) as {
+              harnesses: Array<{ harnessInstanceId: string; nextSequence: number; busy?: boolean }>;
+            };
+            pollCount += 1;
+            if (pollCount > 1) {
+              if (parsed.harnesses.some((entry) => entry.busy)) {
+                return { ok: true, status: 204, text: async () => '' };
+              }
+              return { ok: false, status: 404, text: async () => '' };
+            }
+          }
           if (!isPoll) resultCount += 1;
           const slow = phase === (isPoll ? 'poll' : 'result');
           return {
@@ -3577,7 +3624,7 @@ describe('Worker Harness loop', () => {
         expect(await run).toBeInstanceOf(Error);
         expect(handle).toHaveBeenCalledTimes(1);
         expect(resultCount).toBe(1);
-        expect(pollCount).toBe(2);
+        expect(pollCount).toBeGreaterThanOrEqual(2);
       } finally {
         controller.abort(new Error('fixture-complete'));
         releaseBody.resolve();
@@ -3587,7 +3634,7 @@ describe('Worker Harness loop', () => {
     }
   );
 
-  it('reports live nextSequence only after result acknowledgement and never polls during execution or result retry', async () => {
+  it('reports busy while executing or retrying result, advances nextSequence only after 204, and serves sibling Harnesses concurrently', async () => {
     const clock = controlSchedulingTime();
     const controller = new AbortController();
     const executionEntered = observation();
@@ -3602,18 +3649,27 @@ describe('Worker Harness loop', () => {
       selected
     ) {
       const settled = await originalHandle.call(this, selected);
-      executionEntered.resolve();
-      await releaseExecution.promise;
+      if (selected.harnessInstanceId === 'harness-one') {
+        executionEntered.resolve();
+        await releaseExecution.promise;
+      }
       return settled;
     });
-    const polls: unknown[] = [];
-    const results: string[] = [];
+    const polls: Array<{
+      schemaVersion: number;
+      report: unknown;
+      harnesses: Array<{ harnessInstanceId: string; nextSequence: number; busy?: boolean }>;
+    }> = [];
+    const results: Array<{ harnessInstanceId: string; raw: string }> = [];
+    let siblingDispatched = false;
+    let siblingSettled = false;
     loopFixture.client = {
       ready: Promise.resolve(),
       close: async () => undefined,
       harnessControlFetch: async (path, init) => {
         if (path.endsWith('/poll')) {
-          polls.push(JSON.parse(init.body));
+          const parsed = JSON.parse(init.body) as (typeof polls)[number];
+          polls.push(parsed);
           if (polls.length === 1)
             return {
               ok: true,
@@ -3624,11 +3680,37 @@ describe('Worker Harness loop', () => {
                   harnessInstanceId: 'harness-one',
                 }),
             };
-          finalPoll.resolve();
-          return { ok: false, status: 404, text: async () => '' };
+          // While harness-one is blocked in execution, harness-two arrives and must run immediately.
+          if (
+            !siblingDispatched &&
+            parsed.harnesses.some((e) => e.harnessInstanceId === 'harness-one' && e.busy)
+          ) {
+            siblingDispatched = true;
+            return {
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  ...command('harness.drain', 0, {}),
+                  harnessInstanceId: 'harness-two',
+                }),
+            };
+          }
+          const h1 = parsed.harnesses.find((e) => e.harnessInstanceId === 'harness-one');
+          if (h1 && !h1.busy && h1.nextSequence === 1) {
+            finalPoll.resolve();
+            return { ok: false, status: 404, text: async () => '' };
+          }
+          return { ok: true, status: 204, text: async () => '' };
         }
-        results.push(init.body);
-        if (results.length === 1) {
+        const parsedResult = JSON.parse(init.body) as HarnessResultEnvelope;
+        results.push({ harnessInstanceId: parsedResult.harnessInstanceId, raw: init.body });
+        if (parsedResult.harnessInstanceId === 'harness-two') {
+          siblingSettled = true;
+          return { ok: true, status: 204, text: async () => '' };
+        }
+        const h1Results = results.filter((r) => r.harnessInstanceId === 'harness-one');
+        if (h1Results.length === 1) {
           resultEntered.resolve();
           return { ok: false, status: 503, text: async () => '' };
         }
@@ -3644,33 +3726,141 @@ describe('Worker Harness loop', () => {
     try {
       await executionEntered.promise;
       await clock.advance(1_250);
-      expect(polls).toHaveLength(1);
-      expect(results).toHaveLength(0);
+      // harness-two finished cleanly while harness-one was still blocked inside handle().
+      expect(siblingSettled).toBe(true);
+      expect(results.filter((r) => r.harnessInstanceId === 'harness-one')).toHaveLength(0);
+      expect(
+        polls
+          .slice(1)
+          .every((p) =>
+            p.harnesses.some(
+              (e) =>
+                e.harnessInstanceId === 'harness-one' && e.nextSequence === 0 && e.busy === true
+            )
+          )
+      ).toBe(true);
       releaseExecution.resolve();
       await resultEntered.promise;
       await clock.advance(250);
       await resultRetried.promise;
-      expect(polls).toHaveLength(1);
-      expect(handle).toHaveBeenCalledTimes(1);
-      expect(results).toHaveLength(2);
-      expect(results[1] === results[0]).toBe(true);
+      const h1Results = results.filter((r) => r.harnessInstanceId === 'harness-one');
+      expect(h1Results).toHaveLength(2);
+      expect(h1Results[1]!.raw).toBe(h1Results[0]!.raw);
+      expect(handle).toHaveBeenCalledTimes(2);
       releaseResult.resolve();
       await finalPoll.promise;
       expect(await run).toBeInstanceOf(Error);
-      expect(polls).toEqual([
-        { schemaVersion: 2, report: TEST_WORKER_LIVE_REPORT, harnesses: [] },
-        {
-          schemaVersion: 2,
-          report: TEST_WORKER_LIVE_REPORT,
-          harnesses: [{ harnessInstanceId: 'harness-one', nextSequence: 1 }],
-        },
-      ]);
+      expect(polls[0]).toEqual({
+        schemaVersion: 2,
+        report: TEST_WORKER_LIVE_REPORT,
+        harnesses: [],
+      });
+      expect(polls.at(-1)).toEqual({
+        schemaVersion: 2,
+        report: TEST_WORKER_LIVE_REPORT,
+        harnesses: [
+          { harnessInstanceId: 'harness-one', nextSequence: 1 },
+          { harnessInstanceId: 'harness-two', nextSequence: 1 },
+        ],
+      });
     } finally {
       controller.abort(new Error('fixture-complete'));
       releaseExecution.resolve();
       releaseResult.resolve();
       await run;
       clock.restore();
+    }
+  });
+
+  it('never overlaps two commands for the same Harness even if a peer redelivers while busy, while a sibling completes multiple turns', async () => {
+    const controller = new AbortController();
+    const h1Entered = observation();
+    const releaseH1 = observation();
+    const h2Done = observation();
+    const originalHandle = WorkerHarness.prototype.handle;
+    let h1Calls = 0;
+    let h2Calls = 0;
+    vi.spyOn(WorkerHarness.prototype, 'handle').mockImplementation(async function (
+      this: WorkerHarness,
+      selected
+    ) {
+      if (selected.harnessInstanceId === 'harness-slow') {
+        h1Calls += 1;
+        h1Entered.resolve();
+        await releaseH1.promise;
+      } else {
+        h2Calls += 1;
+      }
+      return originalHandle.call(this, selected);
+    });
+    const h1Cmd = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-slow' };
+    const h2Cmd0 = { ...command('harness.drain', 0, {}), harnessInstanceId: 'harness-fast' };
+    const h2Cmd1 = {
+      ...command('session.inspect', 1, {
+        launchId: 'launch_00000000-0000-75b0-a387-3019b80ed6d1',
+        harnessHandleId: 'fast-hnd',
+      }),
+      harnessInstanceId: 'harness-fast',
+    };
+    let step = 0;
+    let h2Settled = 0;
+    loopFixture.client = {
+      ready: Promise.resolve(),
+      close: async () => undefined,
+      harnessControlFetch: async (path, init) => {
+        if (path.endsWith('/result')) {
+          const res = JSON.parse(init.body) as HarnessResultEnvelope;
+          if (res.harnessInstanceId === 'harness-fast') {
+            h2Settled += 1;
+            if (h2Settled === 2) h2Done.resolve();
+          }
+          return { ok: true, status: 204, text: async () => '' };
+        }
+        const poll = JSON.parse(init.body) as {
+          harnesses: Array<{ harnessInstanceId: string; nextSequence: number; busy?: boolean }>;
+        };
+        if (step === 0) {
+          step = 1;
+          return { ok: true, status: 200, text: async () => JSON.stringify(h1Cmd) };
+        }
+        if (step === 1) {
+          // Misbehaving server redelivers h1 seq 0 while h1 is busy; Shim must ignore duplicate.
+          step = 2;
+          return { ok: true, status: 200, text: async () => JSON.stringify(h1Cmd) };
+        }
+        if (step === 2) {
+          step = 3;
+          return { ok: true, status: 200, text: async () => JSON.stringify(h2Cmd0) };
+        }
+        const fast = poll.harnesses.find((e) => e.harnessInstanceId === 'harness-fast');
+        if (step === 3 && fast && !fast.busy && fast.nextSequence === 1) {
+          step = 4;
+          return { ok: true, status: 200, text: async () => JSON.stringify(h2Cmd1) };
+        }
+        const slow = poll.harnesses.find((e) => e.harnessInstanceId === 'harness-slow');
+        if (slow && !slow.busy && slow.nextSequence === 1 && h2Settled === 2) {
+          controller.abort(new Error('fixture-complete'));
+        }
+        return { ok: true, status: 204, text: async () => '' };
+      },
+    } as SandboxIntegrationClient;
+
+    const run = runWorkerHarness({
+      report: TEST_WORKER_LIVE_REPORT,
+      signal: controller.signal,
+    }).catch((error: unknown) => error);
+    try {
+      await h1Entered.promise;
+      await h2Done.promise;
+      expect(h1Calls).toBe(1);
+      expect(h2Calls).toBe(2);
+      releaseH1.resolve();
+      expect(await run).toEqual(new Error('fixture-complete'));
+      expect(h1Calls).toBe(1);
+    } finally {
+      controller.abort(new Error('fixture-complete'));
+      releaseH1.resolve();
+      await run;
     }
   });
 
@@ -3717,7 +3907,11 @@ describe('Worker Harness loop', () => {
         const retryEntered = observation();
         const releaseAcknowledgement = observation();
         const handle = vi.spyOn(WorkerHarness.prototype, 'handle').mockResolvedValue(settled);
-        const polls: unknown[] = [];
+        const polls: Array<{
+          schemaVersion: number;
+          report: unknown;
+          harnesses: Array<{ harnessInstanceId: string; nextSequence: number; busy?: boolean }>;
+        }> = [];
         const results: string[] = [];
         let requestSignal: AbortSignal | undefined;
         loopFixture.client = {
@@ -3726,8 +3920,14 @@ describe('Worker Harness loop', () => {
           harnessControlFetch: async (path, init) => {
             const isPoll = path.endsWith('/poll');
             if (isPoll) {
-              polls.push(JSON.parse(init.body));
-              if (polls.length > 1) return { ok: false, status: 404, text: async () => '' };
+              const parsed = JSON.parse(init.body) as (typeof polls)[number];
+              polls.push(parsed);
+              if (polls.length > 1) {
+                if (parsed.harnesses.some((entry) => entry.busy)) {
+                  return { ok: true, status: 204, text: async () => '' };
+                }
+                return { ok: false, status: 404, text: async () => '' };
+              }
             } else results.push(init.body);
             if (phase === (isPoll ? 'poll' : 'result') && (isPoll || results.length === 1)) {
               requestSignal = init.signal;
@@ -3752,26 +3952,27 @@ describe('Worker Harness loop', () => {
           expect(requestSignal?.aborted, 'delivery is still inside the original allowance').toBe(
             false
           );
-          expect(polls).toHaveLength(1);
+          if (phase === 'poll') expect(polls).toHaveLength(1);
           expect(handle).toHaveBeenCalledTimes(phase === 'poll' ? 0 : 1);
           releaseHeaders.resolve();
           await clock.advance(250);
           await retryEntered.promise;
-          expect(polls).toHaveLength(1);
           expect(handle).toHaveBeenCalledExactlyOnceWith(selected);
           expect(results).toHaveLength(2);
           expect(results[1]).toBe(results[0]);
           expect(JSON.parse(results[0]!)).toEqual(settled);
           releaseAcknowledgement.resolve();
           expect(await run).toEqual(new Error('Harness poll failed with HTTP 404.'));
-          expect(polls).toEqual([
-            { schemaVersion: 2, report: TEST_WORKER_LIVE_REPORT, harnesses: [] },
-            {
-              schemaVersion: 2,
-              report: TEST_WORKER_LIVE_REPORT,
-              harnesses: [{ harnessInstanceId: 'harness-one', nextSequence: 1 }],
-            },
-          ]);
+          expect(polls[0]).toEqual({
+            schemaVersion: 2,
+            report: TEST_WORKER_LIVE_REPORT,
+            harnesses: [],
+          });
+          expect(polls.at(-1)).toEqual({
+            schemaVersion: 2,
+            report: TEST_WORKER_LIVE_REPORT,
+            harnesses: [{ harnessInstanceId: 'harness-one', nextSequence: 1 }],
+          });
         } finally {
           controller.abort(new Error('fixture-complete'));
           releaseHeaders.resolve();
@@ -3795,6 +3996,7 @@ describe('Worker Harness loop', () => {
       const close = vi.fn(async () => undefined);
       const requests: string[] = [];
       let requestSignal: AbortSignal | undefined;
+      let pollDelivered = false;
       const lateText = vi.fn(async () => (phase === 'poll' ? JSON.stringify(selected) : ''));
       loopFixture.client = {
         ready: Promise.resolve(),
@@ -3802,8 +4004,13 @@ describe('Worker Harness loop', () => {
         harnessControlFetch: async (path, init) => {
           requests.push(path);
           const isPoll = path.endsWith('/poll');
-          if (phase !== (isPoll ? 'poll' : 'result'))
-            return { ok: true, status: 200, text: async () => JSON.stringify(selected) };
+          if (phase !== (isPoll ? 'poll' : 'result')) {
+            if (!pollDelivered) {
+              pollDelivered = true;
+              return { ok: true, status: 200, text: async () => JSON.stringify(selected) };
+            }
+            return { ok: true, status: 204, text: async () => '' };
+          }
           requestSignal = init.signal;
           /** Returns late bytes after cancellation to exercise abandonment, not only rejection. */
           const waitForCancellation = async () => {
@@ -3836,11 +4043,12 @@ describe('Worker Harness loop', () => {
         expect(await run).toBe(cancellation);
         expect(requestSignal?.aborted).toBe(true);
         expect(handle).toHaveBeenCalledTimes(phase === 'poll' ? 0 : 1);
-        expect(requests).toEqual(
-          phase === 'poll'
-            ? ['/worker-control/harness/poll']
-            : ['/worker-control/harness/poll', '/worker-control/harness/result']
-        );
+        if (phase === 'poll') {
+          expect(requests).toEqual(['/worker-control/harness/poll']);
+        } else {
+          expect(requests[0]).toBe('/worker-control/harness/poll');
+          expect(requests).toContain('/worker-control/harness/result');
+        }
         expect(lateText).toHaveBeenCalledTimes(stage === 'headers' ? 0 : 1);
         expect(close).toHaveBeenCalledTimes(1);
       } finally {
@@ -3864,6 +4072,7 @@ describe('Worker Harness loop', () => {
         const requests: string[] = [];
         let time = 0;
         let attempts = 0;
+        let pollDelivered = false;
         let requestSignal: AbortSignal | undefined;
         let finished = false;
         vi.spyOn(performance, 'now').mockImplementation(() => time);
@@ -3873,8 +4082,13 @@ describe('Worker Harness loop', () => {
           harnessControlFetch: async (path, init) => {
             requests.push(path);
             const isPoll = path.endsWith('/poll');
-            if (phase !== (isPoll ? 'poll' : 'result'))
-              return { ok: true, status: 200, text: async () => JSON.stringify(selected) };
+            if (phase !== (isPoll ? 'poll' : 'result')) {
+              if (!pollDelivered) {
+                pollDelivered = true;
+                return { ok: true, status: 200, text: async () => JSON.stringify(selected) };
+              }
+              return { ok: true, status: 204, text: async () => '' };
+            }
             attempts += 1;
             if (attempts === 1) {
               time = 299_000;
@@ -3926,7 +4140,8 @@ describe('Worker Harness loop', () => {
           expect(finished).toBe(true);
           expect(await run).toBeInstanceOf(Error);
           expect(attempts).toBe(2);
-          expect(requests).toHaveLength(phase === 'poll' ? 2 : 3);
+          if (phase === 'poll') expect(requests).toHaveLength(2);
+          else expect(requests.filter((p) => p.endsWith('/result'))).toHaveLength(2);
           expect(handle).toHaveBeenCalledTimes(phase === 'poll' ? 0 : 1);
           expect(close).toHaveBeenCalledTimes(1);
         } finally {

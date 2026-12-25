@@ -715,10 +715,19 @@ describe('Sandbox Integration', () => {
       });
       bridge.on('stream', (stream, headers) => {
         stream.on('error', () => undefined);
-        stream.resume();
+        const chunks: Buffer[] = [];
+        stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
         stream.once('end', () => {
           const poll = headers[':path'] === '/worker-control/harness/poll';
           if (poll && ++pollCount > 1) {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+              harnesses?: Array<{ busy?: boolean }>;
+            };
+            if (parsed.harnesses?.some((entry) => entry.busy)) {
+              stream.respond({ ':status': 204 });
+              stream.end();
+              return;
+            }
             stream.respond({ ':status': 404 });
             stream.end();
             return;
@@ -774,7 +783,7 @@ describe('Sandbox Integration', () => {
           slowStream!.rstCode,
           'real Integration must not cancel body collection at the header deadline'
         ).toBe(0);
-        expect(pollCount).toBe(1);
+        if (phase === 'poll') expect(pollCount).toBe(1);
         expect(resultCount).toBe(phase === 'poll' ? 0 : 1);
         slowStream!.end(phase === 'poll' ? commandBody.slice(64) : ' later');
         expect(await run).toBeInstanceOf(Error);
@@ -1968,15 +1977,30 @@ describe('Sandbox Integration', () => {
       expect(upstream).toHaveLength(upstreamBefore);
       integration.registerSessionLoopback('launch_00000000-0000-75c4-8f9b-15087ed5df6e', a);
 
-      // Close destroys the credentials and cuts what is still in flight.
+      // Close destroys only A's credentials and cuts only A's in-flight stream; sibling B stays live.
       integration.bindTurnRouteTokens(
         'launch_00000000-0000-75c4-8f9b-15087ed5df6e',
         tokens('turn-a2')
       );
+      integration.bindTurnRouteTokens(
+        'launch_00000000-0000-7740-893b-01cca0bea5fd',
+        tokens('turn-b-concurrent')
+      );
       const beforeClose = native(a.capabilityCredential, '/capabilities/mcp/hold');
-      await vi.waitFor(() => expect(held.size).toBe(1));
+      const siblingLive = native(b.inferenceCredential, '/inference/v1/hold');
+      await vi.waitFor(() => expect(held.size).toBe(2));
       integration.destroySessionLoopback('launch_00000000-0000-75c4-8f9b-15087ed5df6e');
       expect(await beforeClose).toBe('cut');
+      await vi.waitFor(() => expect(held.size).toBe(1));
+      for (const stream of [...held]) {
+        stream.respond({ ':status': 200 });
+        stream.end('sibling-b-ok');
+      }
+      expect(await siblingLive).toEqual({ status: 200, body: 'sibling-b-ok' });
+      expect(await native(b.inferenceCredential, '/inference/v1/responses')).toEqual({
+        body: 'Bearer turn-b-concurrent-inference-token',
+        status: 200,
+      });
       expect(await native(a.inferenceCredential, '/inference/v1/responses')).toMatchObject({
         status: 401,
       });
