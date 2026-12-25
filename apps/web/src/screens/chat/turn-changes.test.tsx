@@ -1,10 +1,13 @@
+import { GetTurnWorkspaceChangesResponseSchema } from '@openkit/app-api-schemas';
 import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import acceptedUnknownAnswer from '../workspace-sync/__fixtures__/accepted-unknown-answer.json';
+import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from '../workspace-sync/__fixtures__/ordinary-diff';
 import { TurnChangesPanel } from './timeline/TurnChangesPanel';
 
 const WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
@@ -279,5 +282,104 @@ describe('TurnChangesPanel (#1114)', () => {
         'Changed files were withheld because a credential was found in the output.'
       )
     ).toBeInTheDocument();
+  });
+});
+
+describe('What a person sees after a restore', () => {
+  /** A real answer of Core for a directory whose earlier accepted files nobody knows. */
+  const unknown = GetTurnWorkspaceChangesResponseSchema.parse(acceptedUnknownAnswer);
+  const show = async (answer: object) => {
+    renderPanel(
+      makeClient({
+        turnChanges: vi
+          .fn()
+          .mockResolvedValue(
+            GetTurnWorkspaceChangesResponseSchema.parse({ ...unknown, ...answer })
+          ),
+      })
+    );
+    return screen.findByTestId('turn-changes-panel');
+  };
+
+  it('shows the files that are here now, and claims nothing that nobody knows', async () => {
+    const panel = await show({ review: { ...unknown.review, canDecide: true } });
+    expect(panel).toHaveTextContent('9 files here now');
+    expect(panel).toHaveTextContent(
+      'After a restore, OpenKit does not know which files were accepted before.'
+    );
+    const shown = within(screen.getByRole('list', { name: 'Files here now' }));
+    expect(shown.getAllByRole('listitem').map((row) => row.textContent)).toEqual(
+      unknown.changedPaths.map(({ path }) => path)
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'View content' }));
+    const content = within(screen.getByRole('list', { name: 'Content of the files here now' }));
+    expect(content.getAllByRole('listitem').map((row) => row.textContent)).toEqual([
+      '.gitignore*.log\n',
+      'docs/changed.mdthree\n',
+      'docs/kept.mdkept\n',
+      'docs/new näme.mdrenamed\n',
+      'docs/private.mdprivate\n',
+      'docs/second.mdsecond\n',
+      'new/added.mdadded\n',
+      'new/empty.mdEmpty file.',
+      'run.sh#!/bin/sh\n',
+    ]);
+    expect(panel).not.toHaveTextContent(/\+\d|\+\w|\bnew file\b|Added|[Cc]hanged files|diff/);
+    // What the person can decide does not depend on the comparison.
+    expect(screen.getByRole('button', { name: 'Accept changes' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Reject changes' })).toBeEnabled();
+  });
+
+  it('says that the directory is empty when nobody knows which files were there', async () => {
+    const panel = await show({
+      isDirectoryEmpty: true,
+      turnChangedPaths: [],
+      changedPaths: [],
+      diffSummary: null,
+      patchPayload: null,
+      review: null,
+    });
+    expect(panel).toHaveTextContent(
+      'The directory is empty now. After a restore, OpenKit does not know which files were there before.'
+    );
+    expect(panel).not.toHaveTextContent(/\d+ files?/);
+  });
+
+  it('keeps status and counts when Core compared with the state before the restore', async () => {
+    const panel = await show({ comparisonScope: 'accepted_before_restore' });
+    expect(panel).toHaveTextContent(
+      'Changes since the state that was accepted before the restore.'
+    );
+    expect(panel).toHaveTextContent('+8 -0');
+    expect(screen.getAllByText('Added')).toHaveLength(9);
+    expect(screen.getByRole('button', { name: 'View diff' })).toBeInTheDocument();
+  });
+
+  it('shows the recorded patch as it is when the page does not know the comparison, and reads again', async () => {
+    const answer = GetTurnWorkspaceChangesResponseSchema.parse({
+      ...unknown,
+      comparisonScope: 'since_last_accepted',
+      turnChangedPaths: [],
+      changedPaths: ORDINARY_DIFF_PATHS,
+      patchPayload: {
+        mediaType: 'text/x-diff',
+        text: ORDINARY_DIFF,
+        bytes: ORDINARY_DIFF.length,
+        digest: 'sha256:ordinary',
+      },
+    });
+    const turnChanges = vi
+      .fn()
+      .mockResolvedValueOnce({ ...answer, comparisonScope: 'a_scope_of_a_later_core' })
+      .mockResolvedValue(answer);
+    renderPanel(makeClient({ turnChanges }));
+    const panel = await screen.findByTestId('turn-changes-panel');
+    expect(panel).toHaveTextContent('OpenKit cannot say here what these files were compared with');
+    fireEvent.click(screen.getByRole('button', { name: 'View recorded patch' }));
+    expect(panel.querySelector('pre')?.textContent).toBe(ORDINARY_DIFF);
+    expect(panel).not.toHaveTextContent(/here now|\d+ files?|Modified|Deleted|\+\d+ -\d+ /);
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Changes since the last accepted state.')).toBeInTheDocument();
+    expect(screen.getByText('Deleted')).toBeInTheDocument();
   });
 });

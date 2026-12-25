@@ -493,10 +493,8 @@ export function entryFromRun(run: TimelineRunEntry): TimelineEntry {
     plan: run.plan ? { itemId: run.plan.id } : null,
     stats: {
       stepCount: run.statistics.steps,
-      fileCount:
-        run.statistics.filesChanged > 0
-          ? run.statistics.filesChanged
-          : (run.statistics.collectedFilesChanged ?? 0),
+      fileCount: run.statistics.filesChanged,
+      collectedFileCount: run.statistics.collectedFilesChanged ?? 0,
       ...(failedCommandCount == null ? {} : { failedCommandCount }),
       ...(failedStepCount == null ? {} : { failedStepCount }),
     },

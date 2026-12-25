@@ -14,13 +14,13 @@ import {
   type ClosedFold,
   closedDecisionFold,
   closedDecisionLine,
-  filesChangedLabel,
   formatRunDuration,
   groupSteps,
   isStepItem,
   noteWindow,
   plainActorName,
   type RequestLifecycle,
+  runFilesLabel,
   stepsFoldLabel,
   summaryLine,
   voiceClass,
@@ -616,14 +616,14 @@ function RunEntryBody({
         >
           {timelineCopy.inspectRun}
         </ActionButton>
-        {factsScope && entry.stats.fileCount > 0 ? (
+        {factsScope && (entry.stats.fileCount > 0 || (entry.stats.collectedFileCount ?? 0) > 0) ? (
           <ActionButton
             isQuiet
             size="sm"
             aria-expanded={changesOpen}
             onPress={() => setChangesOpen((open) => !open)}
           >
-            {filesChangedLabel(entry.stats.fileCount)}
+            {runFilesLabel(entry.stats)}
           </ActionButton>
         ) : null}
       </div>

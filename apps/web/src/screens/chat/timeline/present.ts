@@ -73,6 +73,8 @@ export function formatRunDuration(ms: number): string {
 export interface StepStats {
   stepCount: number;
   fileCount: number;
+  /** The files that Core collected from the directory of the run. Not each of them has to be a change. */
+  collectedFileCount?: number;
   /** Absent when the server statistics did not include the field. Never a stand-in zero. */
   failedCommandCount?: number;
   /** Absent when the server statistics did not include the field. Never a stand-in zero. */
@@ -115,6 +117,13 @@ export function filesChangedLabel(count: number): string {
   return fillCopy(count === 1 ? timelineCopy.fileChanged : timelineCopy.filesChanged, { count });
 }
 
+/** What is known about the files of a run: the changes that it reported, else the files collected. */
+export function runFilesLabel({ fileCount, collectedFileCount = 0 }: StepStats): string {
+  if (fileCount > 0 || collectedFileCount === 0) return filesChangedLabel(fileCount);
+  const copy = collectedFileCount === 1 ? timelineCopy.collectedFile : timelineCopy.collectedFiles;
+  return fillCopy(copy, { count: collectedFileCount });
+}
+
 /** Summary counted from records. The actor is already a plain name. */
 export function summaryLine(input: {
   actor: string;
@@ -133,7 +142,7 @@ export function summaryLine(input: {
     input.actor,
     pace,
     fillCopy(timelineCopy.stepsFold, { count: input.stats.stepCount }),
-    filesChangedLabel(input.stats.fileCount),
+    runFilesLabel(input.stats),
     commands == null ? null : fillCopy(timelineCopy.commandsFailed, { count: commands }),
   ]
     .filter((part) => part != null)

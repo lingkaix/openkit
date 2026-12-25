@@ -36,6 +36,13 @@ import {
   workspaceSyncCommandError,
   workspaceSyncStatusLabel,
 } from './data';
+import {
+  ComparisonNote,
+  FilesHereNow,
+  filesComparison,
+  filesHereNowLabel,
+  PATCH_WORDS,
+} from './files-comparison';
 
 const REVIEW_ACTIONS: ReadonlyArray<{
   label: string;
@@ -239,6 +246,8 @@ function WorkspaceSyncSections({
               const noticeableChecks = item.review.validation.filter(
                 (check) => check.status !== 'passed'
               );
+              const comparison = filesComparison(item.comparisonScope);
+              const { view } = comparison;
               return (
                 <ListRow key={item.review.id} className="w-full min-w-0 items-start">
                   <div className="flex w-full min-w-0 flex-1 flex-col gap-3">
@@ -259,16 +268,32 @@ function WorkspaceSyncSections({
                     {item.review.status === 'pending' ? (
                       <>
                         {item.changeSet.changedPaths.map((path) => (
-                          <ChangedPathPreview key={path.path} path={path} />
+                          <ChangedPathPreview
+                            key={path.path}
+                            path={path}
+                            compared={view === 'changes'}
+                          />
                         ))}
-                        <p className="text-sm text-fg">
-                          {filesChangedLabel(item.review.diffSummary.filesChanged)}, +
-                          {item.review.diffSummary.additions} added, -
-                          {item.review.diffSummary.deletions} deleted
-                        </p>
+                        {view === 'recorded-patch' ? null : (
+                          <p className="text-sm text-fg">
+                            {view === 'changes'
+                              ? `${filesChangedLabel(item.review.diffSummary.filesChanged)}, +${item.review.diffSummary.additions} added, -${item.review.diffSummary.deletions} deleted`
+                              : filesHereNowLabel(item.changeSet.changedPaths.length)}
+                          </p>
+                        )}
+                        {/* For the files here now the summary that Core wrote, above, already says why. */}
+                        {view === 'files-here-now' ? null : (
+                          <ComparisonNote
+                            comparison={comparison}
+                            onRetry={onRetryReview}
+                            className="text-sm text-fg"
+                          />
+                        )}
                         {item.patchPayload?.text ? (
                           <details>
-                            <summary className="cursor-pointer text-sm text-fg">View diff</summary>
+                            <summary className="cursor-pointer text-sm text-fg">
+                              View {PATCH_WORDS[view].patch}
+                            </summary>
                             <InlineOutput
                               byteLength={
                                 workspaceSyncReviewPatchBytes(item.patchPayload).byteLength
@@ -280,15 +305,23 @@ function WorkspaceSyncSections({
                                 artifactVersion: 1,
                               })}
                             >
-                              <pre className="mt-2 whitespace-pre-wrap font-mono text-xs text-fg-muted">
-                                {new TextDecoder().decode(
-                                  workspaceSyncReviewPatchBytes(item.patchPayload)
-                                )}
-                              </pre>
+                              {view === 'files-here-now' ? (
+                                <FilesHereNow
+                                  patch={new TextDecoder().decode(
+                                    workspaceSyncReviewPatchBytes(item.patchPayload)
+                                  )}
+                                />
+                              ) : (
+                                <pre className="mt-2 whitespace-pre-wrap font-mono text-xs text-fg-muted">
+                                  {new TextDecoder().decode(
+                                    workspaceSyncReviewPatchBytes(item.patchPayload)
+                                  )}
+                                </pre>
+                              )}
                             </InlineOutput>
                           </details>
                         ) : (
-                          <p className="text-sm text-fg">No text diff was recorded.</p>
+                          <p className="text-sm text-fg">{PATCH_WORDS[view].none}</p>
                         )}
                         {inspectedArtifactId === item.artifactId ? (
                           <InspectedWorkspaceArtifact artifactId={item.artifactId} />
@@ -659,12 +692,14 @@ type RecoveryRecord = WorkspaceSyncProjection['recovery'][number];
  *
  * @param props One change-set path from the authoritative pending review.
  */
-function ChangedPathPreview({ path }: { path: ChangedPath }) {
+function ChangedPathPreview({ path, compared }: { path: ChangedPath; compared: boolean }) {
   return (
     <div className="mt-2 flex flex-col gap-1">
       <p className="text-sm text-fg">{path.path}</p>
-      {path.oldPath ? <p className="text-xs text-fg-muted">{path.oldPath}</p> : null}
-      <StatusLight tone="neutral">{workspaceSyncStatusLabel(path.status)}</StatusLight>
+      {compared && path.oldPath ? <p className="text-xs text-fg-muted">{path.oldPath}</p> : null}
+      {compared ? (
+        <StatusLight tone="neutral">{workspaceSyncStatusLabel(path.status)}</StatusLight>
+      ) : null}
       {path.binaryReview ? (
         <>
           <p className="text-xs text-fg">{path.binaryReview.summary}</p>
@@ -676,8 +711,12 @@ function ChangedPathPreview({ path }: { path: ChangedPath }) {
           </p>
         </>
       ) : null}
-      {path.oldPermissions ? <p className="text-xs text-fg-muted">{path.oldPermissions}</p> : null}
-      {path.newPermissions ? <p className="text-xs text-fg-muted">{path.newPermissions}</p> : null}
+      {compared && path.oldPermissions ? (
+        <p className="text-xs text-fg-muted">{path.oldPermissions}</p>
+      ) : null}
+      {compared && path.newPermissions ? (
+        <p className="text-xs text-fg-muted">{path.newPermissions}</p>
+      ) : null}
     </div>
   );
 }

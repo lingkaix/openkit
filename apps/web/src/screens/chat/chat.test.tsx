@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { useWorkspaceStore } from '../workspace-store';
+import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from '../workspace-sync/__fixtures__/ordinary-diff';
 import { chatKeys } from './data';
 
 const THREAD = {
@@ -6627,65 +6628,107 @@ describe('conversation artifact inspection', () => {
     expect(message).toHaveFocus();
   });
 
-  it('makes recorded workspace paths and patch readable without treating the snapshot as a current decision', async () => {
-    const user = userEvent.setup();
-    const body = JSON.stringify({
-      changeSet: {
-        id: 'cs1',
-        workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
-        resourceId: 'default',
-        materializationRecordId: 'mat1',
-        inputSnapshotId: 'snap1',
-        strategy: 'git',
-        base: { commit: 'abc', contentDigest: null },
-        head: { commit: 'def', contentDigest: null },
-        changedPaths: [{ path: 'example.txt', status: 'added', binary: false }],
-        patch: { ref: 'artifact://patch', digest: 'sha256:patch', bytes: 8 },
-        bundle: null,
-        artifactIds: ['ar_00000000-0000-7494-9abc-bc7b8306139b'],
-        evidenceRefs: [],
-        redaction: { status: 'redacted', notes: [] },
-        createdAt: reference.createdAt,
-      },
-      patchPayload: {
-        mediaType: 'text/x-diff',
-        text: '+new line',
-        bytes: 8,
-        digest: 'sha256:patch',
-      },
-      review: {
-        id: 'review1',
-        changeSetId: 'cs1',
-        workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
-        status: 'pending',
-        staging: { strategy: 'git_worktree', ref: 'staging://review1', branch: null },
-        diffSummary: { filesChanged: 1, additions: 1, deletions: 0 },
-        riskSummary: 'One changed path.',
-        validation: [],
-        actionCenterRowId: 'ws_00000000-0000-760b-95ac-b784a71280a8:review1',
-        createdAt: reference.createdAt,
-        updatedAt: reference.createdAt,
-      },
-    });
-    renderApp(
-      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
-      makeClient({
-        'thread.items': vi.fn().mockResolvedValue({ items: [reference], nextCursor: null }),
-        'artifact.version-read': vi
-          .fn()
-          .mockResolvedValue(retainedVersion({ ...artifact, content: { format: 'json', body } })),
-      })
-    );
-    await user.click((await screen.findAllByRole('button', { name: 'View content' }))[0]);
-    const dialog = await screen.findByRole('dialog');
-    expect(await within(dialog).findByText('example.txt')).toBeInTheDocument();
-    expect(within(dialog).getByText('+new line')).toBeInTheDocument();
-    expect(within(dialog).getByText('Type: Workspace change review')).toBeInTheDocument();
-    expect(
-      within(dialog).getByText(/Current review decisions are available in Workspace changes/)
-    ).toBeInTheDocument();
-    expect(within(dialog).queryByRole('button', { name: 'Accept' })).not.toBeInTheDocument();
-  });
+  /** The recorded patch of files that Core compared with an empty directory. */
+  const CONTENT_PATCH = 'diff --git a/example.txt b/example.txt\n@@ -0,0 +1 @@\n+new line\n';
+  const CONTENT_PATHS = [{ path: 'example.txt', status: 'added' as const, binary: false }];
+
+  it.each([
+    ['since_last_accepted', ORDINARY_DIFF, ORDINARY_DIFF_PATHS],
+    ['accepted_unknown', CONTENT_PATCH, CONTENT_PATHS],
+    ['no answer', ORDINARY_DIFF, ORDINARY_DIFF_PATHS],
+  ])(
+    'makes recorded workspace paths and patch readable without treating the snapshot as a current decision (%s)',
+    async (scope, recordedPatch, changedPaths) => {
+      const user = userEvent.setup();
+      const readReview = vi.fn().mockResolvedValue({
+        comparisonScope: scope === 'no answer' ? 'since_last_accepted' : scope,
+      });
+      if (scope === 'no answer') readReview.mockRejectedValueOnce(new Error('down'));
+      const body = JSON.stringify({
+        changeSet: {
+          id: 'cs1',
+          workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
+          resourceId: 'default',
+          materializationRecordId: 'mat1',
+          inputSnapshotId: 'snap1',
+          strategy: 'git',
+          base: { commit: 'abc', contentDigest: null },
+          head: { commit: 'def', contentDigest: null },
+          changedPaths,
+          patch: { ref: 'artifact://patch', digest: 'sha256:patch', bytes: 8 },
+          bundle: null,
+          artifactIds: ['ar_00000000-0000-7494-9abc-bc7b8306139b'],
+          evidenceRefs: [],
+          redaction: { status: 'redacted', notes: [] },
+          createdAt: reference.createdAt,
+        },
+        patchPayload: {
+          mediaType: 'text/x-diff',
+          text: recordedPatch,
+          bytes: recordedPatch.length,
+          digest: 'sha256:patch',
+        },
+        review: {
+          id: 'review1',
+          changeSetId: 'cs1',
+          workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
+          status: 'pending',
+          staging: { strategy: 'git_worktree', ref: 'staging://review1', branch: null },
+          diffSummary: { filesChanged: 1, additions: 1, deletions: 0 },
+          riskSummary: 'One changed path.',
+          validation: [],
+          actionCenterRowId: 'ws_00000000-0000-760b-95ac-b784a71280a8:review1',
+          createdAt: reference.createdAt,
+          updatedAt: reference.createdAt,
+        },
+      });
+      renderApp(
+        '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+        makeClient({
+          'thread.items': vi.fn().mockResolvedValue({ items: [reference], nextCursor: null }),
+          'artifact.version-read': vi
+            .fn()
+            .mockResolvedValue(retainedVersion({ ...artifact, content: { format: 'json', body } })),
+          'sync.review-read': readReview,
+        })
+      );
+      await user.click((await screen.findAllByRole('button', { name: 'View content' }))[0]);
+      const dialog = await screen.findByRole('dialog');
+      const patchAsRecorded = () =>
+        within(dialog).findByText(
+          (_, node) => node?.tagName === 'PRE' && node.textContent === recordedPatch
+        );
+      if (scope === 'no answer') {
+        expect(await within(dialog).findByText('Recorded patch')).toBeInTheDocument();
+        expect(await patchAsRecorded()).toBeInTheDocument();
+        expect(within(dialog).getByText('docs/gone.md')).toBeInTheDocument();
+        expect(dialog).toHaveTextContent(
+          'OpenKit cannot say here what these files were compared with'
+        );
+        expect(dialog).not.toHaveTextContent('here now');
+        expect(within(dialog).queryByText('deleted')).not.toBeInTheDocument();
+        await user.click(within(dialog).getByRole('button', { name: 'Try again' }));
+      }
+      if (scope === 'accepted_unknown') {
+        const content = await within(dialog).findByRole('list', {
+          name: 'Content of the files here now',
+        });
+        expect(content).toHaveTextContent('example.txtnew line');
+        expect(within(dialog).queryByText('added')).not.toBeInTheDocument();
+      } else {
+        expect(
+          await within(dialog).findByText('Changes since the last accepted state.')
+        ).toBeInTheDocument();
+        expect(within(dialog).getByText('deleted')).toBeInTheDocument();
+        expect(await patchAsRecorded()).toBeInTheDocument();
+      }
+      expect(within(dialog).getByText('Type: Workspace change review')).toBeInTheDocument();
+      expect(
+        within(dialog).getByText(/Current review decisions are available in Workspace changes/)
+      ).toBeInTheDocument();
+      expect(within(dialog).queryByRole('button', { name: 'Accept' })).not.toBeInTheDocument();
+    }
+  );
 });
 
 describe('approval decision evidence', () => {

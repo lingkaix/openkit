@@ -7,6 +7,13 @@ import { useConnection, useOptionalCoreClient } from '../../../app/core-client';
 import { Badge, Button, InlineAlert, StatusLight, type StatusTone } from '../../../primitives';
 import { capInlineOutput, utf8ByteLength } from '../../../primitives/inline-output';
 import { workspaceSyncKeys, workspaceSyncStatusLabel } from '../../workspace-sync/data';
+import {
+  ComparisonNote,
+  FilesHereNow,
+  filesComparison,
+  filesHereNowLabel,
+  PATCH_WORDS,
+} from '../../workspace-sync/files-comparison';
 import { chatKeys, type TurnWorkspaceChanges, useTurnWorkspaceChanges } from '../data';
 
 function reviewStatusTone(status: string): StatusTone {
@@ -45,12 +52,6 @@ function decisionErrorCopy(error: unknown): string {
   return "Couldn't record that decision. Try again.";
 }
 
-function comparisonScopeCopy(scope: TurnWorkspaceChanges['comparisonScope']): string | null {
-  if (scope === 'since_last_accepted') return 'Changes since the last accepted state';
-  if (scope === 'since_work_start') return 'Changes since the start of the work (Git)';
-  return null;
-}
-
 function pathStatusLabel(status: string): string {
   if (status === 'reverted') return 'Reverted';
   return workspaceSyncStatusLabel(status);
@@ -77,6 +78,45 @@ function decodePatchText(patchPayload: TurnWorkspaceChanges['patchPayload']): st
   } catch {
     return null;
   }
+}
+
+/** The collected paths. Without a comparison a path claims no change. */
+function PathList({
+  label,
+  entries,
+  compared,
+}: {
+  label: string;
+  entries: readonly (
+    | TurnWorkspaceChanges['turnChangedPaths'][number]
+    | TurnWorkspaceChanges['changedPaths'][number]
+  )[];
+  compared: boolean;
+}) {
+  return (
+    <ul className="flex min-w-0 flex-col gap-1.5" aria-label={label}>
+      {entries.map((entry) => (
+        <li
+          key={entry.path}
+          className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 text-xs"
+        >
+          <span className="min-w-0 break-all font-mono text-fg">{entry.path}</span>
+          <span className="flex shrink-0 items-center gap-1">
+            {compared ? <Badge tone="neutral">{pathStatusLabel(entry.status)}</Badge> : null}
+            {entry.binary ? <Badge tone="neutral">binary</Badge> : null}
+            {compared &&
+            entry.oldPermissions &&
+            entry.newPermissions &&
+            entry.oldPermissions !== entry.newPermissions ? (
+              <span className="font-mono text-fg-muted">
+                {entry.oldPermissions}→{entry.newPermissions}
+              </span>
+            ) : null}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 function TurnChangesPanelConnected({
@@ -170,10 +210,18 @@ function TurnChangesPanelConnected({
   const review = data.review;
   const isSuperseded = review?.status === 'pending' && Boolean(review.superseded);
   const patchText = decodePatchText(data.patchPayload);
-  const scopeLabel = comparisonScopeCopy(data.comparisonScope);
+  const comparison = filesComparison(data.comparisonScope);
+  const { view } = comparison;
+  const compared = view === 'changes';
+  const heading = {
+    changes: 'Changed files',
+    'files-here-now': 'Files here now',
+    'recorded-patch': 'Recorded patch',
+  }[view];
   const turnPaths = data.turnChangedPaths ?? [];
   const cumulativePaths = data.changedPaths ?? [];
   const showSeparateCumulative =
+    compared &&
     data.turnAttribution === 'exact' &&
     turnPaths.length > 0 &&
     cumulativePaths.length > 0 &&
@@ -189,23 +237,27 @@ function TurnChangesPanelConnected({
   return (
     <section
       className="mt-3 flex min-w-0 flex-col gap-2 rounded-ok-md border border-border bg-layer-1 p-3"
-      aria-label="Changed files"
+      aria-label={heading}
       data-testid="turn-changes-panel"
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h3 className="text-xs font-bold text-fg">Changed files</h3>
-          <Badge tone="neutral">
-            {showSeparateCumulative
-              ? `${turnFilesCount} ${turnFilesCount === 1 ? 'file' : 'files'} in this run`
-              : data.turnAttribution === 'unavailable_prior_turn'
-                ? `${reviewFilesCount} ${reviewFilesCount === 1 ? 'file' : 'files'} in review`
-                : `${turnFilesCount} ${turnFilesCount === 1 ? 'file' : 'files'}`}
-          </Badge>
+          <h3 className="text-xs font-bold text-fg">{heading}</h3>
+          {view === 'recorded-patch' || (data.isDirectoryEmpty && !compared) ? null : (
+            <Badge tone="neutral">
+              {!compared
+                ? filesHereNowLabel(cumulativePaths.length)
+                : showSeparateCumulative
+                  ? `${turnFilesCount} ${turnFilesCount === 1 ? 'file' : 'files'} in this run`
+                  : data.turnAttribution === 'unavailable_prior_turn'
+                    ? `${reviewFilesCount} ${reviewFilesCount === 1 ? 'file' : 'files'} in review`
+                    : `${turnFilesCount} ${turnFilesCount === 1 ? 'file' : 'files'}`}
+            </Badge>
+          )}
           {showSeparateCumulative ? (
             <Badge tone="neutral">{reviewFilesCount} total in review</Badge>
           ) : null}
-          {additions > 0 || deletions > 0 ? (
+          {compared && (additions > 0 || deletions > 0) ? (
             <span className="font-mono text-xs text-fg-muted">
               +{additions} -{deletions}
               {showSeparateCumulative || data.turnAttribution === 'unavailable_prior_turn'
@@ -225,9 +277,19 @@ function TurnChangesPanelConnected({
         ) : null}
       </div>
 
-      {scopeLabel ? <p className="text-xs text-fg-muted">{scopeLabel}.</p> : null}
+      {data.isDirectoryEmpty ? (
+        <p className="text-xs text-fg-muted">
+          The directory is empty now.
+          {view === 'files-here-now'
+            ? ' After a restore, OpenKit does not know which files were there before.'
+            : null}
+        </p>
+      ) : null}
+      {view === 'files-here-now' && data.isDirectoryEmpty ? null : (
+        <ComparisonNote comparison={comparison} onRetry={() => void query.refetch()} />
+      )}
 
-      {data.turnAttribution === 'unavailable_prior_turn' ? (
+      {compared && data.turnAttribution === 'unavailable_prior_turn' ? (
         <p className="text-xs text-fg-muted">
           An earlier run&apos;s files were unavailable, so OpenKit cannot tell which run made each
           change below.
@@ -244,7 +306,13 @@ function TurnChangesPanelConnected({
         </p>
       ) : review?.status === 'pending' ? (
         <p className="text-xs text-fg-muted">
-          Review these non-Git changes before accepting or rejecting them.
+          {
+            {
+              changes: 'Review these non-Git changes before accepting or rejecting them.',
+              'files-here-now': 'Read these files before accepting or rejecting them.',
+              'recorded-patch': 'Read the recorded patch before accepting or rejecting it.',
+            }[view]
+          }
         </p>
       ) : review?.status === 'accepted' ? (
         <p className="text-xs text-fg-muted">
@@ -259,77 +327,57 @@ function TurnChangesPanelConnected({
 
       {review && review.previouslyRefused && review.previouslyRefused.paths.length > 0 ? (
         <p className="text-xs text-fg-muted" data-testid="previously-refused-notice">
-          {review.previouslyRefused.paths.length === 1
-            ? 'Includes a previously rejected change: '
-            : 'Includes previously rejected changes: '}
+          {!compared
+            ? 'Files that were rejected before: '
+            : review.previouslyRefused.paths.length === 1
+              ? 'Includes a previously rejected change: '
+              : 'Includes previously rejected changes: '}
           <span className="font-mono">{review.previouslyRefused.paths.join(', ')}</span>. Accepting
-          this review accepts the full diff shown.
+          this review accepts{' '}
+          {
+            {
+              changes: 'the full diff',
+              'files-here-now': 'all files',
+              'recorded-patch': 'the full recorded patch',
+            }[view]
+          }{' '}
+          shown.
         </p>
       ) : null}
 
-      {data.turnAttribution === 'exact' && turnPaths.length > 0 ? (
+      {compared && data.turnAttribution === 'exact' && turnPaths.length > 0 ? (
         <div className="flex min-w-0 flex-col gap-1">
           {showSeparateCumulative ? (
             <p className="text-xs font-medium text-fg">Changed in this run</p>
           ) : null}
-          <ul className="flex min-w-0 flex-col gap-1.5" aria-label="Changed file list">
-            {turnPaths.map((entry) => (
-              <li
-                key={`turn:${entry.path}`}
-                className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 text-xs"
-              >
-                <span className="min-w-0 break-all font-mono text-fg">{entry.path}</span>
-                <span className="flex shrink-0 items-center gap-1">
-                  <Badge tone="neutral">{pathStatusLabel(entry.status)}</Badge>
-                  {entry.binary ? <Badge tone="neutral">binary</Badge> : null}
-                  {entry.oldPermissions &&
-                  entry.newPermissions &&
-                  entry.oldPermissions !== entry.newPermissions ? (
-                    <span className="font-mono text-fg-muted">
-                      {entry.oldPermissions}→{entry.newPermissions}
-                    </span>
-                  ) : null}
-                </span>
-              </li>
-            ))}
-          </ul>
+          <PathList label="Changed file list" entries={turnPaths} compared />
         </div>
       ) : null}
 
       {cumulativePaths.length > 0 &&
-      (data.turnAttribution !== 'exact' || showSeparateCumulative || turnPaths.length === 0) ? (
+      (!compared ||
+        data.turnAttribution !== 'exact' ||
+        showSeparateCumulative ||
+        turnPaths.length === 0) ? (
         <div className="flex min-w-0 flex-col gap-1">
           {showSeparateCumulative ? (
             <p className="text-xs font-medium text-fg-muted">
               All unaccepted changes in this review
             </p>
           ) : null}
-          <ul
-            className="flex min-w-0 flex-col gap-1.5"
-            aria-label={
-              showSeparateCumulative ? 'Cumulative review file list' : 'Changed file list'
+          <PathList
+            label={
+              view === 'files-here-now'
+                ? 'Files here now'
+                : view === 'recorded-patch'
+                  ? 'Files in the recorded patch'
+                  : showSeparateCumulative
+                    ? 'Cumulative review file list'
+                    : 'Changed file list'
             }
-          >
-            {cumulativePaths.map((entry) => (
-              <li
-                key={`cum:${entry.path}`}
-                className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 text-xs"
-              >
-                <span className="min-w-0 break-all font-mono text-fg">{entry.path}</span>
-                <span className="flex shrink-0 items-center gap-1">
-                  <Badge tone="neutral">{pathStatusLabel(entry.status)}</Badge>
-                  {entry.binary ? <Badge tone="neutral">binary</Badge> : null}
-                  {entry.oldPermissions &&
-                  entry.newPermissions &&
-                  entry.oldPermissions !== entry.newPermissions ? (
-                    <span className="font-mono text-fg-muted">
-                      {entry.oldPermissions}→{entry.newPermissions}
-                    </span>
-                  ) : null}
-                </span>
-              </li>
-            ))}
-          </ul>
+            entries={cumulativePaths}
+            compared={compared}
+          />
         </div>
       ) : null}
 
@@ -341,19 +389,23 @@ function TurnChangesPanelConnected({
             aria-expanded={diffOpen}
             onPress={() => setDiffOpen((open) => !open)}
           >
-            {diffOpen ? 'Hide diff' : 'View diff'}
+            {`${diffOpen ? 'Hide' : 'View'} ${PATCH_WORDS[view].patch}`}
           </Button>
           {diffOpen ? (
             <div className="mt-2 max-w-full overflow-x-auto rounded-ok-md border border-border bg-layer-2 p-2">
               {capInlineOutput(
                 utf8ByteLength(patchText),
-                <pre className="whitespace-pre font-mono text-xs text-fg">{patchText}</pre>
+                view === 'files-here-now' ? (
+                  <FilesHereNow patch={patchText} />
+                ) : (
+                  <pre className="whitespace-pre font-mono text-xs text-fg">{patchText}</pre>
+                )
               )}
             </div>
           ) : null}
         </div>
       ) : cumulativePaths.length > 0 ? (
-        <p className="text-xs text-fg-muted">No text diff was recorded for these changes.</p>
+        <p className="text-xs text-fg-muted">{PATCH_WORDS[view].none}</p>
       ) : null}
 
       {decide.isError ? (

@@ -18,9 +18,14 @@ export type WorkspaceRecoveryDecision = Parameters<
   CoreClient['operations']['sync.recovery-decide']
 >[0]['decision'];
 
+/** One review with what Core compared its files with. */
+type WorkspaceSyncReview = Awaited<ReturnType<CoreClient['operations']['sync.review-read']>>;
+
 /** Joined selected-Workspace Workspace Sync collections used by the product UI. */
 export type WorkspaceSyncProjection = {
-  reviews: Awaited<ReturnType<CoreClient['operations']['sync.review-list']>>['items'];
+  /** Only a review that waits for a decision was read alone, so only that one names its comparison. */
+  reviews: (Awaited<ReturnType<CoreClient['operations']['sync.review-list']>>['items'][number] &
+    Pick<WorkspaceSyncReview, 'comparisonScope'>)[];
   snapshots: Awaited<ReturnType<CoreClient['operations']['sync.input-snapshot-list']>>['items'];
   materializations: Awaited<
     ReturnType<CoreClient['operations']['sync.materialization-list']>
@@ -60,6 +65,23 @@ export function useWorkspaceSyncProjection(workspaceId: string | null) {
     queryKey: workspaceSyncKeys.projection(workspaceId ?? ''),
     queryFn: () => loadWorkspaceSyncProjection(client, workspaceId as string),
     enabled: Boolean(workspaceId),
+    retry: false,
+  });
+}
+
+/** Reads one review again for what Core compared its files with. A recorded Artifact does not hold it. */
+export function useReviewComparisonScope(workspaceId: string | null, reviewId: string | null) {
+  const client = useCoreClient();
+  return useQuery({
+    queryKey: [...workspaceSyncKeys.projection(workspaceId ?? ''), 'comparison', reviewId],
+    queryFn: async () => {
+      const review = await client.operations['sync.review-read']({
+        workspaceId: workspaceId as string,
+        reviewId: reviewId as string,
+      });
+      return review.comparisonScope ?? null;
+    },
+    enabled: Boolean(workspaceId && reviewId),
     retry: false,
   });
 }

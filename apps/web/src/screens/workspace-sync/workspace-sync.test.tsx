@@ -24,6 +24,7 @@ import { isSurfaceLive } from '../../app/flags';
 import { AppRoutes } from '../../app/routes';
 import { SURFACES, surfaceById } from '../../app/surfaces';
 import { useWorkspaceStore } from '../workspace-store';
+import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from './__fixtures__/ordinary-diff';
 
 const TIMESTAMP = '2026-07-21T12:00:00.000Z';
 const HOST_PATH = '/Users/secret/openkit-staging';
@@ -1334,6 +1335,93 @@ describe('Workspace changes', () => {
     if (pathname !== '/workspace-changes') {
       expect(isRegisteredLivePath(pathname)).toBe(true);
     }
+  });
+
+  it('shows the files of a review without a status or a count of lines when nobody knows the earlier files', async () => {
+    const user = userEvent.setup();
+    const patch = [
+      'diff --git a/docs/kept.md b/docs/kept.md',
+      'new file mode 100644',
+      '--- /dev/null',
+      '+++ b/docs/kept.md',
+      '@@ -0,0 +1,2 @@',
+      '+kept',
+      '++++ not a header',
+      '',
+    ].join('\n');
+    const item = {
+      ...PENDING_REVIEW,
+      changeSet: {
+        ...PENDING_REVIEW.changeSet,
+        changedPaths: [{ path: 'docs/kept.md', status: 'added' as const, binary: false }],
+      },
+      patchPayload: {
+        mediaType: 'text/x-diff' as const,
+        text: patch,
+        digest: 'sha256:kept',
+        bytes: patch.length,
+      },
+      review: {
+        ...PENDING_REVIEW.review,
+        diffSummary: { filesChanged: 1, additions: 2, deletions: 0 },
+        riskSummary:
+          'The directory has 1 file. OpenKit cannot read which files were accepted earlier.',
+      },
+    };
+    renderApp(
+      '/workspace-changes',
+      makeClient({
+        'sync.review-list': vi.fn().mockResolvedValue({ items: [item] }),
+        'sync.review-read': vi
+          .fn()
+          .mockResolvedValue({ ...item, comparisonScope: 'accepted_unknown' }),
+      })
+    );
+    const reviews = await screen.findByRole('region', { name: 'Reviews' });
+    expect(reviews).toHaveTextContent('1 file here now');
+    expect(reviews).toHaveTextContent(item.review.riskSummary);
+    const content = namedDisclosures('View content', reviews)[0]!;
+    await expandDisclosure(user, content);
+    expect(content.querySelector('pre')?.textContent).toBe('kept\n+++ not a header\n');
+    expect(reviews).not.toHaveTextContent(/Added|\+2|added,|deleted|View diff|new file mode/);
+    expect(within(reviews).getByRole('button', { name: `Accept ${item.review.id}` })).toBeEnabled();
+  });
+
+  it('shows the recorded patch of a review as it is when the page does not know the comparison, and reads again', async () => {
+    const user = userEvent.setup();
+    const item = {
+      ...PENDING_REVIEW,
+      changeSet: { ...PENDING_REVIEW.changeSet, changedPaths: ORDINARY_DIFF_PATHS },
+      patchPayload: {
+        mediaType: 'text/x-diff' as const,
+        text: ORDINARY_DIFF,
+        digest: 'sha256:ordinary',
+        bytes: ORDINARY_DIFF.length,
+      },
+    };
+    renderApp(
+      '/workspace-changes',
+      makeClient({
+        'sync.review-list': vi.fn().mockResolvedValue({ items: [item] }),
+        'sync.review-read': vi
+          .fn()
+          .mockResolvedValueOnce({ ...item, comparisonScope: 'a_scope_of_a_later_core' })
+          .mockResolvedValue({ ...item, comparisonScope: 'since_last_accepted' }),
+      })
+    );
+    const reviews = await screen.findByRole('region', { name: 'Reviews' });
+    expect(reviews).toHaveTextContent(
+      'OpenKit cannot say here what these files were compared with'
+    );
+    const patch = namedDisclosures('View recorded patch', reviews)[0]!;
+    await expandDisclosure(user, patch);
+    expect(patch.querySelector('pre')?.textContent).toBe(ORDINARY_DIFF);
+    expect(reviews).not.toHaveTextContent(/here now|Modified|Deleted|added,|deleted$/);
+    await user.click(within(reviews).getByRole('button', { name: 'Try again' }));
+    expect(
+      await within(reviews).findByText('Changes since the last accepted state.')
+    ).toBeInTheDocument();
+    expect(within(reviews).getByText('Deleted')).toBeInTheDocument();
   });
 
   it('leads review cards with a meaningful summary and keeps ids and patch behind expandable disclosures', async () => {

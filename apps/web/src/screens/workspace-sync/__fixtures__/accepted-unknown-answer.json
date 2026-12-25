@@ -1,0 +1,148 @@
+{
+  "workspaceId": "ws_01a2ac6e-ba2e-7ecb-873b-0c045cc8f635",
+  "threadId": "th_01a2ac6e-ba89-7967-ba61-1a544d569f50",
+  "turnId": "tu_01a2ac6e-d04b-79e2-8d8a-2041935b5f1c",
+  "status": "changed",
+  "sourceKind": "non_git",
+  "comparisonScope": "accepted_unknown",
+  "unchangedAcceptedCount": null,
+  "turnAttribution": "exact",
+  "unavailableCause": null,
+  "collectionId": "col_now",
+  "turnChangedPaths": [
+    {
+      "path": ".gitignore",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "docs/changed.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "docs/kept.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "docs/new näme.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "docs/private.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0600"
+    },
+    {
+      "path": "docs/second.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "new/added.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "new/empty.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "run.sh",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0755"
+    }
+  ],
+  "changedPaths": [
+    {
+      "path": ".gitignore",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "docs/changed.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "docs/kept.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "docs/new näme.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "docs/private.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0600"
+    },
+    {
+      "path": "docs/second.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "new/added.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "new/empty.md",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0644"
+    },
+    {
+      "path": "run.sh",
+      "status": "added",
+      "binary": false,
+      "newPermissions": "0755"
+    }
+  ],
+  "diffSummary": {
+    "filesChanged": 9,
+    "additions": 8,
+    "deletions": 0
+  },
+  "patchPayload": {
+    "mediaType": "text/x-diff",
+    "text": "diff --git a/.gitignore b/.gitignore\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..397b4a7624e35fa60563a9c03b1213d93f7b6546\n--- /dev/null\n+++ b/.gitignore\n@@ -0,0 +1 @@\n+*.log\ndiff --git a/docs/changed.md b/docs/changed.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..2bdf67abb163a4ffb2d7f3f0880c9fe5068ce782\n--- /dev/null\n+++ b/docs/changed.md\n@@ -0,0 +1 @@\n+three\ndiff --git a/docs/kept.md b/docs/kept.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..bd93009536360a2d96f2b097ac88b28f1fc8cdb4\n--- /dev/null\n+++ b/docs/kept.md\n@@ -0,0 +1 @@\n+kept\ndiff --git a/docs/new näme.md b/docs/new näme.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..b297ab5f7f1169a202469a6f398c6f2d6f38e013\n--- /dev/null\n+++ b/docs/new näme.md\t\n@@ -0,0 +1 @@\n+renamed\ndiff --git a/docs/private.md b/docs/private.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..3e18ebf09ec44c39a2f23f8f231b8900753e0597\n--- /dev/null\n+++ b/docs/private.md\n@@ -0,0 +1 @@\n+private\ndiff --git a/docs/second.md b/docs/second.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..e019be006cf33489e2d7f3f0880c9fe5068ce782\n--- /dev/null\n+++ b/docs/second.md\n@@ -0,0 +1 @@\n+second\ndiff --git a/new/added.md b/new/added.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..d5f7fc3f74f7dec08280f370a975b112e8f60818\n--- /dev/null\n+++ b/new/added.md\n@@ -0,0 +1 @@\n+added\ndiff --git a/new/empty.md b/new/empty.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\ndiff --git a/run.sh b/run.sh\nnew file mode 100755\nindex 0000000000000000000000000000000000000000..1a2485251c33a70432394c93fb89330ef214bfc9\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1 @@\n+#!/bin/sh\n",
+    "digest": "sha256:801cb3174048d59d14556dd89d84566335b1e32d4eb32f46302115438379fd53",
+    "bytes": 1815
+  },
+  "review": {
+    "reviewId": "wsr_44f377a3004e1b6f62cfce08",
+    "changeSetId": "wcs_46155f864a13b85830e327e1",
+    "artifactId": "ar_0bb1aa31-9cd4-5d25-af31-d13c498cf445",
+    "status": "pending",
+    "superseded": false,
+    "canDecide": false,
+    "previouslyRefused": {
+      "paths": [],
+      "reviewIds": []
+    },
+    "updatedAt": "2026-12-25T09:01:13.166Z"
+  }
+}

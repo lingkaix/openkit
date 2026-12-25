@@ -105,6 +105,8 @@ export const timelineCopy = {
   failedCount: '{count} failed',
   fileChanged: '{count} file changed',
   filesChanged: '{count} files changed',
+  collectedFile: '{count} file',
+  collectedFiles: '{count} files',
   commandsFailed: '{count} commands failed',
   earlierNotes: 'Earlier notes ({count})',
   earlierPlans: 'Earlier plans ({count})',

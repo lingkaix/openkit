@@ -101,7 +101,7 @@ test('a person reads, rejects and accepts the file changes of a run on a desktop
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${threadId}`);
 
-  const filesButton = page.getByRole('button', { name: '2 files changed' });
+  const filesButton = page.getByRole('button', { name: '2 files', exact: true });
   await expect(filesButton).toBeVisible({ timeout: 20_000 });
   await filesButton.click();
 
@@ -127,7 +127,7 @@ test('a person reads, rejects and accepts the file changes of a run on a desktop
   await stack.restartCore();
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.reload();
-  await page.getByRole('button', { name: '2 files changed' }).click();
+  await page.getByRole('button', { name: '2 files', exact: true }).click();
   await expect(
     page
       .getByTestId('turn-changes-panel')
@@ -161,7 +161,7 @@ test('a person reads, rejects and accepts the file changes of a run on a desktop
 
   await page.reload();
   // Turn 1 keeps its Rejected decision, never overwritten as replaced.
-  await page.getByRole('button', { name: '2 files changed' }).click();
+  await page.getByRole('button', { name: '2 files', exact: true }).click();
   await expect(
     page
       .getByTestId('turn-changes-panel')
@@ -172,7 +172,7 @@ test('a person reads, rejects and accepts the file changes of a run on a desktop
   ).toBeVisible();
 
   // Turn 2 reports its own 1 changed file next to the 3 files of the whole review and the notice of the rejected ones.
-  const turn2FilesButton = page.getByRole('button', { name: '1 file changed' });
+  const turn2FilesButton = page.getByRole('button', { name: '1 file', exact: true });
   await expect(turn2FilesButton).toBeVisible({ timeout: 20_000 });
   await turn2FilesButton.click();
 
