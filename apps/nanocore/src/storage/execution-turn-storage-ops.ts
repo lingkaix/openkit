@@ -2191,8 +2191,8 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
   },
 
   /**
-   * Reads the Workers that had this directory between two of its attachments. Neither the attachments
-   * nor the attempts go back with a Workspace.
+   * Reads the Workers that may have worked in this directory between two of its attachments. Neither
+   * the attachments nor the attempts go back with a Workspace.
    */
   listAttachedWorkers: {
     kind: 'read',
@@ -2218,15 +2218,22 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         input.afterGeneration,
         input.beforeGeneration ?? Number.MAX_SAFE_INTEGER
       );
-      return attached.flatMap(({ launchId }) =>
-        ctx.tx.all<UncollectedWorker>(
-          `SELECT launch_id AS launchId, input_ref AS packageSnapshotId
-           FROM scheduler_execution_attempts
-           WHERE workspace_id = ? AND launch_id = ? AND input_ref IS NOT NULL`,
+      return attached.flatMap(({ launchId }) => {
+        const attempt = ctx.tx.get<{
+          readonly disposition: string;
+          readonly packageSnapshotId: string | null;
+        }>(
+          `SELECT disposition, input_ref AS packageSnapshotId
+           FROM scheduler_execution_attempts WHERE workspace_id = ? AND launch_id = ?`,
           input.workspaceId,
           launchId
-        )
-      );
+        );
+        // Without it nobody knows which secrets this Worker had.
+        if (!attempt) refuseExecution('recovery_required', 'attached-worker-unknown', 'load');
+        const { packageSnapshotId } = attempt;
+        const hasWorked = mayHaveWorked(attempt, { isParticipant: false, backendState: null });
+        return hasWorked && packageSnapshotId ? [{ launchId, packageSnapshotId }] : [];
+      });
     },
   },
 

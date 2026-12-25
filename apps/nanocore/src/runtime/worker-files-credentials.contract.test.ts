@@ -189,6 +189,31 @@ it('closes a directory with the secret of an earlier Worker when that secret was
   expect((await runTask(core, host)).end).toMatchObject({ status: 'completed' });
 }, 120_000);
 
+it('goes on in a directory after a Worker that never got its Turn, when its secret was rotated', async () => {
+  const { core, host } = await openWorkersWithSecret(seed, secret);
+  const { workspaceId, administrator } = seed.team;
+  leaves(host, () => CLEAN);
+  const { task } = await runTask(core, host);
+  await released(core);
+  const { answer } = host;
+  host.answer = ({ operation }) =>
+    operation === 'session.open'
+      ? { disposition: 'refused', body: { reasonCode: 'dependency_failed' } }
+      : undefined;
+  expect((await runTask(core, host, task.threadId)).end).toMatchObject({ status: 'failed' });
+  await released(core);
+  host.answer = answer;
+  const { referenceId } = secret;
+  const rotation = { workspaceId, referenceId, material: 'value-after-the-rotation-91d3' };
+  ok(await core.call('vault.secret-rotate', rotation, administrator.session));
+
+  // It left no files, so nobody needs the value that it had.
+  leaves(host, () => Buffer.concat([CLEAN, Buffer.from('content:the next step\n')]));
+  const { end } = await runTask(core, host, task.threadId);
+  expect(end).toMatchObject({ status: 'completed' });
+  expect(host.turns).toHaveLength(2);
+}, 120_000);
+
 it('asks the Host again when it could not send the files', async () => {
   const { core, host } = await openWorkersWithSecret(seed, secret);
   const { workspaceId, owner } = seed.team;
