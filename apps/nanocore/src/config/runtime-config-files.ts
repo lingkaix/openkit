@@ -28,6 +28,7 @@ import {
   GatewayConfigSchema,
   getConfigSchemaCatalog,
   InternalRoleProfilesConfigWriteSchema,
+  isNonPublicWorkerSandboxNetworkHost,
   ModelCatalogSchema,
   OpenKitConfigSchema,
   parseResourceCatalogDocument,
@@ -1129,6 +1130,21 @@ export class RuntimeConfigFileService {
           ];
         }
       }
+      if (spec.kind === 'agent' || spec.kind === 'workspace') {
+        const retainedText = preloaded
+          ? readContentFromTree(preloaded, spec)
+          : existsSync(spec.absolutePath)
+            ? readCanonicalTextFile(spec.absolutePath)
+            : null;
+        const networkHostDiagnostics = validateNewSandboxNetworkGrantHosts(
+          spec,
+          result.data,
+          retainedText
+        );
+        if (networkHostDiagnostics.length > 0) {
+          return networkHostDiagnostics;
+        }
+      }
       if (
         spec.kind === 'server' ||
         spec.kind === 'user' ||
@@ -1886,6 +1902,106 @@ function schemaForKind(kind: RuntimeConfigFileKind): z.ZodType {
   }
 
   return WorkspaceConfigSchema;
+}
+
+interface SandboxNetworkGrantEntry {
+  readonly grantKey: string;
+  readonly id: string;
+  readonly host: string;
+  readonly jsonPath: string;
+}
+
+function extractSandboxNetworkGrantEntries(
+  kind: 'agent' | 'workspace',
+  parsedData: unknown
+): SandboxNetworkGrantEntry[] {
+  const entries: SandboxNetworkGrantEntry[] = [];
+  if (kind === 'agent') {
+    const agent = parsedData as {
+      readonly sandbox?: { readonly network?: ReadonlyArray<Record<string, unknown>> };
+    };
+    const grants = agent.sandbox?.network ?? [];
+    for (let i = 0; i < grants.length; i += 1) {
+      const grant = grants[i];
+      if (!grant || typeof grant.host !== 'string' || typeof grant.id !== 'string') continue;
+      entries.push({
+        grantKey: JSON.stringify(['agent', grant]),
+        id: grant.id,
+        host: grant.host,
+        jsonPath: `$.sandbox.network[${i}].host`,
+      });
+    }
+    return entries;
+  }
+  const workspace = parsedData as {
+    readonly workspace?: {
+      readonly agents?: ReadonlyArray<{
+        readonly agentId?: string;
+        readonly sandbox?: { readonly network?: ReadonlyArray<Record<string, unknown>> };
+      }>;
+    };
+  };
+  const agents = workspace.workspace?.agents ?? [];
+  for (let ai = 0; ai < agents.length; ai += 1) {
+    const binding = agents[ai];
+    const agentId = binding?.agentId ?? String(ai);
+    const grants = binding?.sandbox?.network ?? [];
+    for (let gi = 0; gi < grants.length; gi += 1) {
+      const grant = grants[gi];
+      if (!grant || typeof grant.host !== 'string' || typeof grant.id !== 'string') continue;
+      entries.push({
+        grantKey: JSON.stringify([agentId, grant]),
+        id: grant.id,
+        host: grant.host,
+        jsonPath: `$.workspace.agents[${ai}].sandbox.network[${gi}].host`,
+      });
+    }
+  }
+  return entries;
+}
+
+/**
+ * Refuses newly authored or edited Sandbox network grants that target non-public hosts while
+ * preserving edits to unrelated fields of retained files whose existing grants remain unchanged.
+ */
+function validateNewSandboxNetworkGrantHosts(
+  spec: RuntimeConfigFileSpec,
+  candidateData: unknown,
+  retainedText: string | null
+): RuntimeConfigFileDiagnostic[] {
+  if (spec.kind !== 'agent' && spec.kind !== 'workspace') return [];
+  const retainedKeys = new Set<string>();
+  if (retainedText !== null) {
+    try {
+      const retainedParsed = parseJsoncObject(retainedText);
+      const retainedResult =
+        spec.kind === 'workspace'
+          ? readRetainedV1(retainedParsed, (record) => WorkspaceConfigSchema.safeParse(record))
+          : AuthoredAgentConfigSchema.safeParse(retainedParsed);
+      if (retainedResult.success) {
+        for (const entry of extractSandboxNetworkGrantEntries(spec.kind, retainedResult.data)) {
+          retainedKeys.add(entry.grantKey);
+        }
+      }
+    } catch {
+      // Unparseable retained file grants no carry-over exemption.
+    }
+  }
+  const diagnostics: RuntimeConfigFileDiagnostic[] = [];
+  for (const entry of extractSandboxNetworkGrantEntries(spec.kind, candidateData)) {
+    if (!isNonPublicWorkerSandboxNetworkHost(entry.host)) continue;
+    if (retainedKeys.has(entry.grantKey)) continue;
+    diagnostics.push({
+      fileId: spec.relativePath,
+      severity: 'error',
+      code: 'invalid_sandbox_network_host',
+      message: `Sandbox network grant "${entry.id}" names the host "${entry.host}", which is not public. Sandbox network grants reach public addresses only. Remove the grant or name a public host.`,
+      source: spec.relativePath,
+      jsonPath: entry.jsonPath,
+      range: null,
+    });
+  }
+  return diagnostics;
 }
 
 /** Compares validated authored preferences only; it grants no Login use or activation authority. */

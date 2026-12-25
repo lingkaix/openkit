@@ -1,4 +1,7 @@
-import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import {
+  type AgentEnvironmentPackage,
+  isNonPublicWorkerSandboxNetworkHost,
+} from '@openkit/config-schema';
 import type { z } from 'zod';
 import type { ResolvedAgentManifest } from '../agents/setup-resolver.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
@@ -71,6 +74,10 @@ export function workerSandboxPolicy(
     if (grant.protocol !== 'rest')
       throw unsupported(
         `The network grant ${grant.id} asks for ${grant.protocol}. A Sandbox enforces only rest.`
+      );
+    if (isNonPublicWorkerSandboxNetworkHost(grant.host))
+      throw unsupported(
+        `The network grant ${grant.id} names the host ${grant.host}, which is not public. Sandbox network grants reach public addresses only. Remove the grant from the Agent or name a public host.`
       );
     const { id, port, protocol, binaries, purpose, scope } = grant;
     const publicAccess = 'publicAccess' in grant ? grant.publicAccess : undefined;
