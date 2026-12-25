@@ -1136,7 +1136,7 @@ class ResidentRuntime {
         }),
       ]);
       timerAbort.abort();
-      if (!timedOut && !session.failed) {
+      if (!timedOut && session.cleanupState === 'pending') {
         session.cleanupState = 'clean';
       }
     } catch {
