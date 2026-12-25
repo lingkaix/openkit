@@ -169,7 +169,7 @@ function compare(
       path,
       status: isSameContent ? 'mode_changed' : 'modified',
       binary: file.binary,
-      postBlobId: file.postBlobId,
+      postBlobId: isSameContent ? null : file.postBlobId,
       ...(isSameMode
         ? {}
         : { oldPermissions: before.permissions, newPermissions: file.newPermissions }),

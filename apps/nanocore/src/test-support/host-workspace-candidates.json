@@ -25,6 +25,18 @@
   },
   {
     "base": {
+      "manifest": "7a8dd9fac6a446993635a54f65fb4e20b8f782fb",
+      "tree": "32e21284e54749f1caaccfec20e5c0b70eb19375"
+    },
+    "head": {
+      "manifest": "8629defa7dd3b89a91077c082701d5b3ae4fd1c2",
+      "tree": "11df6b235f9aa12c526297e61cd2405f734a5395"
+    },
+    "name": "before_now",
+    "patch": "diff --git a/.gitignore b/.gitignore\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..397b4a7624e35fa60563a9c03b1213d93f7b6546\n--- /dev/null\n+++ b/.gitignore\n@@ -0,0 +1 @@\n+*.log\ndiff --git a/docs/changed.md b/docs/changed.md\nindex f719efd430d52bcfc8566a43b2eb655688d38871..2bdf67abb163a4ffb2d7f3f0880c9fe5068ce782 100644\n--- a/docs/changed.md\n+++ b/docs/changed.md\n@@ -1 +1 @@\n-two\n+three\ndiff --git a/docs/gone.md b/docs/gone.md\ndeleted file mode 100644\nindex 286c5f5776916d7d7d5849988ca9d83e722cf9c2..0000000000000000000000000000000000000000\n--- a/docs/gone.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\ndiff --git a/docs/new näme.md b/docs/new näme.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..b297ab5f7f1169a202469a6f398c6f2d6f38e013\n--- /dev/null\n+++ b/docs/new näme.md\t\n@@ -0,0 +1 @@\n+renamed\ndiff --git a/docs/old name.md b/docs/old name.md\ndeleted file mode 100644\nindex b297ab5f7f1169a202469a6f398c6f2d6f38e013..0000000000000000000000000000000000000000\n--- a/docs/old name.md\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-renamed\ndiff --git a/new/added.md b/new/added.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..d5f7fc3f74f7dec08280f370a975b112e8f60818\n--- /dev/null\n+++ b/new/added.md\n@@ -0,0 +1 @@\n+added\ndiff --git a/new/empty.md b/new/empty.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\ndiff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\nopenkit-full-mode-delta\n---- 0644 10 .gitignore\n---- 0644 17 docs/new näme.md\n---- 0755 3 new\n---- 0644 12 new/added.md\n---- 0644 12 new/empty.md\n0644 0755 6 run.sh\n"
+  },
+  {
+    "base": {
       "manifest": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
       "tree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
     },
@@ -46,5 +58,29 @@
     },
     "name": "later",
     "patch": "diff --git a/.gitignore b/.gitignore\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..397b4a7624e35fa60563a9c03b1213d93f7b6546\n--- /dev/null\n+++ b/.gitignore\n@@ -0,0 +1 @@\n+*.log\ndiff --git a/docs/changed.md b/docs/changed.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..2bdf67abb163a4ffb2d7f3f0880c9fe5068ce782\n--- /dev/null\n+++ b/docs/changed.md\n@@ -0,0 +1 @@\n+three\ndiff --git a/docs/kept.md b/docs/kept.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..bd93009536360a2d96f2b097ac88b28f1fc8cdb4\n--- /dev/null\n+++ b/docs/kept.md\n@@ -0,0 +1 @@\n+kept\ndiff --git a/docs/last.md b/docs/last.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..b25fa3fc473b6efd5ded03bcddbc4d37fc20674b\n--- /dev/null\n+++ b/docs/last.md\n@@ -0,0 +1 @@\n+last\ndiff --git a/docs/new näme.md b/docs/new näme.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..b297ab5f7f1169a202469a6f398c6f2d6f38e013\n--- /dev/null\n+++ b/docs/new näme.md\t\n@@ -0,0 +1 @@\n+renamed\ndiff --git a/docs/private.md b/docs/private.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..3e18ebf09ec44c39a2f23f8f231b8900753e0597\n--- /dev/null\n+++ b/docs/private.md\n@@ -0,0 +1 @@\n+private\ndiff --git a/docs/second.md b/docs/second.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..e019be006cf33489e2d0177a3837a2384eddebc5\n--- /dev/null\n+++ b/docs/second.md\n@@ -0,0 +1 @@\n+second\ndiff --git a/new/added.md b/new/added.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..d5f7fc3f74f7dec08280f370a975b112e8f60818\n--- /dev/null\n+++ b/new/added.md\n@@ -0,0 +1 @@\n+added\ndiff --git a/new/empty.md b/new/empty.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\ndiff --git a/run.sh b/run.sh\nnew file mode 100755\nindex 0000000000000000000000000000000000000000..1a2485251c33a70432394c93fb89330ef214bfc9\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1 @@\n+#!/bin/sh\nopenkit-full-mode-delta\n---- 0644 10 .gitignore\n---- 0755 4 docs\n---- 0644 15 docs/changed.md\n---- 0644 12 docs/kept.md\n---- 0644 12 docs/last.md\n---- 0644 17 docs/new näme.md\n---- 0600 15 docs/private.md\n---- 0644 14 docs/second.md\n---- 0700 3 new\n---- 0644 12 new/added.md\n---- 0644 12 new/empty.md\n---- 0755 6 run.sh\n"
+  },
+  {
+    "base": {
+      "manifest": "7a8dd9fac6a446993635a54f65fb4e20b8f782fb",
+      "tree": "32e21284e54749f1caaccfec20e5c0b70eb19375"
+    },
+    "head": {
+      "manifest": "20c145f1ea57f7d29a07d5043c81a817b24f71f9",
+      "tree": "6842f94c2ef638e20168e87b402543b9d95da44e"
+    },
+    "name": "mode_before",
+    "patch": "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\nopenkit-full-mode-delta\n0644 0600 14 docs/second.md\n0644 0755 6 run.sh\n"
+  },
+  {
+    "base": {
+      "manifest": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "tree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    },
+    "head": {
+      "manifest": "20c145f1ea57f7d29a07d5043c81a817b24f71f9",
+      "tree": "6842f94c2ef638e20168e87b402543b9d95da44e"
+    },
+    "name": "mode_after",
+    "patch": "diff --git a/docs/changed.md b/docs/changed.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..f719efd430d52bcfc8566a43b2eb655688d38871\n--- /dev/null\n+++ b/docs/changed.md\n@@ -0,0 +1 @@\n+two\ndiff --git a/docs/gone.md b/docs/gone.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..286c5f5776916d7d7d5849988ca9d83e722cf9c2\n--- /dev/null\n+++ b/docs/gone.md\n@@ -0,0 +1 @@\n+gone\ndiff --git a/docs/kept.md b/docs/kept.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..bd93009536360a2d96f2b097ac88b28f1fc8cdb4\n--- /dev/null\n+++ b/docs/kept.md\n@@ -0,0 +1 @@\n+kept\ndiff --git a/docs/old name.md b/docs/old name.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..b297ab5f7f1169a202469a6f398c6f2d6f38e013\n--- /dev/null\n+++ b/docs/old name.md\t\n@@ -0,0 +1 @@\n+renamed\ndiff --git a/docs/private.md b/docs/private.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..3e18ebf09ec44c39a2f23f8f231b8900753e0597\n--- /dev/null\n+++ b/docs/private.md\n@@ -0,0 +1 @@\n+private\ndiff --git a/docs/second.md b/docs/second.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..e019be006cf33489e2d0177a3837a2384eddebc5\n--- /dev/null\n+++ b/docs/second.md\n@@ -0,0 +1 @@\n+second\ndiff --git a/notes.log b/notes.log\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..bfa655111293037a5564088d1a9bbca4cbcf446b\n--- /dev/null\n+++ b/notes.log\n@@ -0,0 +1 @@\n+notes\ndiff --git a/run.sh b/run.sh\nnew file mode 100755\nindex 0000000000000000000000000000000000000000..1a2485251c33a70432394c93fb89330ef214bfc9\n--- /dev/null\n+++ b/run.sh\n@@ -0,0 +1 @@\n+#!/bin/sh\nopenkit-full-mode-delta\n---- 0755 4 docs\n---- 0644 15 docs/changed.md\n---- 0644 12 docs/gone.md\n---- 0644 12 docs/kept.md\n---- 0644 16 docs/old name.md\n---- 0600 15 docs/private.md\n---- 0600 14 docs/second.md\n---- 0644 9 notes.log\n---- 0755 6 run.sh\n"
   }
 ]

@@ -1022,7 +1022,7 @@ function samePathPostImage(a: CandidatePathFingerprint, b: CandidatePathFingerpr
 
 /**
  * Computes live which paths in `currentFingerprints` still carry the exact post-image of an
- * earlier refused (`rejected`) review on the same slot sharing the same `acceptedBase` (B-4).
+ * earlier refused (`rejected`) review on the same slot that has no later accepted review (B-4).
  * Never written into stored `riskSummary`.
  */
 export function computePreviouslyRefusedChanges(
@@ -1032,12 +1032,27 @@ export function computePreviouslyRefusedChanges(
     readonly rowid: number;
     readonly storageRef: string;
     readonly workSlot: string;
-    readonly acceptedBase: { readonly tree: string; readonly manifest: string };
   },
   currentFingerprints: ReadonlyMap<string, CandidatePathFingerprint>,
   canReadThread: (threadId: string) => boolean
 ): PreviouslyRefusedChanges {
   if (currentFingerprints.size === 0) return { paths: [], reviewIds: [] };
+  const lastAccepted = tx.get<{ readonly rowid: number | null }>(
+    `SELECT MAX(c.rowid) AS rowid
+     FROM workspace_snapshot_collections c
+     JOIN staged_workspace_reviews r
+       ON r.workspace_id = c.workspace_id AND r.change_set_id = c.change_set_id
+     WHERE c.workspace_id = ?
+       AND c.storage_ref = ?
+       AND c.work_slot = ?
+       AND c.rowid < ?
+       AND r.status = 'accepted'`,
+    workspaceId,
+    slot.storageRef,
+    slot.workSlot,
+    slot.rowid
+  );
+  const afterRowid = lastAccepted?.rowid ?? 0;
   const rows = tx.all<{
     readonly rowid: number;
     readonly schemaVersion: unknown;
@@ -1053,12 +1068,14 @@ export function computePreviouslyRefusedChanges(
      WHERE c.workspace_id = ?
        AND c.storage_ref = ?
        AND c.work_slot = ?
+       AND c.rowid > ?
        AND c.rowid < ?
        AND r.status = 'rejected'
      ORDER BY c.rowid ASC`,
     workspaceId,
     slot.storageRef,
     slot.workSlot,
+    afterRowid,
     slot.rowid
   );
   const matchedPaths = new Set<string>();
@@ -1072,9 +1089,7 @@ export function computePreviouslyRefusedChanges(
       continue;
     }
     const baseParsed = SnapshotPairSchema.safeParse(parsedResult.acceptedBase);
-    if (!baseParsed.success || !sameWorkspaceSnapshot(baseParsed.data, slot.acceptedBase)) {
-      continue;
-    }
+    if (!baseParsed.success) continue;
     let earlierThreadId: string | null = null;
     try {
       earlierThreadId = readRetainedV1(row, () =>
@@ -1537,7 +1552,6 @@ export function readTurnWorkspaceChangesInDb(
             rowid: row.rowid,
             storageRef: row.storage_ref,
             workSlot: row.work_slot,
-            acceptedBase,
           },
           files.pathFingerprints,
           canReadThread

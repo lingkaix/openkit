@@ -4668,6 +4668,9 @@ mod tests {
         now.insert("run.sh", ("#!/bin/sh\n", 0o755));
         let mut later = now.clone();
         later.insert("docs/last.md", ("last\n", 0o644));
+        let mut mode_only = second.clone();
+        mode_only.insert("docs/second.md", ("second\n", 0o600));
+        mode_only.insert("run.sh", ("#!/bin/sh\n", 0o755));
 
         // The permissions of the directory `new` change in the last step.
         let write = |root: &Path, state: &State, new_mode: u32| {
@@ -4684,8 +4687,11 @@ mod tests {
         let steps = [
             ("first", &empty, &first, 0o755),
             ("second", &first, &second, 0o755),
+            ("before_now", &second, &now, 0o755),
             ("now", &empty, &now, 0o755),
             ("later", &empty, &later, 0o700),
+            ("mode_before", &second, &mode_only, 0o755),
+            ("mode_after", &empty, &mode_only, 0o755),
         ];
         let sent = steps.map(|(name, before, after, new_mode)| {
             let fixture = Fixture::new();

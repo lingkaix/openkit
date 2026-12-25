@@ -333,7 +333,7 @@ export function parseWorkspaceCandidateDiff(candidate: Buffer): ParsedCandidateD
           ? 'mode_changed'
           : entry.status;
       const postBlobId =
-        status === 'deleted'
+        status === 'deleted' || status === 'mode_changed'
           ? null
           : (entry.postBlobId ??
             (entry.diffLines.length > 0

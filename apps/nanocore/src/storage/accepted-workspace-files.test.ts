@@ -235,4 +235,68 @@ describe('a directory whose accepted files the Host no longer has', () => {
     ]);
     expect(summaryOf(changes)).toBe('Worker changed 9 files (+8 / -0).');
   });
+
+  it('recognises a refused permission change after the base was reset', async () => {
+    decide(await collect('first'), 'accepted');
+    decide(await collect('second'), 'accepted');
+    const refused = await collect('mode_before');
+    decide(refused, 'rejected');
+    loseBase();
+
+    const changes = await collect('mode_after');
+
+    expect(changes.changedPaths).toEqual([
+      {
+        path: 'docs/second.md',
+        status: 'mode_changed',
+        binary: false,
+        oldPermissions: '0644',
+        newPermissions: '0600',
+      },
+      {
+        path: 'run.sh',
+        status: 'mode_changed',
+        binary: false,
+        oldPermissions: '0644',
+        newPermissions: '0755',
+      },
+    ]);
+    const expectedRefused = {
+      paths: ['docs/second.md', 'run.sh'],
+      reviewIds: [refused.review!.reviewId],
+    };
+    expect(changes.review?.previouslyRefused).toEqual(expectedRefused);
+    const reviewView = (await client().read(await target('read'), syncList, {
+      workspaceId: fixture.workspaceId,
+      caller: CORE_CALLER,
+      query: { kind: 'review', reviewId: changes.review!.reviewId },
+    })) as { readonly previouslyRefused?: unknown };
+    expect(reviewView.previouslyRefused).toEqual(expectedRefused);
+  });
+
+  it('keeps refusals since the last accept across a base reset, and drops refusals before an accept', async () => {
+    // Refused before any accept; shares added files with `now` so a missing accept boundary leaks it.
+    decide(await collect('now', 'refused_before_accept'), 'rejected');
+    decide(await collect('first'), 'accepted');
+    decide(await collect('second'), 'accepted');
+    const refusedAfterAccept = await collect('before_now');
+    decide(refusedAfterAccept, 'rejected');
+    loseBase();
+
+    const changes = await collect('now');
+
+    expect(changes.review?.previouslyRefused).toEqual({
+      paths: [
+        '.gitignore',
+        'docs/changed.md',
+        'docs/gone.md',
+        'docs/new näme.md',
+        'docs/old name.md',
+        'new/added.md',
+        'new/empty.md',
+        'run.sh',
+      ],
+      reviewIds: [refusedAfterAccept.review!.reviewId],
+    });
+  });
 });
