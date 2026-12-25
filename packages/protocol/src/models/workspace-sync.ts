@@ -120,31 +120,6 @@ export const WorkspaceMaterializationRecordSchema = z
   })
   .strict();
 
-/** Redacted backend transport reference retained for recovery. */
-export const BackendWorkspaceTransportRefSchema = z
-  .object({
-    kind: z.string().min(1),
-    ref: z.string().min(1),
-  })
-  .strict();
-
-/** NanoCore-owned backend workspace handle needed for restart recovery. */
-export const BackendWorkspaceHandleSchema = z
-  .object({
-    id: z.string().min(1),
-    workspaceId: WorkspaceIdSchema,
-    materializationRecordId: z.string().min(1),
-    backendKind: WorkspaceSynchronizationBackendKindSchema,
-    packageSnapshotId: z.string().min(1),
-    workerSessionId: z.string().min(1),
-    transportRefs: z.array(BackendWorkspaceTransportRefSchema),
-    cleanupStatus: z.enum(['pending', 'retained', 'cleaned', 'failed']),
-    retention: z.enum(['until-reconciliation', 'retain-for-debug', 'cleanup-requested']),
-    createdAt: TimestampSchema,
-    updatedAt: TimestampSchema,
-  })
-  .strict();
-
 /** Product-safe output reference declared by a worker output manifest. */
 export const WorkerOutputRefSchema = z
   .object({
@@ -487,11 +462,6 @@ export const WorkspaceMaterializationRecordReaderSchema =
     readinessEvidence: z.array(WorkspaceEvidenceRefReaderSchema),
   }).strip();
 
-/** Consumed retained backend handle; this observation grants no attachment authority. */
-export const BackendWorkspaceHandleReaderSchema = BackendWorkspaceHandleSchema.safeExtend({
-  transportRefs: z.array(BackendWorkspaceTransportRefSchema.strip()),
-}).strip();
-
 /** Consumed retained output observations, excluding unrecognized descriptive content. */
 export const WorkerOutputManifestReaderSchema = WorkerOutputManifestSchema.safeExtend({
   changedPaths: z.array(WorkspaceChangedPathReaderSchema),
@@ -717,8 +687,6 @@ export type WorkspaceSynchronizationResourceKind = z.infer<
 export type WorkspaceInputSnapshot = z.infer<typeof WorkspaceInputSnapshotSchema>;
 /** NanoCore-owned record describing a backend materialization effect. */
 export type WorkspaceMaterializationRecord = z.infer<typeof WorkspaceMaterializationRecordSchema>;
-/** NanoCore-owned backend workspace handle needed for restart recovery. */
-export type BackendWorkspaceHandle = z.infer<typeof BackendWorkspaceHandleSchema>;
 /** Product-safe output reference declared by a worker output manifest. */
 export type WorkerOutputRef = z.infer<typeof WorkerOutputRefSchema>;
 /** Worker-declared output ignored by NanoCore collection policy. */

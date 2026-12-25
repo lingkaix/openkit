@@ -209,7 +209,6 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'sync.apply-plan-list', disposition: { kind: 'live', surface: 'workspace-changes' } },
   { key: 'sync.apply-result-list', disposition: { kind: 'live', surface: 'workspace-changes' } },
   { key: 'sync.apply-result-read', disposition: { kind: 'live', surface: 'workspace-changes' } },
-  { key: 'sync.backend-handle-list', disposition: { kind: 'live', surface: 'workspace-changes' } },
   { key: 'sync.change-set-list', disposition: { kind: 'live', surface: 'workspace-changes' } },
   { key: 'sync.input-snapshot-list', disposition: { kind: 'live', surface: 'workspace-changes' } },
   { key: 'sync.materialization-list', disposition: { kind: 'live', surface: 'workspace-changes' } },

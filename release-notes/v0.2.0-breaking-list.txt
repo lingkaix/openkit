@@ -159,3 +159,4 @@
 - `knowledge.server.proposal.decide` `sha256:fc1283f736c5410f904daf2ca3c202d33f36c1671d95de40568cba33621a35ed` → `sha256:e4b808cc70ec024249b31229e4a2ea2b1ca29c818eb3c0a56bd2e0295da4514c` — Drop proposalDigest and redundant baseRevision from Server decision inputs and expose versionNumber.
 - `memory.forget.prepare` — The operation is retired; `memory.forget` now takes the page, its base revision, and a confirmation digest in one step, for the signed-in person only.
 - `knowledge.notebook.restore`, `memory.notebook.restore` — Now require the signed-in person; an agent or a Token can no longer run them.
+- `sync.backend-handle-list` — The operation is retired. No Core code writes backend workspace handles, the unused `backend_workspace_handles` table is dropped, and Execution Sandbox records own Worker environment release (scope-moves-1224).

@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readRetainedV1 } from '@openkit/protocol';
 import type {
-  BackendWorkspaceHandle,
   StagedWorkspaceReview,
   WorkerOutputManifest,
   WorkspaceApplyPlan,
@@ -294,7 +293,6 @@ export type FilesSyncListQuery =
   | { readonly kind: 'turn-changes'; readonly threadId: string; readonly turnId: string }
   | { readonly kind: 'input-snapshots' }
   | { readonly kind: 'materializations' }
-  | { readonly kind: 'backend-handles' }
   | { readonly kind: 'output-manifests' }
   | { readonly kind: 'change-sets' }
   | { readonly kind: 'staged-reviews' }
@@ -1088,7 +1086,6 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       | StoredTurnWorkspaceChanges
       | WorkspaceInputSnapshot[]
       | WorkspaceMaterializationRecord[]
-      | BackendWorkspaceHandle[]
       | WorkerOutputManifest[]
       | WorkspaceChangeSet[]
       | StagedWorkspaceReview[]
@@ -1217,8 +1214,6 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             return listWorkspaceMaterializationRecords(ctx.tx, input.workspaceId).filter((record) =>
               visibility.canReadMaterialization(record.id, record.readinessEvidence)
             );
-          case 'backend-handles':
-            return [];
           case 'output-manifests':
             return listWorkerOutputManifests(ctx.tx, input.workspaceId).filter((manifest) =>
               visibility.canReadOutputManifest(manifest)

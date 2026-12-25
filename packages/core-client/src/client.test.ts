@@ -1756,30 +1756,6 @@ describe('createCoreClient', () => {
           ],
         },
       },
-      'POST /api/app/operations/sync.backend-handle-list': {
-        body: {
-          items: [
-            {
-              id: 'bwh_wmr_1',
-              workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-              materializationRecordId: 'wmr_1',
-              backendKind: 'openshell',
-              packageSnapshotId: 'aepsnap_1',
-              workerSessionId: 'launch_00000000-0000-7fee-81f4-cfcfc003f25f',
-              transportRefs: [
-                {
-                  kind: 'materialized-root',
-                  ref: 'workspace://ws_00000000-0000-7000-8000-000000000001/default',
-                },
-              ],
-              cleanupStatus: 'pending',
-              retention: 'until-reconciliation',
-              createdAt: timestamp,
-              updatedAt: timestamp,
-            },
-          ],
-        },
-      },
       'POST /api/app/operations/sync.output-manifest-list': {
         body: {
           items: [
@@ -2078,13 +2054,6 @@ describe('createCoreClient', () => {
       items: [{ id: 'wmr_1', inputSnapshotId: 'wis_1' }],
     });
     await expect(
-      client.operations['sync.backend-handle-list']({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      })
-    ).resolves.toMatchObject({
-      items: [{ id: 'bwh_wmr_1', materializationRecordId: 'wmr_1' }],
-    });
-    await expect(
       client.operations['sync.output-manifest-list']({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       })
@@ -2185,7 +2154,6 @@ describe('createCoreClient', () => {
       'POST /api/app/operations/sync.recovery-decide',
       'POST /api/app/operations/sync.input-snapshot-list',
       'POST /api/app/operations/sync.materialization-list',
-      'POST /api/app/operations/sync.backend-handle-list',
       'POST /api/app/operations/sync.output-manifest-list',
       'POST /api/app/operations/sync.change-set-list',
       'POST /api/app/operations/sync.staged-review-list',
