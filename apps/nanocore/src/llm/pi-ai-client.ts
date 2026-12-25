@@ -1045,7 +1045,11 @@ export class PiAiGatewayClient {
     if (template) {
       applied = this.applyEffectiveModel(provider, modelId, {
         ...template.model,
-        baseUrl: provider.baseUrl ?? template.model.baseUrl,
+        baseUrl: resolveTemplateBaseUrl(
+          provider.baseUrl,
+          template.provider.baseUrl,
+          template.model.baseUrl
+        ),
         provider: provider.id,
       });
       api = template.provider;
@@ -5173,4 +5177,41 @@ function adapterCostRates(cost: Model<string>['cost']): {
     rates.cacheWrite = cost.cacheWrite;
   }
   return rates;
+}
+
+/** Removes trailing slashes so URL comparisons ignore a lone slash difference. */
+function trimTrailingSlashes(url: string): string {
+  return url.replace(/\/+$/, '');
+}
+
+/**
+ * Resolves the request base URL for a catalog model on a configured provider.
+ * Preserves per-model endpoint paths (such as OpenRouter's Anthropic API root without `/v1`) when
+ * the configured URL matches the stock provider default or carries the same path suffix.
+ */
+function resolveTemplateBaseUrl(
+  configuredBaseUrl: string | null | undefined,
+  providerDefaultBaseUrl: string | undefined,
+  modelBaseUrl: string
+): string {
+  if (!configuredBaseUrl) return modelBaseUrl;
+  if (!providerDefaultBaseUrl) return configuredBaseUrl;
+  const configured = trimTrailingSlashes(configuredBaseUrl);
+  const providerDefault = trimTrailingSlashes(providerDefaultBaseUrl);
+  const modelDefault = trimTrailingSlashes(modelBaseUrl);
+  if (providerDefault === modelDefault) return configuredBaseUrl;
+  if (configured === providerDefault) return modelBaseUrl;
+  if (providerDefault.startsWith(`${modelDefault}/`)) {
+    const suffix = providerDefault.slice(modelDefault.length);
+    try {
+      const parsed = new URL(configured);
+      if (parsed.pathname.endsWith(suffix)) {
+        parsed.pathname = parsed.pathname.slice(0, -suffix.length);
+        return trimTrailingSlashes(parsed.toString());
+      }
+    } catch {
+      return configuredBaseUrl;
+    }
+  }
+  return configuredBaseUrl;
 }

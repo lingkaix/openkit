@@ -857,6 +857,94 @@ describe('PiAiGatewayClient', () => {
     }
   });
 
+  it('preserves OpenRouter Anthropic message paths without duplicating /v1', async () => {
+    const urls: string[] = [];
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      urls.push(url);
+      if (url.includes('/messages')) {
+        const events = [
+          {
+            type: 'message_start',
+            message: {
+              id: 'msg_or',
+              type: 'message',
+              role: 'assistant',
+              model: 'anthropic/claude-opus-5',
+              content: [],
+              stop_reason: null,
+              usage: { input_tokens: 1, output_tokens: 0 },
+            },
+          },
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } },
+          { type: 'content_block_stop', index: 0 },
+          {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn', stop_sequence: null },
+            usage: { output_tokens: 1 },
+          },
+          { type: 'message_stop' },
+        ];
+        return new Response(
+          events
+            .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+            .join(''),
+          { headers: { 'content-type': 'text/event-stream' } }
+        );
+      }
+      const chunk = {
+        id: 'chat_or',
+        object: 'chat.completion.chunk',
+        created: 1,
+        model: 'cohere/north-mini-code:free',
+        choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: null }],
+      };
+      return new Response(
+        `data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
+        { headers: { 'content-type': 'text/event-stream' } }
+      );
+    });
+
+    try {
+      const client = new PiAiGatewayClient();
+      const shippedOpenRouter = providerConfig({
+        adapterId: 'openrouter',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        displayName: 'OpenRouter',
+        id: 'openrouter',
+        models: ['anthropic/claude-opus-5', 'cohere/north-mini-code:free'],
+      });
+      await client.createChatCompletion(shippedOpenRouter, {
+        messages: [{ content: 'Hello', role: 'user' }],
+        model: 'anthropic/claude-opus-5',
+      });
+      await client.createChatCompletion(shippedOpenRouter, {
+        messages: [{ content: 'Hello', role: 'user' }],
+        model: 'cohere/north-mini-code:free',
+      });
+      await client.createChatCompletion(
+        {
+          ...shippedOpenRouter,
+          id: 'openrouter_proxy',
+          baseUrl: 'https://proxy.example/openrouter/v1',
+        },
+        {
+          messages: [{ content: 'Hello', role: 'user' }],
+          model: 'anthropic/claude-opus-5',
+        }
+      );
+
+      expect(urls.map((raw) => new URL(raw).origin + new URL(raw).pathname)).toEqual([
+        'https://openrouter.ai/api/v1/messages',
+        'https://openrouter.ai/api/v1/chat/completions',
+        'https://proxy.example/openrouter/v1/messages',
+      ]);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
   it('overlays authored context on stock models and does not invent a 128k custom window', async () => {
     let seenModel: Model<string> | undefined;
     const faux = fauxProvider({
