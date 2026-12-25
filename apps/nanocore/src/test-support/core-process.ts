@@ -196,7 +196,8 @@ function unknownErrors(): string[] {
     const lines = output.slice(seen.output, output.lastIndexOf('\n') + 1);
     const routes = [...lines.matchAll(/ route=(\S+) status=500 /g)].map(([, route]) => route);
     if (routes.length > 0) {
-      let told = errors.slice(seen.errors);
+      // A notice that a library repeats for each call would push the cause out of the report.
+      let told = [...new Set(errors.slice(seen.errors).split('\n'))].join('\n');
       for (const [value, what] of internal) told = told.replaceAll(value, `[${what}]`);
       found.push(`Core answered 500 to ${routes.join(', ')}. It wrote:\n${told.slice(-6000)}`);
     }
