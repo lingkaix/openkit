@@ -1134,8 +1134,23 @@ pub(super) fn close_bridge_command_for(create_cmd: &Value) -> Value {
     input
 }
 
+/// How the Gateway leaves the result of one Create open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CreateFault {
+    /// The Gateway keeps the Sandbox, and its answer to the Create is lost.
+    AnswerLost,
+    /// The Sandbox reports an error instead of becoming ready.
+    SandboxError,
+    /// The Sandbox stays in creation.
+    NeverReady,
+    /// The Gateway refuses the Create, and cannot list its Sandboxes from the second time on.
+    RefusedThenUnlisted,
+}
+
 #[derive(Default)]
 pub(super) struct GatewayFaultConfig {
+    /// The provider name of the Sandbox whose Create stays open, and how.
+    create_fault: Option<(String, CreateFault)>,
     /// Return a foreign native ID while proving readiness for this original.
     pub(super) foreign_ready: Option<String>,
     /// `ForwardTcp` runs a Worker that polls Core with this body over nested H2, without end.
@@ -1155,6 +1170,7 @@ pub(crate) struct StockGatewayPeer {
 
     pub(super) exec_stream_alive: Arc<AtomicBool>,
     pub(crate) forward_stream_closed: Arc<AtomicBool>,
+    faults: Arc<Mutex<GatewayFaultConfig>>,
 }
 
 impl StockGatewayPeer {
@@ -1162,6 +1178,23 @@ impl StockGatewayPeer {
     pub(crate) fn calls_of(&self, method: &str) -> usize {
         let calls = self.calls.lock().unwrap();
         calls.iter().filter(|(name, ..)| name == method).count()
+    }
+
+    /// How often the Host called one method for one Sandbox.
+    pub(crate) fn calls_for(&self, method: &str, sandbox: &str) -> usize {
+        let calls = self.calls.lock().unwrap();
+        let of_sandbox = |call: &&GatewayCallRecord| call.0 == method && call.1 == sandbox;
+        calls.iter().filter(of_sandbox).count()
+    }
+
+    /// Leaves the result of the Create of this Sandbox open.
+    pub(crate) fn leave_create_open(&self, sandbox: &str, fault: CreateFault) {
+        self.faults.lock().unwrap().create_fault = Some((sandbox.to_owned(), fault));
+    }
+
+    /// Lets the Gateway answer every later call.
+    pub(crate) fn end_fault(&self) {
+        self.faults.lock().unwrap().create_fault = None;
     }
 }
 
@@ -1527,7 +1560,30 @@ pub(super) async fn start_stock_gateway_peer(
                             name.clone(),
                             labels.clone(),
                         ));
+                        let create_fault = faults_req.lock().unwrap().create_fault.clone();
+                        let fault_of_this = create_fault
+                            .as_ref()
+                            .filter(|(sandbox, _)| *sandbox == name)
+                            .map(|(_, fault)| *fault);
                         let (grpc_status, payload) = match method.as_str() {
+                            "CreateSandbox"
+                                if fault_of_this == Some(CreateFault::RefusedThenUnlisted) =>
+                            {
+                                ("3", Vec::new())
+                            }
+                            "ListSandboxes"
+                                if create_fault.as_ref().is_some_and(|(_, fault)| {
+                                    *fault == CreateFault::RefusedThenUnlisted
+                                }) && calls_req
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .filter(|(called, ..)| called == "ListSandboxes")
+                                    .count()
+                                    > 1 =>
+                            {
+                                ("14", Vec::new())
+                            }
                             "CreateSandbox" => {
                                 let id = format!(
                                     "native-{}",
@@ -1537,6 +1593,10 @@ pub(super) async fn start_stock_gateway_peer(
                                     .lock()
                                     .unwrap()
                                     .insert(name.clone(), (id.clone(), labels.clone()));
+                                if fault_of_this == Some(CreateFault::AnswerLost) {
+                                    respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                                    return;
+                                }
                                 (
                                     "0",
                                     encode_sandbox_response(&id, &name, "default", &labels, 1),
@@ -1551,9 +1611,17 @@ pub(super) async fn start_stock_gateway_peer(
                                     } else {
                                         id.as_str()
                                     };
+                                    // The phases of `openshell.proto`: 1 in creation, 2 ready, 3 error.
+                                    let phase = match fault_of_this {
+                                        Some(CreateFault::NeverReady) => 1,
+                                        Some(CreateFault::SandboxError) => 3,
+                                        _ => 2,
+                                    };
                                     (
                                         "0",
-                                        encode_sandbox_response(id, &name, "default", labels, 2),
+                                        encode_sandbox_response(
+                                            id, &name, "default", labels, phase,
+                                        ),
                                     )
                                 } else {
                                     ("5", Vec::new())
@@ -1636,6 +1704,7 @@ pub(super) async fn start_stock_gateway_peer(
             answered_polls,
             exec_stream_alive,
             forward_stream_closed,
+            faults,
         },
     )
 }
@@ -1705,4 +1774,20 @@ pub(crate) async fn sandbox_with_polling_worker(
         unused_id,
         gateway,
     )
+}
+
+/// Prepares a second Sandbox on the same Host, with its own files. Returns the object that Core
+/// wants, and the name of the Sandbox at the Gateway.
+pub(crate) fn second_sandbox(
+    coordinator: &mut EpochCoordinator,
+    root: &std::path::Path,
+) -> (Value, String) {
+    let name = crate::contract::sandbox_name(INCARNATION).unwrap();
+    let mut volumes = test_store(&root.join("volumes"));
+    stored_association(&volumes, "storage-two", "sandbox-two", 1);
+    volumes
+        .release_writer(&WriterAbsenceProof::fixture(Some("sandbox-two")))
+        .unwrap();
+    let create = create_command_for(coordinator, INCARNATION, INCARNATION, 3, "storage-two", 2);
+    (standing(create, coordinator.physical_epoch()), name)
 }

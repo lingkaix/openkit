@@ -475,12 +475,6 @@ enum ReleasingState {
         grace_deadline_ms: u64,
         unjoined: bool,
     },
-    /// S10b (T22 / O3 from S8): queued Sandbox Stop passed release_deadline_ms with no worker;
-    /// standing claims remain pinned, grace bounds unjoined reporting, and escalation has been emitted.
-    StopQueuedExpired {
-        grace_deadline_ms: u64,
-        unjoined: bool,
-    },
     /// R2-5 / R2-7: off-loop physical provider-material scrub and standing-custody retirement are
     /// running before `Absent` or T26 omission may be confirmed (reports wire `releasing`).
     ReleaseCleanupPending {
@@ -505,10 +499,6 @@ impl ReleasingState {
             }
             | Self::StopRunning {
                 release_deadline_ms,
-                ..
-            }
-            | Self::StopQueuedExpired {
-                grace_deadline_ms: release_deadline_ms,
                 ..
             } => release_deadline_ms,
             Self::ReleaseCleanupPending {
@@ -795,7 +785,6 @@ pub(super) struct HostKernel {
     /// never reuses a prior Start or Stop `exec_id` (I9).
     object_exec_counters: BTreeMap<String, u64>,
     pool_usage: BTreeMap<String, usize>,
-    pending_expired_queued_stops: Vec<(String, u64)>,
     last_review_at_ms: u64,
     last_exchange_sent_ms: u64,
     exchange_in_flight: bool,
@@ -823,7 +812,6 @@ impl HostKernel {
             objects: BTreeMap::new(),
             object_exec_counters: BTreeMap::new(),
             pool_usage: BTreeMap::new(),
-            pending_expired_queued_stops: Vec::new(),
             last_review_at_ms: now_ms,
             last_exchange_sent_ms: 0,
             exchange_in_flight: false,
@@ -878,10 +866,6 @@ impl HostKernel {
                 | ReleasingState::StopRunning {
                     release_deadline_ms,
                     ..
-                }
-                | ReleasingState::StopQueuedExpired {
-                    grace_deadline_ms: release_deadline_ms,
-                    ..
                 } => (false, Some(*release_deadline_ms)),
                 ReleasingState::ReleaseCleanupPending {
                     grace_deadline_ms, ..
@@ -905,13 +889,6 @@ impl HostKernel {
         self.objects.get(id).map(|obj| obj.kind)
     }
 
-    /// Drains newly-entered `StopQueuedExpired` `(id, release_deadline_ms)` escalations
-    /// recorded by `HostKernel` so `HostControl` emits `ControlAction::EscalateExpiredQueuedStop`
-    /// while preserving pure `HostKernel::decide` action invariants (H-P1).
-    pub(super) fn take_expired_queued_stop_escalations(&mut self) -> Vec<(String, u64)> {
-        std::mem::take(&mut self.pending_expired_queued_stops)
-    }
-
     /// Returns the earliest pending admission or release deadline across tracked objects (H-P1).
     #[allow(dead_code)]
     pub(super) fn next_deadline_ms(&self) -> Option<u64> {
@@ -925,8 +902,7 @@ impl HostKernel {
                     ..
                 } => Some(cancelling_grace_ms.unwrap_or(*deadline_ms)),
                 ObjectPhaseState::Releasing { state, .. } => match state {
-                    ReleasingState::StopQueuedExpired { unjoined: true, .. }
-                    | ReleasingState::ReleaseCleanupPending { unjoined: true, .. } => None,
+                    ReleasingState::ReleaseCleanupPending { unjoined: true, .. } => None,
                     other => Some(other.active_deadline_ms()),
                 },
                 _ => None,
@@ -2267,6 +2243,17 @@ impl HostKernel {
         }
     }
 
+    /// T22 from S8: the bound of a Stop passed before the Stop got its turn. The result is the same as
+    /// for a Stop without proof: this Sandbox keeps its slot and its volume, and nothing else ends.
+    fn stop_never_started(attempt: u64) -> ObjectPhaseState {
+        ObjectPhaseState::UnknownReleaseFailed {
+            attempt,
+            what: "sandbox_stop_pending_deadline".to_owned(),
+            inspection: "epoch_replacement_required".to_owned(),
+            detail: None,
+        }
+    }
+
     fn enqueue_sandbox_stop(
         &mut self,
         id: &str,
@@ -2290,18 +2277,7 @@ impl HostKernel {
                 now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS)
             });
             if now_ms >= release_deadline_ms {
-                obj.phase = ObjectPhaseState::Releasing {
-                    attempt,
-                    step: "release_deadline_exceeded".to_string(),
-                    started_at_ms: now_ms,
-                    state: ReleasingState::StopQueuedExpired {
-                        grace_deadline_ms: now_ms
-                            .saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
-                        unjoined: false,
-                    },
-                };
-                self.pending_expired_queued_stops
-                    .push((obj.id.clone(), release_deadline_ms));
+                obj.phase = Self::stop_never_started(attempt);
             } else {
                 obj.phase = ObjectPhaseState::Releasing {
                     attempt,
@@ -2327,8 +2303,9 @@ impl HostKernel {
     }
 
     /// Ends the running transfer of a Sandbox that has to stop. The stop waits for it, and a transfer may
-    /// take longer than a stop: a stop that never starts closes the Epoch, with the work of every other
-    /// Sandbox (A-FLT-49, A-FLT-53). Core does not ask for a stop while it still needs the transfer.
+    /// take longer than a stop: a stop that never starts leaves no proof, so its Sandbox stays held with
+    /// its slot and its volume (A-FLT-49, A-FLT-53). Core does not ask for a stop while it still needs
+    /// the transfer.
     fn cancel_transfers_of_stopping_sandbox(
         &mut self,
         sandbox_io: &str,
@@ -2816,10 +2793,11 @@ impl HostKernel {
                             release_deadline_ms,
                             ..
                         },
+                    attempt,
                     ..
                 } if now_ms >= *release_deadline_ms => {
-                    // T22 / O3 / H-P1 (S8 -> StopQueuedExpired): queued Stop has no worker; escalate directly.
-                    queued_stop_deadlines.push((id.clone(), *release_deadline_ms));
+                    // T22 (S8 -> S6b): a queued Stop has no worker to cancel.
+                    queued_stop_deadlines.push((id.clone(), *attempt));
                 }
                 ObjectPhaseState::Releasing {
                     state:
@@ -2844,10 +2822,6 @@ impl HostKernel {
                             grace_deadline_ms,
                             unjoined: false,
                             ..
-                        }
-                        | ReleasingState::StopQueuedExpired {
-                            grace_deadline_ms,
-                            unjoined: false,
                         }
                         | ReleasingState::ReleaseCleanupPending {
                             grace_deadline_ms: Some(grace_deadline_ms),
@@ -2899,19 +2873,10 @@ impl HostKernel {
             }
         }
 
-        // T22 / O3 / H-P1 (queued Stop with no worker): keep standing claims pinned and escalate.
-        for (id, release_deadline_ms) in queued_stop_deadlines {
-            if let Some(obj) = self.objects.get_mut(&id)
-                && let ObjectPhaseState::Releasing { step, state, .. } = &mut obj.phase
-            {
-                *step = "release_deadline_exceeded".to_string();
-                *state = ReleasingState::StopQueuedExpired {
-                    grace_deadline_ms: now_ms
-                        .saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
-                    unjoined: false,
-                };
-                self.pending_expired_queued_stops
-                    .push((id, release_deadline_ms));
+        // T22 (queued Stop with no worker): hold this Sandbox with its standing claims.
+        for (id, attempt) in queued_stop_deadlines {
+            if let Some(obj) = self.objects.get_mut(&id) {
+                obj.phase = Self::stop_never_started(attempt);
                 self.dirty = true;
             }
         }
@@ -2959,7 +2924,6 @@ impl HostKernel {
                 match state {
                     ReleasingState::CancellingAttempt { unjoined, .. }
                     | ReleasingState::CancellingStopRunning { unjoined, .. }
-                    | ReleasingState::StopQueuedExpired { unjoined, .. }
                     | ReleasingState::ReleaseCleanupPending { unjoined, .. } => {
                         *unjoined = true;
                     }

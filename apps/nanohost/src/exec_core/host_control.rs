@@ -923,14 +923,10 @@ mod target_table {
             })
         }
 
+        /// Every admitted Sandbox. One with an open Create is not published, but it has mounts.
         pub(super) fn readiness_known_sandboxes(&self) -> Vec<ReadinessSandboxSnapshot> {
             self.sandbox_state
                 .values()
-                .filter(|owned| {
-                    owned.published
-                        || owned.facts.native_id.is_some()
-                        || owned.facts.cleanup_facts.is_some()
-                })
                 .map(|owned| ReadinessSandboxSnapshot {
                     object_id: owned.object_id.clone(),
                     incarnation_id: owned.facts.incarnation_id.clone(),
@@ -1127,11 +1123,6 @@ pub enum ControlAction {
     SpawnAttempt {
         grant: AttemptGrant,
         loans: AttemptLoans,
-    },
-    /// O3 / U6: an expired queued Stop has no worker; Epoch is already closed before this action.
-    EscalateExpiredQueuedStop {
-        object_id: String,
-        deadline_at: Instant,
     },
     /// Sealed T18 receipt retirement permits minted from `SandboxLineage::Admitted` (R2-1 B4).
     RetireSandboxReceipts {
@@ -1913,19 +1904,6 @@ impl HostControl {
         out: &mut Vec<ControlAction>,
     ) {
         let now_ms = self.clock_ms_for(now);
-        // U6: process expired queued Stop escalations FIRST and close the single Epoch owner
-        // BEFORE translating any same-batch `StartObject`, so same-batch work not yet started
-        // is refused immediately and close completes before notification.
-        for (id, deadline_ms) in self.kernel.take_expired_queued_stop_escalations() {
-            let reason =
-                format!("queued sandbox stop for {id} exceeded release deadline without starting");
-            let invalidations = self.close_epoch(reason);
-            out.extend(invalidations);
-            out.push(ControlAction::EscalateExpiredQueuedStop {
-                object_id: id,
-                deadline_at: self.instant_for_ms(deadline_ms),
-            });
-        }
         #[cfg(test)]
         let mut dispatched_this_pass: Vec<(String, HostObjectKind, AttemptOp)> = Vec::new();
         for action in kernel_actions {
@@ -2985,7 +2963,7 @@ mod tests {
     }
 
     #[test]
-    fn l1_o3_expired_queued_stop_escalates_and_epoch_failure_suppresses_unproved_stop() {
+    fn l1_o3_epoch_failure_suppresses_unproved_stop() {
         let (mut ctrl, clock) = make_control();
         let sbx_spec = json!({
             "incarnationId": "sbxi_o3",

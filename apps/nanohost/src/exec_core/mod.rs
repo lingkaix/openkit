@@ -67,8 +67,8 @@ pub(crate) use guarded_mutation::{
 };
 
 pub(crate) use receipt_store::{
-    CreateOutcome, ReadbackEvidence, ReceiptStore, SettledReceiptEvidence, SharedReceiptStore,
-    StorageEvidence,
+    CreateOutcome, LiveCreateCandidate, ReadbackEvidence, ReceiptStore, SettledReceiptEvidence,
+    SharedReceiptStore, StorageEvidence,
 };
 #[cfg(test)]
 #[allow(unused_imports)]

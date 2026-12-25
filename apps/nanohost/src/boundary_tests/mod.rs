@@ -25,6 +25,7 @@ pub(crate) mod nanocore_fixture_contract_tests;
 pub(crate) mod nanocore_tls_io_tests;
 #[path = "../nanocore_tls_tests.rs"]
 pub(crate) mod nanocore_tls_tests;
+mod one_open_result_tests;
 #[path = "../openshell_provider_tests.rs"]
 pub(crate) mod openshell_provider_tests;
 #[path = "../openshell_upgrade_tests.rs"]

@@ -72,7 +72,7 @@ async fn the_host_keeps_its_epoch_over_a_lost_connection_and_a_core_restart() {
 }
 
 /// Runs one case on the stack that the creation of a Sandbox needs.
-fn on_a_wide_stack<F: Future<Output = ()>>(case: impl FnOnce() -> F + Send + 'static) {
+pub(super) fn on_a_wide_stack<F: Future<Output = ()>>(case: impl FnOnce() -> F + Send + 'static) {
     crate::epoch_runtime::tests::on_create_fixture_stack(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

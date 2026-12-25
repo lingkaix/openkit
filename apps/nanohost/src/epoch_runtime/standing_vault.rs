@@ -55,13 +55,18 @@ impl StandingResourceVault {
         carrier: CredentialCarrier,
     ) -> (StandingCustodyHandle, StandingCustodyId) {
         let view = carrier.mount_view();
-        let carrier_id = StandingCustodyId::allocate();
         let view_id = StandingCustodyId::allocate();
-        let handle = StandingCustodyHandle::new(carrier_id);
+        let handle = self.hold_carrier(carrier);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.carriers.insert(carrier_id, carrier);
         guard.credential_views.insert(view_id, view);
         (handle, view_id)
+    }
+
+    /// Keeps the `CredentialCarrier` of a Sandbox without a proved Create, only for its Stop.
+    pub fn hold_carrier(&self, carrier: CredentialCarrier) -> StandingCustodyHandle {
+        let handle = StandingCustodyHandle::new(StandingCustodyId::allocate());
+        self.restore_carrier(&handle, carrier);
+        handle
     }
 
     /// Borrows a lent `CredentialCarrier` by its custody handle for a worker attempt.

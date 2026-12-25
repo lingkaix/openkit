@@ -200,6 +200,43 @@ impl EpochCoordinator {
         (coordinator, worktree)
     }
 
+    /// Decides readiness as after a connection loss, with one mounted source for each name in
+    /// `mounted` and one container for each name and native ID in `containers`. Returns the volumes
+    /// in use and the number of Sandboxes that are offered as live.
+    pub(crate) fn fixture_footprint(
+        &self,
+        control: &crate::exec_core::HostControl,
+        mounted: &[&str],
+        containers: &[(&str, &str)],
+    ) -> Result<(Vec<String>, usize), &'static str> {
+        let root = self.run_root.join("sources");
+        let containers: Vec<_> = containers
+            .iter()
+            .map(
+                |(name, native_id)| super::super::source_projection::ReadinessContainer {
+                    name: (*name).into(),
+                    native_id: (*native_id).into(),
+                    workload: true,
+                    ready: true,
+                    mounts: serde_json::json!([]),
+                },
+            )
+            .collect();
+        super::attribute_footprint(
+            &super::known_sandboxes(control),
+            &containers,
+            &root,
+            &mounted
+                .iter()
+                .map(|name| root.join(name).join("0"))
+                .collect(),
+            &self.persistent_volumes,
+            &super::super::standing_vault::StandingResourceVault::new(),
+        )
+        .map(|(volumes, live, _)| (volumes.into_iter().collect(), live.len()))
+        .map_err(|(reason, _)| reason)
+    }
+
     pub(crate) fn has_s0_docker(&self) -> bool {
         self.fixture_stop_cgroup_root.is_some() && self.source_projection.is_some()
     }

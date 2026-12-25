@@ -1016,13 +1016,6 @@ impl SessionControlLoop {
                         queue.extend(failed_actions);
                     }
                 }
-                ControlAction::EscalateExpiredQueuedStop {
-                    object_id: _,
-                    deadline_at: _,
-                } => {
-                    // U6: HostControl::close_epoch ALREADY closed permits, revoked material,
-                    // and woke the monitor directly before emitting this action.
-                }
                 ControlAction::RetireSandboxReceipts {
                     object_id: _,
                     permits,
@@ -1175,7 +1168,6 @@ impl SessionControlLoop {
                 }
                 ControlAction::SendExchange
                 | ControlAction::SpawnAttempt { .. }
-                | ControlAction::EscalateExpiredQueuedStop { .. }
                 | ControlAction::VerifySettledStop { .. }
                 | ControlAction::EpochInvalidated { .. } => {}
             }
@@ -3643,7 +3635,7 @@ mod tests {
     }
 
     #[test]
-    fn create_failure_keeps_session_only_after_proved_cleanup() {
+    fn a_create_without_a_live_sandbox_keeps_the_session() {
         crate::epoch_runtime::tests::on_create_fixture_stack(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -3720,22 +3712,26 @@ mod tests {
                             tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
                         );
                         tokio::pin!(host);
-                        if clean {
-                            tokio::select! {
-                                biased;
-                        result = &mut host => panic!("proved-clean Create ended Host for {case}: {}", result.unwrap_err()),
-                        continued = tokio::time::timeout(Duration::from_secs(5), continued_rx) => {
-                            assert_eq!(continued.expect("continued inventory").unwrap()["phase"], "failed");
-                        }
+                        // An open Create holds its Sandbox and its volume. It never ends the Epoch.
+                        let (phase, volume) = if clean {
+                            ("failed", "available")
+                        } else {
+                            ("unknown", "attached")
+                        };
+                        tokio::select! {
+                            biased;
+                            result = &mut host => panic!("one Create ended the Host for {case}: {}", result.unwrap_err()),
+                            continued = tokio::time::timeout(Duration::from_secs(5), continued_rx) => {
+                                assert_eq!(continued.expect("continued inventory").unwrap()["phase"], phase, "{case}");
                             }
-                            assert!(!root.join("fence-started").exists());
-                            // This is the real retained store after detach, not the create return value.
-                            let store = crate::durable_store::tests::test_store(&root.join("volumes"));
-                            let inspection = store.inspect("storage-one", 1);
-                            assert_eq!(inspection["state"], "available");
-                            assert_eq!(inspection["attachment"], serde_json::Value::Null);
-                            members.send(Some(EpochFault::MemberExited(None))).unwrap();
                         }
+                        assert!(!root.join("fence-started").exists());
+                        // This is the real retained store, not the create return value.
+                        let store = crate::durable_store::tests::test_store(&root.join("volumes"));
+                        let inspection = store.inspect("storage-one", 1);
+                        assert_eq!(inspection["state"], volume, "{case}");
+                        assert_eq!(inspection["attachment"].is_null(), clean, "{case}");
+                        members.send(Some(EpochFault::MemberExited(None))).unwrap();
                         let outcome = tokio::time::timeout(Duration::from_secs(5), &mut host)
                             .await
                             .unwrap()
@@ -3760,19 +3756,12 @@ mod tests {
                         );
                         assert!(
                             root.join("fence-started").exists(),
-                            "terminal create must fence"
+                            "a lost member must fence"
                         );
                         assert_eq!(
                             std::fs::read(worktree.join("retained")).unwrap(),
                             b"retained Worker bytes"
                         );
-                        if matches!(
-                            case,
-                            "error-phase" | "delete-unproved" | "absence-error" | "delete-not-found-unproved"
-                        ) {
-                            let store = crate::durable_store::tests::test_store(&root.join("volumes"));
-                            assert_eq!(store.inspect("storage-one", 1)["state"], "attached");
-                        }
                         let calls = gateway.calls.lock().unwrap();
                         assert_eq!(
                             calls
