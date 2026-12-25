@@ -267,7 +267,6 @@ async function fixture(
               status: 'running',
               step: { itemId: step.id, kind: 'command-execution', title: null, startedAt: at },
               lastEventAt: at,
-              queuePosition: null,
               stepsReportedLive: true,
             }
           : undefined,

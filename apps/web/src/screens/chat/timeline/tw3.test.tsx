@@ -162,13 +162,11 @@ describe('Now', () => {
     if (model.kind === 'hidden') expect(model.text).toBe('Finished 3 h ago');
   });
 
-  it('says a run is waiting to start, and includes the queue only when it is known', () => {
-    expect(deriveNow({ ...base, turn: { status: 'pending' }, queueAhead: 2 }).text).toBe(
-      'Waiting for a free worker · 2 ahead'
-    );
-    const omitted = deriveNow({ ...base, turn: { status: 'pending' } });
-    expect(omitted.text).toBe('Waiting for a free worker');
-    expect(omitted.text).not.toContain('ahead');
+  it('says a run is waiting to start', () => {
+    expect(deriveNow({ ...base, turn: { status: 'pending' } })).toEqual({
+      kind: 'waiting-to-start',
+      text: 'Waiting for a free worker',
+    });
   });
 
   it('shows only the elapsed time for a 40-minute command and never Quiet', () => {
@@ -335,9 +333,8 @@ describe('Now', () => {
         blockingCount: 0,
         turns: [{ id: 'tu', status: 'pending' }],
         items: [],
-        queueAhead: 2,
       }).text
-    ).toBe('Waiting for a free worker · 2 ahead');
+    ).toBe('Waiting for a free worker');
     expect(nowStepFromDashboard({ kind: 'file-change', startedAt: started })).toBeNull();
   });
 

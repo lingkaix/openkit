@@ -211,7 +211,6 @@ export const timelineCopy = {
   quietLine: 'Running {running} · no activity for {quiet}',
   workingQuiet: 'Working {running} · no activity for {quiet}',
   waitingForWorker: 'Waiting for a free worker',
-  queueAhead: '{count} ahead',
   waitingForYou: 'Waiting for you · {decisions}',
   oneDecision: '1 decision',
   nDecisions: '{count} decisions',

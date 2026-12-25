@@ -43,8 +43,6 @@ export interface NowFacts {
   /** Newest loaded item time. Null means no loaded event time. */
   lastEventAt?: string | null;
   blockingCount: number;
-  /** Omitted when today's dashboard has no queue position. */
-  queueAhead?: number | null;
   /**
    * Set only when a caller already knows the adapter reports steps at completion.
    * The dashboard does not carry this fact.
@@ -224,8 +222,7 @@ function hidden(turn: NowTurn | null | undefined, now: number): NowModel {
 }
 
 /**
- * Every Now state. The timeline does not invent queue position, effort, or last-event time.
- * // TB4: queue position is not on thread.dashboard. Pass `queueAhead` only when a caller has it.
+ * Every Now state. The timeline does not invent effort or last-event time.
  * // A running turn ignores window items older than its start. Quiet is omitted when no live time remains.
  * // Pass `liveEventAt` from dashboard.now.lastEventAt when that read is present.
  * // TB4: effort is the turn's reasoningEffort when the turn carries it.
@@ -286,14 +283,7 @@ export function deriveNow(facts: NowFacts): NowModel {
   }
 
   if (pending) {
-    const ahead =
-      facts.queueAhead != null && facts.queueAhead > 0
-        ? fillCopy(timelineCopy.queueAhead, { count: facts.queueAhead })
-        : null;
-    return {
-      kind: 'waiting-to-start',
-      text: ahead ? `${timelineCopy.waitingForWorker} · ${ahead}` : timelineCopy.waitingForWorker,
-    };
+    return { kind: 'waiting-to-start', text: timelineCopy.waitingForWorker };
   }
 
   if (facts.blockingCount > 0) {
@@ -361,8 +351,6 @@ export function nowFromThread(input: {
   lastKnown?: { status: string; at: string } | null;
   /** dashboard.now.lastEventAt. Omitted when that read is absent. */
   liveEventAt?: string | null;
-  /** dashboard.now.queuePosition. Omitted when that read is absent. */
-  queueAhead?: number | null;
   /** Set when dashboard.now.stepsReportedLive is false. */
   stepsReportedWhenFinished?: boolean;
   /** dashboard.now.step, used when the loaded window has no open step of this run. */
@@ -397,7 +385,6 @@ export function nowFromThread(input: {
     lastEventAt,
     blockingCount: input.blockingCount,
     lastKnown: input.lastKnown,
-    queueAhead: input.queueAhead,
     stepsReportedWhenFinished: input.stepsReportedWhenFinished,
   });
 }

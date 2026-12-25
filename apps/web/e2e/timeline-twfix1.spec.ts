@@ -345,7 +345,6 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
         status: 'running',
         step: null,
         lastEventAt: null,
-        queuePosition: null,
         stepsReportedLive: null,
       };
       await route.fulfill({

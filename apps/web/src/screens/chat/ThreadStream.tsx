@@ -1590,10 +1590,6 @@ export function ThreadStream({
     blockingCount: scoped.filter((row) => row.blocking).length,
     lastKnown: latestTurn && lastKnownAt ? { status: latestTurn.status, at: lastKnownAt } : null,
     liveEventAt: dashboardNow?.lastEventAt,
-    queueAhead:
-      dashboardNow?.queuePosition != null && dashboardNow.queuePosition > 1
-        ? dashboardNow.queuePosition - 1
-        : undefined,
     stepsReportedWhenFinished: dashboardNow?.stepsReportedLive === false,
     liveStep: nowStepFromDashboard(dashboardNow?.status === 'running' ? dashboardNow.step : null),
   });

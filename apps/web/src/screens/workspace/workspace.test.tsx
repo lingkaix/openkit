@@ -816,7 +816,6 @@ function makeClient(
           status: 'idle',
           step: null,
           lastEventAt: null,
-          queuePosition: null,
           stepsReportedLive: null,
         },
         turns: [],
@@ -1586,7 +1585,6 @@ describe('Needs you (board 07)', () => {
             status: 'running',
             step: null,
             lastEventAt: TIMESTAMP_NEW,
-            queuePosition: null,
             stepsReportedLive: true,
           },
           turns: [{ id: 'tu_running', status: 'running', error: null, items: [] }],
@@ -1599,7 +1597,6 @@ describe('Needs you (board 07)', () => {
             status: 'pending',
             step: null,
             lastEventAt: null,
-            queuePosition: 2,
             stepsReportedLive: null,
           },
           turns: [{ id: 'tu_queued', status: 'pending', error: null, items: [] }],
@@ -1611,7 +1608,6 @@ describe('Needs you (board 07)', () => {
           status: 'failed',
           step: null,
           lastEventAt: TIMESTAMP_NEW,
-          queuePosition: null,
           stepsReportedLive: null,
         },
         turns: [
@@ -1647,7 +1643,7 @@ describe('Needs you (board 07)', () => {
     );
 
     await screen.findByText('Task · Running');
-    await screen.findByText('Task · Queued · Waiting for a free worker · 1 ahead');
+    await screen.findByText('Task · Queued · Waiting for a free worker');
     const runningRow = (await screen.findByRole('heading', { name: 'Running task' })).closest(
       '[class*="border-b"]'
     ) as HTMLElement;
@@ -1660,7 +1656,7 @@ describe('Needs you (board 07)', () => {
 
     expect(within(runningRow).getByText('Task · Running')).toBeInTheDocument();
     expect(
-      within(queuedRow).getByText('Task · Queued · Waiting for a free worker · 1 ahead')
+      within(queuedRow).getByText('Task · Queued · Waiting for a free worker')
     ).toBeInTheDocument();
     expect(
       within(failedRow).getByText('Task · Failed · Tests failed in export_test')
@@ -1715,7 +1711,6 @@ describe('Needs you (board 07)', () => {
             startedAt: TIMESTAMP_NEW,
           },
           lastEventAt: TIMESTAMP_NEW,
-          queuePosition: null,
           stepsReportedLive: true,
         },
         artifacts: [],
@@ -1810,7 +1805,6 @@ describe('Needs you (board 07)', () => {
         status: 'completed',
         step: null,
         lastEventAt: TIMESTAMP_NEW,
-        queuePosition: null,
         stepsReportedLive: null,
       },
       turns: [{ id: 'tu_completed', status: 'completed', error: null, items: [] }],
@@ -1864,7 +1858,6 @@ describe('Needs you (board 07)', () => {
             status: 'failed',
             step: null,
             lastEventAt: TIMESTAMP_NEW,
-            queuePosition: null,
             stepsReportedLive: null,
           },
           turns: [
@@ -1943,7 +1936,6 @@ describe('Needs you (board 07)', () => {
         status: failed ? 'failed' : 'completed',
         step: null,
         lastEventAt: activityAt,
-        queuePosition: null,
         stepsReportedLive: null,
       },
       turns: [
@@ -2021,7 +2013,6 @@ describe('Needs you (board 07)', () => {
           status: failed ? 'failed' : 'completed',
           step: null,
           lastEventAt: activityAt,
-          queuePosition: null,
           stepsReportedLive: null,
         },
         turns: [
@@ -2090,7 +2081,6 @@ describe('Needs you (board 07)', () => {
           status: 'failed',
           step: null,
           lastEventAt: TIMESTAMP_NEW,
-          queuePosition: null,
           stepsReportedLive: null,
         },
         turns: [
@@ -2771,7 +2761,6 @@ describe('Needs you (board 07)', () => {
               status: 'running',
               step: null,
               lastEventAt: TIMESTAMP_NEW,
-              queuePosition: null,
               stepsReportedLive: null,
             },
             turns: [{ id: 'tu_running', status: 'running', error: null, items: [] }],

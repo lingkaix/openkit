@@ -81,7 +81,6 @@ function dashboard(serverTime: string | null) {
         startedAt: started,
       },
       lastEventAt: started,
-      queuePosition: null,
       stepsReportedLive: true,
     },
     artifacts: [],

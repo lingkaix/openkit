@@ -850,14 +850,9 @@ function workRowStatus(
 
   const status = dashboardTurnStatus(dashboard);
   if (status === 'pending') {
-    const queuePosition = dashboard.now?.queuePosition ?? null;
-    const ahead =
-      queuePosition != null && queuePosition > 1
-        ? fillCopy(timelineCopy.queueAhead, { count: queuePosition - 1 })
-        : null;
     return {
       label: 'Queued',
-      detail: ahead ? `${timelineCopy.waitingForWorker} · ${ahead}` : timelineCopy.waitingForWorker,
+      detail: timelineCopy.waitingForWorker,
       tone: 'notice',
       visible: true,
     };
