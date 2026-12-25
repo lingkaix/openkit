@@ -18,7 +18,7 @@
 - The other files in `src/` hold the payload schemas of each family. `src/memory.ts` holds the operations on a user's own Memory.
 - `src/index.ts` is the only entry point.
 
-Two families are exported but not part of the running API: the product integrity checks in `src/integrity-operations.ts` and the idle-stop schemas in `src/worker-environment.ts`.
+One family is exported but not part of the running API: the product integrity checks in `src/integrity-operations.ts`.
 
 ## Add or change an operation
 

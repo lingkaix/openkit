@@ -60,11 +60,6 @@
     "TS2351": 1,
     "TS2769": 1
   },
-  "packages/storage": {
-    "TS2322": 1,
-    "TS2339": 2,
-    "TS2345": 1
-  },
   "packages/worker-shim": {
     "TS2322": 23,
     "TS2339": 120,

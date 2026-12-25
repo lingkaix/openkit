@@ -14,9 +14,9 @@
 
 `private-tree.ts` is a small entry of its own, so the Worker software can use it without the rest.
 
-## The storage service
+## Shared types and limits
 
-`contract.ts` describes a service with JSON requests: `stat`, `scan`, `read`, and a staged write that the caller publishes. `LocalStorage` implements it. NanoCore uses only the limits and the content type of this contract; no production code calls the service. The rules, should a caller appear: each request brings the access that was just checked, a changed original is reported as unavailable, a scan is a view of one directory and not an index, and the service never writes the final file.
+`contract.ts` holds `STORAGE_LIMITS`, `StorageContent`, and `StorageFailure`, which NanoCore and the file helpers share.
 
 ## Verification
 
