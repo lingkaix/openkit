@@ -53,7 +53,9 @@ beforeEach(async () => {
   const sender = { actor: ACTOR, authentication: null };
   threadId = (await openThread(person(), { ...sender, ...thread, requestId: randomUUID() })).id;
   held = [];
-  stopListening = onThreadSettled(fixture.dataRoot, (settled) => held.push(settled.held));
+  stopListening = onThreadSettled(fixture.dataRoot, (settled) => {
+    held.push(settled.held);
+  });
 });
 afterEach(async () => {
   stopListening();

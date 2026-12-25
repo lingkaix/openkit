@@ -515,6 +515,7 @@ describe('WorkerTurnRunner end-to-end execution', () => {
       serverAdminTokenId: null,
       credentialRef: null,
       backendId: 'openshell',
+      workspaceRoots: [],
       othersWaiting: 0,
     };
 
@@ -598,8 +599,7 @@ describe('WorkerTurnRunner end-to-end execution', () => {
         }
         return undefined;
       },
-      host,
-      20_000
+      host
     );
     await eventually(
       'scheduled Turn claimed before kill',
@@ -612,8 +612,7 @@ describe('WorkerTurnRunner end-to-end execution', () => {
           ? true
           : undefined;
       },
-      host,
-      10_000
+      host
     );
 
     const dataRoot = core.dataRoot;

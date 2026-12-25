@@ -29,11 +29,14 @@ async function crash(): Promise<void> {
 
 /** The names in this list under which the administrator finds an account. */
 async function known(administrator: Person, names: readonly string[]): Promise<string[]> {
-  const found = [];
+  const found: string[] = [];
   for (const name of names) {
     const selector = { email: `${name}@example.invalid` };
     const reply = await core.call('user.lookup', { selector }, administrator.session);
-    if (reply.status !== 404) found.push(ok(reply) && name);
+    if (reply.status !== 404) {
+      ok(reply);
+      found.push(name);
+    }
   }
   return found;
 }

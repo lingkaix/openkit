@@ -28,7 +28,7 @@ afterAll(async () => {
 });
 
 /** Every server audit event one admitted read returns. */
-async function serverAudit(core: Core, session: string) {
+async function serverAudit(core: Core, session: Readonly<Record<string, string>>) {
   const events: { readonly action: string; readonly resource: string | null }[] = [];
   let cursor: string | undefined;
   do {

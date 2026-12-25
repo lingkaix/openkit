@@ -636,7 +636,7 @@ describe('worker queue-wait and dispatch telemetry (gh-219)', () => {
     const originalWith = AsyncLocalStorageContextManager.prototype.with;
     vi.spyOn(AsyncLocalStorageContextManager.prototype, 'with').mockImplementation(function (
       this: AsyncLocalStorageContextManager,
-      ...args
+      ...args: Parameters<typeof originalWith>
     ) {
       try {
         return originalWith.apply(this, args);

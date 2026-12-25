@@ -11,13 +11,25 @@ import { selectAgent } from './selector.js';
  */
 function manifest(id: string): AgentManifest {
   return {
-    adapter: id,
-    deployments: ['local'],
     displayName: id,
     id,
-    kind: 'custom',
-    runtime: 'node',
-    version: '0.0.2',
+    models: {
+      allowedLogicalModelIds: 'all',
+      preferredLogicalModelId: 'reasoning',
+    },
+    requiredFeatures: [],
+    runtime: {
+      adapter: id,
+      binaries: [{ id: 'node', path: '/usr/bin/node' }],
+      image: {
+        kind: 'reference',
+        pullPolicy: 'if-not-present',
+        ref: 'example.invalid/agent:latest',
+      },
+      kind: 'custom',
+      version: '0.0.2',
+    },
+    schemaVersion: 1,
   };
 }
 

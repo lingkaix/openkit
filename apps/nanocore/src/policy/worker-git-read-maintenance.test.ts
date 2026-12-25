@@ -42,7 +42,10 @@ const assignment = {
     validFrom: '2026-10-16T00:00:00.000Z',
   },
 };
-const policy = (statements = [assignment]) => ({ schemaVersion: 1 as const, statements });
+const policy = (statements: readonly unknown[] = [assignment]) => ({
+  schemaVersion: 1 as const,
+  statements,
+});
 const authorCurrent = (humanId: string) => humanId === userId;
 const facts = {
   responsibleUserId: 'usr_00000000-0000-7000-8000-000000000002',

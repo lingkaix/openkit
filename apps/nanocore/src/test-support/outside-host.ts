@@ -120,7 +120,14 @@ export class WorkerTurn {
   // biome-ignore lint/suspicious/noExplicitAny: The package schema of Core is the owner.
   readonly package: any;
   readonly place: WorkerPlace;
-  readonly lineage: Json & { readonly threadId: string; readonly turnId: string };
+  readonly lineage: Json & {
+    readonly launchId: string;
+    readonly packageSnapshotId: string;
+    readonly requestId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly workspaceId: string;
+  };
   /** The complete input that the agent reads. */
   readonly input: string;
   readonly #post: (path: string, body: unknown, headers: Json) => Promise<HostReply>;

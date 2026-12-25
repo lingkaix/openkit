@@ -6,15 +6,11 @@ import { resolveInternalRoleProfile } from './profile-resolver.js';
 const providers = new ProviderRegistry([
   {
     id: 'openai',
-    adapter: 'openai-compatible',
     vendor: 'openai',
     displayName: 'OpenAI',
-    kind: 'llm',
-    enabled: true,
+    kind: 'direct',
     baseUrl: 'https://api.openai.com/v1',
     models: ['gpt-5.2'],
-    capabilities: { llm: { chatCompletions: 'supported', responses: 'supported' } },
-    credential: { kind: 'none' },
   },
 ]);
 const gatewayConfig = {
@@ -49,6 +45,7 @@ describe('internal role profile resolution', () => {
             preferredLogicalModelId: 'reasoning',
             compatibleLogicalModelIds: [],
             requiredLogicalModelCapabilities: ['chat-completions'],
+            limits: { maxModelTurns: 16, maxToolCalls: 48, deadlineMs: 120_000 },
           },
         ],
       },
@@ -87,6 +84,7 @@ describe('internal role profile resolution', () => {
               roleId: 'knowledge-manager',
               compatibleLogicalModelIds: [],
               requiredLogicalModelCapabilities: [],
+              limits: { maxModelTurns: 16, maxToolCalls: 48, deadlineMs: 120_000 },
             },
           ],
         },

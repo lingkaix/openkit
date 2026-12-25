@@ -57,7 +57,7 @@ it('lists what works first, counts unread messages, and shows no private Thread 
   // Reading is personal.
   expect(brief(await list({}, team.member))[1]).toMatchObject({ unreadCount: 1 });
 
-  const pages = [];
+  const pages: string[] = [];
   let cursor: string | undefined;
   do {
     const page = await list({ limit: 1, ...(cursor ? { cursor } : {}) });

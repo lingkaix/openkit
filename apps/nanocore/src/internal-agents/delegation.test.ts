@@ -173,7 +173,7 @@ describe('structured worker delegation requests', () => {
         verification: [],
         reviewPolicy: {
           required: true,
-          reviewers: [],
+          reviewers: [] as unknown as ['human'],
           instructions: 'Review the work.',
         },
         escalationConditions: [],

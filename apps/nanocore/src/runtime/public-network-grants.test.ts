@@ -21,18 +21,22 @@ const publicGrant = {
 
 const { publicAccess: _publicAccess, ...ordinaryGrant } = publicGrant;
 
+type CredentialDeclaration = NonNullable<
+  ResolvedAgentManifest['sandbox']
+>['credentialDeclarations'][number];
+
 /** Creates only the manifest sections read by the classification oracle. */
 function manifest(
   network: unknown[] = [publicGrant],
-  credentials: unknown[] = []
-): ResolvedAgentManifest {
+  credentials: readonly CredentialDeclaration[] = []
+): Pick<ResolvedAgentManifest, 'sandbox' | 'mcp'> {
   return {
     mcp: [],
     sandbox: {
       ...WorkerSandboxAccessSchema.parse({ network }),
-      credentialDeclarations: credentials,
+      credentialDeclarations: [...credentials],
     },
-  } as ResolvedAgentManifest;
+  };
 }
 
 /** Synthetic destination facts contain no live service or credentials. */
@@ -107,7 +111,7 @@ describe('public network admission', () => {
   });
 
   it('does not guess destinations from env names, file paths or declaration ids', () => {
-    const credentials = [
+    const credentials: CredentialDeclaration[] = [
       {
         id: 'search',
         vaultGrantId: 'grant-search',
@@ -127,7 +131,7 @@ describe('public network admission', () => {
   });
 
   it('refuses ambiguous existing Provider attachments', () => {
-    const credential = {
+    const credential: CredentialDeclaration = {
       id: 'credential',
       vaultGrantId: 'grant',
       visibility: 'sandbox-provider',
@@ -178,7 +182,7 @@ describe('public network admission', () => {
 
 describe('public network destination evidence', () => {
   it('rejects a platform credential attached to the destination before any sink is called', () => {
-    const credential = {
+    const credential: CredentialDeclaration = {
       id: 'credential',
       vaultGrantId: 'grant',
       visibility: 'sandbox-provider',
@@ -220,7 +224,7 @@ describe('public network destination evidence', () => {
   });
 
   it('classifies unrelated Provider attachments separately from public destinations', () => {
-    const credential = {
+    const credential: CredentialDeclaration = {
       id: 'credential',
       vaultGrantId: 'grant',
       visibility: 'sandbox-provider',
@@ -250,9 +254,9 @@ describe('public network destination evidence', () => {
 
   it('refuses a managed MCP destination regardless of whether it carries a credential', () => {
     const selected = { ...manifest(), mcp: [{ id: 'managed-search' }] };
-    const current = {
+    const current: PublicNetworkDestinationFacts = {
       ...facts(),
-      mcpCatalog: {
+      mcpCatalog: WorkspaceMcpServerCatalogSchema.parse({
         schemaVersion: 1,
         servers: [
           {
@@ -270,9 +274,8 @@ describe('public network destination evidence', () => {
             packageRootDigest: null,
           },
         ],
-        extensions: {},
-      },
-    } as PublicNetworkDestinationFacts;
+      }),
+    };
     expect(() => assertPublicNetworkGrants(selected, current)).toThrow(/Gateway mediation/i);
   });
 

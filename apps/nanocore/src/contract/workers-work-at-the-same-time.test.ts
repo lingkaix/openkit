@@ -57,7 +57,8 @@ async function openTwoPlaces() {
     letEnd: ({ turnId }: WorkerTask) => ends.get(turnId)?.(),
     end: (task: WorkerTask) => endOfTask(core, host, task, owner),
     status: async (task: WorkerTask) => (await readTask(core, task, owner)).status,
-    stop: async (task: WorkerTask) => ok(await core.call('turn.interrupt', task, owner.session)),
+    stop: async (task: WorkerTask) =>
+      ok(await core.call('turn.interrupt', { ...task }, owner.session)),
   };
 }
 

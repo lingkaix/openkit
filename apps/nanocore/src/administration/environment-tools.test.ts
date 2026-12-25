@@ -18,7 +18,7 @@ const prepareTool: AgentTool = {
 
 describe('administration Worker environment Tools', () => {
   it('passes an explicit target Workspace to the existing operation owner', async () => {
-    const list = vi.fn(() => ({ items: [], nextCursor: null }));
+    const list = vi.fn(async () => ({ items: [], nextCursor: null }));
     const status = vi.fn();
     const tools = createAdministrationEnvironmentTools({
       actor,

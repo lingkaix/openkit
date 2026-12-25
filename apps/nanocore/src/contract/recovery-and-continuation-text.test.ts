@@ -27,7 +27,7 @@ beforeAll(async () => {
 });
 afterAll(disposeCores);
 
-const call = (operation: string, input: object, person = team.owner) =>
+const call = (operation: string, input: Readonly<Record<string, unknown>>, person = team.owner) =>
   core.call(operation, input, person.session, randomUUID());
 
 async function claimRecovery(threadId: string): Promise<string> {
@@ -64,7 +64,12 @@ async function claimRecovery(threadId: string): Promise<string> {
   const written = await getCoreStorageClient(dataRoot).write(
     target,
     filesSyncStorageOperations.ops.capturePublish,
-    { workspaceId, caller: CORE_CALLER, capture: { action: 'claim', identity, anchor } }
+    {
+      workspaceId,
+      caller: CORE_CALLER,
+      capture: { action: 'claim', identity, anchor },
+      candidateBytes: null,
+    }
   );
   if (written.value.kind !== 'recovery') {
     throw new Error('The capture claim did not keep a recovery.');

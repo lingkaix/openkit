@@ -187,7 +187,11 @@ it('A-FLT-58: only a person ends a Goal as complete, and only by the exact resul
     const last = lastToolResult(request);
     if (goal.activePlanVersionId === null)
       return last ? { text: 'Proposed.' } : { toolCalls: [planFor(recordOf(request))] };
-    if (last && last.code !== 'goal_evidence_unavailable') return { text: 'Handed in.' };
+    if (
+      last &&
+      !(typeof last === 'object' && 'code' in last && last.code === 'goal_evidence_unavailable')
+    )
+      return { text: 'Handed in.' };
     const candidate = {
       intent: goal.intent,
       intentRevision: goal.intentRevision,

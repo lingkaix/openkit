@@ -8,8 +8,10 @@ import { expect, it } from 'vitest';
 import { NANOCORE_HTTP_SERVER_OPTIONS } from './http-server-options.js';
 
 it('keeps HTTP and HTTPS idle close well beyond even clients following the advertised hint', () => {
-  for (const create of [createServer, createHttpsServer]) {
-    const server = create(NANOCORE_HTTP_SERVER_OPTIONS);
+  for (const server of [
+    createServer(NANOCORE_HTTP_SERVER_OPTIONS),
+    createHttpsServer(NANOCORE_HTTP_SERVER_OPTIONS),
+  ]) {
     // Direct Chromium connections can remain reusable for five minutes without following a hint.
     expect(server.keepAliveTimeout).toBe(300_000);
     expect(
@@ -23,8 +25,8 @@ it('keeps HTTP and HTTPS idle close well beyond even clients following the adver
 });
 
 it('keeps private cleartext and TLS HTTP/2 sessions free of idle-close timers', () => {
-  for (const create of [createHttp2Server, createSecureServer]) {
-    expect(create().timeout).toBe(0);
+  for (const server of [createHttp2Server(), createSecureServer()]) {
+    expect(Reflect.get(server, 'timeout')).toBe(0);
   }
 });
 

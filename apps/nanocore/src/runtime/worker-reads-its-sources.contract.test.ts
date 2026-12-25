@@ -139,7 +139,7 @@ async function importArtifact(
     `/api/app/operations/artifact.import?${query}`,
     {
       headers: { 'content-type': 'application/octet-stream', 'x-openkit-request-id': randomUUID() },
-      body: bytes,
+      body: new Uint8Array(bytes),
     },
     person.session
   );
@@ -186,7 +186,7 @@ async function workerWith(
     ok(await core.call(operation, { workspaceId, ...input }, by.session, randomUUID()));
   const { id: threadId } = await call('thread.create', { name: 'Work', visibility: 'workspace' });
   await prepare?.({ call, threadId });
-  const artifactRefs = [];
+  const artifactRefs: { artifactId: string; artifactVersion: number }[] = [];
   for (const name of names) {
     const { title, mediaType, bytes } = FILES[name];
     artifactRefs.push(await importArtifact(core, person, title, mediaType, bytes));
@@ -586,9 +586,10 @@ describe('work_source_search', () => {
       path: paths.report,
       query: 'walnut Beta',
     });
-    expect(either.hits?.some((hit: { page?: number }) => hit.page === 1 || hit.page === 2)).toBe(
-      true
-    );
+    expect(
+      Array.isArray(either.hits) &&
+        either.hits.some((hit: { page?: number }) => hit.page === 1 || hit.page === 2)
+    ).toBe(true);
     expect(
       await facts(worker, 'work_source_search', { path: paths.report, query: '   ' })
     ).toMatchObject({ hits: [], more: false });
@@ -624,7 +625,7 @@ describe('work_source_search', () => {
       name: 'Copies',
       visibility: 'workspace',
     });
-    const artifactRefs = [];
+    const artifactRefs: { artifactId: string; artifactVersion: number }[] = [];
     for (let index = 0; index < 4; index += 1) {
       artifactRefs.push(
         await importArtifact(

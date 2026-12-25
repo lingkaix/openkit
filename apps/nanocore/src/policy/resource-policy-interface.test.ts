@@ -28,6 +28,7 @@ const publicContext: AdmittedOperationContext = {
   modelRole: null,
   actor: { kind: 'local', userId },
   actorRef: { kind: 'user', id: userId },
+  caller: { kind: 'user', userId, isDeploymentAdministrator: false },
   scope: { kind: 'workspace', workspaceId },
 };
 

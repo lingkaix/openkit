@@ -31,7 +31,11 @@ beforeAll(async () => {
 
 afterAll(disposeCores);
 
-function call(operation: string, input: object = {}, person: Person = owner) {
+function call(
+  operation: string,
+  input: Readonly<Record<string, unknown>> = {},
+  person: Person = owner
+) {
   const body = operation === 'workspace.list' ? input : { workspaceId: team.workspaceId, ...input };
   return core.call(operation, body, person.session);
 }
