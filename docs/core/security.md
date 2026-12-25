@@ -261,6 +261,6 @@ Deliberate trade-offs:
 - Exhausted required defenses MUST fail closed with a visible outcome. (`A-SEC-8`; tier 1; enforced by: review)
 - Active measures MUST stay within explicitly authorized systems and MUST NOT induce unauthorized access, damage or disclosure. (`A-SEC-9`; tier 1; enforced by: review)
 - An authorized stop of monitoring MUST record its alarm before detection stops. (`A-SEC-10`; tier 1; enforced by: review)
-- An advisory feed MUST NOT close, lower or silence a finding. (`A-SEC-11`; tier 2; enforced by: review)
+- An advisory feed MUST NOT close, lower or silence a finding. (`A-SEC-11`; tier 1; enforced by: review)
 - Exploitable finding details MUST NOT be sent to a public destination. (`A-SEC-12`; tier 1; enforced by: review)
 - A required security guarantee MUST be enforced outside the agent loop. A runtime backend that cannot provide it MUST be qualified out or refused for that work. (`A-SEC-13`; tier 1; enforced by: review)

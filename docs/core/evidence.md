@@ -89,9 +89,9 @@ Where possible, audit events should retain links back to item IDs, capability ca
 
 - Every admitted interception participant invocation MUST leave durable evidence through existing Audit, Policy and linked effect owners, including observation, advice, failure and timeout. Evidence identifies the binding/provider versions, actor/delegation, safe input/output references and actual outcome; a transformation retains safe references to both versions without storing secrets. No second transcript or interception ledger is required. (`A-EVD-2`; tier 2; enforced by: review)
 
-`Decision Trace` is a derived read-only view over retained identifier edges, with current permission checks per node and explicit missing links.
+`Decision Trace` is a derived read-only view over retained identifier edges.
 
-- A Decision Trace MUST NOT invent provenance from text, time or model rationale, or become another record authority. (`A-EVD-3`; tier 1; enforced by: review)
+- A Decision Trace MUST check the current permission for each node and MUST show a missing link as missing. It MUST NOT invent provenance from text, time or model rationale, or become another record authority. (`A-EVD-3`; tier 1; enforced by: review)
 
 ### Audit Invariants
 

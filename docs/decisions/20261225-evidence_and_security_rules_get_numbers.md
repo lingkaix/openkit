@@ -28,9 +28,11 @@ Engineering Doctrine D-P6, D-P11 and D-P12; the Keep Test and the Anchors sectio
 
 The evidence document has the promises A-EVD-1 to A-EVD-23, and the security document has A-SEC-1 to A-SEC-13.
 
-Tier 1 goes to a rule about authority, about secrets and protected content, or about a report of something that did not happen. That last group has the rules about complete audit coverage, about sums and precision of measured usage, about cost, and about gaps in captured content. Tier 2 goes to the form, the links and the separation of stored records, and to data that comes from an external advisory feed.
+Tier 1 goes to a rule about authority, which includes what data from outside may decide, about secrets and protected content, or about a report of something that did not happen. That last group has the rules about complete audit coverage, about sums and precision of measured usage, about cost, and about gaps in captured content. Tier 2 goes to the form, the links and the separation of stored records.
 
 A test is named only where it fails when a part of the promise is broken. "review" stays, because no test covers a whole promise. No test is named in the security document.
+
+The numbers go to the rules that have a requirement word. Some checkable sentences without one still have no number and are left for a later change: the outcome of a repair call is recorded as unknown when the evidence is not sufficient, the record of a scoped abandonment, and the rule that a new default or collector does not reconstruct an absent fact.
 
 Two statements are not numbered and are removed. The rule that material outside the audience of the destination is excluded before generation is already A-POL-116. The rule that says which document owns the usage record repeats the opening of the evidence document.
 
