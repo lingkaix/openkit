@@ -349,10 +349,6 @@ const NOOP_MODEL_REQUEST_OBSERVER: ModelRequestTelemetryObserver = {
   recordUsage: () => undefined,
 };
 
-const abandonedModelStreamRegistry = new FinalizationRegistry<() => void>((endAbandoned) => {
-  endAbandoned();
-});
-
 interface OpenModelRequestSpan {
   readonly manager: AsyncLocalStorageContextManager;
   readonly spanContext: Context;
@@ -390,7 +386,7 @@ export function withModelRequestTelemetry<T>(
 /**
  * Observes one streaming outbound model request until stream completion, error, cancellation, or abort.
  *
- * Ends the span when the reader finishes, fails, cancels, aborts via signal, or is abandoned.
+ * Ends the span when the reader finishes, fails, cancels, or aborts via signal.
  * Telemetry faults never alter streamed chunks, cancellation propagation, or provider errors.
  * @param request Existing routing metadata and correlation IDs.
  * @param operation Original streaming provider call, invoked exactly once.
@@ -525,24 +521,14 @@ function wrapObservedModelStream(
   finishSpan: (outcome: ModelRequestOutcome) => void,
   signal: AbortSignal | undefined
 ): ReadableStream<Uint8Array> {
-  const finalizationToken = {};
   let spanClosed = false;
   let streamCancelled = false;
   let onAbort: (() => void) | undefined;
   const finish = (outcome: ModelRequestOutcome): void => {
     if (spanClosed) return;
     spanClosed = true;
-    try {
-      abandonedModelStreamRegistry.unregister(finalizationToken);
-    } catch {
-      /* Ignore finalizer cleanup failures. */
-    }
     if (signal && onAbort) {
-      try {
-        signal.removeEventListener('abort', onAbort);
-      } catch {
-        /* Ignore signal listener cleanup failures. */
-      }
+      signal.removeEventListener('abort', onAbort);
       onAbort = undefined;
     }
     finishSpan(outcome);
@@ -557,7 +543,7 @@ function wrapObservedModelStream(
       }
     }
     let sourceReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-    const observed = new ReadableStream<Uint8Array>(
+    return new ReadableStream<Uint8Array>(
       {
         async pull(controller) {
           try {
@@ -583,10 +569,6 @@ function wrapObservedModelStream(
       },
       { highWaterMark: 0 }
     );
-    if (!spanClosed) {
-      abandonedModelStreamRegistry.register(observed, () => finish('cancelled'), finalizationToken);
-    }
-    return observed;
   } catch {
     finish('failure');
     return source;

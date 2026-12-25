@@ -479,20 +479,10 @@ function modelRequestTelemetryContext(
 function extractModelRequestUsage(usage: unknown): ModelRequestUsageSnapshot | undefined {
   if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined;
   const record = usage as Record<string, unknown>;
-  const promptDetails = asUsageRecord(record.prompt_tokens_details);
-  const inputDetails = asUsageRecord(record.input_tokens_details);
   const hasInput =
     hasNonNegativeNumber(record.input) ||
     hasNonNegativeNumber(record.prompt_tokens) ||
-    hasNonNegativeNumber(record.input_tokens) ||
-    hasNonNegativeNumber(record.cacheRead) ||
-    hasNonNegativeNumber(record.cache_read) ||
-    hasNonNegativeNumber(record.cacheWrite) ||
-    hasNonNegativeNumber(record.cache_write) ||
-    hasNonNegativeNumber(record.cached_tokens) ||
-    hasNonNegativeNumber(promptDetails.cached_tokens) ||
-    hasNonNegativeNumber(inputDetails.cached_tokens) ||
-    hasNonNegativeNumber(inputDetails.cache_write_tokens);
+    hasNonNegativeNumber(record.input_tokens);
   const hasOutput =
     hasNonNegativeNumber(record.output) ||
     hasNonNegativeNumber(record.completion_tokens) ||
@@ -503,12 +493,6 @@ function extractModelRequestUsage(usage: unknown): ModelRequestUsageSnapshot | u
     ...(hasInput ? { inputTokens: parsed.inputTokens } : {}),
     ...(hasOutput ? { outputTokens: parsed.completionTokens } : {}),
   };
-}
-
-function asUsageRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 function hasNonNegativeNumber(value: unknown): boolean {

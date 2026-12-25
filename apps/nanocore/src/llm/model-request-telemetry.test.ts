@@ -551,4 +551,49 @@ describe('LLMGatewayProviderDispatcher model-request telemetry spans (gh-219)', 
       },
     });
   });
+
+  it('omits input tokens when a provider reports only cache counters without an input count', async () => {
+    const exporter = new InMemorySpanExporter();
+    startTestTelemetry(exporter);
+
+    const payloads: unknown[] = [
+      { prompt_tokens_details: { cached_tokens: 12 }, completion_tokens: 5 },
+      { cacheRead: 20, output: 8 },
+      { input: 10, cacheRead: 20, cacheWrite: 2, output: 8 },
+    ];
+    let index = 0;
+    const dispatcher = new LLMGatewayProviderDispatcher({
+      piAiClient: asPiAiGatewayClientDouble({
+        createChatCompletion: async (_provider, _request, onUsage) => {
+          await onUsage?.(payloads[index++]);
+          return {
+            id: `chatcmpl_cache_${index}`,
+            object: 'chat.completion',
+            created: 1,
+            model: 'gpt-test',
+            choices: [
+              { index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' },
+            ],
+          };
+        },
+      }),
+    });
+
+    const provider = testProvider();
+    for (let i = 0; i < payloads.length; i += 1) {
+      await dispatcher.createChatCompletion(provider, {
+        model: 'gpt-test',
+        messages: [{ role: 'user', content: PROMPT_CANARY }],
+      });
+    }
+
+    const spans = exporter.getFinishedSpans().filter((span) => span.name === 'llm.model.request');
+    expect(spans).toHaveLength(3);
+    expect(spans[0]?.attributes).not.toHaveProperty('gen_ai.usage.input_tokens');
+    expect(spans[0]?.attributes['gen_ai.usage.output_tokens']).toBe(5);
+    expect(spans[1]?.attributes).not.toHaveProperty('gen_ai.usage.input_tokens');
+    expect(spans[1]?.attributes['gen_ai.usage.output_tokens']).toBe(8);
+    expect(spans[2]?.attributes['gen_ai.usage.input_tokens']).toBe(32);
+    expect(spans[2]?.attributes['gen_ai.usage.output_tokens']).toBe(8);
+  });
 });
