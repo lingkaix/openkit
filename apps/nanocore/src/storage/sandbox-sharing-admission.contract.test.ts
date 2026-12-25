@@ -1824,7 +1824,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       reason: 'live-reach-mismatch',
       neighbourMessage: SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
     });
-    if (!narrowedResult.allowed) {
+    if (!narrowedResult.allowed && narrowedResult.action === 'refuse-and-stop') {
       expect(narrowedResult.neighbourMessage).not.toContain('agent-a');
       expect(narrowedResult.neighbourMessage).not.toContain(f.threadA);
     }
@@ -2181,7 +2181,7 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         agentProfileId: 'default',
         configVersion: null,
         error: null,
-        status: 'queued',
+        status: 'pending',
         triggerActor,
         startedAt: null,
         completedAt: null,
@@ -2207,7 +2207,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         captureCoverage: { scope: 'server', value: 'on' },
       });
       const admission: SchedulerAdmissionAuthorityRecord = {
-        attemptId,
         workspaceId: f.fixture.workspaceId,
         threadId,
         turnId,
@@ -2231,7 +2230,8 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
         profileId: 'default',
         logicalModels: {
           preferredLogicalModelId,
-          allowed: logicalModels.allowed as ResolvedAgentSetup['logicalModels']['allowed'],
+          allowed:
+            logicalModels.allowed as unknown as ResolvedAgentSetup['logicalModels']['allowed'],
         },
       };
       const supply = await readWorkerSupply(

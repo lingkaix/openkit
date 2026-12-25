@@ -1,10 +1,10 @@
-import { createHash } from 'node:crypto';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   isSealedTurnTerminal,
   ListThreadItemsResponseSchema,
   ProductTurnSchema,
 } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { CoreServices } from '../composition/core-module.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
@@ -62,18 +62,14 @@ function peerHandleFor(
   sandboxRuntimeId: string,
   peerParticipantId: string
 ): string {
-  const digest = createHash('sha256')
-    .update(
-      JSON.stringify([
-        'openkit-peer-v1',
-        callerTurnId,
-        callerLaunchId,
-        sandboxRuntimeId,
-        peerParticipantId,
-      ])
-    )
-    .digest('base64url')
-    .slice(0, 22);
+  const hex = sha256CanonicalJson([
+    'openkit-peer-v1',
+    callerTurnId,
+    callerLaunchId,
+    sandboxRuntimeId,
+    peerParticipantId,
+  ]);
+  const digest = Buffer.from(hex, 'hex').toString('base64url').slice(0, 22);
   return `peer_${digest}`;
 }
 

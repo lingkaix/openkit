@@ -215,7 +215,7 @@ function backdateDrainCutoff(dataRoot: string, sandboxId: string): void {
 async function openMultiHarnessWorkers(
   from: WorkerSeed,
   author?: (dataRoot: string) => Promise<void>,
-  capacity = 1
+  capacity: 1 | 2 = 1
 ): Promise<{ core: Core; host: OutsideHost }> {
   const { core, host } = await openWorkers(from, author);
   await host.disconnect();
@@ -362,7 +362,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
     host.leave(turnA, archiveA);
     host.leave(turnB, archiveB);
 
-    ok(await core.call('turn.interrupt', taskA, owner.session));
+    ok(await core.call('turn.interrupt', { ...taskA }, owner.session));
     const endedA = await endOfTask(core, host, taskA, owner);
     expect(endedA.status).toBe('interrupted');
 
@@ -733,7 +733,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
       return prevAnswer(command, ordinary);
     };
 
-    ok(await core.call('turn.interrupt', taskA, owner.session));
+    ok(await core.call('turn.interrupt', { ...taskA }, owner.session));
     expect((await endOfTask(core, host, taskA, owner)).status).toBe('interrupted');
 
     // Sandbox 1 enters durable Draining while healthy sibling B keeps working undisturbed!
@@ -795,7 +795,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
       return prevAnswer(command, ordinary);
     };
 
-    ok(await core.call('turn.interrupt', taskA, owner.session));
+    ok(await core.call('turn.interrupt', { ...taskA }, owner.session));
     expect((await endOfTask(core, host, taskA, owner)).status).toBe('interrupted');
     await expect
       .poll(() => readSandboxDrainState(core.dataRoot, sharedSandboxId), PATIENCE)
@@ -854,7 +854,7 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
       return prevAnswer(command, ordinary);
     };
 
-    ok(await core.call('turn.interrupt', taskA, owner.session));
+    ok(await core.call('turn.interrupt', { ...taskA }, owner.session));
     expect((await endOfTask(core, host, taskA, owner)).status).toBe('interrupted');
     await expect
       .poll(() => readSandboxDrainState(core.dataRoot, sharedSandboxId), PATIENCE)

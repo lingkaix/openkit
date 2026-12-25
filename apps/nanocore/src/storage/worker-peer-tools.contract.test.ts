@@ -759,12 +759,13 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
     const callingA: CallingWorker = {
       environment: workerA.aep,
       userId: userA,
-      caller: { kind: 'user', userId: userA, isAdministrator: false },
+      caller: { kind: 'user', userId: userA, isDeploymentAdministrator: false },
     };
     const useA: ToolUse = {
       signal: new AbortController().signal,
       authorize: async () => callingA,
       approvedBy: null,
+      turnMayBeOver: false,
     };
 
     // 1. work.peer.list returns ONLY authorized co-resident Thread B — private Thread & other Sandbox
