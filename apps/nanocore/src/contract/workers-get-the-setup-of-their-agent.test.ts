@@ -352,8 +352,10 @@ describe('the Skills of a Worker', () => {
 describe('the record of the work of a Worker', () => {
   it('follows the capture setting that its Workspace had when the Turn began', async () => {
     const captured = (turn: WorkerTurn) => turn.package.observability.captureCoverage;
-    const { turn: ordinary } = await workerWith({});
+    const { core: ordinaryCore, host: ordinaryHost, turn: ordinary } = await workerWith({});
     expect(captured(ordinary)).toEqual({ scope: 'server', value: 'on' });
+    await ordinaryHost.disconnect();
+    await ordinaryCore.stop();
     const { turn: closed } = await workerWith({
       workspace: (workspace) => {
         workspace.policy = { ...workspace.policy, workDataCapture: { value: 'off' } };
@@ -426,6 +428,8 @@ describe('a stored secret that a Worker needs', () => {
     const { workspaceId, administrator } = seed.team;
     ok(await core.call('vault.grant-revoke', { workspaceId, grantId }, administrator.session));
     expect(await refusal(core, host)).toContain('github-environment');
+    await host.disconnect();
+    await core.stop();
 
     const { workspaceId: scope, owner } = seed.team;
     const { core: other } = await openWorkers(seed, authored({ agent: needsToken }));

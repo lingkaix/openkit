@@ -1185,7 +1185,7 @@ describe('#978 Cascade blast-radius contract', () => {
   it('omits hiddenWorkNotice for an idle private Thread and keeps archive confirmationDigest valid when an idle Thread is created in between', async () => {
     // Part 1 (N5-A1): Idle Workspace with an empty private Thread of another member -> NO hiddenWorkNotice
     // in either preview or the successful 200 archive response.
-    const { core: idleCore } = await openWorkers(seed);
+    const { core: idleCore, host: idleHost } = await openWorkers(seed);
     const { workspaceId, owner, member } = seed.team;
     ok(
       await idleCore.call(
@@ -1208,6 +1208,8 @@ describe('#978 Cascade blast-radius contract', () => {
       await idleCore.call('workspace.archive', { workspaceId }, owner.session, randomUUID())
     );
     expect(idleArchived.affected.hiddenWorkNotice).toBeUndefined();
+    await idleHost.disconnect();
+    await idleCore.stop();
 
     // Part 2 (N5-B2): Running Turn -> preview digest -> member creates an idle private Thread in between ->
     // digest stays identical and confirming with the original digest succeeds (200) with NO hiddenWorkNotice.
