@@ -404,40 +404,47 @@ it('names the exact command that carried it, also when Core was lost before any 
   await expect
     .poll(async () => (await readTask(lost.core, task, owner)).status, { timeout: 20_000 })
     .toBe('running');
-  lost.host.answer = ({ operation }) =>
-    operation === 'turn.steer' ? new Promise(() => {}) : undefined;
-  const text = 'Words on their way';
-  const input = { ...task, input: text };
-  void lost.core.call('task.steer', input, owner.session, randomUUID()).catch(() => {});
-  const sent = () => lost.host.commands.find(({ operation }) => operation === 'turn.steer');
-  await expect.poll(sent).toBeDefined();
-  await lost.core.kill();
+  let releaseSteer = () => {};
+  const heldSteer = new Promise<undefined>((resolve) => {
+    releaseSteer = () => resolve(undefined);
+  });
+  try {
+    lost.host.answer = ({ operation }) => (operation === 'turn.steer' ? heldSteer : undefined);
+    const text = 'Words on their way';
+    const input = { ...task, input: text };
+    void lost.core.call('task.steer', input, owner.session, randomUUID()).catch(() => {});
+    const sent = () => lost.host.commands.find(({ operation }) => operation === 'turn.steer');
+    await expect.poll(sent).toBeDefined();
+    await lost.core.kill();
 
-  const { operationId, harnessInstanceId, sequence, body } = sent()!;
-  const steerDelivery = {
-    operationId,
-    harnessInstanceId,
-    sequence,
-    executionId: body.leaseId,
-    inputDigest: body.inputDigest,
-  };
-  const stored = () => {
-    const storage = new Database(databaseOf(lost.core, workspaceId), { readonly: true });
-    try {
-      const row = storage
-        .prepare(
-          "SELECT content_json AS content FROM control_product_entries WHERE kind='item' AND id=? AND is_current=1"
-        )
-        .get(body.inputItemId) as { content: string };
-      return JSON.parse(JSON.parse(row.content).reference.body);
-    } finally {
-      storage.close();
-    }
-  };
-  expect(stored()).toMatchObject({ text, status: 'in_progress', steerDelivery });
-  // The end of the Turn adds no result, and it does not lose the command.
-  await startCore({ dataRoot: lost.core.dataRoot, mode: 'server', identified: true });
-  await expect.poll(() => stored().status, { timeout: 30_000 }).toBe('failed');
-  expect(stored()).toMatchObject({ text, steerDelivery });
-  expect(stored()).not.toHaveProperty('steerDisposition');
+    const { operationId, harnessInstanceId, sequence, body } = sent()!;
+    const steerDelivery = {
+      operationId,
+      harnessInstanceId,
+      sequence,
+      executionId: body.leaseId,
+      inputDigest: body.inputDigest,
+    };
+    const stored = () => {
+      const storage = new Database(databaseOf(lost.core, workspaceId), { readonly: true });
+      try {
+        const row = storage
+          .prepare(
+            "SELECT content_json AS content FROM control_product_entries WHERE kind='item' AND id=? AND is_current=1"
+          )
+          .get(body.inputItemId) as { content: string };
+        return JSON.parse(JSON.parse(row.content).reference.body);
+      } finally {
+        storage.close();
+      }
+    };
+    expect(stored()).toMatchObject({ text, status: 'in_progress', steerDelivery });
+    // The end of the Turn adds no result, and it does not lose the command.
+    await startCore({ dataRoot: lost.core.dataRoot, mode: 'server', identified: true });
+    await expect.poll(() => stored().status, { timeout: 30_000 }).toBe('failed');
+    expect(stored()).toMatchObject({ text, steerDelivery });
+    expect(stored()).not.toHaveProperty('steerDisposition');
+  } finally {
+    releaseSteer();
+  }
 });

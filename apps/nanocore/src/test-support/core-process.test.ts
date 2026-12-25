@@ -354,6 +354,115 @@ it('still stopped the Core of the earlier case', async () => {
       expect(stuckOutput).toContain(
         'ok 2 - stuck-helper.test.ts > still stopped the Core of the earlier case'
       );
+
+      const sharedFile = join(dir, 'shared-outside-host.test.ts');
+      const sharedConfig = join(dir, 'shared-outside-host.config.mjs');
+      await writeFile(
+        sharedConfig,
+        `export default {
+  root: ${JSON.stringify(dir)},
+  test: {
+    include: ['shared-outside-host.test.ts'],
+    globalSetup: [],
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
+    maxWorkers: 1,
+  },
+};\n`
+      );
+      await writeFile(
+        sharedFile,
+        `import { createServer, type Http2Server, type ServerHttp2Session } from 'node:http2';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { OutsideHost } from ${JSON.stringify(OUTSIDE_HOST_URL)};
+
+const sessions: ServerHttp2Session[] = [];
+let server: Http2Server;
+let sharedHost: OutsideHost;
+let generation = 0;
+let exchanges = 0;
+
+beforeAll(async () => {
+  server = createServer();
+  server.on('session', (session) => {
+    session.on('error', () => {});
+    sessions.push(session);
+  });
+  server.on('stream', (stream, headers) => {
+    stream.on('error', () => {});
+    const path = String(headers[':path'] ?? '');
+    const chunks: Buffer[] = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('end', () => {
+      if (stream.destroyed || stream.closed) return;
+      if (path === '/api/nanohost/transport/session/admit') {
+        generation += 1;
+        stream.respond({ ':status': 200, 'content-type': 'application/json' });
+        stream.end(JSON.stringify({ connectionGeneration: generation }));
+        return;
+      }
+      if (path === '/api/nanohost/transport/session/readiness') {
+        stream.respond({ ':status': 204 });
+        stream.end();
+        return;
+      }
+      if (path === '/api/nanohost/transport/objects/exchange') {
+        exchanges += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { session: unknown };
+        stream.respond({ ':status': 200, 'content-type': 'application/json' });
+        stream.end(JSON.stringify({ schemaVersion: 1, session: body.session, revision: 1, objects: [] }));
+        return;
+      }
+      stream.respond({ ':status': 404 });
+      stream.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  sharedHost = new OutsideHost({ port, slots: ${JSON.stringify(slotsDir)} });
+  await sharedHost.connect();
+});
+
+afterAll(async () => {
+  await sharedHost?.disconnect();
+  for (const session of sessions) session.destroy();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+it('reconnects the shared OutsideHost inside one case', async () => {
+  await sharedHost.disconnect();
+  await sharedHost.connect();
+  expect(sessions).toHaveLength(2);
+  expect(sessions[1]?.closed).toBe(false);
+});
+
+it('keeps the shared OutsideHost connected and serving the next case', async () => {
+  expect(sessions[1]?.closed).toBe(false);
+  const before = exchanges;
+  await expect.poll(() => exchanges, { timeout: 5_000 }).toBeGreaterThan(before);
+});
+`
+      );
+
+      const sharedChild = spawn(
+        process.execPath,
+        [VITEST_BIN, 'run', '--config', sharedConfig, '--reporter=tap-flat'],
+        { cwd: APP_ROOT, env: nestedEnv, stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let sharedOutput = '';
+      for (const stream of [sharedChild.stdout, sharedChild.stderr]) {
+        stream.on('data', (chunk) => {
+          sharedOutput += String(chunk);
+        });
+      }
+      const sharedCode = await new Promise<number | null>((resolve, reject) => {
+        sharedChild.once('error', reject);
+        sharedChild.once('close', (exitCode) => resolve(exitCode));
+      });
+      expect(sharedCode, sharedOutput).toBe(0);
+      expect(sharedOutput).toContain(
+        'ok 2 - shared-outside-host.test.ts > keeps the shared OutsideHost connected and serving the next case'
+      );
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

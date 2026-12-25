@@ -418,7 +418,7 @@ it('A-POL-118: the decision about an approved call is stored with its record, al
       approvalId: allowed.pending.requestId,
       call: 'succeeded',
       used: 1,
-      audited,
+      audited: ['artifact.publish', ...audited],
     },
   ]);
 

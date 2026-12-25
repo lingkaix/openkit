@@ -246,7 +246,8 @@ if (vitest) {
 
 /**
  * Remembers one stand-in until the case that started it ends.
- * One that a hook such as `beforeAll` starts stays until the file ends.
+ * One that a hook such as `beforeAll` starts stays until the file ends;
+ * reconnecting it inside a case does not move or duplicate its owner.
  * A stand-in that is still up after its own close fails that case.
  */
 export function endsWhenItsCaseEnds(
@@ -254,9 +255,8 @@ export function endsWhenItsCaseEnds(
   alive: () => boolean,
   stop: () => Promise<void>
 ): void {
-  const scope = scopeNow();
-  if (helpers.some((helper) => helper.scope === scope && helper.stop === stop)) return;
-  helpers.push({ label, scope, alive, stop });
+  if (helpers.some((helper) => helper.stop === stop)) return;
+  helpers.push({ label, scope: scopeNow(), alive, stop });
 }
 
 /**

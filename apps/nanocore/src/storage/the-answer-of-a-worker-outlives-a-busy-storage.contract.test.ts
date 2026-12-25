@@ -242,24 +242,39 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
   it('does not wait at a stop of Core for a Host that sends nothing more', async () => {
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
+    let released = false;
+    let releaseExport = () => {
+      released = true;
+    };
     const asked = new Promise<void>((resolve) => {
       host.exported = async () => {
         resolve();
-        return new Promise<null>(() => {});
+        if (released) return null;
+        await new Promise<void>((release) => {
+          releaseExport = () => {
+            released = true;
+            release();
+          };
+        });
+        return null;
       };
     });
-    host.worker = async (turn) => {
-      await turn.start();
-      turn.say('The answer.');
-      accepted(await turn.finish());
-    };
-    await startTask(core, workspaceId, owner);
-    await asked;
-    const begin = Date.now();
-    await core.stop();
-    // The stop ends by itself. The container runtime ends Core after 10 s.
-    // `a-worker-report-survives-a-loss.test.ts` shows how this Turn then ends without its Host.
-    expect(Date.now() - begin).toBeLessThan(9_000);
+    try {
+      host.worker = async (turn) => {
+        await turn.start();
+        turn.say('The answer.');
+        accepted(await turn.finish());
+      };
+      await startTask(core, workspaceId, owner);
+      await asked;
+      const begin = Date.now();
+      await core.stop();
+      // The stop ends by itself. The container runtime ends Core after 10 s.
+      // `a-worker-report-survives-a-loss.test.ts` shows how this Turn then ends without its Host.
+      expect(Date.now() - begin).toBeLessThan(9_000);
+    } finally {
+      releaseExport();
+    }
   });
 
   it('keeps the answer when Core stops while the Sandbox of the Worker still closes', async () => {
