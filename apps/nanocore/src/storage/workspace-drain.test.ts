@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { agentOperations } from '../agents/agent-storage.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { stopAgent, stopAgentEffects } from '../runtime/agent-stop.js';
@@ -1538,5 +1539,76 @@ describe('W6/W9 unarchive reopens archive-stopped chat Agents through A4', () =>
     const next = await admitAndStartTask(running.threadId);
     expect(next.status).toBe('running');
     await endTurn(history(), next.id, { outcome: 'completed' });
+  });
+
+  it('logs and still answers active when reopening chat Agents fails after W6 and on active replay, and the next Task completes A4 itself', async () => {
+    const first = await run();
+    await endTurn(history(), first.id, { outcome: 'completed' });
+    expect((await archive()).state).toBe('archived');
+
+    const client = getCoreStorageClient(dataRoot);
+    const originalWrite = client.write.bind(client);
+    let injectedFailure: unknown = new ControlStoreWorkerError('busy', 'not-committed');
+    const writeSpy = vi.spyOn(client, 'write').mockImplementation(((
+      target: unknown,
+      op: unknown,
+      payload: unknown,
+      options?: unknown
+    ) => {
+      if (op === agentOperations.ops.reopenUnarchived) {
+        return Promise.reject(injectedFailure);
+      }
+      return originalWrite(target as never, op as never, payload as never, options as never);
+    }) as typeof client.write);
+    onTestFinished(() => writeSpy.mockRestore());
+
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    onTestFinished(() => errorSpy.mockRestore());
+
+    // First unarchive commits W6 in Core; busy Workspace DB during A4 reopen must log and return active.
+    const reopenReq = randomUUID();
+    expect(
+      await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: reopenReq })
+    ).toEqual({ workspaceId, state: 'active' });
+    expect(await lifecycleState()).toBe('active');
+    expect(agentRow(first.threadId, 'chat', first.threadId)).toMatchObject({
+      state: 'Stopped',
+      active_turn_id: null,
+    });
+    expect(
+      errorSpy.mock.calls.some(
+        (call) =>
+          call[0] === 'workspace_unarchive_agent_reopen_deferred' &&
+          (call[1] as { workspaceId?: string })?.workspaceId === workspaceId
+      )
+    ).toBe(true);
+
+    // Replay of the same unarchive on an active Workspace also logs and returns active if reopen fails (e.g. aborted).
+    errorSpy.mockClear();
+    injectedFailure = new DOMException('Aborted', 'AbortError');
+    expect(
+      await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: reopenReq })
+    ).toEqual({ workspaceId, state: 'active' });
+    expect(
+      errorSpy.mock.calls.some(
+        (call) =>
+          call[0] === 'workspace_unarchive_agent_reopen_deferred' &&
+          (call[1] as { workspaceId?: string })?.workspaceId === workspaceId
+      )
+    ).toBe(true);
+    expect(agentRow(first.threadId, 'chat', first.threadId)).toMatchObject({
+      state: 'Stopped',
+      active_turn_id: null,
+    });
+
+    // Without another unarchive, admitting the next Task completes A4 itself and starts cleanly.
+    writeSpy.mockRestore();
+    const next = await admitAndStartTask(first.threadId);
+    expect(next.status).toBe('running');
+    await endTurn(history(), next.id, { outcome: 'completed' });
+    expect(agentRow(first.threadId, 'chat', first.threadId)).toMatchObject({
+      state: 'Active',
+      active_turn_id: null,
+    });
   });
 });

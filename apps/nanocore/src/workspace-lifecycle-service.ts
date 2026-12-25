@@ -518,13 +518,18 @@ async function reopenUnarchivedChatAgents(
   requestId: string,
   signal?: AbortSignal
 ): Promise<void> {
-  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
-  await getCoreStorageClient(dataRoot).write(
-    target,
-    agentOperations.ops.reopenUnarchived,
-    { workspaceId, requestId, caller: CORE_CALLER },
-    { signal }
-  );
+  try {
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
+    await getCoreStorageClient(dataRoot).write(
+      target,
+      agentOperations.ops.reopenUnarchived,
+      { workspaceId, requestId, caller: CORE_CALLER },
+      { signal }
+    );
+  } catch (error) {
+    // W6/W9 already committed Active in Core; the next Task admission completes A4 itself.
+    logRedactedErrorCause('workspace_unarchive_agent_reopen_deferred', error, { workspaceId });
+  }
 }
 
 /** Unarchives one Workspace off-Main through `W9` or `W6` (`workspace.unarchive`). */
