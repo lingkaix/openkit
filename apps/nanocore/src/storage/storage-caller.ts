@@ -39,7 +39,7 @@ export interface ClosedThreads {
 }
 
 /** Core's own authority. */
-export const CORE_CALLER: StorageCaller = { kind: 'core' };
+export const CORE_CALLER = { kind: 'core' } as const satisfies StorageCaller;
 
 /** Validates a caller that crossed the worker boundary. */
 export function parseStorageCaller(value: unknown): StorageCaller {
