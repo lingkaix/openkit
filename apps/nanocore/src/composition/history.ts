@@ -3,6 +3,7 @@ import { registerArtifactFileRoutes } from '../artifact-file-routes.js';
 import { createArtifactOperations } from '../artifact-operations.js';
 import { createReviewFollowUp } from '../artifact-review-follow-up.js';
 import type { AttentionSource } from '../attention.js';
+import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
 import {
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
@@ -20,8 +21,11 @@ import {
 import { type CapturedCall, settleInterruptedCommands } from '../runtime/approved-commands.js';
 import { startGateExpirySweep } from '../runtime/gate.js';
 import { deliverOutcomes, recoverOutcomes } from '../runtime/gate-delivery.js';
+import { readRestoredEarlierDirectory } from '../runtime/restored-earlier-directory.js';
+import { mayUseThread } from '../runtime/thread-access.js';
 import type { TurnAdmission } from '../runtime/turn-admission.js';
-import { mayReadItem, workspaceHistory } from '../runtime/work-history.js';
+import { getThreadAudience, mayReadItem, workspaceHistory } from '../runtime/work-history.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { createThreadDashboard } from '../thread-dashboard.js';
 import { createThreadOperations } from '../thread-operations.js';
@@ -107,6 +111,45 @@ export function createHistoryModule(
         itemsOnTheirWay,
         mayRead: (context, workspaceId, policyOperation) =>
           permits(context, workspaceId, policyOperation, false),
+        readEarlierDirectory: async (context, workspaceId, thread) => {
+          if (context.caller.kind !== 'user' || thread.status !== 'active') return undefined;
+          if (!permits(context, workspaceId, 'turn.run', true)) return undefined;
+          if (
+            resolveWorkspaceAuthoritySnapshot(dataRoot)?.workspaces[workspaceId]?.lifecycleState !==
+            'active'
+          ) {
+            return undefined;
+          }
+          const audience = await getThreadAudience(
+            workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
+            thread.id
+          );
+          if (
+            !audience ||
+            !mayUseThread(
+              { dataRoot, runtimeConfig: services.runtimeConfig },
+              { kind: 'public', actor: publicOperationActor(context) },
+              workspaceId,
+              audience,
+              'turn.run'
+            )
+          ) {
+            return undefined;
+          }
+          return readRestoredEarlierDirectory(
+            services,
+            {
+              workspaceId,
+              threadId: thread.id,
+              responsibleUserId: context.caller.userId,
+              history: {
+                ...workspaceHistory(dataRoot, workspaceId, context.caller),
+                signal: context.signal,
+              },
+            },
+            context.signal
+          );
+        },
       }),
       'thread.dashboard': createThreadDashboard({
         dataRoot,

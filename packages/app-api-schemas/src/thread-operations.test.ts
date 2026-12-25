@@ -1,6 +1,6 @@
 import { allocateEntityId, ListThreadsResponseSchema } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
-import { THREAD_OPERATION_DEFINITIONS } from './index.js';
+import { THREAD_OPERATION_DEFINITIONS, WorkerEnvironmentStorageChoiceSchema } from './index.js';
 
 const workspaceId = allocateEntityId('ws');
 const threadId = allocateEntityId('th');
@@ -170,4 +170,69 @@ it('strips retained segmentation from thread.list while preserving its cursor co
     expect(output.parse(previous)).toEqual(previous);
   }
   expect(output.safeParse({ items: [thread], nextCursor: '' }).success).toBe(false);
+});
+
+it('validates optional earlierDirectory on thread.read while keeping choices strict and compatible with WorkerEnvironmentStorageChoiceSchema', () => {
+  const output = THREAD_OPERATION_DEFINITIONS['thread.read'].outputSchema;
+  const thread = {
+    id: threadId,
+    owner: { kind: 'workspace', workspaceId },
+    name: 'Restored work',
+    preview: 'Restored work',
+    status: 'active',
+    entryPath: 'conversation',
+    visibility: 'workspace',
+    createdAt: '2026-12-25T00:00:00.000Z',
+    updatedAt: '2026-12-25T00:00:00.000Z',
+  };
+  expect(output.parse(thread)).toEqual(thread);
+
+  const available = {
+    status: 'available' as const,
+    choice: {
+      kind: 'selected' as const,
+      storageRef: allocateEntityId('wst'),
+      expectedRevision: 3,
+      purpose: 'work' as const,
+      reuseWorkSlotRef: 'wsl_0123456789abcdef0123456789abcdef',
+    },
+  };
+  expect(WorkerEnvironmentStorageChoiceSchema.parse(available.choice)).toEqual(available.choice);
+  expect(output.parse({ ...thread, earlierDirectory: available })).toEqual({
+    ...thread,
+    earlierDirectory: available,
+  });
+
+  for (const reason of [
+    'secret_unavailable',
+    'git_after_backup',
+    'other_user_work',
+    'storage_unavailable',
+  ] as const) {
+    const unavailable = {
+      status: 'unavailable' as const,
+      reason,
+      message: 'Start a new Task to work in a new directory.',
+    };
+    expect(output.parse({ ...thread, earlierDirectory: unavailable })).toEqual({
+      ...thread,
+      earlierDirectory: unavailable,
+    });
+  }
+
+  for (const invalid of [
+    { status: 'available', choice: { ...available.choice, purpose: 'independent-review' } },
+    { status: 'available', choice: { ...available.choice, reuseWorkSlotRef: 'invalid' } },
+    { status: 'available', choice: { ...available.choice, extra: true } },
+    { status: 'unavailable', reason: 'unknown_reason', message: 'No.' },
+    { status: 'unavailable', reason: 'other_user_work', message: '' },
+    {
+      status: 'unavailable',
+      reason: 'other_user_work',
+      message: 'No.',
+      choice: available.choice,
+    },
+  ]) {
+    expect(output.safeParse({ ...thread, earlierDirectory: invalid }).success).toBe(false);
+  }
 });

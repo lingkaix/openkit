@@ -20,6 +20,7 @@ import { ThreadDashboardResponseSchema } from './dashboard.js';
 import type { OperationDefinition } from './operation-contract.js';
 import { ProductThreadSchema } from './thread-projection.js';
 import { ThreadTimelineInputSchema, ThreadTimelineResponseSchema } from './thread-timeline.js';
+import { WorkerEnvironmentStorageRefSchema } from './worker-environment.js';
 
 /** Credentials already used by the public Workspace, Thread and Turn families. */
 const publicCredentials = [
@@ -55,6 +56,49 @@ const ThreadMessageTextSchema = z
 export const ProductListThreadsResponseSchema = z.object({
   items: z.array(ProductThreadSchema),
   nextCursor: z.string().min(1).nullable().optional(),
+});
+
+/** Explicit choice accepted as-is by Task start to continue in a Thread's earlier directory. */
+export const ThreadEarlierDirectoryChoiceSchema = z
+  .object({
+    kind: z.literal('selected'),
+    storageRef: WorkerEnvironmentStorageRefSchema,
+    expectedRevision: z.number().int().positive(),
+    purpose: z.literal('work'),
+    reuseWorkSlotRef: z.string().regex(/^wsl_[a-f0-9]{32}$/),
+  })
+  .strict();
+
+/** Why the earlier directory of a restored Thread cannot be used by the next Task. */
+export const ThreadEarlierDirectoryUnavailableReasonSchema = z.enum([
+  'secret_unavailable',
+  'git_after_backup',
+  'other_user_work',
+  'storage_unavailable',
+]);
+
+/** Derived offer for the next Task of a restored Thread to continue in its earlier directory. */
+export const ThreadEarlierDirectorySchema = z.discriminatedUnion('status', [
+  z
+    .object({
+      status: z.literal('available'),
+      choice: ThreadEarlierDirectoryChoiceSchema,
+    })
+    .strict(),
+  z
+    .object({
+      status: z.literal('unavailable'),
+      reason: ThreadEarlierDirectoryUnavailableReasonSchema,
+      message: z.string().min(1),
+    })
+    .strict(),
+]);
+
+export type ThreadEarlierDirectory = z.infer<typeof ThreadEarlierDirectorySchema>;
+
+/** Read view of one visible Thread, including its optional post-restore earlier-directory offer. */
+export const ThreadReadResponseSchema = ProductThreadSchema.safeExtend({
+  earlierDirectory: ThreadEarlierDirectorySchema.optional(),
 });
 
 /** Current User membership for the required bounded selection; never a complete Thread read. */
@@ -181,7 +225,7 @@ export const THREAD_OPERATION_DEFINITIONS = {
     successStatus: 200,
     description: 'Read one visible Thread.',
     inputSchema: z.object(threadSelector).strict(),
-    outputSchema: ProductThreadSchema,
+    outputSchema: ThreadReadResponseSchema,
     credentials: publicCredentials,
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'addressed-thread', threadField: 'threadId', missing: 'not-found' },

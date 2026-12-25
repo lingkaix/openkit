@@ -8,6 +8,7 @@ import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
   type StorageReadContext,
+  type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
 import {
   type AttachedWorkerGitSourceState,
@@ -20,7 +21,7 @@ import {
 } from '../storage/storage-caller.js';
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
 import { readWorkerStorageBindingsByRefsOffMain } from '../storage/worker-storage-binding-storage-ops.js';
-import { nanohostTarget } from '../storage/workspace-target.js';
+import { nanohostTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   resolveWorkerStorageWorkSlotRef,
   type WorkerStorageBinding,
@@ -92,6 +93,24 @@ function workspaceGeneration(ctx: StorageReadContext, workspaceId: string): numb
   return row ? row.generation : refuse('recovery_required', 'worker-place.generation', 'load');
 }
 
+interface RestoredEarlierPlace {
+  readonly storageRef: string;
+  readonly workSlotRef: string;
+}
+
+/**
+ * Whether an already-joined SandboxParticipant attempt may have worked in the directory.
+ * Mirrors `mayHaveWorked` in execution-turn-storage-ops: `not_accepted` means the Worker never
+ * received its Turn, so a failed start neither counts as earlier work nor consumes an offer.
+ */
+function participantMayHaveWorked(coreTx: StorageReadTx, attemptId: string): boolean {
+  const attempt = coreTx.get<{ readonly disposition: string }>(
+    'SELECT disposition FROM scheduler_execution_attempts WHERE attempt_id = ?',
+    attemptId
+  );
+  return attempt ? attempt.disposition !== 'not_accepted' : true;
+}
+
 /**
  * Where the last conversation of a Thread is, and its proof. A later Worker that failed before it had
  * one changes nothing.
@@ -112,6 +131,85 @@ export const workerPlaceStorageOperations = defineOwnerStorageOperations('Execut
       const { workspaceId, threadId } = input;
       const generation = workspaceGeneration(ctx, workspaceId);
       return ctx.tx.get<EarlierPlace>(EARLIER_PLACE, workspaceId, generation, threadId) ?? null;
+    },
+  },
+  readRestoredEarlierPlace: {
+    kind: 'read',
+    op: 'execution.worker-place.read-restored-earlier',
+    families: ['workspace'],
+    readsCore: true,
+    readsNanoHost: 'optional',
+    validateInput: (payload: unknown) =>
+      parse(EarlierPlaceInputSchema, payload, 'worker-place.read-restored-earlier'),
+    bindSubject: ({ workspaceId }: z.output<typeof EarlierPlaceInputSchema>) =>
+      `workspace:${workspaceId}`,
+    authorize: (_ctx, { caller }: z.output<typeof EarlierPlaceInputSchema>) =>
+      authorizeServerCaller(caller),
+    validateOutput: (value: unknown) => value as RestoredEarlierPlace | null,
+    handler: (
+      ctx,
+      input: z.output<typeof EarlierPlaceInputSchema>
+    ): RestoredEarlierPlace | null => {
+      if (ctx.nanohostUnavailable || !ctx.nanohostTx || !ctx.coreTx) return null;
+      const { workspaceId, threadId } = input;
+      const registry = ctx.coreTx.get<{ readonly generation: number | null }>(
+        'SELECT active_db_generation AS generation FROM workspace_registry WHERE workspace_id = ?',
+        workspaceId
+      );
+      const generation = registry?.generation ?? null;
+      if (generation === null || generation <= 1) return null;
+      // Read the restore fact directly from the W1 backup-restore commit rather than guessing from generation > 1.
+      const restored = ctx.coreTx.get(
+        `SELECT 1 FROM lifecycle_original_commits
+         WHERE owner_module = 'Workspace'
+           AND object_name = 'Workspace'
+           AND edge_id = 'W1'
+           AND committed_state = 'Active'
+           AND json_extract(intent_json, '$.subjectId') = ?
+           AND json_extract(intent_json, '$.command') = 'workspace.backup-restore'
+           AND json_extract(intent_json, '$.toGeneration') = ?
+         LIMIT 1`,
+        workspaceId,
+        generation
+      );
+      if (!restored) return null;
+      const currentGenParticipants = ctx.nanohostTx.all<{ readonly attemptId: string }>(
+        `SELECT attempt_id AS attemptId
+         FROM sandbox_participants
+         WHERE workspace_id = ? AND db_generation = ? AND thread_id = ?`,
+        workspaceId,
+        generation,
+        threadId
+      );
+      if (
+        currentGenParticipants.some(({ attemptId }) =>
+          participantMayHaveWorked(ctx.coreTx!, attemptId)
+        )
+      )
+        return null;
+      const priorParticipants = ctx.nanohostTx.all<{
+        readonly storageRef: string;
+        readonly workSlotRef: string;
+        readonly attemptId: string;
+      }>(
+        `SELECT storage_ref AS storageRef, work_slot_ref AS workSlotRef, attempt_id AS attemptId
+         FROM sandbox_participants
+         WHERE workspace_id = ?
+           AND db_generation < ?
+           AND thread_id = ?
+           AND storage_ref IS NOT NULL
+           AND work_slot_ref IS NOT NULL
+         ORDER BY db_generation DESC, rowid DESC`,
+        workspaceId,
+        generation,
+        threadId
+      );
+      for (const participant of priorParticipants) {
+        if (participantMayHaveWorked(ctx.coreTx, participant.attemptId)) {
+          return { storageRef: participant.storageRef, workSlotRef: participant.workSlotRef };
+        }
+      }
+      return null;
     },
   },
   recordConversation: {
@@ -151,6 +249,20 @@ export const workerPlaceStorageOperations = defineOwnerStorageOperations('Execut
     },
   },
 });
+
+/** Reads the latest prior-generation directory of a restored Thread that has no current-generation Worker yet. */
+export async function readRestoredEarlierPlaceOffMain(
+  dataRoot: string,
+  input: { readonly workspaceId: string; readonly threadId: string },
+  signal?: AbortSignal
+): Promise<RestoredEarlierPlace | null> {
+  return getCoreStorageClient(dataRoot).read(
+    await workspaceTarget(dataRoot, input.workspaceId, { access: 'read', signal }),
+    workerPlaceStorageOperations.ops.readRestoredEarlierPlace,
+    { ...input, caller: CORE_CALLER },
+    { signal }
+  );
+}
 
 /** Keeps the proof of the conversation that this Worker holds. Without it no later Task may go on. */
 export async function recordConversation(
@@ -217,6 +329,70 @@ const isSame = (one: WorkerSoftware, other: WorkerSoftware) =>
   one.adapterId === other.adapterId &&
   one.runtimeFamily === other.runtimeFamily;
 
+export function summarizeEarlierWorkers(
+  attached: readonly { readonly gitSourceState: AttachedWorkerGitSourceState }[]
+): {
+  readonly hadEarlierWorkers: boolean;
+  readonly earlierGitSourceState: AttachedWorkerGitSourceState;
+} {
+  return {
+    hadEarlierWorkers: attached.length > 0,
+    earlierGitSourceState: attached.some((one) => one.gitSourceState === 'git')
+      ? 'git'
+      : attached.some((one) => one.gitSourceState === 'unknown')
+        ? 'unknown'
+        : 'none',
+  };
+}
+
+/** Result of evaluating whether one caller may reuse an existing retained storage and work slot. */
+export type SelectedStorageAccessResult =
+  | { readonly status: 'usable'; readonly workSlotRef: string }
+  | { readonly status: 'purged' }
+  | { readonly status: 'other_user_work' }
+  | {
+      readonly status: 'storage_unavailable';
+      readonly cause: 'host_fenced' | 'purge_pending' | 'busy' | 'slot_missing';
+    };
+
+/**
+ * Single rule deciding whether a caller may start a Task in an explicitly selected storage.
+ * Shared by Task start (`selectWorkerPlace`) and `thread.read`'s `earlierDirectory` offer.
+ */
+export function classifySelectedStorageAccess(
+  binding: WorkerStorageBinding | null,
+  input: {
+    readonly threadId: string;
+    readonly responsibleUserId: string;
+    readonly reuseWorkSlotRef?: string | undefined;
+  }
+): SelectedStorageAccessResult {
+  if (!binding || binding.state === 'purged') return { status: 'purged' };
+  // Check contributor ownership BEFORE state so a busy state never discloses another person's activity.
+  if (!binding.contributors.every((one) => one.responsibleUserId === input.responsibleUserId)) {
+    return { status: 'other_user_work' };
+  }
+  if (binding.state !== 'idle') {
+    if (binding.state === 'unknown' && binding.deleteLossReason === 'host_fenced') {
+      return { status: 'storage_unavailable', cause: 'host_fenced' };
+    }
+    if (binding.state === 'purge-pending') {
+      return { status: 'storage_unavailable', cause: 'purge_pending' };
+    }
+    return { status: 'storage_unavailable', cause: 'busy' };
+  }
+  if (
+    input.reuseWorkSlotRef !== undefined &&
+    !binding.contributors.some((one) => one.workSlotRef === input.reuseWorkSlotRef)
+  ) {
+    return { status: 'storage_unavailable', cause: 'slot_missing' };
+  }
+  return {
+    status: 'usable',
+    workSlotRef: resolveWorkerStorageWorkSlotRef(binding, input),
+  };
+}
+
 /** Decides where the next Worker of a Thread works. A person may choose, but not against its conversation. */
 export async function selectWorkerPlace(
   dataRoot: string,
@@ -252,7 +428,9 @@ export async function selectWorkerPlace(
     const files = { workspaceId, storageRef, workSlot: workSlotRef };
     const hasSlot = binding.contributors.some((one) => one.workSlotRef === workSlotRef);
     const captureState = await readSandboxCaptureStateOffMain(dataRoot, files, signal);
-    const attached = captureState.attachedWorkers ?? [];
+    const { hadEarlierWorkers, earlierGitSourceState } = summarizeEarlierWorkers(
+      captureState.attachedWorkers ?? []
+    );
     return {
       storage: {
         storageRef,
@@ -264,12 +442,8 @@ export async function selectWorkerPlace(
       workSlotRef,
       resume,
       cursor: captureState.cursor,
-      hadEarlierWorkers: attached.length > 0,
-      earlierGitSourceState: attached.some((one) => one.gitSourceState === 'git')
-        ? 'git'
-        : attached.some((one) => one.gitSourceState === 'unknown')
-          ? 'unknown'
-          : 'none',
+      hadEarlierWorkers,
+      earlierGitSourceState,
     };
   };
 
@@ -304,15 +478,13 @@ export async function selectWorkerPlace(
     const binding = await bindingOf(choice.storageRef);
     // New work in the storage of another person waits for the shared Worker environment. The answer
     // is the one for storage that is not there, so it tells nothing about the work of that person.
-    const isOwn = binding?.contributors.every(
-      (one) => one.responsibleUserId === input.responsibleUserId
-    );
-    if (binding?.state !== 'idle' || !isOwn) throw chosenStorageUnavailable();
-    return existing(
-      binding,
-      resolveWorkerStorageWorkSlotRef(binding, { ...input, ...choice }),
-      null
-    );
+    const access = classifySelectedStorageAccess(binding, {
+      threadId,
+      responsibleUserId: input.responsibleUserId,
+      reuseWorkSlotRef: choice.reuseWorkSlotRef,
+    });
+    if (access.status !== 'usable') throw chosenStorageUnavailable();
+    return existing(binding!, access.workSlotRef, null);
   }
 
   // Without a conversation to go on with, only a person decides that a Worker gets earlier storage.

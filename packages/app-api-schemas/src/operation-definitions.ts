@@ -125,7 +125,14 @@ export {
 export { PENDING_REQUEST_OPERATION_DEFINITIONS } from './pending-request-operations.js';
 export { PROVIDER_SUBSCRIPTION_OPERATION_DEFINITIONS } from './provider-subscription-operations.js';
 export { RUNTIME_CONFIG_OPERATION_DEFINITIONS } from './runtime-config-operations.js';
-export { THREAD_OPERATION_DEFINITIONS } from './thread-operations.js';
+export {
+  THREAD_OPERATION_DEFINITIONS,
+  type ThreadEarlierDirectory,
+  ThreadEarlierDirectoryChoiceSchema,
+  ThreadEarlierDirectorySchema,
+  ThreadEarlierDirectoryUnavailableReasonSchema,
+  ThreadReadResponseSchema,
+} from './thread-operations.js';
 export { TURN_OPERATION_DEFINITIONS } from './turn-operations.js';
 export { WORKSPACE_OPERATION_DEFINITIONS } from './workspace-operations.js';
 export { WORKSPACE_REPOSITORY_OPERATION_DEFINITIONS } from './workspace-repository-operations.js';

@@ -3,8 +3,9 @@ import type {
   OperationInput,
   SERVER_THREAD_OPERATION_DEFINITIONS,
   THREAD_OPERATION_DEFINITIONS,
+  ThreadEarlierDirectory,
 } from '@openkit/app-api-schemas';
-import { responsibleUserIdForActor } from '@openkit/protocol';
+import { responsibleUserIdForActor, type Thread } from '@openkit/protocol';
 import type { AttentionSource } from './attention.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
@@ -55,6 +56,12 @@ export interface ThreadOperationPorts {
     workspaceId: string,
     policyOperation: 'artifact.read' | 'audit.read'
   ) => boolean;
+  /** Derives the optional post-restore earlier-directory offer for `thread.read`. */
+  readonly readEarlierDirectory?: (
+    context: AdmittedOperationContext,
+    workspaceId: string,
+    thread: Thread
+  ) => Promise<ThreadEarlierDirectory | undefined>;
 }
 
 /** Thread commands and reads over History. Every read and write runs with the caller's authority. */
@@ -134,8 +141,17 @@ export function createThreadOperations(dataRoot: string, ports: ThreadOperationP
     'thread.list': async (input, context) => ({
       items: await listThreads(historyOf(input.workspaceId, context)),
     }),
-    'thread.read': (input, context) =>
-      foundRecord(getThread(historyOf(input.workspaceId, context), input.threadId)),
+    'thread.read': async (input, context) => {
+      const thread = await foundRecord(
+        getThread(historyOf(input.workspaceId, context), input.threadId)
+      );
+      const earlierDirectory = await ports.readEarlierDirectory?.(
+        context,
+        input.workspaceId,
+        thread
+      );
+      return earlierDirectory ? { ...thread, earlierDirectory } : thread;
+    },
     'thread.items': async (input, context) => {
       const scope = historyOf(input.workspaceId, context);
       const items = await foundRecord(listThreadItems(scope, input.threadId));

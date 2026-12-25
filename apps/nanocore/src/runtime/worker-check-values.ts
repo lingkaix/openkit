@@ -165,28 +165,51 @@ const VAULT_CLOSED = [
 ] as const;
 
 /** A secret that Core cannot read any more. */
-interface GoneSecret {
+export interface GoneSecret {
   readonly grantId: string;
   readonly referenceId: string | null;
   /** Whether a new grant lets Core read it again. A revoked secret does not come back. */
   readonly canReturn: boolean;
 }
 
+type StoredVaultReference = NonNullable<Awaited<ReturnType<typeof getVaultReferenceOffMain>>>;
+
+interface ResolvableSecretPlan {
+  readonly planId: string;
+  readonly grantId: string;
+  readonly launchId: string;
+  readonly referenceId: string;
+  readonly reference: StoredVaultReference;
+  readonly isAsked: boolean;
+  readonly versions: readonly number[];
+}
+
+/**
+ * Metadata-only result of checking whether Core can still read every secret that earlier Workers
+ * received in a directory. Shared by `thread.read`'s earlier-directory offer (which never opens
+ * secrets or writes Audit records) and Task start's `readEarlierSecrets`.
+ */
+export type EarlierSecretsMetadataResult =
+  | { readonly status: 'ok'; readonly plans: readonly ResolvableSecretPlan[] }
+  | { readonly status: 'gone'; readonly gone: GoneSecret }
+  | { readonly status: 'vault_closed' };
+
 /** The ways in which the bytes of a secret are inside a Sandbox. */
 const INSIDE_SANDBOX: readonly string[] = ['runtime-env', 'runtime-file'];
 
-/** Reads the secrets that these Workers got into their Sandbox, in the versions that they got. */
-async function readSecrets(
+/**
+ * Checks Vault plan, grant, reference, and backend-health metadata for earlier Workers without
+ * opening any secret material or writing any Audit or Vault-use record.
+ */
+export async function inspectEarlierSecretsMetadata(
   { dataRoot, vault }: Pick<CoreServices, 'dataRoot' | 'vault'>,
   workspaceId: string,
   workers: readonly UncollectedWorker[]
-): Promise<{ readonly secrets: readonly string[] } | { readonly gone: GoneSecret }> {
+): Promise<EarlierSecretsMetadataResult> {
   const owner = { ownerScope: 'workspace', workspaceId } as const;
-  const secrets: string[] = [];
+  const resolvable: ResolvableSecretPlan[] = [];
   for (const { launchId, packageSnapshotId } of workers) {
     const plans = await listVaultInjectionPlansOffMain(dataRoot, { packageSnapshotId });
-    if (plans.length > 0 && vault.backend().health().state !== 'available')
-      throw new OperationError(...VAULT_CLOSED);
     for (const plan of plans) {
       const { planId, grantId, injectionVisibility } = plan;
       // The SSH agent signs in Core, so its key was never in the Sandbox.
@@ -206,36 +229,73 @@ async function readSecrets(
         // A restore took the versions back. The one of the plan is readable only if none followed it.
         if (supply) versions.push(supply.materialVersion);
       }
-      if (!original || !supply) return { gone: { grantId, referenceId: null, canReturn: false } };
+      if (!original || !supply)
+        return { status: 'gone', gone: { grantId, referenceId: null, canReturn: false } };
       const { vaultReferenceId: referenceId } = original;
       const reference = await getVaultReferenceOffMain(dataRoot, owner, referenceId);
       if (reference?.status !== 'active')
-        return { gone: { grantId, referenceId, canReturn: false } };
+        return { status: 'gone', gone: { grantId, referenceId, canReturn: false } };
       const grant = await currentGrant(dataRoot, owner, original, launchId, injectionVisibility);
-      if (!grant) return { gone: { grantId, referenceId, canReturn: true } };
-      try {
-        const opened = createVaultUseAuditedBackend({
-          backend: vault.backend(),
-          db: { dataRoot, scope: 'workspace', workspaceId },
-          ownerScope: 'workspace',
-          workspaceId,
-          resolvingPath: 'plan',
-          grantId: grant.grantId,
-          planId,
-          launchId,
-        });
-        for (const version of isAsked ? versions : [supply.materialVersion]) {
-          const material = vaultSecretMaterialToString(
-            await opened.resolve({ referenceId, version, reference })
-          );
-          secrets.push(...(isAsked ? secretsForCredentialHelpers(material) : [material]));
-        }
-      } catch (cause) {
-        if (!(cause instanceof VaultBackendError)) throw cause;
-        if (['reference-not-found', 'reference-revoked', 'version-expired'].includes(cause.code))
-          return { gone: { grantId, referenceId, canReturn: false } };
-        throw new OperationError(...VAULT_CLOSED, { cause });
+      if (!grant) return { status: 'gone', gone: { grantId, referenceId, canReturn: true } };
+      resolvable.push({
+        planId,
+        grantId: grant.grantId,
+        launchId,
+        referenceId,
+        reference,
+        isAsked,
+        versions: isAsked ? versions : [supply.materialVersion],
+      });
+    }
+  }
+  if (resolvable.length > 0 && vault.backend().health().state !== 'available') {
+    return { status: 'vault_closed' };
+  }
+  return { status: 'ok', plans: resolvable };
+}
+
+/** Reads the secrets that these Workers got into their Sandbox, in the versions that they got. */
+async function readSecrets(
+  services: Pick<CoreServices, 'dataRoot' | 'vault'>,
+  workspaceId: string,
+  workers: readonly UncollectedWorker[]
+): Promise<{ readonly secrets: readonly string[] } | { readonly gone: GoneSecret }> {
+  const inspected = await inspectEarlierSecretsMetadata(services, workspaceId, workers);
+  if (inspected.status === 'gone') return { gone: inspected.gone };
+  if (inspected.status === 'vault_closed') throw new OperationError(...VAULT_CLOSED);
+  const { dataRoot, vault } = services;
+  const secrets: string[] = [];
+  for (const {
+    planId,
+    grantId,
+    launchId,
+    referenceId,
+    reference,
+    isAsked,
+    versions,
+  } of inspected.plans) {
+    try {
+      const opened = createVaultUseAuditedBackend({
+        backend: vault.backend(),
+        db: { dataRoot, scope: 'workspace', workspaceId },
+        ownerScope: 'workspace',
+        workspaceId,
+        resolvingPath: 'plan',
+        grantId,
+        planId,
+        launchId,
+      });
+      for (const version of versions) {
+        const material = vaultSecretMaterialToString(
+          await opened.resolve({ referenceId, version, reference })
+        );
+        secrets.push(...(isAsked ? secretsForCredentialHelpers(material) : [material]));
       }
+    } catch (cause) {
+      if (!(cause instanceof VaultBackendError)) throw cause;
+      if (['reference-not-found', 'reference-revoked', 'version-expired'].includes(cause.code))
+        return { gone: { grantId, referenceId, canReturn: false } };
+      throw new OperationError(...VAULT_CLOSED, { cause });
     }
   }
   return { secrets };

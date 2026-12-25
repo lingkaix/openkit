@@ -183,6 +183,51 @@ export function assertAdmittedSource(admittedJson: string, source: WorkerSource 
     );
 }
 
+/** Why a directory's existing files do not fit the repository commit asked for now. */
+export interface DirectorySourceConflict {
+  readonly reason: string;
+  readonly exit: string;
+}
+
+/**
+ * Checks whether a directory with existing files (or earlier Workers without a cursor) fits the
+ * repository commit asked for now. Shared by `thread.read`'s earlier-directory offer and Task start.
+ */
+export function checkDirectorySourceCompatibility(
+  requestedCommit: string | null,
+  cursor: WorkspaceSnapshotCursor | null,
+  earlier?: {
+    readonly hadEarlierWorkers: boolean;
+    readonly earlierGitSourceState: AttachedWorkerGitSourceState;
+  }
+): DirectorySourceConflict | null {
+  if (!cursor) {
+    if (
+      earlier?.hadEarlierWorkers &&
+      (requestedCommit !== null || earlier.earlierGitSourceState !== 'none')
+    ) {
+      return {
+        reason:
+          earlier.earlierGitSourceState === 'unknown' && requestedCommit === null
+            ? 'The earlier directory already has work whose repository source Core cannot verify, and Core has no record of the commit with which it began.'
+            : 'The earlier directory already has Git work, and Core has no record of the commit with which it began.',
+        exit: 'Start a new Task to work in a new directory.',
+      };
+    }
+    return null;
+  }
+  if (cursor.acceptedCommit === requestedCommit) return null;
+  return {
+    reason:
+      cursor.acceptedCommit === null
+        ? 'This Thread began its files without this repository, and Core does not mix the two.'
+        : 'This Thread began its files with another commit of the repository than the attached one.',
+    exit: requestedCommit
+      ? 'Start a new Task to work on the attached commit.'
+      : 'Start a new Task to work without a repository.',
+  };
+}
+
 /**
  * Requires that a directory which already has files began with the commit that is asked for now.
  *
@@ -197,29 +242,12 @@ export function assertSourceFitsFiles(
     readonly earlierGitSourceState: AttachedWorkerGitSourceState;
   }
 ): void {
-  if (!cursor) {
-    if (
-      earlier?.hadEarlierWorkers &&
-      (source !== null || earlier.earlierGitSourceState !== 'none')
-    ) {
-      blocked(
-        earlier.earlierGitSourceState === 'unknown' && source === null
-          ? 'The earlier directory already has work whose repository source Core cannot verify, and Core has no record of the commit with which it began.'
-          : 'The earlier directory already has Git work, and Core has no record of the commit with which it began.',
-        'Start a new Task to work in a new directory.'
-      );
-    }
-    return;
-  }
-  if (cursor.acceptedCommit === (source?.source.commit ?? null)) return;
-  blocked(
-    cursor.acceptedCommit === null
-      ? 'This Thread began its files without this repository, and Core does not mix the two.'
-      : 'This Thread began its files with another commit of the repository than the attached one.',
-    source
-      ? 'Start a new Task to work on the attached commit.'
-      : 'Start a new Task to work without a repository.'
+  const conflict = checkDirectorySourceCompatibility(
+    source?.source.commit ?? null,
+    cursor,
+    earlier
   );
+  if (conflict) blocked(conflict.reason, conflict.exit);
 }
 
 /** Requires that the configuration still names the source that the package carries. */
