@@ -44,11 +44,12 @@ describe('authored configuration tolerance', () => {
   it('reports ignored Gateway routing keys through file validation without exposing values', () => {
     const content = JSON.stringify({
       schemaVersion: 1,
+      requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [
         {
           id: 'retained',
           displayName: 'Retained',
-          routing: { autoFailover: true, futureStrategy: 'private-canary' },
+          routing: { strategy: 'order', futureStrategy: 'private-canary' },
           contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
           routes: [{ id: 'missing-route', providerProfileId: 'missing', providerModel: 'model' }],
         },
@@ -526,11 +527,12 @@ const descriptiveFixtures = {
     file: 'gateway.jsonc',
     value: {
       schemaVersion: 1,
+      requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [
         {
           id: 'tier',
           displayName: 'Tier',
-          routing: { autoFailover: true },
+          routing: { strategy: 'order' },
           contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
           routes: [{ id: 'route', providerProfileId: 'missing', providerModel: 'model' }],
         },

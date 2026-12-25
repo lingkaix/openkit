@@ -136,7 +136,7 @@ Both subscription providers expose on-demand quota through the public account-qu
 
 ## `config/gateway.jsonc`
 
-The Gateway maps stable logical model IDs to ordered private Provider routes. A worker requests a logical model; the Gateway selects its current route without exposing Provider or upstream model identity.
+The Gateway maps stable logical model IDs to layered private Provider routes. A worker requests a logical model; the Gateway selects its current concrete route without exposing Provider, nested route group, or upstream model identity.
 
 ```jsonc
 {
@@ -162,11 +162,11 @@ The Gateway maps stable logical model IDs to ordered private Provider routes. A 
       ]
     }
   ],
-  "requiredFeatures": []
+  "requiredFeatures": ["gateway.routing.v1"]
 }
 ```
 
-`defaultLogicalModelId` is the final model fallback after an explicit request, User preference, Workspace preference, Agent preference, or internal-role preference fails to choose one. Route order is accepted configuration for deterministic fallback today; future load balancing, quota rollover, and same-family account switching can be added under `extensions` without changing worker-visible IDs.
+`defaultLogicalModelId` is the final model fallback after an explicit request, User preference, Workspace preference, Agent preference, or internal-role preference fails to choose one. Each logical model declares `routes` containing concrete `(providerProfileId, providerModel)` members, nested `logicalModelId` references, or an empty array `[]` when a declared name has no supply yet, and selects among members with per-layer `routing.strategy` (`order` default, `manual` with optional direct-member `routing.pick`, `rotate`, or `smart`). Pre-`gateway.routing.v1` files are upgraded once automatically on NanoCore startup under the instance lock while preserving comments, order, bindings, and extensions; live reloads refuse unmigrated files until restart.
 
 ## `config/internal-role-profiles.jsonc`
 

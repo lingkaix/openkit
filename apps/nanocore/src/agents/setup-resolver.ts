@@ -8,6 +8,7 @@ import type {
 import { ReasoningEffortSchema } from '@openkit/protocol';
 import { planLogicalModel } from '../llm/gateway-execution.js';
 import {
+  hasSelectableAvailableLeaf,
   type ResolvedLogicalModel,
   resolveHarnessLogicalModelCatalog,
   resolveLogicalModelCatalog,
@@ -197,6 +198,8 @@ export function resolveAgentSetup(
       severity: 'error',
     });
   } else {
+    const allowedSet = allowedDeclaration === 'all' ? null : new Set(allowedDeclaration);
+    const isLogicalModelAllowed = allowedSet ? (id: string) => allowedSet.has(id) : undefined;
     try {
       if (harnessLoginDeclared) {
         if (config.runtime.adapter !== 'codex') {
@@ -215,7 +218,9 @@ export function resolveAgentSetup(
           dependencies.providerCredentialConfigured
         );
         // Gateway setup still requires live Server supply; native metadata grants no such readiness.
-        catalog = supplyCatalog.filter((model) => hasEligibleModelSupply(model));
+        catalog = supplyCatalog.filter((model) =>
+          hasEligibleModelSupply(model, isLogicalModelAllowed)
+        );
       }
     } catch {
       diagnostics.push({
@@ -226,26 +231,49 @@ export function resolveAgentSetup(
       });
     }
 
-    allowed =
-      allowedDeclaration === 'all'
-        ? catalog
-        : allowedDeclaration.flatMap((id) => {
-            const logicalModel = catalog.find((candidate) => candidate.id === id);
-            if (!logicalModel) {
-              diagnostics.push({
-                agentId: config.id,
-                code: 'agent_setup.logical_model_not_found',
-                message: `Agent ${config.id} references missing logical model: ${id}.`,
-                severity: 'error',
-              });
-              return [];
-            }
-            return [logicalModel];
+    if (allowedDeclaration === 'all') {
+      allowed = catalog;
+    } else if (harnessLoginDeclared) {
+      allowed = allowedDeclaration.flatMap((id) => {
+        const logicalModel = catalog.find((candidate) => candidate.id === id);
+        if (!logicalModel) {
+          diagnostics.push({
+            agentId: config.id,
+            code: 'agent_setup.logical_model_not_found',
+            message: `Agent ${config.id} references missing logical model: ${id}.`,
+            severity: 'error',
           });
+          return [];
+        }
+        return [logicalModel];
+      });
+    } else {
+      allowed = allowedDeclaration.flatMap((id) => {
+        const declared = supplyCatalog.find((candidate) => candidate.id === id);
+        if (!declared) {
+          diagnostics.push({
+            agentId: config.id,
+            code: 'agent_setup.logical_model_not_found',
+            message: `Agent ${config.id} references missing logical model: ${id}.`,
+            severity: 'error',
+          });
+          return [];
+        }
+        // Declared logical models without eligible supply stay valid references and are hidden from allowed.
+        const supplied = catalog.find((candidate) => candidate.id === id);
+        return supplied ? [supplied] : [];
+      });
+    }
 
     if (!allowed.some((logicalModel) => logicalModel.id === preferredLogicalModelId)) {
       const authored = supplyCatalog.find((candidate) => candidate.id === preferredLogicalModelId);
-      if (authored !== undefined && !hasEligibleModelSupply(authored)) {
+      const namedByAllowlist =
+        allowedDeclaration === 'all' || allowedDeclaration.includes(preferredLogicalModelId);
+      if (
+        authored !== undefined &&
+        namedByAllowlist &&
+        !hasEligibleModelSupply(authored, isLogicalModelAllowed)
+      ) {
         reportMissingModelSupply(config.id, preferredLogicalModelId, diagnostics);
       } else {
         diagnostics.push({
@@ -420,11 +448,17 @@ function mergeById<T extends { id: string }>(...lists: readonly (readonly T[])[]
 }
 
 /** True when one resolved logical model has a route the Gateway planner can select. */
-function hasEligibleModelSupply(model: ResolvedLogicalModel | undefined): boolean {
-  return (
-    model !== undefined &&
-    planLogicalModel(model, [], () => true).some((selection) => selection.selected)
-  );
+function hasEligibleModelSupply(
+  model: ResolvedLogicalModel | undefined,
+  isLogicalModelAllowed?: (logicalModelId: string) => boolean
+): boolean {
+  if (!model) return false;
+  if (isLogicalModelAllowed && !hasSelectableAvailableLeaf(model, isLogicalModelAllowed)) {
+    return false;
+  }
+  return planLogicalModel(model, [], () => true, {
+    ...(isLogicalModelAllowed ? { isLogicalModelAllowed } : {}),
+  }).some((selection) => selection.selected);
 }
 
 /**

@@ -95,8 +95,14 @@ export const RouteUnavailableReasonSchema = z.enum([
   'local_backend_unhealthy',
 ]);
 
-/** Ordered route availability; reading this projection performs no upstream request. */
-const LogicalModelRouteDiagnosticSchema = z
+/** Closed supply reasons for nested logical model route members. */
+const NestedLogicalRouteUnavailableReasonSchema = z.enum([
+  'gateway_disabled',
+  'logical_model_unavailable',
+]);
+
+/** Ordered concrete route availability; reading this projection performs no upstream request. */
+const ConcreteRouteDiagnosticSchema = z
   .object({
     id: z.string().min(1),
     providerProfileId: z.string().min(1),
@@ -109,6 +115,34 @@ const LogicalModelRouteDiagnosticSchema = z
     (route) => route.available === (route.unavailableReason === null),
     'Unavailable routes require their supply reason.'
   );
+
+/** Nested Logical Model route member availability; reading this projection performs no upstream request. */
+const NestedLogicalRouteDiagnosticSchema = z
+  .object({
+    id: z.string().min(1),
+    logicalModelId: z.string().min(1),
+    available: z.boolean(),
+    unavailableReason: NestedLogicalRouteUnavailableReasonSchema.nullable(),
+  })
+  .strict()
+  .refine(
+    (route) => route.available === (route.unavailableReason === null),
+    'Unavailable routes require their supply reason.'
+  );
+
+/** Direct chat route member availability (concrete provider target or nested logical reference). */
+const LogicalModelRouteDiagnosticSchema = z.union([
+  ConcreteRouteDiagnosticSchema,
+  NestedLogicalRouteDiagnosticSchema,
+]);
+
+/** Effective per-layer chat routing configuration projected on diagnostics.app. */
+const LogicalModelRoutingDiagnosticSchema = z
+  .object({
+    strategy: z.enum(['order', 'manual', 'rotate', 'smart']),
+    pick: z.string().min(1).optional(),
+  })
+  .strict();
 
 /** Coherent partial logical contract, retaining unknown limits and modalities. */
 const LogicalModelContractDiagnosticSchema = z
@@ -440,7 +474,7 @@ function appDiagnosticsResponseSchema<T extends z.ZodType>(build: T) {
               displayName: z.string().min(1),
               capabilities: z.array(z.string().min(1)),
               modelFamilyId: z.string().min(1).nullable().optional(),
-              autoFailover: z.boolean().optional(),
+              routing: LogicalModelRoutingDiagnosticSchema.optional(),
               routes: z.array(LogicalModelRouteDiagnosticSchema).optional(),
               contract: LogicalModelContractDiagnosticSchema.optional(),
               reasoningEffortLevels: z.array(ReasoningEffortSchema).optional(),
@@ -458,7 +492,7 @@ function appDiagnosticsResponseSchema<T extends z.ZodType>(build: T) {
         transcription: z
           .object({
             autoFailover: z.boolean(),
-            routes: z.array(LogicalModelRouteDiagnosticSchema),
+            routes: z.array(ConcreteRouteDiagnosticSchema),
           })
           .strict()
           .optional(),

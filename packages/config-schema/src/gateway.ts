@@ -1,15 +1,74 @@
 import { z } from 'zod';
 import { StaticProviderAccessShapeSchema } from './provider-access-shapes.js';
-import { AuthoredConfigRequiredFeaturesSchema } from './schema-evolution.js';
+import { authoredConfigRequiredFeaturesSchema } from './schema-evolution.js';
 
-/** One private Provider route member behind a worker-visible logical model. */
-export const GatewayRouteMemberSchema = z
+/** Required feature id that gates layered Gateway chat routing and per-layer strategies. */
+export const GATEWAY_ROUTING_FEATURE = 'gateway.routing.v1' as const;
+
+/** Closed set of supported Gateway chat routing strategies. */
+export const GATEWAY_ROUTING_STRATEGIES = ['order', 'manual', 'rotate', 'smart'] as const;
+
+/** One supported Gateway chat routing strategy. */
+export type GatewayRoutingStrategy = (typeof GATEWAY_ROUTING_STRATEGIES)[number];
+
+/** Closed core enum for Gateway chat routing strategies. */
+export const GatewayRoutingStrategySchema = z.enum(GATEWAY_ROUTING_STRATEGIES);
+
+/** One concrete private Provider route member behind a worker-visible logical model or speech chain. */
+export const GatewayConcreteRouteMemberSchema = z
   .object({
     id: z.string().min(1),
     providerProfileId: z.string().min(1),
     providerModel: z.string().min(1),
+    logicalModelId: z.never().optional(),
   })
   .strip();
+
+/** One nested logical route member referencing another declared Logical Model. */
+export const GatewayLogicalRouteMemberSchema = z
+  .object({
+    id: z.string().min(1),
+    logicalModelId: z.string().min(1),
+    providerProfileId: z.never().optional(),
+    providerModel: z.never().optional(),
+  })
+  .strip();
+
+/** One concrete or nested logical route member inside a chat Logical Model. */
+export const GatewayRouteMemberSchema = z.union([
+  GatewayConcreteRouteMemberSchema,
+  GatewayLogicalRouteMemberSchema,
+]);
+
+/** One concrete Provider route member. */
+export type GatewayConcreteRouteMember = {
+  id: string;
+  providerProfileId: string;
+  providerModel: string;
+};
+
+/** One nested Logical Model route member. */
+export type GatewayLogicalRouteMember = {
+  id: string;
+  logicalModelId: string;
+};
+
+/** One chat Logical Model route member (concrete target or nested Logical Model reference). */
+export type GatewayRouteMember = GatewayConcreteRouteMember | GatewayLogicalRouteMember;
+
+/** Type guard distinguishing a nested Logical Model route member from a concrete Provider target. */
+export function isGatewayLogicalRouteMember(
+  member: GatewayRouteMember
+): member is GatewayLogicalRouteMember {
+  return typeof (member as { logicalModelId?: unknown }).logicalModelId === 'string';
+}
+
+/** Type guard distinguishing a concrete Provider route member from a nested Logical Model reference. */
+export function isGatewayConcreteRouteMember(
+  member: GatewayRouteMember
+): member is GatewayConcreteRouteMember {
+  return typeof (member as { providerProfileId?: unknown }).providerProfileId === 'string';
+}
 
 /** OpenKit-owned context policy for one logical model. */
 export const GatewayContextManagementSchema = z
@@ -19,26 +78,63 @@ export const GatewayContextManagementSchema = z
   })
   .strip();
 
-/** Optional routing controls; unknown additive keys are ignored by the reader. */
-export const GatewayRoutingSchema = z.object({ autoFailover: z.boolean() });
+/** Optional chat routing controls; unknown additive descriptive keys are stripped and warned. */
+export const GatewayChatRoutingSchema = z
+  .object({
+    strategy: GatewayRoutingStrategySchema.optional(),
+    pick: z.string().min(1).optional(),
+    // Residual legacy failover switch is explicitly rejected in gateway.routing.v1.
+    autoFailover: z.never().optional(),
+  })
+  .strip();
 
-/** One logical model and its ordered private route members. */
+/** Authored chat routing controls. */
+export type GatewayChatRouting = {
+  strategy?: GatewayRoutingStrategy | undefined;
+  pick?: string | undefined;
+};
+
+/** Optional transcription routing controls; unknown additive keys are ignored by the reader. */
+export const GatewayTranscriptionRoutingSchema = z
+  .object({
+    autoFailover: z.boolean(),
+  })
+  .strip();
+
+/** One logical chat model and its ordered private route members (may be empty). */
 export const GatewayLogicalModelSchema = z
   .object({
     id: z.string().min(1),
     displayName: z.string().trim().min(1),
-    routing: GatewayRoutingSchema.optional(),
+    routing: GatewayChatRoutingSchema.optional(),
     contextManagement: z.array(GatewayContextManagementSchema).length(1),
-    routes: z.array(GatewayRouteMemberSchema).min(1),
+    routes: z.array(GatewayRouteMemberSchema),
   })
   .strip()
-  .superRefine((value, ctx) => addDuplicateIdIssues(value.routes, ctx, ['routes']));
+  .superRefine((value, ctx) => {
+    addDuplicateIdIssues(value.routes, ctx, ['routes']);
+    if (value.routing?.pick !== undefined) {
+      if (value.routing.strategy !== 'manual') {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'routing.pick is only permitted when routing.strategy is "manual".',
+          path: ['routing', 'pick'],
+        });
+      } else if (!value.routes.some((member) => member.id === value.routing!.pick)) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `routing.pick must name a direct route member: ${value.routing.pick}.`,
+          path: ['routing', 'pick'],
+        });
+      }
+    }
+  });
 
 /** Ordered speech route. A stored single member is read as a one-element chain. */
 export const GatewayTranscriptionSchema = z
   .object({
-    routing: GatewayRoutingSchema.optional(),
-    routes: z.array(GatewayRouteMemberSchema).min(1),
+    routing: GatewayTranscriptionRoutingSchema.optional(),
+    routes: z.array(GatewayConcreteRouteMemberSchema).min(1),
   })
   .strip()
   .superRefine((value, ctx) => addDuplicateIdIssues(value.routes, ctx, ['routes']));
@@ -55,7 +151,19 @@ function normalizeTranscription(value: unknown): unknown {
   return value;
 }
 
-/** Server-scoped Gateway reader; descriptive additions are discarded. */
+const GatewayRequiredFeaturesSchema = authoredConfigRequiredFeaturesSchema([
+  GATEWAY_ROUTING_FEATURE,
+]).superRefine((features, ctx) => {
+  if (!features.includes(GATEWAY_ROUTING_FEATURE)) {
+    ctx.addIssue({
+      code: 'custom',
+      message: `Gateway configuration requires requiredFeatures to include "${GATEWAY_ROUTING_FEATURE}".`,
+      path: [],
+    });
+  }
+});
+
+/** Server-scoped Gateway reader for gateway.routing.v1; descriptive additions are discarded. */
 export const GatewayConfigSchema = z
   .object({
     schemaVersion: z.literal(1),
@@ -68,7 +176,7 @@ export const GatewayConfigSchema = z
     providerAccessShapes: z.array(StaticProviderAccessShapeSchema).optional(),
     /** Ordered speech route. It is not a logical chat model. */
     transcription: z.preprocess(normalizeTranscription, GatewayTranscriptionSchema.optional()),
-    requiredFeatures: AuthoredConfigRequiredFeaturesSchema.default([]),
+    requiredFeatures: GatewayRequiredFeaturesSchema,
     extensions: z.record(z.string().min(1), z.unknown()).optional(),
   })
   .strip()
@@ -76,26 +184,8 @@ export const GatewayConfigSchema = z
     addDuplicateIdIssues(value.logicalModels, ctx, ['logicalModels']);
     if (value.providerAccessShapes)
       addDuplicateIdIssues(value.providerAccessShapes, ctx, ['providerAccessShapes']);
-    if (
-      value.defaultLogicalModelId &&
-      !value.logicalModels.some((model) => model.id === value.defaultLogicalModelId)
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        message: `Default logical model is not declared: ${value.defaultLogicalModelId}.`,
-        path: ['defaultLogicalModelId'],
-      });
-    }
-    if (
-      value.titleLogicalModelId &&
-      !value.logicalModels.some((model) => model.id === value.titleLogicalModelId)
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        message: `Title logical model is not declared: ${value.titleLogicalModelId}.`,
-        path: ['titleLogicalModelId'],
-      });
-    }
+    addDefaultBindingIssues(value, ctx);
+    addLogicalRouteGraphIssues(value.logicalModels, ctx);
   });
 
 /** Authored Gateway configuration. */
@@ -103,6 +193,132 @@ export type GatewayConfig = z.infer<typeof GatewayConfigSchema>;
 
 /** Authored logical model. */
 export type GatewayLogicalModel = z.infer<typeof GatewayLogicalModelSchema>;
+
+/** Pre-gateway.routing.v1 route member schema retained strictly for the accepted one-way startup migration. */
+const GatewayLegacyConcreteRouteMemberSchema = z
+  .object({
+    id: z.string().min(1),
+    providerProfileId: z.string().min(1),
+    providerModel: z.string().min(1),
+  })
+  .strip();
+
+/** Pre-gateway.routing.v1 logical model schema retained strictly for the accepted one-way startup migration. */
+const GatewayLegacyLogicalModelSchema = z
+  .object({
+    id: z.string().min(1),
+    displayName: z.string().trim().min(1),
+    routing: GatewayTranscriptionRoutingSchema.optional(),
+    contextManagement: z.array(GatewayContextManagementSchema).length(1),
+    routes: z.array(GatewayLegacyConcreteRouteMemberSchema).min(1),
+  })
+  .strip()
+  .superRefine((value, ctx) => addDuplicateIdIssues(value.routes, ctx, ['routes']));
+
+/** Pre-gateway.routing.v1 Gateway config schema used solely by the one-way startup migrator. */
+export const GatewayConfigLegacySchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    enabled: z.boolean().default(true),
+    defaultLogicalModelId: z.string().min(1).optional(),
+    titleLogicalModelId: z.string().min(1).optional(),
+    logicalModels: z.array(GatewayLegacyLogicalModelSchema).default([]),
+    providerAccessShapes: z.array(StaticProviderAccessShapeSchema).optional(),
+    transcription: z.preprocess(normalizeTranscription, GatewayTranscriptionSchema.optional()),
+    requiredFeatures: authoredConfigRequiredFeaturesSchema([]).default([]),
+    extensions: z.record(z.string().min(1), z.unknown()).optional(),
+  })
+  .strip()
+  .superRefine((value, ctx) => {
+    addDuplicateIdIssues(value.logicalModels, ctx, ['logicalModels']);
+    if (value.providerAccessShapes)
+      addDuplicateIdIssues(value.providerAccessShapes, ctx, ['providerAccessShapes']);
+    addDefaultBindingIssues(value, ctx);
+  });
+
+/** Pre-gateway.routing.v1 authored Gateway configuration. */
+export type GatewayConfigLegacy = z.infer<typeof GatewayConfigLegacySchema>;
+
+function addDefaultBindingIssues(
+  value: {
+    defaultLogicalModelId?: string | undefined;
+    titleLogicalModelId?: string | undefined;
+    logicalModels: readonly { id: string }[];
+  },
+  ctx: z.RefinementCtx
+): void {
+  if (
+    value.defaultLogicalModelId &&
+    !value.logicalModels.some((model) => model.id === value.defaultLogicalModelId)
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      message: `Default logical model is not declared: ${value.defaultLogicalModelId}.`,
+      path: ['defaultLogicalModelId'],
+    });
+  }
+  if (
+    value.titleLogicalModelId &&
+    !value.logicalModels.some((model) => model.id === value.titleLogicalModelId)
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      message: `Title logical model is not declared: ${value.titleLogicalModelId}.`,
+      path: ['titleLogicalModelId'],
+    });
+  }
+}
+
+function addLogicalRouteGraphIssues(
+  logicalModels: readonly GatewayLogicalModel[],
+  ctx: z.RefinementCtx
+): void {
+  const byId = new Map<string, { index: number; model: GatewayLogicalModel }>();
+  for (const [index, model] of logicalModels.entries()) {
+    if (!byId.has(model.id)) byId.set(model.id, { index, model });
+  }
+
+  for (const [modelIndex, model] of logicalModels.entries()) {
+    for (const [routeIndex, member] of model.routes.entries()) {
+      if (!isGatewayLogicalRouteMember(member)) continue;
+      if (!byId.has(member.logicalModelId)) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Referenced logical model is not declared: ${member.logicalModelId}.`,
+          path: ['logicalModels', modelIndex, 'routes', routeIndex, 'logicalModelId'],
+        });
+      }
+    }
+  }
+
+  // 0 = unvisited, 1 = visiting (on active stack), 2 = visited (acyclic).
+  const state = new Map<string, 0 | 1 | 2>();
+  const visit = (id: string): void => {
+    const entry = byId.get(id);
+    if (!entry) return;
+    state.set(id, 1);
+    for (const [routeIndex, member] of entry.model.routes.entries()) {
+      if (!isGatewayLogicalRouteMember(member)) continue;
+      const targetId = member.logicalModelId;
+      if (!byId.has(targetId)) continue;
+      const targetState = state.get(targetId) ?? 0;
+      if (targetState === 1) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Cyclic logical model reference: ${id} -> ${targetId}.`,
+          path: ['logicalModels', entry.index, 'routes', routeIndex, 'logicalModelId'],
+        });
+      } else if (targetState === 0) {
+        visit(targetId);
+      }
+    }
+    state.set(id, 2);
+  };
+
+  for (const model of logicalModels) {
+    if ((state.get(model.id) ?? 0) === 0) visit(model.id);
+  }
+}
 
 function addDuplicateIdIssues(
   values: readonly { id: string }[],

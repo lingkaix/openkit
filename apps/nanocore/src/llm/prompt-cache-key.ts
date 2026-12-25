@@ -37,6 +37,33 @@ export interface PromptCacheKeyResolverOptions {
   readonly randomId?: () => string;
 }
 
+/** Default cross-Turn upstream prompt-cache stickiness window (5 minutes). */
+export const DEFAULT_PROMPT_CACHE_WINDOW_MS = 5 * 60_000;
+/** Extended cross-Turn prompt-cache stickiness window (1 hour) for providers with 1h cache retention. */
+export const EXTENDED_PROMPT_CACHE_WINDOW_MS = 60 * 60_000;
+
+/**
+ * Returns the upstream prompt-cache stickiness window in milliseconds for one concrete provider.
+ * Codex subscriptions and direct DeepSeek endpoints retain prompt cache for 1 hour; other providers default to 5 minutes.
+ */
+export function promptCacheWindowMs(
+  provider: Pick<
+    ResolvedLLMProviderConfig,
+    'adapterId' | 'baseUrl' | 'subscriptionProviderId' | 'vendor'
+  >
+): number {
+  if (provider.subscriptionProviderId === 'openai-codex') {
+    return EXTENDED_PROMPT_CACHE_WINDOW_MS;
+  }
+  const isDeepSeek =
+    provider.vendor?.toLowerCase() === 'deepseek' ||
+    provider.adapterId.toLowerCase() === 'deepseek';
+  if (isDeepSeek && !(provider.baseUrl && /openrouter\.ai/i.test(provider.baseUrl))) {
+    return EXTENDED_PROMPT_CACHE_WINDOW_MS;
+  }
+  return DEFAULT_PROMPT_CACHE_WINDOW_MS;
+}
+
 /**
  * Resolves product-safe cache correlation for one trusted worker inference call.
  *

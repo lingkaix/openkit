@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.js';
 import {
+  isResolvedLogicalModelConcreteRoute,
   resolveEffectiveModelMetadata,
   resolveLogicalModelCatalog,
 } from '../llm/logical-models.js';
@@ -52,7 +53,13 @@ describe('shipped tier templates', () => {
     ).toBe(true);
     expect(catalog.every((model) => model.reasoningEffortLevels === undefined)).toBe(true);
     expect(catalog.map((model) => model.id)).toEqual(['free', 'flash', 'smart', 'pro']);
-    expect(catalog.map((model) => model.routes.map((route) => route.providerModel))).toEqual([
+    expect(
+      catalog.map((model) =>
+        model.routes.map((route) =>
+          isResolvedLogicalModelConcreteRoute(route) ? route.providerModel : route.logicalModelId
+        )
+      )
+    ).toEqual([
       ['z-ai/glm-5.3:free', 'nvidia/nemotron-3-ultra-550b-a55b:free', 'google/gemma-4-31b-it:free'],
       ['gpt-6-luna', 'gemini-3.8-flash'],
       ['gpt-6.1-sol', 'claude-sonnet-5-5', 'grok-4.7'],
@@ -93,9 +100,12 @@ describe('shipped tier templates', () => {
       expect(model.capabilities).toEqual(
         expect.arrayContaining(['chat-completions', 'responses', 'tool-calling'])
       );
-      expect(model.autoFailover).toBe(true);
+      expect(model.routing).toEqual({ strategy: 'order' });
       expect(snapshot.gatewayConfig.logicalModels[index]).not.toHaveProperty('routing');
       for (const route of model.routes) {
+        if (!isResolvedLogicalModelConcreteRoute(route)) {
+          throw new Error(`Expected concrete shipped route on ${model.id}`);
+        }
         const profile = snapshot.providerRegistry.get(route.providerProfileId)!;
         expect(profile.models).toContain(route.providerModel);
         const metadata = resolveEffectiveModelMetadata(profile, route.providerModel);

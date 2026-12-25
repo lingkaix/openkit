@@ -385,7 +385,7 @@ describe('pi-ai real-provider L3 test policy', () => {
     const tempRoot = await mkdtemp(join(tmpdir(), 'openkit-pi-ai-primary-unavailable-'));
     const diagnostics = diagnosticsAppFixture();
     const model = diagnostics.gateway.models[0];
-    model.autoFailover = false;
+    model.routing = { strategy: 'manual' };
     model.routes.unshift({
       ...model.routes[0],
       id: 'unavailable-primary',

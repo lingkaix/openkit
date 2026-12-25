@@ -80,15 +80,22 @@ import {
 import { createWorkerRuntimeOriginRef } from '../runtime/worker-runtime-provenance.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
+  clearGatewayRouteCooldown,
+  evictGatewayStickyRoute,
   executeGatewayPlan,
   type GatewayAttemptContext,
   GatewayAttemptFailure,
   type GatewayClock,
   type GatewaySelection,
+  type GatewayStickyKey,
+  gatewayMemberPathKey,
   isGatewayCancellation,
   LogicalModelRoutesExhaustedError,
+  parseGatewayCooldownUntilMs,
   planLogicalModel,
   planLogicalModelAsync,
+  recordGatewayRouteCooldown,
+  recordGatewayStickySuccess,
 } from './gateway-execution.js';
 import {
   openServerGatewayCall,
@@ -100,7 +107,7 @@ import type { PiAiFailure, PiAiFailureKind } from './pi-ai-failure.js';
 
 export { LogicalModelRoutesExhaustedError } from './gateway-execution.js';
 
-import { parseUsage } from './gateway-usage.js';
+import { parseUsage, publicGatewayUsage } from './gateway-usage.js';
 import {
   type LogicalModelSupply,
   type ResolvedLogicalModel,
@@ -118,7 +125,7 @@ import {
   type OpenAICompatibleResponsesRequest,
   type OpenAICompatibleResponsesResponse,
 } from './openai-compatible-client.js';
-import { resolveWorkerPromptCacheKey } from './prompt-cache-key.js';
+import { promptCacheWindowMs, resolveWorkerPromptCacheKey } from './prompt-cache-key.js';
 import {
   type LLMGatewayDispatchContext,
   type LLMGatewayProviderDispatcher,
@@ -2482,8 +2489,12 @@ export function registerWorkerInferenceRoutes({
             ? (input as z.infer<typeof GatewayChatCompletionRequestSchema>).reasoning_effort
             : (input as z.infer<typeof GatewayResponsesRequestSchema>).reasoning?.effort;
         const recordedEffort = environmentPackage.llm.reasoningEffort;
+        const allowedWorkerLogicalModels = new Set(
+          environmentPackage.llm.routes.map((candidate) => candidate.model)
+        );
         const result = await dispatchLogicalModel<Response>({
           ledger: durableCall,
+          isLogicalModelAllowed: (id) => allowedWorkerLogicalModels.has(id),
           reasoningEffort: {
             ...(requestedEffort === undefined ? {} : { requested: requestedEffort }),
             ...(recordedEffort === undefined ? {} : { recorded: recordedEffort }),
@@ -2986,6 +2997,8 @@ export async function dispatchLogicalModel<T>(input: {
   signal: AbortSignal;
   /** The entry budget admits one attempt before retry, failover or quota recovery. */
   singleAttempt?: true;
+  /** Optional nested Logical Model allowlist predicate enforced at every layer. */
+  isLogicalModelAllowed?: (logicalModelId: string) => boolean;
   requiredCapabilities?: readonly string[];
   /** Native request evidence and immutable bound-Turn fallback; absence leaves internal producers unchanged. */
   reasoningEffort?: {
@@ -3027,6 +3040,31 @@ export async function dispatchLogicalModel<T>(input: {
     : undefined;
   const providers = new Map<string, ResolvedLLMProviderConfig>();
   const resolutionFailures = new Map<string, unknown>();
+  const stickyContext:
+    | { readonly key: GatewayStickyKey; readonly turnId: string | null }
+    | undefined =
+    input.ledger && callContext?.threadId
+      ? {
+          key: {
+            ownerScope:
+              input.ledger.workspaceDb.scope === 'workspace'
+                ? `workspace:${input.ledger.workspaceDb.workspaceId}`
+                : callContext.authorityActor
+                  ? `server:${callContext.authorityActor.kind}:${callContext.authorityActor.id}`
+                  : 'server',
+            threadId: callContext.threadId,
+            rootLogicalModelId: input.logicalModel.id,
+          },
+          turnId: callContext.turnId ?? null,
+        }
+      : undefined;
+  const bindingFingerprintOf = (provider: ResolvedLLMProviderConfig): string =>
+    JSON.stringify([
+      provider.adapterId,
+      provider.baseUrl ?? null,
+      provider.subscriptionProviderId ?? null,
+      provider.accountSlotId ?? null,
+    ]);
   const writeEntry = (
     entry: import('@openkit/protocol').GatewayRouteLineageEntry,
     entryIndex?: number
@@ -3042,6 +3080,7 @@ export async function dispatchLogicalModel<T>(input: {
   // Both normal and deadline-settled preflight failures keep this original error/lineage owner.
   const failPreflight = async (selection: GatewaySelection, error: unknown): Promise<never> => {
     const route = selection.route;
+    const pKey = gatewayMemberPathKey(selection.path);
     const preflightFailure =
       error instanceof GatewayAttemptFailure && error.beforeDispatch ? error.failure : undefined;
     const code = error instanceof OpenAICompatibleProviderError ? error.code : 'unknown';
@@ -3061,8 +3100,8 @@ export async function dispatchLogicalModel<T>(input: {
     await writeEntry({
       kind: 'unavailable',
       routeMemberId: route.id,
-      ...(providers.get(route.id)
-        ? { providerProfileId: providers.get(route.id)!.id, providerModel: route.providerModel }
+      ...(providers.get(pKey)
+        ? { providerProfileId: providers.get(pKey)!.id, providerModel: route.providerModel }
         : {}),
       selectionReason: selection.reason,
       failureKind:
@@ -3097,44 +3136,70 @@ export async function dispatchLogicalModel<T>(input: {
     throw error;
   };
   const subscriptionVersions = new Map<string, string | undefined>();
+  const resolvedByConcrete = new Map<string, ResolvedLLMProviderConfig>();
+  const resolveProviderCached = async (
+    providerProfileId: string,
+    providerModel: string,
+    pKey?: string
+  ): Promise<ResolvedLLMProviderConfig | null> => {
+    if (pKey && providers.has(pKey)) return providers.get(pKey)!;
+    const cKey = `${providerProfileId}\0${providerModel}`;
+    const existing = resolvedByConcrete.get(cKey);
+    if (existing) {
+      if (pKey) providers.set(pKey, existing);
+      return existing;
+    }
+    try {
+      const resolved = await input.resolveGatewayProvider(
+        providerProfileId,
+        providerModel,
+        credentialUseContext
+      );
+      resolvedByConcrete.set(cKey, resolved);
+      if (pKey) providers.set(pKey, resolved);
+      return resolved;
+    } catch (error) {
+      if (pKey) resolutionFailures.set(pKey, error);
+      return null;
+    }
+  };
+
   return executeGatewayPlan({
+    logicalModelId: input.logicalModel.id,
     selections: async (execution) => {
       const assertSelectionWindow = async (selections: readonly GatewaySelection[]) => {
         execution.signal.throwIfAborted();
         if ((input.clock?.now() ?? Date.now()) < execution.deadline) return;
         const first = selections.find((selection) => selection.selected);
-        if (first && resolutionFailures.has(first.route.id)) {
-          const error = resolutionFailures.get(first.route.id);
-          resolutionFailures.delete(first.route.id);
+        const firstKey = first ? gatewayMemberPathKey(first.path) : undefined;
+        if (first && firstKey && resolutionFailures.has(firstKey)) {
+          const error = resolutionFailures.get(firstKey);
+          resolutionFailures.delete(firstKey);
           return failPreflight(first, error);
         }
-        throw new LogicalModelRoutesExhaustedError();
+        throw new LogicalModelRoutesExhaustedError(undefined, input.logicalModel.id);
       };
       await assertSelectionWindow([]);
+      const nowMs = input.clock?.now() ?? Date.now();
       const selections = await planLogicalModelAsync(
         input.logicalModel,
         input.requiredCapabilities ?? [],
-        async (route, required, selections) => {
+        async (route, required, selections, path) => {
           await assertSelectionWindow(selections);
+          const pKey = gatewayMemberPathKey(path);
           if (
             required.length === 0 &&
             input.pinnedLimits?.context == null &&
             input.pinnedLimits?.output == null
           )
             return true;
-          let provider: ResolvedLLMProviderConfig;
-          try {
-            provider = await input.resolveGatewayProvider(
-              route.providerProfileId,
-              route.providerModel,
-              credentialUseContext
-            );
-          } catch (error) {
-            resolutionFailures.set(route.id, error);
-            return true;
-          } // The first owned failure is consumed once, without a second credential read during selection.
+          const provider = await resolveProviderCached(
+            route.providerProfileId,
+            route.providerModel,
+            pKey
+          );
+          if (!provider) return true; // Consume first owned failure once at attempt preflight.
           await assertSelectionWindow(selections);
-          providers.set(route.id, provider);
           const metadata = resolveEffectiveModelMetadata(
             {
               id: provider.id,
@@ -3170,16 +3235,48 @@ export async function dispatchLogicalModel<T>(input: {
               return metadata.modalities?.output?.includes(capability.slice(7)) === true;
             return false;
           });
+        },
+        {
+          advanceRotate: true,
+          nowMs,
+          ...(input.isLogicalModelAllowed
+            ? { isLogicalModelAllowed: input.isLogicalModelAllowed }
+            : {}),
+          ...(stickyContext ? { sticky: stickyContext } : {}),
+          readQuota: async (route) => {
+            const manager = input.providerSubscriptionAccountManager;
+            if (!manager) return null;
+            const provider = await resolveProviderCached(
+              route.providerProfileId,
+              route.providerModel
+            );
+            if (!provider?.subscriptionProviderId || !provider.accountSlotId) return null;
+            return manager.getCachedQuotaForSmart(
+              {
+                subscriptionProviderId: provider.subscriptionProviderId,
+                accountSlotId: provider.accountSlotId,
+              },
+              nowMs
+            );
+          },
+          readBindingFingerprint: async (route) => {
+            const provider = await resolveProviderCached(
+              route.providerProfileId,
+              route.providerModel
+            );
+            return provider ? bindingFingerprintOf(provider) : null;
+          },
         }
       );
       for (const selection of selections) {
-        if (!selection.selected)
+        if (!selection.selected) {
+          const pKey = gatewayMemberPathKey(selection.path);
           await writeEntry({
             kind: 'unavailable',
             routeMemberId: selection.route.id,
-            ...(providers.get(selection.route.id)
+            ...(providers.get(pKey)
               ? {
-                  providerProfileId: providers.get(selection.route.id)!.id,
+                  providerProfileId: providers.get(pKey)!.id,
                   providerModel: selection.route.providerModel,
                 }
               : {}),
@@ -3192,12 +3289,57 @@ export async function dispatchLogicalModel<T>(input: {
                   : 'provider_unavailable',
             unavailableReason: selection.reason,
           });
+        }
       }
       await assertSelectionWindow(selections);
       return selections;
     },
+    onAttemptFailure: (selection, failure, nowMs) => {
+      // B-R2-1: evict a failed sticky route immediately, before any fallback runs.
+      if (selection.stickyHit && stickyContext) {
+        evictGatewayStickyRoute(stickyContext.key);
+      }
+      if (failure.kind === 'rate_limited' || failure.kind === 'provider_unavailable') {
+        const cooldownUntil = parseGatewayCooldownUntilMs(failure, nowMs);
+        if (cooldownUntil !== undefined) {
+          recordGatewayRouteCooldown(
+            selection.route.providerProfileId,
+            selection.route.providerModel,
+            cooldownUntil,
+            nowMs
+          );
+        }
+      }
+    },
+    onAttemptSuccess: (selection, usage, nowMs) => {
+      clearGatewayRouteCooldown(selection.route.providerProfileId, selection.route.providerModel);
+      if (!stickyContext) return;
+      const pKey = gatewayMemberPathKey(selection.path);
+      const provider =
+        providers.get(pKey) ??
+        resolvedByConcrete.get(
+          `${selection.route.providerProfileId}\0${selection.route.providerModel}`
+        );
+      if (!provider) return;
+      const parsed = publicGatewayUsage(usage);
+      const cacheSignalTokens = Math.max(
+        (parsed.cacheReadTokens ?? 0) + (parsed.cacheWriteTokens ?? 0),
+        parsed.inputTokens
+      );
+      recordGatewayStickySuccess({
+        key: stickyContext.key,
+        turnId: stickyContext.turnId,
+        providerProfileId: selection.route.providerProfileId,
+        providerModel: selection.route.providerModel,
+        bindingFingerprint: bindingFingerprintOf(provider),
+        succeededAtMs: nowMs,
+        cacheSignalTokens,
+        cacheWindowMs: promptCacheWindowMs(provider),
+      });
+    },
     quotaRecoveryEligible: async (selection, execution) => {
-      const provider = providers.get(selection.route.id);
+      const pKey = gatewayMemberPathKey(selection.path);
+      const provider = providers.get(pKey);
       const manager = input.providerSubscriptionAccountManager;
       if (
         !manager ||
@@ -3210,7 +3352,7 @@ export async function dispatchLogicalModel<T>(input: {
         accountSlotId: provider.accountSlotId,
       };
       const handle = await manager.getPairHandle(pair);
-      const version = subscriptionVersions.get(selection.route.id);
+      const version = subscriptionVersions.get(pKey);
       if (!version || (await handle.getCredentialVersion()) !== version) return false;
       const account = await manager.getStatus(pair);
       if (account.codexAutoUseWeeklyReset === false) return false;
@@ -3227,7 +3369,8 @@ export async function dispatchLogicalModel<T>(input: {
       );
     },
     recoverSettledQuota: async (selection, execution) => {
-      const provider = providers.get(selection.route.id);
+      const pKey = gatewayMemberPathKey(selection.path);
+      const provider = providers.get(pKey);
       const manager = input.providerSubscriptionAccountManager;
       if (
         !manager ||
@@ -3240,36 +3383,37 @@ export async function dispatchLogicalModel<T>(input: {
         accountSlotId: provider.accountSlotId,
       };
       const handle = await manager.getPairHandle(pair);
-      const version = subscriptionVersions.get(selection.route.id);
+      const version = subscriptionVersions.get(pKey);
       if (!version || (await handle.getCredentialVersion()) !== version) return false;
       const remaining = execution.deadline - (input.clock?.now() ?? Date.now());
       if (remaining <= 0 || execution.signal.aborted) return false;
       const signal = AbortSignal.any([execution.signal, AbortSignal.timeout(Math.ceil(remaining))]);
       return manager.tryWeeklyCodexReset(pair, signal, version);
     },
-    autoFailover: input.logicalModel.autoFailover,
     ...(input.singleAttempt || input.ledger?.serverWorkCall ? { singleAttempt: true } : {}),
     signal: input.signal,
     ...(input.clock ? { clock: input.clock } : {}),
     attempt: async (selection, execution) => {
       input.onAttemptStart?.({ corr, attempt: execution.attemptOrder });
       const route = selection.route;
+      const pKey = gatewayMemberPathKey(selection.path);
       let provider: ResolvedLLMProviderConfig;
       let subscriptionModels: Awaited<ReturnType<typeof resolveGatewaySubscriptionModels>>;
       try {
-        if (resolutionFailures.has(route.id)) {
-          const error = resolutionFailures.get(route.id);
-          resolutionFailures.delete(route.id);
+        if (resolutionFailures.has(pKey)) {
+          const error = resolutionFailures.get(pKey);
+          resolutionFailures.delete(pKey);
           throw error;
         }
         provider =
-          providers.get(route.id) ??
+          providers.get(pKey) ??
           (await input.resolveGatewayProvider(
             route.providerProfileId,
             route.providerModel,
             credentialUseContext
           ));
-        providers.set(route.id, provider);
+        providers.set(pKey, provider);
+        resolvedByConcrete.set(`${route.providerProfileId}\0${route.providerModel}`, provider);
         assertGatewayModelAuthorized(provider, route.providerModel);
         subscriptionModels = await resolveGatewaySubscriptionModels(
           provider,
@@ -3286,7 +3430,7 @@ export async function dispatchLogicalModel<T>(input: {
           };
           const manager = input.providerSubscriptionAccountManager;
           const handle = await manager.getPairHandle(pair);
-          subscriptionVersions.set(route.id, await handle.getCredentialVersion());
+          subscriptionVersions.set(pKey, await handle.getCredentialVersion());
           const remaining = execution.deadline - (input.clock?.now() ?? Date.now());
           if (remaining <= 0)
             throw new GatewayAttemptFailure(
@@ -3567,6 +3711,29 @@ export function registerLlmGatewayRoutes({
   }
 
   app.get('/v1/models', async (c) => {
+    try {
+      const requestActor = c.get('actor');
+      if (
+        coreDb &&
+        requestActor &&
+        (await publicGatewayAuthorityDenied({
+          actor: { kind: 'user', id: requestActor.userId },
+          requestActor,
+          coreDb,
+          runtimeConfig,
+          metadata: undefined,
+        }))
+      ) {
+        return asApiError(
+          WORKSPACE_ACCESS_DENIED.message,
+          WORKSPACE_ACCESS_DENIED.code,
+          WORKSPACE_ACCESS_DENIED.status
+        );
+      }
+    } catch (error) {
+      return asOpenAIGatewayError(error);
+    }
+
     if (!(await isGatewayEnabled())) {
       return c.json(
         {
@@ -3725,10 +3892,14 @@ export function registerLlmGatewayRoutes({
         });
         if (durableCall) durableCall.assertAuthority = assertAuthority;
         try {
+          const selectedProviderId =
+            planLogicalModel(logicalModel, ['chat-completions'], () => true).find(
+              (selection) => selection.selected
+            )?.route.providerProfileId ?? null;
           await recordLlmGatewayPolicyDecision({
             action: 'llm.gateway.chat_completions',
             ...(durableCall ? { capabilityCallId: durableCall.call.id } : {}),
-            providerId: logicalModel.routes[0]?.providerProfileId ?? null,
+            providerId: selectedProviderId,
             reasonCode: 'gateway_allowed',
             result: 'allow',
             route: '/v1/chat/completions',
@@ -3775,8 +3946,9 @@ export function registerLlmGatewayRoutes({
                   { ...fittedRequest, model: providerModel, stream: true },
                   {
                     capture: captureForCall(durableCall, corr, attempt),
-                    onUsage: async (usage) =>
-                      execution.addUsageRecordIds(
+                    onUsage: async (usage) => {
+                      execution.observeUsage(usage);
+                      await execution.addUsageRecordIds(
                         await recordLlmGatewayUsage({
                           durableCall,
                           model: logicalModel.id,
@@ -3784,7 +3956,8 @@ export function registerLlmGatewayRoutes({
                           provider,
                           usage,
                         })
-                      ),
+                      );
+                    },
                     ...(subscriptionModels ? { models: subscriptionModels } : {}),
                     transport: {
                       finalRequestAdmission: admitTransport,
@@ -3821,8 +3994,9 @@ export function registerLlmGatewayRoutes({
                   { ...fittedRequest, model: providerModel, stream: false },
                   {
                     capture: captureForCall(durableCall, corr, attempt),
-                    onUsage: async (usage) =>
-                      execution.addUsageRecordIds(
+                    onUsage: async (usage) => {
+                      execution.observeUsage(usage);
+                      await execution.addUsageRecordIds(
                         await recordLlmGatewayUsage({
                           durableCall,
                           model: logicalModel.id,
@@ -3830,7 +4004,8 @@ export function registerLlmGatewayRoutes({
                           provider,
                           usage,
                         })
-                      ),
+                      );
+                    },
                     ...(subscriptionModels ? { models: subscriptionModels } : {}),
                     transport: {
                       finalRequestAdmission: admitTransport,
@@ -3970,10 +4145,14 @@ export function registerLlmGatewayRoutes({
         });
         if (durableCall) durableCall.assertAuthority = assertAuthority;
         try {
+          const selectedProviderId =
+            planLogicalModel(logicalModel, ['responses'], () => true).find(
+              (selection) => selection.selected
+            )?.route.providerProfileId ?? null;
           await recordLlmGatewayPolicyDecision({
             action: 'llm.gateway.responses',
             ...(durableCall ? { capabilityCallId: durableCall.call.id } : {}),
-            providerId: logicalModel.routes[0]?.providerProfileId ?? null,
+            providerId: selectedProviderId,
             reasonCode: 'gateway_allowed',
             result: 'allow',
             route: '/v1/responses',
@@ -4020,8 +4199,9 @@ export function registerLlmGatewayRoutes({
                   { ...fittedRequest, model: providerModel, stream: true },
                   {
                     capture: captureForCall(durableCall, corr, attempt),
-                    onUsage: async (usage) =>
-                      execution.addUsageRecordIds(
+                    onUsage: async (usage) => {
+                      execution.observeUsage(usage);
+                      await execution.addUsageRecordIds(
                         await recordLlmGatewayUsage({
                           durableCall,
                           model: logicalModel.id,
@@ -4029,7 +4209,8 @@ export function registerLlmGatewayRoutes({
                           provider,
                           usage,
                         })
-                      ),
+                      );
+                    },
                     ...(subscriptionModels ? { models: subscriptionModels } : {}),
                     transport: {
                       finalRequestAdmission: admitTransport,
@@ -4066,8 +4247,9 @@ export function registerLlmGatewayRoutes({
                   { ...fittedRequest, model: providerModel },
                   {
                     capture: captureForCall(durableCall, corr, attempt),
-                    onUsage: async (usage) =>
-                      execution.addUsageRecordIds(
+                    onUsage: async (usage) => {
+                      execution.observeUsage(usage);
+                      await execution.addUsageRecordIds(
                         await recordLlmGatewayUsage({
                           durableCall,
                           model: logicalModel.id,
@@ -4075,7 +4257,8 @@ export function registerLlmGatewayRoutes({
                           provider,
                           usage,
                         })
-                      ),
+                      );
+                    },
                     ...(subscriptionModels ? { models: subscriptionModels } : {}),
                     transport: {
                       finalRequestAdmission: admitTransport,

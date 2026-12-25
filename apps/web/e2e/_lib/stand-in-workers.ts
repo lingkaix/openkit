@@ -64,6 +64,7 @@ export async function seedStandInModel(dataRoot: string, provider: ModelProvider
         schemaVersion: 1,
         enabled: true,
         defaultLogicalModelId: 'smart',
+        requiredFeatures: ['gateway.routing.v1'],
         logicalModels: [{ id: 'smart', displayName: 'Smart', routes: [] }],
       })
     );

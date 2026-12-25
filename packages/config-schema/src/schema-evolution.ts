@@ -58,6 +58,12 @@ export const REQUIRED_FEATURE_REGISTRY = {
     description:
       'Evidence bundles retain exact lineage, content digests, retention, sensitivity, and import disposition.',
   },
+  'gateway.routing.v1': {
+    id: 'gateway.routing.v1',
+    status: 'active',
+    description:
+      'Gateway logical models support layered routes (concrete or nested logical members, empty or shipped tier routes) and explicit per-layer routing strategies without autoFailover.',
+  },
   'openkit.workspace-resource-policy.v1': {
     id: 'openkit.workspace-resource-policy.v1',
     status: 'active',

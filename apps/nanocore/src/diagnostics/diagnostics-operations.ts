@@ -8,7 +8,11 @@ import type { ObservedGatewaySupply } from '../composition/gateway.js';
 import type { CoreMode } from '../config/mode.js';
 import type { RuntimeConfigManager, RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import type { GatewayUsageTracker } from '../llm/gateway-usage.js';
-import { resolveLogicalModelCatalog, resolveTranscriptionRoute } from '../llm/logical-models.js';
+import {
+  isResolvedLogicalModelConcreteRoute,
+  resolveLogicalModelCatalog,
+  resolveTranscriptionRoute,
+} from '../llm/logical-models.js';
 import type { FamilyImplementations } from '../operation-contract.js';
 import { CORE_CAPABILITIES } from '../service-routes.js';
 import { createProcessDiagnosticsSample } from './process-sample.js';
@@ -68,7 +72,7 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
               displayName,
               capabilities,
               modelFamilyId,
-              autoFailover,
+              routing,
               routes,
               contract,
               reasoningEffortLevels,
@@ -78,14 +82,36 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
               displayName,
               capabilities: [...capabilities],
               modelFamilyId,
-              autoFailover,
-              routes: routes.map((route) => ({
-                ...route,
-                // The shared output validator enforces the closed supply-reason vocabulary.
-                unavailableReason: route.unavailableReason as NonNullable<
+              routing: {
+                strategy: routing.strategy,
+                ...(routing.pick === undefined ? {} : { pick: routing.pick }),
+              },
+              routes: routes.map((route) => {
+                type RouteDiagnostic = NonNullable<
                   AppDiagnosticsResponse['gateway']['models'][number]['routes']
-                >[number]['unavailableReason'],
-              })),
+                >[number];
+                // The shared output validator enforces the closed supply-reason vocabulary.
+                return isResolvedLogicalModelConcreteRoute(route)
+                  ? {
+                      id: route.id,
+                      providerProfileId: route.providerProfileId,
+                      providerModel: route.providerModel,
+                      available: route.available,
+                      unavailableReason: route.unavailableReason as Extract<
+                        RouteDiagnostic,
+                        { providerProfileId: string }
+                      >['unavailableReason'],
+                    }
+                  : {
+                      id: route.id,
+                      logicalModelId: route.logicalModelId,
+                      available: route.available,
+                      unavailableReason: route.unavailableReason as Extract<
+                        RouteDiagnostic,
+                        { logicalModelId: string }
+                      >['unavailableReason'],
+                    };
+              }),
               contract: contract
                 ? {
                     ...contract,
@@ -110,8 +136,8 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
                     providerModel: route.providerModel,
                     available: route.available,
                     unavailableReason: route.unavailableReason as NonNullable<
-                      AppDiagnosticsResponse['gateway']['models'][number]['routes']
-                    >[number]['unavailableReason'],
+                      AppDiagnosticsResponse['gateway']['transcription']
+                    >['routes'][number]['unavailableReason'],
                   })),
                 },
               }

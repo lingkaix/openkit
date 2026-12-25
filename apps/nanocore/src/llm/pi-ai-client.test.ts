@@ -4520,7 +4520,7 @@ describe('Round 3 observed terminal failure precedes callback abort', () => {
           displayName: 'Tier',
           capabilities: [],
           modelFamilyId: null,
-          autoFailover,
+          routing: { strategy: autoFailover ? 'order' : 'manual' },
           contextManagement: { type: 'compaction', compactThreshold: 8_000 },
           routes: ['primary', 'backup'].map((id) => ({
             id,

@@ -550,7 +550,7 @@ async function install(providerPort) {
       schemaVersion: 1,
       enabled: true,
       defaultLogicalModelId: 'smart',
-      requiredFeatures: [],
+      requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [
         {
           id: 'smart',

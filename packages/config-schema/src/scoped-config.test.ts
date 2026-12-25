@@ -10,6 +10,7 @@ describe('scoped runtime config schemas', () => {
   it('validates logical routes and requires the default logical model to exist', () => {
     const config = GatewayConfigSchema.parse({
       schemaVersion: 1,
+      requiredFeatures: ['gateway.routing.v1'],
       defaultLogicalModelId: 'reasoning',
       logicalModels: [
         {
@@ -31,13 +32,14 @@ describe('scoped runtime config schemas', () => {
     expect(() =>
       GatewayConfigSchema.parse({
         schemaVersion: 1,
+        requiredFeatures: ['gateway.routing.v1'],
         defaultLogicalModelId: 'missing',
         logicalModels: [],
       })
     ).toThrow();
   });
 
-  it('admits routing booleans, strips additive keys, and rejects invalid core values', () => {
+  it('admits routing strategies, strips additive keys, and rejects invalid core values', () => {
     const model = {
       id: 'tier',
       displayName: 'Tier',
@@ -47,26 +49,30 @@ describe('scoped runtime config schemas', () => {
     const parse = (routing: unknown) =>
       GatewayConfigSchema.parse({
         schemaVersion: 1,
+        requiredFeatures: ['gateway.routing.v1'],
         logicalModels: [{ ...model, routing }],
       }).logicalModels[0];
     expect(parse(undefined)?.routing).toBeUndefined();
-    expect(parse({ autoFailover: false, futureStrategy: 'ignored' })?.routing).toEqual({
-      autoFailover: false,
+    expect(parse({ strategy: 'manual', futureStrategy: 'ignored' })?.routing).toEqual({
+      strategy: 'manual',
     });
-    expect(parse({ autoFailover: true })?.routing).toEqual({ autoFailover: true });
-    for (const routing of [{}, { autoFailover: 'false' }, null]) {
+    expect(parse({ strategy: 'order' })?.routing).toEqual({ strategy: 'order' });
+    for (const routing of [{ autoFailover: false }, { strategy: 'unknown' }, null]) {
       expect(() => parse(routing)).toThrow();
     }
   });
 
   it('fails closed for unsupported required Gateway semantics', () => {
     expect(
-      GatewayConfigSchema.parse({ schemaVersion: 1, requiredFeatures: [] }).logicalModels
+      GatewayConfigSchema.parse({
+        schemaVersion: 1,
+        requiredFeatures: ['gateway.routing.v1'],
+      }).logicalModels
     ).toEqual([]);
     expect(() =>
       GatewayConfigSchema.parse({
         schemaVersion: 1,
-        requiredFeatures: ['gateway.routing.future-authority'],
+        requiredFeatures: ['gateway.routing.v1', 'gateway.routing.future-authority'],
       })
     ).toThrow(/gateway\.routing\.future-authority/);
   });
@@ -74,6 +80,7 @@ describe('scoped runtime config schemas', () => {
   it('admits one optional transcription route and strips unknown siblings', () => {
     const parsed = GatewayConfigSchema.parse({
       schemaVersion: 1,
+      requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [],
       transcription: {
         id: 'voice',
@@ -91,7 +98,10 @@ describe('scoped runtime config schemas', () => {
         },
       ],
     });
-    expect(GatewayConfigSchema.parse({ schemaVersion: 1 }).transcription).toBeUndefined();
+    expect(
+      GatewayConfigSchema.parse({ schemaVersion: 1, requiredFeatures: ['gateway.routing.v1'] })
+        .transcription
+    ).toBeUndefined();
   });
 
   it('validates personal per-Workspace preferences without accepting duplicate owners', () => {
@@ -164,6 +174,7 @@ describe('scoped runtime config schemas', () => {
 
     const dupModels = GatewayConfigSchema.safeParse({
       schemaVersion: 1,
+      requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [model, { ...model, displayName: 'Second' }],
     });
     expect(dupModels.success).toBe(false);
@@ -178,6 +189,7 @@ describe('scoped runtime config schemas', () => {
 
     const dupRoutes = GatewayConfigSchema.safeParse({
       schemaVersion: 1,
+      requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [{ ...model, routes: [route, { ...route, providerModel: 'gpt-5.3' }] }],
     });
     expect(dupRoutes.success).toBe(false);
@@ -191,7 +203,7 @@ describe('scoped runtime config schemas', () => {
     }
   });
 
-  it('requires one positive compaction policy, non-empty routes, and a nonblank displayName', () => {
+  it('requires one positive compaction policy and a nonblank displayName while admitting empty routes', () => {
     const baseModel = {
       id: 'reasoning',
       displayName: '  Reasoning Model  ',
@@ -202,14 +214,22 @@ describe('scoped runtime config schemas', () => {
     };
     const parsed = GatewayConfigSchema.parse({
       schemaVersion: 1,
+      requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [baseModel],
     });
     expect(parsed.enabled).toBe(true);
-    expect(parsed.requiredFeatures).toEqual([]);
+    expect(parsed.requiredFeatures).toEqual(['gateway.routing.v1']);
     expect(parsed.logicalModels[0]?.displayName).toBe('Reasoning Model');
     expect(parsed.logicalModels[0]?.contextManagement).toEqual([
       { type: 'compaction', compactThreshold: 64_000 },
     ]);
+    expect(
+      GatewayConfigSchema.safeParse({
+        schemaVersion: 1,
+        requiredFeatures: ['gateway.routing.v1'],
+        logicalModels: [{ ...baseModel, routes: [] }],
+      }).success
+    ).toBe(true);
 
     for (const invalidModel of [
       { ...baseModel, displayName: '   ' },
@@ -221,10 +241,13 @@ describe('scoped runtime config schemas', () => {
       { ...baseModel, contextManagement: [{ type: 'compaction', compactThreshold: 0 }] },
       { ...baseModel, contextManagement: [{ type: 'compaction', compactThreshold: -10 }] },
       { ...baseModel, contextManagement: [{ type: 'compaction', compactThreshold: 12.5 }] },
-      { ...baseModel, routes: [] },
     ]) {
       expect(
-        GatewayConfigSchema.safeParse({ schemaVersion: 1, logicalModels: [invalidModel] }).success
+        GatewayConfigSchema.safeParse({
+          schemaVersion: 1,
+          requiredFeatures: ['gateway.routing.v1'],
+          logicalModels: [invalidModel],
+        }).success
       ).toBe(false);
     }
   });

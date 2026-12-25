@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GatewayConfigSchema } from './gateway.js';
+import { GatewayConfigLegacySchema, GatewayConfigSchema } from './gateway.js';
 import {
   BLOCKED_DELEGATED_REFRESH_STRATEGIES,
   DELEGATED_REFRESH_MATERIAL_KEYS,
@@ -73,7 +73,15 @@ describe('Provider access-shape delegated refresh intent', () => {
       providerAccessShapes: [rc9Shape],
       requiredFeatures: [],
     });
-    expect(JSON.stringify(GatewayConfigSchema.parse(JSON.parse(rc9)))).toBe(rc9);
+    const v1 = JSON.stringify({
+      schemaVersion: 1,
+      enabled: true,
+      logicalModels: [],
+      providerAccessShapes: [rc9Shape],
+      requiredFeatures: ['gateway.routing.v1'],
+    });
+    expect(JSON.stringify(GatewayConfigLegacySchema.parse(JSON.parse(rc9)))).toBe(rc9);
+    expect(JSON.stringify(GatewayConfigSchema.parse(JSON.parse(v1)))).toBe(v1);
     expect(JSON.stringify(StaticProviderAccessShapeSchema.parse(rc9Shape))).toBe(
       JSON.stringify(rc9Shape)
     );

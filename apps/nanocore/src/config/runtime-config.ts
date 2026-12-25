@@ -11,10 +11,12 @@ import type {
 } from '@openkit/app-api-schemas';
 import {
   BLOCKED_DELEGATED_REFRESH_STRATEGIES,
+  GATEWAY_ROUTING_FEATURE,
   type GatewayConfig,
   GatewayConfigSchema,
   type InternalRoleProfilesConfig,
   InternalRoleProfilesConfigSchema,
+  isGatewayConcreteRouteMember,
   type ModelCatalog,
   parseWorkspaceDataSourceCatalog,
   type ResourceCatalogDocument,
@@ -62,7 +64,15 @@ import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { type ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 import { fileWorkerReadConfigTree } from '../storage/file-worker-client.js';
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
+import {
+  type GatewayStartupPreparationResult,
+  isLegacyUnmigratedGatewayConfig,
+  prepareGatewayConfigForStartup,
+} from './gateway-routing-migration.js';
 import { parseJsoncObject } from './jsonc.js';
+
+export { type GatewayStartupPreparationResult, prepareGatewayConfigForStartup };
+
 import { parseModelCatalogFromText } from './model-catalog.js';
 import {
   type OpenKitConfig,
@@ -181,7 +191,7 @@ interface RuntimeConfigDiagnostic {
   /** Human-readable diagnostic message. */
   message: string;
   /** Diagnostic severity. */
-  severity: 'warning' | 'error';
+  severity: 'info' | 'warning' | 'error';
 }
 
 /**
@@ -450,7 +460,12 @@ export function loadRuntimeConfigFromTree(
   const gatewayConfig = parseServerScopedConfigText(
     tree.gateway,
     GatewayConfigSchema,
-    { schemaVersion: 1, enabled: true, logicalModels: [] },
+    {
+      schemaVersion: 1,
+      enabled: true,
+      requiredFeatures: [GATEWAY_ROUTING_FEATURE],
+      logicalModels: [],
+    },
     { diagnostics: gatewayDiagnostics, dataRoot, kind: 'gateway' }
   );
   const internalRoleProfiles = parseServerScopedConfigText(
@@ -560,13 +575,11 @@ export function loadRuntimeConfig(
 const gatewayCompositionCodes = {
   speechAsChat: 'gateway.speech_model_as_chat',
   unknownContext: 'provider.unknown_model_context',
-  unavailableMember: 'gateway.unavailable_member',
   invalidLogicalModel: 'gateway.invalid_logical_model',
   delegatedRefreshBlocked: 'credential_delegation_blocked',
 };
 const effectiveGatewayDiagnosticCodes = new Set([
   gatewayCompositionCodes.speechAsChat,
-  gatewayCompositionCodes.unavailableMember,
   gatewayCompositionCodes.invalidLogicalModel,
   gatewayCompositionCodes.delegatedRefreshBlocked,
 ]);
@@ -580,6 +593,7 @@ function gatewayCompositionDiagnostics(
   const gatewayDiagnostics: RuntimeConfigDiagnostic[] = [];
   for (const model of gatewayConfig.logicalModels) {
     for (const route of model.routes) {
+      if (!isGatewayConcreteRouteMember(route)) continue;
       const profile = providerRegistry.get(route.providerProfileId);
       if (profile?.extensions?.openkit?.localBackend?.backendId === 'sherpa-onnx-asr') {
         gatewayDiagnostics.push({
@@ -612,22 +626,13 @@ function gatewayCompositionDiagnostics(
     });
   }
   try {
-    for (const model of resolveLogicalModelCatalog(
+    // Structural/contract admission runs on load and reload; missing supply stays silent here.
+    resolveLogicalModelCatalog(
       gatewayConfig,
       providerRegistry,
       options.subscriptionAccounts,
       options.providerCredentialConfigured
-    )) {
-      for (const route of model.routes) {
-        if (!route.available)
-          gatewayDiagnostics.push({
-            code: gatewayCompositionCodes.unavailableMember,
-            message: `Logical model route ${route.id} is unavailable: ${route.unavailableReason}.`,
-            severity: 'warning',
-            source: 'DATA_ROOT/config/gateway.jsonc',
-          });
-      }
-    }
+    );
   } catch (error) {
     gatewayDiagnostics.push({
       code: gatewayCompositionCodes.invalidLogicalModel,
@@ -1971,6 +1976,11 @@ function parseServerScopedConfigText<T>(
   const raw = parseJsoncObject(entry.content, entry.path);
   const result = schema.safeParse(raw);
   if (!result.success) {
+    if (warningContext?.kind === 'gateway' && isLegacyUnmigratedGatewayConfig(raw)) {
+      throw new Error(
+        `Invalid runtime config ${entry.path}: pre-${GATEWAY_ROUTING_FEATURE} gateway.jsonc cannot be reloaded directly; restart NanoCore to migrate it automatically.`
+      );
+    }
     throw new Error(`Invalid runtime config ${entry.path}: ${z.prettifyError(result.error)}`);
   }
   if (warningContext)

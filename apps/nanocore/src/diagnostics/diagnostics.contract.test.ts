@@ -70,7 +70,7 @@ function writeConfiguredProviderAndAgentTree(
         schemaVersion: 1,
         enabled: true,
         defaultLogicalModelId: 'vault-smart',
-        requiredFeatures: [],
+        requiredFeatures: ['gateway.routing.v1'],
         logicalModels: [
           {
             id: 'vault-smart',

@@ -90,6 +90,7 @@ function writeSpeechGateway(dataRoot: string, chatModel: string): void {
       schemaVersion: 1,
       enabled: true,
       defaultLogicalModelId: 'reasoning',
+      requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [
         {
           id: 'reasoning',
@@ -115,6 +116,7 @@ function writeGatewayConfig(dataRoot: string, model = 'openai/gpt-5.1'): void {
       schemaVersion: 1,
       enabled: true,
       defaultLogicalModelId: 'reasoning',
+      requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [
         {
           id: 'reasoning',
@@ -527,7 +529,7 @@ describe('runtime config loading and reload planning', () => {
   });
 
   it.each(['absent', 'delisted'])(
-    'reloads a retained tier with a warning for its %s route',
+    'reloads a retained tier silently when its %s route is unavailable',
     async (kind) => {
       const dataRoot = createDataRoot();
       writeServerConfig(dataRoot, '{ "schemaVersion": 1 }');
@@ -545,13 +547,18 @@ describe('runtime config loading and reload planning', () => {
       const reload = await manager.reload({ mode: 'safe' });
       expect(reload.status).toBe('applied');
       expect(manager.current().gatewayConfig.logicalModels[0]?.id).toBe('reasoning');
-      expect(manager.current().diagnostics).toContainEqual(
-        expect.objectContaining({
-          code: 'gateway.unavailable_member',
-          severity: 'warning',
-          message: expect.stringContaining('primary'),
-        })
+      expect(
+        manager.current().diagnostics.filter((entry) => entry.code === 'gateway.unavailable_member')
+      ).toEqual([]);
+      const catalog = resolveLogicalModelCatalog(
+        manager.current().gatewayConfig,
+        manager.current().providerRegistry
       );
+      expect(catalog[0]?.routes[0]).toMatchObject({
+        available: false,
+        unavailableReason:
+          kind === 'absent' ? 'provider_profile_absent' : 'provider_model_delisted',
+      });
     }
   );
 
@@ -562,7 +569,7 @@ describe('runtime config loading and reload planning', () => {
     const manager = createRuntimeConfigManager({ dataRoot });
     const path = join(dataRoot, 'config', 'gateway.jsonc');
     const raw = JSON.parse(readFileSync(path, 'utf8'));
-    raw.logicalModels[0].routing = { autoFailover: false, futureStrategy: 'ignored' };
+    raw.logicalModels[0].routing = { strategy: 'manual', futureStrategy: 'ignored' };
     writeFileSync(path, JSON.stringify(raw));
     expect((await manager.reload({ mode: 'safe' })).status).toBe('applied');
     expect(manager.current().diagnostics).toContainEqual(
@@ -573,7 +580,7 @@ describe('runtime config loading and reload planning', () => {
       })
     );
     expect(loadRuntimeConfig(dataRoot).gatewayConfig.logicalModels[0]?.routing).toEqual({
-      autoFailover: false,
+      strategy: 'manual',
     });
   });
 
@@ -1309,6 +1316,7 @@ describe('runtime config loading and reload planning', () => {
         schemaVersion: 1,
         enabled: true,
         defaultLogicalModelId: 'local-free',
+        requiredFeatures: ['gateway.routing.v1'],
         logicalModels: [
           {
             id: 'local-free',
@@ -1606,6 +1614,7 @@ describe('runtime config loading and reload planning', () => {
       schemaVersion: 1,
       enabled: true,
       defaultLogicalModelId: 'reasoning',
+      requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [
         {
           id: 'reasoning',
@@ -1687,22 +1696,30 @@ describe('runtime config loading and reload planning', () => {
   });
 });
 
-it('reload warns by route name when its required API key is missing', async () => {
+it('reload stays silent when a required API key is missing while catalog reports unavailability', async () => {
   const dataRoot = createDataRoot();
   writeConfiguredServer(dataRoot, 'openai/gpt-5.1');
   writeGatewayConfig(dataRoot);
+  const providerCredentialConfigured = () => false;
   const manager = createRuntimeConfigManager({
     dataRoot,
-    providerCredentialConfigured: () => false,
+    providerCredentialConfigured,
   });
   expect((await manager.reload({ mode: 'safe' })).status).toBe('applied');
-  expect(manager.current().diagnostics).toContainEqual(
-    expect.objectContaining({
-      code: 'gateway.unavailable_member',
-      severity: 'warning',
-      message: 'Logical model route primary is unavailable: provider_api_key_missing.',
-    })
+  expect(
+    manager.current().diagnostics.filter((entry) => entry.code === 'gateway.unavailable_member')
+  ).toEqual([]);
+  const catalog = resolveLogicalModelCatalog(
+    manager.current().gatewayConfig,
+    manager.current().providerRegistry,
+    undefined,
+    providerCredentialConfigured
   );
+  expect(catalog[0]?.routes[0]).toMatchObject({
+    id: 'primary',
+    available: false,
+    unavailableReason: 'provider_api_key_missing',
+  });
 });
 
 // RET §Native Transcripts And Runtime Logs: the operator can adjust the combined limit.

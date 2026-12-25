@@ -10,17 +10,17 @@ import type { LLMGatewayProviderDispatcher } from './provider-dispatcher.js';
 type PrimarySupply = 'ready' | 'absent' | 'missing-api-key';
 
 /** Exercises discovery with the real catalog and planner, without Provider or credential effects. */
-function fixture(primary: PrimarySupply, backup: boolean, autoFailover?: boolean) {
+function fixture(primary: PrimarySupply, backup: boolean, strategy?: 'manual' | 'order') {
   const config: GatewayConfig = {
     schemaVersion: 1,
     enabled: true,
     defaultLogicalModelId: 'logical',
-    requiredFeatures: [],
+    requiredFeatures: ['gateway.routing.v1'],
     logicalModels: [
       {
         id: 'logical',
         displayName: 'Logical model',
-        ...(autoFailover === undefined ? {} : { routing: { autoFailover } }),
+        ...(strategy === undefined ? {} : { routing: { strategy } }),
         contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
         routes: [
           { id: 'primary', providerProfileId: 'primary', providerModel: 'native-primary' },
@@ -72,19 +72,19 @@ function fixture(primary: PrimarySupply, backup: boolean, autoFailover?: boolean
 }
 
 it.each([
-  { primary: 'absent', backup: true, autoFailover: false, visible: false },
-  { primary: 'absent', backup: true, autoFailover: true, visible: true },
-  { primary: 'absent', backup: true, autoFailover: undefined, visible: true },
-  { primary: 'missing-api-key', backup: true, autoFailover: false, visible: false },
-  { primary: 'missing-api-key', backup: true, autoFailover: true, visible: true },
-  { primary: 'ready', backup: false, autoFailover: false, visible: true },
-  { primary: 'ready', backup: false, autoFailover: true, visible: true },
-  { primary: 'absent', backup: false, autoFailover: false, visible: false },
-  { primary: 'absent', backup: false, autoFailover: true, visible: false },
+  { primary: 'absent', backup: true, strategy: 'manual', visible: false },
+  { primary: 'absent', backup: true, strategy: 'order', visible: true },
+  { primary: 'absent', backup: true, strategy: undefined, visible: true },
+  { primary: 'missing-api-key', backup: true, strategy: 'manual', visible: false },
+  { primary: 'missing-api-key', backup: true, strategy: 'order', visible: true },
+  { primary: 'ready', backup: false, strategy: 'manual', visible: true },
+  { primary: 'ready', backup: false, strategy: 'order', visible: true },
+  { primary: 'absent', backup: false, strategy: 'manual', visible: false },
+  { primary: 'absent', backup: false, strategy: 'order', visible: false },
 ] as const)(
-  'advertises $primary primary with backup=$backup and failover=$autoFailover: $visible',
+  'advertises $primary primary with backup=$backup and strategy=$strategy: $visible',
   async (scenario) => {
-    const f = fixture(scenario.primary, scenario.backup, scenario.autoFailover);
+    const f = fixture(scenario.primary, scenario.backup, scenario.strategy);
     const response = await f.app.request('/v1/models');
     expect(response.status).toBe(200);
     const body = await response.json();
@@ -104,16 +104,16 @@ it.each([
   }
 );
 
-it('recomputes discovery from the current routing switch', async () => {
-  const f = fixture('absent', true, false);
+it('recomputes discovery from the current routing strategy', async () => {
+  const f = fixture('absent', true, 'manual');
   const ids = async () =>
     (await (await f.app.request('/v1/models')).json()).data.map(
       (model: { id: string }) => model.id
     );
   expect(await ids()).toEqual([]);
-  f.config.logicalModels[0]!.routing = { autoFailover: true };
+  f.config.logicalModels[0]!.routing = { strategy: 'order' };
   expect(await ids()).toEqual(['logical']);
-  f.config.logicalModels[0]!.routing = { autoFailover: false };
+  f.config.logicalModels[0]!.routing = { strategy: 'manual' };
   expect(await ids()).toEqual([]);
   expect(f.resolveGatewayProvider).not.toHaveBeenCalled();
 });

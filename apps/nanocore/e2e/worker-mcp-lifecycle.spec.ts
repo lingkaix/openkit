@@ -2014,7 +2014,7 @@ async function writeFixtureConfiguration(
         ],
       },
     ],
-    requiredFeatures: [],
+    requiredFeatures: ['gateway.routing.v1'],
     schemaVersion: 1,
   });
   await writeJson(join(dataRoot, 'config', 'providers', 'agent-openrouter.provider.jsonc'), {

@@ -102,6 +102,6 @@
       ]
     }
   ],
-  "requiredFeatures": [],
+  "requiredFeatures": ["gateway.routing.v1"],
   "extensions": {}
 }

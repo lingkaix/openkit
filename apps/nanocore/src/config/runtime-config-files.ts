@@ -24,6 +24,7 @@ import {
 } from '@openkit/app-api-schemas';
 import {
   AuthoredProviderProfileSchema,
+  GATEWAY_ROUTING_FEATURE,
   GatewayConfigSchema,
   getConfigSchemaCatalog,
   InternalRoleProfilesConfigWriteSchema,
@@ -57,6 +58,8 @@ import { type ParseError, parse, printParseErrorCode } from 'jsonc-parser';
 import { z } from 'zod';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { recordServerAuditEvent } from '../audit-events.js';
+import { planLogicalModel } from '../llm/gateway-execution.js';
+import { resolveLogicalModelCatalog } from '../llm/logical-models.js';
 import { LISTENER_TLS_PLAN_PATH } from '../native-listener-tls.js';
 import {
   fileWorkerDeleteConfigFile,
@@ -67,6 +70,7 @@ import {
 } from '../storage/file-worker-client.js';
 import { VaultBackendError, VaultChangeUnknownError } from '../vault/vault-backend.js';
 import { workspaceRepositorySource } from '../workspace/repository-source.js';
+import { isLegacyUnmigratedGatewayConfig } from './gateway-routing-migration.js';
 import { parseJsoncObject } from './jsonc.js';
 import {
   NANO_HOST_TRANSPORT_RESTART_PATH,
@@ -706,6 +710,38 @@ export class RuntimeConfigFileService {
         diagnostics.push(diagnostic);
       }
     }
+    if (!hasBlockingDiagnostics(diagnostics) && snapshot.gatewayConfig.enabled) {
+      try {
+        for (const model of resolveLogicalModelCatalog(
+          snapshot.gatewayConfig,
+          snapshot.providerRegistry
+        )) {
+          if (!planLogicalModel(model, [], () => true).some((selection) => selection.selected)) {
+            const message = `Logical model ${model.id} currently has no available supply.`;
+            if (
+              !diagnostics.some(
+                (existing) =>
+                  existing.fileId === 'gateway.jsonc' &&
+                  existing.severity === 'info' &&
+                  existing.message === message
+              )
+            ) {
+              diagnostics.push({
+                fileId: 'gateway.jsonc',
+                severity: 'info',
+                code: 'gateway.logical_model_unavailable',
+                message,
+                source: 'DATA_ROOT/config/gateway.jsonc',
+                jsonPath: null,
+                range: null,
+              });
+            }
+          }
+        }
+      } catch {
+        // Blocking structural gateway diagnostics are already reported in snapshot.diagnostics.
+      }
+    }
 
     return RuntimeConfigValidationResponseSchema.parse({
       valid: !hasBlockingDiagnostics(runtimeDiagnostics),
@@ -1117,6 +1153,23 @@ export class RuntimeConfigFileService {
       return [];
     }
 
+    if (
+      spec.kind === 'gateway' &&
+      isLegacyUnmigratedGatewayConfig(parsed as Record<string, unknown>)
+    ) {
+      return [
+        {
+          fileId: spec.relativePath,
+          severity: 'error',
+          code: 'invalid_gateway_config',
+          message: `Pre-${GATEWAY_ROUTING_FEATURE} gateway.jsonc cannot be validated or reloaded directly; restart NanoCore to migrate it automatically.`,
+          source: spec.relativePath,
+          jsonPath: '$',
+          range: null,
+        },
+      ];
+    }
+
     return [
       {
         fileId: spec.relativePath,
@@ -1361,6 +1414,7 @@ export class RuntimeConfigFileService {
       return `{
   "schemaVersion": 1,
   "enabled": true,
+  "requiredFeatures": ["${GATEWAY_ROUTING_FEATURE}"],
   "logicalModels": []
 }
 `;
@@ -2128,7 +2182,7 @@ function rejectedValidationPlan(currentVersion: number, error: unknown): Runtime
 function runtimeDiagnosticToFileDiagnostic(diagnostic: {
   code: string;
   message: string;
-  severity: 'error' | 'warning';
+  severity: 'error' | 'warning' | 'info';
   source: string;
 }): RuntimeConfigFileDiagnostic {
   return {

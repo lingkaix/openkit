@@ -11,7 +11,7 @@ import { GatewayConfiguration } from './GatewayConfiguration';
 const VIEW_HEIGHT = 240;
 
 function model(id: string, displayName: string) {
-  return { id, displayName, capabilities: [], autoFailover: false, routes: [] };
+  return { id, displayName, capabilities: [], routing: { strategy: 'manual' }, routes: [] };
 }
 
 const diagnostics = {

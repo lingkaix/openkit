@@ -43,6 +43,7 @@ export async function seedSimulatorInferenceConfig(
         schemaVersion: 1,
         enabled: true,
         defaultLogicalModelId: 'reasoning',
+        requiredFeatures: ['gateway.routing.v1'],
         logicalModels: [
           {
             id: 'reasoning',
@@ -69,7 +70,6 @@ export async function seedSimulatorInferenceConfig(
             ],
           },
         ],
-        requiredFeatures: [],
         extensions: {},
       },
       null,

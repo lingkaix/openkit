@@ -379,6 +379,7 @@ function authorRuntimeConfig(dataRoot, keyFilePath) {
             ],
           },
         ],
+        requiredFeatures: ['gateway.routing.v1'],
         schemaVersion: 1,
       },
       null,

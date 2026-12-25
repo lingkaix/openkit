@@ -23,12 +23,13 @@ const SERVER_JSONC = `{
 const GATEWAY_JSONC = `{
   "schemaVersion": 1,
   "enabled": true,
+  "requiredFeatures": ["gateway.routing.v1"],
   "defaultLogicalModelId": "notes",
   "logicalModels": [
     {
       "id": "notes",
       "displayName": "Notes model",
-      "routing": { "autoFailover": true },
+      "routing": { "strategy": "order" },
       "contextManagement": [{ "type": "compaction", "compactThreshold": 100000 }],
       "routes": [
         { "id": "route-notes-primary", "providerProfileId": "provider_anthropic", "providerModel": "claude-x" },
@@ -108,7 +109,7 @@ type ModelFixture = {
   id: string;
   displayName: string;
   capabilities: string[];
-  autoFailover?: boolean;
+  routing?: { strategy: 'order' | 'manual' | 'rotate' | 'smart'; pick?: string };
   routes?: RouteFixture[];
   modelFamilyId?: string | null;
   contract?: {
@@ -176,7 +177,7 @@ const MODELS: ModelFixture[] = [
     id: 'notes',
     displayName: 'Notes model',
     capabilities: ['chat'],
-    autoFailover: true,
+    routing: { strategy: 'order' },
     routes: [
       {
         id: 'route-notes-primary',
@@ -212,7 +213,7 @@ const MODELS: ModelFixture[] = [
     id: 'fast',
     displayName: 'Fast model',
     capabilities: ['chat'],
-    autoFailover: false,
+    routing: { strategy: 'manual' },
     routes: [
       {
         id: 'route-fast-primary',
@@ -246,7 +247,7 @@ const MODELS: ModelFixture[] = [
     id: 'rotation',
     displayName: 'Rotation model',
     capabilities: ['chat'],
-    autoFailover: true,
+    routing: { strategy: 'rotate' },
     routes: [
       {
         id: 'route-rotation-primary',
@@ -539,14 +540,22 @@ describe('Gateway piles', () => {
     expect(within(mystery).queryByText(/Primary/)).toBeNull();
   });
 
-  it('states the failover behaviour as the two exact sentences', async () => {
+  it('states the routing strategy summary for order and manual routes', async () => {
     renderScreen(makeClient());
     const notes = await screen.findByRole('region', { name: 'Notes model' });
     const fast = screen.getByRole('region', { name: 'Fast model' });
+    expect(within(notes).getByText('Strategy: order')).toBeVisible();
     expect(
-      within(notes).getByText('If the primary fails, the next available member is used.')
+      within(notes).getByText(
+        'Members are tried in order. If one fails, the next available member is used.'
+      )
     ).toBeVisible();
-    expect(within(fast).getByText('Only the primary is used. Backups stay dormant.')).toBeVisible();
+    expect(within(fast).getByText('Strategy: manual')).toBeVisible();
+    expect(
+      within(fast).getByText(
+        'Only the selected member is used. Other members at this layer stay dormant.'
+      )
+    ).toBeVisible();
   });
 
   it('collapses the derived contract under a Contract summary and shows the server values', async () => {

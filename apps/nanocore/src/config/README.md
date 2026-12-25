@@ -5,6 +5,7 @@ This directory reads the authored configuration, checks it, keeps the current sn
 ## Files
 
 - `runtime-config.ts` keeps the snapshot that the server uses, and reloads it. A reload that fails changes nothing.
+- `gateway-routing-migration.ts` runs the one-way startup migration for pre-`gateway.routing.v1` `config/gateway.jsonc` files under the instance `DataRootLock` before the first runtime configuration read, preserving comments, order, names, bindings, and extensions. Reload and validation stay read-only and refuse unmigrated legacy files with a restart instruction.
 - `runtime-config-files.ts` and `runtime-config-file-ops.ts` list, read, check and write the files. The operations are in `runtime-config-operation-implementations.ts`.
 - `openkit-config.ts`, `providers-loader.ts`, `agents-loader.ts` and `model-catalog.ts` load one kind of file each.
 - `mode.ts`, `bind-host.ts` and `data-root.ts` read what must be known before the server starts.

@@ -1927,7 +1927,7 @@ const GATEWAY_DIAGNOSTICS = {
         id: 'tier',
         displayName: 'Tier',
         capabilities: ['responses'],
-        autoFailover: false,
+        routing: { strategy: 'manual' },
         contract: { context: 300000, output: null, inputModalities: [], reasoning: false },
         routes: [
           {
@@ -2110,18 +2110,19 @@ describe('Unified Gateway acceptance', () => {
 });
 
 describe('Gateway dependency and routing completion', () => {
-  it('edits primary, ordered backups and failover through validation/CAS while active routes remain unchanged until reload', async () => {
+  it('edits primary, ordered backups and routing strategy through validation/CAS while active routes remain unchanged until reload', async () => {
     const user = userEvent.setup();
     const original = {
       schemaVersion: 1,
       enabled: true,
+      requiredFeatures: ['gateway.routing.v1'],
       logicalModels: [
         {
           id: 'tier',
           displayName: 'Tier',
           contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
           routes: GATEWAY_DIAGNOSTICS.gateway.models[0]!.routes,
-          routing: { autoFailover: false },
+          routing: { strategy: 'manual' },
         },
       ],
     };
@@ -2145,7 +2146,8 @@ describe('Gateway dependency and routing completion', () => {
       { id: 'backup', providerProfileId: 'provider_codex', providerModel: 'gpt-demo' },
     ];
     await user.paste(JSON.stringify(edited));
-    await user.click(screen.getByRole('switch', { name: 'Automatic failover' }));
+    await user.click(screen.getByRole('button', { name: /Routing strategy/ }));
+    await user.click(screen.getByRole('option', { name: 'Order' }));
     await user.click(screen.getByRole('button', { name: 'Save routes' }));
     await waitFor(() => expect(updateFile).toHaveBeenCalled());
     const request = updateFile.mock.calls[0]![0];
@@ -2156,8 +2158,9 @@ describe('Gateway dependency and routing completion', () => {
     });
     expect(JSON.parse(request.content).logicalModels[0]).toMatchObject({
       routes: edited,
-      routing: { autoFailover: true },
+      routing: { strategy: 'order' },
     });
+    expect(JSON.parse(request.content).logicalModels[0].routing).not.toHaveProperty('autoFailover');
     expect(client.operations['runtime.validate']).toHaveBeenCalledBefore(updateFile);
     expect(client.operations['runtime.reload']).not.toHaveBeenCalled();
     const tier = screen.getByRole('region', { name: 'Tier', hidden: true });

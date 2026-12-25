@@ -186,7 +186,7 @@ describe('stock Codex HTTP rejection diagnostics', () => {
         displayName: 'Fixture',
         capabilities: [],
         modelFamilyId: null,
-        autoFailover: true,
+        routing: { strategy: 'order' },
         routes: ['primary', 'backup'].map((id) => ({
           id,
           providerProfileId: id,
@@ -312,7 +312,7 @@ describe('stock xAI HTTP rejection diagnostics', () => {
         displayName: 'Fixture',
         capabilities: [],
         modelFamilyId: null,
-        autoFailover: true,
+        routing: { strategy: 'order' },
         routes: ['primary', 'backup'].map((id) => ({
           id,
           providerProfileId: id,

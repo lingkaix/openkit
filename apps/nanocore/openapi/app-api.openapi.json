@@ -7169,7 +7169,7 @@
         "tags": [
           "thread"
         ],
-        "summary": "Read one visible Thread. After a Workspace restore, earlierDirectory offers the Thread directory from before the restore for the next Task only; pass its choice unchanged as workerStorageChoice to task.start (task_start) to continue there, or omit it to start in a new directory.",
+        "summary": "Read one visible Thread.",
         "security": [
           {
             "bearerAuth": []
@@ -7190,7 +7190,7 @@
         },
         "responses": {
           "200": {
-            "description": "Read one visible Thread. After a Workspace restore, earlierDirectory offers the Thread directory from before the restore for the next Task only; pass its choice unchanged as workerStorageChoice to task.start (task_start) to continue there, or omit it to start in a new directory.",
+            "description": "Read one visible Thread.",
             "content": {
               "application/json": {
                 "schema": {
@@ -55804,86 +55804,6 @@
           "updatedAt": {
             "type": "string",
             "minLength": 1
-          },
-          "earlierDirectory": {
-            "oneOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "status": {
-                    "type": "string",
-                    "const": "available"
-                  },
-                  "choice": {
-                    "type": "object",
-                    "properties": {
-                      "kind": {
-                        "type": "string",
-                        "const": "selected"
-                      },
-                      "storageRef": {
-                        "type": "string",
-                        "pattern": "^wst_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                      },
-                      "expectedRevision": {
-                        "type": "integer",
-                        "exclusiveMinimum": 0,
-                        "maximum": 9007199254740991
-                      },
-                      "purpose": {
-                        "type": "string",
-                        "const": "work"
-                      },
-                      "reuseWorkSlotRef": {
-                        "type": "string",
-                        "pattern": "^wsl_[a-f0-9]{32}$"
-                      }
-                    },
-                    "required": [
-                      "kind",
-                      "storageRef",
-                      "expectedRevision",
-                      "purpose",
-                      "reuseWorkSlotRef"
-                    ],
-                    "additionalProperties": false
-                  }
-                },
-                "required": [
-                  "status",
-                  "choice"
-                ],
-                "additionalProperties": false
-              },
-              {
-                "type": "object",
-                "properties": {
-                  "status": {
-                    "type": "string",
-                    "const": "unavailable"
-                  },
-                  "reason": {
-                    "type": "string",
-                    "enum": [
-                      "secret_unavailable",
-                      "git_after_backup",
-                      "other_user_work",
-                      "storage_unavailable"
-                    ]
-                  },
-                  "message": {
-                    "type": "string",
-                    "minLength": 1
-                  }
-                },
-                "required": [
-                  "status",
-                  "reason",
-                  "message"
-                ],
-                "additionalProperties": false
-              }
-            ]
           }
         },
         "required": [
@@ -59693,7 +59613,8 @@
                                 "type": "string",
                                 "enum": [
                                   "allowed",
-                                  "denied"
+                                  "denied",
+                                  "waiting-approval"
                                 ]
                               },
                               "permissionDecisionId": {
@@ -59703,12 +59624,24 @@
                               "capabilityCallId": {
                                 "type": "string",
                                 "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "connectionRef": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "maxLength": 512
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
                               }
                             },
                             "required": [
                               "outcome",
                               "permissionDecisionId",
-                              "capabilityCallId"
+                              "capabilityCallId",
+                              "connectionRef"
                             ],
                             "additionalProperties": false
                           },
@@ -63048,7 +62981,8 @@
                                   "type": "string",
                                   "enum": [
                                     "allowed",
-                                    "denied"
+                                    "denied",
+                                    "waiting-approval"
                                   ]
                                 },
                                 "permissionDecisionId": {
@@ -63058,12 +62992,24 @@
                                 "capabilityCallId": {
                                   "type": "string",
                                   "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "connectionRef": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string",
+                                      "maxLength": 512
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
                                 }
                               },
                               "required": [
                                 "outcome",
                                 "permissionDecisionId",
-                                "capabilityCallId"
+                                "capabilityCallId",
+                                "connectionRef"
                               ],
                               "additionalProperties": false
                             },
@@ -66861,7 +66807,8 @@
                           "type": "string",
                           "enum": [
                             "allowed",
-                            "denied"
+                            "denied",
+                            "waiting-approval"
                           ]
                         },
                         "permissionDecisionId": {
@@ -66871,12 +66818,24 @@
                         "capabilityCallId": {
                           "type": "string",
                           "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "connectionRef": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "maxLength": 512
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         }
                       },
                       "required": [
                         "outcome",
                         "permissionDecisionId",
-                        "capabilityCallId"
+                        "capabilityCallId",
+                        "connectionRef"
                       ],
                       "additionalProperties": false
                     },
@@ -70250,7 +70209,8 @@
                                   "type": "string",
                                   "enum": [
                                     "allowed",
-                                    "denied"
+                                    "denied",
+                                    "waiting-approval"
                                   ]
                                 },
                                 "permissionDecisionId": {
@@ -70260,12 +70220,24 @@
                                 "capabilityCallId": {
                                   "type": "string",
                                   "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "connectionRef": {
+                                  "anyOf": [
+                                    {
+                                      "type": "string",
+                                      "maxLength": 512
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
                                 }
                               },
                               "required": [
                                 "outcome",
                                 "permissionDecisionId",
-                                "capabilityCallId"
+                                "capabilityCallId",
+                                "connectionRef"
                               ],
                               "additionalProperties": false
                             },
@@ -76996,29 +76968,6 @@
                   "boolean",
                   "null"
                 ]
-              },
-              "startWait": {
-                "type": "object",
-                "properties": {
-                  "reason": {
-                    "type": "string",
-                    "enum": [
-                      "agent_work_paused",
-                      "no_host_connected",
-                      "host_places_in_use",
-                      "earlier_worker_ending"
-                    ]
-                  },
-                  "since": {
-                    "type": "string",
-                    "minLength": 1
-                  }
-                },
-                "required": [
-                  "reason",
-                  "since"
-                ],
-                "additionalProperties": false
               }
             },
             "required": [
@@ -80334,7 +80283,8 @@
                             "type": "string",
                             "enum": [
                               "allowed",
-                              "denied"
+                              "denied",
+                              "waiting-approval"
                             ]
                           },
                           "permissionDecisionId": {
@@ -80344,12 +80294,24 @@
                           "capabilityCallId": {
                             "type": "string",
                             "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "connectionRef": {
+                            "anyOf": [
+                              {
+                                "type": "string",
+                                "maxLength": 512
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
                           }
                         },
                         "required": [
                           "outcome",
                           "permissionDecisionId",
-                          "capabilityCallId"
+                          "capabilityCallId",
+                          "connectionRef"
                         ],
                         "additionalProperties": false
                       },
@@ -97598,29 +97560,6 @@
                 "additionalProperties": false
               }
             ]
-          },
-          "startWait": {
-            "type": "object",
-            "properties": {
-              "reason": {
-                "type": "string",
-                "enum": [
-                  "agent_work_paused",
-                  "no_host_connected",
-                  "host_places_in_use",
-                  "earlier_worker_ending"
-                ]
-              },
-              "since": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "required": [
-              "reason",
-              "since"
-            ],
-            "additionalProperties": false
           },
           "resultStorage": {
             "type": "object",
@@ -115907,9 +115846,7 @@
                         "turn.run",
                         "vault.admin",
                         "vault.delegate-refresh",
-                        "vault.read",
                         "vault.use",
-                        "vault.withdraw",
                         "workspace.configure",
                         "workspace.export",
                         "workspace.leave",
@@ -180308,50 +180245,6 @@
           },
           "incomplete": {
             "type": "boolean"
-          },
-          "hostCapacity": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "runtimeTargetId": {
-                  "type": "string",
-                  "minLength": 1
-                },
-                "connected": {
-                  "type": "boolean"
-                },
-                "slotCount": {
-                  "type": "integer",
-                  "exclusiveMinimum": 0,
-                  "maximum": 9007199254740991
-                },
-                "occupiedSlots": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
-                },
-                "closingSlots": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
-                },
-                "heldUnprovedSlots": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
-                }
-              },
-              "required": [
-                "runtimeTargetId",
-                "connected",
-                "slotCount",
-                "occupiedSlots",
-                "closingSlots",
-                "heldUnprovedSlots"
-              ],
-              "additionalProperties": false
-            }
           }
         },
         "required": [
@@ -182601,64 +182494,124 @@
                         }
                       ]
                     },
-                    "autoFailover": {
-                      "type": "boolean"
+                    "routing": {
+                      "type": "object",
+                      "properties": {
+                        "strategy": {
+                          "type": "string",
+                          "enum": [
+                            "order",
+                            "manual",
+                            "rotate",
+                            "smart"
+                          ]
+                        },
+                        "pick": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      },
+                      "required": [
+                        "strategy"
+                      ],
+                      "additionalProperties": false
                     },
                     "routes": {
                       "type": "array",
                       "items": {
-                        "type": "object",
-                        "properties": {
-                          "id": {
-                            "type": "string",
-                            "minLength": 1
-                          },
-                          "providerProfileId": {
-                            "type": "string",
-                            "minLength": 1
-                          },
-                          "providerModel": {
-                            "type": "string",
-                            "minLength": 1
-                          },
-                          "available": {
-                            "type": "boolean"
-                          },
-                          "unavailableReason": {
-                            "anyOf": [
-                              {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "id": {
                                 "type": "string",
-                                "enum": [
-                                  "provider_profile_absent",
-                                  "provider_model_delisted",
-                                  "provider_not_dispatchable",
-                                  "provider_api_key_missing",
-                                  "subscription_vault_unavailable",
-                                  "subscription_account_absent",
-                                  "subscription_account_logged_out",
-                                  "subscription_account_integrity_unavailable",
-                                  "gateway_disabled",
-                                  "provider_base_url_missing",
-                                  "local_backend_disabled",
-                                  "local_model_not_downloaded",
-                                  "local_backend_starting",
-                                  "local_backend_unhealthy"
-                                ]
+                                "minLength": 1
                               },
-                              {
-                                "type": "null"
+                              "providerProfileId": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "providerModel": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "available": {
+                                "type": "boolean"
+                              },
+                              "unavailableReason": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "enum": [
+                                      "provider_profile_absent",
+                                      "provider_model_delisted",
+                                      "provider_not_dispatchable",
+                                      "provider_api_key_missing",
+                                      "subscription_vault_unavailable",
+                                      "subscription_account_absent",
+                                      "subscription_account_logged_out",
+                                      "subscription_account_integrity_unavailable",
+                                      "gateway_disabled",
+                                      "provider_base_url_missing",
+                                      "local_backend_disabled",
+                                      "local_model_not_downloaded",
+                                      "local_backend_starting",
+                                      "local_backend_unhealthy"
+                                    ]
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
                               }
-                            ]
+                            },
+                            "required": [
+                              "id",
+                              "providerProfileId",
+                              "providerModel",
+                              "available",
+                              "unavailableReason"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "logicalModelId": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "available": {
+                                "type": "boolean"
+                              },
+                              "unavailableReason": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "enum": [
+                                      "gateway_disabled",
+                                      "logical_model_unavailable"
+                                    ]
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "logicalModelId",
+                              "available",
+                              "unavailableReason"
+                            ],
+                            "additionalProperties": false
                           }
-                        },
-                        "required": [
-                          "id",
-                          "providerProfileId",
-                          "providerModel",
-                          "available",
-                          "unavailableReason"
-                        ],
-                        "additionalProperties": false
+                        ]
                       }
                     },
                     "contract": {
@@ -194039,5 +193992,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:6630e876c60a556c1bbd1088b66b3ffbb85ae148772d597889dab8a76012e756"
+  "x-openkit-source-digest": "sha256:79b21b6ed8212ff7413d19916f0a8efb5a8bc47bd994b626022d5aba2445196a"
 }

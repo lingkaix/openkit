@@ -158,7 +158,6 @@ generative-ui/internal-tools.ts 0f75a990ae4d4ffe | Cancellation propagates the e
 internal-agents/gateway-provider.ts 9ff5d646137b2d2c | The internal provider maps a gateway failure to the existing agent code and message.
 knowledge/notebook.ts 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
 knowledge/source-pointers.ts 4b824f2377fc989d | Notebook validation collapses storage and parser failures to owner codes. Preserve the existing recovery and conflict mapping.
-llm/gateway-execution.ts d71cfb3baed437aa | Route exhaustion reports the final provider failure kind across multiple attempts.
 llm/gateway-execution.ts 58985da8dedf34ec bd12a92b3502315d 32a0a85af8a53db9 d32cdcc330ad84e1 | The gateway constructor takes the original error directly and installs its own cause.
 llm/gateway-routes.ts 1cb2cb0b1b523372 1cb2cb0b1b523372 1cb2cb0b1b523372 1cb2cb0b1b523372 | Gateway validation returns a uniform refusal without disclosing request bytes.
 llm/gateway-routes.ts 0858558e5de6413e | The Gateway reports the request size limit without exposing the inference payload.

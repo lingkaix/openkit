@@ -152,7 +152,8 @@ export function createInternalAgentGatewayProvider(
         });
       }
       const selectedSupply = options.resolveLogicalModelSupply(options.logicalModel.id);
-      if (!selectedSupply) throw new LogicalModelRoutesExhaustedError();
+      if (!selectedSupply)
+        throw new LogicalModelRoutesExhaustedError(undefined, options.logicalModel.id);
       const { logicalModel, registry } = selectedSupply;
       const selected = await dispatchLogicalModel({
         ...(call ? { ledger: { workspaceDb, call, ...serverLedger() } } : {}),
@@ -246,6 +247,7 @@ export function createInternalAgentGatewayProvider(
                 promptCacheScope: options.promptCacheScope,
                 usageEndpoint: options.usageEndpoint,
                 onUsage: async (usage) => {
+                  execution.observeUsage(usage);
                   if (call && !callFinished)
                     await execution.addUsageRecordIds(
                       await recordInternalLlmGatewayUsage({
@@ -356,6 +358,7 @@ export function createInternalAgentGatewayProvider(
                 succeeded: true,
               })
             );
+          execution.observeUsage(response.usage);
           execution.commit();
           return { providerId: provider.id, response, message };
         },

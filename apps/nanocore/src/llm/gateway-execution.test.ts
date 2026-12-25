@@ -8,7 +8,7 @@ const tier: ResolvedLogicalModel = {
   displayName: 'Tier',
   capabilities: [],
   modelFamilyId: null,
-  autoFailover: true,
+  routing: { strategy: 'order' },
   contextManagement: { type: 'compaction', compactThreshold: 8000 },
   routes: ['primary', 'backup'].map((id) => ({
     id,
@@ -20,15 +20,15 @@ const tier: ResolvedLogicalModel = {
 };
 
 describe('request-local Gateway planning and commit', () => {
-  it('keeps a disabled backup dormant and reports capability exclusions without an attempt', () => {
+  it('keeps an unselected manual backup dormant and reports capability exclusions without an attempt', () => {
     const eligible = vi.fn((route) => route.id !== 'primary');
     expect(
-      planLogicalModel({ ...tier, autoFailover: false }, ['reasoning'], eligible).map(
+      planLogicalModel({ ...tier, routing: { strategy: 'manual' } }, ['reasoning'], eligible).map(
         ({ selected, reason }) => ({ selected, reason })
       )
     ).toEqual([
       { selected: false, reason: 'pinned_capability_unavailable' },
-      { selected: false, reason: 'failover_disabled' },
+      { selected: false, reason: 'manual_unselected' },
     ]);
     expect(eligible).toHaveBeenCalledTimes(1);
   });
@@ -112,7 +112,7 @@ describe('Gateway settled quota recovery', () => {
     let recovered = false;
     const input: QuotaRecoveryInput = {
       selections,
-      autoFailover: true,
+      allowFailover: true,
       signal: new AbortController().signal,
       attempt: async ({ route }, context) => {
         events.push(route.id);
@@ -136,7 +136,7 @@ describe('Gateway settled quota recovery', () => {
     const recoverSettledQuota = vi.fn(async () => true);
     const input: QuotaRecoveryInput = {
       selections,
-      autoFailover: true,
+      allowFailover: true,
       signal: new AbortController().signal,
       attempt: async ({ route }) => {
         if (route.id === 'primary') throw failed({ kind: 'quota_exhausted', settled: true });
@@ -155,7 +155,7 @@ describe('Gateway settled quota recovery', () => {
     });
     const input: QuotaRecoveryInput = {
       selections: selections.slice(0, 1),
-      autoFailover: true,
+      allowFailover: true,
       signal: new AbortController().signal,
       attempt,
       recoverSettledQuota,
@@ -172,7 +172,7 @@ describe('Gateway settled quota recovery', () => {
     });
     const input: QuotaRecoveryInput = {
       selections: selections.slice(0, 1),
-      autoFailover: true,
+      allowFailover: true,
       signal: new AbortController().signal,
       attempt,
       recoverSettledQuota,
@@ -189,7 +189,7 @@ describe('Gateway settled quota recovery', () => {
     });
     const input: QuotaRecoveryInput = {
       selections,
-      autoFailover: true,
+      allowFailover: true,
       signal: new AbortController().signal,
       attempt,
       recoverSettledQuota,
@@ -215,7 +215,7 @@ describe('Gateway settled quota recovery', () => {
       });
       const input: QuotaRecoveryInput = {
         selections: selections.slice(0, 1),
-        autoFailover: true,
+        allowFailover: true,
         signal: controller.signal,
         clock,
         attempt,
@@ -238,7 +238,7 @@ describe('Gateway executor deadline, replay certainty and retry waits', () => {
       const run = () =>
         executeGatewayPlan({
           selections,
-          autoFailover: true,
+          allowFailover: true,
           signal: new AbortController().signal,
           clock,
           attempt: async ({ route }, context) => {
@@ -278,7 +278,7 @@ describe('Gateway executor deadline, replay certainty and retry waits', () => {
         const result = await timers(() =>
           executeGatewayPlan({
             selections,
-            autoFailover: true,
+            allowFailover: true,
             signal: new AbortController().signal,
             clock,
             attempt: async ({ route }) => {
@@ -303,7 +303,7 @@ describe('Gateway executor deadline, replay certainty and retry waits', () => {
     await expect(
       executeGatewayPlan({
         selections,
-        autoFailover: true,
+        allowFailover: true,
         signal: new AbortController().signal,
         attempt,
       })
@@ -314,7 +314,7 @@ describe('Gateway executor deadline, replay certainty and retry waits', () => {
   it('records the terminating kind on exhaustion and no cause on empty selection', async () => {
     const outcome = executeGatewayPlan({
       selections,
-      autoFailover: true,
+      allowFailover: true,
       signal: new AbortController().signal,
       attempt: async ({ route }) => {
         throw failed({
@@ -330,7 +330,7 @@ describe('Gateway executor deadline, replay certainty and retry waits', () => {
     await expect(
       executeGatewayPlan({
         selections: [],
-        autoFailover: true,
+        allowFailover: true,
         signal: new AbortController().signal,
         attempt: vi.fn(),
       })
@@ -338,7 +338,7 @@ describe('Gateway executor deadline, replay certainty and retry waits', () => {
     try {
       await executeGatewayPlan({
         selections: [],
-        autoFailover: true,
+        allowFailover: true,
         signal: new AbortController().signal,
         attempt: vi.fn(),
       });
@@ -361,7 +361,7 @@ describe('Gateway executor deadline, replay certainty and retry waits', () => {
       );
       const pending = executeGatewayPlan({
         selections,
-        autoFailover: true,
+        allowFailover: true,
         signal: controller.signal,
         clock,
         attempt,
@@ -386,7 +386,7 @@ describe('Gateway executor deadline, replay certainty and retry waits', () => {
       });
       const pending = executeGatewayPlan({
         selections,
-        autoFailover: true,
+        allowFailover: true,
         signal: controller.signal,
         clock,
         attempt,
@@ -408,7 +408,7 @@ describe('Gateway executor deadline, replay certainty and retry waits', () => {
     await expect(
       executeGatewayPlan({
         selections,
-        autoFailover: true,
+        allowFailover: true,
         signal: new AbortController().signal,
         attempt,
       })
@@ -526,7 +526,7 @@ describe('Gateway absolute deadline and cancellation edges', () => {
         timers(() =>
           executeGatewayPlan({
             selections,
-            autoFailover: true,
+            allowFailover: true,
             signal: new AbortController().signal,
             clock,
             attempt,
@@ -547,7 +547,7 @@ describe('Gateway absolute deadline and cancellation edges', () => {
       const calls: string[] = [];
       const pending = executeGatewayPlan({
         selections,
-        autoFailover: true,
+        allowFailover: true,
         signal: new AbortController().signal,
         clock,
         attempt: async ({ route }) => {
@@ -578,7 +578,7 @@ describe('Gateway absolute deadline and cancellation edges', () => {
       await timers(() =>
         executeGatewayPlan({
           selections,
-          autoFailover: false,
+          allowFailover: false,
           signal: new AbortController().signal,
           clock,
           attempt: async () => {
@@ -611,7 +611,7 @@ describe('Gateway absolute deadline and cancellation edges', () => {
     );
     const pending = executeGatewayPlan({
       selections,
-      autoFailover: true,
+      allowFailover: true,
       signal: controller.signal,
       attempt,
     });
@@ -671,7 +671,7 @@ describe('settled failure preserves its authority after caller disconnect', () =
       throw failed({ kind: 'quota_exhausted', settled: true });
     });
     await expect(
-      executeGatewayPlan({ selections, autoFailover: true, signal: controller.signal, attempt })
+      executeGatewayPlan({ selections, allowFailover: true, signal: controller.signal, attempt })
     ).rejects.toMatchObject({ failure: { kind: 'quota_exhausted' } });
     expect(attempt).toHaveBeenCalledTimes(1);
   });

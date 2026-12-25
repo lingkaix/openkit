@@ -345,7 +345,12 @@ function gatewayPreflightFailure(json, config) {
   }
 
   const routes = Array.isArray(model.routes) ? model.routes : [];
-  const selectableRoutes = model.autoFailover === false ? routes.slice(0, 1) : routes;
+  const selectableRoutes =
+    model.routing?.strategy === 'manual'
+      ? model.routing.pick
+        ? routes.filter((entry) => entry?.id === model.routing.pick)
+        : routes.slice(0, 1)
+      : routes;
   const route = selectableRoutes.find((entry) => entry?.available === true);
   if (!route) {
     return {

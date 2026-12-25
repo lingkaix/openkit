@@ -73,7 +73,7 @@ function gatewayConfig(): GatewayConfig {
         ],
       },
     ],
-    requiredFeatures: [],
+    requiredFeatures: ['gateway.routing.v1'],
   };
 }
 
@@ -177,49 +177,56 @@ describe('resolveAgentSetup', () => {
     }
   );
 
-  it.each([false, true])('applies failover=%s after live credential checks', (autoFailover) => {
-    const baseProvider = providerRegistry().list()[0]!;
-    const providers = new ProviderRegistry([
-      baseProvider,
-      { ...baseProvider, id: 'keyless-backup', kind: 'custom', secretRef: undefined },
-    ]);
-    const gateway = gatewayConfig();
-    const model = gateway.logicalModels[0]!;
-    const keyCheck = vi.fn(() => false);
-    const result = resolveAgentSetup(agentConfig(), {
-      gatewayConfig: {
-        ...gateway,
-        logicalModels: [
-          {
-            ...model,
-            routing: { autoFailover },
-            routes: [
-              model.routes[0]!,
-              { ...model.routes[0]!, id: 'backup', providerProfileId: 'keyless-backup' },
-            ],
-          },
-        ],
-      },
-      providerRegistry: providers,
-      providerCredentialConfigured: keyCheck,
-    });
-
-    expect(keyCheck).toHaveBeenCalledTimes(1);
-    if (autoFailover) {
-      expect(result.diagnostics).toEqual([]);
-      expect(result.setup?.logicalModels.allowed[0]?.routes).toEqual([
-        expect.objectContaining({
-          available: false,
-          unavailableReason: 'provider_api_key_missing',
-        }),
-        expect.objectContaining({ available: true, unavailableReason: null }),
+  it.each(['manual', 'order'] as const)(
+    'applies strategy=%s after live credential checks',
+    (strategy) => {
+      const baseProvider = providerRegistry().list()[0]!;
+      const providers = new ProviderRegistry([
+        baseProvider,
+        { ...baseProvider, id: 'keyless-backup', kind: 'custom', secretRef: undefined },
       ]);
-    } else expect(result.setup).toBeNull();
-  });
+      const gateway = gatewayConfig();
+      const model = gateway.logicalModels[0]!;
+      const keyCheck = vi.fn(() => false);
+      const result = resolveAgentSetup(agentConfig(), {
+        gatewayConfig: {
+          ...gateway,
+          logicalModels: [
+            {
+              ...model,
+              routing: { strategy },
+              routes: [
+                model.routes[0]!,
+                {
+                  id: 'backup',
+                  providerProfileId: 'keyless-backup',
+                  providerModel: 'openai/gpt-5.1',
+                },
+              ],
+            },
+          ],
+        },
+        providerRegistry: providers,
+        providerCredentialConfigured: keyCheck,
+      });
 
-  it.each([false, true, undefined])(
-    'uses a backup for setup only when failover is enabled: %s',
-    (autoFailover) => {
+      expect(keyCheck).toHaveBeenCalledTimes(1);
+      if (strategy === 'order') {
+        expect(result.diagnostics).toEqual([]);
+        expect(result.setup?.logicalModels.allowed[0]?.routes).toEqual([
+          expect.objectContaining({
+            available: false,
+            unavailableReason: 'provider_api_key_missing',
+          }),
+          expect.objectContaining({ available: true, unavailableReason: null }),
+        ]);
+      } else expect(result.setup).toBeNull();
+    }
+  );
+
+  it.each(['manual', 'order', undefined] as const)(
+    'uses a backup for setup only when strategy is not manual: %s',
+    (strategy) => {
       const gateway = gatewayConfig();
       const model = gateway.logicalModels[0]!;
       const configured: GatewayConfig = {
@@ -227,10 +234,18 @@ describe('resolveAgentSetup', () => {
         logicalModels: [
           {
             ...model,
-            ...(autoFailover !== undefined ? { routing: { autoFailover } } : {}),
+            ...(strategy !== undefined ? { routing: { strategy } } : {}),
             routes: [
-              { ...model.routes[0]!, id: 'primary', providerProfileId: 'missing-provider' },
-              { ...model.routes[0]!, id: 'backup' },
+              {
+                id: 'primary',
+                providerProfileId: 'missing-provider',
+                providerModel: 'openai/gpt-5.1',
+              },
+              {
+                id: 'backup',
+                providerProfileId: 'agent-openrouter',
+                providerModel: 'openai/gpt-5.1',
+              },
             ],
           },
         ],
@@ -240,7 +255,7 @@ describe('resolveAgentSetup', () => {
         providerRegistry: providerRegistry(),
       });
 
-      if (autoFailover === false) {
+      if (strategy === 'manual') {
         expect(result.setup).toBeNull();
         expect(result.diagnostics).toContainEqual(
           expect.objectContaining({ code: 'agent_setup.logical_model_not_allowed' })
@@ -266,10 +281,18 @@ describe('resolveAgentSetup', () => {
         {
           ...model,
           id: 'primary-only',
-          routing: { autoFailover: false },
+          routing: { strategy: 'manual' },
           routes: [
-            { ...model.routes[0]!, id: 'primary', providerProfileId: 'restored-provider' },
-            { ...model.routes[0]!, id: 'backup' },
+            {
+              id: 'primary',
+              providerProfileId: 'restored-provider',
+              providerModel: 'openai/gpt-5.1',
+            },
+            {
+              id: 'backup',
+              providerProfileId: 'agent-openrouter',
+              providerModel: 'openai/gpt-5.1',
+            },
           ],
         },
       ],
@@ -399,48 +422,54 @@ describe('resolveAgentSetup', () => {
     );
   });
 
-  it('keeps missing supply for a fallback model as logical_model_not_found', () => {
+  it('hides an unsupplied declared fallback model in an explicit allowlist without logical_model_not_found', () => {
     const gateway = gatewayConfig();
     const model = gateway.logicalModels[0]!;
-    const result = resolveAgentSetup(
-      agentConfig({
-        models: {
-          preferredLogicalModelId: 'reasoning',
-          allowedLogicalModelIds: ['reasoning', 'fallback'],
-        },
-      }),
-      {
-        gatewayConfig: {
-          ...gateway,
-          logicalModels: [
-            model,
-            {
-              ...model,
-              id: 'fallback',
-              displayName: 'Fallback',
-              routes: [
-                {
-                  ...model.routes[0]!,
-                  id: 'fallback-route',
-                  providerProfileId: 'missing-provider',
-                },
-              ],
-            },
-          ],
-        },
-        providerRegistry: providerRegistry(),
-      }
-    );
-
-    expect(result.setup).toBeNull();
-    expect(result.diagnostics).toEqual([
-      {
-        agentId: 'agent_codex_host',
-        code: 'agent_setup.logical_model_not_found',
-        message: 'Agent agent_codex_host references missing logical model: fallback.',
-        severity: 'error',
+    const dependencies = {
+      gatewayConfig: {
+        ...gateway,
+        logicalModels: [
+          model,
+          {
+            ...model,
+            id: 'fallback',
+            displayName: 'Fallback',
+            routes: [
+              {
+                id: 'fallback-route',
+                providerProfileId: 'missing-provider',
+                providerModel: 'openai/gpt-5.1',
+              },
+            ],
+          },
+        ],
       },
-    ]);
+      providerRegistry: providerRegistry(),
+    };
+    const manifest = agentConfig({
+      models: {
+        preferredLogicalModelId: 'reasoning',
+        allowedLogicalModelIds: ['reasoning', 'fallback'],
+      },
+    });
+    const result = resolveAgentSetup(manifest, dependencies);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.setup?.logicalModels.allowed.map((entry) => entry.id)).toEqual(['reasoning']);
+
+    const requestedFallback = resolveAgentSetup(manifest, {
+      ...dependencies,
+      requestedLogicalModelId: 'fallback',
+    });
+    expect(requestedFallback.setup).toBeNull();
+    expect(requestedFallback.diagnostics).not.toContainEqual(
+      expect.objectContaining({ code: 'agent_setup.logical_model_not_found' })
+    );
+    expect(requestedFallback.diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: 'agent_setup.logical_model_not_allowed',
+        message: expect.stringContaining('fallback'),
+      })
+    );
   });
 
   it('reports a disabled Gateway instead of a missing or disallowed model', () => {

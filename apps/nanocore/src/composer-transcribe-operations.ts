@@ -18,10 +18,10 @@ import {
   executeGatewayPlan,
   GatewayAttemptFailure,
   type GatewaySelection,
-  planLogicalModel,
+  planTranscriptionChain,
 } from './llm/gateway-execution.js';
 import {
-  type ResolvedLogicalModelRoute,
+  type ResolvedLogicalModelConcreteRoute,
   type ResolvedTranscriptionRoute,
   resolveTranscriptionRoute,
 } from './llm/logical-models.js';
@@ -100,13 +100,13 @@ export function createComposerOperationImplementations(
             entry,
           });
         const text = await executeGatewayPlan({
-          autoFailover: initial.autoFailover,
+          allowFailover: initial.autoFailover,
           signal: callerSignal,
           selections: async () => {
             await context.recheckAdmission?.();
             assertTranscriptionAvailable(dependencies);
             const chain = requireTranscriptionChain(resolveChain());
-            const selections = planLogicalModel(chain, [], () => true);
+            const selections = planTranscriptionChain(chain);
             for (const selection of selections) {
               if (selection.selected) continue;
               await writeEntry({
@@ -286,7 +286,10 @@ function assertTranscriptionAvailable(
     throw new OperationError('gateway_disabled', 'Transcription route is unavailable.', 403);
 }
 
-function sameMember(left: ResolvedLogicalModelRoute, right: ResolvedLogicalModelRoute): boolean {
+function sameMember(
+  left: ResolvedLogicalModelConcreteRoute,
+  right: ResolvedLogicalModelConcreteRoute
+): boolean {
   return (
     left.id === right.id &&
     left.providerProfileId === right.providerProfileId &&

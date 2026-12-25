@@ -21,7 +21,7 @@ import {
   type ProviderSubscriptionAccountManager,
   type ProviderSubscriptionAccountPair,
 } from './provider-subscription-accounts.js';
-import { readXaiAutoTopup, readXaiQuota } from './xai-quota.js';
+import { readXaiAutoTopup } from './xai-quota.js';
 
 const PROVIDERS = ProviderSubscriptionsResponseSchema.parse({
   providers: [
@@ -182,17 +182,10 @@ export function createProviderSubscriptionOperationImplementations(
             subscriptionProviderId: pair.subscriptionProviderId,
           };
         }
-        const handle = await manager().getPairHandle(pair);
-        const version = await handle.getCredentialVersion();
-        const verifyVersion = async () =>
-          version !== undefined && (await handle.getCredentialVersion()) === version;
-        const quota = await readXaiQuota(handle.models, now, verifyVersion);
-        if (version !== undefined && quota && quota.availability !== 'authentication_required') {
-          await handle.observeQuota(version, quota.availability, true, context.signal);
-        }
+        const { quota, observedAt } = await manager().getXaiQuota(pair, context.signal, true);
         return {
           accountSlotId: pair.accountSlotId,
-          observedAt: now(),
+          observedAt,
           subscriptionProviderId: pair.subscriptionProviderId,
           ...(quota ?? { availability: 'temporarily_unavailable' as const }),
         };

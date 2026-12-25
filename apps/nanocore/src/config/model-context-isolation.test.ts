@@ -35,6 +35,7 @@ function fixture() {
       schemaVersion: 1,
       enabled: true,
       defaultLogicalModelId: 'healthy',
+      requiredFeatures: ['gateway.routing.v1'],
       logicalModels: ['healthy', 'metadata-lost'].map((id) => ({
         id,
         displayName: id,
@@ -80,7 +81,7 @@ describe('unknown model context isolation (T5)', () => {
     await expect(
       executeGatewayPlan({
         selections: planLogicalModel(healthy, [], () => true),
-        autoFailover: healthy.autoFailover,
+        logicalModelId: healthy.id,
         signal: new AbortController().signal,
         attempt: contact,
       })
@@ -89,7 +90,7 @@ describe('unknown model context isolation (T5)', () => {
     await expect(
       executeGatewayPlan({
         selections: planLogicalModel(unavailable, [], () => true),
-        autoFailover: unavailable.autoFailover,
+        logicalModelId: unavailable.id,
         signal: new AbortController().signal,
         attempt: contact,
       })

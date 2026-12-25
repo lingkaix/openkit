@@ -74,9 +74,12 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
     reasoning.getByText('Agent OpenRouter test local · openai/gpt-5.2', { exact: true })
   ).toBeVisible();
   await expect(reasoning.getByText('available', { exact: true }).first()).toBeVisible();
-  await expect(reasoning.getByText('Failover on', { exact: true })).toBeVisible();
+  await expect(reasoning.getByText('Strategy: order', { exact: true })).toBeVisible();
   await expect(
-    reasoning.getByText('If the primary fails, the next available member is used.', { exact: true })
+    reasoning.getByText(
+      'Members are tried in order. If one fails, the next available member is used.',
+      { exact: true }
+    )
   ).toBeVisible();
   await expect(reasoning.getByText('Primary: simulator', { exact: true })).toBeHidden();
   await expect(reasoning.getByRole('button', { name: 'Edit route', exact: true })).toBeVisible();
@@ -109,13 +112,13 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   await expect(
     page.getByRole('heading', { name: 'Models and providers', exact: true })
   ).toBeVisible();
-  await expect(reasoning.getByText('Failover on', { exact: true })).toBeVisible();
+  await expect(reasoning.getByText('Strategy: order', { exact: true })).toBeVisible();
   await page.setViewportSize({ width: 1280, height: 800 });
 
   await reasoning.getByRole('button', { name: 'Edit route', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Edit route' });
-  const failover = dialog.getByRole('switch', { name: 'Automatic failover', exact: true });
-  await expect(failover).toBeChecked();
+  const strategyPicker = dialog.getByRole('button', { name: /Routing strategy/ });
+  await expect(strategyPicker).toContainText('Order');
   await dialog.getByText('Route source', { exact: true }).click();
   const draft = dialog.getByRole('textbox', { name: 'Ordered routes JSON', exact: true });
   await draft.fill('{');
@@ -141,9 +144,9 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   expect(counts.reload).toBe(0);
 
   await draft.fill(SEEDED_ROUTE);
-  // The switch track covers the input. A person clicks the labeled control.
-  await dialog.locator('label').filter({ hasText: 'Automatic failover' }).click();
-  await expect(failover).not.toBeChecked();
+  await strategyPicker.click();
+  await page.getByRole('listbox').getByRole('option', { name: 'Manual', exact: true }).click();
+  await expect(strategyPicker).toContainText('Manual');
   const validated = page.waitForResponse(operation('runtime.validate'));
   const updated = page.waitForResponse(operation('runtime.file-update'));
   await dialog.getByRole('button', { name: 'Save routes', exact: true }).click();
@@ -152,7 +155,7 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   expect(validateResponse.status()).toBe(200);
   expect(updateResponse.status()).toBe(403);
   expect(fileIds(validateResponse)).toEqual(['gateway.jsonc']);
-  expect(wroteFailoverOff(updateResponse)).toBe(true);
+  expect(wroteStrategyManual(updateResponse)).toBe(true);
   await expect(dialog.getByRole('status').filter({ hasText: 'Persisted revision:' })).toHaveCount(
     0
   );
@@ -171,18 +174,21 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
       { exact: true }
     )
   ).toBeVisible();
-  await expect(reasoning.getByText('Failover on', { exact: true })).toBeVisible();
+  await expect(reasoning.getByText('Strategy: order', { exact: true })).toBeVisible();
   expect(counts.reload).toBe(0);
 
   const reloaded = page.waitForResponse(operation('runtime.reload'));
   await dialog.getByRole('button', { name: 'Reload configuration', exact: true }).click();
   expect((await reloaded).status()).toBe(200);
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
-  await expect(reasoning.getByText('Failover off', { exact: true })).toBeVisible();
+  await expect(reasoning.getByText('Strategy: manual', { exact: true })).toBeVisible();
   await expect(
-    reasoning.getByText('Only the primary is used. Backups stay dormant.', { exact: true })
+    reasoning.getByText(
+      'Only the selected member is used. Other members at this layer stay dormant.',
+      { exact: true }
+    )
   ).toBeVisible();
-  await expect(reasoning.getByText('Failover on', { exact: true })).toHaveCount(0);
+  await expect(reasoning.getByText('Strategy: order', { exact: true })).toHaveCount(0);
 
   await page.getByText('Add a Provider profile manually', { exact: true }).click();
   await page.getByRole('textbox', { name: 'Provider id', exact: true }).fill(LOCAL_PROFILE_ID);
@@ -233,7 +239,7 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   expect(inventory.files.some((file) => file.id === remove.id && file.exists)).toBe(false);
   expect(inventory.files.some((file) => file.id === create.id && file.exists)).toBe(true);
   await checkActiveProviders();
-  await expect(reasoning.getByText('Failover off', { exact: true })).toBeVisible();
+  await expect(reasoning.getByText('Strategy: manual', { exact: true })).toBeVisible();
   await expect(
     seeded.getByText('Used by: Reasoning (primary), Smart (primary)', { exact: true })
   ).toBeVisible();
@@ -260,7 +266,7 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
     .click();
   await expect(page).toHaveURL(/\/settings\/gateway$/);
   await expect(
-    page.getByRole('region', { name: 'Reasoning' }).getByText('Failover off', { exact: true })
+    page.getByRole('region', { name: 'Reasoning' }).getByText('Strategy: manual', { exact: true })
   ).toBeVisible();
   await expect(page.getByText('Access denied', { exact: true })).toHaveCount(0);
   expect(counts.vault).toBe(0);
@@ -309,7 +315,7 @@ function fileIds(response: Response): string[] {
   return (body.files ?? []).map((file) => file.id ?? '');
 }
 
-function wroteFailoverOff(response: Response): boolean {
+function wroteStrategyManual(response: Response): boolean {
   const body = response.request().postDataJSON() as {
     id?: string;
     kind?: string;
@@ -319,7 +325,8 @@ function wroteFailoverOff(response: Response): boolean {
     body.id === 'gateway.jsonc' &&
     body.kind === 'gateway' &&
     typeof body.content === 'string' &&
-    /"autoFailover"\s*:\s*false/.test(body.content) &&
+    /"strategy"\s*:\s*"manual"/.test(body.content) &&
+    !body.content.includes('autoFailover') &&
     !body.content.includes('secretRef') &&
     !body.content.includes('vault://')
   );

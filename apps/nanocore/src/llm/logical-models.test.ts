@@ -43,6 +43,7 @@ function gateway(input: {
     schemaVersion: 1,
     enabled: true,
     defaultLogicalModelId: id,
+    requiredFeatures: ['gateway.routing.v1'],
     logicalModels: [
       {
         id,
@@ -197,7 +198,7 @@ describe('resolveLogicalModelCatalog', () => {
       ])
     );
     expect(model).toMatchObject({
-      autoFailover: true,
+      routing: { strategy: 'order' },
       modelFamilyId: null,
       modelParameters: {
         contextWindow: 64_000,
@@ -346,7 +347,7 @@ describe('resolveLogicalModelCatalog', () => {
 
     expect(catalog).toEqual([
       {
-        autoFailover: true,
+        routing: { strategy: 'order' },
         contract: { context: 1000000, output: null, inputModalities: null, reasoning: null },
         id: 'local-free',
         displayName: 'local-free',
@@ -390,7 +391,7 @@ describe('resolveLogicalModelCatalog', () => {
 
     expect(catalog).toEqual([
       {
-        autoFailover: true,
+        routing: { strategy: 'order' },
         contract: {
           context: 1000000,
           output: 8000,
@@ -643,7 +644,7 @@ describe('resolveLogicalModelCatalog', () => {
     ]);
 
     expect(resolveLogicalModel(config, providers)).toEqual({
-      autoFailover: true,
+      routing: { strategy: 'order' },
       contract: { context: 1000000, output: null, inputModalities: null, reasoning: null },
       id: 'local-free',
       displayName: 'local-free',

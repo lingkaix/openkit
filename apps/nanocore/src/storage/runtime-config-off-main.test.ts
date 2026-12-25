@@ -311,6 +311,7 @@ describe('Serving configuration file operations execute off Main via the shared 
       `${JSON.stringify(
         {
           schemaVersion: 1,
+          requiredFeatures: ['gateway.routing.v1'],
           logicalModels: [
             {
               id: 'default',

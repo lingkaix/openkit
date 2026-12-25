@@ -56,7 +56,7 @@ import {
   sameSubscriptionAccountPair,
 } from './provider-subscription-account-record.js';
 import { SubscriptionAccountStore } from './provider-subscription-account-store.js';
-import { proveXaiBearerCurrent } from './xai-quota.js';
+import { proveXaiBearerCurrent, readXaiQuota, type XaiQuotaObservation } from './xai-quota.js';
 
 /** Private request-local identity on stock-returned credential objects; never serialized. */
 const credentialVersion = Symbol('subscription-credential-version');
@@ -490,6 +490,24 @@ export interface ProviderSubscriptionAuditContext {
   readonly requestId?: string | null | undefined;
 }
 
+/** One cached window normalized for smart routing without remote quota fetches. */
+export interface CachedSubscriptionQuotaWindow {
+  readonly usedPercent: number;
+  readonly limitWindowSeconds?: number | undefined;
+  readonly resetsAtMs?: number | undefined;
+}
+
+/** Read-only cached subscription quota snapshot for the Gateway smart planner. */
+export interface CachedSubscriptionQuotaSnapshot {
+  readonly windows: readonly CachedSubscriptionQuotaWindow[];
+}
+
+interface XaiAccountQuota {
+  readonly version: string;
+  readonly observedAt: string;
+  readonly quota: XaiQuotaObservation | null;
+}
+
 /** Direct provider-subscription account, Vault credential, and pi-ai runtime owner. */
 export class ProviderSubscriptionAccountManager {
   /** Keeps the admitted caller through stock credential callbacks, including asynchronous login. */
@@ -518,6 +536,9 @@ export class ProviderSubscriptionAccountManager {
 
   /** A read projection only: replacing material invalidates the cached observation. */
   private readonly codexQuotas = new Map<string, CodexAccountQuota>();
+
+  /** Process-local 60s xAI quota cache isolated by account pair and credential version. */
+  private readonly xaiQuotas = new Map<string, XaiAccountQuota>();
 
   private codexExpiryCheck: Promise<void> | undefined;
 
@@ -689,7 +710,7 @@ export class ProviderSubscriptionAccountManager {
       const cached = this.codexQuotas.get(pairKey(exactPair));
       if (!cached || cached.version !== version) return undefined;
       const age = Date.parse(this.canonicalNow()) - Date.parse(cached.observedAt);
-      return age >= 0 && age <= 60_000 ? cached : undefined;
+      return age >= 0 && age < 60_000 ? cached : undefined;
     };
     const cached = cachedObservation();
     if (cached) return cached;
@@ -711,6 +732,119 @@ export class ProviderSubscriptionAccountManager {
     }
     // A failed overlapping read cannot erase another call's fresh full-window proof.
     return quota === null ? (cachedObservation() ?? { observedAt, quota }) : { observedAt, quota };
+  }
+
+  /** Reads current-material xAI quota; only successful observations may be reused for one minute. */
+  public async getXaiQuota(
+    pair: ProviderSubscriptionAccountPair,
+    signal?: AbortSignal,
+    fresh = false
+  ): Promise<Pick<XaiAccountQuota, 'observedAt' | 'quota'>> {
+    const exactPair = this.requirePair(pair);
+    if (exactPair.subscriptionProviderId !== 'xai') throw codexRequestError();
+    signal?.throwIfAborted();
+    const handle = await this.getPairHandle(exactPair);
+    const version = await handle.getCredentialVersion();
+    const observedAt = this.canonicalNow();
+    const cachedObservation = (): XaiAccountQuota | undefined => {
+      if (fresh || version === undefined) return undefined;
+      const cached = this.xaiQuotas.get(pairKey(exactPair));
+      if (!cached || cached.version !== version) return undefined;
+      const age = Date.parse(this.canonicalNow()) - Date.parse(cached.observedAt);
+      return age >= 0 && age < 60_000 ? cached : undefined;
+    };
+    const cached = cachedObservation();
+    if (cached) return cached;
+    const verifyVersion = async () =>
+      version !== undefined && (await handle.getCredentialVersion()) === version;
+    const quota = await readXaiQuota(handle.models, () => this.canonicalNow(), verifyVersion);
+    if (version === undefined || (await handle.getCredentialVersion()) !== version)
+      return { observedAt, quota: null };
+    if (quota && quota.availability !== 'authentication_required') {
+      await handle.observeQuota(version, quota.availability, true, signal);
+    }
+    if (quota?.availability === 'available') {
+      const observation: XaiAccountQuota = { version, observedAt, quota };
+      this.xaiQuotas.set(pairKey(exactPair), observation);
+    }
+    return quota === null ? (cachedObservation() ?? { observedAt, quota }) : { observedAt, quota };
+  }
+
+  /**
+   * Reads only the in-memory 60-second quota cache for smart routing, isolated by account pair
+   * and current Vault credential version. Never performs remote billing HTTP requests.
+   */
+  public async getCachedQuotaForSmart(
+    pair: ProviderSubscriptionAccountPair,
+    nowMs = Date.parse(this.canonicalNow())
+  ): Promise<CachedSubscriptionQuotaSnapshot | null> {
+    let exactPair: ProviderSubscriptionAccountPair;
+    try {
+      exactPair = this.requirePair(pair);
+    } catch {
+      return null;
+    }
+    const key = pairKey(exactPair);
+    const cachedCodex =
+      exactPair.subscriptionProviderId === 'openai-codex' ? this.codexQuotas.get(key) : undefined;
+    const cachedXai =
+      exactPair.subscriptionProviderId === 'xai' ? this.xaiQuotas.get(key) : undefined;
+    const cached = cachedCodex ?? cachedXai;
+    if (!cached) return null;
+
+    const age = nowMs - Date.parse(cached.observedAt);
+    if (!Number.isFinite(age) || age < 0 || age >= 60_000) return null;
+
+    let currentVersion: string | undefined;
+    try {
+      const handle = await this.getPairHandle(exactPair);
+      currentVersion = await handle.getCredentialVersion();
+    } catch {
+      return null;
+    }
+    if (currentVersion === undefined || cached.version !== currentVersion) return null;
+
+    if (cachedCodex) {
+      if (cachedCodex.quota?.availability !== 'available') return null;
+      const windows: CachedSubscriptionQuotaWindow[] = [];
+      for (const window of cachedCodex.quota.windows) {
+        const resetsAtMs = Date.parse(window.resetsAt);
+        if (Number.isFinite(resetsAtMs) && resetsAtMs <= nowMs) return null;
+        windows.push({
+          usedPercent: window.usedPercent,
+          ...(window.limitWindowSeconds === undefined
+            ? {}
+            : { limitWindowSeconds: window.limitWindowSeconds }),
+          ...(Number.isFinite(resetsAtMs) ? { resetsAtMs } : {}),
+        });
+      }
+      return windows.length > 0 ? { windows } : null;
+    }
+
+    if (cachedXai?.quota?.availability === 'available') {
+      const windows: CachedSubscriptionQuotaWindow[] = [];
+      for (const window of cachedXai.quota.windows) {
+        if (window.usedPercent === undefined) continue;
+        const resetsAtMs = window.resetsAt === undefined ? undefined : Date.parse(window.resetsAt);
+        if (resetsAtMs !== undefined && Number.isFinite(resetsAtMs) && resetsAtMs <= nowMs) {
+          return null;
+        }
+        const limitWindowSeconds =
+          window.periodType === 'monthly'
+            ? 30 * 86_400
+            : window.periodType === 'weekly'
+              ? 7 * 86_400
+              : undefined;
+        windows.push({
+          usedPercent: window.usedPercent,
+          ...(limitWindowSeconds === undefined ? {} : { limitWindowSeconds }),
+          ...(resetsAtMs !== undefined && Number.isFinite(resetsAtMs) ? { resetsAtMs } : {}),
+        });
+      }
+      return windows.length > 0 ? { windows } : null;
+    }
+
+    return null;
   }
 
   /** A failed or stale quota read never establishes a credits-off refusal. */
@@ -1109,6 +1243,7 @@ export class ProviderSubscriptionAccountManager {
       state.loginError = null;
       return credential;
     });
+    this.xaiQuotas.delete(pairKey(pair));
   }
 
   /**
@@ -1373,6 +1508,8 @@ export class ProviderSubscriptionAccountManager {
         await this.removeCredential(exactPair, inspection, true);
         admitted.state.login = null;
         admitted.state.loginError = null;
+        this.codexQuotas.delete(pairKey(exactPair));
+        this.xaiQuotas.delete(pairKey(exactPair));
         return this.reconcileAccountInsideFence(exactPair);
       });
       if (recovered) return recovered;
@@ -1383,6 +1520,8 @@ export class ProviderSubscriptionAccountManager {
           admitted.state.login = null;
         }
         admitted.state.loginError = null;
+        this.codexQuotas.delete(pairKey(exactPair));
+        this.xaiQuotas.delete(pairKey(exactPair));
         return this.reconcileAccountInsideFence(exactPair);
       });
     } catch (error) {
@@ -2439,6 +2578,8 @@ export class ProviderSubscriptionAccountManager {
       state.active = false;
       this.handles.delete(key);
     }
+    this.codexQuotas.delete(key);
+    this.xaiQuotas.delete(key);
   }
 
   /**

@@ -2,8 +2,14 @@ import { GatewayAttemptFailure } from '../operation-error.js';
 
 export { GatewayAttemptFailure } from '../operation-error.js';
 
-import type { ResolvedLogicalModel, ResolvedLogicalModelRoute } from './logical-models.js';
+import {
+  isResolvedLogicalModelConcreteRoute,
+  type ResolvedLogicalModel,
+  type ResolvedLogicalModelConcreteRoute,
+  type ResolvedTranscriptionRoute,
+} from './logical-models.js';
 import type { PiAiFailure, PiAiFailureKind } from './pi-ai-failure.js';
+import type { CachedSubscriptionQuotaSnapshot } from './provider-subscription-accounts.js';
 
 /** Engineer-fixed same-member waits; one initial attempt plus these three retries. */
 export const GATEWAY_RETRY_DELAYS_MS = [1000, 2000, 4000] as const;
@@ -19,6 +25,12 @@ export const GATEWAY_PRECOMMIT_BUFFER_BYTES = 32 * 1024;
  */
 export const GATEWAY_PRECOMMIT_DEADLINE_MS = 120_000;
 
+/** Bounded in-memory LRU capacity for prompt-cache stickiness across trusted Threads. */
+export const GATEWAY_STICKY_LRU_CAPACITY = 1024;
+/** Minimum cross-Turn token threshold to retain prompt-cache stickiness. */
+export const GATEWAY_STICKY_MIN_TOKENS = 1024;
+const GATEWAY_COOLDOWN_MAP_CAPACITY = 2048;
+
 /** Injectable request clock; production uses the same absolute wall clock for Retry-After dates. */
 export interface GatewayClock {
   now(): number;
@@ -32,78 +44,774 @@ export const gatewayClock: GatewayClock = {
   clearTimer: (timer) => clearTimeout(timer),
 };
 
+/** Trusted Thread-scoped key isolating process-local cache-window stickiness. */
+export interface GatewayStickyKey {
+  readonly ownerScope: string;
+  readonly threadId: string;
+  readonly rootLogicalModelId: string;
+}
+
+interface StickyRouteEntry {
+  readonly providerProfileId: string;
+  readonly providerModel: string;
+  readonly bindingFingerprint: string;
+  readonly turnId: string | null;
+  readonly succeededAtMs: number;
+  readonly cacheSignalTokens: number;
+  readonly cacheWindowMs: number;
+}
+
+/** Process-local in-memory rotate cursor per logical model id; cleared on restart. */
+const rotateCursors = new Map<string, number>();
+/** Process-local concrete route cooldown expiry epoch ms; cleared on restart. */
+const routeCooldowns = new Map<string, number>();
+/** Process-local bounded LRU for cache-window stickiness; never persisted. */
+const stickyLru = new Map<string, StickyRouteEntry>();
+
+function concreteRouteKey(providerProfileId: string, providerModel: string): string {
+  return `${providerProfileId}\0${providerModel}`;
+}
+
+function stickyLruKey(key: GatewayStickyKey): string {
+  return JSON.stringify([key.ownerScope, key.threadId, key.rootLogicalModelId]);
+}
+
+/** Encodes a route member path without collisions even when member IDs contain slashes. */
+export function gatewayMemberPathKey(path: readonly string[]): string {
+  return path.map(encodeURIComponent).join('/');
+}
+
+/** Records a concrete route cooldown until an absolute epoch timestamp. */
+export function recordGatewayRouteCooldown(
+  providerProfileId: string,
+  providerModel: string,
+  untilMs: number,
+  nowMs = Date.now()
+): void {
+  if (!Number.isFinite(untilMs) || untilMs <= nowMs) return;
+  const key = concreteRouteKey(providerProfileId, providerModel);
+  const existing = routeCooldowns.get(key);
+  if (existing !== undefined && existing >= untilMs) return;
+  routeCooldowns.delete(key);
+  routeCooldowns.set(key, untilMs);
+  if (routeCooldowns.size > GATEWAY_COOLDOWN_MAP_CAPACITY) {
+    for (const [entryKey, expiry] of routeCooldowns) {
+      if (expiry <= nowMs || routeCooldowns.size > GATEWAY_COOLDOWN_MAP_CAPACITY) {
+        routeCooldowns.delete(entryKey);
+      } else {
+        break;
+      }
+    }
+  }
+}
+
+/** Clears cooldown state for one concrete route after a successful call. */
+export function clearGatewayRouteCooldown(providerProfileId: string, providerModel: string): void {
+  routeCooldowns.delete(concreteRouteKey(providerProfileId, providerModel));
+}
+
+function activeCooldownUntilMs(
+  providerProfileId: string,
+  providerModel: string,
+  nowMs: number
+): number | undefined {
+  const key = concreteRouteKey(providerProfileId, providerModel);
+  const until = routeCooldowns.get(key);
+  if (until === undefined) return undefined;
+  if (until <= nowMs) {
+    routeCooldowns.delete(key);
+    return undefined;
+  }
+  return until;
+}
+
+/** Parses an upstream Retry-After delay (seconds or HTTP-date) into an absolute cooldown expiry. */
+export function parseGatewayCooldownUntilMs(
+  failure: PiAiFailure,
+  nowMs: number
+): number | undefined {
+  if (failure.retryAfter === undefined) return undefined;
+  const numeric = /^\s*\d+(?:\.\d+)?\s*$/.test(failure.retryAfter)
+    ? Number(failure.retryAfter) * 1000
+    : NaN;
+  if (Number.isFinite(numeric) && numeric > 0) return nowMs + numeric;
+  const date = Date.parse(failure.retryAfter);
+  if (Number.isFinite(date) && date > nowMs) return date;
+  return undefined;
+}
+
+/** Immediately evicts one trusted Thread's sticky route entry (B-R2-1). */
+export function evictGatewayStickyRoute(key: GatewayStickyKey): void {
+  stickyLru.delete(stickyLruKey(key));
+}
+
+/** Records or refreshes one trusted Thread's cache-window sticky route inside the bounded LRU. */
+export function recordGatewayStickySuccess(input: {
+  readonly key: GatewayStickyKey;
+  readonly turnId: string | null;
+  readonly providerProfileId: string;
+  readonly providerModel: string;
+  readonly bindingFingerprint: string;
+  readonly succeededAtMs: number;
+  readonly cacheSignalTokens: number;
+  readonly cacheWindowMs: number;
+}): void {
+  const mapKey = stickyLruKey(input.key);
+  stickyLru.delete(mapKey);
+  stickyLru.set(mapKey, {
+    providerProfileId: input.providerProfileId,
+    providerModel: input.providerModel,
+    bindingFingerprint: input.bindingFingerprint,
+    turnId: input.turnId,
+    succeededAtMs: input.succeededAtMs,
+    cacheSignalTokens: input.cacheSignalTokens,
+    cacheWindowMs: input.cacheWindowMs,
+  });
+  while (stickyLru.size > GATEWAY_STICKY_LRU_CAPACITY) {
+    const oldest = stickyLru.keys().next().value;
+    if (oldest === undefined) break;
+    stickyLru.delete(oldest);
+  }
+}
+
 /** Request-local selection fact for the later private lineage consumer. */
 export interface GatewaySelection {
-  readonly route: ResolvedLogicalModelRoute;
+  /** Concrete leaf route; `id` is the direct member id or slash-joined full member path. */
+  readonly route: ResolvedLogicalModelConcreteRoute;
+  /** Exact member id path from root to leaf. */
+  readonly path: readonly string[];
+  /** Logical model IDs traversed from root to this leaf. */
+  readonly logicalModelIds: readonly string[];
+  /** True when any Logical Model along this retained path uses strategy `smart`. */
+  readonly viaSmart: boolean;
   readonly selected: boolean;
   readonly reason: string;
+  /** Cooldown expiry epoch ms when this candidate was cooling down at planning time. */
+  readonly cooldownUntilMs?: number | undefined;
+  /** True when promoted to front by cache-window stickiness. */
+  readonly stickyHit?: boolean | undefined;
+}
+
+/** Planning options for layered logical model resolution. */
+export interface GatewayPlanOptions {
+  /** Advance in-memory rotate cursors only for real dispatches that did not hit stickiness. */
+  readonly advanceRotate?: boolean | undefined;
+  /** Optional nested Logical Model allowlist check (e.g. Agent allowedLogicalModelIds). */
+  readonly isLogicalModelAllowed?: ((logicalModelId: string) => boolean) | undefined;
+  /** Read-only cached quota lookup for smart ordering and sticky exhaustion checks. */
+  readonly readQuota?: (
+    route: ResolvedLogicalModelConcreteRoute
+  ) => CachedSubscriptionQuotaSnapshot | null | Promise<CachedSubscriptionQuotaSnapshot | null>;
+  /** Optional provider binding fingerprint for sticky rebinding invalidation. */
+  readonly readBindingFingerprint?: (
+    route: ResolvedLogicalModelConcreteRoute
+  ) => string | null | Promise<string | null>;
+  /** Trusted Thread sticky context; omitted when there is no trusted Thread. */
+  readonly sticky?:
+    | {
+        readonly key: GatewayStickyKey;
+        readonly turnId: string | null;
+      }
+    | undefined;
+  readonly nowMs?: number | undefined;
+}
+
+interface SmartRank {
+  /** 0 = <90%, 1 = unknown, 2 = 90..98%, 3 = >=98%. */
+  readonly tier: 0 | 1 | 2 | 3;
+  readonly longResetMs: number;
+  readonly shortResetMs: number;
+}
+
+function smartRankOf(quota: CachedSubscriptionQuotaSnapshot | null | undefined): SmartRank {
+  if (!quota || quota.windows.length === 0) {
+    return { tier: 1, longResetMs: Infinity, shortResetMs: Infinity };
+  }
+  const maxUsed = Math.max(...quota.windows.map((w) => w.usedPercent));
+  const tier: SmartRank['tier'] = maxUsed < 90 ? 0 : maxUsed < 98 ? 2 : 3;
+  const sortedWindows = [...quota.windows].sort(
+    (left, right) => (right.limitWindowSeconds ?? -1) - (left.limitWindowSeconds ?? -1)
+  );
+  const longResetMs = sortedWindows[0]?.resetsAtMs ?? Infinity;
+  const shortResetMs = sortedWindows[1]?.resetsAtMs ?? Infinity;
+  return { tier, longResetMs, shortResetMs };
+}
+
+function compareSmartRank(left: SmartRank, right: SmartRank): number {
+  if (left.tier !== right.tier) return left.tier - right.tier;
+  if (left.tier === 1) return 0; // Both unknown: preserve declaration order.
+  const leftHasLong = Number.isFinite(left.longResetMs);
+  const rightHasLong = Number.isFinite(right.longResetMs);
+  if (leftHasLong !== rightHasLong) return leftHasLong ? -1 : 1;
+  if (leftHasLong && rightHasLong) {
+    const leftHour = Math.floor(left.longResetMs / 3_600_000);
+    const rightHour = Math.floor(right.longResetMs / 3_600_000);
+    if (leftHour !== rightHour) return left.longResetMs - right.longResetMs;
+    const leftHasShort = Number.isFinite(left.shortResetMs);
+    const rightHasShort = Number.isFinite(right.shortResetMs);
+    if (leftHasShort !== rightHasShort) return leftHasShort ? -1 : 1;
+    if (leftHasShort && rightHasShort && left.shortResetMs !== right.shortResetMs) {
+      return left.shortResetMs - right.shortResetMs;
+    }
+    if (left.longResetMs !== right.longResetMs) return left.longResetMs - right.longResetMs;
+  }
+  return 0;
+}
+
+interface CandidateNode {
+  readonly selection: GatewaySelection;
+  readonly smartRank: SmartRank;
+}
+
+interface MemberExpansion {
+  readonly ready: CandidateNode[];
+  readonly cooling: CandidateNode[];
+  readonly excluded: GatewaySelection[];
+}
+
+function makePathId(path: readonly string[]): string {
+  return path.length === 1 ? path[0]! : path.join('/');
 }
 
 /**
- * Plans authored members against the pinned request without Provider effects.
- * @param model Current resolved tier and routing switch.
- * @param requiredCapabilities Requirements admitted for this request/run.
- * @param eligible Current capability predicate; unavailable and dormant members are not inspected.
- * @returns Ordered selection facts, including exclusions without invented attempts.
+ * Plans one transcription chain (independent of layered chat routing).
  */
-export function planLogicalModel(
-  model: Pick<ResolvedLogicalModel, 'autoFailover' | 'routes'>,
-  requiredCapabilities: readonly string[],
-  eligible: (route: ResolvedLogicalModelRoute, required: readonly string[]) => boolean
+export function planTranscriptionChain(
+  chain: Extract<ResolvedTranscriptionRoute, { readonly configured: true }>
 ): readonly GatewaySelection[] {
-  return model.routes.map((route, index) => {
-    const selection = logicalModelSelection(model, route, index, true);
-    return selection.selected
-      ? logicalModelSelection(model, route, index, eligible(route, requiredCapabilities))
-      : selection;
-  });
-}
-
-/** Keeps asynchronous credential evidence in authored order without inspecting skipped members. */
-export async function planLogicalModelAsync(
-  model: Pick<ResolvedLogicalModel, 'autoFailover' | 'routes'>,
-  requiredCapabilities: readonly string[],
-  eligible: (
-    route: ResolvedLogicalModelRoute,
-    required: readonly string[],
-    selections: readonly GatewaySelection[]
-  ) => Promise<boolean>
-): Promise<readonly GatewaySelection[]> {
-  const selections: GatewaySelection[] = [];
-  for (const [index, route] of model.routes.entries()) {
-    const selection = logicalModelSelection(model, route, index, true);
-    selections.push(
-      selection.selected
-        ? logicalModelSelection(
-            model,
-            route,
-            index,
-            await eligible(route, requiredCapabilities, selections)
-          )
-        : selection
-    );
-  }
-  return selections;
-}
-
-/** Sole selection-reason owner for synchronous metadata and awaited dispatch preparation. */
-function logicalModelSelection(
-  model: Pick<ResolvedLogicalModel, 'autoFailover' | 'routes'>,
-  route: ResolvedLogicalModelRoute,
-  index: number,
-  eligible: boolean
-): GatewaySelection {
-  const reason =
-    !model.autoFailover && index > 0
-      ? 'failover_disabled'
-      : !route.available
-        ? (route.unavailableReason ?? 'provider_unavailable')
-        : !eligible
-          ? 'pinned_capability_unavailable'
+  return chain.routes.map((route, index) => {
+    const reason =
+      !chain.autoFailover && index > 0
+        ? 'failover_disabled'
+        : !route.available
+          ? (route.unavailableReason ?? 'provider_unavailable')
           : index === 0
             ? 'primary'
             : 'backup';
-  return { route, selected: reason === 'primary' || reason === 'backup', reason };
+    return {
+      route,
+      path: [route.id],
+      logicalModelIds: ['transcription'],
+      viaSmart: false,
+      selected: reason === 'primary' || reason === 'backup',
+      reason,
+    };
+  });
+}
+
+/**
+ * Plans authored layered members synchronously without Provider effects or rotate advancement.
+ * Used for discovery, readiness, setup resolution, validation, and Policy preview.
+ */
+export function planLogicalModel(
+  model: ResolvedLogicalModel,
+  requiredCapabilities: readonly string[],
+  eligible: (route: ResolvedLogicalModelConcreteRoute, required: readonly string[]) => boolean,
+  options: Omit<GatewayPlanOptions, 'advanceRotate' | 'readQuota' | 'readBindingFingerprint'> & {
+    readonly readQuota?: (
+      route: ResolvedLogicalModelConcreteRoute
+    ) => CachedSubscriptionQuotaSnapshot | null;
+  } = {}
+): readonly GatewaySelection[] {
+  const nowMs = options.nowMs ?? Date.now();
+  const visitedRotateIds = new Set<string>();
+
+  const expandLayer = (
+    node: ResolvedLogicalModel,
+    logicalPath: readonly string[],
+    memberPath: readonly string[],
+    viaSmartSoFar: boolean
+  ): MemberExpansion => {
+    if (options.isLogicalModelAllowed && !options.isLogicalModelAllowed(node.id)) {
+      return { ready: [], cooling: [], excluded: [] };
+    }
+    const nextLogicalPath = [...logicalPath, node.id];
+    const viaSmart = viaSmartSoFar || node.routing.strategy === 'smart';
+    const strategy = node.routing.strategy;
+    const excluded: GatewaySelection[] = [];
+
+    if (strategy === 'manual') {
+      const targetMember =
+        node.routing.pick !== undefined
+          ? node.routes.find((route) => route.id === node.routing.pick)
+          : node.routes[0];
+      const ready: CandidateNode[] = [];
+      const cooling: CandidateNode[] = [];
+      for (const member of node.routes) {
+        const nextPath = [...memberPath, member.id];
+        if (member !== targetMember) {
+          if (isResolvedLogicalModelConcreteRoute(member)) {
+            excluded.push({
+              route: { ...member, id: makePathId(nextPath) },
+              path: nextPath,
+              logicalModelIds: nextLogicalPath,
+              viaSmart,
+              selected: false,
+              reason: 'manual_unselected',
+            });
+          }
+          continue;
+        }
+        const expanded = expandMember(member, nextLogicalPath, nextPath, viaSmart);
+        ready.push(...expanded.ready);
+        cooling.push(...expanded.cooling);
+        excluded.push(...expanded.excluded);
+      }
+      return { ready, cooling, excluded };
+    }
+
+    const memberExpansions = node.routes.map((member) =>
+      expandMember(member, nextLogicalPath, [...memberPath, member.id], viaSmart)
+    );
+    return orderMemberExpansions(node.id, strategy, memberExpansions, excluded, visitedRotateIds);
+  };
+
+  const expandMember = (
+    member: ResolvedLogicalModel['routes'][number],
+    logicalPath: readonly string[],
+    nextPath: readonly string[],
+    viaSmart: boolean
+  ): MemberExpansion => {
+    if (isResolvedLogicalModelConcreteRoute(member)) {
+      const pathedRoute: ResolvedLogicalModelConcreteRoute = {
+        ...member,
+        id: makePathId(nextPath),
+      };
+      if (!member.available) {
+        return {
+          ready: [],
+          cooling: [],
+          excluded: [
+            {
+              route: pathedRoute,
+              path: nextPath,
+              logicalModelIds: logicalPath,
+              viaSmart,
+              selected: false,
+              reason: member.unavailableReason ?? 'provider_unavailable',
+            },
+          ],
+        };
+      }
+      if (!eligible(pathedRoute, requiredCapabilities)) {
+        return {
+          ready: [],
+          cooling: [],
+          excluded: [
+            {
+              route: pathedRoute,
+              path: nextPath,
+              logicalModelIds: logicalPath,
+              viaSmart,
+              selected: false,
+              reason: 'pinned_capability_unavailable',
+            },
+          ],
+        };
+      }
+      const cooldownUntilMs = activeCooldownUntilMs(
+        member.providerProfileId,
+        member.providerModel,
+        nowMs
+      );
+      const quota = viaSmart && options.readQuota ? options.readQuota(pathedRoute) : null;
+      const smartRank = smartRankOf(quota);
+      const node: CandidateNode = {
+        selection: {
+          route: pathedRoute,
+          path: nextPath,
+          logicalModelIds: logicalPath,
+          viaSmart,
+          selected: true,
+          reason: cooldownUntilMs !== undefined ? 'cooldown_fallback' : 'selected',
+          ...(cooldownUntilMs === undefined ? {} : { cooldownUntilMs }),
+        },
+        smartRank,
+      };
+      return cooldownUntilMs !== undefined
+        ? { ready: [], cooling: [node], excluded: [] }
+        : { ready: [node], cooling: [], excluded: [] };
+    }
+
+    if (options.isLogicalModelAllowed && !options.isLogicalModelAllowed(member.logicalModelId)) {
+      return { ready: [], cooling: [], excluded: [] };
+    }
+    return expandLayer(member.target, logicalPath, nextPath, viaSmart);
+  };
+
+  const root = expandLayer(model, [], [], false);
+  return finalizeRootPlan(root, undefined, nowMs, false, visitedRotateIds).selections;
+}
+
+/**
+ * Plans authored layered members asynchronously with read-only quota caching, post-expansion
+ * deduplication, global cache-window stickiness, and single-cooling fallback.
+ */
+export async function planLogicalModelAsync(
+  model: ResolvedLogicalModel,
+  requiredCapabilities: readonly string[],
+  eligible: (
+    route: ResolvedLogicalModelConcreteRoute,
+    required: readonly string[],
+    selections: readonly GatewaySelection[],
+    path: readonly string[]
+  ) => Promise<boolean>,
+  options: GatewayPlanOptions = {}
+): Promise<readonly GatewaySelection[]> {
+  const nowMs = options.nowMs ?? Date.now();
+  const visitedRotateIds = new Set<string>();
+  const collectedSelections: GatewaySelection[] = [];
+  const quotaMemo = new Map<string, CachedSubscriptionQuotaSnapshot | null>();
+
+  const readQuotaCached = async (
+    route: ResolvedLogicalModelConcreteRoute
+  ): Promise<CachedSubscriptionQuotaSnapshot | null> => {
+    if (!options.readQuota) return null;
+    const key = concreteRouteKey(route.providerProfileId, route.providerModel);
+    if (quotaMemo.has(key)) return quotaMemo.get(key)!;
+    const snapshot = await options.readQuota(route);
+    quotaMemo.set(key, snapshot);
+    return snapshot;
+  };
+
+  const expandLayer = async (
+    node: ResolvedLogicalModel,
+    logicalPath: readonly string[],
+    memberPath: readonly string[],
+    viaSmartSoFar: boolean
+  ): Promise<MemberExpansion> => {
+    if (options.isLogicalModelAllowed && !options.isLogicalModelAllowed(node.id)) {
+      return { ready: [], cooling: [], excluded: [] };
+    }
+    const nextLogicalPath = [...logicalPath, node.id];
+    const viaSmart = viaSmartSoFar || node.routing.strategy === 'smart';
+    const strategy = node.routing.strategy;
+    const excluded: GatewaySelection[] = [];
+
+    if (strategy === 'manual') {
+      const targetMember =
+        node.routing.pick !== undefined
+          ? node.routes.find((route) => route.id === node.routing.pick)
+          : node.routes[0];
+      const ready: CandidateNode[] = [];
+      const cooling: CandidateNode[] = [];
+      for (const member of node.routes) {
+        const nextPath = [...memberPath, member.id];
+        if (member !== targetMember) {
+          if (isResolvedLogicalModelConcreteRoute(member)) {
+            const skip: GatewaySelection = {
+              route: { ...member, id: makePathId(nextPath) },
+              path: nextPath,
+              logicalModelIds: nextLogicalPath,
+              viaSmart,
+              selected: false,
+              reason: 'manual_unselected',
+            };
+            excluded.push(skip);
+            collectedSelections.push(skip);
+          }
+          continue;
+        }
+        const expanded = await expandMember(member, nextLogicalPath, nextPath, viaSmart);
+        ready.push(...expanded.ready);
+        cooling.push(...expanded.cooling);
+        excluded.push(...expanded.excluded);
+      }
+      return { ready, cooling, excluded };
+    }
+
+    const memberExpansions: MemberExpansion[] = [];
+    for (const member of node.routes) {
+      memberExpansions.push(
+        await expandMember(member, nextLogicalPath, [...memberPath, member.id], viaSmart)
+      );
+    }
+    return orderMemberExpansions(node.id, strategy, memberExpansions, excluded, visitedRotateIds);
+  };
+
+  const expandMember = async (
+    member: ResolvedLogicalModel['routes'][number],
+    logicalPath: readonly string[],
+    nextPath: readonly string[],
+    viaSmart: boolean
+  ): Promise<MemberExpansion> => {
+    if (isResolvedLogicalModelConcreteRoute(member)) {
+      const pathedRoute: ResolvedLogicalModelConcreteRoute = {
+        ...member,
+        id: makePathId(nextPath),
+      };
+      if (!member.available) {
+        const skip: GatewaySelection = {
+          route: pathedRoute,
+          path: nextPath,
+          logicalModelIds: logicalPath,
+          viaSmart,
+          selected: false,
+          reason: member.unavailableReason ?? 'provider_unavailable',
+        };
+        collectedSelections.push(skip);
+        return { ready: [], cooling: [], excluded: [skip] };
+      }
+      const isEligible = await eligible(
+        pathedRoute,
+        requiredCapabilities,
+        collectedSelections,
+        nextPath
+      );
+      if (!isEligible) {
+        const skip: GatewaySelection = {
+          route: pathedRoute,
+          path: nextPath,
+          logicalModelIds: logicalPath,
+          viaSmart,
+          selected: false,
+          reason: 'pinned_capability_unavailable',
+        };
+        collectedSelections.push(skip);
+        return { ready: [], cooling: [], excluded: [skip] };
+      }
+      const cooldownUntilMs = activeCooldownUntilMs(
+        member.providerProfileId,
+        member.providerModel,
+        nowMs
+      );
+      const quota = viaSmart ? await readQuotaCached(pathedRoute) : null;
+      const smartRank = smartRankOf(quota);
+      const selection: GatewaySelection = {
+        route: pathedRoute,
+        path: nextPath,
+        logicalModelIds: logicalPath,
+        viaSmart,
+        selected: true,
+        reason: cooldownUntilMs !== undefined ? 'cooldown_fallback' : 'selected',
+        ...(cooldownUntilMs === undefined ? {} : { cooldownUntilMs }),
+      };
+      collectedSelections.push(selection);
+      const node: CandidateNode = { selection, smartRank };
+      return cooldownUntilMs !== undefined
+        ? { ready: [], cooling: [node], excluded: [] }
+        : { ready: [node], cooling: [], excluded: [] };
+    }
+
+    if (options.isLogicalModelAllowed && !options.isLogicalModelAllowed(member.logicalModelId)) {
+      return { ready: [], cooling: [], excluded: [] };
+    }
+    return await expandLayer(member.target, logicalPath, nextPath, viaSmart);
+  };
+
+  const root = await expandLayer(model, [], [], false);
+
+  // Resolve sticky hit eligibility asynchronously (checking quota exhaustion and binding fingerprint).
+  let stickyMatch: { providerProfileId: string; providerModel: string } | undefined;
+  if (options.sticky) {
+    const mapKey = stickyLruKey(options.sticky.key);
+    const entry = stickyLru.get(mapKey);
+    if (entry) {
+      const sameTurn = options.sticky.turnId !== null && entry.turnId === options.sticky.turnId;
+      const age = nowMs - entry.succeededAtMs;
+      const withinWindow =
+        sameTurn ||
+        (age >= 0 &&
+          age < entry.cacheWindowMs &&
+          entry.cacheSignalTokens >= GATEWAY_STICKY_MIN_TOKENS);
+      if (withinWindow) {
+        const deduped = deduplicateCandidates(root);
+        const readyMatch = deduped.ready.find(
+          (item) =>
+            item.selection.route.providerProfileId === entry.providerProfileId &&
+            item.selection.route.providerModel === entry.providerModel
+        );
+        if (readyMatch) {
+          let bindingValid = true;
+          if (options.readBindingFingerprint) {
+            const currentBinding = await options.readBindingFingerprint(readyMatch.selection.route);
+            if (currentBinding !== null && currentBinding !== entry.bindingFingerprint) {
+              bindingValid = false;
+              stickyLru.delete(mapKey);
+            }
+          }
+          if (bindingValid) {
+            const quota = await readQuotaCached(readyMatch.selection.route);
+            const exhaustionLimit = readyMatch.selection.viaSmart ? 98 : 100;
+            const exhausted =
+              quota !== null &&
+              quota.windows.length > 0 &&
+              Math.max(...quota.windows.map((w) => w.usedPercent)) >= exhaustionLimit;
+            if (!exhausted) {
+              // Refresh LRU recency on hit.
+              stickyLru.delete(mapKey);
+              stickyLru.set(mapKey, entry);
+              stickyMatch = {
+                providerProfileId: entry.providerProfileId,
+                providerModel: entry.providerModel,
+              };
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return finalizeRootPlan(
+    root,
+    stickyMatch,
+    nowMs,
+    options.advanceRotate === true,
+    visitedRotateIds
+  ).selections;
+}
+
+function orderMemberExpansions(
+  logicalModelId: string,
+  strategy: 'order' | 'rotate' | 'smart',
+  memberExpansions: readonly MemberExpansion[],
+  excluded: GatewaySelection[],
+  visitedRotateIds: Set<string>
+): MemberExpansion {
+  const allExcluded = [...excluded, ...memberExpansions.flatMap((m) => m.excluded)];
+
+  if (strategy === 'order') {
+    return {
+      ready: memberExpansions.flatMap((m) => m.ready),
+      cooling: memberExpansions.flatMap((m) => m.cooling),
+      excluded: allExcluded,
+    };
+  }
+
+  if (strategy === 'rotate') {
+    const readyMembers = memberExpansions.filter((m) => m.ready.length > 0);
+    const coolingMembers = memberExpansions.filter(
+      (m) => m.ready.length === 0 && m.cooling.length > 0
+    );
+    let orderedReady = readyMembers;
+    if (readyMembers.length > 0) {
+      visitedRotateIds.add(logicalModelId);
+      const cursor = (rotateCursors.get(logicalModelId) ?? 0) % readyMembers.length;
+      orderedReady = [...readyMembers.slice(cursor), ...readyMembers.slice(0, cursor)];
+    }
+    return {
+      ready: orderedReady.flatMap((m) => m.ready),
+      cooling: [
+        ...orderedReady.flatMap((m) => m.cooling),
+        ...coolingMembers.flatMap((m) => m.cooling),
+      ],
+      excluded: allExcluded,
+    };
+  }
+
+  // strategy === 'smart'
+  const readyMembers = memberExpansions.filter((m) => m.ready.length > 0);
+  const coolingMembers = memberExpansions.filter(
+    (m) => m.ready.length === 0 && m.cooling.length > 0
+  );
+  // Representative leaf of a ready group is its first ready leaf (design.md §2).
+  const sortedReady = [...readyMembers].sort((left, right) =>
+    compareSmartRank(left.ready[0]!.smartRank, right.ready[0]!.smartRank)
+  );
+  // Representative leaf of a cooling-only group is its earliest-recovering leaf.
+  const earliestRecovery = (m: MemberExpansion): number =>
+    Math.min(...m.cooling.map((c) => c.selection.cooldownUntilMs ?? Infinity));
+  const sortedCooling = [...coolingMembers].sort(
+    (left, right) => earliestRecovery(left) - earliestRecovery(right)
+  );
+  return {
+    ready: sortedReady.flatMap((m) => m.ready),
+    cooling: [...sortedReady.flatMap((m) => m.cooling), ...sortedCooling.flatMap((m) => m.cooling)],
+    excluded: allExcluded,
+  };
+}
+
+function deduplicateCandidates(root: MemberExpansion): {
+  ready: CandidateNode[];
+  cooling: CandidateNode[];
+} {
+  const seen = new Set<string>();
+  const ready: CandidateNode[] = [];
+  const cooling: CandidateNode[] = [];
+
+  for (const node of root.ready) {
+    const key = concreteRouteKey(
+      node.selection.route.providerProfileId,
+      node.selection.route.providerModel
+    );
+    if (seen.has(key)) continue;
+    seen.add(key);
+    ready.push(node);
+  }
+  for (const node of root.cooling) {
+    const key = concreteRouteKey(
+      node.selection.route.providerProfileId,
+      node.selection.route.providerModel
+    );
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cooling.push(node);
+  }
+  return { ready, cooling };
+}
+
+function finalizeRootPlan(
+  root: MemberExpansion,
+  stickyMatch: { providerProfileId: string; providerModel: string } | undefined,
+  _nowMs: number,
+  advanceRotate: boolean,
+  visitedRotateIds: ReadonlySet<string>
+): { selections: GatewaySelection[]; stickyHit: boolean } {
+  const deduped = deduplicateCandidates(root);
+  let stickyHit = false;
+  let orderedReady = deduped.ready.map((node) => node.selection);
+
+  if (stickyMatch) {
+    const idx = orderedReady.findIndex(
+      (s) =>
+        s.route.providerProfileId === stickyMatch.providerProfileId &&
+        s.route.providerModel === stickyMatch.providerModel
+    );
+    if (idx >= 0) {
+      stickyHit = true;
+      const promoted: GatewaySelection = {
+        ...orderedReady[idx]!,
+        reason: 'sticky_cache',
+        stickyHit: true,
+      };
+      orderedReady = [promoted, ...orderedReady.slice(0, idx), ...orderedReady.slice(idx + 1)];
+    }
+  }
+
+  if (advanceRotate && !stickyHit) {
+    for (const id of visitedRotateIds) {
+      rotateCursors.set(id, ((rotateCursors.get(id) ?? 0) + 1) >>> 0);
+    }
+  }
+
+  // Label primary vs backup on ready candidates without overwriting sticky_cache.
+  const selectedReady = orderedReady.map((selection, index) =>
+    selection.stickyHit ? selection : { ...selection, reason: index === 0 ? 'primary' : 'backup' }
+  );
+
+  // Global cooling rule: try ready targets first; if none remain (or none existed), try only the
+  // single earliest-recovering eligible cooling target.
+  const selectedCooling: GatewaySelection[] = [];
+  if (deduped.cooling.length > 0) {
+    let earliest = deduped.cooling[0]!;
+    for (const candidate of deduped.cooling.slice(1)) {
+      if (
+        (candidate.selection.cooldownUntilMs ?? Infinity) <
+        (earliest.selection.cooldownUntilMs ?? Infinity)
+      ) {
+        earliest = candidate;
+      }
+    }
+    selectedCooling.push({ ...earliest.selection, reason: 'cooldown_fallback' });
+  }
+
+  const finalSelected =
+    selectedReady.length > 0 ? [...selectedReady, ...selectedCooling] : selectedCooling;
+
+  return {
+    stickyHit,
+    selections: [...root.excluded, ...finalSelected],
+  };
 }
 
 /** Stable tier exhaustion with only the terminating closed kind as its optional cause. */
@@ -113,8 +821,12 @@ export class LogicalModelRoutesExhaustedError extends Error {
   public readonly type = 'provider_error';
   declare readonly cause?: PiAiFailureKind;
   /** Selection without an attempt has no cause. */
-  public constructor(cause?: PiAiFailureKind) {
-    super('Logical model is temporarily unavailable.');
+  public constructor(cause?: PiAiFailureKind, logicalModelId?: string) {
+    super(
+      logicalModelId
+        ? `Logical model ${logicalModelId} is temporarily unavailable.`
+        : 'Logical model is temporarily unavailable.'
+    );
     this.name = 'LogicalModelRoutesExhaustedError';
     if (cause !== undefined) this.cause = cause;
   }
@@ -123,7 +835,7 @@ export class LogicalModelRoutesExhaustedError extends Error {
 /** Sole projection from the accepted failure table to retry and advancement decisions. */
 export function gatewayFailureDecision(
   kind: PiAiFailureKind,
-  autoFailover: boolean
+  allowFailover: boolean
 ): {
   retry: boolean;
   advance: boolean;
@@ -131,7 +843,7 @@ export function gatewayFailureDecision(
   return {
     retry: kind === 'rate_limited' || kind === 'provider_unavailable',
     advance:
-      autoFailover &&
+      allowFailover &&
       ['auth_rejected', 'quota_exhausted', 'rate_limited', 'provider_unavailable'].includes(kind),
   };
 }
@@ -153,6 +865,8 @@ export interface GatewayAttemptContext {
   readonly streamPrepared: boolean;
   /** Releases a validated non-stream result. Deadline/cap commits do not imply output. */
   commit(): void;
+  /** Reports adapter usage payload for process-local cache-window stickiness. */
+  observeUsage(usage: unknown): void;
   /** Reads privately before releasing the public Response/heartbeat. */
   prepareStream(
     stream: ReadableStream<Uint8Array>,
@@ -173,11 +887,18 @@ export async function executeGatewayPlan<T>(input: {
     | ((
         context: Pick<GatewayAttemptContext, 'signal' | 'deadline'>
       ) => Promise<readonly GatewaySelection[]>);
-  autoFailover: boolean;
+  /** Root logical model id named in 503 unavailability errors when exhausted or empty. */
+  logicalModelId?: string | undefined;
+  /** Explicit failover override (used by transcription; chat derives failover from the plan's selected count). */
+  allowFailover?: boolean | undefined;
   /** Once attempted, return the observed failure before any replay or recovery. */
   singleAttempt?: true;
   signal: AbortSignal;
   attempt(selection: GatewaySelection, context: GatewayAttemptContext): Promise<T>;
+  /** Called immediately when an attempt fails, before retry wait or failover advancement. */
+  onAttemptFailure?(selection: GatewaySelection, failure: PiAiFailure, nowMs: number): void;
+  /** Called when an attempt commits and succeeds, carrying any observed usage payload. */
+  onAttemptSuccess?(selection: GatewaySelection, usage: unknown, nowMs: number): void;
   /** Read-only eligibility prevents an unrecoverable member from discarding a recoverable failure. */
   quotaRecoveryEligible?(
     selection: GatewaySelection,
@@ -196,6 +917,7 @@ export async function executeGatewayPlan<T>(input: {
   let expired = false;
   let order = 0;
   let lastFailure: PiAiFailure | undefined;
+  let lastError: unknown;
   let quotaSelection: GatewaySelection | undefined;
   let resetRetry = false;
   const timer = clock.setTimer(() => {
@@ -210,8 +932,11 @@ export async function executeGatewayPlan<T>(input: {
       selections = await selections({ signal: input.signal, deadline });
       input.signal.throwIfAborted();
     }
+    const selectedCount = selections.filter((s) => s.selected).length;
+    const allowFailover = input.allowFailover ?? selectedCount > 1;
+
     for (let index = 0; ; index++) {
-      let selection = !input.autoFailover && lastFailure ? undefined : selections[index];
+      let selection = !allowFailover && lastFailure ? undefined : selections[index];
       // Extend this same plan once; do not introduce an await before its first admitted attempt.
       if (!selection) {
         if (
@@ -235,11 +960,13 @@ export async function executeGatewayPlan<T>(input: {
         selection = quotaSelection;
       }
       if (!selection.selected) continue;
+      let preDispatchExhaustedKind: PiAiFailureKind | undefined;
       for (let retryIndex = 0; ; retryIndex++) {
         input.signal.throwIfAborted();
         if (expired || clock.now() >= deadline) break;
         let outputBegan = false;
         let streamPrepared = false;
+        let observedUsage: unknown;
         const context: GatewayAttemptContext = {
           get outputBegan() {
             return outputBegan;
@@ -248,6 +975,9 @@ export async function executeGatewayPlan<T>(input: {
             return streamPrepared;
           },
           addUsageRecordIds: () => {},
+          observeUsage: (usage) => {
+            if (usage !== undefined) observedUsage = usage;
+          },
           signal: input.signal,
           deadline,
           retryIndex,
@@ -279,13 +1009,16 @@ export async function executeGatewayPlan<T>(input: {
           // disconnect cannot replace an independently settled Provider failure.
           const result = await input.attempt(selection, context);
           context.commit();
+          input.onAttemptSuccess?.(selection, observedUsage, clock.now());
           return result;
         } catch (error) {
           if (input.signal.aborted && error === input.signal.reason) throw error;
           const failure = (error as { failure?: PiAiFailure } | null)?.failure;
           if (!failure) throw error; // Authority, persistence and output validation retain their owning errors.
           lastFailure = failure;
-          const decision = gatewayFailureDecision(failure.kind, input.autoFailover);
+          lastError = error;
+          input.onAttemptFailure?.(selection, failure, clock.now());
+          const decision = gatewayFailureDecision(failure.kind, allowFailover);
           if (
             input.singleAttempt &&
             error instanceof GatewayAttemptFailure &&
@@ -293,8 +1026,10 @@ export async function executeGatewayPlan<T>(input: {
             failure.settled &&
             decision.advance &&
             !input.signal.aborted
-          )
-            throw new LogicalModelRoutesExhaustedError(failure.kind);
+          ) {
+            preDispatchExhaustedKind = failure.kind;
+            break;
+          }
           if (
             input.singleAttempt ||
             input.signal.aborted ||
@@ -331,10 +1066,13 @@ export async function executeGatewayPlan<T>(input: {
           active = false;
         }
       }
+      if (preDispatchExhaustedKind !== undefined) {
+        throw new LogicalModelRoutesExhaustedError(preDispatchExhaustedKind, input.logicalModelId);
+      }
       if (expired || clock.now() >= deadline) break;
     }
-    if (!input.autoFailover && lastFailure) throw new GatewayAttemptFailure(lastFailure);
-    throw new LogicalModelRoutesExhaustedError(lastFailure?.kind);
+    if (!allowFailover && lastFailure) throw new GatewayAttemptFailure(lastFailure, lastError);
+    throw new LogicalModelRoutesExhaustedError(lastFailure?.kind, input.logicalModelId);
   } catch (error) {
     if (input.signal.aborted && error === input.signal.reason)
       throw new GatewayAttemptFailure({ kind: 'cancelled', settled: false }, error);

@@ -1441,7 +1441,7 @@ describe('Responses-native Chat function round trip', () => {
     let execution: GatewayAttemptContext | undefined;
     const states: string[] = [];
     const stream = await executeGatewayPlan({
-      autoFailover: false,
+      allowFailover: false,
       selections: [{ selected: true, reason: 'primary' } as GatewaySelection],
       signal: new AbortController().signal,
       attempt: async (_selection, context) => {

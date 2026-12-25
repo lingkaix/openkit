@@ -32,6 +32,7 @@ import { type CoreMode, resolveMode } from './config/mode.js';
 import {
   createRuntimeConfigManager,
   loadRuntimeConfig,
+  prepareGatewayConfigForStartup,
   type RuntimeConfigManager,
 } from './config/runtime-config.js';
 import { readReleaseIdentity } from './diagnostics/release-identity.js';
@@ -118,6 +119,13 @@ const boot = await runBootPhases({
       critical: true,
       run: async () => {
         releaseIdentity = readReleaseIdentity();
+        const gatewayPreparation = prepareGatewayConfigForStartup(dataRoot, { bootId });
+        if (gatewayPreparation.lock) lock = gatewayPreparation.lock;
+        for (const removedPath of gatewayPreparation.removedPaths) {
+          console.warn(
+            `Migrated config/gateway.jsonc to gateway.routing.v1 and removed conflicting legacy key at ${removedPath}.`
+          );
+        }
         const options = { quarantineMalformedWorkspaceConfig: true, version: 1 };
         // The mode decides whether this process may start, so it is read before a template is written.
         mode = resolveMode(process.env, loadRuntimeConfig(dataRoot, options).openKitConfig);
@@ -161,7 +169,8 @@ const boot = await runBootPhases({
       subsystem: 'storage',
       critical: true,
       run: () => {
-        lock = acquireDataRootLock(dataRoot, { bootId });
+        // Reuse the lock already acquired if startup gateway migration ran early.
+        lock ??= acquireDataRootLock(dataRoot, { bootId });
         return { status: 'ok' };
       },
     },

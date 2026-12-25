@@ -629,7 +629,7 @@ describe('The preparation of a Worker environment', () => {
       gatewayConfig: {
         schemaVersion: 1,
         enabled: true,
-        requiredFeatures: [],
+        requiredFeatures: ['gateway.routing.v1'],
         logicalModels: [
           {
             id: 'smart',

@@ -5,7 +5,7 @@ This directory answers which Agents a Workspace can use, and turns an authored A
 - `catalog-projection.ts` shows the Agents of the current configuration. An Agent without an authored readiness has the health `unknown`; it stays visible.
 - `readiness.ts` says whether a launch may use an Agent. An Agent that its author disabled never starts.
 - `selector.ts` chooses the Agent when a request names none.
-- `setup-resolver.ts` makes the setup. It asks the model Gateway whether each logical model has supply now: with `routing.autoFailover: false` only the first route counts, otherwise a backup is enough. Without supply the setup is not ready.
+- `setup-resolver.ts` makes the setup. It asks the model Gateway whether each logical model has selectable supply now across its authored route layers and per-layer `routing.strategy` (`order`, `manual`, `rotate`, `smart`), enforcing `allowedLogicalModelIds` across nested hops as well as direct names. Declared logical models with empty or currently unavailable routes stay valid references in an explicit allowlist and are hidden until supply returns; without supply for the selected model the setup is not ready.
 - `setup-ledger-records.ts` and `setup-retained-v1.ts` keep a redacted record of the setup that a Turn got.
 - `worker-list.ts` lists the Workers that exist now, for the Threads that the caller may see.
 

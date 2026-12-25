@@ -24,7 +24,7 @@ import { decodeContinuation, encodeContinuation, evidenceFilter } from '../evide
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { registerLlmGatewayRoutes } from '../llm/gateway-routes.js';
 import { GatewayUsageTracker } from '../llm/gateway-usage.js';
-import { resolveLogicalModelCatalog } from '../llm/logical-models.js';
+import { hasSelectableAvailableLeaf, resolveLogicalModelCatalog } from '../llm/logical-models.js';
 import { OpenAICompatibleProviderError } from '../llm/openai-compatible-client.js';
 import { PiAiGatewayClient } from '../llm/pi-ai-client.js';
 import { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js';
@@ -236,16 +236,14 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
       );
       return (
         snapshot.gatewayConfig.enabled &&
-        models.length > 0 &&
-        models.every(
-          (model) =>
-            model.routes.length > 0 &&
-            model.routes.every(
-              (route) =>
-                route.available &&
-                snapshot.providerRegistry.get(route.providerProfileId)?.readiness?.status !==
-                  'degraded'
-            )
+        models.some((model) =>
+          hasSelectableAvailableLeaf(
+            model,
+            undefined,
+            (route) =>
+              snapshot.providerRegistry.get(route.providerProfileId)?.readiness?.status !==
+              'degraded'
+          )
         )
       );
     } catch {

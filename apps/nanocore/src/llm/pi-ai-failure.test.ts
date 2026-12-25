@@ -685,7 +685,7 @@ describe('Round 3 stock-wrapped transport cannot replay', () => {
             displayName: 'Tier',
             capabilities: [],
             modelFamilyId: null,
-            autoFailover,
+            routing: { strategy: autoFailover ? 'order' : 'manual' },
             contextManagement: { type: 'compaction', compactThreshold: 8_000 },
             routes: ['primary', 'backup'].map((id) => ({
               id,

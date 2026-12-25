@@ -32,12 +32,23 @@ const PROVIDER_READINESS_STALE_AFTER_MS = 5 * 60_000;
 type ClientAppDiagnostics = Awaited<ReturnType<CoreClient['operations']['diagnostics.app']>>;
 type FileRead = Awaited<ReturnType<CoreClient['operations']['runtime.file-read']>>;
 
+type GatewayRouteMember = NonNullable<GatewayModel['routes']>[number];
+type GatewayRoutingStrategy = 'order' | 'manual' | 'rotate' | 'smart';
+
+function isConcreteGatewayRoute(
+  route: GatewayRouteMember
+): route is Extract<GatewayRouteMember, { providerProfileId: string }> {
+  return 'providerProfileId' in route && typeof route.providerProfileId === 'string';
+}
+
 /** Computes disclosure from active ordered routes, without changing their eligibility or order. */
 export function affectedLogicalModels(gateway: Gateway | null, providerIds: string[]): string[] {
   return (
     gateway?.models
       .filter((model) =>
-        model.routes?.some((route) => providerIds.includes(route.providerProfileId))
+        model.routes?.some(
+          (route) => isConcreteGatewayRoute(route) && providerIds.includes(route.providerProfileId)
+        )
       )
       .map((model) => model.displayName) ?? []
   );
@@ -55,6 +66,7 @@ const ROUTE_REASON_CLASS: Record<string, string> = {
   subscription_account_absent: 'account slot missing',
   subscription_account_logged_out: 'slot not signed in',
   subscription_account_integrity_unavailable: 'slot/Vault check',
+  logical_model_unavailable: 'nested model unavailable',
   gateway_disabled: 'Gateway disabled',
   provider_base_url_missing: 'missing base URL',
   local_backend_disabled: 'local backend disabled',
@@ -85,7 +97,7 @@ export function usedByLabels(gateway: Gateway | null, providerId: string): strin
   const labels: string[] = [];
   for (const model of gateway?.models ?? []) {
     model.routes?.forEach((route, index) => {
-      if (route.providerProfileId === providerId)
+      if (isConcreteGatewayRoute(route) && route.providerProfileId === providerId)
         labels.push(`${model.displayName} (${memberPlace(index).toLowerCase()})`);
     });
   }
@@ -93,51 +105,74 @@ export function usedByLabels(gateway: Gateway | null, providerId: string): strin
 }
 
 /**
- * Card status from returned member flags and the returned failover switch.
- * A missing route list or failover value is unknown. This does not call the resolver.
+ * Card status from returned member flags and the returned routing strategy.
+ * A missing route list or routing block is unknown. This does not call the resolver.
  */
 export function logicalModelAvailability(model: {
-  autoFailover?: boolean;
-  routes?: Array<{ available?: boolean }>;
+  routing?: { strategy?: GatewayRoutingStrategy; pick?: string };
+  routes?: Array<{ id?: string; available?: boolean }>;
 }): string {
   const routes = model.routes;
-  if (!routes?.length || model.autoFailover === undefined) return 'status unknown';
+  const strategy = model.routing?.strategy;
+  if (!routes || !strategy) return 'status unknown';
+  if (routes.length === 0) return 'unavailable';
   if (routes.some((route) => typeof route.available !== 'boolean')) return 'status unknown';
   const usable =
-    model.autoFailover === false
-      ? routes[0]?.available === true
+    strategy === 'manual'
+      ? (() => {
+          const picked =
+            model.routing?.pick !== undefined
+              ? routes.find((route) => route.id === model.routing?.pick)
+              : routes[0];
+          return picked?.available === true;
+        })()
       : routes.some((route) => route.available === true);
   return usable ? 'available' : 'unavailable';
 }
 
-/** Failover sentences from A1. An omitted switch is not reported as on. */
-export function failoverCopy(autoFailover: boolean | undefined): {
+/** Routing strategy summary copy. An omitted strategy stays unknown. */
+export function routingStrategyCopy(
+  routing: { strategy?: GatewayRoutingStrategy; pick?: string } | undefined
+): {
   state: string;
   sentence: string | null;
 } {
-  if (autoFailover === true)
+  const strategy = routing?.strategy;
+  if (strategy === 'order')
     return {
-      state: 'Failover on',
-      sentence: 'If the primary fails, the next available member is used.',
+      state: 'Strategy: order',
+      sentence: 'Members are tried in order. If one fails, the next available member is used.',
     };
-  if (autoFailover === false)
+  if (strategy === 'manual')
     return {
-      state: 'Failover off',
-      sentence: 'Only the primary is used. Backups stay dormant.',
+      state: routing?.pick ? `Strategy: manual (${routing.pick})` : 'Strategy: manual',
+      sentence: 'Only the selected member is used. Other members at this layer stay dormant.',
     };
-  return { state: 'Failover: status unknown', sentence: null };
+  if (strategy === 'rotate')
+    return {
+      state: 'Strategy: rotate',
+      sentence: 'Cold requests rotate across ready members while warm Threads stay cached.',
+    };
+  if (strategy === 'smart')
+    return {
+      state: 'Strategy: smart',
+      sentence: 'Subscription quota resets guide cold selection while warm Threads stay cached.',
+    };
+  return { state: 'Strategy: status unknown', sentence: null };
 }
 
 /** Label above the first of a same-model subscription group that differs only by slot. */
 export function accountRotationLabel(
-  routes: Array<{ providerProfileId: string; providerModel: string }>,
+  routes: GatewayRouteMember[],
   profiles: ProviderRegistryEntry[],
   index: number
 ): string | null {
   const route = routes[index];
-  const slot = profiles.find((item) => item.id === route?.providerProfileId)?.subscriptionAccount;
-  if (!route || !slot) return null;
+  if (!route || !isConcreteGatewayRoute(route)) return null;
+  const slot = profiles.find((item) => item.id === route.providerProfileId)?.subscriptionAccount;
+  if (!slot) return null;
   const group = routes.flatMap((candidate, candidateIndex) => {
+    if (!isConcreteGatewayRoute(candidate)) return [];
     const other = profiles.find(
       (item) => item.id === candidate.providerProfileId
     )?.subscriptionAccount;
@@ -147,11 +182,13 @@ export function accountRotationLabel(
     return [candidateIndex];
   });
   const slots = new Set(
-    group.map(
-      (candidateIndex) =>
-        profiles.find((item) => item.id === routes[candidateIndex]?.providerProfileId)
-          ?.subscriptionAccount?.accountSlotId
-    )
+    group.map((candidateIndex) => {
+      const member = routes[candidateIndex];
+      return member && isConcreteGatewayRoute(member)
+        ? profiles.find((item) => item.id === member.providerProfileId)?.subscriptionAccount
+            ?.accountSlotId
+        : undefined;
+    })
   );
   slots.delete(undefined);
   if (slots.size < 2 || Math.min(...group) !== index) return null;
@@ -752,23 +789,35 @@ function RouteChainEditor({
           next[index] = { ...route, [key]: value };
           commit(next);
         };
+        const isNested = typeof route.logicalModelId === 'string';
         return (
           <li key={rowKey} className="flex flex-col gap-2">
             <p className="text-base text-fg">
               {index + 1} {place}
             </p>
-            <TextField
-              label={`Provider profile, ${place}`}
-              value={typeof route.providerProfileId === 'string' ? route.providerProfileId : ''}
-              onChange={(value) => update('providerProfileId', value)}
-              isDisabled={disabled}
-            />
-            <TextField
-              label={`Provider-native model, ${place}`}
-              value={typeof route.providerModel === 'string' ? route.providerModel : ''}
-              onChange={(value) => update('providerModel', value)}
-              isDisabled={disabled}
-            />
+            {isNested ? (
+              <TextField
+                label={`Nested logical model, ${place}`}
+                value={typeof route.logicalModelId === 'string' ? route.logicalModelId : ''}
+                onChange={(value) => update('logicalModelId', value)}
+                isDisabled={disabled}
+              />
+            ) : (
+              <>
+                <TextField
+                  label={`Provider profile, ${place}`}
+                  value={typeof route.providerProfileId === 'string' ? route.providerProfileId : ''}
+                  onChange={(value) => update('providerProfileId', value)}
+                  isDisabled={disabled}
+                />
+                <TextField
+                  label={`Provider-native model, ${place}`}
+                  value={typeof route.providerModel === 'string' ? route.providerModel : ''}
+                  onChange={(value) => update('providerModel', value)}
+                  isDisabled={disabled}
+                />
+              </>
+            )}
             <div className="flex flex-wrap gap-2">
               <Button
                 variant="secondary"
@@ -852,6 +901,8 @@ function GatewayEditor({
   });
   const [base, setBase] = useState<FileRead | null>(null);
   const [draft, setDraft] = useState('');
+  const [strategy, setStrategy] = useState<GatewayRoutingStrategy>('order');
+  const [pick, setPick] = useState('');
   const [autoFailover, setAutoFailover] = useState(true);
   const [persisted, setPersisted] = useState<string | null>(null);
   const [invalid, setInvalid] = useState(false);
@@ -875,12 +926,13 @@ function GatewayEditor({
           source.logicalModels as {
             id: string;
             routes: unknown[];
-            routing?: { autoFailover?: boolean };
+            routing?: { strategy?: GatewayRoutingStrategy; pick?: string };
           }[]
         ).find((model) => model.id === target.id);
         if (!model) throw new Error('Model route no longer authored.');
         setDraft(JSON.stringify(projectSafeValue(model.routes), null, 2));
-        setAutoFailover(model.routing?.autoFailover ?? true);
+        setStrategy(model.routing?.strategy ?? 'order');
+        setPick(model.routing?.pick ?? '');
       } else {
         const authored = source.transcription as
           | {
@@ -943,12 +995,21 @@ function GatewayEditor({
           content,
           modify(content, ['logicalModels', index, 'routes'], value, options)
         );
+        const trimmedPick = pick.trim();
+        content = applyEdits(
+          content,
+          modify(content, ['logicalModels', index, 'routing', 'autoFailover'], undefined, options)
+        );
+        content = applyEdits(
+          content,
+          modify(content, ['logicalModels', index, 'routing', 'strategy'], strategy, options)
+        );
         content = applyEdits(
           content,
           modify(
             content,
-            ['logicalModels', index, 'routing', 'autoFailover'],
-            autoFailover,
+            ['logicalModels', index, 'routing', 'pick'],
+            strategy === 'manual' && trimmedPick ? trimmedPick : undefined,
             options
           )
         );
@@ -1058,7 +1119,38 @@ function GatewayEditor({
               disabled={disconnected || save.isPending}
             />
           </details>
-          {target.type === 'routing' || target.type === 'transcription' ? (
+          {target.type === 'routing' ? (
+            <div className="flex flex-col gap-2">
+              <Picker
+                label="Routing strategy"
+                items={[
+                  { id: 'order', label: 'Order' },
+                  { id: 'manual', label: 'Manual' },
+                  { id: 'rotate', label: 'Rotate' },
+                  { id: 'smart', label: 'Smart' },
+                ]}
+                selectedKey={strategy}
+                onSelectionChange={(key) => {
+                  if (key === 'order' || key === 'manual' || key === 'rotate' || key === 'smart') {
+                    setStrategy(key);
+                    save.reset();
+                  }
+                }}
+                isDisabled={disconnected || save.isPending}
+              />
+              {strategy === 'manual' ? (
+                <TextField
+                  label="Pinned direct member id (optional)"
+                  value={pick}
+                  onChange={(value) => {
+                    setPick(value);
+                    save.reset();
+                  }}
+                  isDisabled={disconnected || save.isPending}
+                />
+              ) : null}
+            </div>
+          ) : target.type === 'transcription' ? (
             <Switch
               isSelected={autoFailover}
               onChange={setAutoFailover}
@@ -1276,7 +1368,7 @@ function LogicalModelCard({
   onEditMetadata: (target: { type: 'metadata'; key: string; model: string }) => void;
 }) {
   const routes = model.routes ?? [];
-  const failover = failoverCopy(model.autoFailover);
+  const strategyCopy = routingStrategyCopy(model.routing);
   return (
     <Card>
       <section
@@ -1293,7 +1385,10 @@ function LogicalModelCard({
         {routes.length > 0 ? (
           <div className="flex flex-col gap-3">
             {routes.map((route, index) => {
-              const profile = registry.find((item) => item.id === route.providerProfileId);
+              const concrete = isConcreteGatewayRoute(route);
+              const profile = concrete
+                ? registry.find((item) => item.id === route.providerProfileId)
+                : undefined;
               const slot = slotLabel(profile, slotNames);
               const rotation = accountRotationLabel(routes, registry, index);
               return (
@@ -1305,8 +1400,15 @@ function LogicalModelCard({
                         {index + 1} {memberPlace(index)}
                       </p>
                       <p className="text-base text-fg">
-                        {profile?.displayName ?? route.providerProfileId} · {route.providerModel}
-                        {slot ? ` · ${slot}` : ''}
+                        {concrete ? (
+                          <>
+                            {profile?.displayName ?? route.providerProfileId} ·{' '}
+                            {route.providerModel}
+                            {slot ? ` · ${slot}` : ''}
+                          </>
+                        ) : (
+                          <>Logical model · {route.logicalModelId}</>
+                        )}
                       </p>
                       <p className="text-sm text-fg">{routeAvailabilityText(route)}</p>
                     </li>
@@ -1317,8 +1419,10 @@ function LogicalModelCard({
           </div>
         ) : null}
         <div className="flex flex-col gap-1">
-          <p className="text-base text-fg">{failover.state}</p>
-          {failover.sentence ? <p className="text-base text-fg">{failover.sentence}</p> : null}
+          <p className="text-base text-fg">{strategyCopy.state}</p>
+          {strategyCopy.sentence ? (
+            <p className="text-base text-fg">{strategyCopy.sentence}</p>
+          ) : null}
         </div>
         <ContractDisclosure model={model} />
         {routes.length > 0 ? (
@@ -1742,7 +1846,10 @@ export function GatewayConfiguration({
   const shownMetadata = new Set<string>();
   const cards = diagnostics.gateway.models.map((model) => {
     const metadataProfiles = registry.filter((profile) => {
-      const named = model.routes?.some((route) => route.providerProfileId === profile.id) ?? false;
+      const named =
+        model.routes?.some(
+          (route) => isConcreteGatewayRoute(route) && route.providerProfileId === profile.id
+        ) ?? false;
       if (!named || shownMetadata.has(profile.id) || !profile.modelDetails?.length) return false;
       shownMetadata.add(profile.id);
       return true;
