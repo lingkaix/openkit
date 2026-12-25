@@ -15,6 +15,7 @@ import {
 } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { withAdmittedPolicySnapshot } from '../policy/admitted-document.js';
 import { createThread } from '../runtime/work-history-writes.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { fileWorkerExists, shutdownFileWorker } from './file-worker-client.js';
@@ -82,6 +83,17 @@ function makeContext(
     scope: { kind: 'workspace', workspaceId },
   } as AdmittedOperationContext;
 }
+
+/** Binds membership authority and the Policy snapshot, the two that every production admission loads. */
+const runInAdmission = <T>(
+  dataRoot: string,
+  workspaceId: string,
+  loadAuthority: Parameters<typeof runWithWorkspaceMembershipContext>[2],
+  fn: () => T | Promise<T>
+): Promise<T> =>
+  runWithWorkspaceMembershipContext(dataRoot, workspaceId, loadAuthority, () =>
+    withAdmittedPolicySnapshot(dataRoot, fn)
+  );
 
 describe('Workspace Knowledge service on shared off-Main storage path', () => {
   it('supports notebook CRUD, concurrent CAS (A-FLT-58), history, diff, restore, and archived read-only source reads (RG-TA-8)', async () => {
@@ -1191,7 +1203,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       };
     };
 
-    const ownerHits = await runWithWorkspaceMembershipContext(
+    const ownerHits = await runInAdmission(
       fixture.dataRoot,
       fixture.workspaceId,
       async () => authoritySnapshot(ownerCtx),
@@ -1206,7 +1218,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const threadIds = [closedThread.id];
     const closed = { threadIds, restrictedThreadIds: threadIds, workspaceIds: [] };
     const closedCtx = { ...memberCtx, caller: { ...memberCtx.caller, closed } };
-    const memberHits = await runWithWorkspaceMembershipContext(
+    const memberHits = await runInAdmission(
       fixture.dataRoot,
       fixture.workspaceId,
       async () => authoritySnapshot(memberCtx),
@@ -1216,7 +1228,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
 
     const outsiderId = allocateEntityId('usr');
     const outsiderCtx = makeContext(fixture.workspaceId, outsiderId);
-    const outsiderHits = await runWithWorkspaceMembershipContext(
+    const outsiderHits = await runInAdmission(
       fixture.dataRoot,
       fixture.workspaceId,
       async () => {
@@ -1720,7 +1732,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     };
 
     await expect(
-      runWithWorkspaceMembershipContext(
+      runInAdmission(
         damaged.dataRoot,
         damaged.workspaceId,
         async () => authoritySnapshot,
@@ -1735,7 +1747,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       ...ctx,
       scope: { kind: 'authorized-workspace-set', workspaceIds: [damaged.workspaceId] },
     };
-    const result = await runWithWorkspaceMembershipContext(
+    const result = await runInAdmission(
       damaged.dataRoot,
       damaged.workspaceId,
       async () => authoritySnapshot,
