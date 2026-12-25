@@ -33,11 +33,13 @@ import {
   workspaceArchiveHeader,
 } from './storage/workspace-archive.js';
 import {
+  DATABASE_CHECK,
   lostWorkerFilesOf,
   type ServerWorkspaceBackupManifest,
   type ServerWorkspaceBackupPurpose,
   type ServerWorkspaceBackupRequestBinding,
 } from './storage/workspace-backup-bundle.js';
+import { collectRestoreWarnings } from './storage/workspace-copy.js';
 import { coreTarget } from './storage/workspace-target.js';
 import {
   type CoreWorkspaceRegistryRecord,
@@ -46,6 +48,7 @@ import {
   workspaceStorageOperations,
 } from './storage-operations/workspace.js';
 import { throwWorkspaceError, withWorkspaceMembershipGate } from './workspace-provisioning.js';
+import { WORKSPACE_RECORDS } from './workspace-record-families.js';
 import {
   openRestored,
   placeRestore,
@@ -574,7 +577,7 @@ async function keepReplacedWorkspace(
     readonly withinFreeze: WorkspaceFreeze;
     readonly signal: AbortSignal;
   }
-): Promise<{ readonly manifestDigest: string; readonly peopleReadable: boolean }> {
+): Promise<{ readonly manifestDigest: string; readonly failedChecks: readonly string[] }> {
   const { replaced, backupId, request, signal } = input;
   const { workspaceId } = replaced;
   let captureError: unknown;
@@ -589,7 +592,7 @@ async function keepReplacedWorkspace(
       withinFreeze: input.withinFreeze,
       signal,
     });
-    if (capture) return { manifestDigest: capture.manifestDigest, peopleReadable: true };
+    if (capture) return { manifestDigest: capture.manifestDigest, failedChecks: [] };
   } catch (error) {
     captureError = error;
   }
@@ -597,14 +600,14 @@ async function keepReplacedWorkspace(
   const place = { dataRoot, workspaceId, sourceGeneration: replaced.activeDbGeneration! };
   const damage = await fileWorkerFindWorkspaceDamage(place, signal);
   if (!damage) throw captureError;
-  const { damageDigest, failedChecks, peopleReadable } = damage;
+  const { damageDigest, failedChecks } = damage;
   if (input.acceptDamagedState !== damageDigest) {
     throw new OperationError(
       'workspace_damaged',
       [
         'This Workspace is damaged.',
         'Core can replace it with the backup, and keeps the damaged state only as it was found: nobody can restore, open or download it.',
-        ...(peopleReadable ? [] : ['Its members cannot be read, so only its owner keeps access.']),
+        ...collectRestoreWarnings(WORKSPACE_RECORDS, failedChecks, DATABASE_CHECK),
         ...(input.legalHoldsReadable ? [] : ['Core cannot tell whether a legal hold protects it.']),
         'To go on, repeat the restore and accept this damage.',
       ].join(' '),
@@ -638,7 +641,7 @@ async function keepReplacedWorkspace(
       signal
     );
     reservation?.recordWritten(kept.bytes);
-    return { manifestDigest: kept.manifestDigest, peopleReadable };
+    return { manifestDigest: kept.manifestDigest, failedChecks };
   } finally {
     reservation?.release();
   }
@@ -803,7 +806,7 @@ export async function restoreWorkspaceBackupOffMain(
           };
           try {
             // The replaced Workspace is kept before anything about it changes.
-            const { manifestDigest: preservationManifestDigest, peopleReadable } =
+            const { manifestDigest: preservationManifestDigest, failedChecks } =
               await keepReplacedWorkspace(dataRoot, {
                 caller: CORE_CALLER,
                 replaced: preflight.record,
@@ -850,7 +853,7 @@ export async function restoreWorkspaceBackupOffMain(
               verified,
               preservationBackupId,
               preservationManifestDigest,
-              peopleReadable,
+              failedChecks,
               fileAdmission: input.fileAdmission,
               budget,
             });

@@ -34,7 +34,6 @@ it('calls a database damaged when its bytes are not a database', async () => {
   writeFileSync(database, 'not a database, and longer than the header of one '.repeat(4));
   expect(await findWorkspaceDamage(place)).toMatchObject({
     failedChecks: ['database'],
-    peopleReadable: false,
   });
 });
 

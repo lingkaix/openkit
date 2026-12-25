@@ -147,11 +147,9 @@ export async function findWorkspaceDamage(input: Place): Promise<FileWorkerWorks
   }
   if (failedChecks.length === 0) return null;
 
-  const people = WORKSPACE_RECORDS.find(({ tables }) => tables.includes('workspace_members'))!;
   return {
     damageDigest: digestOfDamage(found, failedChecks),
     failedChecks,
-    peopleReadable: !failedChecks.includes(DATABASE_CHECK) && !failedChecks.includes(people.name),
     keptBytes:
       tree.totalBytes +
       ARCHIVE_ENTRY_BYTES * (tree.files.length + tree.directories.length + others.length + 1),

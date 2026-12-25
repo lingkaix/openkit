@@ -353,7 +353,7 @@ export async function finishWorkspaceRecovery(
                 caller,
                 finish: { requestId, requestedBy: known.requestedBy },
                 replaced: restore.record,
-                peopleReadable: damage?.peopleReadable ?? true,
+                failedChecks: damage?.failedChecks ?? [],
                 fileAdmission: input.fileAdmission,
                 budget,
               }));

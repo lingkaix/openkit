@@ -53,13 +53,20 @@ function people(
 
 type People = ReturnType<typeof people>;
 
-function restore(backup: People, now: People | null) {
+function restore(backup: People, now: People | null, unreadableFamilies: readonly string[] = []) {
   const store = controlStoreFor(backup.sqlite);
+  const unreadable = new Set(unreadableFamilies);
   restoreWorkspaceRecords(membershipCopy, (change) => store.write(change), {
     workspaceId: 'ws',
     root: '/nowhere',
     files: new Set(),
-    replaced: now?.tx ?? null,
+    replaced: now
+      ? {
+          tx: now.tx,
+          root: '/nowhere-live',
+          isReadable: (familyName) => !unreadable.has(familyName),
+        }
+      : null,
     ownerUserId: 'owner',
     now: '2026-12-22T00:00:00.000Z',
     restoredBy: { userId: 'administrator', requestId: 'request' },
@@ -133,4 +140,29 @@ it('gives access only to the owner when nobody can read who belongs to the Works
     { id: 'open', status: 'revoked', revision: 2 },
     { id: 'used', status: 'accepted', revision: 2 },
   ]);
+});
+
+it('gives access only to the owner when the live database opens but members are unreadable', () => {
+  // A-POL-26, A-POL-35
+  const backup = people(
+    [
+      ['owner', 'active', 1],
+      ['member', 'active', 1],
+    ],
+    [['open', 'pending', 1]]
+  );
+  const now = people(
+    [
+      ['owner', 'active', 1],
+      ['member', 'active', 1],
+    ],
+    [['open', 'pending', 1]]
+  );
+  restore(backup, now, ['members and invitations']);
+
+  expect(backup.members()).toEqual([
+    { id: 'member', status: 'removed', revision: 2 },
+    { id: 'owner', status: 'active', revision: 1 },
+  ]);
+  expect(backup.invitations()).toEqual([{ id: 'open', status: 'revoked', revision: 2 }]);
 });
