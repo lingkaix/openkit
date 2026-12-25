@@ -69,7 +69,11 @@ case "$*" in
     ;;
   *"systemctl start openkit-nanohost.service"*)
     printf 'start\n' >>"$OPENKIT_HOST_STUB_EVENT_LOG"
-    if [[ -n "$OPENKIT_HOST_STUB_SIGNAL" ]]; then kill -s "$OPENKIT_HOST_STUB_SIGNAL" "$PPID"; fi
+    if [[ -n "$OPENKIT_HOST_STUB_SIGNAL" ]]; then
+      # The parent is signalled only while it still is the script that this test started.
+      ps -o args= -p "$PPID" | grep -qF "$OPENKIT_HOST_STUB_SCRIPT" || exit 97
+      kill -s "$OPENKIT_HOST_STUB_SIGNAL" "$PPID"
+    fi
     exit "$OPENKIT_HOST_STUB_START_EXIT"
     ;;
   *"systemctl stop openkit-nanohost.service"*)
@@ -146,6 +150,7 @@ fi
           OPENKIT_HOST_STUB_EVENT_LOG: eventLogPath,
           OPENKIT_HOST_STUB_READINESS: options.readiness ?? 'current',
           OPENKIT_HOST_STUB_SIGNAL: options.signal ?? '',
+          OPENKIT_HOST_STUB_SCRIPT: scriptName,
           OPENKIT_HOST_STUB_SSH_LOG: sshLogPath,
           OPENKIT_HOST_STUB_START_EXIT: String(options.startExit ?? 0),
           OPENKIT_HOST_STUB_STOP_EXIT: String(options.stopExit ?? 0),
@@ -419,9 +424,9 @@ test('blocking readiness request exits within the local bound and cleans credent
 for (const [label, options, expectedStatus, expectedMiddle] of [
   ['service-start failure', { startExit: 20 }, 20, ['assert', 'start']],
   ['readiness rejection or timeout', { readiness: 'rejected' }, 1, null],
-  ['HUP', { signal: 'HUP' }, null, ['assert', 'start']],
-  ['INT', { signal: 'INT' }, null, ['assert', 'start']],
-  ['TERM', { signal: 'TERM' }, null, ['assert', 'start']],
+  ['HUP', { signal: 'HUP' }, 130, ['assert', 'start']],
+  ['INT', { signal: 'INT' }, 130, ['assert', 'start']],
+  ['TERM', { signal: 'TERM' }, 130, ['assert', 'start']],
   ['success', {}, 0, ['assert', 'start', 'readiness']],
 ]) {
   test(`bring-up ${label} invokes cleanup and removes attempt credentials`, () => {
@@ -430,11 +435,7 @@ for (const [label, options, expectedStatus, expectedMiddle] of [
       'https://nanocore.example.test',
       options
     );
-    if (expectedStatus === null) {
-      assert.notEqual(result.status, 0);
-    } else {
-      assert.equal(result.status, expectedStatus, result.stderr);
-    }
+    assert.equal(result.status, expectedStatus, result.stderr);
     if (expectedMiddle) {
       assert.deepEqual(events.slice(0, expectedMiddle.length), expectedMiddle);
     } else {
