@@ -851,13 +851,13 @@ describe('a directory whose accepted files the Host no longer has', () => {
         storageRef: place.storageRef,
         workSlot: place.workSlot,
       });
-      expect(state.attachedWorkers?.map((w) => [w.generation, w.gitSourceState])).toEqual([
-        [6, 'git'],
-        [5, 'unknown'],
-        [4, 'unknown'],
-        [3, 'unknown'],
-        [2, 'unknown'],
-        [1, 'none'],
+      expect(state.attachedWorkers?.map((w) => [w.attemptId, w.gitSourceState])).toEqual([
+        ['att_src_6', 'git'],
+        ['att_src_5', 'unknown'],
+        ['att_src_4', 'unknown'],
+        ['att_src_3', 'unknown'],
+        ['att_src_2', 'unknown'],
+        ['att_src_1', 'none'],
       ]);
     } finally {
       if (nanohost.open) nanohost.close();

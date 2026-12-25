@@ -2218,21 +2218,15 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
       },
     };
 
-    const restoreId = `wsrst_${randomUUID().replace(/^(.{14})./, '$17')}`;
-    const prepare = ok(
+    ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+    const restored = ok(
       await core.call(
-        'workspace.restore-prepare',
-        { workspaceId, backupId, restoreId, mode: 'replace_existing' },
+        'workspace.backup-restore',
+        { workspaceId, backupId, acknowledgeLostSafety: true },
         administrator.session
       )
     );
-    ok(
-      await core.call(
-        'workspace.restore-commit',
-        { workspaceId, restoreId, confirmationToken: prepare.confirmationToken },
-        administrator.session
-      )
-    );
+    expect(restored.disposition).toBe('restored');
 
     const dataRoot = core.dataRoot;
     await host.disconnect();
