@@ -631,6 +631,7 @@ export function createVaultOperationImplementations(dependencies: {
         coreDb,
         workspaceId: input.workspaceId,
         actor: context.actorRef,
+        ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
         action: operation,
         outcome: 'succeeded',
         resource: `workspace:${input.workspaceId}`,
@@ -875,6 +876,7 @@ export function createVaultOperationImplementations(dependencies: {
         userDb,
         document,
         proposal,
+        ...(context.delegatedBy === undefined ? {} : { auditDelegatedBy: context.delegatedBy }),
         authorizationRevision: authorityRevision,
         resourceSummary: withdrawal
           ? { grantId: inputReferences.grantId!, referenceId: inputReferences.referenceId! }
@@ -928,6 +930,7 @@ export function createVaultOperationImplementations(dependencies: {
       await recordVaultAuditEvent({
         userDb,
         actor: context.actorRef,
+        ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
         action: operation,
         outcome,
         resource,

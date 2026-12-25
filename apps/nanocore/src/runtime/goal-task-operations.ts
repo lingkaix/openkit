@@ -11,6 +11,7 @@ import {
 } from '@openkit/protocol';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import { StructuredWorkerDelegationRequestSchema } from '../internal-agents/delegation.js';
 import {
   defineOwnerStorageOperations,
@@ -295,8 +296,9 @@ const idsOf = ({ requestId, taskThreadId }: DispatchInput) => ({
   turnId: deriveEntityId('tu', ['goal.task.dispatch', requestId]),
 });
 const triggerActorOf = ({ caller }: DispatchInput) => ({
-  kind: 'user' as const,
-  id: caller.kind === 'user' ? caller.userId : '',
+  kind: 'agent' as const,
+  id: GOAL_COORDINATOR_AGENT_ID,
+  responsibleUserId: caller.kind === 'user' ? caller.userId : null,
 });
 
 const admission = z.looseObject({
@@ -417,12 +419,18 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       }
       const thread = readThreadRow(tx, owner, threadId);
       if (!thread) throw historyIntegrityError('goal-task-thread');
+      const coordinatorActor = triggerActorOf(input);
+      const coordinatorDelegatedBy = resolveDelegatedBy({
+        kind: 'direct',
+        actor: coordinatorActor,
+      });
       admitWorkerTurn(
         writer,
         thread,
         {
           id: turnId,
-          triggerActor: triggerActorOf(input),
+          triggerActor: coordinatorActor,
+          ...(coordinatorDelegatedBy ? { delegatedBy: coordinatorDelegatedBy } : {}),
           triggerSource: { kind: 'handoff', summary: 'Task Worker handoff.' },
         },
         input.facts
@@ -441,14 +449,17 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
         completedAt: now,
       };
       putItems(writer, coordinatorTurnId, [handoff]);
+      const dispatchActor = {
+        kind: 'agent' as const,
+        id: GOAL_COORDINATOR_AGENT_ID,
+        responsibleUserId: goal.responsibleUserId,
+      };
+      const dispatchDelegatedBy = resolveDelegatedBy({ kind: 'direct', actor: dispatchActor });
       appendAuditEvent(
         tx,
         prepareAuditEvent({
-          actor: {
-            kind: 'agent',
-            id: GOAL_COORDINATOR_AGENT_ID,
-            responsibleUserId: goal.responsibleUserId,
-          },
+          actor: dispatchActor,
+          ...(dispatchDelegatedBy ? { delegatedBy: dispatchDelegatedBy } : {}),
           workspaceId,
           threadId,
           turnId,

@@ -37,6 +37,8 @@ import {
   type AuditEvent,
   AuditEventIdSchema,
   allocateEntityId,
+  type DelegatedBy,
+  DelegatedBySchema,
   RequestIdSchema,
   ResourceCandidateIdSchema,
   readRetainedV1,
@@ -149,6 +151,7 @@ import {
 /** Authenticated command attribution crossing into the Supply storage worker. */
 export interface SupplyCommandSender {
   readonly actor: ActorRef;
+  readonly delegatedBy?: DelegatedBy | undefined;
   readonly authentication?: AuditEvent['authentication'] | undefined;
 }
 
@@ -168,6 +171,7 @@ export function artifactEvidence(selection: {
 
 const SupplySenderSchema = z.strictObject({
   actor: ActorRefSchema,
+  delegatedBy: DelegatedBySchema.optional(),
   authentication: AuditAuthenticationSchema.optional(),
 });
 
@@ -1475,6 +1479,7 @@ function requireProducerUserId(sender: SupplyCommandSender, check: string): stri
 function supplyAuditFields(sender: SupplyCommandSender) {
   return {
     actor: sender.actor,
+    ...(sender.delegatedBy === undefined ? {} : { delegatedBy: sender.delegatedBy }),
     ...(sender.authentication ? { authentication: sender.authentication } : {}),
   };
 }

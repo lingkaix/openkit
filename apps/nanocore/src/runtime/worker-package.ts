@@ -2,9 +2,10 @@ import {
   type AgentEnvironmentPackage,
   AgentEnvironmentPackageSchema,
 } from '@openkit/config-schema';
-import type { Turn } from '@openkit/protocol';
+import { responsibleUserIdForActor, type Turn } from '@openkit/protocol';
 import { workerSessionInputPaths, workerTurnCapturePaths } from '@openkit/worker-protocol';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
+import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import { createOpenkitGenerativeMcpSupply } from './openkit-generative-supply.js';
 import { createOpenkitWorkMcpSupply } from './openkit-work-supply.js';
 import type { WorkerSource } from './worker-sources.js';
@@ -54,6 +55,16 @@ export function buildWorkerEnvironmentPackage(input: {
   const sessionPaths = workerSessionInputPaths(launchId);
   const capturePaths = workerTurnCapturePaths(turn.threadId, adapterKind, turn.id);
   const worktreePath = `${WORKER_FILES_ROOT}/worktrees/${workSlotRef}`;
+  const workerDelegatedBy = resolveDelegatedBy({
+    kind: 'handover',
+    actor: {
+      kind: 'agent',
+      id: agent.id,
+      responsibleUserId: responsibleUserIdForActor(turn.triggerActor),
+    },
+    previousActor: turn.triggerActor,
+    previousDelegatedBy: turn.delegatedBy,
+  });
   return AgentEnvironmentPackageSchema.parse({
     schemaVersion: 1,
     packageId: `aepkg_${snapshotId}`,
@@ -65,6 +76,7 @@ export function buildWorkerEnvironmentPackage(input: {
       turnId: turn.id,
       launchId,
       triggerActor: turn.triggerActor,
+      ...(workerDelegatedBy === undefined ? {} : { delegatedBy: workerDelegatedBy }),
       requestId,
     },
     agent: {

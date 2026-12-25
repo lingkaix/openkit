@@ -41,6 +41,7 @@ export function createWorkerMessages(admission: TurnAdmission, nameNewThread: Na
       const sent: WorkerMessage = {
         userId: actor.userId,
         actor: message.actorRef,
+        ...(message.delegatedBy === undefined ? {} : { delegatedBy: message.delegatedBy }),
         authentication: message.authentication,
         ingress: message.ingress,
         requestId,

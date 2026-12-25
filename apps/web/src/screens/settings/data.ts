@@ -345,6 +345,8 @@ export interface AuditEventDisplayRow {
   summary: string;
   /** Recorded identity only; responsible-User and display-name metadata are not projected. */
   actor: Pick<ActorRef, 'kind' | 'id'> | null;
+  /** Recorded hand-over path only, nearest first; omitted when absent. */
+  delegatedBy?: readonly Pick<ActorRef, 'kind' | 'id'>[];
   /** Recorded coordinates only; a Thread link requires both without a selected-Workspace fallback. */
   workspaceId: string | null;
   threadId: string | null;
@@ -624,6 +626,14 @@ function projectAuditAndDecisions(
       actor: event.actor
         ? { kind: event.actor.kind, id: projectSafeValue(event.actor.id) as string }
         : null,
+      ...(event.delegatedBy && event.delegatedBy.length > 0
+        ? {
+            delegatedBy: event.delegatedBy.map((entry) => ({
+              kind: entry.kind,
+              id: projectSafeValue(entry.id) as string,
+            })),
+          }
+        : {}),
       workspaceId: projectSafeValue(event.workspaceId ?? null) as string | null,
       threadId: projectSafeValue(event.threadId ?? null) as string | null,
       turnId: projectSafeValue(event.turnId ?? null) as string | null,

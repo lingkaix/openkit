@@ -1,4 +1,4 @@
-import { type ActorRef, allocateEntityId } from '@openkit/protocol';
+import { type ActorRef, type AuditEvent, allocateEntityId } from '@openkit/protocol';
 import { prepareAuditEvent } from '../audit-events.js';
 import { isCanonicalUserActiveOffMain } from '../auth/identity-storage.js';
 import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
@@ -38,8 +38,10 @@ export interface CreateVaultUseAuditedBackendInput {
   readonly workspaceId?: string;
   /** Consuming audience for the linked Audit; the Server VaultUse itself remains Server-owned. */
   readonly consumerWorkspaceId?: string;
-  /** Initiating human retained by the admitted consuming package. */
+  /** Initiating human or acting Worker retained by the admitted consuming package. */
   readonly actor?: ActorRef;
+  /** Evidence of who handed on the work for non-User actors; grants nothing. */
+  readonly delegatedBy?: AuditEvent['delegatedBy'];
   /** Path that triggered secret resolution. */
   readonly resolvingPath: VaultUseResolvingPath;
   /** Vault grant id when grant-based. */
@@ -52,6 +54,8 @@ export interface CreateVaultUseAuditedBackendInput {
   readonly launchId?: string;
   /** Capability call id when available. */
   readonly capabilityCallId?: string;
+  /** Permission decision that allowed this Vault use when available. */
+  readonly permissionDecisionId?: string;
   /** Linked audit event id when available. */
   readonly auditEventId?: string;
   /** Optional deterministic clock. */
@@ -253,9 +257,11 @@ class AuditedVaultUse implements VaultUseAuditedBackend {
         ? prepareAuditEvent({
             action: 'vault.resolve',
             ...(this.input.actor ? { actor: this.input.actor } : {}),
+            ...(this.input.delegatedBy ? { delegatedBy: this.input.delegatedBy } : {}),
             launchId: this.input.launchId ?? null,
             auditEventId,
             capabilityCallId: this.input.capabilityCallId ?? null,
+            permissionDecisionId: this.input.permissionDecisionId ?? null,
             category: 'system',
             errorCode: failureCode,
             outcome,

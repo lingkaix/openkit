@@ -1,5 +1,5 @@
 import { recordServerAuditEvent } from './audit-events.js';
-import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
+import { auditAuthenticationFromActor, resolveDelegatedBy } from './auth/audit-attribution.js';
 import type { Actor } from './auth/identity.js';
 import { currentAccessTokenActor } from './auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from './auth/workspace-membership-worker-read.js';
@@ -31,9 +31,11 @@ export async function recordRemoteMcpRequest(
     workspaceAuthority(admission, actor),
     () => currentAccessTokenActor(admission, actor)
   );
+  const delegatedBy = resolveDelegatedBy({ kind: 'direct', actor: actorRef });
   await recordServerAuditEvent(admission.dataRoot, {
     action: 'remote-mcp.request',
     actor: actorRef,
+    ...(delegatedBy === undefined ? {} : { delegatedBy }),
     authentication: auditAuthenticationFromActor(actor),
     resource: operationId ? `operation:${operationId}` : '/mcp',
     requestId: requestId ?? null,

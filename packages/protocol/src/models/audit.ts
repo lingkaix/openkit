@@ -16,7 +16,7 @@ import {
   WorkspaceIdSchema,
 } from '../common/ids.js';
 import { TimestampSchema } from '../common/timestamps.js';
-import { ActorRefSchema } from './actor.js';
+import { ActorRefSchema, DelegatedBySchema, validateDelegatedByRelationship } from './actor.js';
 import {
   KnowledgeNotebookAdmissionSchema,
   RetainedKnowledgeNotebookAdmissionSchema,
@@ -154,10 +154,7 @@ export const KernelAuditEvidenceSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('vault.admin'), backendKind: z.literal('encrypted-file') }).strict(),
 ]);
 
-/**
- * Product-visible audit event without secret or adapter-native payloads.
- */
-export const AuditEventSchema = z
+const AuditEventBaseSchema = z
   .object({
     id: AuditEventIdSchema,
     workspaceId: WorkspaceIdSchema.nullable().default(null),
@@ -170,6 +167,8 @@ export const AuditEventSchema = z
     vaultGrantId: VaultGrantIdSchema.nullable().default(null),
     requestId: RequestIdSchema.nullable().default(null),
     actor: ActorRefSchema.nullable().default(null),
+    /** Evidence of who handed on the work; it grants nothing. */
+    delegatedBy: DelegatedBySchema.optional(),
     authentication: AuditAuthenticationSchema.optional(),
     subject: ActorRefSchema.nullable().default(null),
     agentId: AgentIdSchema.nullable().default(null),
@@ -191,6 +190,13 @@ export const AuditEventSchema = z
     occurredAt: TimestampSchema.optional(),
   })
   .strict();
+
+/**
+ * Product-visible audit event without secret or adapter-native payloads.
+ */
+export const AuditEventSchema = AuditEventBaseSchema.superRefine((event, context) =>
+  validateDelegatedByRelationship(event.actor, event.delegatedBy, context)
+);
 
 /**
  * Product-visible audit event without secret or adapter-native payloads.
@@ -279,10 +285,12 @@ export const SupplyPublicationEvidenceV1Schema = z
 export type SupplyPublicationEvidenceV1 = z.infer<typeof SupplyPublicationEvidenceV1Schema>;
 
 /** Native Audit carriage for required kernel lifecycle facts, independent of the App read contract. */
-export const KernelAuditEventSchema = AuditEventSchema.extend({
+export const KernelAuditEventSchema = AuditEventBaseSchema.extend({
   notebookAdmission: KnowledgeNotebookAdmissionSchema.optional(),
   kernelEvidence: KernelAuditEvidenceSchema.optional(),
   supplyPublication: SupplyPublicationEvidenceV1Schema.optional(),
-});
+}).superRefine((event, context) =>
+  validateDelegatedByRelationship(event.actor, event.delegatedBy, context)
+);
 
 export type KernelAuditEvent = z.infer<typeof KernelAuditEventSchema>;

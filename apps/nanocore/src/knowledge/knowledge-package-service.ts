@@ -514,6 +514,7 @@ export async function importKnowledgePackageOffMain(input: {
   readonly requestId: string;
   readonly caller: StorageCaller;
   readonly actor: AdmittedOperationContext['actorRef'];
+  readonly delegatedBy?: AdmittedOperationContext['delegatedBy'];
   /** Whether the caller passes the person-only decision class for schema changes. */
   readonly mayChangeSchema?: boolean;
   /** The pages of this Workspace that a package may not change, as its settings are now. */
@@ -529,6 +530,7 @@ export async function importKnowledgePackageOffMain(input: {
     requestId,
     caller,
     actor,
+    delegatedBy,
     mayChangeSchema = false,
     reviewRequiredPageIds,
     directory,
@@ -858,6 +860,7 @@ export async function importKnowledgePackageOffMain(input: {
           workspaceId,
           requestId,
           actor,
+          ...(delegatedBy === undefined ? {} : { delegatedBy }),
           category: 'knowledge',
           action,
           outcome: 'succeeded',
@@ -1007,6 +1010,7 @@ export function registerKnowledgePackageRoutesOffMain(
               requestId: parsed.requestId,
               caller: context.caller,
               actor: context.actorRef,
+              ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
               mayChangeSchema,
               reviewRequiredPageIds: () =>
                 reviewRequiredPagesIn(admission.runtimeConfig)(parsed.workspaceId),

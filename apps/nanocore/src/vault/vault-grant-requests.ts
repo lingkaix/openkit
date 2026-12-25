@@ -1210,6 +1210,9 @@ export function createVaultGrantRequestImplementations(
                 const audit = prepareAuditEvent({
                   workspaceId: terms.ownerScope === 'workspace' ? input.workspaceId : null,
                   actor: context.actorRef,
+                  ...(context.delegatedBy === undefined
+                    ? {}
+                    : { delegatedBy: context.delegatedBy }),
                   ...(context.authentication ? { authentication: context.authentication } : {}),
                   requestId: claimedRequest.requestId,
                   action: 'vault.grant-issue',

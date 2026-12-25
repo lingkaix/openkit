@@ -3,6 +3,7 @@ import type { OperationInput } from '@openkit/app-api-schemas';
 import {
   ActorRefSchema,
   AuditEventSchema,
+  DelegatedBySchema,
   RequestIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
@@ -150,6 +151,7 @@ export type ActionCall = z.output<typeof actionCall.inputSchema>;
 
 export const sender = z.strictObject({
   actor: ActorRefSchema,
+  delegatedBy: DelegatedBySchema.optional(),
   authentication: AuditEventSchema.shape.authentication,
   threadId: AuditEventSchema.shape.threadId,
   turnId: AuditEventSchema.shape.turnId,
@@ -161,7 +163,11 @@ export const sender = z.strictObject({
 export type Sender = z.output<typeof sender>;
 
 /** Credentials can rotate. The actor and execution that requested the effect cannot change. */
-export function executionIdentity({ authentication: _authentication, ...execution }: Sender) {
+export function executionIdentity({
+  authentication: _authentication,
+  delegatedBy: _delegatedBy,
+  ...execution
+}: Sender) {
   return execution;
 }
 interface WorkspaceInput {

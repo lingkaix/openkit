@@ -1,6 +1,7 @@
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   allocateEntityId,
+  type DelegatedBy,
   PolicyAgentGateOutputV1Schema,
   type PolicyApprovalBindingV1Schema,
   type PolicyBindingV1,
@@ -13,6 +14,7 @@ import {
 import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { recordUserAuditEvent, recordWorkspaceAuditEvent } from '../audit-events.js';
+import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import {
   type AuthorityDataRoot,
   evaluateProductAuthorization,
@@ -146,6 +148,8 @@ interface InterceptionFacts {
   /** Explicit safe evidence projections retained by the existing decision owner. */
   readonly resourceSummary?: Readonly<Record<string, unknown>>;
   readonly contextSummary?: Readonly<Record<string, unknown>>;
+  /** Verified hand-over chain carried alongside the proposal's acting actor; grants nothing. */
+  readonly auditDelegatedBy?: DelegatedBy | undefined;
   /** Existing approved command lineage; this does not assert a mediated human-approval source. */
   readonly decisionLineage?: {
     readonly requestId: string;
@@ -805,6 +809,7 @@ export class PolicyInterception {
                 responsibleHumanId: subject.responsibleHumanId,
               },
               auditActor: subject.actor,
+              auditDelegatedBy: resolveDelegatedBy({ kind: 'direct', actor: subject.actor }),
             }
           : {}),
         decisionId,
@@ -836,6 +841,9 @@ export class PolicyInterception {
     const auditInput = {
       auditEventId,
       actor: input.proposal.subject.actor,
+      ...(input.auditDelegatedBy && input.proposal.subject.actor.kind !== 'user'
+        ? { delegatedBy: input.auditDelegatedBy }
+        : {}),
       category: 'system' as const,
       action: 'policy.participant' as const,
       ...(input.proposal.capabilityCallId
@@ -939,5 +947,10 @@ function decisionInput(input: InterceptionInput, policyRevision: string) {
     auditActor: input.humanApproval
       ? { kind: 'user' as const, id: input.humanApproval.deciderId }
       : input.proposal.subject.actor,
+    ...(!input.humanApproval &&
+    input.auditDelegatedBy &&
+    input.proposal.subject.actor.kind !== 'user'
+      ? { auditDelegatedBy: input.auditDelegatedBy }
+      : {}),
   };
 }

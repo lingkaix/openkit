@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import { responsibleUserIdForActor } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
@@ -296,7 +297,12 @@ export function createWorkerLogin(
     const caller = await callerOf(c, request);
     const { environment, run, declared, version } = caller;
     requireTime(run);
-    const { workspaceId, triggerActor, launchId } = environment.scope;
+    const { workspaceId, triggerActor, launchId, delegatedBy } = environment.scope;
+    const workerActor = {
+      kind: 'agent' as const,
+      id: environment.agent.agentId,
+      responsibleUserId: responsibleUserIdForActor(triggerActor),
+    };
     const { login, material } = await whileAuthorized(caller, async () => {
       const planned = await plannedLogin(caller);
       const material = readMaterial(
@@ -306,7 +312,8 @@ export function createWorkerLogin(
             db: { dataRoot, scope: 'workspace', workspaceId },
             ownerScope: 'workspace',
             workspaceId,
-            actor: triggerActor,
+            actor: workerActor,
+            ...(delegatedBy === undefined ? {} : { delegatedBy }),
             resolvingPath: 'grant',
             grantId: declared.grantId,
             planId: declared.planId,

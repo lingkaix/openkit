@@ -4,9 +4,12 @@ import { isIP } from 'node:net';
 import {
   ActorRefSchema,
   AuditEventIdSchema,
+  DELEGATED_BY_MAX_ENTRIES,
+  DelegatedBySchema,
   ItemIdSchema,
   LaunchIdSchema,
   ReasoningEffortSchema,
+  refineDelegatedByEntries,
   ThreadIdSchema,
   TurnIdSchema,
   VaultGrantIdSchema,
@@ -196,6 +199,8 @@ export const AgentEnvironmentScopeSchema = z
     itemId: ItemIdSchema.nullable().optional(),
     launchId: LaunchIdSchema,
     triggerActor: ActorRefSchema,
+    /** Evidence of who handed on the work; it grants nothing. */
+    delegatedBy: DelegatedBySchema.optional(),
     requestId: z.string().min(1).nullable().optional(),
   })
   .strict();
@@ -1525,6 +1530,12 @@ export const RetainedAgentEnvironmentPackageSchema = z.preprocess(
   AgentEnvironmentPackageSchema.safeExtend({
     scope: AgentEnvironmentScopeSchema.safeExtend({
       triggerActor: z.union(ActorRefSchema.options.map((schema) => schema.strip())),
+      delegatedBy: z
+        .array(z.union(ActorRefSchema.options.map((schema) => schema.strip())))
+        .min(1)
+        .max(DELEGATED_BY_MAX_ENTRIES)
+        .superRefine((entries, context) => refineDelegatedByEntries(entries, context))
+        .optional(),
     }).strip(),
     agent: AgentEnvironmentAgentSchema.safeExtend({
       instructions: z

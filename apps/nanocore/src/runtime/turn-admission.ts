@@ -9,6 +9,7 @@ import {
   type AgentSetupResolverDependencies,
   resolveAgentSetup,
 } from '../agents/setup-resolver.js';
+import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { authorizeWorkspace } from '../auth/operation-authorizer.js';
 import type { CoreServices } from '../composition/core-module.js';
@@ -289,10 +290,19 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       const facts = earlier?.agentId
         ? factsOf(workspaceId, request, { agentId: earlier.agentId })
         : checkWorkerTurn(command, actor, workspaceId, request);
+      if (!earlier) {
+        resolveDelegatedBy({
+          kind: 'handover',
+          actor: { kind: 'agent', id: facts.agentId, responsibleUserId: actor.userId },
+          previousActor: context.actorRef,
+          previousDelegatedBy: context.delegatedBy,
+        });
+      }
       const { turn, replayed } = await admitStartedTurn(history, command, {
         requestId,
         threadId,
         actor: context.actorRef,
+        ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
         authentication: context.authentication ?? null,
         ingress: context.ingress,
         choices,
@@ -322,6 +332,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         threadId,
         turnId,
         actor: context.actorRef,
+        ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
         authentication: context.authentication ?? null,
       };
       if (await isTurnInterruptionRecorded(history, command)) return;

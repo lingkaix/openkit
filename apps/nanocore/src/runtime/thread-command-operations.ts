@@ -1,5 +1,12 @@
-import type { ActorRef, AuditEvent, Thread } from '@openkit/protocol';
-import { ActorRefSchema, deriveEntityId, RequestIdSchema } from '@openkit/protocol';
+import type { ActorRef, AuditEvent, DelegatedBy, Thread } from '@openkit/protocol';
+import {
+  ActorRefSchema,
+  DelegatedBySchema,
+  deriveEntityId,
+  RequestIdSchema,
+  validateDelegatedByRelationship,
+} from '@openkit/protocol';
+import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import {
   defineOwnerStorageOperations,
@@ -35,6 +42,7 @@ export interface ThreadCommandRequest extends HistoryRequest {
   readonly contentRoot: string;
   readonly requestId: string;
   readonly actor: ActorRef;
+  readonly delegatedBy?: DelegatedBy | undefined;
   readonly authentication: AuditEvent['authentication'] | null;
   /** Set when an outside agent sent the command. The Item that holds its words keeps this. */
   readonly ingress?: 'remote-mcp' | undefined;
@@ -94,14 +102,23 @@ export function text(payload: unknown, field: string): string {
 export const startsWork = ({ kind }: ActorRef): boolean =>
   kind === 'user' || kind === 'integration';
 
+const CommandDelegationSchema = z
+  .object({
+    actor: ActorRefSchema,
+    delegatedBy: DelegatedBySchema.optional(),
+  })
+  .superRefine((value, context) =>
+    validateDelegatedByRelationship(value.actor, value.delegatedBy, context)
+  );
+
 /** Reads who sends a command, and refuses an actor other than the caller. */
 export function parseCommand(payload: unknown): ThreadCommandRequest {
   const { owner, caller } = parseHistoryRequest(payload);
   if (owner.kind !== 'workspace') return refuse('invalid_request', 'owner');
-  const { actor, authentication, ingress } = payload as Partial<ThreadCommandRequest>;
-  const parsedActor = ActorRefSchema.safeParse(actor);
-  if (!parsedActor.success) return refuse('invalid_request', 'actor');
-  assertActorIsCaller(parsedActor.data, caller);
+  const { actor, delegatedBy, authentication, ingress } = payload as Partial<ThreadCommandRequest>;
+  const parsed = CommandDelegationSchema.safeParse({ actor, delegatedBy });
+  if (!parsed.success) return refuse('invalid_request', 'actor');
+  assertActorIsCaller(parsed.data.actor, caller);
   // Audit keeps only a request id of this form, and an expired receipt is proved by Audit.
   const requestId = RequestIdSchema.safeParse((payload as Partial<ThreadCommandRequest>).requestId);
   if (!requestId.success) return refuse('invalid_request', 'request-id');
@@ -110,7 +127,8 @@ export function parseCommand(payload: unknown): ThreadCommandRequest {
     caller,
     contentRoot: text(payload, 'contentRoot'),
     requestId: requestId.data,
-    actor: parsedActor.data,
+    actor: parsed.data.actor,
+    ...(parsed.data.delegatedBy === undefined ? {} : { delegatedBy: parsed.data.delegatedBy }),
     authentication: authentication ?? null,
     ...(ingress === 'remote-mcp' ? { ingress } : {}),
   };
@@ -170,6 +188,7 @@ export function audit(
       ...(turnId ? { turnId } : {}),
       requestId: input.requestId,
       actor: input.actor,
+      ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
       ...(input.authentication ? { authentication: input.authentication } : {}),
       category: 'command',
       action: command,

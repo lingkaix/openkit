@@ -126,7 +126,61 @@ describe('Server audit administration', () => {
     expect(screen.getByText('Request: 019a0000-0000-7000-8000-000000000014')).toBeVisible();
     expect(document.body.textContent).not.toContain('th_019a0000-0000-7000-8000-000000000019');
     expect(document.body.textContent).not.toContain('usr_019a0000-0000-7000-8000-000000000020');
+    expect(document.body.textContent).not.toContain('Delegated by:');
     expect(document.body.textContent).not.toContain(PRIVATE);
+  });
+
+  it('displays the recorded delegation path in order and redacts unsafe values', async () => {
+    const { container, queryClient } = renderScreen(
+      makeClient({
+        'audit.server-list': vi.fn().mockResolvedValue({
+          auditEvents: [
+            {
+              id: 'aud_019a0000-0000-7000-8000-000000000021',
+              category: 'capability',
+              action: 'capability.admit',
+              outcome: 'succeeded',
+              summary: 'Delegated Worker call',
+              actor: {
+                kind: 'agent',
+                id: 'worker_agent',
+                responsibleUserId: 'usr_019a0000-0000-7000-8000-000000000022',
+              },
+              delegatedBy: [
+                {
+                  kind: 'integration',
+                  id: `desktop-agent ${SECRET}`,
+                  responsibleUserId: 'usr_019a0000-0000-7000-8000-000000000022',
+                  displayName: PRIVATE,
+                },
+                {
+                  kind: 'user',
+                  id: 'usr_019a0000-0000-7000-8000-000000000022',
+                },
+              ],
+              workspaceId: 'ws_019a0000-0000-7000-8000-000000000011',
+            },
+          ],
+        }),
+      })
+    );
+    await openRecords();
+    expect(screen.getByText('Actor: agent · worker_agent')).toBeVisible();
+    expect(
+      screen.getByText(
+        'Delegated by: integration · desktop-agent [redacted] -> user · usr_019a0000-0000-7000-8000-000000000022'
+      )
+    ).toBeVisible();
+    const cached = JSON.stringify(
+      queryClient
+        .getQueryCache()
+        .getAll()
+        .map((query) => query.state.data)
+    );
+    expect(container.innerHTML).not.toContain(SECRET);
+    expect(container.innerHTML).not.toContain(PRIVATE);
+    expect(cached).not.toContain(SECRET);
+    expect(cached).not.toContain(PRIVATE);
   });
 
   it('publishes a distinct Settings admin destination and loads both server APIs without Workspace arguments', async () => {

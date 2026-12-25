@@ -16,12 +16,13 @@ export function workerEntry(
   requestId: string,
   { authorize, signal, turnMayBeOver }: ToolUse
 ): OperationInvocationContext {
-  const { workspaceId, threadId, turnId, launchId, triggerActor } = scope;
+  const { workspaceId, threadId, turnId, launchId, triggerActor, delegatedBy } = scope;
   const place = { workspaceId, threadId, turnId };
   const bindings = definition.mutating ? { ...place, requestId } : place;
   return {
     kind: 'worker',
     actor: triggerActor,
+    delegatedBy,
     lineage: { ...place, launchId, packageSnapshotId: snapshotId },
     turnMayBeOver,
     requestId,

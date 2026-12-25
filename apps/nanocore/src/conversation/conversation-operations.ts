@@ -113,6 +113,7 @@ export function createConversationOperations(
       history,
       actor,
       actorRef: context.actorRef,
+      ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
       authentication: context.authentication ?? null,
       ingress: context.ingress,
     };

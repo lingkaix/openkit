@@ -148,7 +148,8 @@ function resolveSchedulerRequestActor(
         !token ||
         token.ownerUserId !== userId ||
         !principal ||
-        !sameActorRef(principal, admission.triggerActor)
+        (admission.triggerActor.kind !== 'agent' &&
+          !sameActorRef(principal, admission.triggerActor))
       )
         return { valid: false };
       return {
@@ -162,7 +163,8 @@ function resolveSchedulerRequestActor(
         },
       };
     }
-    if (admission.triggerActor.kind !== 'user') return { valid: false };
+    if (admission.triggerActor.kind !== 'user' && admission.triggerActor.kind !== 'agent')
+      return { valid: false };
     return {
       valid: true,
       requestActor: {
@@ -175,7 +177,12 @@ function resolveSchedulerRequestActor(
   }
   if (admission.triggerActor.kind === 'integration') return { valid: false };
   if (admission.serverAdminTokenId === null) return { valid: true };
-  if (admission.serverAdminTokenId.length === 0 || admission.triggerActor.kind !== 'user') {
+  const adminUserId = responsibleUserIdForActor(admission.triggerActor);
+  if (
+    admission.serverAdminTokenId.length === 0 ||
+    !adminUserId ||
+    (admission.triggerActor.kind !== 'user' && admission.triggerActor.kind !== 'agent')
+  ) {
     return { valid: false };
   }
   return {
@@ -184,7 +191,7 @@ function resolveSchedulerRequestActor(
       kind: 'token',
       tokenId: admission.serverAdminTokenId,
       tokenScope: 'server-admin',
-      userId: admission.triggerActor.id,
+      userId: adminUserId,
     },
   };
 }

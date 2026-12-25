@@ -434,6 +434,7 @@ export const turnSteerOperations = defineOwnerStorageOperations('History', {
           itemId: item.id,
           requestId,
           actor: ActorRefSchema.parse(actor),
+          ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
           ...(authentication ? { authentication } : {}),
           category: 'command',
           action: 'task.steer',

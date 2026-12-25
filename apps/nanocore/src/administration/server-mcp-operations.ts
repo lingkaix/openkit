@@ -225,6 +225,7 @@ export function createServerMcpOperationImplementations(
     const authentication = context.authentication ?? auditAuthenticationFromActor(actor);
     return {
       actor: context.actorRef,
+      ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
       ...(authentication ? { authentication } : {}),
     };
   };

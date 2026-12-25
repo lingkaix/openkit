@@ -214,6 +214,7 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
             owner,
             threadId: input.threadId,
             triggerActor: actor,
+            ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
             triggerSource: { kind: 'user-input', summary: null },
             error: null,
             agentId: null,
@@ -265,6 +266,7 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
         {
           id: turnId,
           triggerActor: actor,
+          ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
           triggerSource: { kind: 'handoff', summary: 'Task Worker handoff.' },
           ...(input.fileInputs ? { fileInputs: input.fileInputs } : {}),
         },

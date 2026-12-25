@@ -12,7 +12,12 @@ import {
 import { ReasoningEffortSchema } from '../common/reasoning-effort.js';
 import { TimestampSchema } from '../common/timestamps.js';
 import { GitFailureExplanationSchema } from '../errors/failure-explanation.js';
-import { ActorRefSchema, responsibleUserIdForActor } from './actor.js';
+import {
+  ActorRefSchema,
+  DelegatedBySchema,
+  responsibleUserIdForActor,
+  validateDelegatedByRelationship,
+} from './actor.js';
 import { ArtifactMediaTypeSchema, MAX_ARTIFACT_FILE_BYTES } from './artifact.js';
 import { ItemSchema } from './item.js';
 import {
@@ -205,6 +210,8 @@ const TurnBaseSchema = z.object({
   workspaceId: z.never().optional(),
   threadId: ThreadIdSchema,
   triggerActor: ActorRefSchema,
+  /** Evidence of who handed on the work; it grants nothing. */
+  delegatedBy: DelegatedBySchema.optional(),
   /** Sticky context fact, including sessionless Turns. Missing means influenced. */
   externallyInfluenced: z.boolean().optional(),
   items: z.array(ItemSchema),
@@ -241,11 +248,12 @@ export const TurnRecordSchema = TurnBaseSchema.extend({
  * @param context Zod refinement context.
  */
 function refineTurnItemRelationships(
-  turn: Pick<z.infer<typeof TurnRecordSchema>, 'triggerActor' | 'owner'> & {
+  turn: Pick<z.infer<typeof TurnRecordSchema>, 'triggerActor' | 'delegatedBy' | 'owner'> & {
     items: readonly z.infer<typeof ItemSchema>[];
   },
   context: z.RefinementCtx
 ): void {
+  validateDelegatedByRelationship(turn.triggerActor, turn.delegatedBy, context);
   const responsibleUserId = responsibleUserIdForActor(turn.triggerActor);
 
   for (const [index, item] of turn.items.entries()) {

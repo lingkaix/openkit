@@ -377,8 +377,8 @@ export async function openWorkerSecrets(
                 currentVersion: reference.currentVersion,
               };
             },
-            run: async (_decisionId, beforeSubmit) => {
-              const value = await openAllowed(declaration, supply, planId, receiptId);
+            run: async (decisionId, beforeSubmit) => {
+              const value = await openAllowed(declaration, supply, planId, receiptId, decisionId);
               await beforeSubmit();
               return value;
             },
@@ -405,16 +405,22 @@ export async function openWorkerSecrets(
     declaration: RoutedSecret,
     { grant, reference }: Awaited<ReturnType<typeof current>>,
     planId: string,
-    receiptId?: string
+    receiptId?: string,
+    permissionDecisionId?: string
   ): Promise<string> {
     const { grantId } = grant;
     const { referenceId, currentVersion: version } = reference;
+    const workerActor = userId
+      ? ({ kind: 'agent' as const, id: agent.agentId, responsibleUserId: userId } as const)
+      : triggerActor;
     const material = await createVaultUseAuditedBackend({
       backend: vault.backend(),
       db: { dataRoot, scope: 'workspace', workspaceId },
       ownerScope: 'workspace',
       workspaceId,
-      actor: triggerActor,
+      actor: workerActor,
+      ...(scope.delegatedBy ? { delegatedBy: scope.delegatedBy } : {}),
+      ...(permissionDecisionId ? { permissionDecisionId } : {}),
       resolvingPath: 'grant',
       ...{ grantId, planId, launchId, ...(receiptId ? { receiptId } : {}) },
     })

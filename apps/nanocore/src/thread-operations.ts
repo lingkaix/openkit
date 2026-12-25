@@ -75,6 +75,7 @@ export function createThreadOperations(dataRoot: string, ports: ThreadOperationP
   });
   const sender = (context: AdmittedOperationContext) => ({
     actor: context.actorRef,
+    ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
     authentication: context.authentication ?? null,
   });
   const messages = async (

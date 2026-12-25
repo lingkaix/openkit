@@ -10,6 +10,7 @@ import {
   CapabilityCallSchema,
   CapabilityCallStatusSchema,
   canonicalJsonText,
+  DelegatedBySchema,
   type GatewayRouteLineageEntry,
   GatewayRouteLineageEntrySchema,
   type ReasoningEffort,
@@ -211,6 +212,7 @@ export interface CapabilityCallLedgerRecord extends CapabilityCall {
 export interface GatewayCallContext {
   workspaceId: string;
   authorityActor: ActorRef | null;
+  delegatedBy?: AuditEvent['delegatedBy'];
   authentication?: AuditEvent['authentication'];
   threadId?: string | null;
   turnId?: string | null;
@@ -363,6 +365,7 @@ const CallContextInputSchema = z
       .strict()
       .optional(),
     authorityActor: z.unknown().nullable().optional(),
+    delegatedBy: DelegatedBySchema.optional(),
     authentication: z.unknown().optional(),
     threadId: z.string().nullable().optional(),
     turnId: z.string().nullable().optional(),
@@ -889,7 +892,7 @@ export function findCapabilityCallByIdInTx(
 export function readCapabilityAdmissionAttributionInTx(
   tx: StorageReadTx,
   callId: string
-): Pick<AuditEvent, 'actor' | 'authentication' | 'requestId'> {
+): Pick<AuditEvent, 'actor' | 'delegatedBy' | 'authentication' | 'requestId'> {
   const row = tx.get(
     "SELECT * FROM audit_events WHERE capability_call_id = ? AND action = 'capability.admit' ORDER BY created_at, audit_event_id LIMIT 1",
     callId
@@ -898,6 +901,7 @@ export function readCapabilityAdmissionAttributionInTx(
   return {
     requestId: event?.requestId ?? null,
     actor: event?.actor ?? null,
+    ...(event?.delegatedBy ? { delegatedBy: event.delegatedBy } : {}),
     ...(event?.authentication ? { authentication: event.authentication } : {}),
   };
 }
@@ -1077,6 +1081,7 @@ export function startCapabilityCallInTx(
   });
   const {
     authorityActor: _authorityActor,
+    delegatedBy: _delegatedBy,
     authentication: _authentication,
     ...safeContext
   } = context;
@@ -1197,6 +1202,7 @@ export function startCapabilityCallInTx(
     const auditEvent = prepareAuditEvent({
       action: 'capability.admit',
       actor: incomingActor,
+      ...(context.delegatedBy ? { delegatedBy: context.delegatedBy } : {}),
       ...(context.authentication ? { authentication: context.authentication } : {}),
       agentId: protocolCall.agentId,
       launchId: protocolCall.launchId,

@@ -1,5 +1,6 @@
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
+  type DelegatedBy,
   POLICY_OPERATION_REFERENCE_INPUT_V1,
   type PolicyDocumentV1,
   PolicySubjectV1Schema,
@@ -61,6 +62,8 @@ export interface WorkspaceVaultCaller {
   readonly subject: Pick<PolicyProposal['subject'], 'actor' | 'credentialKind' | 'process'>;
   /** Others whose restrictions count too, for example the Agent of a Worker. */
   readonly restrictingPrincipals?: PolicyProposal['restrictingPrincipals'];
+  /** Evidence of who handed on the work for non-User actors; grants nothing. */
+  readonly auditDelegatedBy?: DelegatedBy | undefined;
   /** Decides the right of this person now, without the saved Policy. */
   readonly decideRight: () => PolicyDecision;
   /** Fails when the entry of the caller does not hold any more. */
@@ -84,6 +87,7 @@ export function governWorkspaceVaultEffect<T>(
     {
       userId: actor.userId,
       subject: { actor: context.actorRef, credentialKind: actor.kind, process: null },
+      ...(context.delegatedBy ? { auditDelegatedBy: context.delegatedBy } : {}),
       decideRight: () =>
         evaluateProductAuthorization(
           coreDb,
@@ -166,6 +170,7 @@ export async function decideWorkspaceVaultEffect<T>(
     proposal,
     authorizationRevision,
     resourceSummary: references,
+    ...(caller.auditDelegatedBy ? { auditDelegatedBy: caller.auditDelegatedBy } : {}),
     ...lineage,
     authorCurrent,
     anchorCurrent: (anchor) =>

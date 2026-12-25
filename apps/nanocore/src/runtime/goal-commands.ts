@@ -9,6 +9,7 @@ import {
 import { GoalActorContextSchema, type GoalView, GoalViewSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
@@ -575,12 +576,15 @@ function write<K extends GoalCommand>(operation: K) {
       const { workspaceId, threadId, goalId } = addressOf(input);
       const turnId = coordinatorTurnOf(input);
       const { userId } = input.actor;
+      const auditActor = turnId
+        ? ({ kind: 'agent', id: GOAL_COORDINATOR_AGENT_ID, responsibleUserId: userId } as const)
+        : ({ kind: 'user', id: userId } as const);
+      const delegatedBy = resolveDelegatedBy({ kind: 'direct', actor: auditActor });
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({
-          actor: turnId
-            ? { kind: 'agent', id: GOAL_COORDINATOR_AGENT_ID, responsibleUserId: userId }
-            : { kind: 'user', id: userId },
+          actor: auditActor,
+          ...(delegatedBy ? { delegatedBy } : {}),
           ...(turnId ? { turnId } : {}),
           workspaceId,
           threadId,

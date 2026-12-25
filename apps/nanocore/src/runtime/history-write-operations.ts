@@ -14,7 +14,10 @@ import {
 import { z } from 'zod';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { recordOccurrenceAcceptanceInTx } from '../storage/automation-storage-ops.js';
+import {
+  occurrenceDelegatedByInTx,
+  recordOccurrenceAcceptanceInTx,
+} from '../storage/automation-storage-ops.js';
 import {
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
@@ -572,12 +575,14 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       };
       const writer = writerOf(ctx, input);
       reopenArchiveStoppedChatAgentInThread(writer, occurrence.snapshot.threadId);
+      const delegatedBy = occurrenceDelegatedByInTx(ctx.tx, workspaceId, occurrence);
       createTurn(writer, thread, {
         turn: {
           id: occurrence.turnId,
           owner: input.owner,
           threadId: occurrence.snapshot.threadId,
           triggerActor: occurrence.snapshot.actor,
+          ...(delegatedBy === undefined ? {} : { delegatedBy }),
           error: null,
           agentId: resolvedAgentId,
           agentProfileId: resolvedProfileId,

@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   type AuditEvent,
   allocateEntityId,
+  type DelegatedBy,
   readRetainedV1,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -13,6 +14,7 @@ import {
   UpdateAutomationRequestSchema,
 } from '@openkit/protocol/retained';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import {
   nextRecurringNominal,
@@ -467,6 +469,40 @@ function commitWriteOnceOutcomeInTx(
   return readBack.occurrence;
 }
 
+/** Computes `delegatedBy` for an Automation occurrence from its verified schedule or source poll Turn. */
+export function occurrenceDelegatedByInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  occurrence: RecurringOccurrence
+): DelegatedBy | undefined {
+  if (occurrence.source.kind === 'slot') {
+    return resolveDelegatedBy({ kind: 'direct', actor: occurrence.snapshot.actor });
+  }
+  const pollTurn = readTurnRow(
+    tx,
+    { kind: 'workspace', workspaceId },
+    occurrence.source.sourceTurnId
+  )?.turn;
+  if (!pollTurn?.agentId) return undefined;
+  const pollWorkerActor = {
+    kind: 'agent' as const,
+    id: pollTurn.agentId,
+    responsibleUserId: occurrence.snapshot.actor.responsibleUserId,
+  };
+  const pollWorkerDelegatedBy = resolveDelegatedBy({
+    kind: 'handover',
+    actor: pollWorkerActor,
+    previousActor: pollTurn.triggerActor,
+    previousDelegatedBy: pollTurn.delegatedBy,
+  });
+  return resolveDelegatedBy({
+    kind: 'handover',
+    actor: occurrence.snapshot.actor,
+    previousActor: pollWorkerActor,
+    previousDelegatedBy: pollWorkerDelegatedBy,
+  });
+}
+
 /**
  * Execution's single write-once guarded acceptance update, called inside History's
  * `history.turn.create-for-automation` Workspace transaction right after creating/re-reading the
@@ -515,6 +551,7 @@ export function recordOccurrenceAcceptanceInTx(
     at: input.now,
   };
   const settled = commitWriteOnceOutcomeInTx(tx, loaded, outcome);
+  const delegatedBy = occurrenceDelegatedByInTx(tx, input.workspaceId, settled);
   appendAuditEvent(
     tx,
     prepareAuditEvent({
@@ -523,6 +560,7 @@ export function recordOccurrenceAcceptanceInTx(
       turnId: settled.turnId,
       requestId: settled.requestId,
       actor: settled.snapshot.actor,
+      ...(delegatedBy === undefined ? {} : { delegatedBy }),
       category: 'system',
       action: 'automation.admission.accepted',
       resource: `automation-occurrence:${settled.id}`,
@@ -712,6 +750,7 @@ function recordOccurrenceRefusalInTx(
     reason,
   };
   const settled = commitWriteOnceOutcomeInTx(tx, loaded, outcome);
+  const delegatedBy = occurrenceDelegatedByInTx(tx, payload.workspaceId, settled);
   appendAuditEvent(
     tx,
     prepareAuditEvent({
@@ -720,6 +759,7 @@ function recordOccurrenceRefusalInTx(
       turnId: settled.turnId,
       requestId: settled.requestId,
       actor: settled.snapshot.actor,
+      ...(delegatedBy === undefined ? {} : { delegatedBy }),
       category: 'system',
       action: 'automation.admission.refused',
       resource: `automation-occurrence:${settled.id}`,
@@ -1132,6 +1172,7 @@ function scanWorkspaceSchedulesInTx(
           });
         }
       } else {
+        const delegatedBy = occurrenceDelegatedByInTx(tx, workspaceId, occurrence);
         appendAuditEvent(
           tx,
           prepareAuditEvent({
@@ -1140,6 +1181,7 @@ function scanWorkspaceSchedulesInTx(
             turnId: occurrence.turnId,
             requestId: occurrence.requestId,
             actor: occurrence.snapshot.actor,
+            ...(delegatedBy === undefined ? {} : { delegatedBy }),
             category: 'system',
             action: 'automation.fire',
             resource: `automation-occurrence:${occurrence.id}`,
@@ -1320,6 +1362,7 @@ function recordEventOccurrenceInTx(
     createdAt: payload.timestamp,
     outcome: null,
   };
+  const delegatedBy = occurrenceDelegatedByInTx(tx, payload.workspaceId, occurrence);
   const env = writeRetainedV1(occurrence);
   tx.run(
     `INSERT INTO recurring_occurrences (
@@ -1340,6 +1383,7 @@ function recordEventOccurrenceInTx(
       turnId: occurrence.turnId,
       requestId: occurrence.requestId,
       actor: occurrence.snapshot.actor,
+      ...(delegatedBy === undefined ? {} : { delegatedBy }),
       category: 'system',
       action: 'automation.fire',
       resource: `automation-occurrence:${occurrence.id}`,

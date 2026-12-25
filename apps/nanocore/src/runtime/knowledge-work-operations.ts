@@ -1,6 +1,8 @@
 import {
   type ActorRef,
   ActorRefSchema,
+  type DelegatedBy,
+  DelegatedBySchema,
   deriveEntityId,
   type Item,
   responsibleUserIdForActor,
@@ -10,6 +12,7 @@ import {
 } from '@openkit/protocol';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import type { ContentOwner } from '../storage/content-body.js';
 import {
@@ -46,6 +49,7 @@ import { refuse, visibleThread } from './thread-command-operations.js';
 interface KnowledgeWorkRequest extends HistoryRequest {
   readonly contentRoot: string;
   readonly actor: ActorRef;
+  readonly delegatedBy?: DelegatedBy | undefined;
   readonly name: string;
   readonly request: string;
   /** The running work that asks, or null when a person asks directly. */
@@ -169,6 +173,7 @@ function maintenanceThreadId(
 const requestOf = z.looseObject({
   contentRoot: z.string().min(1),
   actor: ActorRefSchema,
+  delegatedBy: DelegatedBySchema.optional(),
   name: z.string().min(1),
   request: z.string().min(1),
   asking: z.object({ threadId: ThreadIdSchema, turnId: TurnIdSchema.optional() }).nullable(),
@@ -280,6 +285,7 @@ function begin(
       owner,
       threadId,
       triggerActor: actor,
+      ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
       triggerSource: {
         kind: 'system-input',
         summary: input.trigger === 'schedule' ? SCHEDULED_MAINTENANCE_SUMMARY : `${name}.`,
@@ -419,6 +425,18 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
       const { owner } = input;
       const threadId = maintenanceThreadId(ctx.tx, owner, audience);
       const turnId = maintenanceTurnId(input);
+      const auditActor: ActorRef =
+        input.trigger === 'schedule'
+          ? {
+              kind: 'system',
+              id: 'knowledge-manager',
+              responsibleUserId: responsibleUserIdForActor(input.actor),
+            }
+          : input.actor;
+      const auditDelegatedBy =
+        input.trigger === 'schedule'
+          ? resolveDelegatedBy({ kind: 'direct', actor: auditActor })
+          : input.delegatedBy;
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({
@@ -427,14 +445,8 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
           turnId,
           requestId: maintenanceEffectRequestId(turnId),
           // A scheduled run records the schedule as its starter.
-          actor:
-            input.trigger === 'schedule'
-              ? {
-                  kind: 'system',
-                  id: 'knowledge-manager',
-                  responsibleUserId: responsibleUserIdForActor(input.actor),
-                }
-              : input.actor,
+          actor: auditActor,
+          ...(auditDelegatedBy === undefined ? {} : { delegatedBy: auditDelegatedBy }),
           action: MAINTENANCE_ADMITTED,
           resource: `knowledge-notebook:${input.notebookRevision}`,
           outcome: 'succeeded',

@@ -7,7 +7,7 @@ import {
   recordUserAuditEvent,
   recordWorkspaceAuditEvent,
 } from '../audit-events.js';
-import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
+import { auditAuthenticationFromActor, resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import type { CoreDb, UserScope, WorkspaceDb } from '../storage/db.js';
 import type { VAULT_ADMIN_ACTIONS } from '../storage/vault-native-codecs.js';
@@ -54,13 +54,20 @@ export async function recordVaultAdminAuditEvent(
   const auditEventId = input.auditEventId ?? allocateEntityId('aud');
   const severity = input.severity ?? (input.outcome === 'succeeded' ? 'info' : 'warning');
   const now = input.now ?? new Date();
+  const actor =
+    input.actor?.kind === 'token' && input.actor.tokenId
+      ? {
+          kind: 'integration' as const,
+          id: input.actor.tokenId,
+          responsibleUserId: input.actor.userId,
+        }
+      : input.actor
+        ? { kind: 'user' as const, id: input.actor.userId }
+        : null;
+  const delegatedBy = actor ? resolveDelegatedBy({ kind: 'direct', actor }) : undefined;
   await recordServerAuditEvent(input.coreDb.dataRoot, {
-    actor:
-      input.actor?.kind === 'token' && input.actor.tokenId
-        ? { kind: 'integration', id: input.actor.tokenId, responsibleUserId: input.actor.userId }
-        : input.actor
-          ? { kind: 'user', id: input.actor.userId }
-          : null,
+    actor,
+    ...(delegatedBy === undefined ? {} : { delegatedBy }),
     ...(input.actor ? { authentication: auditAuthenticationFromActor(input.actor) } : {}),
     kernelEvidence: { kind: 'vault.admin', backendKind: input.backendKind },
     action: input.action,
@@ -83,13 +90,20 @@ export function prepareVaultAdminAudit(input: Omit<RecordVaultAdminAuditEventInp
   const auditEventId = input.auditEventId ?? allocateEntityId('aud');
   const severity = input.severity ?? (input.outcome === 'succeeded' ? 'info' : 'warning');
   const now = input.now ?? new Date();
+  const actor =
+    input.actor?.kind === 'token' && input.actor.tokenId
+      ? {
+          kind: 'integration' as const,
+          id: input.actor.tokenId,
+          responsibleUserId: input.actor.userId,
+        }
+      : input.actor
+        ? { kind: 'user' as const, id: input.actor.userId }
+        : null;
+  const delegatedBy = actor ? resolveDelegatedBy({ kind: 'direct', actor }) : undefined;
   const audit = prepareAuditEvent({
-    actor:
-      input.actor?.kind === 'token' && input.actor.tokenId
-        ? { kind: 'integration', id: input.actor.tokenId, responsibleUserId: input.actor.userId }
-        : input.actor
-          ? { kind: 'user', id: input.actor.userId }
-          : null,
+    actor,
+    ...(delegatedBy === undefined ? {} : { delegatedBy }),
     authentication: input.actor ? auditAuthenticationFromActor(input.actor) : undefined,
     kernelEvidence: { kind: 'vault.admin', backendKind: input.backendKind },
     action: input.action,

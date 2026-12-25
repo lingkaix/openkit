@@ -4,10 +4,15 @@ import {
   type OperationId,
   operationUsesBootstrapSecret,
 } from '@openkit/app-api-schemas';
-import { responsibleUserIdForActor, UserIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import {
+  type DelegatedBy,
+  responsibleUserIdForActor,
+  UserIdSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { accessTokenActor, type OpenKitAccessTokenRecord } from './auth/access-token-store.js';
-import { auditAuthenticationFromActor } from './auth/audit-attribution.js';
+import { auditAuthenticationFromActor, resolveDelegatedBy } from './auth/audit-attribution.js';
 import type { Actor } from './auth/identity.js';
 import { resolveWorkspaceAuthoritySnapshot } from './auth/identity-port.js';
 import {
@@ -46,6 +51,7 @@ import { admittedPolicyWrites } from './policy/admitted-document.js';
 import { SELF_PROTECTIVE_OPERATIONS } from './policy/default-policy.js';
 import { PolicyInterception } from './policy/interception.js';
 import { isActionConditionRight } from './policy/statements.js';
+import { GOAL_COORDINATOR_AGENT_ID } from './runtime/core-run-turns.js';
 import { readGateLineage } from './runtime/gate.js';
 import {
   closedThreadsOf,
@@ -92,6 +98,7 @@ export interface AdmissionReaders {
     | (WorkerAgent & {
         readonly authority: WorkspaceAuthority;
         readonly people: readonly string[];
+        readonly delegatedBy?: DelegatedBy | undefined;
       })
     | null
   >;
@@ -259,6 +266,7 @@ function requireReader<K extends keyof AdmissionReaders>(
 /** Identity fields that a caller may never supply. */
 const TRUSTED_FIELDS = [
   'actor',
+  'delegatedBy',
   'userId',
   'triggerActor',
   'entryScope',
@@ -561,6 +569,18 @@ function identify<Entry extends OwnedEntry>(
 ): Caller<Entry> {
   if (entry.kind === 'worker')
     return { entry, actorRef: entry.actor, token: null, memory: undefined };
+  if (entry.kind === 'coordinator') {
+    return {
+      entry,
+      actorRef: {
+        kind: 'agent',
+        id: GOAL_COORDINATOR_AGENT_ID,
+        responsibleUserId: entry.actor.userId,
+      },
+      token: null,
+      memory: undefined,
+    };
+  }
   const { actor } = entry;
   const token =
     actor.kind === 'token' && actor.tokenId
@@ -636,9 +656,22 @@ async function admit(
   if (AGENT_WORK.has(id)) requireAgentWork(owner);
 
   const { observeSuccessStatus } = entry;
+  const admittedActorRef =
+    entry.kind === 'worker' && admission.worker
+      ? ({
+          kind: 'agent',
+          id: admission.worker.agentId,
+          responsibleUserId: responsibleUserIdForActor(entry.actor),
+        } as const)
+      : actorRef;
+  const delegatedBy =
+    entry.kind === 'worker'
+      ? admission.worker?.delegatedBy
+      : resolveDelegatedBy({ kind: 'direct', actor: admittedActorRef });
   return {
     ...entry,
-    actorRef,
+    actorRef: admittedActorRef,
+    ...(delegatedBy === undefined ? {} : { delegatedBy }),
     caller: admission.caller,
     modelRole: modelRoleOf(entry),
     ...(entry.kind === 'public'
@@ -717,6 +750,7 @@ async function requireExposure(
 interface ScopeAdmission {
   readonly scope: AdmittedOperationScope;
   readonly caller: StorageCaller;
+  readonly worker?: WorkerPermission | undefined;
   readonly lineage?: OperationLineage | undefined;
   readonly approvalRequirement?: ApprovalRequirement | undefined;
   /** Workspace that the operation changes. It must be active. */
@@ -972,6 +1006,7 @@ async function admitWorkspace(
   return {
     scope: { kind: 'workspace', workspaceId },
     caller: await threadReader(owner, entry, [workspaceId], worker),
+    ...(worker ? { worker } : {}),
     lineage,
     approvalRequirement: permission.approvalRequirement,
     ...(needsActiveWorkspace(id, definition) ? { changesWorkspaceId: workspaceId } : {}),

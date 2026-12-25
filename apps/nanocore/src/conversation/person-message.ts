@@ -1,5 +1,5 @@
 import type { SubmitConversationRequest } from '@openkit/app-api-schemas';
-import type { ActorRef, Item, Thread, Turn } from '@openkit/protocol';
+import type { ActorRef, DelegatedBy, Item, Thread, Turn } from '@openkit/protocol';
 import { openArtifactContent, readArtifact } from '../artifacts.js';
 import type { Actor } from '../auth/identity.js';
 import type { CoreServices } from '../composition/core-module.js';
@@ -36,6 +36,7 @@ export interface PersonMessage {
   readonly history: WorkspaceHistoryScope;
   readonly actor: Actor;
   readonly actorRef: ActorRef;
+  readonly delegatedBy?: DelegatedBy | undefined;
   readonly authentication: ConversationMessage['authentication'];
   readonly ingress?: ConversationMessage['ingress'];
 }
@@ -58,13 +59,23 @@ export const conditionsOf = ({
 /** What a message to Core itself stores, and what a repeat of it must name again. */
 export function submissionOf(
   { runtimeConfig }: CoreServices,
-  { actor, actorRef, authentication, history, ingress, request, thread }: PersonMessage,
+  {
+    actor,
+    actorRef,
+    delegatedBy,
+    authentication,
+    history,
+    ingress,
+    request,
+    thread,
+  }: PersonMessage,
   /** Who answers it, or null when it goes to work that has a Turn of its own. */
   { agentId, name }: { readonly agentId: string | null; readonly name: string }
 ): ConversationMessage {
   return {
     userId: actor.userId,
     actor: actorRef,
+    ...(delegatedBy === undefined ? {} : { delegatedBy }),
     authentication,
     ingress,
     requestId: request.requestId,

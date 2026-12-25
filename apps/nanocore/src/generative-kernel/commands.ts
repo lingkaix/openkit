@@ -63,6 +63,7 @@ export function appSender(context: AdmittedOperationContext): Sender {
   const source = callingWork(context);
   return {
     actor: context.actorRef,
+    ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
     authentication: context.authentication,
     threadId: source?.threadId ?? null,
     turnId: source?.turnId ?? null,

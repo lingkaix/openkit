@@ -43,6 +43,8 @@ export const auditEvents = sqliteTable(
     requestId: text('request_id'),
     /** Exact JSON-encoded actor reference when retained by the owning database. */
     actorJson: text('actor_json'),
+    /** Evidence of who handed on the work to a non-User actor; grants nothing. */
+    delegatedByJson: text('delegated_by_json'),
     /** Allowlisted authentication kind and non-secret credential record id. */
     authenticationJson: text('authentication_json'),
     /** Exact JSON-encoded subject reference when retained by the owning database. */

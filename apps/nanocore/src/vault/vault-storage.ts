@@ -136,7 +136,7 @@ const VaultOriginSchema = z
   })
   .strict();
 
-const PreparedAuditSchema = KernelAuditEventSchema.extend({
+const PreparedAuditSchema = KernelAuditEventSchema.safeExtend({
   createdAt: z.string().min(1),
   occurredAt: z.string().min(1),
 });

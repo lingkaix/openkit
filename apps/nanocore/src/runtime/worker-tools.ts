@@ -434,6 +434,9 @@ export function createWorkerTools(
         workspaceDb: { scope: 'workspace', dataRoot, workspaceId },
         document,
         proposal,
+        ...(environment.scope.delegatedBy === undefined
+          ? {}
+          : { auditDelegatedBy: environment.scope.delegatedBy }),
         authorizationRevision: policyDigest({ kernel: worker.kernel, policyRevision }),
         resourceSummary: { serverId: server.id, toolName },
         contextSummary: { threadId, turnId, packageSnapshotId: environment.snapshotId },
@@ -762,6 +765,10 @@ export function createWorkerTools(
       now: new Date().toISOString(),
     });
     const responsibleUserId = responsibleUserIdForActor(triggerActor);
+    const workerActor = responsibleUserId
+      ? ({ kind: 'agent' as const, id: agentId, responsibleUserId } as const)
+      : triggerActor;
+    const workerDelegatedBy = environment.scope.delegatedBy;
     /** What Policy decided about a call to a server of the team, without arguments or a secret. */
     const decidedOf = (
       { policyRevision, refusal }: Checked<unknown>,
@@ -771,7 +778,8 @@ export function createWorkerTools(
       action: 'tool.use',
       result: refusal ? 'deny' : 'allow',
       reasonCode: refusal ? (refusal.code ?? 'mcp_call_denied') : 'workspace_role_allows_tool_use',
-      auditActor: triggerActor,
+      auditActor: workerActor,
+      ...(workerDelegatedBy ? { auditDelegatedBy: workerDelegatedBy } : {}),
       subjectSummary: { responsibleUserId, agentId },
       resourceSummary: { serverId: server.id, toolName },
       contextSummary: {
@@ -828,7 +836,8 @@ export function createWorkerTools(
       callId: id,
       context: {
         workspaceId,
-        authorityActor: triggerActor,
+        authorityActor: workerActor,
+        ...(workerDelegatedBy ? { delegatedBy: workerDelegatedBy } : {}),
         threadId,
         turnId,
         agentId,

@@ -4,14 +4,17 @@ import {
   ArtifactIdSchema,
   AutomationIdSchema,
   CapabilityCallIdSchema,
+  DELEGATED_BY_MAX_ENTRIES,
   DeploymentIdSchema,
   ItemIdSchema,
   RETAINED_FORMAT_VERSION,
   RetrievalTraceIdSchema,
+  refineDelegatedByEntries,
   ThreadIdSchema,
   TimestampSchema,
   TurnIdSchema,
   UserIdSchema,
+  validateDelegatedByRelationship,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
@@ -60,6 +63,12 @@ const StoredActorV1Schema = z.union([
     })
     .strip(),
 ]);
+
+const StoredDelegatedByV1Schema = z
+  .array(StoredActorV1Schema)
+  .min(1)
+  .max(DELEGATED_BY_MAX_ENTRIES)
+  .superRefine((entries, context) => refineDelegatedByEntries(entries, context));
 
 const StoredKnowledgeOwnerV1Schema = z.union([
   z.object({ kind: z.literal('user'), userId: UserIdSchema }).strict(),
@@ -222,6 +231,7 @@ export const StoredTurnPayloadV1Shape = {
   workspaceId: z.never().optional(),
   threadId: ThreadIdSchema,
   triggerActor: StoredActorV1Schema,
+  delegatedBy: StoredDelegatedByV1Schema.optional(),
   externallyInfluenced: z.boolean().optional(),
   fileInputs: StoredTurnFileInputsV1Schema.optional(),
   error: z
@@ -277,14 +287,18 @@ export const StoredTurnPayloadV1Shape = {
     .optional(),
 };
 
-/** Turn metadata admits no Item payloads; native loading reconstructs and validates Item relationships. */
-export const StoredTurnV1Schema = z
+const StoredTurnBaseV1Schema = z
   .object({
     schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
     ...StoredTurnPayloadV1Shape,
     items: z.array(z.never()).max(0).optional(),
   })
   .strip();
+
+/** Turn metadata admits no Item payloads; native loading reconstructs and validates Item relationships. */
+export const StoredTurnV1Schema = StoredTurnBaseV1Schema.superRefine((turn, context) =>
+  validateDelegatedByRelationship(turn.triggerActor, turn.delegatedBy, context)
+);
 
 /** The native column is the only lifecycle state. Event snapshots use the public view above. */
 export const TurnStateSchema = z.enum([
@@ -304,7 +318,7 @@ export const StoredKnowledgeTraceV1Schema = z
   .strip();
 export type StoredKnowledgeTrace = z.infer<typeof StoredKnowledgeTraceV1Schema>;
 
-export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
+export const StoredTurnRowV1Schema = StoredTurnBaseV1Schema.omit({
   status: true,
 })
   .extend({
@@ -347,6 +361,9 @@ export const StoredTurnRowV1Schema = StoredTurnV1Schema.omit({
     ({ knowledgeTraces = [] }) =>
       new Set(knowledgeTraces.map(({ id }) => id)).size === knowledgeTraces.length,
     { message: 'A Turn names each retrieval trace once.' }
+  )
+  .superRefine((turn, context) =>
+    validateDelegatedByRelationship(turn.triggerActor, turn.delegatedBy, context)
   );
 
 /** Whether a Turn lost the list of its retrieval traces. The feature stays and says that it had one. */

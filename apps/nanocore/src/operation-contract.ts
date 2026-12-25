@@ -4,7 +4,7 @@ import type {
   OperationInput,
   OperationOutput,
 } from '@openkit/app-api-schemas';
-import type { ActorRef, AuditEvent } from '@openkit/protocol';
+import type { ActorRef, AuditEvent, DelegatedBy } from '@openkit/protocol';
 import type { z } from 'zod';
 import type { Actor } from './auth/identity.js';
 import { OperationError } from './operation-error.js';
@@ -53,6 +53,8 @@ export type OperationInvocationContext = OperationRequestFacts &
     | {
         readonly kind: 'worker';
         readonly actor: ActorRef;
+        /** Verified Worker hand-over chain from the frozen AEP; undefined when absent (pre-update). */
+        readonly delegatedBy?: DelegatedBy | undefined;
         readonly lineage: SchedulerExecutionLineage;
         /** Set by Core alone, for a call that a person approved and whose Turn can be over. */
         readonly turnMayBeOver?: boolean;
@@ -81,6 +83,8 @@ export type AdmittedOperationContext = Exclude<
   { kind: 'bootstrap' }
 > & {
   readonly actorRef: ActorRef;
+  /** Evidence of who handed on the work for non-User actors; grants nothing. */
+  readonly delegatedBy?: DelegatedBy | undefined;
   /** On whose authority storage reads and writes of this call run. Pass it on; never build another. */
   readonly caller: StorageCaller;
   /** Single owner classifying whether this call is model-driven (`modelRoleOf`), or null for non-model callers. */

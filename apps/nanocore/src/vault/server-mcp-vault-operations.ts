@@ -182,6 +182,7 @@ export function createServerMcpVaultOperationImplementations(
     auditEventId: allocateEntityId('aud'),
     workspaceId: null,
     actor: context.actorRef,
+    ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
     ...(context.authentication ? { authentication: context.authentication } : {}),
     requestId,
     action: `vault.server-mcp-${change}`,
@@ -334,6 +335,7 @@ export function createServerMcpVaultOperationImplementations(
         const audit = prepareAuditEvent({
           workspaceId: null,
           actor: context.actorRef,
+          ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
           ...(context.authentication ? { authentication: context.authentication } : {}),
           requestId: input.requestId,
           action: 'vault.server-mcp-secret-revoke',
@@ -438,6 +440,7 @@ export function createServerMcpVaultOperationImplementations(
         const audit = prepareAuditEvent({
           workspaceId: null,
           actor: context.actorRef,
+          ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
           ...(context.authentication ? { authentication: context.authentication } : {}),
           requestId: input.requestId,
           action: 'vault.server-mcp-grant-create',
@@ -489,6 +492,7 @@ export function createServerMcpVaultOperationImplementations(
         const audit = prepareAuditEvent({
           workspaceId: null,
           actor: context.actorRef,
+          ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
           ...(context.authentication ? { authentication: context.authentication } : {}),
           requestId: input.requestId,
           action: 'vault.server-mcp-grant-revoke',
@@ -519,6 +523,7 @@ export function createServerMcpVaultOperationImplementations(
         const audit = prepareAuditEvent({
           workspaceId: null,
           actor: context.actorRef,
+          ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
           ...(context.authentication ? { authentication: context.authentication } : {}),
           requestId: input.requestId,
           action: 'vault.server-mcp-grant-narrow',

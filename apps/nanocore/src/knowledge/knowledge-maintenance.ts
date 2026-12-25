@@ -1,8 +1,13 @@
 import { KnowledgeNotebookPathSchema, operationToolName } from '@openkit/app-api-schemas';
 import type { KnowledgeMaintenance } from '@openkit/config-schema';
-import { compareCodeUnits, type KnowledgeOwnerScope } from '@openkit/protocol';
+import {
+  compareCodeUnits,
+  type KnowledgeOwnerScope,
+  responsibleUserIdForActor,
+} from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
@@ -679,6 +684,18 @@ export function createNotebookMaintenance(
     const { runsIn: owner } = home;
     const { requestId, workspaceId: askedIn, ...conditions } = task.input;
     const { caller, actorRef, signal } = context;
+    if (!isScheduledMaintenance(requestId)) {
+      resolveDelegatedBy({
+        kind: 'handover',
+        actor: {
+          kind: 'agent',
+          id: KNOWLEDGE_MANAGER_AGENT_ID,
+          responsibleUserId: responsibleUserIdForActor(actorRef),
+        },
+        previousActor: actorRef,
+        previousDelegatedBy: context.delegatedBy,
+      });
+    }
     // The run and its result outlive the caller's connection.
     const history: HistoryScope = { dataRoot, owner, caller };
     const isAskedHere = home.ownerScope.kind === 'workspace';
@@ -694,6 +711,7 @@ export function createNotebookMaintenance(
         notebookRevision: await home.currentRevision(),
         contentRoot: contentMount(dataRoot, owner).root,
         actor: actorRef,
+        ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
         name: home.threadName,
         request: instructionsOf(home, task),
         asking: isAskedHere ? asking : null,

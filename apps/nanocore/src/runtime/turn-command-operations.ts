@@ -181,7 +181,7 @@ export function admitWorkerTurnEffects(
 export function admitWorkerTurn(
   writer: HistoryWriter,
   thread: ThreadRow,
-  turn: Pick<Turn, 'id' | 'triggerActor' | 'fileInputs'> & {
+  turn: Pick<Turn, 'id' | 'triggerActor' | 'delegatedBy' | 'fileInputs'> & {
     readonly triggerSource: NonNullable<Turn['triggerSource']>;
   },
   facts: WorkerTurnFacts,
@@ -349,6 +349,7 @@ function startCommand(command: StartCommand) {
         {
           id,
           triggerActor: input.actor,
+          ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
           triggerSource:
             command === 'task.start'
               ? { kind: 'handoff', summary: 'Task Worker handoff.' }

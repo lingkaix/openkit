@@ -7,6 +7,7 @@ import {
   AuditAuthenticationSchema,
   AuditEventIdSchema,
   allocateEntityId,
+  DelegatedBySchema,
   deriveEntityId,
   isEntityId,
   PermissionDecisionIdSchema,
@@ -82,6 +83,7 @@ export const PreparedControlPermissionDecisionSchema = z
     approvalId: z.string().nullable().optional(),
     auditEventId: z.string().nullable().optional(),
     auditActor: ActorRefSchema.nullable().optional(),
+    auditDelegatedBy: DelegatedBySchema.optional(),
     now: TimestampSchema,
   })
   .strict();
@@ -701,6 +703,9 @@ export function recordProductPermissionDecisionInTx(
       prepareAuditEvent({
         action: 'permission.decision',
         actor: decision.auditActor ?? null,
+        ...(decision.auditDelegatedBy === undefined
+          ? {}
+          : { delegatedBy: decision.auditDelegatedBy }),
         auditEventId,
         category: 'approval',
         capabilityCallId: optionalStringField(decision.contextSummary, 'capabilityCallId'),

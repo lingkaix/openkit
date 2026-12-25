@@ -411,6 +411,7 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
           owner,
           threadId,
           triggerActor: actor,
+          ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
           triggerSource: { kind: 'user-input', summary: null },
           error: null,
           agentId: input.agentId,

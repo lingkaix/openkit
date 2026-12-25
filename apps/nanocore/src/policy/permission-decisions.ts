@@ -88,6 +88,8 @@ export interface RecordProductPermissionDecisionInput<User extends UserScope = U
   auditEventId?: string | null;
   /** Actor stored on an automatically linked audit event when available. */
   auditActor?: AuditEvent['actor'];
+  /** Delegation chain stored on an automatically linked audit event when available. */
+  auditDelegatedBy?: AuditEvent['delegatedBy'];
   /** Creation time. */
   now?: Date;
 }

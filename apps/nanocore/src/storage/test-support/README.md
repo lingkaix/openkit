@@ -6,5 +6,6 @@ This directory belongs to the storage owner. Its files arrange and read rows dir
 - `databases-beside-core.ts` opens the Core database or a Workspace database for a test that writes while a Core runs; a write then waits for its turn.
 - `fenced-host.ts` fences a Host as Core does after the request of a person, for a test that starts after a part of that decision.
 - `local-user.ts` creates the local person directly, for a synchronous test that is not about that creation. A test of the creation uses the production code.
+- `delegation-chain-fixtures.ts` arranges pre-update `audit_events` rows (`delegated_by_json = NULL`), damaged `delegated_by_json` values, and pre-update queued Turns without `delegatedBy` for storage-level upgrade/fail-closed tests.
 
 A test outside `src/storage/` arranges its state through a public operation or an operation of an owner, and no test there uses this directory. `scripts/validate-test-governance.mjs` refuses a new use. A case that needs a state no operation can make belongs under `src/storage/` and must name that state; [the decision](../../../../../docs/decisions/20261224-one_storage_rule_for_tests_and_their_support.md) owns the boundary.

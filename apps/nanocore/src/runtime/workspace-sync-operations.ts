@@ -108,8 +108,8 @@ function callerForContext(
         : false,
     };
   }
-  if (context.kind === 'worker' && context.actorRef.kind === 'user') {
-    return { kind: 'user', userId: context.actorRef.id, isDeploymentAdministrator: false };
+  if (context.kind === 'worker' && context.actor.kind === 'user') {
+    return { kind: 'user', userId: context.actor.id, isDeploymentAdministrator: false };
   }
   return CORE_CALLER;
 }
@@ -221,7 +221,7 @@ export function createWorkspaceSyncOperationImplementations({
               ? currentWorkspaceAuthority(
                   authorityOwner,
                   workspaceId,
-                  context.actorRef,
+                  context.actor,
                   'review.apply',
                   true
                 )
@@ -430,7 +430,7 @@ export function createWorkspaceSyncOperationImplementations({
               currentWorkspaceAuthority(
                 authorityOwner,
                 logicalInput.workspaceId,
-                context.actorRef,
+                context.actor,
                 'review.apply',
                 true
               )

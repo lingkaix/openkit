@@ -124,6 +124,11 @@ export function AuditEventRow({
         <p className="break-all text-xs text-fg-muted">
           {event.actor ? `Actor: ${event.actor.kind} · ${event.actor.id}` : 'Actor not recorded'}
         </p>
+        {event.delegatedBy && event.delegatedBy.length > 0 ? (
+          <p className="break-all text-xs text-fg-muted">
+            {`Delegated by: ${event.delegatedBy.map((entry) => `${entry.kind} · ${entry.id}`).join(' -> ')}`}
+          </p>
+        ) : null}
         <ThreadLink
           workspaceId={event.workspaceId}
           threadId={event.threadId}

@@ -33,7 +33,7 @@ import {
   type PreparedOpenKitAccessTokenRotationResult,
   type VerifiedOpenKitAccessTokenRecord,
 } from './access-token-store.js';
-import { auditAuthenticationFromActor } from './audit-attribution.js';
+import { auditAuthenticationFromActor, resolveDelegatedBy } from './audit-attribution.js';
 import {
   type AuthorityFactReader,
   evaluateWithClientAuthority,
@@ -662,16 +662,19 @@ function recordTokenLifecycleAuditInTx(
       summary = `Access token ${record.predecessorTokenId ?? record.tokenId} rotated to ${record.tokenId}.${actorSuffix}`;
       break;
   }
+  const auditActor =
+    actor.kind === 'token'
+      ? { kind: 'integration' as const, id: actor.tokenId!, responsibleUserId: actor.userId }
+      : { kind: 'user' as const, id: actor.userId };
+  const delegatedBy = resolveDelegatedBy({ kind: 'direct', actor: auditActor });
   appendAuditEvent(
     tx,
     prepareAuditEvent({
       workspaceId: null,
       action,
       category: 'system',
-      actor:
-        actor.kind === 'token'
-          ? { kind: 'integration', id: actor.tokenId!, responsibleUserId: actor.userId }
-          : { kind: 'user', id: actor.userId },
+      actor: auditActor,
+      ...(delegatedBy === undefined ? {} : { delegatedBy }),
       authentication: auditAuthenticationFromActor(actor),
       outcome: 'succeeded',
       resource: `auth-token:${record.tokenId}`,
@@ -754,6 +757,7 @@ export function applyControlAccessTokenLifecycleInTx(
       actor.kind === 'token'
         ? currentAccessTokenActorInTx(tx, actor)
         : { kind: 'user' as const, id: actor.userId };
+    const delegatedBy = resolveDelegatedBy({ kind: 'direct', actor: auditActor });
     appendAuditEvent(
       tx,
       prepareAuditEvent({
@@ -761,6 +765,7 @@ export function applyControlAccessTokenLifecycleInTx(
         action: input.enabled ? 'auth.token.delegation.grant' : 'auth.token.delegation.revoke',
         category: 'system',
         actor: auditActor,
+        ...(delegatedBy === undefined ? {} : { delegatedBy }),
         authentication: auditAuthenticationFromActor(actor),
         outcome: 'succeeded',
         resource: `auth-token:${input.tokenId}`,

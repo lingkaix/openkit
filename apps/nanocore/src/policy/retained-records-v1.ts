@@ -3,6 +3,7 @@ import {
   AuditEventIdSchema,
   AutomationIdSchema,
   CapabilityCallIdSchema,
+  DELEGATED_BY_MAX_ENTRIES,
   ItemIdSchema,
   KernelAuditEvidenceSchema,
   LaunchIdSchema,
@@ -14,12 +15,14 @@ import {
   RequestIdSchema,
   RetainedKnowledgeNotebookRevisionSchema,
   readRetainedV1,
+  refineDelegatedByEntries,
   SupplyPublicationEvidenceV1Schema,
   ThreadIdSchema,
   TimestampSchema,
   TurnIdSchema,
   UserIdSchema,
   VaultGrantIdSchema,
+  validateDelegatedByRelationship,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
@@ -56,6 +59,11 @@ const actorV1 = z.union([
     responsibleUserId: UserIdSchema.nullable(),
   }),
 ]);
+const delegatedByV1 = z
+  .array(actorV1)
+  .min(1)
+  .max(DELEGATED_BY_MAX_ENTRIES)
+  .superRefine((entries, context) => refineDelegatedByEntries(entries, context));
 const digestV1 = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 /** Frozen version-one notebook admission core for native Audit and storage readers. */
 export const NotebookAdmissionRetainedV1Schema = z.object({
@@ -87,38 +95,43 @@ export const NotebookAdmissionRetainedV1Schema = z.object({
 });
 const notebookAdmissionV1 = NotebookAdmissionRetainedV1Schema;
 /** Frozen version-one Audit core for native and portable retained readers. */
-const AuditEventRetainedV1Schema = z.object({
-  id: AuditEventIdSchema,
-  workspaceId: WorkspaceIdSchema.nullable(),
-  protocolVersion: z.string().min(1).optional(),
-  threadId: ThreadIdSchema.nullable(),
-  turnId: TurnIdSchema.nullable(),
-  itemId: ItemIdSchema.nullable(),
-  capabilityCallId: CapabilityCallIdSchema.nullable(),
-  permissionDecisionId: PermissionDecisionIdSchema.nullable(),
-  vaultGrantId: VaultGrantIdSchema.nullable(),
-  requestId: RequestIdSchema.nullable(),
-  actor: actorV1.nullable(),
-  authentication: AuditAuthenticationSchema.strip().optional(),
-  subject: actorV1.nullable(),
-  agentId: z.string().min(1).nullable(),
-  launchId: LaunchIdSchema.nullable(),
-  category: z.enum(['command', 'approval', 'capability', 'knowledge', 'artifact', 'system']),
-  action: z.string().min(1),
-  resource: z.string().min(1).nullable(),
-  resourceRevision: z.number().int().positive().nullable(),
-  notebookAdmission: notebookAdmissionV1.optional(),
-  policyInvocation: historicalInvocation.optional(),
-  policyWriteOutcome: PolicyWriteOutcomeV1Schema.optional(),
-  kernelEvidence: KernelAuditEvidenceSchema.optional(),
-  supplyPublication: SupplyPublicationEvidenceV1Schema.optional(),
-  outcome: z.enum(['succeeded', 'failed', 'denied', 'cancelled', 'unknown']),
-  severity: z.enum(['info', 'warning', 'error']),
-  summary: z.string().min(1),
-  errorCode: z.string().min(1).nullable(),
-  createdAt: TimestampSchema,
-  occurredAt: TimestampSchema,
-});
+const AuditEventRetainedV1Schema = z
+  .object({
+    id: AuditEventIdSchema,
+    workspaceId: WorkspaceIdSchema.nullable(),
+    protocolVersion: z.string().min(1).optional(),
+    threadId: ThreadIdSchema.nullable(),
+    turnId: TurnIdSchema.nullable(),
+    itemId: ItemIdSchema.nullable(),
+    capabilityCallId: CapabilityCallIdSchema.nullable(),
+    permissionDecisionId: PermissionDecisionIdSchema.nullable(),
+    vaultGrantId: VaultGrantIdSchema.nullable(),
+    requestId: RequestIdSchema.nullable(),
+    actor: actorV1.nullable(),
+    delegatedBy: delegatedByV1.optional(),
+    authentication: AuditAuthenticationSchema.strip().optional(),
+    subject: actorV1.nullable(),
+    agentId: z.string().min(1).nullable(),
+    launchId: LaunchIdSchema.nullable(),
+    category: z.enum(['command', 'approval', 'capability', 'knowledge', 'artifact', 'system']),
+    action: z.string().min(1),
+    resource: z.string().min(1).nullable(),
+    resourceRevision: z.number().int().positive().nullable(),
+    notebookAdmission: notebookAdmissionV1.optional(),
+    policyInvocation: historicalInvocation.optional(),
+    policyWriteOutcome: PolicyWriteOutcomeV1Schema.optional(),
+    kernelEvidence: KernelAuditEvidenceSchema.optional(),
+    supplyPublication: SupplyPublicationEvidenceV1Schema.optional(),
+    outcome: z.enum(['succeeded', 'failed', 'denied', 'cancelled', 'unknown']),
+    severity: z.enum(['info', 'warning', 'error']),
+    summary: z.string().min(1),
+    errorCode: z.string().min(1).nullable(),
+    createdAt: TimestampSchema,
+    occurredAt: TimestampSchema,
+  })
+  .superRefine((event, context) =>
+    validateDelegatedByRelationship(event.actor, event.delegatedBy, context)
+  );
 /** Frozen version-one PermissionDecision core for native and portable retained readers. */
 export const PermissionDecisionRetainedV1Schema = z
   .object({
@@ -212,6 +225,9 @@ export function readAuditEventRowV1(input: unknown): z.infer<typeof AuditEventRe
       vaultGrantId: row.vault_grant_id,
       requestId: row.request_id,
       actor: row.actor_json ? JSON.parse(String(row.actor_json)) : null,
+      ...(row.delegated_by_json != null
+        ? { delegatedBy: JSON.parse(String(row.delegated_by_json)) }
+        : {}),
       ...(row.authentication_json
         ? { authentication: JSON.parse(String(row.authentication_json)) }
         : {}),

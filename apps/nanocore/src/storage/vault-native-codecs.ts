@@ -1347,7 +1347,7 @@ const vaultAuditActions = new Set<string>([
 const vaultAdminActions = new Set<string>(VAULT_ADMIN_ACTIONS);
 
 /** One original prepared Audit, admitted only for existing Vault and subscription producers. */
-export const VaultAuditEventSchema = KernelAuditEventSchema.extend({
+export const VaultAuditEventSchema = KernelAuditEventSchema.safeExtend({
   createdAt: z.string().datetime(),
   occurredAt: z.string().datetime(),
 }).refine((event) => {

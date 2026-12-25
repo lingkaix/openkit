@@ -1,11 +1,12 @@
-import { isSealedTurnTerminal } from '@openkit/protocol';
+import { isDeepStrictEqual } from 'node:util';
+import { isSealedTurnTerminal, responsibleUserIdForActor } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { computeReadiness, isAgentLaunchable } from '../agents/readiness.js';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
-import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
+import { auditAuthenticationFromActor, resolveDelegatedBy } from '../auth/audit-attribution.js';
 import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import {
@@ -1022,16 +1023,18 @@ export function createExecutionModule(
       }),
     },
     readers: {
-      worker: async ({ actor, lineage, turnMayBeOver }, operation) => {
+      worker: async (entry, operation) => {
+        const { actor, lineage, turnMayBeOver } = entry;
         const record = turnMayBeOver
           ? await readAdmissionOfApprovedCall(lineage)
           : await readWorkerAdmission(lineage);
         if (!record) return null;
         const { workspaceId, turnId } = lineage;
-        const { agentId } = await getTurnMetadata(
+        const turn = await getTurnMetadata(
           workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
           turnId
         );
+        const { agentId } = turn;
         // The authority of a Worker ends with the credential that started its Turn.
         const evaluated = await withWorkerWorkspaceMembership(
           admission,
@@ -1049,7 +1052,33 @@ export function createExecutionModule(
               : null;
           }
         );
-        return agentId && evaluated ? { agentId, ...evaluated } : null;
+        if (!agentId || !evaluated) return null;
+        const workerActor = {
+          kind: 'agent' as const,
+          id: agentId,
+          responsibleUserId: responsibleUserIdForActor(turn.triggerActor),
+        };
+        const expectedDelegatedBy = resolveDelegatedBy({
+          kind: 'handover',
+          actor: workerActor,
+          previousActor: turn.triggerActor,
+          previousDelegatedBy: turn.delegatedBy,
+        });
+        if (
+          entry.delegatedBy !== undefined &&
+          !isDeepStrictEqual(entry.delegatedBy, expectedDelegatedBy)
+        ) {
+          throw new OperationError(
+            'delegation_attribution_conflict',
+            'Worker delegation chain contradicts its admitted Turn.',
+            409
+          );
+        }
+        // A pre-update AEP passes delegatedBy: undefined explicitly; leave it absent without guessing.
+        const delegatedBy = Object.hasOwn(entry, 'delegatedBy')
+          ? entry.delegatedBy
+          : expectedDelegatedBy;
+        return { agentId, ...evaluated, ...(delegatedBy ? { delegatedBy } : {}) };
       },
       automation: (automationId) => automationStore.getAutomationLineage(automationId),
       attempt: stoppedWork.attempt,

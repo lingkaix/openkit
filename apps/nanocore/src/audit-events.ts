@@ -57,6 +57,8 @@ export interface AuditEventInput {
   requestId?: string | null;
   /** Exact authenticated actor reference when available. */
   actor?: AuditEvent['actor'];
+  /** Evidence of who handed on the work; it grants nothing. */
+  delegatedBy?: AuditEvent['delegatedBy'];
   /** Allowlisted non-secret authentication method and credential record id. */
   authentication?: AuditEvent['authentication'];
   /** Exact affected subject reference when available. */
@@ -123,6 +125,7 @@ export function prepareAuditEvent(input: AuditEventInput): PreparedAuditEvent {
     vaultGrantId: input.vaultGrantId ?? null,
     requestId: protocolRequestIdOrNull(input.requestId),
     actor: input.actor ?? null,
+    ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
     ...(input.authentication ? { authentication: input.authentication } : {}),
     subject: input.subject ?? null,
     agentId: input.agentId ?? null,
@@ -174,6 +177,9 @@ export function appendAuditEvent(tx: Pick<StorageWriteTx, 'run'>, input: KernelA
     vault_grant_id: event.vaultGrantId,
     request_id: event.requestId,
     actor_json: event.actor === null ? null : JSON.stringify(event.actor),
+    ...(event.delegatedBy === undefined
+      ? {}
+      : { delegated_by_json: JSON.stringify(event.delegatedBy) }),
     ...(event.authentication === undefined
       ? {}
       : { authentication_json: JSON.stringify(event.authentication) }),

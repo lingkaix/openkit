@@ -69,6 +69,7 @@ export function createTurnSteering(
       contentRoot: contentMount(dataRoot, owner).root,
       requestId,
       actor: context.actorRef,
+      ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
       authentication: context.authentication ?? null,
       ingress: context.ingress,
       threadId,

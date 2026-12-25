@@ -5,6 +5,7 @@ import {
 } from '@openkit/app-api-schemas';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
 import { z } from 'zod';
+import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
@@ -198,6 +199,12 @@ export function createKnowledgeQuestionOperations(
     const { caller, actorRef, signal } = context;
     if (caller.kind !== 'user') throw new Error('A question belongs to a person.');
     const person = caller.userId;
+    resolveDelegatedBy({
+      kind: 'handover',
+      actor: { kind: 'agent', id: KNOWLEDGE_MANAGER_AGENT_ID, responsibleUserId: person },
+      previousActor: actorRef,
+      previousDelegatedBy: context.delegatedBy,
+    });
     const direct = knowledgeAsker(dataRoot, deploymentId, workspaceId, context);
     const owner = { kind: 'workspace' as const, workspaceId };
     const threadId = allocateEntityId('th');
@@ -212,6 +219,7 @@ export function createKnowledgeQuestionOperations(
         turnId,
         contentRoot: contentMount(dataRoot, owner).root,
         actor: actorRef,
+        ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
         name: asked.name,
         request: question,
         asking: direct.work,
