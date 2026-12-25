@@ -7763,18 +7763,18 @@ mod tests {
         let mut collector = fixture.open();
         let base = collector.retain_worktree_as_base();
 
-        // Unchanged accepted file (50 B x 2 scans = 100 B) fits inside 120 B on its own.
-        collector.limits.source_bytes = 120;
+        // Unchanged accepted file (50 B) fits inside 60 B on its own.
+        collector.limits.source_bytes = 60;
         assert!(rendered(&collector.collect(&command_for(&base, &base))).contains("no_new_head"));
 
-        // Adding a small new file (15 B) pushes the two-scan total to 130 B > 120 B -> candidate_too_large.
+        // Adding a small new file (15 B) pushes the scan total to 65 B > 60 B -> candidate_too_large.
         write_file(&fixture.worktree().join("small.txt"), &[b'b'; 15], 0o644);
         let combined = collector.collect(&command_for(&base, &base));
         assert_outcome(&combined, &recovery("candidate_too_large"));
         assert_eq!(collector.state.as_ref().unwrap().head, base);
 
         // Naming the already-accepted file in .gitignore does not exclude it from the source limit:
-        // even after removing small.txt, accepted.bin (50 B) + .gitignore (13 B) x 2 = 126 B > 120 B.
+        // even after removing small.txt, accepted.bin (50 B) + .gitignore (13 B) = 63 B > 60 B.
         fs::remove_file(fixture.worktree().join("small.txt")).unwrap();
         write_file(
             &fixture.worktree().join(".gitignore"),
