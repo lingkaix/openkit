@@ -8,9 +8,12 @@ import { disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { openWorkers, seedWorkers, type WorkerSeed } from '../test-support/outside-host.js';
 import { getCoreStorageClient } from './core-write-entry.js';
-import { openCoreDb, openWorkspaceDb } from './db.js';
 import { executionCaptureKey } from './execution-turn-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
+import {
+  openCoreDbBesideCore,
+  openWorkspaceDbBesideCore,
+} from './test-support/databases-beside-core.js';
 import { recordWorkspaceApplyPlanInDb } from './workspace-apply-plan-records.js';
 import { recordWorkspaceApplyResult } from './workspace-apply-result-records.js';
 import {
@@ -26,24 +29,6 @@ import { workspaceTarget } from './workspace-target.js';
  * review decision, and attention source, and private-Thread recovery, quarantine, and
  * backend-handle records stay hidden from unauthorized Workspace members.
  */
-
-/** Core writes to the same file while it runs, so a write here waits for its turn and does not fail at once. */
-const WAIT_FOR_CORE = 'busy_timeout = 5000';
-
-function openCoreDbBesideCore(dataRoot: string): ReturnType<typeof openCoreDb> {
-  const db = openCoreDb(dataRoot);
-  db.sqlite.pragma(WAIT_FOR_CORE);
-  return db;
-}
-
-function openWorkspaceDbBesideCore(
-  dataRoot: string,
-  workspaceId: string
-): ReturnType<typeof openWorkspaceDb> {
-  const db = openWorkspaceDb(dataRoot, workspaceId);
-  db.sqlite.pragma(WAIT_FOR_CORE);
-  return db;
-}
 
 describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 + S-2 + N1-A1)', () => {
   let provider: ModelProvider;
@@ -661,7 +646,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
       )
     ).review.reviewId as string;
 
-    const withCoreDb = (fn: (coreDb: ReturnType<typeof openCoreDb>) => void) => {
+    const withCoreDb = (fn: (coreDb: ReturnType<typeof openCoreDbBesideCore>) => void) => {
       const coreDb = openCoreDbBesideCore(core.dataRoot);
       try {
         fn(coreDb);
@@ -671,7 +656,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     };
 
     const insertAdmissionAndAttempt = (
-      coreDb: ReturnType<typeof openCoreDb>,
+      coreDb: ReturnType<typeof openCoreDbBesideCore>,
       opts: {
         queueEntryId: string;
         attemptId: string;

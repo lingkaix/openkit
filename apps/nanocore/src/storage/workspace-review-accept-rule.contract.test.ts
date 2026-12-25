@@ -24,10 +24,13 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { openCoreDb, openWorkspaceDb } from './db.js';
 import { executionCaptureKey } from './execution-turn-storage-ops.js';
 import { serverStoragePath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
+import {
+  openCoreDbBesideCore,
+  openWorkspaceDbBesideCore,
+} from './test-support/databases-beside-core.js';
 import { fenceHost } from './test-support/fenced-host.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -202,7 +205,7 @@ function seedAttemptAndMember(
     readonly disposition?: 'accepted' | 'not_accepted' | 'unknown';
   }
 ): void {
-  const coreDb = openCoreDb(dataRoot);
+  const coreDb = openCoreDbBesideCore(dataRoot);
   try {
     const queueEntryId = `qe_${input.attemptId}`;
     coreDb.sqlite
@@ -396,7 +399,7 @@ function seedHeldCaptureAnswer(
     result: { outcome: 'candidate' },
   };
   const epochId = allocateEntityId('hepoch');
-  const coreDb = openCoreDb(dataRoot);
+  const coreDb = openCoreDbBesideCore(dataRoot);
   try {
     coreDb.sqlite
       .prepare(
@@ -709,7 +712,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
     );
 
     // Once the private member records its unavailable files outcome, add a visible member turn2, verify it blocks, then settle turn2 too.
-    const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
+    const wsDb = openWorkspaceDbBesideCore(core.dataRoot, workspaceId);
     try {
       const tx = {
         get: <T>(sql: string, ...params: unknown[]) =>
@@ -1247,7 +1250,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
     );
 
     // Plant damaged scheduler_admission_entries JSON AND a corrupted transfer on ANOTHER storageRef.
-    const coreDb = openCoreDb(core.dataRoot);
+    const coreDb = openCoreDbBesideCore(core.dataRoot);
     try {
       coreDb.sqlite
         .prepare(
@@ -1355,7 +1358,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
       },
       1
     );
-    const coreDbBad = openCoreDb(core.dataRoot);
+    const coreDbBad = openCoreDbBesideCore(core.dataRoot);
     try {
       coreDbBad.sqlite
         .prepare(
@@ -1454,7 +1457,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
       },
       owner.session
     );
-    const wsDbBase = openWorkspaceDb(core.dataRoot, workspaceId);
+    const wsDbBase = openWorkspaceDbBesideCore(core.dataRoot, workspaceId);
     try {
       wsDbBase.sqlite
         .prepare(
@@ -1568,7 +1571,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
       attachmentGeneration: 1,
       workSlot,
     });
-    const wsDb = openWorkspaceDb(core.dataRoot, workspaceId);
+    const wsDb = openWorkspaceDbBesideCore(core.dataRoot, workspaceId);
     try {
       const tx = {
         get: <T>(sql: string, ...params: unknown[]) =>
