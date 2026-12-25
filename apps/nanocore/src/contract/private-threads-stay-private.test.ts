@@ -158,4 +158,19 @@ describe('a private Thread in a shared Workspace', () => {
       administrator.userId
     );
   });
+
+  it('gets no answer of the Assistant for an administrator, who may read it', async () => {
+    // A-POL-75: this server lets the Assistant answer a private Thread for its owner only.
+    const { workspaceId, administrator, owner } = team;
+    const { threadId } = privateThread;
+    const place = { workspaceId, threadId };
+    const before = ok(await core.call('thread.items', place, owner.session));
+    const requests = provider.requests.length;
+    const ask = { ...place, input: 'Go on', targetRef: 'internal-role:assistant' };
+    const refused = await core.call('conversation.submit', ask, administrator.session);
+    expect(refused.status, refused.raw).toBe(403);
+    expect(refused.body.code).toBe('context_permission_denied');
+    expect(provider.requests).toHaveLength(requests);
+    expect(ok(await core.call('thread.items', place, owner.session))).toEqual(before);
+  });
 });

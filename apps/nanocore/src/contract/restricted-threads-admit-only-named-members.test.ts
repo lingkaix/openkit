@@ -71,6 +71,17 @@ describe('a shared Thread that is restricted to named members', () => {
     expect(await seenThrough(thread, other)).toEqual([]);
   });
 
+  it('is closed also for an administrator, who reads every other Thread', async () => {
+    // A-POL-75
+    const { administrator } = team;
+    const thread = await open();
+    const unrestricted = await open('Another shared Thread');
+    expect(await seenThrough(thread, administrator)).toEqual(EVERY_READ);
+    await restrict(thread, [team.member]);
+    expect(await seenThrough(thread, administrator)).toEqual([]);
+    expect(await seenThrough(unrestricted, administrator)).toEqual(EVERY_READ);
+  });
+
   it('stays closed when the last name is withdrawn, also after a crash', async () => {
     // A-POL-31
     const thread = await open();

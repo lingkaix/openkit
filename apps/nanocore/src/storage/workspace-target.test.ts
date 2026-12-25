@@ -17,7 +17,7 @@ import { projectOperationError } from '../operation-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { workspaceTarget } from './workspace-target.js';
+import { workspaceGenerationTarget, workspaceTarget } from './workspace-target.js';
 
 const roots: string[] = [];
 
@@ -25,6 +25,21 @@ afterEach(async () => {
   await shutdownAllCoreStorageClients();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
+
+/** The database of one generation of a Workspace, as a creation leaves it. */
+function createWorkspaceGeneration(dataRoot: string, wsId: string, generation: number): void {
+  const path = workspaceGenerationPath(join(dataRoot, 'workspaces', wsId), wsId, generation);
+  mkdirSync(dirname(path), { recursive: true });
+  const workspace = new Database(path);
+  workspace.pragma('journal_mode = WAL');
+  workspace.exec(
+    readFileSync(
+      fileURLToPath(new URL('../../drizzle/workspace/0000_baseline.sql', import.meta.url)),
+      'utf8'
+    )
+  );
+  workspace.close();
+}
 
 function createCore() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-ws-target-'));
@@ -87,17 +102,7 @@ it('keeps an archived Workspace readable and refuses writes on it', async () => 
   const { dataRoot, core, add } = createCore();
   const wsId = allocateEntityId('ws');
   add(wsId, 'active', 1);
-  const path = workspaceGenerationPath(join(dataRoot, 'workspaces', wsId), wsId, 1);
-  mkdirSync(dirname(path), { recursive: true });
-  const workspace = new Database(path);
-  workspace.pragma('journal_mode = WAL');
-  workspace.exec(
-    readFileSync(
-      fileURLToPath(new URL('../../drizzle/workspace/0000_baseline.sql', import.meta.url)),
-      'utf8'
-    )
-  );
-  workspace.close();
+  createWorkspaceGeneration(dataRoot, wsId, 1);
   const event = { action: 'probe', outcome: 'succeeded', summary: 'Probe.' } as const;
   const recorded = await recordWorkspaceAuditEvent(dataRoot, { ...event, workspaceId: wsId });
   const activeTarget = await workspaceTarget(dataRoot, wsId);
@@ -133,6 +138,37 @@ it('keeps an archived Workspace readable and refuses writes on it', async () => 
   const lost = await refusal();
   expect(lost).toMatchObject({ code: 'precondition', commit: 'not-committed' });
   expect(projectOperationError(lost)).toBeUndefined();
+});
+
+it('opens no database of a Workspace that is not published yet', async () => {
+  // A-STO-56: a creation has no selected generation; a restore still names the one before it.
+  const { dataRoot, core, add } = createCore();
+  const event = { action: 'probe', outcome: 'succeeded', summary: 'Probe.' } as const;
+  for (const selected of [null, 1]) {
+    const wsId = allocateEntityId('ws');
+    add(wsId, 'restoring', selected);
+    createWorkspaceGeneration(dataRoot, wsId, 1);
+    for (const access of ['read', 'write'] as const)
+      await expect(workspaceTarget(dataRoot, wsId, { access })).rejects.toMatchObject({
+        code: 'workspace_frozen',
+        status: 409,
+      });
+    // The place where databases open refuses also a caller who knows the generation.
+    const target = workspaceGenerationTarget(dataRoot, wsId, 1);
+    const { dbKey } = target;
+    const storage = getCoreStorageClient(dataRoot);
+    const { list, record } = auditStorageOperations.ops;
+    await expect(
+      storage.read(target, list, { dbKey, workspaceId: wsId, caller: CORE_CALLER })
+    ).rejects.toMatchObject({ code: 'precondition' });
+    await expect(
+      storage.write(target, record, {
+        dbKey,
+        event: prepareAuditEvent({ ...event, workspaceId: wsId }),
+      })
+    ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
+  }
+  core.close();
 });
 
 it('shows server audit events only to Core and administrators', async () => {

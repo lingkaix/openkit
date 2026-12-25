@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   CANCELLED,
@@ -44,18 +44,30 @@ function failedAfterInfer(host: { worker: WorkerScript }): void {
   };
 }
 
-it('the end of a Turn names the unsupported feature, and never the provider text', async () => {
+it('the end of a Turn names the unsupported feature, and never the provider text, also after a crash', async () => {
   provider.answer = () => ({ status: 400, message: PROVIDER_DETAIL });
   const { core, host } = await openWorkers(seed);
   failedAfterInfer(host);
-  const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
+  const { workspaceId, owner } = seed.team;
+  const task = await startTask(core, workspaceId, owner);
   await workerTurn(host, task);
-  const end = await endOfTask(core, host, task, seed.team.owner);
-  expect(end).toMatchObject({ status: 'failed' });
-  expect(end.error?.code).toBe('unsupported_gateway_feature');
-  expect(end.error?.message).toContain('compatible model route');
-  expect(end.error?.message).not.toContain('9917');
-  expect(end.error?.message).not.toContain('unsupported_parameter');
+  const { status, error } = await endOfTask(core, host, task, owner);
+  expect(status).toBe('failed');
+  expect(error?.code).toBe('unsupported_gateway_feature');
+  expect(error?.message).toContain('compatible model route');
+  expect(error?.message).not.toContain('9917');
+  expect(error?.message).not.toContain('unsupported_parameter');
+
+  await host.disconnect();
+  await core.kill();
+  const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+  const { threadId, turnId } = task;
+  const read = ok(await later.call('turn.read', { workspaceId, threadId, turnId }, owner.session));
+  expect(read).toMatchObject({ status, error });
+  const timeline = await later.call('thread.timeline', { workspaceId, threadId }, owner.session);
+  expect(ok(timeline)).toBeDefined();
+  expect(timeline.raw).toContain('compatible model route');
+  await later.stop();
 }, 120_000);
 
 it('the end of a Turn after another provider failure keeps its ordinary reason', async () => {

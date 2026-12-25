@@ -62,8 +62,10 @@ describe('a Worker that could not fetch its repository', () => {
             }
           : undefined;
       const task = await startTask(core, workspaceId, owner);
-      const { error } = await endOfTask(core, host, task, owner);
+      const { status, error } = await endOfTask(core, host, task, owner);
+      expect(status).toBe('failed');
       expect(error).toMatchObject({ code, explanation, presentation: { class: 'needs-you' } });
+      expect(error.presentation.actions).not.toEqual([]);
       expect(error.message).toContain('HTTP 403');
       expect(error.message).toContain('Who refused is not known');
       await host.disconnect();
@@ -74,7 +76,7 @@ describe('a Worker that could not fetch its repository', () => {
       const read = ok(
         await later.call('turn.read', { workspaceId, threadId, turnId }, owner.session)
       );
-      expect(read.error).toEqual(error);
+      expect(read).toMatchObject({ status, error });
       // Whoever watched the Turn learns the same from its last event.
       const events = await later.send(
         `/api/workspaces/${workspaceId}/threads/${threadId}/events?turnId=${turnId}&since=0`,

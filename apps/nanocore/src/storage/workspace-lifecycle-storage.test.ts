@@ -45,6 +45,16 @@ import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
 
+/** The files that an unpublished database can leave: itself, its unfinished form and their side files. */
+function candidateFiles(dataRoot: string, workspaceId: string): string[] {
+  const path = workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
+  return ['', '.creating'].flatMap((form) =>
+    ['', '-wal', '-shm', '-journal'].map((side) => `${path}${form}${side}`)
+  );
+}
+
+const present = (files: readonly string[]) => files.filter((file) => existsSync(file));
+
 async function withPhysicalBlocker(
   dataRoot: string,
   workspaceId: string,
@@ -235,6 +245,40 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     expect(stillRemoved?.status).toBe('removed');
   });
 
+  it('leaves no database behind when a Workspace cannot be created, and creates the next one', async () => {
+    // A-STO-58
+    const { dataRoot, seedUser } = createTestRoot();
+    const person = allocateEntityId('usr');
+    seedUser(person, 'person@example.invalid');
+    const { value: reserved } = await getCoreStorageClient(dataRoot).write(
+      coreTarget(dataRoot),
+      workspaceStorageOperations.ops.personalWorkspaceReserve,
+      { caller: CORE_CALLER, reserve: { userId: person } }
+    );
+    ensureWorkspaceLayout(dataRoot, reserved.workspaceId);
+    const files = candidateFiles(dataRoot, reserved.workspaceId);
+
+    // The build itself fails.
+    expect(() =>
+      stageNewWorkspaceGeneration(
+        files[0]!,
+        (tx) => tx.run('INSERT INTO a_table_that_does_not_exist VALUES (1)'),
+        () => undefined
+      )
+    ).toThrow('a_table_that_does_not_exist');
+    expect(present(files)).toEqual([]);
+
+    // A database is there, but it is not the one of this Workspace.
+    writeFileSync(files[0]!, 'not a database');
+    await expect(ensurePersonalWorkspace(dataRoot, person)).rejects.toThrow();
+    expect(present(files)).toEqual([]);
+    const failed = { kind: 'registry', workspaceId: reserved.workspaceId } as const;
+    expect(await readCoreWorkspaceRegistryOffMain(dataRoot, failed)).toMatchObject({
+      record: { lifecycleState: 'deleted', activeDbGeneration: null },
+    });
+    expect(await ensurePersonalWorkspace(dataRoot, person)).not.toBe(reserved.workspaceId);
+  });
+
   it('recovers interrupted Restoring Workspaces on boot (W1 if staged, W3 if unstaged)', async () => {
     const { dataRoot, seedUser } = createTestRoot();
     const stagedUser = allocateEntityId('usr');
@@ -264,13 +308,18 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       },
     });
 
-    // 2. Reserve only (no gen_1 on disk), crash -> boot recovery aborts via W3 -> Deleted.
+    // 2. Reserve, crash while the database is built -> boot recovery aborts via W3 -> Deleted.
     const unstagedReserved = await client.write(
       core,
       workspaceStorageOperations.ops.personalWorkspaceReserve,
       { caller: CORE_CALLER, reserve: { userId: unstagedUser } }
     );
     expect(unstagedReserved.value.lifecycleState).toBe('restoring');
+    ensureWorkspaceLayout(dataRoot, unstagedReserved.value.workspaceId);
+    const abandoned = candidateFiles(dataRoot, unstagedReserved.value.workspaceId);
+    const unfinished = abandoned.filter((file) => /\.creating(-wal|-shm)?$/.test(file));
+    for (const file of unfinished) writeFileSync(file, 'half of a database');
+    expect(present(abandoned)).toHaveLength(3);
 
     await recoverRestoringWorkspaces(dataRoot);
 
@@ -307,15 +356,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         activeDbGeneration: null,
       },
     });
-    expect(
-      existsSync(
-        workspaceGenerationPath(
-          join(dataRoot, 'workspaces', unstagedReserved.value.workspaceId),
-          unstagedReserved.value.workspaceId,
-          1
-        )
-      )
-    ).toBe(false);
+    expect(present(abandoned)).toEqual([]);
 
     // Terminal Deleted row refuses further transitions and fact updates.
     await expect(
@@ -1350,7 +1391,10 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         },
       })
     ).rejects.toThrow();
+    const wrong = candidateFiles(dataRoot, generalRes.value.workspaceId);
+    expect(present(wrong)).toEqual([spoofedGeneralGenPath]);
     await recoverRestoringWorkspaces(dataRoot);
+    expect(present(wrong)).toEqual([]);
     const afterBadGeneralRecover = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
       workspaceId: generalRes.value.workspaceId,
