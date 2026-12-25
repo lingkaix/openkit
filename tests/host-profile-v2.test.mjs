@@ -19,6 +19,10 @@ import { assertNanoHostElf, elfLibcRequirements } from '../scripts/lib/nanohost-
 import { parseNanoHostHostManifest } from '../scripts/release-preflight.mjs';
 import { writeHostProfileFixture } from './support/host/fixture-runner.mjs';
 
+// Ends a run that hangs. No verdict depends on how fast a run is: a process that must outlive its limit runs longer than this.
+const hangLimitMs = 120_000;
+const outlivesHangLimitSeconds = 600;
+
 const profile = {
   schemaVersion: 2,
   profileId: 'openkit-nanohost-linux-v2',
@@ -77,7 +81,7 @@ test('bundled checker exercises capability verdicts, integrity, and bounded read
       '-c',
       `${code.split('# HOST_CHECK_MAIN')[0]}\n${readFileSync('tests/support/host/profile-check-fixture.py', 'utf8')}`,
     ],
-    { encoding: 'utf8', timeout: 30000 }
+    { encoding: 'utf8', timeout: 3 * hangLimitMs }
   );
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /fixture-checks=pass/);
@@ -179,7 +183,7 @@ print('unit-inspection-checks=pass')
 `;
   const result = spawnSync('python3', ['-I', '-B', '-c', probe], {
     encoding: 'utf8',
-    timeout: 5000,
+    timeout: hangLimitMs,
   });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(result.stdout, 'unit-inspection-checks=pass\n');
@@ -196,15 +200,15 @@ test('shell boundary frames failed and stalled interpreter startup as one bounde
     const interpreter = join(root, 'interpreter');
     const timer = join(root, 'timeout');
     const nativeTimeout = process.platform === 'linux' && existsSync('/usr/bin/timeout');
-    // A contained timer double supplies a short deadline on macOS; Linux reruns use GNU timeout.
+    // A contained timer double applies the limit on macOS; Linux uses GNU timeout.
     writeFileSync(
       timer,
       `#!${process.execPath}
 const {spawn} = require('node:child_process');
 const args = process.argv.slice(2);
-if (args[0] !== '-s' || args[1] !== 'KILL' || args[2] !== '240') process.exit(96);
+if (args[0] !== '-s' || args[1] !== 'KILL') process.exit(96);
 const child = spawn(args[3], args.slice(4), {stdio: 'inherit', detached: true});
-const timer = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} process.exit(137); }, 100);
+const timer = setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} process.exit(137); }, Number(args[2]) * 1000);
 child.on('error', () => { clearTimeout(timer); process.exit(127); });
 child.on('exit', code => { clearTimeout(timer); process.exit(code ?? 137); });
 `
@@ -214,13 +218,14 @@ child.on('exit', code => { clearTimeout(timer); process.exit(code ?? 137); });
       .replaceAll('/usr/bin/timeout', nativeTimeout ? '/usr/bin/timeout' : timer)
       .replaceAll('/usr/bin/python3', interpreter)
       .replace('python3 -I -B -', `${interpreter} -I -B -`);
-    const boundedBoundary = nativeTimeout
-      ? isolated.replace('-s KILL 240 ', '-s KILL 0.1 ')
-      : isolated;
+    // Only the stalled interpreter meets a short limit: it never ends by itself before the hang limit.
+    const stalled = `exec sleep ${outlivesHangLimitSeconds}`;
+    const shortLimit = isolated.replace('-s KILL 240 ', '-s KILL 0.1 ');
+    assert.notEqual(shortLimit, isolated, 'the installer lacks the limit of the whole check');
     for (const behavior of [
       'printf startup-junk; exit 127',
       'printf startup-junk; exit 0',
-      'sleep 10',
+      stalled,
       null,
     ]) {
       if (behavior === null) rmSync(interpreter);
@@ -231,10 +236,10 @@ child.on('exit', code => { clearTimeout(timer); process.exit(code ?? 137); });
       for (const mode of ['', '--verify-profile', '--installation-check']) {
         const result = spawnSync(
           '/bin/sh',
-          ['-c', `set -eu\n${boundedBoundary}\nhost_check ${mode}`],
+          ['-c', `set -eu\n${behavior === stalled ? shortLimit : isolated}\nhost_check ${mode}`],
           {
             encoding: 'utf8',
-            timeout: 2000,
+            timeout: hangLimitMs,
           }
         );
         assert.equal(result.status, 1, `${behavior}: ${result.stdout}${result.stderr}`);
@@ -276,7 +281,7 @@ try: os.setsid()
 except PermissionError: pass
 with open(${JSON.stringify(ready)}, 'w') as ready:
     json.dump({'pid': os.getpid(), 'pipe': stat.S_ISFIFO(os.fstat(1).st_mode)}, ready)
-time.sleep(2)
+time.sleep(${outlivesHangLimitSeconds})
 `
     );
     chmodSync(interpreter, 0o755);
@@ -298,7 +303,7 @@ const poll = setInterval(() => {
   writeFileSync(${JSON.stringify(returned)}, 'returned');
   process.exit(137);
 }, 5);
-setTimeout(() => process.exit(98), 500);
+setTimeout(() => process.exit(98), ${hangLimitMs});
 `
     );
     chmodSync(timer, 0o755);
@@ -313,7 +318,7 @@ setTimeout(() => process.exit(98), 500);
     const firstLine = await new Promise((resolve, reject) => {
       const deadline = setTimeout(
         () => reject(new Error('terminal JSON blocked on surviving interpreter stdout')),
-        750
+        hangLimitMs
       );
       shell.stdout.on('data', (chunk) => {
         stdout += chunk;
@@ -331,6 +336,7 @@ setTimeout(() => process.exit(98), 500);
     survivor = observed.pid;
     assert.equal(observed.pipe, true, 'interpreter must retain its stdout pipe');
     assert.equal(readFileSync(returned, 'utf8'), 'returned', 'timer must already have returned');
+    // The line came while the interpreter still ran and held its stdout.
     process.kill(survivor, 0);
     const terminal = JSON.parse(firstLine);
     assert.equal(terminal.hardVerdict, 'cannot-check');
@@ -359,7 +365,7 @@ setTimeout(() => process.exit(98), 500);
   }
 });
 
-test('a timed-out unreaped probe cannot hold the terminal stdout pipe open', () => {
+test('a timed-out unreaped probe cannot hold the terminal stdout pipe open', async () => {
   const source = readFileSync('apps/nanohost/deploy/install.sh', 'utf8');
   const code = source
     .split("<<'HOST_CHECK_PY'\n")[1]
@@ -367,15 +373,53 @@ test('a timed-out unreaped probe cannot hold the terminal stdout pipe open', () 
     .split('# HOST_CHECK_MAIN')[0];
   const probe = `${code}
 from unittest.mock import patch
-with patch('os.killpg'), patch('os.kill'):
-    result = bounded(lambda: time.sleep(1), 0.02)
+with patch('os.killpg') as kill, patch('os.kill'):
+    result = bounded(lambda: time.sleep(${outlivesHangLimitSeconds}), 0.02)
+print(kill.call_args[0][0], file=sys.stderr)
 assert result == {'error': 'timeout'}, result
 print(compact(result))
 `;
   // Suppressed kill models a child not immediately terminable; all effects are attempt-local.
-  const result = spawnSync('python3', ['-B', '-c', probe], { encoding: 'utf8', timeout: 500 });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, '{"error":"timeout"}\n');
+  const checker = spawn('python3', ['-B', '-c', probe], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: hangLimitMs,
+    killSignal: 'SIGKILL',
+  });
+  let stdout = '';
+  let stderr = '';
+  checker.stdout.on('data', (chunk) => {
+    stdout += chunk;
+  });
+  checker.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+  let survivor;
+  try {
+    // 'close' needs the end of both pipes, so a probe that kept one open would delay it past the hang limit.
+    const status = await new Promise((resolve, reject) => {
+      const hung = setTimeout(
+        () => reject(new Error(`a surviving probe holds the output pipes open: ${stderr}`)),
+        hangLimitMs
+      );
+      checker.on('close', (code) => {
+        clearTimeout(hung);
+        resolve(code);
+      });
+    });
+    survivor = Number(stderr);
+    assert.equal(status, 0, stderr);
+    assert.equal(stdout, '{"error":"timeout"}\n');
+    process.kill(survivor, 0);
+  } finally {
+    survivor ??= Number.parseInt(stderr, 10);
+    if (survivor > 1) {
+      try {
+        process.kill(survivor, 'SIGKILL');
+      } catch {}
+    }
+    checker.stdout.destroy();
+    checker.stderr.destroy();
+  }
 });
 
 test('installer verifies its bundle once per mode without an unbounded shell checksum prepass', () => {
@@ -414,8 +458,18 @@ test('installer verifies its bundle once per mode without an unbounded shell che
       .replace(
         '    result = check(root)',
         '    result = check(root, lambda *_: None, lambda _: {})'
+      )
+      // A bundle read that blocks must reach the hang limit of this test, not the shorter limit of its probe.
+      .replaceAll(
+        'bounded(lambda: load_bundle(root), 30)',
+        'bounded(lambda: load_bundle(root), 600)'
       );
     assert.notEqual(instrumented, source, 'fixture must instrument the actual verifier');
+    assert.match(
+      instrumented,
+      /load_bundle\(root\), 600\)/,
+      'the bundle read lacks its known limit'
+    );
     writeFileSync(installer, instrumented);
     const release = JSON.parse(readFileSync(join(bundle, 'MANIFEST.json')));
     writeFileSync(
@@ -439,7 +493,7 @@ test('installer verifies its bundle once per mode without an unbounded shell che
         'import pathlib,sys,tarfile,json; root=pathlib.Path(sys.argv[1]); files=json.loads((root/"MANIFEST.json").read_text())["files"]; archive=tarfile.open(root.parent/"openkit-nanohost-v0.1.0-rc.1-linux-arm64.tar.gz","w:gz"); [archive.add(root/name,arcname="openkit-nanohost-v0.1.0-rc.1-linux-arm64/"+name) for name in files]; archive.close()',
         bundle,
       ],
-      { encoding: 'utf8', timeout: 5000 }
+      { encoding: 'utf8', timeout: hangLimitMs }
     );
     assert.equal(archive.status, 0, archive.stderr);
     for (const mode of [
@@ -451,7 +505,7 @@ test('installer verifies its bundle once per mode without an unbounded shell che
       rmSync(counter, { force: true });
       const result = spawnSync('/bin/sh', [installer, ...mode.args], {
         encoding: 'utf8',
-        timeout: 5000,
+        timeout: hangLimitMs,
         env: {
           ...process.env,
           DESTDIR: mode.destdir ?? '',
@@ -481,7 +535,7 @@ test('installer verifies its bundle once per mode without an unbounded shell che
     assert.equal(spawnSync('mkfifo', [join(bundle, 'SHA256SUMS')]).status, 0);
     const refused = spawnSync('/bin/sh', [installer], {
       encoding: 'utf8',
-      timeout: 2000,
+      timeout: hangLimitMs,
       env: {
         ...process.env,
         DESTDIR: join(root, 'stage'),
