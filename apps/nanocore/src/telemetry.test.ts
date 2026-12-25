@@ -27,7 +27,6 @@ import {
   startTurnQueueWaitTelemetry,
   tracesExportUrl,
   withLifecycleStageTelemetry,
-  withTurnDispatchTelemetry,
 } from './telemetry.js';
 
 const VALID_ENDPOINT = 'http://127.0.0.1:4318';
@@ -150,7 +149,8 @@ describe('telemetry lifecycle', () => {
     const held = new Promise<void>((resolve) => {
       resume = resolve;
     });
-    const work = withTurnDispatchTelemetry('turn-existing', async () => {
+    const queueWait = startTurnQueueWaitTelemetry({ turnId: 'turn-existing' });
+    const work = queueWait.runInDispatchContext(async () => {
       await held;
       const headers: Record<string, string> = {};
       injectTelemetryContext(captureTelemetryContext(), headers);
@@ -167,7 +167,8 @@ describe('telemetry lifecycle', () => {
     expect((await work).traceparent).toBe(
       `00-${initiation.spanContext().traceId}-${initiation.spanContext().spanId}-01`
     );
-    expect(exporter.getFinishedSpans()).toHaveLength(2);
+    queueWait.finish('success');
+    expect(exporter.getFinishedSpans()).toHaveLength(3);
   });
 
   it.each([
@@ -180,7 +181,9 @@ describe('telemetry lifecycle', () => {
       env: { OTEL_EXPORTER_OTLP_ENDPOINT: VALID_ENDPOINT },
       exporter,
     });
-    withTurnDispatchTelemetry('turn-existing', () => recordNanoHostEffectAcceptance(headers));
+    const queueWait = startTurnQueueWaitTelemetry({ turnId: 'turn-existing' });
+    queueWait.runInDispatchContext(() => recordNanoHostEffectAcceptance(headers));
+    queueWait.finish('success');
     const spans = exporter.getFinishedSpans();
     const acceptance = spans.find((span) => span.name === 'nanohost.effect.accept')!;
     const initiation = spans.find((span) => span.name === 'worker.turn.dispatch')!;
@@ -443,182 +446,7 @@ describe('telemetry lifecycle', () => {
   });
 });
 
-describe('Turn dispatch telemetry failure isolation', () => {
-  function startupFaultTracer(): Tracer {
-    return {
-      startSpan: () => {
-        throw new Error('telemetry startup fault');
-      },
-    } as unknown as Tracer;
-  }
-
-  function completionFaultTracer(): Tracer {
-    return {
-      startSpan: () =>
-        ({
-          end: () => {
-            throw new Error('telemetry completion fault');
-          },
-        }) as unknown as Span,
-    } as unknown as Tracer;
-  }
-
-  it('runs dispatch exactly once with its original result when span startup fails', async () => {
-    startTelemetry({ bootId: TEST_BOOT_ID, env: {} });
-    vi.spyOn(TracerProvider.prototype, 'getTracer').mockReturnValue(startupFaultTracer());
-    let syncCalls = 0;
-    const syncResult = withTurnDispatchTelemetry('turn-existing', () => {
-      syncCalls += 1;
-      return 'sync-result';
-    });
-    expect(syncCalls).toBe(1);
-    expect(syncResult).toBe('sync-result');
-    let asyncCalls = 0;
-    const original = Promise.resolve('async-result');
-    const asyncResult = withTurnDispatchTelemetry('turn-existing', () => {
-      asyncCalls += 1;
-      return original;
-    });
-    expect(asyncCalls).toBe(1);
-    expect(asyncResult).toBe(original);
-    expect(await asyncResult).toBe('async-result');
-  });
-
-  it('propagates the dispatch error unmasked when span startup fails', () => {
-    startTelemetry({ bootId: TEST_BOOT_ID, env: {} });
-    vi.spyOn(TracerProvider.prototype, 'getTracer').mockReturnValue(startupFaultTracer());
-    const failure = new Error('dispatch fault');
-    let calls = 0;
-    let caught: unknown;
-    try {
-      withTurnDispatchTelemetry('turn-existing', () => {
-        calls += 1;
-        throw failure;
-      });
-    } catch (error) {
-      caught = error;
-    }
-    expect(calls).toBe(1);
-    expect(caught).toBe(failure);
-  });
-
-  it('runs dispatch exactly once with its original result when span completion fails', async () => {
-    startTelemetry({ bootId: TEST_BOOT_ID, env: {} });
-    vi.spyOn(TracerProvider.prototype, 'getTracer').mockReturnValue(completionFaultTracer());
-    let syncCalls = 0;
-    const syncResult = withTurnDispatchTelemetry('turn-existing', () => {
-      syncCalls += 1;
-      return 'sync-result';
-    });
-    expect(syncCalls).toBe(1);
-    expect(syncResult).toBe('sync-result');
-    let asyncCalls = 0;
-    const original = Promise.resolve('async-result');
-    const asyncResult = withTurnDispatchTelemetry('turn-existing', () => {
-      asyncCalls += 1;
-      return original;
-    });
-    expect(asyncCalls).toBe(1);
-    expect(asyncResult).toBe(original);
-    expect(await asyncResult).toBe('async-result');
-  });
-
-  it('propagates the dispatch error unmasked when span completion also fails', () => {
-    startTelemetry({ bootId: TEST_BOOT_ID, env: {} });
-    vi.spyOn(TracerProvider.prototype, 'getTracer').mockReturnValue(completionFaultTracer());
-    const failure = new Error('dispatch fault');
-    let calls = 0;
-    let caught: unknown;
-    try {
-      withTurnDispatchTelemetry('turn-existing', () => {
-        calls += 1;
-        throw failure;
-      });
-    } catch (error) {
-      caught = error;
-    }
-    expect(calls).toBe(1);
-    expect(caught).toBe(failure);
-  });
-
-  it('runs dispatch exactly once with its original result when the context frame fails first', () => {
-    startTelemetry({ bootId: TEST_BOOT_ID, env: {} });
-    vi.spyOn(AsyncLocalStorageContextManager.prototype, 'with').mockImplementationOnce(() => {
-      throw new Error('context frame fault');
-    });
-    let calls = 0;
-    const result = withTurnDispatchTelemetry('turn-existing', () => {
-      calls += 1;
-      return 'frame-result';
-    });
-    expect(calls).toBe(1);
-    expect(result).toBe('frame-result');
-  });
-
-  it('keeps the original result when the context frame fails at exit after invocation', async () => {
-    startTelemetry({ bootId: TEST_BOOT_ID, env: {} });
-    const originalWith = AsyncLocalStorageContextManager.prototype.with;
-    vi.spyOn(AsyncLocalStorageContextManager.prototype, 'with').mockImplementation(function (
-      this: AsyncLocalStorageContextManager,
-      ...args
-    ) {
-      try {
-        return originalWith.apply(this, args);
-      } finally {
-        // The frame exit fails only after the invocation already settled inside it.
-        // biome-ignore lint/correctness/noUnsafeFinally: the overwritten control flow is the injected fault itself.
-        throw new Error('context frame exit fault');
-      }
-    } as never);
-    let syncCalls = 0;
-    const syncResult = withTurnDispatchTelemetry('turn-existing', () => {
-      syncCalls += 1;
-      return 'sync-result';
-    });
-    expect(syncCalls).toBe(1);
-    expect(syncResult).toBe('sync-result');
-    let asyncCalls = 0;
-    const original = Promise.resolve('async-result');
-    const asyncResult = withTurnDispatchTelemetry('turn-existing', () => {
-      asyncCalls += 1;
-      return original;
-    });
-    expect(asyncCalls).toBe(1);
-    expect(asyncResult).toBe(original);
-    expect(await asyncResult).toBe('async-result');
-  });
-
-  it('propagates the dispatch error unmasked when the context frame fails at exit', () => {
-    startTelemetry({ bootId: TEST_BOOT_ID, env: {} });
-    const originalWith = AsyncLocalStorageContextManager.prototype.with;
-    vi.spyOn(AsyncLocalStorageContextManager.prototype, 'with').mockImplementationOnce(function (
-      this: AsyncLocalStorageContextManager,
-      ...args
-    ) {
-      try {
-        return originalWith.apply(this, args);
-      } finally {
-        // biome-ignore lint/correctness/noUnsafeFinally: the overwritten control flow is the injected fault itself.
-        throw new Error('context frame exit fault');
-      }
-    } as never);
-    const failure = new Error('dispatch fault');
-    let calls = 0;
-    let caught: unknown;
-    try {
-      withTurnDispatchTelemetry('turn-existing', () => {
-        calls += 1;
-        throw failure;
-      });
-    } catch (error) {
-      caught = error;
-    }
-    expect(calls).toBe(1);
-    expect(caught).toBe(failure);
-  });
-});
-
-describe('worker queue-wait telemetry (gh-219)', () => {
+describe('worker queue-wait and dispatch telemetry (gh-219)', () => {
   it('parents worker.queue.wait under worker.turn.dispatch, inherits HTTP trace, and ends once with safe attributes', async () => {
     const exporter = new InMemorySpanExporter();
     vi.spyOn(console, 'info').mockImplementation(() => {});
@@ -714,7 +542,7 @@ describe('worker queue-wait telemetry (gh-219)', () => {
     }
   });
 
-  it('isolates disabled telemetry and span or context faults without altering dispatch', async () => {
+  it('isolates disabled telemetry and span startup, completion, or pre-invocation context faults', async () => {
     const exporter = new InMemorySpanExporter();
     startTelemetry({
       bootId: TEST_BOOT_ID,
@@ -729,17 +557,33 @@ describe('worker queue-wait telemetry (gh-219)', () => {
     await shutdownTelemetry();
     startTelemetry({ bootId: TEST_BOOT_ID, env: {} });
 
-    // 1. Dispatch span startup fault leaves dispatch untouched.
+    // 1. Dispatch span startup fault leaves sync, Promise identity, and thrown error untouched.
     vi.spyOn(TracerProvider.prototype, 'getTracer').mockReturnValue({
       startSpan: () => {
         throw new Error('startup fault');
       },
     } as unknown as Tracer);
     const afterStartFault = startTurnQueueWaitTelemetry({ turnId: 'tu_fault_1' });
-    expect(afterStartFault.runInDispatchContext(() => 'ok-1')).toBe('ok-1');
+    let startSyncCalls = 0;
+    expect(
+      afterStartFault.runInDispatchContext(() => {
+        startSyncCalls += 1;
+        return 'ok-1';
+      })
+    ).toBe('ok-1');
+    expect(startSyncCalls).toBe(1);
+    const startPromise = Promise.resolve('async-1');
+    expect(afterStartFault.runInDispatchContext(() => startPromise)).toBe(startPromise);
+    expect(await startPromise).toBe('async-1');
+    const startupDispatchError = new Error('dispatch fault on startup');
+    expect(() =>
+      afterStartFault.runInDispatchContext(() => {
+        throw startupDispatchError;
+      })
+    ).toThrow(startupDispatchError);
     expect(() => afterStartFault.finish('cancelled')).not.toThrow();
 
-    // 2. Queue-wait span attribute/status/end faults never mask dispatch errors or throw on finish.
+    // 2. Span completion/attribute/status faults preserve sync, Promise identity, and thrown error.
     vi.spyOn(TracerProvider.prototype, 'getTracer').mockReturnValue({
       startSpan: () =>
         ({
@@ -756,6 +600,10 @@ describe('worker queue-wait telemetry (gh-219)', () => {
         }) as unknown as Span,
     } as unknown as Tracer);
     const afterEndFault = startTurnQueueWaitTelemetry({ turnId: 'tu_fault_2' });
+    expect(afterEndFault.runInDispatchContext(() => 'ok-2')).toBe('ok-2');
+    const endPromise = Promise.resolve('async-2');
+    expect(afterEndFault.runInDispatchContext(() => endPromise)).toBe(endPromise);
+    expect(await endPromise).toBe('async-2');
     const failure = new Error('runner fault');
     let caught: unknown;
     try {
@@ -780,6 +628,55 @@ describe('worker queue-wait telemetry (gh-219)', () => {
       })
     ).toBe('frame-ok');
     expect(calls).toBe(1);
+  });
+
+  it('keeps the original result or error when the context frame fails at exit after invocation', async () => {
+    startTelemetry({ bootId: TEST_BOOT_ID, env: {} });
+    const handle = startTurnQueueWaitTelemetry({ turnId: 'tu_frame_exit' });
+    const originalWith = AsyncLocalStorageContextManager.prototype.with;
+    vi.spyOn(AsyncLocalStorageContextManager.prototype, 'with').mockImplementation(function (
+      this: AsyncLocalStorageContextManager,
+      ...args
+    ) {
+      try {
+        return originalWith.apply(this, args);
+      } finally {
+        // The frame exit fails only after the invocation already settled inside it.
+        // biome-ignore lint/correctness/noUnsafeFinally: the overwritten control flow is the injected fault itself.
+        throw new Error('context frame exit fault');
+      }
+    } as never);
+    let syncCalls = 0;
+    const syncResult = handle.runInDispatchContext(() => {
+      syncCalls += 1;
+      return 'sync-result';
+    });
+    expect(syncCalls).toBe(1);
+    expect(syncResult).toBe('sync-result');
+    let asyncCalls = 0;
+    const original = Promise.resolve('async-result');
+    const asyncResult = handle.runInDispatchContext(() => {
+      asyncCalls += 1;
+      return original;
+    });
+    expect(asyncCalls).toBe(1);
+    expect(asyncResult).toBe(original);
+    expect(await asyncResult).toBe('async-result');
+
+    const failure = new Error('dispatch fault');
+    let errorCalls = 0;
+    let caught: unknown;
+    try {
+      handle.runInDispatchContext(() => {
+        errorCalls += 1;
+        throw failure;
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(errorCalls).toBe(1);
+    expect(caught).toBe(failure);
+    handle.finish('failure');
   });
 });
 

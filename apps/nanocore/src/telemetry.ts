@@ -929,36 +929,6 @@ export function startTurnQueueWaitTelemetry(
   };
 }
 
-/**
- * Starts one Turn's dispatch under its private context and ends the initiation span immediately.
- * Async work keeps the ended parent context without holding a span through effect delivery waits.
- * Telemetry is diagnostic only: a span startup or completion failure never suppresses or repeats
- * the dispatch, never replaces its original result, and never masks its thrown error.
- * @param turnId Existing accepted Turn identity, never minted for telemetry.
- * @param dispatch Existing dispatch invocation; its return value and errors are unchanged.
- * @returns The invocation's original result, including its unmodified Promise when asynchronous.
- */
-export function withTurnDispatchTelemetry<T>(turnId: string, dispatch: () => T): T {
-  const manager = activeContextManager;
-  if (!activeProvider || !manager) return dispatch();
-  let span: Span;
-  let context: Context;
-  try {
-    span = activeProvider.getTracer(SERVICE_NAME).startSpan(
-      'worker.turn.dispatch',
-      {
-        attributes: { 'openkit.turn.id': turnId },
-      },
-      manager.active()
-    );
-    context = trace.setSpan(manager.active(), span);
-  } catch {
-    // A telemetry startup failure only loses the diagnostic span; dispatch is never suppressed.
-    return dispatch();
-  }
-  return runWithContextSafely(manager, context, dispatch, () => span.end());
-}
-
 /** Returns only the current private initiating context, without consulting global instrumentation. */
 export function captureTelemetryContext(): Context | undefined {
   return activeProvider ? activeContextManager?.active() : undefined;

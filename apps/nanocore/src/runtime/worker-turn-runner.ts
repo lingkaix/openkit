@@ -3550,7 +3550,7 @@ export function createWorkerTurnRunner(deps: {
         });
       }
     } finally {
-      queueWait.finish(shutdown.aborted ? 'unknown' : 'cancelled');
+      queueWait.finish('unknown');
       interruptRequested.delete(turn.turnId);
       endRun(turn.turnId);
       // A job can end without knowing that its reservation was stored. The next look gives that back.
@@ -4267,7 +4267,7 @@ export function createWorkerTurnRunner(deps: {
       await Promise.race([ended, delay(remainingTimeMs(deadline))]);
       const endings = [...waitingEndings.values()].map(({ stored }) => stored);
       await Promise.race([Promise.all(endings), delay(remainingTimeMs(deadline))]);
-      for (const waiting of queue.splice(0)) waiting.queueWait.finish('unknown');
+      for (const waiting of queue) waiting.queueWait.finish('unknown');
       endingsOver.abort();
     },
   };

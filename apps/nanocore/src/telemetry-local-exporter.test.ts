@@ -13,7 +13,7 @@ import {
   injectTelemetryContext,
   shutdownTelemetry,
   startTelemetry,
-  withTurnDispatchTelemetry,
+  startTurnQueueWaitTelemetry,
 } from './telemetry.js';
 
 // Use the public serializer belonging to the installed stock HTTP exporter, not a private
@@ -98,14 +98,18 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const spans = requestSpans(requests);
     expect(spans.map((span) => span.name).sort()).toEqual([
       'http.server.request',
+      'worker.queue.wait',
       'worker.turn.dispatch',
     ]);
     const http = spans.find((span) => span.name === 'http.server.request')!;
     const dispatch = spans.find((span) => span.name === 'worker.turn.dispatch')!;
+    const queueWait = spans.find((span) => span.name === 'worker.queue.wait')!;
     expect(http.traceId).toMatch(/^[0-9a-f]{32}$/);
     expect(http.spanId).toMatch(/^[0-9a-f]{16}$/);
     expect(dispatch.traceId).toBe(http.traceId);
     expect(dispatch.parentSpanId).toBe(http.spanId);
+    expect(queueWait.traceId).toBe(dispatch.traceId);
+    expect(queueWait.parentSpanId).toBe(dispatch.spanId);
     expect(headers.traceparent).toBe(`00-${dispatch.traceId}-${dispatch.spanId}-01`);
     expect(http.attributes).toEqual(
       expect.arrayContaining([
@@ -151,9 +155,9 @@ describe('local telemetry through the production SDK lifecycle', () => {
     expect((await productApp().request('/items/one', { method: 'POST' })).status).toBe(201);
     await shutdownTelemetry();
     const sdkSpans = exported.mock.calls.flatMap(([spans]) => spans);
-    expect(sdkSpans).toHaveLength(2);
+    expect(sdkSpans).toHaveLength(3);
     const local = await readRequests(await segmentFiles());
-    expect(requestSpans(local)).toHaveLength(2);
+    expect(requestSpans(local)).toHaveLength(3);
     for (const span of sdkSpans) {
       const stock = JSON.parse(
         Buffer.from(JsonTraceSerializer.serializeRequest([span])).toString('utf8')
@@ -171,10 +175,12 @@ describe('local telemetry through the production SDK lifecycle', () => {
     start({ OTEL_SDK_DISABLED: 'true', OTEL_EXPORTER_OTLP_ENDPOINT: ENDPOINT }, exporter);
     const cleanup = vi.fn();
     const failure = new Error('product-failure-canary');
-    const work = withTurnDispatchTelemetry(TURN_ID, async () => {
+    const queueWait = startTurnQueueWaitTelemetry({ turnId: TURN_ID });
+    const work = queueWait.runInDispatchContext(async () => {
       try {
         throw failure;
       } finally {
+        queueWait.finish('failure');
         cleanup();
       }
     });
@@ -198,7 +204,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     expect(await response.json()).toEqual({ ok: true, result: 'response-content-canary' });
     await expect(shutdownTelemetry()).resolves.toBeUndefined();
     expect(refused).toHaveBeenCalled();
-    expect(requestSpans(await readRequests(await segmentFiles()))).toHaveLength(2);
+    expect(requestSpans(await readRequests(await segmentFiles()))).toHaveLength(3);
   });
 
   it('accepts a 1 MiB request before newline and drops a request one byte larger', async () => {
@@ -206,7 +212,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const calibration = new InMemorySpanExporter();
     const calibrated = vi.spyOn(calibration, 'export');
     start({ OTEL_EXPORTER_OTLP_ENDPOINT: ENDPOINT }, calibration);
-    withTurnDispatchTelemetry('x', () => {});
+    startTurnQueueWaitTelemetry({ turnId: 'x' });
     await shutdownTelemetry();
     const oneByte = calibrated.mock.calls.flatMap(([spans]) => spans);
     expect(oneByte).toHaveLength(1);
@@ -217,7 +223,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
       const exporter = new InMemorySpanExporter();
       const exported = vi.spyOn(exporter, 'export');
       start({ OTEL_EXPORTER_OTLP_ENDPOINT: ENDPOINT }, exporter);
-      withTurnDispatchTelemetry('x'.repeat(REQUEST_LIMIT - overhead + extra), () => {});
+      startTurnQueueWaitTelemetry({ turnId: 'x'.repeat(REQUEST_LIMIT - overhead + extra) });
       await shutdownTelemetry();
       const spans = exported.mock.calls.flatMap(([batch]) => batch);
       expect(JsonTraceSerializer.serializeRequest(spans).byteLength).toBe(REQUEST_LIMIT + extra);
@@ -248,7 +254,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const filesByBoot: string[][] = [];
     for (let boot = 0; boot < 3; boot++) {
       start({ OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(cap) });
-      withTurnDispatchTelemetry(`turn-${boot}-${'x'.repeat(4_000)}`, () => {});
+      startTurnQueueWaitTelemetry({ turnId: `turn-${boot}-${'x'.repeat(4_000)}` });
       await shutdownTelemetry();
       const files = await segmentFiles();
       expect(files.length, 'each admissible batch must produce local bytes').toBeGreaterThan(0);
@@ -274,7 +280,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const now = Date.now();
     vi.setSystemTime(now);
     start({ OPENKIT_TELEMETRY_LOCAL_MAX_AGE_SECONDS: '60' });
-    withTurnDispatchTelemetry(TURN_ID, () => {});
+    startTurnQueueWaitTelemetry({ turnId: TURN_ID });
     await shutdownTelemetry();
     const old = await segmentFiles();
     expect(requestSpans(await readRequests(old))).toHaveLength(1);
@@ -288,7 +294,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     'preserves external bytes during idle cleanup after rejecting a pre-existing %s symlink',
     async (linkAt) => {
       start();
-      withTurnDispatchTelemetry('turn-idle-confinement', () => {});
+      startTurnQueueWaitTelemetry({ turnId: 'turn-idle-confinement' });
       await shutdownTelemetry();
       const produced = await segmentFiles();
       expect(requestSpans(await readRequests(produced))).toHaveLength(1);
@@ -356,7 +362,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     'drops below-cap batches when filesystem headroom is unsafe: %s',
     async (failure) => {
       start();
-      withTurnDispatchTelemetry('turn-before-pressure', () => {});
+      startTurnQueueWaitTelemetry({ turnId: 'turn-before-pressure' });
       await shutdownTelemetry();
       expect(
         requestSpans(await readRequests(await segmentFiles())),
@@ -406,7 +412,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
       return Object.assign(result, { files: zero, ffree: zero, bavail: zero, bfree: zero });
     });
     start();
-    withTurnDispatchTelemetry('turn-unreported-inodes-no-bytes', () => {});
+    startTurnQueueWaitTelemetry({ turnId: 'turn-unreported-inodes-no-bytes' });
     await shutdownTelemetry();
     expect(JSON.stringify(await readRequests(await segmentFiles()))).not.toContain(
       'turn-unreported-inodes-no-bytes'
@@ -417,14 +423,14 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const reserve = vi.fn(() => 1_000_000_000);
     const options = { bootId: BOOT_ID, env: {}, logDirectory, readReserveBytes: reserve };
     startTelemetry(options);
-    withTurnDispatchTelemetry('turn-before-reserve-change', () => {});
+    startTurnQueueWaitTelemetry({ turnId: 'turn-before-reserve-change' });
     await shutdownTelemetry();
     expect(requestSpans(await readRequests(await segmentFiles()))).toHaveLength(1);
     expect(reserve).toHaveBeenCalled();
     for (const value of [Number.MAX_SAFE_INTEGER, Number.NaN]) {
       reserve.mockReturnValue(value);
       startTelemetry(options);
-      withTurnDispatchTelemetry('turn-reserve-refused', () => {});
+      startTurnQueueWaitTelemetry({ turnId: 'turn-reserve-refused' });
       await shutdownTelemetry();
       expect(JSON.stringify(await readRequests(await segmentFiles()))).not.toContain(
         'turn-reserve-refused'
@@ -434,7 +440,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
 
   it('starts a fresh segment after restart rather than appending behind a truncated fragment', async () => {
     start();
-    withTurnDispatchTelemetry('turn-before-restart', () => {});
+    startTurnQueueWaitTelemetry({ turnId: 'turn-before-restart' });
     await shutdownTelemetry();
     const old = await segmentFiles();
     expect(old).toHaveLength(1);
@@ -442,7 +448,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     await fs.appendFile(file, '{"resourceSpans":');
     const torn = await fs.readFile(file);
     start();
-    withTurnDispatchTelemetry('turn-after-restart', () => {});
+    startTurnQueueWaitTelemetry({ turnId: 'turn-after-restart' });
     await shutdownTelemetry();
     expect(await fs.readFile(file)).toEqual(torn);
     const fresh = (await segmentFiles()).filter((path) => path !== file);
@@ -453,7 +459,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
 
   it('keeps product return, rejection and cleanup independent of a deleted or unwritable sink', async () => {
     start();
-    withTurnDispatchTelemetry('turn-before-deletion', () => {});
+    startTurnQueueWaitTelemetry({ turnId: 'turn-before-deletion' });
     await shutdownTelemetry();
     const files = await segmentFiles();
     expect(requestSpans(await readRequests(files))).toHaveLength(1);
@@ -461,14 +467,18 @@ describe('local telemetry through the production SDK lifecycle', () => {
     await fs.mkdir(logDirectory, { mode: 0o500 });
     start();
     const result = Promise.resolve({ accepted: true });
-    expect(withTurnDispatchTelemetry(TURN_ID, () => result)).toBe(result);
+    const first = startTurnQueueWaitTelemetry({ turnId: TURN_ID });
+    expect(first.runInDispatchContext(() => result)).toBe(result);
+    first.finish('success');
     const cleanup = vi.fn();
     const failure = new Error('owned-product-failure');
+    const second = startTurnQueueWaitTelemetry({ turnId: TURN_ID });
     await expect(
-      withTurnDispatchTelemetry(TURN_ID, async () => {
+      second.runInDispatchContext(async () => {
         try {
           throw failure;
         } finally {
+          second.finish('failure');
           cleanup();
         }
       })
@@ -481,7 +491,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     );
     await fs.chmod(logDirectory, 0o700);
     start();
-    withTurnDispatchTelemetry('turn-after-permission-restored', () => {});
+    startTurnQueueWaitTelemetry({ turnId: 'turn-after-permission-restored' });
     await shutdownTelemetry();
     expect(JSON.stringify(await readRequests(await segmentFiles()))).toContain(
       'turn-after-permission-restored'
@@ -531,8 +541,10 @@ function productApp(dispatch: () => void = () => {}): Hono {
   app.use(createHttpTelemetryMiddleware());
   app.post('/items/:id', async (c) => {
     await c.req.text();
-    return withTurnDispatchTelemetry(TURN_ID, () => {
+    const queueWait = startTurnQueueWaitTelemetry({ turnId: TURN_ID });
+    return queueWait.runInDispatchContext(() => {
       dispatch();
+      queueWait.finish('success');
       return c.json({ ok: true, result: 'response-content-canary' }, 201);
     });
   });
