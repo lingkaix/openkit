@@ -51,21 +51,7 @@ The item log remains the communication history. Audit records are queryable gove
 
 Core is responsible for producing audit events at stable enforcement and coordination boundaries.
 
-Core MUST write or enqueue an audit event for:
-
-- permission decisions
-- capability calls
-- vault reference use
-- approval decisions
-- Workspace invitation, membership, role, ownership-transfer, recovery, and deletion decisions
-- user disable, deletion, and credential-revocation decisions
-- Sandbox participant state changes
-- sandbox lifecycle changes
-- execution-substrate epoch invalidation, and the readiness that returns that substrate's capacity
-- knowledge entry creation, archival, supersession, or injection
-- artifact publication
-- destructive storage operations
-- security events
+- Core MUST write or enqueue an audit event for permission decisions; capability calls; vault reference use; approval decisions; Workspace invitation, membership, role, ownership-transfer, recovery, and deletion decisions; user disable, deletion, and credential-revocation decisions; Sandbox participant state changes; sandbox lifecycle changes; execution-substrate epoch invalidation, and the readiness that returns that substrate's capacity; knowledge entry creation, archival, supersession, or injection; artifact publication; destructive storage operations; and security events. (`A-EVD-1`; tier 1; enforced by: `apps/nanocore/src/contract/administrative-acts-are-recorded.test.ts` cases "names the person who changed a credential or a stored secret, without its value, also after a crash" and "names both the person who acted and the person affected, once for each request", review)
 
 Security events are audit events. This document does not list their names or fields.
 
@@ -101,21 +87,23 @@ When a close permits scoped abandonment, record the actor, original attempt, pro
 
 Where possible, audit events should retain links back to item IDs, capability call IDs, permission decision IDs, vault reference IDs, and other related core records.
 
-Every admitted interception participant invocation MUST leave durable evidence through existing Audit, Policy and linked effect owners, including observation, advice, failure and timeout. Evidence identifies the binding/provider versions, actor/delegation, safe input/output references and actual outcome; a transformation retains safe references to both versions without storing secrets. No second transcript or interception ledger is required.
+- Every admitted interception participant invocation MUST leave durable evidence through existing Audit, Policy and linked effect owners, including observation, advice, failure and timeout. Evidence identifies the binding/provider versions, actor/delegation, safe input/output references and actual outcome; a transformation retains safe references to both versions without storing secrets. No second transcript or interception ledger is required. (`A-EVD-2`; tier 2; enforced by: review)
 
-Decision Trace is a derived read-only view over retained identifier edges, with current permission checks per node and explicit missing links. It MUST NOT invent provenance from text, time or model rationale, or become another record authority.
+`Decision Trace` is a derived read-only view over retained identifier edges, with current permission checks per node and explicit missing links.
+
+- A Decision Trace MUST NOT invent provenance from text, time or model rationale, or become another record authority. (`A-EVD-3`; tier 1; enforced by: review)
 
 ### Audit Invariants
 
-- Audit records MUST NOT store secret values, raw provider payloads, sensitive sandbox internals, or unrestricted file contents.
-- Audit MUST remain a governance projection over core activity, not a second user conversation log.
-- Product surfaces MUST NOT claim complete audit coverage when an implementation intentionally omits an audit producer class.
-- Audit events SHOULD retain stable links back to item IDs, capability call IDs, permission decision IDs, vault reference IDs, Worker launch IDs, or related core records when those records exist.
-- Auditable shared mutations and terminal human decisions MUST preserve the winning actor reference, responsible user when applicable, target resource, request ID, outcome, and timestamp.
-- Membership, ownership, credential, and permission changes MUST be auditable even when the affected user later becomes disabled, removed, or deleted.
-- Core MUST own durable audit projection; adapters, bridges, gateways, and agents may only provide metadata or source events.
-- An execution substrate's own private failure or diagnostic record is a source input, never the durable audit projection, and MUST NOT be treated as an audit record or as authority for a recovery, readiness, or capacity decision.
-- An audit record for an execution-substrate epoch boundary MUST NOT make private substrate identity a product-visible field or substitute for Worker launch identity.
+- Audit records MUST NOT store secret values, raw provider payloads, sensitive sandbox internals, or unrestricted file contents. (`A-EVD-4`; tier 1; enforced by: `apps/nanocore/src/contract/administrative-acts-are-recorded.test.ts` case "names the person who changed a credential or a stored secret, without its value, also after a crash", `packages/protocol/src/json-schema.test.ts` case "keeps AuditEvent actor attribution closed and secret-free", review)
+- Audit MUST remain a governance projection over core activity, not a second user conversation log. (`A-EVD-5`; tier 2; enforced by: review)
+- Product surfaces MUST NOT claim complete audit coverage when an implementation intentionally omits an audit producer class. (`A-EVD-6`; tier 1; enforced by: review)
+- Audit events SHOULD retain stable links back to item IDs, capability call IDs, permission decision IDs, vault reference IDs, Worker launch IDs, or related core records when those records exist. (`A-EVD-7`; tier 2; enforced by: `apps/nanocore/src/storage/policy-storage.contract.test.ts` case "commits permission decisions atomically with linked audits across core, workspace, and user scopes", review)
+- Auditable shared mutations and terminal human decisions MUST preserve the winning actor reference, responsible user when applicable, target resource, request ID, outcome, and timestamp. (`A-EVD-8`; tier 1; enforced by: `apps/nanocore/src/contract/administrative-acts-are-recorded.test.ts` case "names both the person who acted and the person affected, once for each request", `apps/nanocore/src/contract/one-person-asks-for-a-grant-and-another-approves.test.ts` case "gives one grant when another person approves it, and the Audit names both", review)
+- Membership, ownership, credential, and permission changes MUST be auditable even when the affected user later becomes disabled, removed, or deleted. (`A-EVD-9`; tier 1; enforced by: `apps/nanocore/src/contract/administrative-acts-are-recorded.test.ts` case "names both the person who acted and the person affected, once for each request", review)
+- Core MUST own durable audit projection; adapters, bridges, gateways, and agents may only provide metadata or source events. (`A-EVD-10`; tier 1; enforced by: review)
+- An execution substrate's own private failure or diagnostic record is a source input, never the durable audit projection, and MUST NOT be treated as an audit record or as authority for a recovery, readiness, or capacity decision. (`A-EVD-11`; tier 1; enforced by: review)
+- An audit record for an execution-substrate epoch boundary MUST NOT make private substrate identity a product-visible field or substitute for Worker launch identity. (`A-EVD-12`; tier 2; enforced by: review)
 
 ## Usage And Metering
 
@@ -158,7 +146,9 @@ The gateway projection should be able to explain what resources were consumed by
 
 Provider-native units may be preserved under extension namespaces, but normalized units should be available for product surfaces.
 
-Budget enforcement reads accepted measurements. It MUST NOT change a recorded quantity and MUST NOT turn an estimated cost into observed usage.
+Budget enforcement reads accepted measurements.
+
+- Budget enforcement MUST NOT change a recorded quantity and MUST NOT turn an estimated cost into observed usage. (`A-EVD-13`; tier 1; enforced by: review)
 
 ### Usage Attribution
 
@@ -191,21 +181,24 @@ Metering does not store secret values, raw provider payloads, unrestricted file 
 
 ### Metering Invariants
 
-- Every measurement MUST use an explicit unit and MUST preserve its producer and available work attribution.
-- Measurements with incompatible units MUST NOT be summed as one quantity.
-- Coarse measurements MUST NOT be presented as duration, compute, traffic, or retained-storage measurements they did not observe.
-- Capability-call producer semantics MUST remain canonically defined by `mediation.md`; this document MUST own `UsageRecord`, usage attribution, cross-producer measurement policy, and aggregation.
-- Metering MUST remain separate from Audit, authorization, budget enforcement, and billing.
-- Cost projections MUST derive from measured usage plus explicit pricing or allocation inputs; provider-reported monetary values MUST NOT be presented as a full pricing or allocation projection on their own.
-- Metering records MUST NOT store secret values, raw provider payloads, unrestricted file contents, or backend-private runtime handles.
-- Retries and replay MUST NOT double count the same measured consumption when the producer declares an idempotent identity.
-- New measurement families SHOULD preserve attribution to workspace, thread, turn, item, Worker launch, capability call, user, automation, or external effect when those scopes are provable.
+- Every measurement MUST use an explicit unit and MUST preserve its producer and available work attribution. (`A-EVD-14`; tier 2; enforced by: review)
+- Measurements with incompatible units MUST NOT be summed as one quantity. (`A-EVD-15`; tier 1; enforced by: review)
+- Coarse measurements MUST NOT be presented as duration, compute, traffic, or retained-storage measurements they did not observe. (`A-EVD-16`; tier 1; enforced by: review)
+- Metering MUST remain separate from Audit, authorization, budget enforcement, and billing. (`A-EVD-17`; tier 2; enforced by: review)
+- Cost projections MUST derive from measured usage plus explicit pricing or allocation inputs; provider-reported monetary values MUST NOT be presented as a full pricing or allocation projection on their own. (`A-EVD-18`; tier 1; enforced by: review)
+- Metering records MUST NOT store secret values, raw provider payloads, unrestricted file contents, or backend-private runtime handles. (`A-EVD-19`; tier 1; enforced by: review)
+- Retries and replay MUST NOT double count the same measured consumption when the producer declares an idempotent identity. (`A-EVD-20`; tier 1; enforced by: `apps/nanocore/src/storage/usage-ledger.contract.test.ts` case "persists usage measurements once without silent loss or double counting on replay", review)
+- New measurement families SHOULD preserve attribution to workspace, thread, turn, item, Worker launch, capability call, user, automation, or external effect when those scopes are provable. (`A-EVD-21`; tier 2; enforced by: review)
 
 ## Capture Coverage
 
-The resolved effective capture setting is fixed at Turn admission, before any work governed by that setting starts. A later change of the setting takes effect at the next Turn. An already-started Turn is never interrupted for an ordinary capture-setting change, and no mid-Turn interrupt path for that change exists or may be introduced. Capture Coverage defaults to on under [Storage](storage.md#agent-data-retention-and-deletion). The admission-time pair MUST be stored on the control-store Turn record owned by [Storage](storage.md#source-of-truth).
+Capture Coverage defaults to on under [Storage](storage.md#agent-data-retention-and-deletion).
 
-The resolved setting is a system-level effective setting resolved across `server -> workspace -> task` to `off` or `on`, with an explicit lower setting remaining possible. Default-on intent never proves complete delivery, and neither a new default nor a new collector backfills or reconstructs an absent historical fact. Even under an explicit `off` override, required configuration identity and metadata remain mandatory, while missing or unsupported collectors and failed captures are recorded as explicit gaps rather than silently omitted or treated as non-occurrence.
+- The effective capture setting MUST be fixed when the Turn is admitted, before any work that it governs starts, and it MUST be stored with the Turn, both the value and the scope that decided it. A later change takes effect at the next Turn and MUST NOT interrupt a Turn that has started. (`A-EVD-22`; tier 2; enforced by: `apps/nanocore/src/contract/workers-get-the-setup-of-their-agent.test.ts` case "follows the capture setting that its Workspace had when the Turn began", review)
+
+The resolved setting is a system-level effective setting resolved across `server -> workspace -> task` to `off` or `on`, with an explicit lower setting remaining possible. Default-on intent never proves complete delivery, and neither a new default nor a new collector backfills or reconstructs an absent historical fact. Even under an explicit `off` override, required configuration identity and metadata remain mandatory.
+
+- A failed capture, and a collector that is missing or not supported, MUST be recorded as an explicit gap. It MUST NOT be omitted silently or treated as proof that nothing happened. (`A-EVD-23`; tier 1; enforced by: `apps/nanocore/src/storage/turn-observations.test.ts` cases "says why announced content is missing, and keeps nothing of it" and "says that the capture setting is not known when the Turn does not have one", review)
 
 ## Telemetry
 

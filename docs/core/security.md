@@ -251,17 +251,16 @@ Deliberate trade-offs:
 
 ## Invariants
 
-- Delegations, child credentials and delegated Policy scopes MUST NOT widen authority beyond their source's current authority. Credential restrictions MUST remain enforced.
-- Content, Memory, Skills, Knowledge, model output and AI assessments MUST NOT grant permission, approve a request or answer for a person.
-- Material outside the destination's `OutputAudience` MUST be excluded before generation.
-- A model-based participant MUST NOT produce authorization, and an unresolved required gate MUST NOT release the effect.
-- Finding classes, deadlines, recipients and alert text MUST be decided by code.
-- A principal that reads untrusted security material MUST NOT hold effect or egress grants for that work.
-- Autonomous containment MUST remain recoverable and confined to the suspect under a separately bounded grant.
-- Every external exposure MUST have an owner and an admission-enforced switch.
-- Exhausted required defenses MUST fail closed with a visible outcome.
-- Active measures MUST stay within explicitly authorized systems and MUST NOT induce unauthorized access, damage or disclosure.
-- An authorized stop of monitoring MUST record its alarm before detection stops.
-- An advisory feed MUST NOT close, lower or silence a finding.
-- Exploitable finding details MUST NOT be sent to a public destination.
-- A required security guarantee MUST be enforced outside the agent loop. A runtime backend that cannot provide it MUST be qualified out or refused for that work.
+- Delegations, child credentials and delegated Policy scopes MUST NOT widen authority beyond their source's current authority. Credential restrictions MUST remain enforced. (`A-SEC-1`; tier 1; enforced by: review)
+- Content, Memory, Skills, Knowledge, model output and AI assessments MUST NOT grant permission, approve a request or answer for a person. (`A-SEC-2`; tier 1; enforced by: review)
+- A model-based participant MUST NOT produce authorization, and an unresolved required gate MUST NOT release the effect. (`A-SEC-3`; tier 1; enforced by: review)
+- Finding classes, deadlines, recipients and alert text MUST be decided by code. (`A-SEC-4`; tier 1; enforced by: review)
+- A principal that reads untrusted security material MUST NOT hold effect or egress grants for that work. (`A-SEC-5`; tier 1; enforced by: review)
+- Autonomous containment MUST remain recoverable and confined to the suspect under a separately bounded grant. (`A-SEC-6`; tier 1; enforced by: review)
+- Every external exposure MUST have an owner and an admission-enforced switch. (`A-SEC-7`; tier 1; enforced by: review)
+- Exhausted required defenses MUST fail closed with a visible outcome. (`A-SEC-8`; tier 1; enforced by: review)
+- Active measures MUST stay within explicitly authorized systems and MUST NOT induce unauthorized access, damage or disclosure. (`A-SEC-9`; tier 1; enforced by: review)
+- An authorized stop of monitoring MUST record its alarm before detection stops. (`A-SEC-10`; tier 1; enforced by: review)
+- An advisory feed MUST NOT close, lower or silence a finding. (`A-SEC-11`; tier 2; enforced by: review)
+- Exploitable finding details MUST NOT be sent to a public destination. (`A-SEC-12`; tier 1; enforced by: review)
+- A required security guarantee MUST be enforced outside the agent loop. A runtime backend that cannot provide it MUST be qualified out or refused for that work. (`A-SEC-13`; tier 1; enforced by: review)
