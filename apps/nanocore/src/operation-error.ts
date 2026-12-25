@@ -9,8 +9,12 @@ export {
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { PiAiFailure } from './llm/pi-ai-failure.js';
 import { ControlStoreBusyError, ControlStoreNoSpaceError } from './storage/control-store-config.js';
-import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
+import {
+  ControlStoreWorkerError,
+  WORKSPACE_SELECTION_CHANGED,
+} from './storage/control-store-worker-error.js';
 import { StorageOperationRefusalError } from './storage/core-write-operation-table.js';
+import { APPROVED_STORAGE_REFUSALS } from './storage/storage-refusals.js';
 
 /** Fixed public Workspace denial facts shared by existing error subclasses and transport-neutral callers. */
 export const WORKSPACE_ACCESS_DENIED = {
@@ -31,6 +35,14 @@ export function projectOperationError(error: unknown) {
   // A refusal from the storage worker carries only a code, message and status from a fixed catalog.
   if (error instanceof StorageOperationRefusalError)
     return { code: error.code, message: error.message, status: error.status };
+  // The Workspace was archived, restored or deleted after this request had been admitted. The next request
+  // gets the same answer from admission, or works with what the Workspace is now.
+  if (
+    error instanceof ControlStoreWorkerError &&
+    error.commit === 'not-committed' &&
+    error.diagnostic?.check === WORKSPACE_SELECTION_CHANGED
+  )
+    return { code: 'workspace_frozen', ...APPROVED_STORAGE_REFUSALS.workspace_frozen };
   const storageBusy =
     error instanceof ControlStoreBusyError ||
     (error instanceof ControlStoreWorkerError &&

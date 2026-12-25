@@ -1845,7 +1845,7 @@ export function serializeStorageError(
       code: error.code,
       commit: error.commit,
       message: 'Control database writer operation failed.',
-      diagnostic: fault(),
+      diagnostic: fault({ ...safeDiag, ...sanitizeDiagnostic(error.diagnostic) }),
     };
   }
   // Map SQLite lifecycle-barrier aborts and raw driver/unexpected errors strictly to closed worker codes.

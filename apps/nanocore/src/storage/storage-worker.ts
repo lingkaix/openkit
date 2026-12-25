@@ -5,7 +5,10 @@ import Database from 'better-sqlite3';
 import { withAppPublication } from './app-database.js';
 import type { ColdDatabase } from './cold-databases.js';
 import { ControlStoreBusyError, configureOwnedSqlite, controlStoreFor } from './control-store.js';
-import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import {
+  ControlStoreWorkerError,
+  WORKSPACE_SELECTION_CHANGED,
+} from './control-store-worker-error.js';
 import {
   executeRegisteredStorageRead,
   executeRegisteredStorageWrite,
@@ -449,7 +452,9 @@ export function wireStorageWorker(
         openDbs.delete(dbKey);
       }
     }
-    throw new ControlStoreWorkerError('precondition', 'not-committed');
+    throw new ControlStoreWorkerError('precondition', 'not-committed', undefined, undefined, null, {
+      diagnostic: { check: WORKSPACE_SELECTION_CHANGED },
+    });
   };
 
   /** Closes the open databases of one Workspace clean and returns the generation that Core selects. */

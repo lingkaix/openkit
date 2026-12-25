@@ -6,6 +6,12 @@ import type { CommandFinalAck, CoreWriteClassifiedOutcome } from './core-write-o
 import type { ControlWorkerDomainRefusal, ControlWorkerFailureCode } from './core-write-types.js';
 import type { StorageErrorDiagnostic } from './storage-operation-refusal.js';
 
+/**
+ * The storage thread refused a target, because its Workspace was archived, restored or deleted after the
+ * target had been resolved.
+ */
+export const WORKSPACE_SELECTION_CHANGED = 'workspace-selection-changed';
+
 /** A refusal or uncertain result, never a substitute for the original SQL command receipt. */
 export class ControlStoreWorkerError extends Error {
   /** Stable code of the wrapped cause when present; public message and HTTP serialization stay unchanged. */
