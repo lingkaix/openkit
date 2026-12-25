@@ -165,9 +165,13 @@ fn a_create_that_takes_too_long_keeps_the_epoch_and_the_next_connection() {
                 .apply_control_actions(vec![spawn], None, None)
                 .is_ok()
         );
-        while gateway.calls_for("GetSandbox", &open_name) == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let asked = async {
+            while gateway.calls_for("GetSandbox", &open_name) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let asked = tokio::time::timeout(Duration::from_secs(15), asked).await;
+        assert!(asked.is_ok(), "the Create must reach the Gateway");
         session.control.step(ControlEvent::Tick, deadline);
         let exit = next_exit(&mut session).await;
         assert_eq!(exit.key(), &key);

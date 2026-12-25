@@ -1054,7 +1054,7 @@ pub(crate) fn create_command() -> Value {
         "credentialBindings": [],
         "environment": {},
         "imageDigest": format!("sha256:{}", "a".repeat(64)),
-        "policyIntent": {},
+        "policyIntent": {"additionalFilesystemGrants": [], "additionalNetworkEndpoints": []},
         "storage": {
             "storageRef": "wst_00000000-0000-7000-8000-000000000001",
             "attachmentGeneration": 1,
