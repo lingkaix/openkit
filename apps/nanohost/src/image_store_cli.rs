@@ -382,7 +382,10 @@ mod tests {
         }
         match open_archive_for_import(&dir) {
             Err(ImageStoreCliError::Reason(reason)) => {
-                assert!(reason.contains("archive path is not a regular file"), "{reason}");
+                assert!(
+                    reason.contains("archive path is not a regular file"),
+                    "{reason}"
+                );
             }
             other => panic!("expected CLI Reason for directory path, got {other:?}"),
         }
@@ -394,7 +397,9 @@ mod tests {
         );
 
         // 7. Raising capacity lets the plain ustar archive import cleanly.
-        store.set_capacity(10 * 1024 * 1024).expect("raise capacity");
+        store
+            .set_capacity(10 * 1024 * 1024)
+            .expect("raise capacity");
         let ok_file = open_archive_for_import(&valid_path).expect("open valid");
         let imported =
             admit_import_file(&store, ok_file, &valid_digest, 1_700_000_000).expect("import valid");
