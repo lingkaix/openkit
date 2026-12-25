@@ -3286,7 +3286,11 @@ export async function finishWorkerEnvironmentActivateOffMain(
     readonly response: ActivateWorkerEnvironmentResponse;
     readonly signal?: AbortSignal | undefined;
   }
-): Promise<{ readonly requestId: string; readonly responseBodyJson: string }> {
+): Promise<{
+  readonly artifactId: string;
+  readonly requestId: string;
+  readonly responseBodyJson: string;
+}> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, {
     access: 'write',
     signal: input.signal,
