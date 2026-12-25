@@ -2,6 +2,7 @@ import type {
   ApplyAdministrationConfigurationResponse,
   ConfigurationCandidateArtifact,
   PolicyConfigurationWarning,
+  ShippedContextPreset,
 } from '@openkit/app-api-schemas';
 import { useMutation, useMutationState, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
@@ -161,9 +162,56 @@ function CandidateFacts({ candidate }: { candidate: ConfigurationCandidate }) {
       {details.targetFamily === 'policy' && details.warnings?.length ? (
         <CandidateWarnings warnings={details.warnings} />
       ) : null}
+      {details.targetFamily === 'policy' && details.shippedDefaults ? (
+        <FirstPolicyEffect {...details.shippedDefaults} />
+      ) : null}
       <MetadataBlock label="Before" value={details.before} />
       <MetadataBlock label="After" value={details.after} />
     </div>
+  );
+}
+
+const CONVERSATIONS: Record<ShippedContextPreset, string> = {
+  'owner-direct': 'Private conversations of a person',
+  'workspace-members': 'Conversations that all members of a Workspace see',
+  'agent-initiated': 'Conversations that an Agent starts (OpenKit has none yet)',
+};
+
+/** The first Policy ends the defaults that it does not keep, so a person reads which ones before Apply. */
+function FirstPolicyEffect({
+  kept,
+  ended,
+}: {
+  kept: ShippedContextPreset[];
+  ended: ShippedContextPreset[];
+}) {
+  const list = (presets: ShippedContextPreset[]) => (
+    <ul className="list-disc pl-4">
+      {presets.map((id) => (
+        <li key={id}>{CONVERSATIONS[id]}</li>
+      ))}
+    </ul>
+  );
+  return (
+    <section
+      aria-label="Where OpenKit answers"
+      className="rounded-ok border border-notice-fg bg-notice-bg p-2 text-notice-fg"
+    >
+      <p>This Policy replaces the defaults of a new installation.</p>
+      {ended.length > 0 ? (
+        <>
+          <p className="font-bold">OpenKit stops answering in</p>
+          {list(ended)}
+        </>
+      ) : null}
+      {kept.length > 0 ? (
+        <>
+          <p className="font-bold">OpenKit answers in</p>
+          {list(kept)}
+          <p>This lasts as long as the person who applies this Policy is an administrator.</p>
+        </>
+      ) : null}
+    </section>
   );
 }
 

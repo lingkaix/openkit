@@ -34,6 +34,7 @@ import {
   POLICY_ADMIN_LOCKOUT_REFUSAL,
 } from '../policy/default-policy.js';
 import {
+  beginPolicyWrite,
   findConfigApplyReplayOffMain,
   finishConfigApplyOffMain,
   recordConfigApplyStartOffMain,
@@ -257,6 +258,7 @@ async function applyCandidate(
     return result;
   };
 
+  let endPolicyWrite: (() => void) | undefined;
   try {
     return await withWorkerWorkspaceMembership(
       admission,
@@ -345,8 +347,10 @@ async function applyCandidate(
         }
         if (
           body.targetFamily === 'policy' &&
-          'before' in prepared &&
-          JSON.stringify(prepared.before) !== JSON.stringify(body.before)
+          'policyProposal' in prepared &&
+          (JSON.stringify(prepared.before) !== JSON.stringify(body.before) ||
+            // A person never confirms a first Policy without reading which defaults it ends.
+            !isDeepStrictEqual(prepared.shippedDefaults, body.shippedDefaults))
         ) {
           fail('configuration_candidate_conflict');
         }
@@ -376,6 +380,7 @@ async function applyCandidate(
             : null;
         if (policyAdmission) {
           permissionDecisionId = policyAdmission.decisionId;
+          endPolicyWrite = beginPolicyWrite(dataRoot, permissionDecisionId);
         }
 
         await requireHome(threadId, turnId);
@@ -408,6 +413,8 @@ async function applyCandidate(
         });
 
         let persisted = false;
+        let writing = false;
+        let refusal: unknown = null;
         let revision: string | null = null;
         let reload: ApplyAdministrationConfigurationResponse['reload'] = 'not-attempted';
         let restartRequired = body.restartRequired;
@@ -433,6 +440,7 @@ async function applyCandidate(
               );
             }
           }
+          writing = true;
           const written = await files.updateFile(
             {
               id: prepared.current.read.file.id,
@@ -450,7 +458,13 @@ async function applyCandidate(
           restartRequired = runtimeConfigCandidateRequiresRestart(reloadResult.plan);
         } catch (error) {
           if (!persisted) {
-            fail('configuration_recovery_required', error);
+            // Only these ends come surely before the write. After any other one the file can be new.
+            const unwritten =
+              !writing ||
+              (error instanceof RuntimeConfigFileServiceError &&
+                error.code === 'config_revision_conflict');
+            if (!unwritten) fail('configuration_recovery_required', error);
+            refusal = error;
           }
         }
 
@@ -535,6 +549,7 @@ async function applyCandidate(
           ...(permissionDecisionId ? { permissionDecisionId } : {}),
           ...(policyWriteOutcome ? { policyWriteOutcome } : {}),
         });
+        if (refusal !== null) throw refusal;
 
         await withAdmittedPolicySnapshot(admission, () => requireHome(threadId, turnId));
         return result;
@@ -546,5 +561,7 @@ async function applyCandidate(
       throw new OperationError(error.code, error.message, error.status, { cause: error });
     }
     throw error;
+  } finally {
+    endPolicyWrite?.();
   }
 }

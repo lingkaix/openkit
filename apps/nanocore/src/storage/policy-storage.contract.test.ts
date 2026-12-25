@@ -20,7 +20,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { recordUserAuditEvent } from '../audit-events.js';
+import { recordServerAuditEvent, recordUserAuditEvent } from '../audit-events.js';
 import { listUsableDeploymentAdminsOffMain } from '../auth/identity-storage.js';
 import {
   authorizedWorkspaceSet,
@@ -1001,17 +1001,19 @@ describe('Policy Tier 1 storage contracts', () => {
     const wsPrepareSpy = vi.spyOn(workspaceDb.sqlite, 'prepare');
 
     // 1. Outside any loaded snapshot, BOTH { dataRoot } and CoreDb fail closed with 503 (zero Main SQLite reads).
+    const emptyPolicy = { schemaVersion: 1 as const, statements: [] };
     for (const owner of [ownerOnly, coreDb]) {
-      expect(() =>
-        PolicyInterception.isConversationAvailable({
-          coreDb: owner,
-          policy: ownerDirectPolicy,
-          store: threadStore,
-          actor: localActor,
-          workspaceId,
-          threadId,
-        })
-      ).toThrow(OperationError);
+      for (const policy of [ownerDirectPolicy, emptyPolicy])
+        expect(() =>
+          PolicyInterception.isConversationAvailable({
+            coreDb: owner,
+            policy,
+            store: threadStore,
+            actor: localActor,
+            workspaceId,
+            threadId,
+          })
+        ).toThrow(expect.objectContaining({ status: 503 }));
       expect(() =>
         PolicyInterception.isExposureAvailable({
           coreDb: owner,
@@ -1022,19 +1024,19 @@ describe('Policy Tier 1 storage contracts', () => {
     }
     expect(prepareSpy).not.toHaveBeenCalled();
 
-    // 2. Inside withWorkerWorkspaceMembership: with no statement both return false/true; with unadmitted statement BOTH throw identically.
+    // 2. Inside withWorkerWorkspaceMembership: with no statement and no recorded write the shipped defaults answer; with unadmitted statement BOTH throw identically.
     await withWorkerWorkspaceMembership(ownerOnly, { mode: 'all', actor: localActor }, () => {
       for (const owner of [ownerOnly, coreDb]) {
         expect(
           PolicyInterception.isConversationAvailable({
             coreDb: owner,
-            policy: { schemaVersion: 1, statements: [] },
+            policy: emptyPolicy,
             store: threadStore,
             actor: localActor,
             workspaceId,
             threadId,
           })
-        ).toBe(false);
+        ).toBe(true);
         expect(
           PolicyInterception.isExposureAvailable({
             coreDb: owner,
@@ -1066,9 +1068,10 @@ describe('Policy Tier 1 storage contracts', () => {
     // 3. Record matching server policy.write admissions through the registered worker.
     for (const doc of [ownerDirectPolicy, exposureSwitchPolicy]) {
       const admittedRevision = policyDigest(doc);
+      const decisionId = allocateEntityId('pd');
       await recordProductPermissionDecision({
         coreDb,
-        decisionId: allocateEntityId('pd'),
+        decisionId,
         ownerScope: 'server',
         policyEngineVersion: 'openkit-policy-kernel:v1',
         policySnapshotId: admittedRevision,
@@ -1079,6 +1082,14 @@ describe('Policy Tier 1 storage contracts', () => {
         result: 'allow',
         reasonCode: 'policy_write_admitted',
         enforcementPoint: 'administration.configuration.apply',
+      });
+      await recordServerAuditEvent(dataRoot, {
+        action: 'policy.write',
+        actor: { kind: 'user', id: ownerUserId },
+        outcome: 'succeeded',
+        permissionDecisionId: decisionId,
+        resource: 'policy:server',
+        summary: 'The write took effect.',
       });
     }
 
@@ -1097,6 +1108,18 @@ describe('Policy Tier 1 storage contracts', () => {
             threadId,
           })
         ).toBe(true);
+        // A write that took effect ends the shipped defaults, also when the Policy names no preset or is empty.
+        for (const policy of [exposureSwitchPolicy, emptyPolicy])
+          expect(
+            PolicyInterception.isConversationAvailable({
+              coreDb: owner,
+              policy,
+              store: threadStore,
+              actor: localActor,
+              workspaceId,
+              threadId,
+            })
+          ).toBe(false);
         expect(
           PolicyInterception.isExposureAvailable({
             coreDb: owner,

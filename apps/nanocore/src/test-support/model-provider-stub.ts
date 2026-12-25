@@ -216,7 +216,11 @@ export const proposeConversationDefaults = (
   core: Core,
   provider: ModelProvider,
   administrator: Person
-) => proposePolicy(core, provider, administrator, (document) => document);
+) =>
+  proposePolicy(core, provider, administrator, (document, shipped) => ({
+    ...document,
+    statements: [...document.statements, ...shipped],
+  }));
 
 /** Has the model prepare a change of the server Policy as a candidate, and changes nothing. */
 export async function proposePolicy(
@@ -224,7 +228,7 @@ export async function proposePolicy(
   provider: ModelProvider,
   administrator: Person,
   // biome-ignore lint/suspicious/noExplicitAny: The Policy schema checks the proposed document.
-  revise: (document: any) => object
+  revise: (document: any, shipped: readonly any[]) => object
 ) {
   const before = provider.answer;
   // biome-ignore lint/suspicious/noExplicitAny: The candidate is passed back unread.
@@ -258,7 +262,10 @@ export async function proposePolicy(
             targetFamily: 'policy',
             targetId: 'server',
             expectedRevision: result.expectedRevision,
-            changes: { proposed: revise(result.configuration), rationale: 'A case needs it.' },
+            changes: {
+              proposed: revise(result.configuration, result.shippedDefaults?.statements ?? []),
+              rationale: 'A case needs it.',
+            },
           },
         },
       ],

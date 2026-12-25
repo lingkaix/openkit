@@ -130,12 +130,44 @@ const PolicyConfigurationWarningSchema = z
 /** Typed output warning; Policy proposal inputs do not accept this metadata. */
 export type PolicyConfigurationWarning = z.infer<typeof PolicyConfigurationWarningSchema>;
 
+/**
+ * The context presets that are active while nobody has written a Policy, in their one order. Stored
+ * candidates name them, so a name is never used again with another meaning.
+ */
+export const SHIPPED_CONTEXT_PRESETS = [
+  'owner-direct',
+  'workspace-members',
+  'agent-initiated',
+] as const;
+const ShippedContextPresetSchema = z.enum(SHIPPED_CONTEXT_PRESETS);
+export type ShippedContextPreset = z.infer<typeof ShippedContextPresetSchema>;
+
+/**
+ * Which shipped presets the first Policy keeps, and which end with it. Core names every preset of its
+ * day, and the application checks that. This schema also reads older candidates, which may name fewer.
+ */
+const ShippedDefaultsSchema = z
+  .strictObject({
+    kept: z.array(ShippedContextPresetSchema),
+    ended: z.array(ShippedContextPresetSchema),
+  })
+  .refine(
+    ({ kept, ended }) =>
+      !kept.some((id) => ended.includes(id)) &&
+      [kept, ended].every(
+        (part) => part.join() === SHIPPED_CONTEXT_PRESETS.filter((id) => part.includes(id)).join()
+      ),
+    'A shipped preset has one place, in the shipped order.'
+  );
+
 /** Immutable private candidate with server-derived retained failure evidence for Worker repairs. */
 export const ConfigurationCandidateArtifactSchema = z.discriminatedUnion('targetFamily', [
   PolicyConfigurationProposalSchema.extend({
     ...CandidateFields,
     policyProposal: PolicyWriteProposalV1Schema,
     warnings: z.array(PolicyConfigurationWarningSchema).optional(),
+    /** Present exactly while the shipped defaults apply. Core writes it, and no proposal can. */
+    shippedDefaults: ShippedDefaultsSchema.optional(),
   }).strict(),
   CatalogConfigurationProposalSchema.extend(CandidateFields).strict(),
   WorkerGitReadConfigurationProposalSchema.extend({

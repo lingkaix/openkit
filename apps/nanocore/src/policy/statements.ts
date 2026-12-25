@@ -1,3 +1,4 @@
+import { SHIPPED_CONTEXT_PRESETS } from '@openkit/app-api-schemas';
 import {
   expandRestrictedOperations,
   PRODUCT_OPERATION_ACCESS_RIGHTS,
@@ -252,7 +253,7 @@ function serverControl(statement: PolicyDocumentV1['statements'][number]): {
     throw new Error(`${label} require exact human Server control scope and lifetime.`);
   const id = resource.container.id;
   if (kind === 'context-preset') {
-    if (!['owner-direct', 'workspace-members', 'agent-initiated'].includes(id))
+    if (!SHIPPED_CONTEXT_PRESETS.some((preset) => preset === id))
       throw new Error('Context preset is unavailable.');
   } else if (
     !GROUPS_WITHOUT_SWITCH.has(id) &&

@@ -6,7 +6,11 @@ import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
 import { OperationError } from '../operation-error-core.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { isServerUserProhibitionStatement } from './default-policy.js';
-import { listServerPermissionDecisionsOffMain } from './policy-storage.js';
+import {
+  listServerPermissionDecisionsOffMain,
+  type PolicyWriteEffect,
+  readPolicyWriteEffectOffMain,
+} from './policy-storage.js';
 import { EMPTY_POLICY_DOCUMENT, validatePolicyDocument } from './statements.js';
 
 /** Server Policy parsed and digested once per loaded configuration snapshot. */
@@ -74,6 +78,8 @@ export interface PolicyAdmissionSnapshot {
    * `undefined` means Server Policy was not loaded and must fail closed with 503.
    */
   readonly serverPolicy?: CompiledServerPolicy | undefined;
+  /** Whether a Policy write ever took effect. Read only for an empty Policy, which cannot say it. */
+  readonly policyWriteEffect?: PolicyWriteEffect | undefined;
 }
 
 /** Runtime configuration surface providing the one pre-compiled Server Policy for this process. */
@@ -162,6 +168,14 @@ export async function readAdmittedPolicyRevisionsOffMain(
     dataRoot,
     admittedRevisions,
     writes: decisions.length,
+    ...(serverPolicy === undefined || serverPolicy.document.statements.length === 0
+      ? {
+          policyWriteEffect:
+            decisions.length === 0
+              ? ('none' as const)
+              : await readPolicyWriteEffectOffMain(dataRoot, CORE_CALLER),
+        }
+      : {}),
     ...(serverPolicy !== undefined ? { serverPolicy } : {}),
   };
 }
@@ -195,6 +209,27 @@ function requireSnapshot({ dataRoot }: AuthorityDataRoot): PolicyAdmissionSnapsh
 /** Counts the recorded Policy writes, as the current admission loaded them. */
 export const admittedPolicyWrites = (owner: AuthorityDataRoot): number =>
   requireSnapshot(owner).writes;
+
+/**
+ * Whether the shipped defaults decide, because the Policy is empty and no Policy write ever took
+ * effect. A person who emptied the Policy has decided, so the defaults do not come back.
+ *
+ * @throws OperationError when that is not known; not knowing is never a default.
+ */
+export function shippedPolicyApplies(
+  owner: AuthorityDataRoot,
+  document: PolicyDocumentV1
+): boolean {
+  if (document.statements.length > 0) return false;
+  const effect = requireSnapshot(owner).policyWriteEffect;
+  if (effect === undefined || effect === 'unknown')
+    throw new OperationError(
+      'policy_admission_unavailable',
+      'It is not known whether the last Policy change took effect. An administrator has to apply a Policy.',
+      503
+    );
+  return effect === 'none';
+}
 
 const UNREADABLE_POLICY_MESSAGE =
   'Loaded Policy configuration cannot be read as a valid Policy. Repair config/server.jsonc and reload.';

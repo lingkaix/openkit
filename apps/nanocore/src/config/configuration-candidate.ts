@@ -17,7 +17,7 @@ import {
 import { PolicyDocumentV1Schema, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
-import { preparePolicyConfiguration } from '../policy/configuration.js';
+import { describeShippedDefaults, preparePolicyConfiguration } from '../policy/configuration.js';
 import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { parseJsoncObject } from './jsonc.js';
 import type { CoreMode } from './mode.js';
@@ -165,17 +165,30 @@ async function sourceAsync(
 
 /** Lists the targets of a family off Main, or shows the editable fields of one with its exact revision. */
 export async function readCatalogConfiguration(
-  owner: { readonly files: Pick<CandidateFileService, 'listFiles' | 'readFile'> },
+  owner: {
+    readonly dataRoot: string;
+    readonly actor: Actor;
+    readonly files: Pick<CandidateFileService, 'listFiles' | 'readFile'>;
+  },
   targetFamily: CatalogFamily,
   targetId?: string
 ) {
   if (targetId) {
     const { read, value } = await sourceAsync(owner, targetFamily, targetId);
+    const shippedDefaults =
+      targetFamily === 'policy'
+        ? await describeShippedDefaults(
+            owner.dataRoot,
+            PolicyDocumentV1Schema.parse(value),
+            owner.actor.userId
+          )
+        : null;
     return {
       targetFamily,
       targetId,
       expectedRevision: read.file.revision,
       configuration: project(targetFamily, value),
+      ...(shippedDefaults ? { shippedDefaults } : {}),
     };
   }
   const targets =
@@ -320,6 +333,7 @@ export async function proposeConfiguration(
     ...('warnings' in prepared && prepared.warnings.length > 0
       ? { warnings: prepared.warnings }
       : {}),
+    ...('shippedDefaults' in prepared ? { shippedDefaults: prepared.shippedDefaults } : {}),
   });
   const candidate = await publish(JSON.stringify(preview));
   return {

@@ -1338,7 +1338,7 @@ describe('Administration', () => {
     expect(screen.queryByText('Gateway server')).not.toBeInTheDocument();
   });
 
-  it('shows retained Policy candidate warnings in the Apply dialog', async () => {
+  it('shows retained Policy candidate warnings and which conversations a first Policy ends in the Apply dialog', async () => {
     const user = userEvent.setup();
     const warning = {
       code: 'mcp_tool_unobserved' as const,
@@ -1371,6 +1371,7 @@ describe('Administration', () => {
         validation: 'valid' as const,
       },
       warnings: [warning],
+      shippedDefaults: { kept: ['owner-direct'], ended: ['workspace-members', 'agent-initiated'] },
     };
     const client = makeClient(
       {},
@@ -1389,6 +1390,10 @@ describe('Administration', () => {
     const dialog = screen.getByRole('dialog', { name: 'Apply configuration?' });
     const warnings = within(dialog).getByRole('region', { name: 'Candidate warnings' });
     expect(within(warnings).getByText(warning.message)).toBeInTheDocument();
+    const effect = within(dialog).getByRole('region', { name: 'Where OpenKit answers' });
+    const [ended, kept] = within(effect).getAllByRole('list');
+    expect(ended).toHaveTextContent('Conversations that all members of a Workspace see');
+    expect(kept).toHaveTextContent('Private conversations of a person');
   });
 
   it('applies the exact private Thread candidate after human review', async () => {

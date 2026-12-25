@@ -1,3 +1,4 @@
+import type { ShippedContextPreset } from '@openkit/app-api-schemas';
 import {
   expandRestrictedOperations,
   PRODUCT_OPERATION_ACCESS_RIGHTS,
@@ -1163,21 +1164,22 @@ export function compilePolicyGraph(
     // still authorize this exact requester. No autonomous association without trusted trigger facts.
     const enabled =
       resolved &&
-      context.document.statements.some(
-        (statement) =>
-          statement.kind === 'permission' &&
-          statement.state === 'active' &&
-          statement.effect === 'allow' &&
-          statementAuthorApplies(statement, context.authorCurrent) &&
-          (statement.lifetime.notAfter === undefined ||
-            Date.parse(statement.lifetime.notAfter) > context.now) &&
-          statement.scope.resources.some(
-            (resource) =>
-              resource.kind === 'container' &&
-              resource.container.kind === 'context-preset' &&
-              resource.container.id === context.preset
-          )
-      );
+      (context.shipped ||
+        context.document.statements.some(
+          (statement) =>
+            statement.kind === 'permission' &&
+            statement.state === 'active' &&
+            statement.effect === 'allow' &&
+            statementAuthorApplies(statement, context.authorCurrent) &&
+            (statement.lifetime.notAfter === undefined ||
+              Date.parse(statement.lifetime.notAfter) > context.now) &&
+            statement.scope.resources.some(
+              (resource) =>
+                resource.kind === 'container' &&
+                resource.container.kind === 'context-preset' &&
+                resource.container.id === context.preset
+            )
+        ));
     if (enabled)
       policy.associations = [
         ...policy.associations,
@@ -1469,10 +1471,12 @@ export interface ProductPolicyInput {
   readonly mutating: boolean;
   /** Current native conversation and admitted fixed-template activation; never model input. */
   readonly context?: {
-    readonly preset: 'owner-direct' | 'workspace-members' | 'agent-initiated';
+    readonly preset: ShippedContextPreset;
     readonly conversationId: string;
     readonly privateOwnerUserId: string | null;
     readonly document: PolicyDocumentV1;
+    /** The shipped presets decide, because nobody has written a Policy yet. */
+    readonly shipped: boolean;
     readonly now: number;
     readonly authorCurrent: (userId: string) => boolean;
   };

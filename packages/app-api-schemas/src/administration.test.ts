@@ -11,7 +11,7 @@ import {
 } from './administration.js';
 
 describe('administration App API schemas', () => {
-  it('retains optional typed Policy warnings but never accepts them as author input', () => {
+  it('retains typed Policy warnings and the effect on the shipped defaults, and never accepts them as author input', () => {
     const request = {
       targetFamily: 'policy',
       targetId: 'server',
@@ -67,6 +67,29 @@ describe('administration App API schemas', () => {
         ...candidate,
         policyProposal: { ...candidate.policyProposal, warnings: [warning] },
       }).success
+    ).toBe(false);
+
+    const accepts = (shippedDefaults: unknown) =>
+      ConfigurationCandidateArtifactSchema.safeParse({ ...candidate, shippedDefaults }).success;
+    const [owner, members, agent] = ['owner-direct', 'workspace-members', 'agent-initiated'];
+    expect(accepts({ kept: [owner, agent], ended: [members] })).toBe(true);
+    expect(accepts({ kept: [], ended: [owner, members, agent] })).toBe(true);
+    // A stored candidate stays readable after a later release ships another preset.
+    expect(accepts({ kept: [owner], ended: [members] })).toBe(true);
+    for (const refused of [
+      { kept: [owner, members], ended: [members, agent] },
+      { kept: [owner, owner], ended: [members] },
+      { kept: [owner, owner, members, agent], ended: [] },
+      { kept: [agent, owner], ended: [members] },
+      { kept: [owner, members, agent, 'external-group'], ended: [] },
+      { kept: [owner, members, agent] },
+      { kept: [owner, members, agent], ended: [], note: 'x' },
+    ])
+      expect(accepts(refused), JSON.stringify(refused)).toBe(false);
+    const shippedDefaults = { kept: [owner, members, agent], ended: [] };
+    expect(
+      ProposeAdministrationConfigurationRequestSchema.safeParse({ ...request, shippedDefaults })
+        .success
     ).toBe(false);
   });
   it('accepts a first request without a Thread and a continuation with one', () => {

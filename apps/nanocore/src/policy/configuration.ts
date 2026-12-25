@@ -2,10 +2,13 @@ import {
   OPERATION_DEFINITIONS,
   type PolicyConfigurationWarning,
   type ProposeAdministrationConfigurationRequest,
+  SHIPPED_CONTEXT_PRESETS,
+  type ShippedContextPreset,
 } from '@openkit/app-api-schemas';
 import { OpenKitConfigSchema } from '@openkit/config-schema';
 import {
   allocateEntityId,
+  type PolicyDocumentV1,
   PolicyDocumentV1Schema,
   type PolicyScopeSubjectV1Schema,
   PolicyWriteProposalV1Schema,
@@ -45,11 +48,11 @@ import {
   type PolicyStatement,
 } from './default-policy.js';
 import {
-  listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,
   recordProductPermissionDecision,
   type StoredPermissionDecisionRecord,
 } from './permission-decisions.js';
+import { readPolicyWriteEffectOffMain } from './policy-storage.js';
 import {
   EMPTY_POLICY_DOCUMENT,
   groupWithoutSwitch,
@@ -142,6 +145,80 @@ function preservesRestriction(
   );
 }
 
+/** The statement with which a person keeps one shipped context preset in a written Policy. */
+function contextPresetStatement(
+  id: ShippedContextPreset,
+  userId: string,
+  authoredAt: string
+): PolicyStatement {
+  const server = { owner: { kind: 'server' as const }, kind: 'server' as const, id: 'server' };
+  return {
+    id: `context-preset.${id}`,
+    kind: 'permission',
+    state: 'active',
+    effect: 'allow',
+    grant: { kind: 'ordinary' },
+    author: { kind: 'human', id: userId },
+    authority: { kind: 'human', userId },
+    authoredAt,
+    scope: {
+      subjects: [{ kind: 'human', id: userId }],
+      actions: ['workspace.configure'],
+      resources: [
+        { kind: 'container', container: { owner: server.owner, kind: 'context-preset', id } },
+      ],
+    },
+    lifetime: { anchor: server },
+  };
+}
+
+/** Which shipped presets the first Policy keeps as its own statements, and which end with it. */
+function endShippedDefaults(document: PolicyDocumentV1): {
+  readonly kept: ShippedContextPreset[];
+  readonly ended: ShippedContextPreset[];
+} {
+  const isKept = (id: ShippedContextPreset) =>
+    document.statements.some(
+      (statement) =>
+        statement.state === 'active' &&
+        statement.scope.resources.some(
+          (resource) =>
+            resource.kind === 'container' &&
+            resource.container.kind === 'context-preset' &&
+            resource.container.id === id
+        )
+    );
+  return {
+    kept: SHIPPED_CONTEXT_PRESETS.filter(isKept),
+    ended: SHIPPED_CONTEXT_PRESETS.filter((id) => !isKept(id)),
+  };
+}
+
+/**
+ * Describes the defaults that decide beside an empty Policy, for a person who is about to write the
+ * first one. They are no part of the Policy, so the document stays as it is stored.
+ */
+export async function describeShippedDefaults(
+  dataRoot: string,
+  document: PolicyDocumentV1,
+  userId: string
+) {
+  if (document.statements.length > 0) return null;
+  const effect = await readPolicyWriteEffectOffMain(dataRoot, CORE_CALLER);
+  if (effect === 'took-effect') return null;
+  return {
+    state: effect === 'none' ? ('active' as const) : ('unknown' as const),
+    note: `${
+      effect === 'none'
+        ? 'Nobody has written a Policy, so OpenKit answers in private conversations and in conversations that all members of a Workspace see. The first applied Policy ends these defaults.'
+        : 'It is not known whether the last Policy change took effect, so OpenKit answers in no conversation until a Policy is applied.'
+    } The applied Policy keeps a default only when it includes the statement for it. Such a statement then belongs to the person who applies it, and ends when that person is no longer an administrator.`,
+    statements: SHIPPED_CONTEXT_PRESETS.map((id) =>
+      contextPresetStatement(id, userId, new Date().toISOString())
+    ),
+  };
+}
+
 /** Native preparation preserves unrelated server configuration and stamps the real author off Main. */
 export async function preparePolicyConfiguration(input: {
   readonly request: Extract<ProposeAdministrationConfigurationRequest, { targetFamily: 'policy' }>;
@@ -190,14 +267,12 @@ export async function preparePolicyConfiguration(input: {
       409
     );
   const proposed = PolicyDocumentV1Schema.parse(input.request.changes.proposed);
-  // A working default is reviewed in the first human's exact candidate, never written at boot.
-  // A prior native human policy-write admission also prevents backfill after explicit removal.
-  const reviewed =
-    (
-      await listServerPermissionDecisionsOffMain(input.coreDb.dataRoot, CORE_CALLER, {
-        kind: 'policy-write',
-      })
-    ).length > 0;
+  // The investigation agent needs a responsible person, so it starts with the first Policy that a
+  // person writes. After a write took effect it is not added again, also when somebody removed it.
+  const effect = await readPolicyWriteEffectOffMain(input.coreDb.dataRoot, CORE_CALLER);
+  const isEmpty = currentDocument.statements.length === 0;
+  const reviewed = effect === 'took-effect' || (effect === 'unknown' && !isEmpty);
+  const shipped = effect !== 'took-effect' && isEmpty;
   if (
     !reviewed &&
     !proposed.statements.some(
@@ -242,57 +317,14 @@ export async function preparePolicyConfiguration(input: {
   // Revalidation uses the exact immutable candidate's server-stamped authorship,
   // rather than making application manufacture a new statement version.
   const authoredAt = input.candidate && changed ? changed.authoredAt : new Date().toISOString();
-  // Defaults are part of the human's reviewed candidate, never boot writes or implicit consent.
-  if (
-    !input.candidate &&
-    !currentDocument.statements.some((statement) =>
-      statement.scope.resources.some(
-        (resource) => resource.kind === 'container' && resource.container.kind === 'context-preset'
-      )
-    )
-  ) {
-    for (const id of ['owner-direct', 'workspace-members', 'agent-initiated']) {
-      if (
-        proposed.statements.some((statement) =>
-          statement.scope.resources.some(
-            (resource) =>
-              resource.kind === 'container' &&
-              resource.container.kind === 'context-preset' &&
-              resource.container.id === id
-          )
-        )
-      )
-        continue;
-      proposed.statements.push({
-        id: `context-preset.${id}`,
-        kind: 'permission',
-        state: 'active',
-        effect: 'allow',
-        grant: { kind: 'ordinary' },
-        author: { kind: 'human', id: input.actor.userId },
-        authority: { kind: 'human', userId: input.actor.userId },
-        authoredAt,
-        scope: {
-          subjects: [{ kind: 'human', id: input.actor.userId }],
-          actions: ['workspace.configure'],
-          resources: [
-            {
-              kind: 'container',
-              container: { owner: { kind: 'server' }, kind: 'context-preset', id },
-            },
-          ],
-        },
-        lifetime: { anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' } },
-      });
-    }
-  }
   const prepared = preparePolicyDocument({
     current: currentDocument,
     proposed,
     userId: input.actor.userId,
     now: authoredAt,
   });
-  if (prepared.classification === 'unchanged')
+  const shippedDefaults = shipped ? endShippedDefaults(prepared.document) : undefined;
+  if (prepared.classification === 'unchanged' && !shipped)
     throw new RuntimeConfigFileServiceError(
       'configuration_changes_required',
       'Policy changes are required.',
@@ -635,6 +667,7 @@ export async function preparePolicyConfiguration(input: {
   );
   return {
     warnings,
+    ...(shippedDefaults ? { shippedDefaults } : {}),
     plan: validation.plan,
     current: { read, value: currentDocument },
     changes: { proposed: prepared.document, rationale: input.request.changes.rationale },

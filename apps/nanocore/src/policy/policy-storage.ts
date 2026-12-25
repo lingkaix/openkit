@@ -422,6 +422,51 @@ function readConfigApplyStartAudit(
   return rows[0]!;
 }
 
+const PolicyWriteEffectSchema = z.enum(['none', 'took-effect', 'unknown']);
+
+/**
+ * Whether a Policy write ever took effect on this server. A write that was admitted and then refused
+ * did not; `unknown` is a write that began, no longer runs and has no recorded outcome.
+ */
+export type PolicyWriteEffect = z.infer<typeof PolicyWriteEffectSchema>;
+
+function readPolicyWriteEffectInTx(
+  tx: StorageReadTx,
+  running: readonly string[]
+): PolicyWriteEffect {
+  let effect: PolicyWriteEffect = 'none';
+  for (const { decisionId, contextSummary } of listServerPermissionDecisionsInTx(tx, {
+    kind: 'policy-write',
+  })) {
+    const finish = tx.get<{ readonly outcome: string; readonly recorded: string | null }>(
+      `SELECT outcome, policy_write_outcome_json AS recorded FROM audit_events
+       WHERE permission_decision_id = ? AND action = 'policy.write'`,
+      decisionId
+    );
+    if (finish) {
+      const written =
+        finish.recorded === null
+          ? finish.outcome === 'succeeded'
+          : PolicyWriteOutcomeV1Schema.parse(JSON.parse(finish.recorded)).persistedRevision !==
+            null;
+      if (written) return 'took-effect';
+      continue;
+    }
+    const { requestId } = contextSummary as { readonly requestId?: unknown };
+    const begun =
+      typeof requestId === 'string' &&
+      !running.includes(decisionId) &&
+      tx.get(
+        `SELECT 1 FROM audit_events
+         WHERE request_id = ? AND action = 'administration.configuration.apply.start'
+           AND resource = 'policy:server'`,
+        requestId
+      );
+    if (begun) effect = 'unknown';
+  }
+  return effect;
+}
+
 function readConfigApplyFinishAudit(
   tx: StorageReadTx,
   requestId: string,
@@ -1076,6 +1121,27 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
     },
   },
 
+  policyWriteEffect: {
+    kind: 'read',
+    op: 'policy.write-effect',
+    families: ['core'],
+    validateInput: (
+      payload: unknown
+    ): { readonly caller: StorageCaller; readonly running: readonly string[] } => {
+      const input = z.strictObject({ caller: z.unknown(), running: z.array(z.string()) });
+      const { caller, running } = input.parse(payload);
+      return { caller: parseStorageCaller(caller), running };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx: StorageReadContext, payload: { readonly caller: StorageCaller }) =>
+      authorizeServerCaller(payload.caller),
+    validateOutput: (value: unknown) => PolicyWriteEffectSchema.parse(value),
+    handler: (
+      ctx: StorageReadContext,
+      { running }: { readonly running: readonly string[] }
+    ): PolicyWriteEffect => readPolicyWriteEffectInTx(ctx.tx, running),
+  },
+
   permissionDecisionPage: {
     kind: 'read',
     op: 'policy.permission-decision.page',
@@ -1378,6 +1444,26 @@ export async function listServerPermissionDecisionsOffMain(
     workspaceId: null,
     caller,
     ...(filter ? { filter } : {}),
+  });
+}
+
+const runningPolicyWrites = new Map<string, Set<string>>();
+
+/** Marks one admitted Policy write as running until the returned function is called. Its missing outcome is not an unknown one until then. */
+export function beginPolicyWrite(dataRoot: string, decisionId: string): () => void {
+  const running = runningPolicyWrites.get(dataRoot) ?? new Set();
+  runningPolicyWrites.set(dataRoot, running.add(decisionId));
+  return () => running.delete(decisionId);
+}
+
+/** Reads whether a Policy write ever took effect on this server. */
+export async function readPolicyWriteEffectOffMain(
+  dataRoot: string,
+  caller: StorageCaller
+): Promise<PolicyWriteEffect> {
+  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), ops.policyWriteEffect, {
+    caller,
+    running: [...(runningPolicyWrites.get(dataRoot) ?? [])],
   });
 }
 

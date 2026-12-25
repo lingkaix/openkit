@@ -131,19 +131,6 @@ export function FirstRunScreen() {
             </Link>
           }
         />
-        <SetupRow
-          step={4}
-          title="Activate owner-direct Policy"
-          help="Ask the private administration conversation to read current server Policy and propose the unchanged document. Review the resulting presets, apply the candidate, then verify reload: applied."
-          trailing={
-            <Link
-              to="/settings/administration"
-              className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-            >
-              Open Administration
-            </Link>
-          }
-        />
       </Card>
     </Page>
   );

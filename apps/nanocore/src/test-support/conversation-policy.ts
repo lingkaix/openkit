@@ -7,6 +7,7 @@ import {
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
+import { recordServerAuditEvent } from '../audit-events.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 
@@ -220,9 +221,10 @@ async function arrangePolicy(
   config.policy = { ...config.policy, mediation: document };
   await writeFile(path, JSON.stringify(config));
   const policyRevision = policyDigest(document);
+  const decisionId = allocateEntityId('pd');
   await recordProductPermissionDecision({
     coreDb: { dataRoot },
-    decisionId: allocateEntityId('pd'),
+    decisionId,
     ownerScope: 'server',
     policyEngineVersion: 'openkit-policy-kernel:v1',
     policySnapshotId: policyRevision,
@@ -234,5 +236,14 @@ async function arrangePolicy(
     reasonCode: 'policy_write_admitted',
     enforcementPoint: 'administration.configuration.apply',
   } as Parameters<typeof recordProductPermissionDecision>[0]);
+  await recordServerAuditEvent(dataRoot, {
+    action: 'policy.write',
+    actor: { kind: 'user', id: administratorId },
+    category: 'system',
+    outcome: 'succeeded',
+    permissionDecisionId: decisionId,
+    resource: 'policy:server',
+    summary: 'The arranged Policy took effect.',
+  });
   await shutdownCoreStorageClient(dataRoot);
 }

@@ -3141,7 +3141,6 @@ describe('Needs you (board 07)', () => {
           const welcome = await screen.findByRole('link', { name: 'Welcome' });
           await user.click(welcome);
           expect(await screen.findByText('Create a Worker agent')).toBeInTheDocument();
-          expect(screen.getByText('Activate owner-direct Policy')).toBeInTheDocument();
         } finally {
           window.matchMedia = originalMatchMedia;
         }
@@ -7835,7 +7834,6 @@ describe('First run (board 18)', () => {
       '/settings/workspaces/new'
     );
     expect(screen.getByText('Create a Worker agent')).toBeInTheDocument();
-    expect(screen.getByText('Activate owner-direct Policy')).toBeInTheDocument();
     expect(screen.getAllByRole('link', { name: /Open Administration/i })[0]).toHaveAttribute(
       'href',
       '/settings/administration'

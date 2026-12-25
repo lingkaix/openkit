@@ -23,7 +23,11 @@ import {
 import type { GatewayDecisionAction, GatewayDecisionResult } from '../llm/gateway-decision.js';
 import { OperationError } from '../operation-error-core.js';
 import type { UserScope, WorkspaceDb } from '../storage/db.js';
-import { readAdmittedPolicyDocument, withAdmittedPolicySnapshot } from './admitted-document.js';
+import {
+  readAdmittedPolicyDocument,
+  shippedPolicyApplies,
+  withAdmittedPolicySnapshot,
+} from './admitted-document.js';
 import {
   type RecordProductPermissionDecisionInput,
   readPolicyStatementUseCountOffMain,
@@ -297,6 +301,7 @@ export class PolicyInterception {
         conversationId: thread.id,
         privateOwnerUserId: thread.privateOwnerUserId ?? null,
         document,
+        shipped: shippedPolicyApplies(input.coreDb, document),
         now: now.getTime(),
         authorCurrent: (id) => isCurrentServerPolicyAuthor(input.coreDb!, id),
       }

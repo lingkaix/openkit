@@ -78,7 +78,7 @@ export function createAdministrationConfigurationTools(
     {
       name: 'administration.configuration.read',
       description:
-        'List or read current Agent, Provider, Gateway or Policy configuration. Agent detail includes its current network rules and exact source revision. Provider/Gateway reads return editable catalog fields and the exact revision; Use targetId gateway for Gateway and server for Policy.',
+        'List or read current Agent, Provider, Gateway or Policy configuration. Agent detail includes its current network rules and exact source revision. Provider/Gateway reads return editable catalog fields and the exact revision; Use targetId gateway for Gateway and server for Policy. A Policy read with shippedDefaults names the defaults that decide where OpenKit answers until a first Policy is applied.',
       input: CONFIGURATION_READ_INPUT,
       execute: async (value) => {
         const args = value as { targetFamily: string; targetId?: string };
@@ -119,7 +119,7 @@ export function createAdministrationConfigurationTools(
     {
       name: 'administration.configuration.propose',
       description:
-        'Publish an immutable registered Provider, Gateway, Policy or finite Worker Git-read candidate. For a Worker correction, include the exact failed Turn and the complete rule list of the grant, with every rule for anything else as it is. This Tool never writes configuration.',
+        'Publish an immutable registered Provider, Gateway, Policy or finite Worker Git-read candidate. For a Worker correction, include the exact failed Turn and the complete rule list of the grant, with every rule for anything else as it is. The first Policy ends each of the shippedDefaults whose statement it leaves out: include those that the person does not want to end, and tell the person from the shippedDefaults of the candidate which conversations end. This Tool never writes configuration.',
       input: PROPOSE_INPUT,
       execute: async (value) => {
         const parsed = ProposeAdministrationConfigurationRequestSchema.safeParse(value);
