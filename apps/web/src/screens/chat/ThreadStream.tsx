@@ -1580,7 +1580,12 @@ export function ThreadStream({
     lastKnown: latestTurn && lastKnownAt ? { status: latestTurn.status, at: lastKnownAt } : null,
     liveEventAt: dashboardNow?.lastEventAt,
     stepsReportedWhenFinished: dashboardNow?.stepsReportedLive === false,
-    liveStep: nowStepFromDashboard(dashboardNow?.status === 'running' ? dashboardNow.step : null),
+    liveStep: nowStepFromDashboard(
+      dashboardNow?.status === 'running' || dashboardNow?.status === 'pending'
+        ? dashboardNow.step
+        : null
+    ),
+    startWait: dashboardNow?.status === 'pending' ? (dashboardNow.startWait ?? null) : null,
   });
   const emphasis = planEmphasis({
     needsYou: scoped.length > 0,

@@ -32,7 +32,9 @@ import { useThreadAudience } from '../chat/timeline/audience';
 import { BackLink } from '../chat/timeline/BackLink';
 import { timelineCopy } from '../chat/timeline/copy';
 import { isDeniedRead } from '../chat/timeline/degraded';
+import { formatStartWaitText } from '../chat/timeline/now';
 import { PhoneSheetFrame } from '../chat/timeline/PhoneChrome';
+import { useCorrectedTimelineNow } from '../chat/timeline/time';
 import { ArtifactReviewPanel } from '../goal/ArtifactReviewScreen';
 import { usePhoneLayout } from '../settings/LongList';
 import { useWorkspaceStore } from '../workspace-store';
@@ -738,7 +740,10 @@ function ConversationWorkRow({
     item.thread.owner.kind === 'workspace' ? item.thread.owner.workspaceId : null;
   const href = threadWorkspaceId ? threadPath(threadWorkspaceId, item.thread.id) : null;
   const title = item.thread.name ?? ACTIVITY_LABEL[item.activity];
-  const status = workRowStatus(item, read);
+  const waitingToStart =
+    read?.dashboard?.now?.status === 'pending' && Boolean(read.dashboard.now.startWait);
+  const clock = useCorrectedTimelineNow(threadWorkspaceId, item.thread.id, waitingToStart);
+  const status = workRowStatus(item, read, clock);
   if (!status.visible) return null;
 
   return (
@@ -833,7 +838,8 @@ function needsYouCount(dashboard: ThreadDashboard): number | null {
 /** Projects the current task status already exposed by the Thread dashboard onto one work row. */
 function workRowStatus(
   item: ConversationItem,
-  read: ThreadDashboardRead | undefined
+  read: ThreadDashboardRead | undefined,
+  now?: number
 ): { label: string; detail: string | null; tone: StatusTone; visible: boolean } {
   const fallback = {
     label: statusLabel(item.state),
@@ -850,9 +856,19 @@ function workRowStatus(
 
   const status = dashboardTurnStatus(dashboard);
   if (status === 'pending') {
+    if (dashboard.now?.step) {
+      return {
+        label: timelineCopy.statusRunning,
+        detail: runningWatchDetail(dashboard),
+        tone: 'informative',
+        visible: true,
+      };
+    }
+    const serverMs = dashboard.serverTime ? Date.parse(dashboard.serverTime) : Number.NaN;
+    const referenceNow = now ?? (Number.isFinite(serverMs) ? serverMs : Date.now());
     return {
       label: 'Queued',
-      detail: timelineCopy.waitingForWorker,
+      detail: formatStartWaitText(dashboard.now?.startWait, referenceNow),
       tone: 'notice',
       visible: true,
     };

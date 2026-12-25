@@ -1663,6 +1663,130 @@ describe('Needs you (board 07)', () => {
     ).toBeInTheDocument();
   });
 
+  it('shows all four startWait reasons, fallback/missing-since rules, end of wait, and unavailable override on OverviewScreen', async () => {
+    const serverTime = '2026-11-08T12:02:30.000Z';
+    const since = '2026-11-08T12:00:00.000Z';
+    const cases = [
+      {
+        id: allocateEntityId('th'),
+        name: 'Paused task',
+        startWait: { reason: 'agent_work_paused', since },
+        expected: 'Task · Queued · Waiting · an administrator paused agent work · 2 min',
+      },
+      {
+        id: allocateEntityId('th'),
+        name: 'No-host task',
+        startWait: { reason: 'no_host_connected', since },
+        expected: 'Task · Queued · Waiting · no execution host is connected · 2 min',
+      },
+      {
+        id: allocateEntityId('th'),
+        name: 'Full-host task',
+        startWait: { reason: 'host_places_in_use', since },
+        expected: 'Task · Queued · Waiting for a free place to run · 2 min',
+      },
+      {
+        id: allocateEntityId('th'),
+        name: 'Earlier-worker task',
+        startWait: { reason: 'earlier_worker_ending', since },
+        expected: 'Task · Queued · Waiting for the earlier worker to finish · 2 min',
+      },
+      {
+        id: allocateEntityId('th'),
+        name: 'Unknown-reason task',
+        startWait: { reason: 'future_unmapped_reason', since },
+        expected: 'Task · Queued · Waiting for a free worker',
+      },
+      {
+        id: allocateEntityId('th'),
+        name: 'Missing-since task',
+        startWait: { reason: 'host_places_in_use', since: 'invalid-time' },
+        expected: 'Task · Queued · Waiting for a free place to run',
+      },
+    ];
+    const unavailableId = allocateEntityId('th');
+    const items = [
+      ...cases.map((entry) =>
+        overviewConversation({
+          id: entry.id,
+          name: entry.name,
+          preview: entry.name,
+          activity: 'task',
+          state: 'working',
+        })
+      ),
+      overviewConversation({
+        id: unavailableId,
+        name: 'Unavailable task',
+        preview: 'Unavailable task',
+        activity: 'task',
+        state: 'working',
+      }),
+    ];
+    const byId = new Map<string, (typeof cases)[number]>(cases.map((entry) => [entry.id, entry]));
+    let startedPaused = false;
+    const client = makeClient({
+      operations: {
+        'conversation.navigation': vi.fn().mockResolvedValue({ items }),
+        'thread.dashboard': vi
+          .fn()
+          .mockImplementation(async ({ threadId }: { threadId: string }) => {
+            if (threadId === unavailableId) throw new ApiCallError(503, 'Service unavailable');
+            const entry = byId.get(threadId)!;
+            if (entry.name === 'Paused task' && startedPaused) {
+              return {
+                serverTime,
+                now: {
+                  turnId: `tu_${threadId}`,
+                  status: 'running',
+                  step: null,
+                  lastEventAt: serverTime,
+                  stepsReportedLive: true,
+                },
+                turns: [{ id: `tu_${threadId}`, status: 'running', error: null, items: [] }],
+              };
+            }
+            return {
+              serverTime,
+              now: {
+                turnId: `tu_${threadId}`,
+                status: 'pending',
+                step: null,
+                lastEventAt: null,
+                stepsReportedLive: null,
+                startWait: entry.startWait,
+              },
+              turns: [{ id: `tu_${threadId}`, status: 'pending', error: null, items: [] }],
+            };
+          }),
+      },
+    });
+    const rendered = renderApp('/needs-you', client);
+
+    for (const entry of cases) {
+      const row = (await screen.findByRole('heading', { name: entry.name })).closest(
+        '[class*="border-b"]'
+      ) as HTMLElement;
+      expect(await within(row).findByText(entry.expected)).toBeInTheDocument();
+    }
+    const unavailableRow = (
+      await screen.findByRole('heading', { name: 'Unavailable task' })
+    ).closest('[class*="border-b"]') as HTMLElement;
+    expect(within(unavailableRow).getByText('Task · Status unavailable')).toBeInTheDocument();
+    expect(within(unavailableRow).queryByText(/Waiting/)).not.toBeInTheDocument();
+
+    // End of wait: paused task transitions to running and drops startWait text.
+    startedPaused = true;
+    await act(async () => {
+      await rendered.refetchQueries({ type: 'active' });
+    });
+    const pausedRow = (await screen.findByRole('heading', { name: 'Paused task' })).closest(
+      '[class*="border-b"]'
+    ) as HTMLElement;
+    expect(await within(pausedRow).findByText('Task · Running')).toBeInTheDocument();
+    expect(within(pausedRow).queryByText(/paused agent work/)).not.toBeInTheDocument();
+  });
+
   it('shows ten running threads from dashboard reads without a full thread read', async () => {
     const viewerId = allocateEntityId('usr');
     const owner = { kind: 'workspace' as const, workspaceId: WORKSPACE_A.id };

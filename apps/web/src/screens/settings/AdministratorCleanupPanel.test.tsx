@@ -411,4 +411,85 @@ describe('Administrator cleanup inspection', () => {
       ).toBe(true);
     }
   );
+
+  it('omits Host capacity when absent and shows restart or fence advice only when every place is held without proof', async () => {
+    const withoutCapacity = mount(vi.fn().mockResolvedValue(response()));
+    await screen.findByRole('article', { name: 'Workspace deletion record' });
+    expect(screen.queryByRole('heading', { name: 'Host capacity' })).not.toBeInTheDocument();
+    withoutCapacity.unmount();
+
+    const withCapacity = mount(
+      vi.fn().mockResolvedValue({
+        ...response(),
+        hostCapacity: [
+          {
+            runtimeTargetId: 'host-idle',
+            connected: true,
+            slotCount: 2,
+            occupiedSlots: 0,
+            closingSlots: 0,
+            heldUnprovedSlots: 0,
+          },
+          {
+            runtimeTargetId: 'host-partial',
+            connected: true,
+            slotCount: 2,
+            occupiedSlots: 2,
+            closingSlots: 0,
+            heldUnprovedSlots: 1,
+          },
+          {
+            runtimeTargetId: 'host-closing',
+            connected: true,
+            slotCount: 2,
+            occupiedSlots: 2,
+            closingSlots: 2,
+            heldUnprovedSlots: 0,
+          },
+          {
+            runtimeTargetId: 'host-full-connected',
+            connected: true,
+            slotCount: 2,
+            occupiedSlots: 2,
+            closingSlots: 0,
+            heldUnprovedSlots: 2,
+          },
+          {
+            runtimeTargetId: 'host-full-disconnected',
+            connected: false,
+            slotCount: 1,
+            occupiedSlots: 1,
+            closingSlots: 0,
+            heldUnprovedSlots: 1,
+          },
+        ],
+      })
+    );
+    await screen.findByRole('heading', { name: 'Host capacity' });
+
+    const idle = screen.getByRole('article', { name: 'Host capacity host-idle' });
+    expect(within(idle).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Partial unproved hold leaves another slot for healthy work: must NOT advise restart!
+    const partial = screen.getByRole('article', { name: 'Host capacity host-partial' });
+    expect(within(partial).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Ordinary closing stops fill all slots: must NOT advise restart!
+    const closing = screen.getByRole('article', { name: 'Host capacity host-closing' });
+    expect(within(closing).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Every place held without stop proof on connected Host -> restart advice.
+    const fullConnected = screen.getByRole('article', {
+      name: 'Host capacity host-full-connected',
+    });
+    expect(within(fullConnected).getByRole('alert')).toHaveTextContent(/openkit-nanohost\.service/);
+
+    // Every place held without stop proof on disconnected Host -> reconnect or nanohost.fence advice.
+    const fullDisconnected = screen.getByRole('article', {
+      name: 'Host capacity host-full-disconnected',
+    });
+    expect(within(fullDisconnected).getByRole('alert')).toHaveTextContent(/nanohost\.fence-read/);
+    expect(within(fullDisconnected).getByRole('alert')).toHaveTextContent(/nanohost\.fence/);
+    withCapacity.unmount();
+  });
 });

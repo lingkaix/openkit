@@ -33,6 +33,11 @@ export interface NowTurn {
   reasoningEffort?: string | null;
 }
 
+export interface NowStartWait {
+  reason: string;
+  since?: string | null;
+}
+
 export interface NowFacts {
   now: number;
   readFailed: boolean;
@@ -48,6 +53,10 @@ export interface NowFacts {
    * The dashboard does not carry this fact.
    */
   stepsReportedWhenFinished?: boolean;
+  /** Live start-wait fact from `dashboard.now.startWait` while pending. */
+  startWait?: NowStartWait | null;
+  /** True when the current run already has a started answer item. */
+  hasStartedAnswer?: boolean;
 }
 
 export type NowModel =
@@ -155,6 +164,26 @@ export function liveRunEventAt(input: {
   return new Date(Math.max(...times)).toISOString();
 }
 
+const START_WAIT_LABELS: Readonly<Record<string, string>> = {
+  agent_work_paused: timelineCopy.waitingPaused,
+  no_host_connected: timelineCopy.waitingNoHost,
+  host_places_in_use: timelineCopy.waitingHostPlaces,
+  earlier_worker_ending: timelineCopy.waitingEarlierWorker,
+};
+
+/**
+ * Plain-language line for a pending run waiting to start on an execution host.
+ * Unknown reasons fall back to the general waiting line; missing or unreadable `since` drops the time.
+ */
+export function formatStartWaitText(
+  startWait: NowStartWait | null | undefined,
+  now: number
+): string {
+  const label = startWait ? START_WAIT_LABELS[startWait.reason] : undefined;
+  if (!label) return timelineCopy.waitingForWorker;
+  return withDuration(label, elapsed(startWait?.since, now));
+}
+
 function withDuration(label: string, ms: number | null): string {
   const duration = ms == null ? null : formatDuration(ms);
   return duration ? `${label} · ${duration}` : label;
@@ -250,7 +279,7 @@ export function deriveNow(facts: NowFacts): NowModel {
     return { kind: 'stopping', text: timelineCopy.stopping };
   }
 
-  if (running && open) {
+  if ((running || pending) && open) {
     return { kind: 'step', text: stepText(open, facts.now), live: livePulse(facts) };
   }
 
@@ -283,7 +312,21 @@ export function deriveNow(facts: NowFacts): NowModel {
   }
 
   if (pending) {
-    return { kind: 'waiting-to-start', text: timelineCopy.waitingForWorker };
+    if (facts.hasStartedAnswer) {
+      const template =
+        facts.stepsReportedWhenFinished === true
+          ? timelineCopy.workingElapsed
+          : timelineCopy.thinkingElapsed;
+      return {
+        kind: 'thinking',
+        text: template.split(' · ')[0]!,
+        live: livePulse(facts),
+      };
+    }
+    return {
+      kind: 'waiting-to-start',
+      text: formatStartWaitText(facts.startWait, facts.now),
+    };
   }
 
   if (facts.blockingCount > 0) {
@@ -355,6 +398,8 @@ export function nowFromThread(input: {
   stepsReportedWhenFinished?: boolean;
   /** dashboard.now.step, used when the loaded window has no open step of this run. */
   liveStep?: NowStep | null;
+  /** dashboard.now.startWait while the current run waits to start on an execution host. */
+  startWait?: NowStartWait | null;
 }): NowModel {
   const turn =
     input.turns.findLast((candidate) => candidate.status === 'running') ??
@@ -370,6 +415,7 @@ export function nowFromThread(input: {
   const fromItems = current.map(openStep).filter((step): step is NowStep => step != null);
   const steps =
     fromItems.length > 0 ? fromItems : input.liveStep?.inProgress ? [input.liveStep] : [];
+  const hasStartedAnswer = current.some((item) => item.type === 'assistant-message');
   const lastEventAt = liveRunEventAt({
     status: turn?.status,
     startedAt: turn?.startedAt,
@@ -386,5 +432,7 @@ export function nowFromThread(input: {
     blockingCount: input.blockingCount,
     lastKnown: input.lastKnown,
     stepsReportedWhenFinished: input.stepsReportedWhenFinished,
+    startWait: input.startWait,
+    hasStartedAnswer,
   });
 }

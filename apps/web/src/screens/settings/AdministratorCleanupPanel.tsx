@@ -1,4 +1,7 @@
-import { AdministratorCleanupReadResponseSchema } from '@openkit/app-api-schemas';
+import {
+  type AdministratorCleanupHostCapacity,
+  AdministratorCleanupReadResponseSchema,
+} from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
 import type {
   AdministratorCleanupItem,
@@ -170,6 +173,55 @@ function CleanupObservation({ item }: { item: AdministratorCleanupItem }) {
   );
 }
 
+/** Displays per-Host Sandbox slot occupancy; advises restart or fencing only when every place is held without proof. */
+function HostCapacityCard({ targets }: { targets: readonly AdministratorCleanupHostCapacity[] }) {
+  return (
+    <Card className="flex min-w-0 flex-col gap-3">
+      <h3 className="text-sm font-bold text-fg-strong">Host capacity</h3>
+      {targets.length === 0 ? (
+        <p className="text-sm text-fg-muted">No execution host targets recorded.</p>
+      ) : (
+        targets.map((target) => {
+          const allHeldWithoutProof = target.heldUnprovedSlots >= target.slotCount;
+          return (
+            <article
+              key={target.runtimeTargetId}
+              aria-label={`Host capacity ${target.runtimeTargetId}`}
+              className="flex min-w-0 flex-col gap-2 border-t border-separator pt-3"
+            >
+              <dl className="grid min-w-0 grid-cols-1 gap-x-4 gap-y-1 text-sm sm:grid-cols-2">
+                <dt className="text-fg-muted">Runtime target ID</dt>
+                <dd className="min-w-0 break-words text-fg [overflow-wrap:anywhere]">
+                  {target.runtimeTargetId}
+                </dd>
+                <dt className="text-fg-muted">Connected</dt>
+                <dd className="text-fg">{target.connected ? 'Yes' : 'No'}</dd>
+                <dt className="text-fg-muted">Total places</dt>
+                <dd className="text-fg">{target.slotCount}</dd>
+                <dt className="text-fg-muted">Occupied places</dt>
+                <dd className="text-fg">{target.occupiedSlots}</dd>
+                <dt className="text-fg-muted">Closing places</dt>
+                <dd className="text-fg">{target.closingSlots}</dd>
+                <dt className="text-fg-muted">Held without stop proof</dt>
+                <dd className="text-fg">{target.heldUnprovedSlots}</dd>
+              </dl>
+              {allHeldWithoutProof ? (
+                <InlineAlert
+                  message={
+                    target.connected
+                      ? 'Every place on this execution host is held without stop proof. Restart openkit-nanohost.service on that host to replace its Epoch and settle the held places; restarting interrupts any running work on that host.'
+                      : 'Every place on this execution host is held without stop proof and the host is disconnected. Reconnect the host to settle the held places, or if the machine is gone for good, inspect nanohost.fence-read and run nanohost.fence from a signed-in administrator session.'
+                  }
+                />
+              ) : null}
+            </article>
+          );
+        })
+      )}
+    </Card>
+  );
+}
+
 /** Read the seven canonical cleanup sources with current server-admin admission on each request. */
 export function AdministratorCleanupPanel() {
   const client = useCoreClient();
@@ -235,6 +287,9 @@ export function AdministratorCleanupPanel() {
             Coverage describes record enumeration. It does not establish that resources are clean or
             safe to delete.
           </p>
+          {query.data.hostCapacity !== undefined ? (
+            <HostCapacityCard targets={query.data.hostCapacity} />
+          ) : null}
           {query.data.sources.map((source) => (
             <Card key={source.source} className="flex min-w-0 flex-col gap-3">
               <h3 className="text-sm font-bold text-fg-strong">{SOURCE_LABELS[source.source]}</h3>
