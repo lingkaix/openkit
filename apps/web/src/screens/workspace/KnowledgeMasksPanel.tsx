@@ -664,7 +664,9 @@ export function KnowledgeMasksPanel({
       ) : null}
       {restorableLiftedMasks.length > 0 ? (
         <Card className="flex flex-col gap-2">
-          <p className="text-xs font-medium text-fg-muted">Recently unmasked (not in notebook)</p>
+          <p className="text-xs font-medium text-fg-muted">
+            Unmasked (not in notebook) — Restore brings back the text from before the mask.
+          </p>
           <ul className="flex flex-col gap-2">
             {restorableLiftedMasks.map((entry) => (
               <li

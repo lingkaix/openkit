@@ -47,6 +47,7 @@ afterEach(() => {
 function renderScreen(options: {
   readonly isAdmin: boolean;
   readonly masksErrorStatus?: number;
+  readonly masksPageSize?: number;
   readonly initialMasks?: MaskState[];
   readonly failFirstRestore?: 'conflict' | 'lost-after-commit' | 'conflict-already-present';
   readonly failFirstUnmask?: boolean;
@@ -129,7 +130,7 @@ function renderScreen(options: {
       case operationHttpPath('knowledge.source.list'):
       case operationHttpPath('attention.list'):
         return Response.json({ items: [] });
-      case operationHttpPath('knowledge.notebook.masks'):
+      case operationHttpPath('knowledge.notebook.masks'): {
         masksRequests++;
         if (options.masksErrorStatus && masksRequests === 1) {
           return Response.json(
@@ -151,11 +152,25 @@ function renderScreen(options: {
             { status: 403 }
           );
         }
+        const allMasks = body.includeLifted
+          ? masks
+          : masks.filter((entry) => entry.liftedAt === null);
+        if (options.masksPageSize) {
+          const offset = body.cursor ? Number(body.cursor) : 0;
+          const slice = allMasks.slice(offset, offset + options.masksPageSize);
+          const nextOffset = offset + slice.length;
+          return Response.json({
+            workspaceId: WORKSPACE_ID,
+            masks: slice,
+            nextCursor: nextOffset < allMasks.length ? String(nextOffset) : null,
+          });
+        }
         return Response.json({
           workspaceId: WORKSPACE_ID,
-          masks: body.includeLifted ? masks : masks.filter((entry) => entry.liftedAt === null),
+          masks: allMasks,
           nextCursor: null,
         });
+      }
       case operationHttpPath('knowledge.notebook.mask'):
         maskCalls.push({ ...body, requestId });
         if (!body.confirmationDigest) {
@@ -636,5 +651,59 @@ describe('Knowledge masking and unmask-and-restore Web UI', () => {
       fromRevision: REV_1,
       pageIds: ['lessons/gamma'],
     });
+  });
+
+  it('follows nextCursor across mask pages so active and restorable masks on later pages stay visible', async () => {
+    const initialMasks: MaskState[] = [
+      {
+        suppressionId: allocateEntityId('ksup'),
+        knowledgeBaseId: KNOWLEDGE_BASE_ID,
+        pageId: 'lessons/old-lifted-1',
+        lastRevision: REV_1,
+        actorId: ADMIN_USER_ID,
+        requestId: '00000000-0000-4000-8000-000000000021',
+        reason: 'Old lifted 1',
+        createdAt: TIMESTAMP,
+        liftedAt: TIMESTAMP,
+        liftedBy: ADMIN_USER_ID,
+        liftedRequestId: '00000000-0000-4000-8000-000000000022',
+      },
+      {
+        suppressionId: allocateEntityId('ksup'),
+        knowledgeBaseId: KNOWLEDGE_BASE_ID,
+        pageId: 'lessons/old-lifted-2',
+        lastRevision: REV_1,
+        actorId: ADMIN_USER_ID,
+        requestId: '00000000-0000-4000-8000-000000000023',
+        reason: 'Old lifted 2',
+        createdAt: TIMESTAMP,
+        liftedAt: TIMESTAMP,
+        liftedBy: ADMIN_USER_ID,
+        liftedRequestId: '00000000-0000-4000-8000-000000000024',
+      },
+      {
+        suppressionId: allocateEntityId('ksup'),
+        knowledgeBaseId: KNOWLEDGE_BASE_ID,
+        pageId: 'lessons/latest-active',
+        lastRevision: REV_2,
+        actorId: ADMIN_USER_ID,
+        requestId: '00000000-0000-4000-8000-000000000025',
+        reason: 'Active mask on last page',
+        createdAt: TIMESTAMP,
+        liftedAt: null,
+        liftedBy: null,
+        liftedRequestId: null,
+      },
+    ];
+    renderScreen({ isAdmin: true, initialMasks, masksPageSize: 2 });
+
+    const panel = await screen.findByRole('region', { name: 'Masked pages' });
+    expect(await within(panel).findByText('lessons/latest-active')).toBeVisible();
+    expect(within(panel).getByText('Active mask on last page')).toBeVisible();
+    expect(within(panel).getByText(/Unmasked \(not in notebook\)/i)).toBeVisible();
+    expect(
+      within(panel).getByText(/Restore brings back the text from before the mask/i)
+    ).toBeVisible();
+    expect(within(panel).queryByText(/Recently unmasked/i)).toBeNull();
   });
 });
