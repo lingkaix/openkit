@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { type KnowledgeOwnerScope, KnowledgeOwnerScopeSchema } from '@openkit/protocol';
 import {
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
-  formatOkfSources,
   OKF_PROFILE_KEYS,
   REQUIRED_SCOPED_KNOWLEDGE_FEATURES,
 } from '../knowledge/okf.js';
@@ -30,7 +29,7 @@ export function serializeKnowledgePageFixture(
     'type: "KnowledgePage"',
     `title: ${JSON.stringify(input.title)}`,
     'status: "stable"',
-    `sources: ${JSON.stringify(formatOkfSources(input.sourceReferences ?? []))}`,
+    `sources: ${JSON.stringify((input.sourceReferences ?? []).map((resource) => ({ resource })))}`,
     `generated: ${JSON.stringify({ by: 'human:fixture', at: input.updatedAt })}`,
     `${OKF_PROFILE_KEYS.schemaVersion}: ${JSON.stringify(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION)}`,
     `${OKF_PROFILE_KEYS.scope}: ${JSON.stringify(scope)}`,

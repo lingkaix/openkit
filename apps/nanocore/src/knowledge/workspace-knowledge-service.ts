@@ -869,10 +869,11 @@ async function prepareNotebookEdit(
   input: Pick<NotebookEdit, 'workspaceId' | 'baseRevision' | 'computeChanges' | 'context'> & {
     readonly target: StorageDbTarget<'workspace'>;
     readonly reviewState: 'user-authored' | 'delegated';
+    readonly stampGenerated?: boolean;
     readonly reviewRequiredPageIds?: (() => readonly string[]) | undefined;
   }
 ): Promise<PreparedNotebookEdit> {
-  const { workspaceId, baseRevision, context, reviewState, target } = input;
+  const { workspaceId, baseRevision, context, reviewState, stampGenerated = true, target } = input;
   const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
   const readRes = await readHeadOffMain(dataRoot, workspaceId, context.caller, {
     target,
@@ -928,6 +929,7 @@ async function prepareNotebookEdit(
     changes,
     sources: readablePointers,
     reviewState,
+    ...(stampGenerated ? { editActor: context.actorRef } : {}),
     readableWork: workReadableIn(dataRoot, workspaceId, context),
   });
   return { loaded, ...checked };
@@ -999,6 +1001,7 @@ async function publishNotebookEdit(dataRoot: string, input: NotebookEdit) {
       ...input,
       target: writeTarget,
       reviewState: delegation ? 'delegated' : 'user-authored',
+      stampGenerated: operation !== 'knowledge.notebook.restore',
       reviewRequiredPageIds,
     });
     const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
@@ -1149,11 +1152,12 @@ export async function proposeMaintainedNotebook(
     });
     const changed = inPathOrder(changes);
     const contentDigest = pageDigest(JSON.stringify(changed));
+    const submittedContentDigest = pageDigest(JSON.stringify(inPathOrder(edit.changes)));
     const semanticInput = {
       workspaceId,
       baseRevision,
       knowledgePageId: null,
-      contentDigest,
+      contentDigest: submittedContentDigest,
       sourceReferences: [...sourceReferences],
       rationale: summary,
     };
@@ -2103,28 +2107,20 @@ export function createKnowledgeOperationImplementations(dependencies: {
             ) {
               throw new NotebookError('recovery_required');
             }
-            const storedPageId =
-              'knowledgePageId' in stored.target ? stored.target.knowledgePageId : null;
-            const storedDocDigest = `sha256:${sha256CanonicalJson({
-              workspaceId,
-              baseRevision: stored.baseRevision,
-              knowledgePageId: storedPageId,
-              contentDigest: stored.contentDigest,
-              sourceReferences: [...meta.sourceReferences],
-              rationale: meta.rationale,
-              confidence: meta.confidence,
-            })}`;
-            if (retained.metadata.changeRequest.inputDigest !== storedDocDigest) {
-              throw new NotebookError('recovery_required');
-            }
-            if (storedDocDigest !== `sha256:${sha256CanonicalJson(semanticInput)}`) {
+            const expectedInputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
+            if (retained.metadata.changeRequest.inputDigest !== expectedInputDigest) {
               throw new IdempotencyKeyConflictError();
             }
             const candidateFiles = await loaded.notebook.readContentAsync(stored.candidateRevision);
             const pagePath =
               'knowledgePageId' in stored.target ? `${stored.target.knowledgePageId}.md` : null;
             const pageBytes = pagePath ? candidateFiles[pagePath] : undefined;
-            if (!pagePath || pageBytes === undefined) throw new NotebookError('recovery_required');
+            if (
+              !pagePath ||
+              pageBytes === undefined ||
+              pageDigest(pageBytes) !== stored.contentDigest
+            )
+              throw new NotebookError('recovery_required');
             return KnowledgeManagerDraftProposalResponseSchema.parse({
               operationId: `kmop_${randomUUID()}`,
               operation: 'draft-proposal',
@@ -2192,14 +2188,23 @@ export function createKnowledgeOperationImplementations(dependencies: {
           }
 
           const pagePath = `${input.knowledgePageId}.md`;
+          const createdAt = new Date().toISOString();
+          const attributedPageBytes = attributedNotebookPageBytes(
+            pagePath,
+            input.canonicalPageBytes,
+            ownerScope,
+            'accepted',
+            { actor, at: createdAt, previousContent: baseFiles[pagePath] ?? null }
+          );
+          const attributedContentDigest = pageDigest(attributedPageBytes);
           const candidateFiles: Record<string, string> = {
             ...baseFiles,
-            [pagePath]: input.canonicalPageBytes,
+            [pagePath]: attributedPageBytes,
           };
           await assertPublishable(viewOf(dataRoot, loaded, context), {
             before: input.baseRevision,
             after: input.baseRevision,
-            edit: { [pagePath]: input.canonicalPageBytes },
+            edit: { [pagePath]: attributedPageBytes },
             paths: [pagePath],
             references: input.sourceReferences,
           });
@@ -2207,7 +2212,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           const pageSourceRefs = [
             ...new Set([
               ...input.sourceReferences,
-              ...extractPageSourceRefs(pagePath, input.canonicalPageBytes),
+              ...extractPageSourceRefs(pagePath, attributedPageBytes),
             ]),
           ];
           const refCheck = await resolveReferenceChecks({
@@ -2258,7 +2263,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
           );
           const candidateRevision = await loaded.notebook.prepareAsync({
             baseRevision: input.baseRevision,
-            changes: { [pagePath]: input.canonicalPageBytes },
+            changes: { [pagePath]: attributedPageBytes },
             metadata: {
               summary: input.rationale,
               changeRequest: { requestId, inputDigest },
@@ -2286,7 +2291,6 @@ export function createKnowledgeOperationImplementations(dependencies: {
           }
           await fileWorkerSyncTree(notebookRepoPath(workspaceRoot), context.signal);
 
-          const createdAt = new Date().toISOString();
           const proposalRecord: KnowledgeProposalRecord = {
             id: proposalId,
             workspaceId,
@@ -2295,8 +2299,8 @@ export function createKnowledgeOperationImplementations(dependencies: {
             baseRevision: input.baseRevision,
             candidateRevision,
             knowledgePageId: input.knowledgePageId,
-            canonicalPageBytes: input.canonicalPageBytes,
-            contentDigest: input.contentDigest,
+            canonicalPageBytes: attributedPageBytes,
+            contentDigest: attributedContentDigest,
             sourceReferences: [...input.sourceReferences],
             rationale: input.rationale,
             confidence: input.confidence,
@@ -2318,7 +2322,7 @@ export function createKnowledgeOperationImplementations(dependencies: {
             proposalId,
             baseRevision: input.baseRevision,
             candidateRevision,
-            contentDigest: input.contentDigest,
+            contentDigest: attributedContentDigest,
             documentContent,
             target: { knowledgePageId: input.knowledgePageId },
           };

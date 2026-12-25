@@ -20,6 +20,7 @@ import { ActorRefSchema } from './actor.js';
 import {
   KnowledgeNotebookRevisionSchema,
   KnowledgeOwnerScopeSchema,
+  RetainedKnowledgeNotebookRevisionSchema,
 } from './knowledge-notebook.js';
 
 const sha256DigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
@@ -222,6 +223,7 @@ export const KnowledgeRetrievalTraceSchema = RetrievalSelectionMetadataSchema.ex
 
 /** Descriptive additions are ignored on retained evidence reads; closed core values still fail. */
 export const KnowledgeRetrievalTraceReaderSchema = KnowledgeRetrievalTraceSchema.extend({
+  notebookRevision: RetainedKnowledgeNotebookRevisionSchema.nullable(),
   queryContext: KnowledgeQueryContextSchema.extend({
     actor: z.union(ActorRefSchema.options.map((option) => option.strip())),
   }).strip(),
@@ -232,12 +234,18 @@ export const KnowledgeRetrievalTraceReaderSchema = KnowledgeRetrievalTraceSchema
     .strip(),
   selected: z.array(
     KnowledgeRetrievalTraceSchema.shape.selected.element
-      .extend({ reference: GivenKnowledgePageReferenceSchema.strip() })
+      .extend({
+        revision: RetainedKnowledgeNotebookRevisionSchema,
+        reference: GivenKnowledgePageReferenceSchema.strip(),
+      })
       .strip()
   ),
   excluded: z.array(
     KnowledgeRetrievalTraceSchema.shape.excluded.element
-      .extend({ reference: KnowledgePageReferenceSchema.strip() })
+      .extend({
+        revision: RetainedKnowledgeNotebookRevisionSchema.nullable(),
+        reference: KnowledgePageReferenceSchema.strip(),
+      })
       .strip()
   ),
 }).strip();

@@ -111,7 +111,7 @@ export async function projectWorkspaceKnowledgeIndexes({
   const knowledgeIds = new Set<string>();
   const conceptIds = new Set(navigationIds);
   for (const [id, content] of pages) {
-    const path = `knowledge/pages/${id}.md`;
+    const path = `${id}.md`;
     const parsed = parseOkfDocument({ path, content });
     const contentDigest = `sha256:${sha256Hex(content)}`;
     digests.set(id, contentDigest);

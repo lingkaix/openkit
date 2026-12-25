@@ -96,11 +96,11 @@ import { withNotebookGate } from './notebook-gate.js';
 import {
   attributedNotebookPageBytes,
   createDefaultScopeKnowledgeSchemaText,
+  extractOkfGenerated,
   extractOkfSourceReferences,
   KnowledgePageValidationError,
   OKF_PROFILE_KEYS,
   parseOkfDocument,
-  parseScopeKnowledgeSchema,
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
   validateScopeKnowledgeSchema,
@@ -513,26 +513,6 @@ async function ensureUserConfigKnowledgeBaseIdAsync(
   }
 }
 
-async function readUserScopeSchemaAsync(
-  dataRoot: string,
-  userId: string,
-  signal?: AbortSignal
-): Promise<string> {
-  const schemaPath = userScopeSchemaPath(dataRoot, userId);
-  try {
-    const res = await fileWorkerReadText(schemaPath, { signal });
-    if (!res.exists || res.text === null) throw new NotebookError('recovery_required');
-    // The YAML parse of the Scope Schema takes Main too long.
-    // The file worker already parses it for pages.
-    const parsed = await fileWorkerParseScopeSchema(res.text, signal);
-    if (!parsed.ok) throw new NotebookError('recovery_required');
-    return res.text;
-  } catch (error) {
-    if (error instanceof NotebookError) throw error;
-    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause: error });
-  }
-}
-
 async function readUserEvidenceOffMain(
   dataRoot: string,
   userId: string,
@@ -908,7 +888,7 @@ async function loadExistingUserMemoryAsync(
     selectedRevision: notebookRevision,
   });
   const scopeSchemaText = await notebook.readScopeSchemaAsync(notebookRevision);
-  if (!parseScopeKnowledgeSchema(scopeSchemaText).ok) {
+  if (!(await fileWorkerParseScopeSchema(scopeSchemaText, signal)).ok) {
     throw new NotebookError('recovery_required');
   }
   for (const acceptedRevision of evidence.acceptedProposalRevisions) {
@@ -1554,7 +1534,18 @@ export async function draftUserMemoryProposalAsync(input: {
       let repeatContentDigest: string;
       if (baseRevision === existingProposal.baseRevision) {
         const baseRev = await loaded.notebook.readRevisionAsync(baseRevision);
-        const diff = computeUserProposalDiffFromBase(baseRev.files, changes);
+        const attributedRepeat: Record<string, string | null> = Object.create(null);
+        for (const [path, content] of Object.entries(changes)) {
+          attributedRepeat[path] =
+            content === null
+              ? null
+              : attributedNotebookPageBytes(path, content, ownerScope, 'accepted', {
+                  actor: producer,
+                  at: repeatCreatedAt,
+                  previousContent: baseRev.files[path] ?? null,
+                });
+        }
+        const diff = computeUserProposalDiffFromBase(baseRev.files, attributedRepeat);
         repeatContentDigest = digestProposalChanges(diff.changeEntries);
       } else {
         const submittedEntries = Object.entries(changes)
@@ -1601,8 +1592,20 @@ export async function draftUserMemoryProposalAsync(input: {
     if (!loaded || loaded.notebookRevision !== baseRevision) {
       throw new NotebookError('conflict');
     }
+    const createdAt = input.createdAt ?? new Date().toISOString();
     const baseRev = await loaded.notebook.readRevisionAsync(baseRevision);
-    const diff = computeUserProposalDiffFromBase(baseRev.files, changes);
+    const attributedChanges: Record<string, string | null> = Object.create(null);
+    for (const [path, content] of Object.entries(changes)) {
+      attributedChanges[path] =
+        content === null
+          ? null
+          : attributedNotebookPageBytes(path, content, ownerScope, 'accepted', {
+              actor: producer,
+              at: createdAt,
+              previousContent: baseRev.files[path] ?? null,
+            });
+    }
+    const diff = computeUserProposalDiffFromBase(baseRev.files, attributedChanges);
     await validateUserProposalCandidateAsync({
       loaded,
       userId,
@@ -1614,7 +1617,6 @@ export async function draftUserMemoryProposalAsync(input: {
       signal,
     });
 
-    const createdAt = input.createdAt ?? new Date().toISOString();
     const proposalDoc = formatUserProposalMarkdown(createdAt, summary);
     const proposalDigest = sha256Digest(proposalDoc);
     const contentDigest = digestProposalChanges(diff.changeEntries);
@@ -1909,7 +1911,10 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
         path,
         content,
         ownerScope,
-        delegation ? 'delegated' : 'user-authored'
+        delegation ? 'delegated' : 'user-authored',
+        input.operation === 'knowledge.notebook.restore'
+          ? undefined
+          : { actor: producer, previousContent: baseFiles[path] ?? null }
       );
       if (!memoryPageFacts(path, normalized)) {
         throw new NotebookError('invalid_request');
@@ -2049,15 +2054,9 @@ export async function proposeMaintainedMemory(
   { changes, context, ...edit }: MaintainedMemoryEdit
 ): Promise<{ readonly proposalId: string; readonly candidateRevision: string }> {
   const { caller, actorRef: producer, signal } = context;
-  const ownerScope = { kind: 'user' as const, userId: edit.userId };
-  const attributed = Object.entries(changes).map(([path, content]) => [
-    path,
-    // These bytes become current only when the person accepts exactly them.
-    content === null ? null : attributedNotebookPageBytes(path, content, ownerScope, 'accepted'),
-  ]);
-  const sourceReferences = attributed.flatMap(([path, content]) => {
+  const sourceReferences = Object.entries(changes).flatMap(([path, content]) => {
     if (content === null) return [];
-    const parsed = parseOkfDocument({ path: path as string, content: content as string });
+    const parsed = parseOkfDocument({ path, content });
     return parsed.ok ? (extractOkfSourceReferences(parsed.document) ?? []) : [];
   });
   const { proposalId, candidateRevision } = await draftUserMemoryProposalAsync({
@@ -2066,7 +2065,7 @@ export async function proposeMaintainedMemory(
     caller,
     producer,
     signal,
-    changes: Object.fromEntries(attributed),
+    changes,
     sourceReferences: [...new Set(sourceReferences)].sort(compareCodeUnits),
   });
   return { proposalId, candidateRevision };
@@ -2381,16 +2380,18 @@ export function createUserMemoryOperationImplementations(dependencies: {
         const ownerScope = { kind: 'user' as const, userId };
         const path = pathForPageId(input.pageId);
         // Validate OKF document & profile BEFORE touching storage or Git so bad frontmatter answers 400.
-        const normalized = attributedNotebookPageBytes(
+        const producer = { kind: 'user' as const, id: userId };
+        const validated = attributedNotebookPageBytes(
           path,
           input.content,
           ownerScope,
-          'user-authored'
+          'user-authored',
+          { actor: producer, previousContent: null }
         );
-        if (!memoryPageFacts(path, normalized)) {
+        if (!memoryPageFacts(path, validated)) {
           throw new NotebookError('invalid_request');
         }
-        if (pageBytesContainCredentialPattern(normalized)) {
+        if (pageBytesContainCredentialPattern(validated)) {
           throw new NotebookError('review_required');
         }
         if (isProtectedMemoryPage(runtimeConfig, userId, input.pageId)) {
@@ -2400,7 +2401,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
         const semanticInput: Record<string, unknown> = {
           baseRevision: input.baseRevision,
           pageId: input.pageId,
-          contentDigest: sha256Digest(normalized),
+          contentDigest: sha256Digest(input.content),
           summary: input.summary,
         };
 
@@ -2417,7 +2418,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
               if (baseFiles[path] !== undefined) {
                 throw new NotebookError('conflict');
               }
-              return { [path]: normalized };
+              return { [path]: input.content };
             },
           });
         }
@@ -2464,7 +2465,23 @@ export function createUserMemoryOperationImplementations(dependencies: {
               sourceReferences: replay.value.sourceReferences,
             });
             const selected = await notebook.readRevisionAsync(revision);
-            if (selected.files[path] !== normalized) {
+            const storedText = selected.files[path];
+            const storedParsed = storedText
+              ? parseOkfDocument({ path, content: storedText })
+              : null;
+            const storedAt = storedParsed?.ok
+              ? extractOkfGenerated(storedParsed.document)?.at
+              : undefined;
+            if (
+              !storedText ||
+              !storedAt ||
+              storedText !==
+                attributedNotebookPageBytes(path, input.content, ownerScope, 'user-authored', {
+                  actor: producer,
+                  at: storedAt,
+                  previousContent: null,
+                })
+            ) {
               throw new NotebookError('recovery_required');
             }
             return MemoryPublicationSchema.parse({
@@ -2496,6 +2513,13 @@ export function createUserMemoryOperationImplementations(dependencies: {
             userId,
             context.signal
           );
+          const normalized = attributedNotebookPageBytes(
+            path,
+            input.content,
+            ownerScope,
+            'user-authored',
+            { actor: producer, previousContent: null }
+          );
           await validateMemoryCandidate({
             userId,
             loaded: { knowledgeBaseId, scopeSchemaText },
@@ -2513,7 +2537,6 @@ export function createUserMemoryOperationImplementations(dependencies: {
             kind: 'direct',
             instructionReference: `knowledge.notebook.create:${input.requestId}`,
           };
-          const producer = { kind: 'user' as const, id: userId };
           const metadata: NotebookCommitMetadata = {
             summary: input.summary,
             producer,
@@ -2579,16 +2602,17 @@ export function createUserMemoryOperationImplementations(dependencies: {
         const userId = requireSelfUserId(context);
         const ownerScope = { kind: 'user' as const, userId };
         const path = pathForPageId(input.pageId);
-        const normalized = attributedNotebookPageBytes(
+        const validated = attributedNotebookPageBytes(
           path,
           input.content,
           ownerScope,
-          'user-authored'
+          'user-authored',
+          { actor: { kind: 'user', id: userId } }
         );
-        if (!memoryPageFacts(path, normalized)) {
+        if (!memoryPageFacts(path, validated)) {
           throw new NotebookError('invalid_request');
         }
-        if (pageBytesContainCredentialPattern(normalized)) {
+        if (pageBytesContainCredentialPattern(validated)) {
           throw new NotebookError('review_required');
         }
         if (isProtectedMemoryPage(runtimeConfig, userId, input.pageId)) {
@@ -2603,7 +2627,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
           semanticInput: {
             baseRevision: input.baseRevision,
             pageId: input.pageId,
-            contentDigest: sha256Digest(normalized),
+            contentDigest: sha256Digest(input.content),
             summary: input.summary,
           },
           context,
@@ -2611,7 +2635,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
             if (baseFiles[path] === undefined) {
               throw new NotebookError('conflict');
             }
-            return { [path]: normalized };
+            return { [path]: input.content };
           },
         });
       } catch (error) {

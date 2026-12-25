@@ -130,7 +130,10 @@ export function patchKnowledgePageTitleBody(input: {
   return `---\n${serialized}---\n${body}`;
 }
 
-/** Builds complete scoped OKF 0.3 bytes for one new human-authored Knowledge page. */
+/**
+ * Builds complete scoped OKF 0.3 bytes for one new human-authored Knowledge page.
+ * Core stamps `generated.by` and `generated.at` from the authenticated edit actor.
+ */
 export function composeUserAuthoredKnowledgePage(input: {
   workspaceId: string;
   path: string;
@@ -138,17 +141,13 @@ export function composeUserAuthoredKnowledgePage(input: {
   body: string;
   state?: KnowledgePageState;
   sourceRefs?: readonly string[];
-  timestamp?: string;
-  actorId?: string;
 }): string {
-  const timestamp = input.timestamp ?? new Date().toISOString();
   const state = input.state ?? 'stable';
   const document = new Document({
     type: 'KnowledgePage',
     title: input.title,
     status: state,
     sources: (input.sourceRefs ?? []).map((resource) => ({ resource })),
-    generated: { by: input.actorId ? `human:${input.actorId}` : 'human:web', at: timestamp },
     'x-openkit-schema-version': DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
     'x-openkit-scope': { kind: 'workspace', workspaceId: input.workspaceId },
     'x-openkit-required-features': [...REQUIRED_SCOPED_KNOWLEDGE_FEATURES],

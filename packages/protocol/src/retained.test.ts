@@ -626,6 +626,39 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
     expect(KnowledgeRetrievalTraceReaderSchema.parse({ ...trace, extraField: 1 })).toEqual(trace);
     expect(ProductRetrievalTraceReaderSchema.parse({ ...trace, extraField: 1 })).toEqual(trace);
 
+    // Retained trace readers keep historical 40-hex revisions readable while writes stay strict 64-hex (Committee K3 / Case 28).
+    const sha1Rev = 'f'.repeat(40);
+    const pageRef = { scopeId: trace.sourceScope, objectId: 'release-notes' };
+    const sha1Trace = {
+      ...trace,
+      notebookRevision: sha1Rev,
+      selected: [
+        { reference: pageRef, revision: sha1Rev, contentDigest: digest, sourceReferences: [] },
+      ],
+      excluded: [
+        {
+          reference: { scopeId: trace.sourceScope, objectId: 'old-notes' },
+          revision: sha1Rev,
+          contentDigest: digest,
+          sourceReferences: [],
+          reason: 'budget_exceeded' as const,
+        },
+      ],
+    };
+    expect(KnowledgeRetrievalTraceSchema.safeParse(sha1Trace).success).toBe(false);
+    expect(KnowledgeRetrievalTraceReaderSchema.parse({ ...sha1Trace, extraField: 1 })).toEqual(
+      sha1Trace
+    );
+    expect(ProductRetrievalTraceReaderSchema.parse({ ...sha1Trace, extraField: 1 })).toEqual(
+      sha1Trace
+    );
+    expect(
+      KnowledgeRetrievalTraceReaderSchema.safeParse({
+        ...sha1Trace,
+        notebookRevision: 'not-a-revision',
+      }).success
+    ).toBe(false);
+
     // Work can be given the overview, but nobody can ask for it as a page of a search.
     const overview = { scopeId: trace.sourceScope, objectId: 'index' };
     const page = { revision: rev1, contentDigest: digest, sourceReferences: [] };

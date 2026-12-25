@@ -59,23 +59,23 @@ describe('Knowledge OKF page editing', () => {
     expect(edited).not.toContain('Original body.');
   });
 
-  it('composes readable OKF 0.3 display fields for a new human page', () => {
+  it('composes readable OKF 0.3 display fields for a new human page without forging generated', () => {
     const content = composeUserAuthoredKnowledgePage({
       workspaceId: WORKSPACE_ID,
       path: PATH,
       title: 'Write in English; keep answers concise',
       body: 'Prefer short replies.',
-      timestamp: '2026-10-16T00:00:00.000Z',
     });
     expect(frontmatterLine(content, 'x-openkit-required-features')).toBe('');
     expect(frontmatterLine(content, 'requiredFeatures')).toBeUndefined();
     expect(frontmatterLine(content, 'openkit_status')).toBeUndefined();
+    expect(frontmatterLine(content, 'generated')).toBeUndefined();
     expect(readKnowledgePageDisplay(PATH, content)).toEqual({
       title: 'Write in English; keep answers concise',
       body: 'Prefer short replies.',
       type: 'KnowledgePage',
       state: 'stable',
-      updatedAt: '2026-10-16T00:00:00.000Z',
+      updatedAt: null,
     });
   });
 
@@ -86,7 +86,6 @@ describe('Knowledge OKF page editing', () => {
       title: 'Lifecycle page',
       body: 'Body.',
       state,
-      timestamp: '2026-10-16T00:00:00.000Z',
     });
 
     expect(readKnowledgePageDisplay(PATH, content).state).toBe(state);
@@ -100,7 +99,6 @@ describe('Knowledge OKF page editing', () => {
       path: PATH,
       title: 'Deprecate me',
       body: 'Body.',
-      timestamp: '2026-10-16T00:00:00.000Z',
     });
     const deprecated = patchKnowledgePageTitleBody({
       path: PATH,
@@ -113,7 +111,7 @@ describe('Knowledge OKF page editing', () => {
       body: 'Body.',
       type: 'KnowledgePage',
       state: 'deprecated',
-      updatedAt: '2026-10-16T00:00:00.000Z',
+      updatedAt: null,
     });
     expect(frontmatterLine(deprecated, 'status')).toBe('deprecated');
     expect(deprecated).toContain('x-openkit-review-state: user-authored');
@@ -126,7 +124,6 @@ describe('Knowledge OKF page editing', () => {
       path: PATH,
       title: 'Odd state',
       body: 'Body.',
-      timestamp: '2026-10-16T00:00:00.000Z',
     });
 
     expect(

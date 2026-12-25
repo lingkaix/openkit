@@ -448,7 +448,7 @@
     "conversation.submit": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:ffabd270e0c4561bb74a6e25af2ae1f2d2dddbcd4b9683450be9a2da5e866a5d"
+      "digest": "sha256:65a96c914bcf6864083503afd1f93bb9ba3ff6388db62bd530f451075f1159d8"
     },
     "conversation.targets": {
       "stability": "settled",
@@ -1189,7 +1189,7 @@
     "task.start": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:eeb9884e1ba5c50b0b77ed8e0370262d60b7faed0fd65ad0273334d1cbd7a420"
+      "digest": "sha256:722b9f6329c891693e792bf072efac644af99f962494af1e0b0c397d76717c1b"
     },
     "task.steer": {
       "stability": "settled",
@@ -1250,7 +1250,7 @@
     "thread.server.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:d16a175a88407c00eae32173b9e72a2e5124c9603cb545b1e8151c1cc0b10728"
+      "digest": "sha256:7dadcca3b725f7c81468a2d8773cdae789b6800114bf4d5efff3d30281b944e4"
     },
     "thread.timeline": {
       "stability": "release-coupled",
@@ -1297,7 +1297,7 @@
     "turn.interrupt": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:fdb82045b245b598506d1715c2ef2f77d2a9266b2aebdebea6ed7e2be188ca0a"
+      "digest": "sha256:4251ebb56e81e943d20f26826f6588b7f927330f2ffa48349c1def5bb1f7eea8"
     },
     "turn.read": {
       "stability": "release-coupled",

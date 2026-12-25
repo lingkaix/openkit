@@ -1,4 +1,4 @@
-import { type KnowledgeOwnerScope, parseReferenceUri } from '@openkit/protocol';
+import { type ActorRef, type KnowledgeOwnerScope, parseReferenceUri } from '@openkit/protocol';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { fileWorkerValidateNotebookCandidate } from '../storage/file-worker-client.js';
 import { pageBytesContainCredentialPattern } from './credential-review.js';
@@ -174,9 +174,11 @@ export async function checkNotebookEdit(input: {
   /** The Sources that the person who is responsible for the edit may use. */
   readonly sources: ReadonlyMap<string, SourcePointer>;
   readonly reviewState: 'user-authored' | 'delegated';
+  /** Actor whose edit changed pages; omit for non-edit restores so original `generated` stays intact. */
+  readonly editActor?: ActorRef;
   readonly readableWork: ReadableWork | null;
 }): Promise<CheckedNotebookEdit> {
-  const { baseFiles, ownerScope, reviewState, scopeSchemaText, sources } = input;
+  const { baseFiles, editActor, ownerScope, reviewState, scopeSchemaText, sources } = input;
   const pageScopeId = pageScopeOf(ownerScope, input.knowledgeBaseId);
   const changes: Record<string, string | null> = Object.create(null);
   const candidateFiles: Record<string, string> = { ...baseFiles };
@@ -200,7 +202,13 @@ export async function checkNotebookEdit(input: {
       candidateFiles[path] = content;
       continue;
     }
-    const attributed = attributedNotebookPageBytes(path, content, ownerScope, reviewState);
+    const attributed = attributedNotebookPageBytes(
+      path,
+      content,
+      ownerScope,
+      reviewState,
+      editActor ? { actor: editActor, previousContent: baseFiles[path] ?? null } : undefined
+    );
     changes[path] = attributed;
     candidateFiles[path] = attributed;
     referencesByPage.set(path.slice(0, -'.md'.length), extractPageSourceRefs(path, attributed));

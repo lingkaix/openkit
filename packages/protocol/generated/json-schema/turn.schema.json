@@ -2579,11 +2579,11 @@
                   },
                   "notebookRevision": {
                     "type": "string",
-                    "pattern": "^[a-f0-9]{64}$"
+                    "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                   },
                   "candidateRevision": {
                     "type": "string",
-                    "pattern": "^[a-f0-9]{64}$"
+                    "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                   },
                   "proposalId": {
                     "type": "string",
@@ -3535,7 +3535,7 @@
             },
             "baseRevision": {
               "type": "string",
-              "pattern": "^[a-f0-9]{64}$"
+              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
             },
             "trigger": {
               "type": "string",

@@ -28,12 +28,12 @@ export type KnowledgeOwnerScope = z.infer<typeof KnowledgeOwnerScopeSchema>;
 /** Strict lowercase 64-hex SHA-256 Git commit identity for a Knowledge notebook revision. */
 export const KnowledgeNotebookRevisionSchema = z.string().regex(/^[a-f0-9]{64}$/);
 
-/** Retained Git commit identity for reading historical Audit events written before SHA-256 notebooks. */
+/** Retained Git commit identity for reading historical records written before SHA-256 notebooks. */
 export const RetainedKnowledgeNotebookRevisionSchema = z
   .string()
   .regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 
-/** The native maintenance outcome retained on its existing terminal Status Item and returned on command replay. */
+/** The native maintenance outcome returned on live maintenance commands and command replay. */
 export const KnowledgeMaintenanceOutcomeSchema = z
   .object({
     threadId: ThreadIdSchema,
@@ -41,6 +41,19 @@ export const KnowledgeMaintenanceOutcomeSchema = z
     outcome: z.enum(['published', 'review-required', 'no-change', 'skipped', 'failed']),
     notebookRevision: KnowledgeNotebookRevisionSchema,
     candidateRevision: KnowledgeNotebookRevisionSchema.optional(),
+    proposalId: z.string().min(1).optional(),
+    summary: z.string().min(1),
+  })
+  .strict();
+
+/** Retained maintenance outcome stored on historical Status Items, keeping 40-hex revisions readable. */
+export const RetainedKnowledgeMaintenanceOutcomeSchema = z
+  .object({
+    threadId: ThreadIdSchema,
+    turnId: TurnIdSchema,
+    outcome: z.enum(['published', 'review-required', 'no-change', 'skipped', 'failed']),
+    notebookRevision: RetainedKnowledgeNotebookRevisionSchema,
+    candidateRevision: RetainedKnowledgeNotebookRevisionSchema.optional(),
     proposalId: z.string().min(1).optional(),
     summary: z.string().min(1),
   })

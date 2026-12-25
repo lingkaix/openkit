@@ -95,6 +95,15 @@ const boot = await runBootPhases({
   signal: stopping.signal,
   phases: [
     {
+      name: 'knowledge-git',
+      subsystem: 'storage',
+      critical: true,
+      run: () => {
+        assertSupportedNotebookGitVersion();
+        return { status: 'ok' };
+      },
+    },
+    {
       name: 'data-root-admission',
       subsystem: 'storage',
       critical: true,
@@ -133,15 +142,6 @@ const boot = await runBootPhases({
           },
         });
         for (const { message } of initialSnapshot.diagnostics) console.warn(message);
-        return { status: 'ok' };
-      },
-    },
-    {
-      name: 'knowledge-git',
-      subsystem: 'storage',
-      critical: true,
-      run: () => {
-        assertSupportedNotebookGitVersion();
         return { status: 'ok' };
       },
     },

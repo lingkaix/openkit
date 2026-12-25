@@ -1505,10 +1505,12 @@ describe('knowledge package off-Main export and import', () => {
 
     // Case 20b: a page declaring an unknown x-openkit-required-features value is refused.
     const launchPath = join(exportDir, 'pages', 'launch.md');
-    const unknownFeaturePage = readFileSync(launchPath, 'utf8').replace(
-      'openkit.knowledge-git-notebook.v1"]',
-      'openkit.knowledge-git-notebook.v1","openkit.future-unsupported.v9"]'
+    const originalLaunch = readFileSync(launchPath, 'utf8');
+    const unknownFeaturePage = originalLaunch.replace(
+      /x-openkit-required-features:[\s\S]*?(?=\n[a-zA-Z0-9_-]+:|\n---)/,
+      'x-openkit-required-features:\n  - openkit.knowledge-git-notebook.v1\n  - openkit.future-unsupported.v9'
     );
+    expect(unknownFeaturePage).not.toBe(originalLaunch);
     writeFileSync(launchPath, unknownFeaturePage);
     const manifest20b = JSON.parse(readFileSync(manifestPath, 'utf8')) as typeof exported.manifest;
     const pageEntry = manifest20b.contentInventory.find((item) => item.path === 'pages/launch.md')!;
@@ -1549,5 +1551,181 @@ describe('knowledge package off-Main export and import', () => {
       diagnostics: expect.arrayContaining(['profile.unsupported_required_feature']),
     });
     await stageD.remove();
+  });
+
+  it('refuses an Agent importing a package with a custom schema, allows an Agent with a semantically default schema, and allows a person with a custom schema (§8.19)', async () => {
+    const ownerId = allocateEntityId('usr');
+    const fixtureA = createStorageFixture([ownerId]);
+    fixtures.push(fixtureA);
+    const ownerCtx = makeContext(ownerId);
+    const opsA = createKnowledgeOperationImplementations({
+      dataRoot: fixtureA.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
+    const fileAdmissionA = new FileStorageAdmission(fixtureA.dataRoot, () => 0n);
+
+    const listedA = await opsA['knowledge.notebook.list'](
+      { workspaceId: fixtureA.workspaceId },
+      ownerCtx as never
+    );
+    await opsA['knowledge.notebook.create'](
+      {
+        workspaceId: fixtureA.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: listedA.notebookRevision,
+        path: 'guide.md',
+        summary: 'Add guide page',
+        content: knowledgePage(fixtureA.workspaceId, 'Guide', 'Checklists live here.'),
+      },
+      ownerCtx as never
+    );
+
+    const exportStage = await createKnowledgePackageStaging(fixtureA.dataRoot);
+    const exportDir = join(exportStage.root, 'package');
+    const exported = await exportKnowledgePackageOffMain({
+      dataRoot: fixtureA.dataRoot,
+      workspaceId: fixtureA.workspaceId,
+      caller: ownerCtx.caller,
+      directory: exportDir,
+      fileAdmission: fileAdmissionA,
+    });
+
+    const packWithSchema = async (nextSchema: string) => {
+      const schemaPath = join(exportDir, 'schema', 'scope-schema.yaml');
+      writeFileSync(schemaPath, nextSchema, 'utf8');
+      const manifestPath = join(exportDir, 'manifest.json');
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as typeof exported.manifest;
+      const entry = manifest.contentInventory.find(
+        (item) => item.path === 'schema/scope-schema.yaml'
+      )!;
+      entry.contentDigest = `sha256:${sha256Hex(nextSchema)}`;
+      entry.byteLength = Buffer.byteLength(nextSchema);
+      writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+      const chunks: Buffer[] = [];
+      for await (const chunk of knowledgePackageArchive(exportDir, manifest)) {
+        chunks.push(Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks);
+    };
+
+    const exportedSchema = readFileSync(join(exportDir, 'schema', 'scope-schema.yaml'), 'utf8');
+    // Semantically equivalent default schema: different created_at/updated_at and comment.
+    const defaultVariantSchema = `# Exported default schema variant\n${exportedSchema
+      .replace(/created_at: .*/, 'created_at: "2026-01-01T00:00:00.000Z"')
+      .replace(/updated_at: .*/, 'updated_at: "2026-01-01T00:00:00.000Z"')}`;
+    const defaultTar = await packWithSchema(defaultVariantSchema);
+
+    // Custom schema: adds a new allowed page type ("Runbook").
+    const customSchema = exportedSchema.replace('"Objective"]', '"Objective","Runbook"]');
+    expect(customSchema).not.toBe(exportedSchema);
+    const customTar = await packWithSchema(customSchema);
+    await exportStage.remove();
+
+    const team = await seedTeam();
+    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    try {
+      const targetForAgentRefusal = ok(
+        await core.call('workspace.create', { name: 'Agent custom refusal' }, team.owner.session)
+      ).id as string;
+      const targetForAgentDefault = ok(
+        await core.call('workspace.create', { name: 'Agent default allow' }, team.owner.session)
+      ).id as string;
+      const targetForPersonCustom = ok(
+        await core.call('workspace.create', { name: 'Person custom allow' }, team.owner.session)
+      ).id as string;
+
+      // Issue a Token representing an Agent acting with the owner's authority on both target Workspaces.
+      const issued = ok(
+        await core.call(
+          'token.create',
+          {
+            scope: 'workspace',
+            workspaceIds: [targetForAgentRefusal, targetForAgentDefault],
+            ownerUserId: team.owner.userId,
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          },
+          team.administrator.session
+        )
+      );
+      const agentHeaders = { authorization: `Bearer ${issued.token}` };
+      const routeDef = getAppApiRouteDefinition('knowledge.package.import');
+
+      // 1. Agent Token + custom schema -> HTTP 403 workspace_access_denied, notebook stays untouched.
+      const refused = await core.send(
+        `${routeDef.path}?workspaceId=${encodeURIComponent(targetForAgentRefusal)}`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+            'x-openkit-request-id': randomUUID(),
+          },
+          body: customTar,
+        },
+        agentHeaders
+      );
+      expect(refused.status).toBe(403);
+      expect(await refused.json()).toMatchObject({ code: 'workspace_access_denied' });
+      const untouched = ok(
+        await core.call(
+          'knowledge.notebook.list',
+          { workspaceId: targetForAgentRefusal },
+          team.owner.session
+        )
+      );
+      expect(untouched.pages).toEqual([]);
+
+      // 2. Same Agent Token + semantically default schema (different created_at & comment) -> succeeds.
+      const agentDefaultOk = await core.send(
+        `${routeDef.path}?workspaceId=${encodeURIComponent(targetForAgentDefault)}`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+            'x-openkit-request-id': randomUUID(),
+          },
+          body: defaultTar,
+        },
+        agentHeaders
+      );
+      expect(agentDefaultOk.status).toBe(200);
+      const listedAgentDefault = ok(
+        await core.call(
+          'knowledge.notebook.list',
+          { workspaceId: targetForAgentDefault },
+          team.owner.session
+        )
+      );
+      expect(listedAgentDefault.pages.map((p: { path: string }) => p.path)).toContain('guide.md');
+
+      // 3. Signed-in person in session + custom schema -> succeeds and adopts the custom schema.
+      const personCustomOk = await core.send(
+        `${routeDef.path}?workspaceId=${encodeURIComponent(targetForPersonCustom)}`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+            'x-openkit-request-id': randomUUID(),
+          },
+          body: customTar,
+        },
+        team.owner.session
+      );
+      expect(personCustomOk.status).toBe(200);
+      const personBody = (await personCustomOk.json()) as { notebookRevision: string };
+      const personSchema = await new KnowledgeNotebook({
+        repositoryPath: join(
+          team.dataRoot,
+          'workspaces',
+          targetForPersonCustom,
+          'knowledge',
+          'notebook.git'
+        ),
+        selectedRevision: personBody.notebookRevision,
+      }).readScopeSchemaAsync(personBody.notebookRevision);
+      expect(personSchema).toContain('"Runbook"');
+    } finally {
+      await core.stop();
+      await disposeCores();
+    }
   });
 });

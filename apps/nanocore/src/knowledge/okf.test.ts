@@ -5,11 +5,13 @@ import { stringify } from 'yaml';
 import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js';
 
 import {
+  attributedNotebookPageBytes,
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA,
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
-  evaluateOkfTrustTier,
+  extractOkfGenerated,
   extractOkfSourceReferences,
+  isDefaultScopeKnowledgeSchema,
   isOkfPageStale,
   knowledgeReferenceErrors,
   OKF_PROFILE_KEYS,
@@ -19,7 +21,6 @@ import {
   parseOkfDocument,
   parseScopeKnowledgeSchema,
   REQUIRED_SCOPED_KNOWLEDGE_FEATURES,
-  resolveOkfPathField,
   resolveRegisteredKnowledgeSourceReference,
   updateOkfFrontmatter,
   validateKnowledgePageCandidate,
@@ -102,7 +103,7 @@ future_description: {label: preserved authored annotation}
 describe('parseOkfDocument (OKF 0.3)', () => {
   it('parses an OKF 0.3 concept document using YAML 1.2 core schema (yes/no stay strings)', () => {
     const parsed = parseOkfDocument({
-      path: 'knowledge/pages/release.md',
+      path: 'release.md',
       content: [
         '---',
         'type: "KnowledgePage"',
@@ -134,7 +135,7 @@ describe('parseOkfDocument (OKF 0.3)', () => {
 
   it('rejects non-reserved concept documents without a type field', () => {
     const parsed = parseOkfDocument({
-      path: 'knowledge/pages/no-type.md',
+      path: 'no-type.md',
       content: ['---', 'title: "No type"', '---', 'Body'].join('\n'),
     });
 
@@ -175,7 +176,7 @@ describe('parseOkfDocument (OKF 0.3)', () => {
       '```',
       '',
     ].join('\n');
-    const parsed = parseOkfDocument({ path: 'knowledge/pages/computation.md', content });
+    const parsed = parseOkfDocument({ path: 'computation.md', content });
 
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
@@ -187,11 +188,11 @@ describe('parseOkfDocument (OKF 0.3)', () => {
     });
 
     const updated = updateOkfFrontmatter({
-      path: 'knowledge/pages/computation.md',
+      path: 'computation.md',
       content,
       updates: { title: 'Revenue computation' },
     });
-    const reparsed = parseOkfDocument({ path: 'knowledge/pages/computation.md', content: updated });
+    const reparsed = parseOkfDocument({ path: 'computation.md', content: updated });
     expect(reparsed.ok && reparsed.document.frontmatter).toMatchObject({
       title: 'Revenue computation',
       sources: [{ id: 'policy', resource: 'https://example.com/policy', 'x-acme-source-rank': 42 }],
@@ -214,18 +215,18 @@ describe('parseOkfDocument (OKF 0.3)', () => {
       '',
     ].join('\n');
     const parsedIndex = parseOkfDocument({
-      path: 'knowledge/pages/index.md',
+      path: 'index.md',
       content: indexContent,
     });
     expect(parsedIndex.ok).toBe(true);
     const updatedIndex = updateOkfFrontmatter({
-      path: 'knowledge/pages/index.md',
+      path: 'index.md',
       content: indexContent,
       updates: {},
       body: '# Knowledge\n\n* [Page](page.md)\n',
     });
     const reparsedIndex = parseOkfDocument({
-      path: 'knowledge/pages/index.md',
+      path: 'index.md',
       content: updatedIndex,
     });
     expect(reparsedIndex.ok && reparsedIndex.document.frontmatter).toEqual({
@@ -239,7 +240,7 @@ describe('parseOkfDocument (OKF 0.3)', () => {
 
   it('Case 20: accepts unknown newer okf_version best-effort on bundle-root index.md', () => {
     const newer = parseOkfDocument({
-      path: 'knowledge/pages/index.md',
+      path: 'index.md',
       content: [
         '---',
         'okf_version: "0.4"',
@@ -260,7 +261,7 @@ describe('parseOkfDocument (OKF 0.3)', () => {
 
   it('accepts a type-only unknown concept as base OKF-compatible input', () => {
     const parsed = parseOkfDocument({
-      path: 'knowledge/pages/external.md',
+      path: 'external.md',
       content: ['---', 'type: Vendor Extension', '---', 'External body.'].join('\n'),
     });
 
@@ -289,7 +290,7 @@ describe('parseOkfDocument (OKF 0.3)', () => {
       'okf.cyclic_frontmatter',
     ],
   ])('rejects %s', (_name, content, code) => {
-    const parsed = parseOkfDocument({ path: 'knowledge/pages/invalid.md', content });
+    const parsed = parseOkfDocument({ path: 'invalid.md', content });
 
     expect(parsed.ok).toBe(false);
     expect(parsed.errors).toContainEqual(expect.objectContaining({ code }));
@@ -297,7 +298,7 @@ describe('parseOkfDocument (OKF 0.3)', () => {
 
   it('does not echo malformed YAML source content in diagnostics', () => {
     const parsed = parseOkfDocument({
-      path: 'knowledge/pages/malformed-secret.md',
+      path: 'malformed-secret.md',
       content: ['---', 'type: [sk-FAKE_c3e7', '---', 'Body'].join('\n'),
     });
 
@@ -312,7 +313,7 @@ describe('parseOkfDocument (OKF 0.3)', () => {
   it('bounds YAML alias expansion', () => {
     const aliases = Array.from({ length: 101 }, () => '*value').join(', ');
     const parsed = parseOkfDocument({
-      path: 'knowledge/pages/aliases.md',
+      path: 'aliases.md',
       content: [
         '---',
         'type: KnowledgePage',
@@ -327,10 +328,10 @@ describe('parseOkfDocument (OKF 0.3)', () => {
     expect(parsed.errors).toContainEqual(expect.objectContaining({ code: 'okf.alias_limit' }));
   });
 
-  it('validates index and log reserved-file structures at any depth', () => {
+  it('validates index and log reserved-file structures at any depth, including a folder named pages', () => {
     expect(
       parseOkfDocument({
-        path: 'knowledge/pages/index.md',
+        path: 'index.md',
         content: ['---', 'okf_version: "0.3"', '---', '# Knowledge', '', '* [Area](area/)'].join(
           '\n'
         ),
@@ -338,13 +339,13 @@ describe('parseOkfDocument (OKF 0.3)', () => {
     ).toBe(true);
     expect(
       parseOkfDocument({
-        path: 'knowledge/pages/area/index.md',
+        path: 'area/index.md',
         content: ['# Area', '', '* [Concept](concept.md)'].join('\n'),
       }).ok
     ).toBe(true);
     expect(
       parseOkfDocument({
-        path: 'knowledge/pages/area/log.md',
+        path: 'area/log.md',
         content: [
           '# Directory Update Log',
           '',
@@ -354,12 +355,25 @@ describe('parseOkfDocument (OKF 0.3)', () => {
       }).ok
     ).toBe(true);
 
+    // A folder named `pages` stays part of the notebook path and never counts as bundle root.
+    const nestedPagesDir = parseOkfDocument({
+      path: 'guide/pages/index.md',
+      content: ['# Guide pages', '', '* [Note](note.md)'].join('\n'),
+    });
+    expect(nestedPagesDir.ok).toBe(true);
+    if (nestedPagesDir.ok) expect(nestedPagesDir.document.conceptId).toBe('guide/pages/index');
     expect(
       parseOkfDocument({
-        path: 'knowledge/pages/area/index.md',
-        content: ['---', 'okf_version: "0.3"', '---', '# Area'].join('\n'),
+        path: 'guide/pages/index.md',
+        content: ['---', 'okf_version: "0.3"', '---', '# Guide pages'].join('\n'),
       }).errors
     ).toContainEqual(expect.objectContaining({ code: 'okf.reserved_frontmatter' }));
+    const nestedPagesConcept = parseOkfDocument({
+      path: 'guide/pages/note.md',
+      content: '---\ntype: "KnowledgePage"\ntitle: "Note"\n---\nBody.\n',
+    });
+    expect(nestedPagesConcept.ok && nestedPagesConcept.document.conceptId).toBe('guide/pages/note');
+
     expect(
       parseOkfDocument({
         path: 'area/index.md',
@@ -374,13 +388,13 @@ describe('parseOkfDocument (OKF 0.3)', () => {
     ).toContainEqual(expect.objectContaining({ code: 'okf.reserved_frontmatter' }));
     expect(
       parseOkfDocument({
-        path: 'knowledge/pages/log.md',
+        path: 'log.md',
         content: ['# Directory Update Log', '', '## September 6', '* Updated.'].join('\n'),
       }).errors
     ).toContainEqual(expect.objectContaining({ code: 'okf.invalid_log_structure' }));
     expect(
       parseOkfDocument({
-        path: 'knowledge/pages/log.md',
+        path: 'log.md',
         content: [
           '# Directory Update Log',
           '',
@@ -390,22 +404,19 @@ describe('parseOkfDocument (OKF 0.3)', () => {
         ].join('\n'),
       }).errors
     ).toContainEqual(expect.objectContaining({ code: 'okf.invalid_log_structure' }));
+    expect(parseOkfDocument({ path: 'empty/index.md', content: '# Empty section' }).ok).toBe(true);
     expect(
-      parseOkfDocument({ path: 'knowledge/pages/empty/index.md', content: '# Empty section' }).ok
-    ).toBe(true);
-    expect(
-      parseOkfDocument({ path: 'knowledge/pages/broken/index.md', content: 'No section heading' })
-        .errors
+      parseOkfDocument({ path: 'broken/index.md', content: 'No section heading' }).errors
     ).toContainEqual(expect.objectContaining({ code: 'okf.invalid_index_structure' }));
     expect(
       parseOkfDocument({
-        path: 'knowledge/pages/index.md',
+        path: 'index.md',
         content: ['---', 'okf_version: "not-a-version"', '---', '# Knowledge'].join('\n'),
       }).errors
     ).toContainEqual(expect.objectContaining({ code: 'okf.invalid_index_frontmatter' }));
     expect(
       parseOkfDocument({
-        path: 'knowledge/pages/index.md',
+        path: 'index.md',
         content: ['---', 'okf_version: "0.3"', 'title: 42', '---', '# Knowledge'].join('\n'),
       }).errors
     ).toContainEqual(
@@ -414,40 +425,7 @@ describe('parseOkfDocument (OKF 0.3)', () => {
   });
 });
 
-describe('OKF 0.3 trust tiers, staleness, path resolution, and timestamps', () => {
-  it('computes trust tiers strictly from verified[].at >= generated.at and never projects x-openkit-review-state', () => {
-    const acceptedOnly = governedPage({});
-    expect(acceptedOnly.ok).toBe(true);
-    if (!acceptedOnly.ok) return;
-    // x-openkit-review-state: "accepted" does NOT confer OKF human-reviewed trust tier.
-    expect(evaluateOkfTrustTier(acceptedOnly.document)).toBe('unverified');
-
-    const staleVerified = governedPage({
-      extra: ['verified: { by: "human:alice", at: "2026-07-06" }'],
-    });
-    expect(staleVerified.ok && evaluateOkfTrustTier(staleVerified.document)).toBe('unverified');
-
-    const machineCurrent = governedPage({
-      extra: [
-        'verified:',
-        '  - { by: "human:alice", at: "2026-07-06T23:59:59Z" }',
-        '  - { by: "process:nightly", at: "2026-07-07T00:00:00Z" }',
-      ],
-    });
-    expect(machineCurrent.ok && evaluateOkfTrustTier(machineCurrent.document)).toBe(
-      'machine-confirmed'
-    );
-
-    const humanCurrent = governedPage({
-      extra: [
-        'verified:',
-        '  - { by: "team:finance", at: "2026-07-08" }',
-        '  - { by: "human:alice", at: "2026-07-08" }',
-      ],
-    });
-    expect(humanCurrent.ok && evaluateOkfTrustTier(humanCurrent.document)).toBe('human-reviewed');
-  });
-
+describe('OKF 0.3 staleness, timestamps, Core attribution, and agent verified guard', () => {
   it('treats x-openkit-freshness: stale, past stale_after, and unparsable stale_after as stale', () => {
     const now = Date.parse('2026-07-10T00:00:00Z');
     const fresh = governedPage({ extra: ['stale_after: "2026-07-11"'] });
@@ -461,50 +439,6 @@ describe('OKF 0.3 trust tiers, staleness, path resolution, and timestamps', () =
     expect(markedStale.ok && isOkfPageStale(markedStale.document, now)).toBe(true);
   });
 
-  it('resolves path fields relative to file, from leading /, rejects root escapes, and supports 0.2 root fallback only for 0.2/unversioned bundles', () => {
-    const bundlePaths = new Set(['metrics/revenue.md', 'tables/orders.md']);
-    expect(
-      resolveOkfPathField({
-        documentPath: 'metrics/margin.md',
-        value: './revenue.md',
-        bundleOkfVersion: '0.3',
-        bundlePaths,
-      })
-    ).toEqual({ kind: 'local', path: 'metrics/revenue.md', fallbackFromV02: false });
-    expect(
-      resolveOkfPathField({
-        documentPath: 'metrics/margin.md',
-        value: '/tables/orders.md',
-        bundleOkfVersion: '0.3',
-        bundlePaths,
-      })
-    ).toEqual({ kind: 'local', path: 'tables/orders.md', fallbackFromV02: false });
-    expect(
-      resolveOkfPathField({
-        documentPath: 'metrics/margin.md',
-        value: '../../raw/secret.txt',
-        bundleOkfVersion: '0.3',
-        bundlePaths,
-      })
-    ).toEqual({ kind: 'external', escapesRoot: true });
-    expect(
-      resolveOkfPathField({
-        documentPath: 'metrics/margin.md',
-        value: 'tables/orders.md',
-        bundleOkfVersion: '0.2',
-        bundlePaths,
-      })
-    ).toEqual({ kind: 'local', path: 'tables/orders.md', fallbackFromV02: true });
-    expect(
-      resolveOkfPathField({
-        documentPath: 'metrics/margin.md',
-        value: 'tables/orders.md',
-        bundleOkfVersion: '0.3',
-        bundlePaths,
-      })
-    ).toEqual({ kind: 'local', path: 'metrics/tables/orders.md', fallbackFromV02: false });
-  });
-
   it('accepts RFC 3339 date-only timestamps and bare single-item sources mapping per OKF 0.3', () => {
     const parsed = governedPage({
       generatedYaml: '{ by: "human:alice", at: "2026-07-07" }',
@@ -515,6 +449,198 @@ describe('OKF 0.3 trust tiers, staleness, path resolution, and timestamps', () =
     if (!parsed.ok) return;
     expect(validateOpenKitKnowledgeProfile(parsed.document).errors).toEqual([]);
     expect(extractOkfSourceReferences(parsed.document)).toEqual(['https://example.com/spec']);
+  });
+
+  it('stamps generated.by and generated.at from the edit actor even when omitted, preserves other generated keys, and leaves unchanged or restored pages untouched', () => {
+    const userId = allocateEntityId('usr');
+    const userActor = { kind: 'user' as const, id: userId };
+    const kmActor = {
+      kind: 'agent' as const,
+      id: 'knowledge-manager',
+      responsibleUserId: userId,
+    };
+    const withoutGenerated = [
+      '---',
+      'type: "KnowledgePage"',
+      'title: "Web draft"',
+      'status: "stable"',
+      'sources: []',
+      `${OKF_PROFILE_KEYS.schemaVersion}: ${JSON.stringify(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION)}`,
+      `${OKF_PROFILE_KEYS.scope}: ${JSON.stringify(workspace)}`,
+      `${OKF_PROFILE_KEYS.requiredFeatures}: ${JSON.stringify(REQUIRED_SCOPED_KNOWLEDGE_FEATURES)}`,
+      `${OKF_PROFILE_KEYS.reviewState}: "user-authored"`,
+      `${OKF_PROFILE_KEYS.sensitivity}: "normal"`,
+      `${OKF_PROFILE_KEYS.freshness}: "unknown"`,
+      '---',
+      'Draft body.',
+      '',
+    ].join('\n');
+
+    const stampedHuman = attributedNotebookPageBytes(
+      'web-draft.md',
+      withoutGenerated,
+      workspace,
+      'user-authored',
+      { actor: userActor, at: '2026-12-25T06:00:00.000Z', previousContent: null }
+    );
+    const parsedHuman = parseOkfDocument({ path: 'web-draft.md', content: stampedHuman });
+    expect(parsedHuman.ok && extractOkfGenerated(parsedHuman.document)).toEqual({
+      by: `human:${userId}`,
+      at: '2026-12-25T06:00:00.000Z',
+    });
+
+    // Unchanged page stays bit-for-bit untouched (both exact bytes and when only Core-owned fields differ).
+    const unchanged = attributedNotebookPageBytes(
+      'web-draft.md',
+      stampedHuman,
+      workspace,
+      'delegated',
+      { actor: kmActor, at: '2026-12-26T00:00:00.000Z', previousContent: stampedHuman }
+    );
+    expect(unchanged).toBe(stampedHuman);
+    const unchangedWithoutGenerated = attributedNotebookPageBytes(
+      'web-draft.md',
+      withoutGenerated,
+      workspace,
+      'user-authored',
+      { actor: userActor, at: '2026-12-26T00:00:00.000Z', previousContent: stampedHuman }
+    );
+    expect(unchangedWithoutGenerated).toBe(stampedHuman);
+
+    // Non-edit restore/reversal (no `edit` arg) keeps original generated untouched.
+    const restored = attributedNotebookPageBytes(
+      'web-draft.md',
+      stampedHuman,
+      workspace,
+      'user-authored'
+    );
+    expect(restored).toBe(stampedHuman);
+
+    // Agent edit overrides spoofed `generated.by`/`at` and preserves extra keys inside `generated`.
+    const spoofed = stampedHuman
+      .replace('Draft body.', 'Agent body.')
+      .replace(`by: human:${userId}`, 'by: human:spoofed\n  x-acme-gen: kept');
+    const stampedAgent = attributedNotebookPageBytes(
+      'web-draft.md',
+      spoofed,
+      workspace,
+      'delegated',
+      { actor: kmActor, at: '2026-12-25T07:00:00.000Z', previousContent: stampedHuman }
+    );
+    const parsedAgent = parseOkfDocument({ path: 'web-draft.md', content: stampedAgent });
+    expect(parsedAgent.ok && parsedAgent.document.frontmatter.generated).toEqual({
+      by: 'agent:knowledge-manager',
+      at: '2026-12-25T07:00:00.000Z',
+      'x-acme-gen': 'kept',
+    });
+  });
+
+  it('refuses an agent adding or changing a human: verified entry while allowing keeping, removing, agent entries, and human edits (A-KNW-6)', () => {
+    const userId = allocateEntityId('usr');
+    const userActor = { kind: 'user' as const, id: userId };
+    const kmActor = {
+      kind: 'agent' as const,
+      id: 'knowledge-manager',
+      responsibleUserId: userId,
+    };
+    const basePage = [
+      '---',
+      'type: "KnowledgePage"',
+      'title: "Verified page"',
+      'status: "stable"',
+      'sources: []',
+      `generated: { by: "human:${userId}", at: "2026-12-01T00:00:00.000Z" }`,
+      `verified: [{ by: "human:${userId}", at: "2026-12-02T00:00:00.000Z" }]`,
+      `${OKF_PROFILE_KEYS.schemaVersion}: ${JSON.stringify(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION)}`,
+      `${OKF_PROFILE_KEYS.scope}: ${JSON.stringify(workspace)}`,
+      `${OKF_PROFILE_KEYS.requiredFeatures}: ${JSON.stringify(REQUIRED_SCOPED_KNOWLEDGE_FEATURES)}`,
+      `${OKF_PROFILE_KEYS.reviewState}: "user-authored"`,
+      `${OKF_PROFILE_KEYS.sensitivity}: "normal"`,
+      `${OKF_PROFILE_KEYS.freshness}: "unknown"`,
+      '---',
+      'Original body.',
+      '',
+    ].join('\n');
+
+    // Agent adding a new human: verified entry on a new page -> refused with verified diagnostic.
+    expect(() =>
+      attributedNotebookPageBytes('v.md', basePage, workspace, 'delegated', {
+        actor: kmActor,
+        previousContent: null,
+      })
+    ).toThrow(
+      expect.objectContaining({
+        code: 'invalid_request',
+        diagnostics: ['verified.human_actor_forbidden'],
+      })
+    );
+
+    // Agent changing timestamp on an existing human: verified entry -> refused.
+    const altered = basePage
+      .replace('2026-12-02T00:00:00.000Z', '2026-12-25T00:00:00.000Z')
+      .replace('Original body.', 'Updated body.');
+    expect(() =>
+      attributedNotebookPageBytes('v.md', altered, workspace, 'delegated', {
+        actor: kmActor,
+        previousContent: basePage,
+      })
+    ).toThrow(
+      expect.objectContaining({
+        code: 'invalid_request',
+        diagnostics: ['verified.human_actor_forbidden'],
+      })
+    );
+
+    // Agent keeping the existing human: verified entry unchanged -> allowed.
+    const kept = basePage.replace('Original body.', 'Updated body.');
+    expect(() =>
+      attributedNotebookPageBytes('v.md', kept, workspace, 'delegated', {
+        actor: kmActor,
+        previousContent: basePage,
+      })
+    ).not.toThrow();
+
+    // Agent removing the existing human: verified entry -> allowed.
+    const removed = basePage
+      .replace(/^verified:.*\n/m, '')
+      .replace('Original body.', 'Updated body.');
+    expect(() =>
+      attributedNotebookPageBytes('v.md', removed, workspace, 'delegated', {
+        actor: kmActor,
+        previousContent: basePage,
+      })
+    ).not.toThrow();
+
+    // Agent adding a machine/agent verified entry -> allowed.
+    const machineVerified = basePage
+      .replace(
+        `verified: [{ by: "human:${userId}", at: "2026-12-02T00:00:00.000Z" }]`,
+        'verified: [{ by: "agent:knowledge-manager", at: "2026-12-25T00:00:00.000Z" }]'
+      )
+      .replace('Original body.', 'Updated body.');
+    expect(() =>
+      attributedNotebookPageBytes('v.md', machineVerified, workspace, 'delegated', {
+        actor: kmActor,
+        previousContent: null,
+      })
+    ).not.toThrow();
+
+    // A signed-in human adding a human: verified entry -> allowed.
+    expect(() =>
+      attributedNotebookPageBytes('v.md', basePage, workspace, 'user-authored', {
+        actor: userActor,
+        previousContent: null,
+      })
+    ).not.toThrow();
+  });
+
+  it('compares default scope schemas semantically regardless of timestamps or comments', () => {
+    const parsedDefault = parseScopeKnowledgeSchema(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT);
+    expect(parsedDefault.ok && isDefaultScopeKnowledgeSchema(parsedDefault.schema)).toBe(true);
+    const custom = parseScopeKnowledgeSchema(
+      DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT.replace('"Objective"]', '"Objective","Runbook"]')
+    );
+    expect(custom.ok && isDefaultScopeKnowledgeSchema(custom.schema)).toBe(false);
   });
 });
 
@@ -613,19 +739,24 @@ describe('knowledgeReferenceErrors', () => {
     ).toContainEqual(expect.objectContaining({ code: 'reference.unresolved_knowledge' }));
   });
 
-  it('requires exact page pin proof and rejects legacy or malformed page strings', () => {
+  it('requires exact page pin proof and rejects legacy, local-path, or malformed page strings', () => {
     const pinned = formatReferenceUri({ scopeId: pageScopeId, objectId }, pin);
     expect(errors(pinned)).not.toEqual([]);
     expect(errors(pinned, true)).toEqual([]);
     for (const reference of [`knowledge:${objectId}`, `${local}@sha256:bad`]) {
       expect(errors(reference, true)).not.toEqual([]);
     }
+    for (const reference of ['./other.md', '/other.md']) {
+      expect(errors(reference)).toContainEqual(
+        expect.objectContaining({ code: 'reference.invalid_external' })
+      );
+    }
   });
 
   it('checks registered-source pins against the registry even when a closed proof is supplied', () => {
     const reference = `source:ks_00000000-0000-7e28-9211-1f67fd14ca84@sha256:${'0'.repeat(64)}`;
     const parsed = parseOkfDocument({
-      path: 'knowledge/pages/digest-reference.md',
+      path: 'digest-reference.md',
       content: [
         '---',
         'type: "KnowledgePage"',
@@ -685,13 +816,13 @@ describe('validateOpenKitKnowledgeProfile (v2)', () => {
       errors: [],
     });
     const edited = updateOkfFrontmatter({
-      path: 'knowledge/pages/status.md',
+      path: 'status.md',
       content: withFutureOpenKitKey.document
         ? `---\n${stringify(withFutureOpenKitKey.document.frontmatter)}---\n${withFutureOpenKitKey.document.body}`
         : '',
       updates: { title: 'Updated title' },
     });
-    const reparsed = parseOkfDocument({ path: 'knowledge/pages/status.md', content: edited });
+    const reparsed = parseOkfDocument({ path: 'status.md', content: edited });
     expect(reparsed.ok && reparsed.document.frontmatter['x-openkit-omni-tag']).toBe(
       'kept-across-edit'
     );
@@ -699,7 +830,7 @@ describe('validateOpenKitKnowledgeProfile (v2)', () => {
 
   it('rejects missing required profile fields and secret-like fields', () => {
     const parsed = parseOkfDocument({
-      path: 'knowledge/pages/unsafe.md',
+      path: 'unsafe.md',
       content: [
         '---',
         'type: "KnowledgePage"',
@@ -747,32 +878,13 @@ describe('validateOpenKitKnowledgeProfile (v2)', () => {
     }
   );
 
-  it('refuses superseded_by on non-deprecated pages and local path escapes on superseded_by and sources', () => {
+  it('refuses superseded_by on non-deprecated pages', () => {
     const onStable = governedPage({
       status: 'stable',
       extra: ['superseded_by: /replacement.md'],
     });
     expect(onStable.ok && validateOpenKitKnowledgeProfile(onStable.document).errors).toContainEqual(
       expect.objectContaining({ code: 'profile.invalid_superseded_by', field: 'superseded_by' })
-    );
-
-    const escapeSuperseded = governedPage({
-      status: 'deprecated',
-      extra: ['superseded_by: ../../outside.md'],
-    });
-    expect(
-      escapeSuperseded.ok && validateOpenKitKnowledgeProfile(escapeSuperseded.document).errors
-    ).toContainEqual(
-      expect.objectContaining({ code: 'okf.path_escapes_bundle_root', field: 'superseded_by' })
-    );
-
-    const escapeSource = governedPage({
-      sourcesYaml: '[{ resource: "../../raw/secret.txt" }]',
-    });
-    expect(
-      escapeSource.ok && validateOpenKitKnowledgeProfile(escapeSource.document).errors
-    ).toContainEqual(
-      expect.objectContaining({ code: 'okf.path_escapes_bundle_root', field: 'sources' })
     );
   });
 
@@ -862,6 +974,16 @@ describe('validateOpenKitKnowledgeProfile (v2)', () => {
     expect(JSON.stringify(errors)).not.toContain(secretValuePathCanary);
   });
 
+  it('rejects unknown types when the scope schema does not allow them', () => {
+    const parsed = governedPage({ type: 'project-context' });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(validateScopeKnowledgeSchema(parsed.document)).toMatchObject({
+      conformance: 'OpenKit-profile-valid',
+      errors: [expect.objectContaining({ code: 'scope_schema.type_not_allowed', field: 'type' })],
+    });
+  });
+
   it('allows extension types declared by the v2 scope schema', () => {
     const schema = parseScopeKnowledgeSchema(
       [
@@ -896,7 +1018,7 @@ function governedPage(input: {
   extra?: readonly string[];
 }) {
   return parseOkfDocument({
-    path: 'knowledge/pages/status.md',
+    path: 'status.md',
     content: [
       '---',
       `type: ${JSON.stringify(input.type ?? 'KnowledgePage')}`,
@@ -1167,6 +1289,15 @@ describe('governed Claim and reusable Observation fields', () => {
     expect(parsed.document.frontmatter).not.toHaveProperty(OKF_PROFILE_KEYS.conflictStatus);
   });
 
+  it('does not assign core assessment meaning to an Observation confidence annotation', () => {
+    expect(
+      validateFact(factPage('Observation', { [OKF_PROFILE_KEYS.confidence]: 'author annotation' }))
+    ).toMatchObject({
+      conformance: 'scope-schema-valid',
+      errors: [],
+    });
+  });
+
   it.each([undefined, [], [{}]].map((value) => [value]))(
     'requires structured conflict subjects %j',
     (subjectRefs) => {
@@ -1245,7 +1376,7 @@ function registerOkfScopedProfileTests() {
   }
 
   function parsedPage(fields: Record<string, unknown> = {}) {
-    const parsed = parseOkfDocument({ path: 'pages/scoped.md', content: page(fields) });
+    const parsed = parseOkfDocument({ path: 'scoped.md', content: page(fields) });
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) throw new Error('Fixture must be valid generic OKF.');
     return parsed.document;
@@ -1326,18 +1457,18 @@ function registerOkfScopedProfileTests() {
       });
     });
 
-    it.each([
-      { openkit_status: 'active' },
-      { source_refs: [] },
-      { schema_version: 'openkit-scope-knowledge-schema-v1' },
-      { requiredFeatures: ['openkit.future.v1'] },
-      { owner_scope: ws },
-      { openkit_revision: 1 },
-      { 'x-openkit-created-at': '2026-10-16T00:00:00Z' },
-    ])('refuses obsolete v1 authority/profile keys (case %#)', (fields) => {
-      expect(validateOpenKitKnowledgeProfile(parsedPage(fields)).errors).toContainEqual(
-        expect.objectContaining({ code: 'profile.obsolete_authority_field' })
-      );
+    it('keeps ordinary unknown keys (including words like scope, freshness, created_at) without rejecting them', () => {
+      const document = parsedPage({
+        scope: 'regional-ops',
+        sensitivity: 'custom-label',
+        freshness: 'quarterly',
+        created_at: '2026-01-01',
+        'x-openkit-future-note': 'preserved',
+      });
+      expect(validateOpenKitKnowledgeProfile(document)).toMatchObject({
+        conformance: 'OpenKit-profile-valid',
+        errors: [],
+      });
     });
 
     it('validates delegated pages under the default v2 scope schema', () => {
@@ -1375,7 +1506,7 @@ function registerOkfScopedProfileTests() {
     it('compares normalized owner values independent of YAML key order', () => {
       expect(
         validateKnowledgePageCandidate({
-          path: 'pages/scoped.md',
+          path: 'scoped.md',
           content: page({
             [OKF_PROFILE_KEYS.scope]: { workspaceId: ws.workspaceId, kind: 'workspace' },
           }),
@@ -1421,6 +1552,40 @@ function registerOkfScopedProfileTests() {
       expect(validateOpenKitKnowledgeProfile(parsedPage({ sources })).errors).toContainEqual(
         expect.objectContaining({ code: 'profile.invalid_sources' })
       );
+    });
+
+    it('retains permissive external import for a minimal unknown type', () => {
+      const parsed = parseOkfDocument({
+        path: 'external.md',
+        content: '---\ntype: External Concept\nannotation: {nested: [1, true]}\n---\nBody',
+      });
+      expect(parsed.ok).toBe(true);
+      expect(parsed.document?.frontmatter.annotation).toEqual({ nested: [1, true] });
+      if (!parsed.ok) return;
+      expect(validateOpenKitKnowledgeProfile(parsed.document).conformance).toBe('OKF-compatible');
+    });
+
+    it('accepts known schema features and rejects an explicitly empty schema', () => {
+      expect(
+        parseScopeKnowledgeSchema(
+          `${DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT}requiredFeatures: ${JSON.stringify(features)}\n`
+        ).ok
+      ).toBe(true);
+      expect(
+        validateKnowledgePageCandidate({
+          path: 'scoped.md',
+          content: page(),
+          scopeSchemaText: '',
+          expectedOwnerScope: ws,
+          registeredSources: new Map(),
+          knowledgeIds: new Set(),
+        })
+      ).toMatchObject({
+        conformance: 'OpenKit-profile-valid',
+        errors: expect.arrayContaining([
+          expect.objectContaining({ code: 'scope_schema.missing_schema_version' }),
+        ]),
+      });
     });
   });
 }

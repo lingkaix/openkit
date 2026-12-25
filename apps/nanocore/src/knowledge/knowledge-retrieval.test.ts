@@ -71,7 +71,7 @@ function notebookOf(
       kind: 'workspace',
       workspaceId,
     });
-    const document = parseOkfDocument({ path: `knowledge/pages/${id}.md`, content }).document;
+    const document = parseOkfDocument({ path: `${id}.md`, content }).document;
     pages.set(id, {
       id,
       content,
@@ -91,7 +91,7 @@ function notebookOf(
   const notebook = {
     ownerRoot: workspaceRoot(),
     ownerScope: { kind: 'workspace', workspaceId },
-    revision: identity?.revision ?? 'a'.repeat(40),
+    revision: identity?.revision ?? 'a'.repeat(64),
     knowledgeBaseId,
     pageScopeId: `page/workspace/${workspaceId}/${knowledgeBaseId}`,
     metadata: { externallyInfluenced: false },
@@ -280,7 +280,7 @@ it('publishes the current pages when a failed publication left an earlier index'
       { query: 'ferry' },
       notebookOf(2, 'The ferry leaves at nine.', {
         knowledgeBaseId: first.knowledgeBaseId,
-        revision: 'b'.repeat(40),
+        revision: 'b'.repeat(64),
       })
     );
     expect(found.selected).toHaveLength(2);
@@ -305,7 +305,7 @@ it('publishes the edited page when a failed publication left an earlier index', 
   try {
     const edited = notebookOf(1, 'The ferry leaves at ten.', {
       knowledgeBaseId: first.knowledgeBaseId,
-      revision: 'b'.repeat(40),
+      revision: 'b'.repeat(64),
     });
     const found = await retrieveKnowledge(await asker(), { query: 'ferry' }, edited);
     expect(found.selected).toHaveLength(1);

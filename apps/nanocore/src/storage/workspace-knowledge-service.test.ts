@@ -315,12 +315,17 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       },
       ownerCtx
     );
+    const afterLaunch = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ownerCtx
+    );
+    const launchPage = afterLaunch.pages.find((p) => p.id === 'launch')!;
     const sourceUri = formatReferenceUri(
       {
         scopeId: `page/workspace/${fixture.workspaceId}/${nb0.knowledgeBaseId}`,
         objectId: 'launch',
       },
-      digestOf(launchText)
+      launchPage.contentDigest
     );
     const proposalText = makePage(
       'Proposal',
@@ -410,7 +415,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         baseRevision: accepted.application!.notebookRevision,
         reviewId: accepted.review.reviewId,
         knowledgePageId: 'proposal',
-        expectedContentDigest: digestOf(proposalText),
+        expectedContentDigest: draft.proposal.contentDigest,
         confirmRemoval: true,
       },
       ownerCtx
@@ -446,12 +451,17 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       },
       ctx
     );
+    const afterLaunch = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ctx
+    );
+    const launchPage = afterLaunch.pages.find((p) => p.id === 'launch')!;
     const launchUri = formatReferenceUri(
       {
         scopeId: `page/workspace/${fixture.workspaceId}/${nb0.knowledgeBaseId}`,
         objectId: 'launch',
       },
-      digestOf(launchText)
+      launchPage.contentDigest
     );
 
     // Draft and accept a Proposal creating guided.md.
@@ -597,7 +607,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         baseRevision: unrelated.notebookRevision,
         reviewId: accepted2.review.reviewId,
         knowledgePageId: 'second-prop',
-        expectedContentDigest: digestOf(secondPropText),
+        expectedContentDigest: draft2.proposal.contentDigest,
         confirmRemoval: true,
       },
       ctx
@@ -612,7 +622,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         baseRevision: unrelated.notebookRevision,
         reviewId: accepted2.review.reviewId,
         knowledgePageId: 'second-prop',
-        expectedContentDigest: digestOf(secondPropText),
+        expectedContentDigest: draft2.proposal.contentDigest,
         confirmRemoval: true,
       },
       ctx
@@ -774,12 +784,17 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       },
       ctx
     );
+    const afterLaunch = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ctx
+    );
+    const launchPage = afterLaunch.pages.find((p) => p.id === 'launch')!;
     const launchUri = formatReferenceUri(
       {
         scopeId: `page/workspace/${fixture.workspaceId}/${nb0.knowledgeBaseId}`,
         objectId: 'launch',
       },
-      digestOf(launchText)
+      launchPage.contentDigest
     );
     const draftReqId = randomUUID();
     const proposalId = knowledgeProposalId(
@@ -878,9 +893,11 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         },
         ctx
       );
+      const afterSource = await ops['knowledge.notebook.list']({ workspaceId }, ctx);
+      const sourcePage = afterSource.pages.find((p) => p.id === 'source')!;
       const sourceUri = formatReferenceUri(
         { scopeId: `page/workspace/${workspaceId}/${empty.knowledgeBaseId}`, objectId: 'source' },
-        digestOf(source)
+        sourcePage.contentDigest
       );
       // A freeze closes the database clean, which an open handle of the fixture prevents.
       fixture.workspace.close();
@@ -983,12 +1000,17 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       },
       ctx
     );
+    const afterLaunch = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ctx
+    );
+    const launchPage = afterLaunch.pages.find((p) => p.id === 'launch')!;
     const launchUri = formatReferenceUri(
       {
         scopeId: `page/workspace/${fixture.workspaceId}/${nb0.knowledgeBaseId}`,
         objectId: 'launch',
       },
-      digestOf(launchText)
+      launchPage.contentDigest
     );
     const propBytes = makePage('CorruptTarget', 'Body', fixture.workspaceId, 'accepted').replace(
       'sources: []',
@@ -1751,9 +1773,11 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         path: 'guides/nested.md',
         content: expect.stringContaining('Body nested'),
         contentDigest: digestOf(listed.pages[0]!.content),
-        updatedAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
       }),
     ]);
+    expect(listed.pages[0]!.updatedAt).not.toBe('2026-12-01T00:00:00.000Z');
+    expect(listed.pages[0]!.content).toContain(`by: human:${ownerId}`);
   });
 
   it('refuses a notebook page that cannot be read, and stores nothing', async () => {

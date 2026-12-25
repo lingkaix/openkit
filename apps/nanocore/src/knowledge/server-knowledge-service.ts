@@ -393,9 +393,10 @@ async function prepareEdit(
     changes: edit.changes,
     sources: decodeSources(loaded, await notebook.readSourcePointersAsync(baseRevision)),
     reviewState: 'delegated',
+    editActor: producer,
     readableWork: null,
   });
-  const inputDigest = `sha256:${sha256CanonicalJson({ baseRevision, summary, changes, authority })}`;
+  const inputDigest = `sha256:${sha256CanonicalJson({ baseRevision, summary, changes: edit.changes, authority })}`;
   const candidateRevision = await notebook.prepareAsync({
     baseRevision,
     changes,

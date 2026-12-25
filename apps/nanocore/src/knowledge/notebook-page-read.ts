@@ -54,7 +54,7 @@ export function readNotebookPage(
   readonly conformance: KnowledgeConformance;
   readonly validationErrors: readonly KnowledgeValidationError[];
 } {
-  const path = `knowledge/pages/${id}.md`;
+  const path = `${id}.md`;
   const { document, ok } = parseOkfDocument({ path, content });
   const references = document && extractOkfSourceReferences(document);
   const sensitivity = document && stringFrontmatterField(document, OKF_PROFILE_KEYS.sensitivity);

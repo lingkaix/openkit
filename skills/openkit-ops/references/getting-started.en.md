@@ -11,7 +11,7 @@ This procedure requires an authorized, [supported host](#supported-hosts), persi
 | --- | --- |
 | The published App image | Linux on `amd64` or `arm64` with Docker Engine. Podman, Docker Desktop on macOS and other engines are not qualified. |
 | The packaged NanoHost | Linux on `amd64` or `arm64` with systemd and Docker. `./install.sh --check-host` of the archive checks the exact requirements. There is no Podman support and no native macOS NanoHost. |
-| NanoCore from a source checkout | Linux or macOS on x86_64 or arm64. On macOS, Workers need a separate Linux host with a NanoHost. |
+| NanoCore from a source checkout | Linux or macOS on x86_64 or arm64, with Git 2.45 or newer on `PATH`. On macOS, Workers need a separate Linux host with a NanoHost. |
 
 A host outside this table has no fallback: an engine or an architecture is supported only after the project has qualified it.
 
@@ -156,7 +156,7 @@ Retain the installation and deciding non-secret evidence. A failed stage stops i
 
 ## Install From Source
 
-For a source installation, explicitly acquire the source checkout and pinned toolchain before using repository commands:
+For a source installation, provide Git 2.45 or newer on `PATH` and explicitly acquire the source checkout and pinned toolchain before using repository commands:
 
 ```bash
 git clone --filter=blob:none https://github.com/lingkaix/openkit.git openkit-source

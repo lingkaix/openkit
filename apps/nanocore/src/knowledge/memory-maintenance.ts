@@ -35,12 +35,11 @@ import {
  */
 
 /**
- * Completes the pages that were made from something that the person told. A new page is ready for use,
- * and Core sets the times. An existing page keeps its state and the time of its creation, and an edit
- * that changes nothing else than times is no change.
+ * Completes the pages that were made from something that the person told. A new page is ready for
+ * use; an existing page keeps its state, and an edit that changes nothing else is no change.
+ * Core stamps `generated` when publishing or proposing.
  */
 function completeTold(copy: Copy, { pages }: NotebookPages): Copy {
-  const now = new Date().toISOString();
   const complete: Copy = new Map();
   for (const [path, content] of copy) {
     const page = content === null ? null : parseOkfDocument({ path, content });
@@ -56,41 +55,15 @@ function completeTold(copy: Copy, { pages }: NotebookPages): Copy {
       );
     const before = pages.get(path.slice(0, -'.md'.length));
     const kept = before?.document?.frontmatter;
-    const keptGenerated =
-      kept?.generated && typeof kept.generated === 'object' && !Array.isArray(kept.generated)
-        ? (kept.generated as Record<string, unknown>)
-        : null;
-    const currentGenerated =
-      page.document.frontmatter.generated &&
-      typeof page.document.frontmatter.generated === 'object' &&
-      !Array.isArray(page.document.frontmatter.generated)
-        ? (page.document.frontmatter.generated as Record<string, unknown>)
-        : null;
     const updates = kept
       ? Object.fromEntries(
           ['status', 'superseded_by', 'generated', OKF_PROFILE_KEYS.reviewState].flatMap((name) =>
             kept[name] === undefined ? [] : [[name, kept[name]]]
           )
         )
-      : {
-          status: 'stable',
-          generated: { ...(currentGenerated ?? { by: 'agent:knowledge-manager' }), at: now },
-        };
+      : { status: 'stable' };
     const told = updateOkfFrontmatter({ path, content, updates });
-    if (told !== before?.content)
-      complete.set(
-        path,
-        updateOkfFrontmatter({
-          path,
-          content: told,
-          updates: {
-            generated: {
-              ...(keptGenerated ?? currentGenerated ?? { by: 'agent:knowledge-manager' }),
-              at: now,
-            },
-          },
-        })
-      );
+    if (told !== before?.content) complete.set(path, told);
   }
   return complete;
 }

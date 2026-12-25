@@ -36,6 +36,7 @@ import {
   ProductSseEventEnvelopeSchema,
   ProductTurnSchema,
   RespondToApprovalRequestSchema,
+  RetainedKnowledgeMaintenanceOutcomeSchema,
   responsibleUserIdForActor,
   ServerEventSchema,
   ServerUsageRecordSchema,
@@ -2045,6 +2046,77 @@ describe('protocol schemas', () => {
       KnowledgeMaintenanceOutcomeSchema.safeParse({ ...outcome, notebookRevision: 'a'.repeat(40) })
         .success
     ).toBe(false);
+
+    // Retained StatusItem, Turn, and RetrievalTraceReader keep historical 40-hex revisions readable
+    // while still rejecting non-hex/corrupt revision strings (Committee K3 / Case 28).
+    const sha1Rev = 'a'.repeat(40);
+    expect(
+      RetainedKnowledgeMaintenanceOutcomeSchema.parse({
+        ...outcome,
+        notebookRevision: sha1Rev,
+        candidateRevision: sha1Rev,
+      }).notebookRevision
+    ).toBe(sha1Rev);
+    expect(
+      RetainedKnowledgeMaintenanceOutcomeSchema.safeParse({
+        ...outcome,
+        notebookRevision: 'not-a-revision',
+      }).success
+    ).toBe(false);
+    expect(
+      ItemSchema.parse({
+        id: 'it_00000000-0000-7000-8000-000000000001',
+        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        threadId: outcome.threadId,
+        turnId: outcome.turnId,
+        type: 'status',
+        status: 'completed',
+        level: 'info',
+        title: 'Maintenance finished',
+        summary: 'Proposed 1 page update.',
+        createdAt: '2026-10-16T00:00:00.000Z',
+        completedAt: '2026-10-16T00:00:01.000Z',
+        knowledgeMaintenanceResult: {
+          ...outcome,
+          notebookRevision: sha1Rev,
+          candidateRevision: sha1Rev,
+        },
+      })
+    ).toMatchObject({
+      knowledgeMaintenanceResult: { notebookRevision: sha1Rev, candidateRevision: sha1Rev },
+    });
+    expect(
+      TurnSchema.parse({
+        id: outcome.turnId,
+        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        threadId: outcome.threadId,
+        triggerActor: producer,
+        items: [],
+        status: 'completed',
+        error: null,
+        configVersion: 1,
+        startedAt: '2026-10-16T00:00:00.000Z',
+        completedAt: '2026-10-16T00:00:01.000Z',
+        durationMs: 1000,
+        internalExecution: {
+          roleId: 'knowledge-manager',
+          logicalModelId: 'model:default',
+          contextStrategy: 'rolling',
+          threshold: 1000,
+          knowledge: {
+            purpose: 'maintenance',
+            ownerScope: {
+              kind: 'workspace',
+              workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+            },
+            baseRevision: sha1Rev,
+            trigger: 'request',
+            instructions: 'Check notebook',
+            sourceRange: [],
+          },
+        },
+      }).internalExecution?.knowledge?.baseRevision
+    ).toBe(sha1Rev);
   });
 
   it('enforces strict fields on CreateWorkspaceRequestSchema', () => {

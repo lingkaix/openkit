@@ -1782,8 +1782,7 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
             : null;
         if (
           stored.state.proposal.baseRevision !== input.semanticInput.baseRevision ||
-          storedPageId !== input.semanticInput.knowledgePageId ||
-          stored.state.proposal.contentDigest !== input.semanticInput.contentDigest
+          storedPageId !== input.semanticInput.knowledgePageId
         ) {
           throw new StorageOperationRefusalError('recovery_required', {
             owner: 'Knowledge',
@@ -1875,8 +1874,7 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
             : null;
         if (
           stored.state.proposal.baseRevision !== input.semanticInput.baseRevision ||
-          storedPageId !== input.semanticInput.knowledgePageId ||
-          stored.state.proposal.contentDigest !== input.semanticInput.contentDigest
+          storedPageId !== input.semanticInput.knowledgePageId
         ) {
           return 'key-used';
         }

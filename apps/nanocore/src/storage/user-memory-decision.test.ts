@@ -948,7 +948,7 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
         scopeId: `page/workspace/${wsFixture.workspaceId}/${listedPages.knowledgeBaseId}`,
         objectId: 'guide',
       },
-      sha256(guideText)
+      guidePage.contentDigest
     );
     const proposedGuideText = makeWorkspacePage('Guide', 'v2 proposed', wsFixture.workspaceId)
       .replace('x-openkit-review-state: "user-authored"', 'x-openkit-review-state: "accepted"')

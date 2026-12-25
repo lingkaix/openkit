@@ -44,12 +44,18 @@ export function parseNotebookGitVersion(output: string): readonly [number, numbe
   return Number.isSafeInteger(major) && Number.isSafeInteger(minor) ? [major, minor] : null;
 }
 
+/** Bounded wait for the single boot-time Git version check. */
+const NOTEBOOK_GIT_VERSION_TIMEOUT_MS = 5_000;
+
 /** Verifies that the installed Git meets the minimum version required for Knowledge notebooks. */
-export function assertSupportedNotebookGitVersion(
-  readVersion: () => string = () =>
-    execFileSync('git', ['--version'], {
+export function assertSupportedNotebookGitVersion(): readonly [number, number] {
+  const [minMajor, minMinor] = MINIMUM_NOTEBOOK_GIT_VERSION;
+  let output: string;
+  try {
+    output = execFileSync('git', ['--version'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: NOTEBOOK_GIT_VERSION_TIMEOUT_MS,
       env: {
         PATH: process.env.PATH,
         LANG: 'C',
@@ -57,22 +63,24 @@ export function assertSupportedNotebookGitVersion(
         GIT_CONFIG_GLOBAL: '/dev/null',
         GIT_TERMINAL_PROMPT: '0',
       },
-    })
-): readonly [number, number] {
-  const [minMajor, minMinor] = MINIMUM_NOTEBOOK_GIT_VERSION;
-  let output: string;
-  try {
-    output = readVersion().trim();
+    }).trim();
   } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    const found =
+      code === 'ENOENT'
+        ? 'no git found'
+        : code === 'ETIMEDOUT'
+          ? 'git did not respond in time'
+          : 'git could not be executed';
     throw new Error(
-      `Git ${minMajor}.${minMinor} or newer is required for Knowledge notebooks, but git could not be executed.`,
+      `Git ${minMajor}.${minMinor} or newer is required for Knowledge notebooks, ${found}.`,
       { cause: error }
     );
   }
   const parsed = parseNotebookGitVersion(output);
   if (!parsed) {
     throw new Error(
-      `Git ${minMajor}.${minMinor} or newer is required for Knowledge notebooks, but git version output was unreadable.`
+      `Git ${minMajor}.${minMinor} or newer is required for Knowledge notebooks, found unreadable git version output.`
     );
   }
   const [major, minor] = parsed;
@@ -528,7 +536,6 @@ export class KnowledgeNotebook {
     scopeSchemaText: string,
     metadata: NotebookCommitMetadata
   ): Generator<NotebookGitCommand, string, string> {
-    assertSupportedNotebookGitVersion();
     yield {
       args: [
         'init',

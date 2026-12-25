@@ -14,7 +14,6 @@ const activePage = composeUserAuthoredKnowledgePage({
   path: 'notes.md',
   title: 'Whole page',
   body: 'new tail',
-  timestamp: '2026-10-17T00:00:00.000Z',
 });
 const lifecycleLabel = /^(stable|draft, excluded from ordinary retrieval|deprecated)$/;
 

@@ -12,6 +12,7 @@ import { createPrivateMetadataDirectory } from '@openkit/storage';
 import { applyEdits, type Node as JsoncNode, modify, parseTree } from 'jsonc-parser';
 import { asOperationError } from '../api-errors.js';
 import { prepareAuditEvent } from '../audit-events.js';
+import { permitsEntry } from '../auth/operation-authorizer.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
@@ -70,11 +71,7 @@ import {
   NotebookError,
 } from './notebook.js';
 import { mayRead, originsAtRevision } from './notebook-audience.js';
-import {
-  createDefaultScopeKnowledgeSchemaText,
-  DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
-  parseScopeKnowledgeSchema,
-} from './okf.js';
+import { isDefaultScopeKnowledgeSchema, parseScopeKnowledgeSchema } from './okf.js';
 import {
   assertNoReviewRequired,
   decodeWorkspaceSourcePointers,
@@ -467,12 +464,7 @@ async function requireBootstrapSeedOffMain(input: {
     { signal: input.signal }
   );
   const parsedSchema = parseScopeKnowledgeSchema(input.scopeSchemaText);
-  const defaultSchema =
-    input.scopeSchemaText === DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT ||
-    (parsedSchema.ok &&
-      parsedSchema.schema.createdAt !== undefined &&
-      input.scopeSchemaText ===
-        createDefaultScopeKnowledgeSchemaText(parsedSchema.schema.createdAt));
+  const defaultSchema = parsedSchema.ok && isDefaultScopeKnowledgeSchema(parsedSchema.schema);
   const emptySeedProducer =
     seed.metadata.producer.kind === 'user' ||
     (seed.metadata.producer.kind === 'system' &&
@@ -522,6 +514,8 @@ export async function importKnowledgePackageOffMain(input: {
   readonly requestId: string;
   readonly caller: StorageCaller;
   readonly actor: AdmittedOperationContext['actorRef'];
+  /** Whether the caller passes the person-only decision class for schema changes. */
+  readonly mayChangeSchema?: boolean;
   /** The pages of this Workspace that a package may not change, as its settings are now. */
   readonly reviewRequiredPageIds: () => readonly string[];
   readonly directory: string;
@@ -535,6 +529,7 @@ export async function importKnowledgePackageOffMain(input: {
     requestId,
     caller,
     actor,
+    mayChangeSchema = false,
     reviewRequiredPageIds,
     directory,
     fileAdmission,
@@ -659,7 +654,15 @@ export async function importKnowledgePackageOffMain(input: {
       join(directory, 'schema', 'scope-schema.yaml'),
       signal
     );
-    if (!parseScopeKnowledgeSchema(schema).ok) throw new NotebookError('invalid_request');
+    const parsedImportSchema = parseScopeKnowledgeSchema(schema);
+    if (!parsedImportSchema.ok) throw new NotebookError('invalid_request');
+    if (!mayChangeSchema && !isDefaultScopeKnowledgeSchema(parsedImportSchema.schema)) {
+      throw new OperationError(
+        WORKSPACE_ACCESS_DENIED.code,
+        'Only a signed-in person may import a Knowledge package with a custom schema.',
+        WORKSPACE_ACCESS_DENIED.status
+      );
+    }
 
     const pageFiles: Record<string, string> = Object.create(null);
     const sourceFiles = new Map<string, string>();
@@ -989,12 +992,22 @@ export function registerKnowledgePackageRoutesOffMain(
               OPERATION_DEFINITIONS['knowledge.package.import'].inputSchema.parse(input);
             await createPrivateMetadataDirectory(directory);
             await stageKnowledgePackage(c.req.raw, directory, fileAdmission);
+            const mayChangeSchema = permitsEntry({
+              operationId: 'knowledge.schema.apply',
+              policyOperation: OPERATION_DEFINITIONS['knowledge.schema.apply'].policyOperation,
+              input: {},
+              actor: context.actor,
+              modelRole: context.modelRole,
+              principal: `${context.actorRef.kind}:${context.actorRef.id}`,
+              delegated: false,
+            });
             const result = await importKnowledgePackageOffMain({
               dataRoot,
               workspaceId: parsed.workspaceId,
               requestId: parsed.requestId,
               caller: context.caller,
               actor: context.actorRef,
+              mayChangeSchema,
               reviewRequiredPageIds: () =>
                 reviewRequiredPagesIn(admission.runtimeConfig)(parsed.workspaceId),
               directory,

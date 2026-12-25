@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, onTestFinished } from 'vitest';
@@ -13,13 +13,12 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { page } from '../test-support/workspace-content.js';
-import { NOTEBOOK_GIT_OBJECT_FORMAT, NOTEBOOK_GIT_REF_FORMAT } from './notebook.js';
 
 /*
- * ENG-KNOWLEDGE-GIT-FORMAT-1224 (Cases 17 & 18): every new notebook uses SHA-256 and the
- * configured ref format, carries schema/scope-schema.yaml in its commit tree, answers with
- * 64-hex revision IDs, refuses 40-hex revision IDs, and Core fails boot in plain words when
- * Git is older than 2.45 without creating any notebook in another format.
+ * ENG-KNOWLEDGE-GIT-FORMAT-1224 (Cases 17 & 18): every new notebook uses SHA-256 and reftable,
+ * carries schema/scope-schema.yaml in its commit tree, answers with 64-hex revision IDs, refuses
+ * 40-hex revision IDs, and Core fails boot in plain words when Git is older than 2.45, missing,
+ * or unreadable without creating any files in the Data Root.
  */
 
 const HEX_64 = /^[a-f0-9]{64}$/;
@@ -47,8 +46,8 @@ it('Case 17: new notebooks use SHA-256 with schema in the Git tree, return 64-he
   );
   expect(wsList.notebookRevision).toMatch(HEX_64);
   const wsRepo = join(team.dataRoot, 'workspaces', team.workspaceId, 'knowledge', 'notebook.git');
-  expect(gitConfig(wsRepo, ['rev-parse', '--show-object-format'])).toBe(NOTEBOOK_GIT_OBJECT_FORMAT);
-  expect(gitConfig(wsRepo, ['rev-parse', '--show-ref-format'])).toBe(NOTEBOOK_GIT_REF_FORMAT);
+  expect(gitConfig(wsRepo, ['rev-parse', '--show-object-format'])).toBe('sha256');
+  expect(gitConfig(wsRepo, ['rev-parse', '--show-ref-format'])).toBe('reftable');
   expect(
     gitConfig(wsRepo, ['cat-file', '-p', `${wsList.notebookRevision}:schema/scope-schema.yaml`])
   ).toContain('schema_version:');
@@ -108,10 +107,8 @@ it('Case 17: new notebooks use SHA-256 with schema in the Git tree, return 64-he
   );
   expect(memCreated.notebookRevision).toMatch(HEX_64);
   const memRepo = join(team.dataRoot, 'users', team.owner.userId, 'memory', 'notebook.git');
-  expect(gitConfig(memRepo, ['rev-parse', '--show-object-format'])).toBe(
-    NOTEBOOK_GIT_OBJECT_FORMAT
-  );
-  expect(gitConfig(memRepo, ['rev-parse', '--show-ref-format'])).toBe(NOTEBOOK_GIT_REF_FORMAT);
+  expect(gitConfig(memRepo, ['rev-parse', '--show-object-format'])).toBe('sha256');
+  expect(gitConfig(memRepo, ['rev-parse', '--show-ref-format'])).toBe('reftable');
   expect(
     gitConfig(memRepo, [
       'cat-file',
@@ -150,10 +147,8 @@ it('Case 17: new notebooks use SHA-256 with schema in the Git tree, return 64-he
   );
   expect(srvRetrieval.notebookRevision).toMatch(HEX_64);
   const srvRepo = join(team.dataRoot, 'server', 'knowledge', 'notebook.git');
-  expect(gitConfig(srvRepo, ['rev-parse', '--show-object-format'])).toBe(
-    NOTEBOOK_GIT_OBJECT_FORMAT
-  );
-  expect(gitConfig(srvRepo, ['rev-parse', '--show-ref-format'])).toBe(NOTEBOOK_GIT_REF_FORMAT);
+  expect(gitConfig(srvRepo, ['rev-parse', '--show-object-format'])).toBe('sha256');
+  expect(gitConfig(srvRepo, ['rev-parse', '--show-ref-format'])).toBe('reftable');
   expect(
     gitConfig(srvRepo, [
       'cat-file',
@@ -178,23 +173,45 @@ it('Case 17: new notebooks use SHA-256 with schema in the Git tree, return 64-he
   ).toMatchObject({ status: 400 });
 });
 
-it('Case 18: Core started with Git older than 2.45 fails boot in plain words and creates no notebook', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'old-git-boot-'));
-  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-  const fakeBin = join(dir, 'bin');
-  const dataRoot = join(dir, 'data-root');
-  const fakeGit = join(fakeBin, 'git');
-  execFileSync('mkdir', ['-p', fakeBin, dataRoot]);
-  writeFileSync(fakeGit, '#!/bin/sh\necho "git version 2.39.5"\n', 'utf8');
-  chmodSync(fakeGit, 0o755);
+it.each([
+  {
+    label: 'Git older than 2.45',
+    script: '#!/bin/sh\necho "git version 2.39.5"\n',
+    expected: /Git 2\.45 or newer is required for Knowledge notebooks, found Git 2\.39/,
+  },
+  {
+    label: 'unreadable git version output',
+    script: '#!/bin/sh\necho "not a git version"\n',
+    expected:
+      /Git 2\.45 or newer is required for Knowledge notebooks, found unreadable git version output/,
+  },
+  {
+    label: 'no git on PATH',
+    script: null,
+    expected: /Git 2\.45 or newer is required for Knowledge notebooks, no git found/,
+  },
+])(
+  'Case 18 ($label): Core fails boot in plain words and leaves the Data Root empty',
+  async ({ script, expected }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'git-boot-check-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const fakeBin = join(dir, 'bin');
+    const dataRoot = join(dir, 'data-root');
+    execFileSync('mkdir', ['-p', fakeBin, dataRoot]);
+    if (script !== null) {
+      const fakeGit = join(fakeBin, 'git');
+      writeFileSync(fakeGit, script, 'utf8');
+      chmodSync(fakeGit, 0o755);
+    }
 
-  await expect(
-    startCore({
-      dataRoot,
-      mode: 'local',
-      env: { PATH: `${fakeBin}:${process.env.PATH ?? ''}` },
-    })
-  ).rejects.toThrow(/Git 2\.45 or newer is required for Knowledge notebooks, found Git 2\.39/);
+    await expect(
+      startCore({
+        dataRoot,
+        mode: 'local',
+        env: { PATH: script === null ? fakeBin : `${fakeBin}:${process.env.PATH ?? ''}` },
+      })
+    ).rejects.toThrow(expected);
 
-  expect(existsSync(join(dataRoot, 'server', 'knowledge', 'notebook.git'))).toBe(false);
-});
+    expect(readdirSync(dataRoot)).toEqual([]);
+  }
+);

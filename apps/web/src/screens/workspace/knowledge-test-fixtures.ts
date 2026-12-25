@@ -28,7 +28,6 @@ export function knowledgeNotebookPageFixture(input: {
     path,
     title: input.title,
     body: input.body,
-    timestamp: input.timestamp,
     ...(input.state ? { state: input.state } : {}),
   });
   if (input.extraFrontmatterLine) {
@@ -43,6 +42,7 @@ export function knowledgeNotebookPageFixture(input: {
     path,
     content,
     contentDigest,
+    updatedAt: input.timestamp,
     title: input.title,
     body: input.body,
   };
@@ -50,8 +50,15 @@ export function knowledgeNotebookPageFixture(input: {
 
 /** Returns an updated page fixture with new title/body/state while retaining other frontmatter. */
 export function knowledgeNotebookPageWithEdits(
-  page: { path: string; content: string; id: string; title: string; body: string },
-  edits: { title?: string; body?: string; state?: KnowledgePageState }
+  page: {
+    path: string;
+    content: string;
+    id: string;
+    title: string;
+    body: string;
+    updatedAt: string;
+  },
+  edits: { title?: string; body?: string; state?: KnowledgePageState; timestamp?: string }
 ) {
   const content = patchKnowledgePageTitleBody({
     path: page.path,
@@ -63,6 +70,7 @@ export function knowledgeNotebookPageWithEdits(
     path: page.path,
     content,
     contentDigest: knowledgePageContentDigest(content),
+    updatedAt: edits.timestamp ?? page.updatedAt,
     title: edits.title ?? page.title,
     body: edits.body ?? page.body,
   };

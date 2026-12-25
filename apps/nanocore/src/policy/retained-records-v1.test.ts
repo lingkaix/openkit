@@ -246,13 +246,17 @@ describe('independent version-one Policy and Audit decoders', () => {
     const userActor = { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' };
 
     const oldAdmission = {
-      ownerScope: { kind: 'server' },
+      ownerScope: { kind: 'server', scopeNote: 'nested-ok' },
       requestId: '00000000-0000-7000-8000-000000000001',
       inputDigest: digest,
       baseRevision: sha1Base,
       candidateRevision: sha1Head,
-      producer: userActor,
-      authority: { kind: 'direct', instructionReference: 'knowledge.notebook.update:old' },
+      producer: { ...userActor, producerNote: 'nested-ok' },
+      authority: {
+        kind: 'direct',
+        instructionReference: 'knowledge.notebook.update:old',
+        authorityNote: 'nested-ok',
+      },
       sourceReferences: [],
       futureAnnotation: 'retained-ok',
     };
@@ -273,25 +277,56 @@ describe('independent version-one Policy and Audit decoders', () => {
       authority: { kind: 'direct', instructionReference: 'knowledge.notebook.update:old' },
       sourceReferences: [],
     });
-    // Public Audit read contract keeps historical 40-hex rows readable.
-    expect(AuditEventSchema.parse(readOld).notebookAdmission?.candidateRevision).toBe(sha1Head);
+    // Public Audit read contract keeps historical 40-hex rows readable and strips nested unknown fields.
+    const parsedPublicOld = AuditEventSchema.parse(readOld);
+    expect(parsedPublicOld.notebookAdmission?.candidateRevision).toBe(sha1Head);
+    expect(parsedPublicOld.notebookAdmission?.ownerScope).not.toHaveProperty('scopeNote');
+    expect(parsedPublicOld.notebookAdmission?.producer).not.toHaveProperty('producerNote');
+    expect(parsedPublicOld.notebookAdmission?.authority).not.toHaveProperty('authorityNote');
     // Strict kernel write contract still refuses writing 40-hex revisions.
     expect(KernelAuditEventSchema.safeParse(readOld).success).toBe(false);
 
+    // Non-40/64-hex revisions fail closed at the retained storage boundary (never reaching HTTP 500).
+    for (const badField of [
+      { baseRevision: 'corrupt-non-hex' },
+      { candidateRevision: 'corrupt-non-hex' },
+      { candidateRevision: 'a'.repeat(41) },
+      { decidedRevision: 'not-hex-at-all' },
+    ]) {
+      const corrupt = { ...oldAdmission, ...badField };
+      expect(NotebookAdmissionRetainedV1Schema.safeParse(corrupt).success).toBe(false);
+      expect(() =>
+        readAuditEventRowV1({
+          ...auditRow,
+          category: 'knowledge',
+          action: 'knowledge.notebook.admit',
+          resource: `knowledge-notebook:${sha1Head}`,
+          notebook_admission_json: JSON.stringify(corrupt),
+        })
+      ).toThrow();
+    }
+
     // Rebased 64-hex admission preserves decidedRevision and authority.versionNumber while stripping unknown fields.
     const rebased = NotebookAdmissionRetainedV1Schema.parse({
-      ownerScope: { kind: 'server' },
+      ownerScope: { kind: 'server', extraScope: 1 },
       requestId: '00000000-0000-7000-8000-000000000002',
       inputDigest: digest,
       baseRevision: sha256Head,
       candidateRevision: sha256Head,
       decidedRevision: sha256Decided,
-      producer: userActor,
-      authority: { kind: 'proposal', proposalId: `kp_${'1'.repeat(64)}`, versionNumber: 2 },
+      producer: { ...userActor, extraProducer: 2 },
+      authority: {
+        kind: 'proposal',
+        proposalId: `kp_${'1'.repeat(64)}`,
+        versionNumber: 2,
+        extraAuthority: 3,
+      },
       sourceReferences: [],
       additiveField: true,
     });
     expect(rebased.decidedRevision).toBe(sha256Decided);
+    expect(rebased.ownerScope).toEqual({ kind: 'server' });
+    expect(rebased.producer).toEqual(userActor);
     expect(rebased.authority).toEqual({
       kind: 'proposal',
       proposalId: `kp_${'1'.repeat(64)}`,

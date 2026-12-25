@@ -16,8 +16,8 @@ import { ActorRefSchema, responsibleUserIdForActor } from './actor.js';
 import { ArtifactMediaTypeSchema, MAX_ARTIFACT_FILE_BYTES } from './artifact.js';
 import { ItemSchema } from './item.js';
 import {
-  KnowledgeNotebookRevisionSchema,
   KnowledgeOwnerScopeSchema,
+  RetainedKnowledgeNotebookRevisionSchema,
 } from './knowledge-notebook.js';
 import { WorkOwnerSchema } from './work-owner.js';
 
@@ -42,7 +42,7 @@ const InternalAgentExecutionSchema = z.object({
     .object({
       purpose: z.enum(['query', 'maintenance']),
       ownerScope: KnowledgeOwnerScopeSchema,
-      baseRevision: KnowledgeNotebookRevisionSchema,
+      baseRevision: RetainedKnowledgeNotebookRevisionSchema,
       trigger: z.enum(['schedule', 'request']),
       instructions: z.string().min(1),
       sourceRange: z.array(
