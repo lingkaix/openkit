@@ -1,10 +1,25 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId, LifecycleGateError, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  computeBootReadinessSnapshot,
+  createBootId,
+  isScopeAdmitted,
+  scopeAuthorityFailure,
+  withScopeAdmissionReadiness,
+} from '../bootstrap/readiness.js';
 import { getTurn, listTurnItems, workspaceHistory } from '../runtime/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../runtime/work-history-writes.js';
 import { previewCascadeImpact } from '../runtime/work-lineage.js';
@@ -377,6 +392,165 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     // Next sign-in for unstagedUser allocates a fresh personal Workspace cleanly.
     const freshPersonalId = await ensurePersonalWorkspace(dataRoot, unstagedUser);
     expect(freshPersonalId).not.toBe(unstagedReserved.value.workspaceId);
+  });
+
+  it('keeps an unpublished candidate that Core cannot check, closes only that Workspace, and publishes it once readable', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const healthyUser = allocateEntityId('usr');
+    const unreadableDbUser = allocateEntityId('usr');
+    const unreadableCfgUser = allocateEntityId('usr');
+    const busyDbUser = allocateEntityId('usr');
+    const newerDbUser = allocateEntityId('usr');
+    const newerCfgUser = allocateEntityId('usr');
+    for (const [id, name] of [
+      [healthyUser, 'healthy'],
+      [unreadableDbUser, 'unreadable-db'],
+      [unreadableCfgUser, 'unreadable-cfg'],
+      [busyDbUser, 'busy-db'],
+      [newerDbUser, 'newer-db'],
+      [newerCfgUser, 'newer-cfg'],
+    ] as const) {
+      seedUser(id, `${name}@example.invalid`);
+    }
+
+    const healthyWorkspaceId = await ensurePersonalWorkspace(dataRoot, healthyUser);
+    const client = getCoreStorageClient(dataRoot);
+    const core = coreTarget(dataRoot);
+
+    const stageCandidate = async (userId: string) => {
+      const reserved = await client.write(
+        core,
+        workspaceStorageOperations.ops.personalWorkspaceReserve,
+        { caller: CORE_CALLER, reserve: { userId } }
+      );
+      const workspaceId = reserved.value.workspaceId;
+      await client.write(core, workspaceStorageOperations.ops.generationStage, {
+        caller: CORE_CALLER,
+        stage: {
+          dataRoot,
+          workspaceId,
+          ownerUserId: userId,
+          generation: 1,
+          name: 'Personal',
+          workspaceKind: 'personal',
+        },
+      });
+      const dbPath = workspaceGenerationPath(
+        join(dataRoot, 'workspaces', workspaceId),
+        workspaceId,
+        1
+      );
+      const configPath = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
+      return { workspaceId, dbPath, configPath };
+    };
+
+    const unreadableDb = await stageCandidate(unreadableDbUser);
+    const unreadableCfg = await stageCandidate(unreadableCfgUser);
+    const busyDb = await stageCandidate(busyDbUser);
+    const newerDb = await stageCandidate(newerDbUser);
+    const newerCfg = await stageCandidate(newerCfgUser);
+
+    // Mutate the two newer-version candidates to represent a future release.
+    const futureDb = new Database(newerDb.dbPath);
+    futureDb
+      .prepare('INSERT INTO __drizzle_migrations (hash, created_at) VALUES (?, ?)')
+      .run('future_migration_hash', 9_999_999_999_999);
+    futureDb.close();
+    writeFileSync(
+      newerCfg.configPath,
+      JSON.stringify({ schemaVersion: 2, workspace: { name: 'Personal' } })
+    );
+
+    const snapshots = new Map<string, { db: Buffer; cfg: Buffer }>();
+    for (const candidate of [unreadableDb, unreadableCfg, busyDb, newerDb, newerCfg]) {
+      snapshots.set(candidate.workspaceId, {
+        db: readFileSync(candidate.dbPath),
+        cfg: readFileSync(candidate.configPath),
+      });
+    }
+
+    const busyLock = new Database(busyDb.dbPath);
+    busyLock.exec('BEGIN EXCLUSIVE');
+    chmodSync(unreadableDb.dbPath, 0o000);
+    chmodSync(unreadableCfg.configPath, 0o000);
+
+    try {
+      await recoverRestoringWorkspaces(dataRoot);
+
+      // Healthy sibling Workspace stays open.
+      expect(isScopeAdmitted(dataRoot, 'workspace', healthyWorkspaceId)).toBe(true);
+
+      const readiness = withScopeAdmissionReadiness(
+        computeBootReadinessSnapshot({ bootId: createBootId() }),
+        dataRoot
+      );
+      expect(readiness.subsystems.storage.state).toBe('degraded');
+
+      for (const [candidate, expectedCategory] of [
+        [unreadableDb, undefined],
+        [unreadableCfg, undefined],
+        [busyDb, undefined],
+        [newerDb, 'unsupported'],
+        [newerCfg, 'unsupported'],
+      ] as const) {
+        const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+          kind: 'registry',
+          workspaceId: candidate.workspaceId,
+        });
+        expect(reg).toMatchObject({
+          kind: 'registry',
+          record: { lifecycleState: 'restoring', activeDbGeneration: null },
+        });
+        expect(isScopeAdmitted(dataRoot, 'workspace', candidate.workspaceId)).toBe(false);
+        const failure = scopeAuthorityFailure(dataRoot, 'workspace', candidate.workspaceId);
+        expect(failure?.check).toBe('recovery');
+        expect(failure?.reasonCategory).toBe(expectedCategory);
+        expect(
+          readiness.subsystems.storage.reasons.some(
+            (reason) =>
+              reason.code === 'storage.scope-quarantined' &&
+              reason.blocks.includes(`workspace:${candidate.workspaceId}`) &&
+              reason.message.includes('check=recovery') &&
+              (expectedCategory ? reason.message.includes(`reason=${expectedCategory}.`) : true)
+          )
+        ).toBe(true);
+      }
+    } finally {
+      if (existsSync(unreadableDb.dbPath)) chmodSync(unreadableDb.dbPath, 0o600);
+      if (existsSync(unreadableCfg.configPath)) chmodSync(unreadableCfg.configPath, 0o600);
+      if (busyLock.open) {
+        busyLock.exec('ROLLBACK');
+        busyLock.close();
+      }
+    }
+
+    // Every unverifiable candidate kept its database and configuration byte for byte.
+    for (const candidate of [unreadableDb, unreadableCfg, busyDb, newerDb, newerCfg]) {
+      const before = snapshots.get(candidate.workspaceId)!;
+      expect(readFileSync(candidate.dbPath).equals(before.db)).toBe(true);
+      expect(readFileSync(candidate.configPath).equals(before.cfg)).toBe(true);
+    }
+
+    // A later start that can read the previously blocked candidates publishes them.
+    await recoverRestoringWorkspaces(dataRoot);
+    for (const candidate of [unreadableDb, unreadableCfg, busyDb]) {
+      const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+        kind: 'registry',
+        workspaceId: candidate.workspaceId,
+      });
+      expect(reg).toMatchObject({
+        kind: 'registry',
+        record: { lifecycleState: 'active', activeDbGeneration: 1 },
+      });
+      expect(isScopeAdmitted(dataRoot, 'workspace', candidate.workspaceId)).toBe(true);
+    }
+    // Newer-version candidates remain kept and quarantined.
+    for (const candidate of [newerDb, newerCfg]) {
+      const before = snapshots.get(candidate.workspaceId)!;
+      expect(readFileSync(candidate.dbPath).equals(before.db)).toBe(true);
+      expect(readFileSync(candidate.configPath).equals(before.cfg)).toBe(true);
+      expect(isScopeAdmitted(dataRoot, 'workspace', candidate.workspaceId)).toBe(false);
+    }
   });
 
   it('enforces idempotency, W4/W5/W6/W8/W9 lifecycle edges, and transfer-vs-remove serialization', async () => {

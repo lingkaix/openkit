@@ -13,6 +13,7 @@ import {
   isSealedTurnTerminal,
   KnowledgeBaseIdSchema,
   type PolicyDocumentV1,
+  RETAINED_FORMAT_VERSION,
   RequestIdSchema,
   readRetainedV1,
   type Thread,
@@ -51,6 +52,7 @@ import {
   type WorkspaceMemberRowData,
 } from '../auth/workspace-membership-context.js';
 import { parseJsoncObject } from '../config/jsonc.js';
+import { BootConfigError } from '../config/mode.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { endRequestsOfMember, memberRequestEffects } from '../runtime/gate-membership.js';
 import { isUnfinished } from '../runtime/gate-outcomes.js';
@@ -121,6 +123,8 @@ import {
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
 import {
+  IncompleteWorkspaceGenerationError,
+  inspectExistingWorkspaceGeneration,
   readWorkspaceLegalHoldIdsInGenerationReadOnly,
   readWorkspaceMemberStatusInGenerationReadOnly,
   stageNewWorkspaceGeneration,
@@ -5189,6 +5193,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       value as {
         readonly workspaceId: string;
         readonly verified: boolean;
+        readonly outcome?: 'verified' | 'incomplete' | 'unverifiable' | undefined;
+        readonly reasonCategory?: 'unsupported' | undefined;
         readonly workspaceKind?: z.infer<typeof WorkspaceKindSchema> | undefined;
         readonly name?: string | undefined;
       },
@@ -5203,7 +5209,14 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     handler: (
       ctx,
       input: { readonly stage: z.infer<typeof WorkspaceGenerationStagePayloadSchema> }
-    ) => {
+    ): {
+      readonly workspaceId: string;
+      readonly verified: boolean;
+      readonly outcome?: 'verified' | 'incomplete' | 'unverifiable' | undefined;
+      readonly reasonCategory?: 'unsupported' | undefined;
+      readonly workspaceKind?: z.infer<typeof WorkspaceKindSchema> | undefined;
+      readonly name?: string | undefined;
+    } => {
       const { stage } = input;
       const dataRoot = requireWorkerDataRoot(
         ctx.dataRoot ?? stage.dataRoot,
@@ -5238,47 +5251,133 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           stage.workspaceId
         );
         if (!wsRow) {
-          throw new Error('Staged Workspace generation is missing control_workspaces row.');
+          throw new IncompleteWorkspaceGenerationError(
+            'Staged Workspace generation is missing control_workspaces row.'
+          );
         }
-        const parsedWs = StoredWorkspaceV1Schema.parse(
-          readRetainedV1(wsRow, () => JSON.parse(wsRow.record_json))
+        if (
+          typeof wsRow.schemaVersion === 'number' &&
+          Number.isInteger(wsRow.schemaVersion) &&
+          wsRow.schemaVersion > RETAINED_FORMAT_VERSION
+        ) {
+          throw new BootConfigError(
+            'migration_unsupported_workspace',
+            'Staged Workspace record uses a newer schemaVersion.'
+          );
+        }
+        let decodedJson: unknown;
+        try {
+          decodedJson = JSON.parse(wsRow.record_json);
+        } catch {
+          throw new IncompleteWorkspaceGenerationError(
+            'Staged Workspace control_workspaces record_json is invalid JSON.'
+          );
+        }
+        const parsedWsResult = readRetainedV1(wsRow, () =>
+          StoredWorkspaceV1Schema.safeParse(decodedJson)
         );
+        if (!parsedWsResult.success) {
+          throw new IncompleteWorkspaceGenerationError(
+            'Staged Workspace control_workspaces record failed v1 validation.'
+          );
+        }
         const memberRow = wsReadTx.get<{ readonly status: string }>(
           'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?',
           stage.workspaceId,
           stage.ownerUserId
         );
         if (memberRow?.status !== 'active') {
-          throw new Error('Staged Workspace generation is missing active owner membership.');
+          throw new IncompleteWorkspaceGenerationError(
+            'Staged Workspace generation is missing active owner membership.'
+          );
         }
-        return parsedWs.kind;
+        return parsedWsResult.data.kind;
       };
 
       if (stage.verifyOnly) {
-        if (!existsSync(configPath)) {
-          return { workspaceId: stage.workspaceId, verified: false };
-        }
-        let existingName: string;
-        try {
-          existingName = WorkspaceConfigSchema.parse(
-            parseJsoncObject(readCanonicalTextFile(configPath), configPath)
-          ).workspace.name;
-        } catch {
-          return { workspaceId: stage.workspaceId, verified: false };
-        }
+        const inspectConfig = ():
+          | { readonly status: 'valid'; readonly name: string }
+          | { readonly status: 'incomplete' }
+          | {
+              readonly status: 'unverifiable';
+              readonly reasonCategory?: 'unsupported' | undefined;
+            } => {
+          let stats: ReturnType<typeof statSync>;
+          try {
+            stats = statSync(configPath);
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | null)?.code;
+            if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'incomplete' };
+            return { status: 'unverifiable' };
+          }
+          if (!stats.isFile()) return { status: 'unverifiable' };
+          if (stats.size === 0) return { status: 'incomplete' };
+          let rawText: string;
+          try {
+            rawText = readCanonicalTextFile(configPath);
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | null)?.code;
+            if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'incomplete' };
+            return { status: 'unverifiable' };
+          }
+          let parsedObject: Record<string, unknown>;
+          try {
+            parsedObject = parseJsoncObject(rawText, configPath);
+          } catch (error) {
+            if (
+              error instanceof BootConfigError &&
+              (error.code === 'invalid_jsonc' || error.code === 'invalid_jsonc_object')
+            ) {
+              return { status: 'incomplete' };
+            }
+            return { status: 'unverifiable' };
+          }
+          const version = parsedObject.schemaVersion;
+          if (
+            typeof version === 'number' &&
+            Number.isInteger(version) &&
+            version > RETAINED_FORMAT_VERSION
+          ) {
+            return { status: 'unverifiable', reasonCategory: 'unsupported' };
+          }
+          const parsedConfig = WorkspaceConfigSchema.safeParse(parsedObject);
+          if (!parsedConfig.success) return { status: 'incomplete' };
+          return { status: 'valid', name: parsedConfig.data.workspace.name };
+        };
+
+        const configInspection = inspectConfig();
         let discoveredKind: z.infer<typeof WorkspaceKindSchema> | undefined;
-        const ok = verifyExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
+        const dbInspection = inspectExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
           discoveredKind = verifySeededRows(wsReadTx);
         });
+        if (configInspection.status === 'unverifiable' || dbInspection.status === 'unverifiable') {
+          const reasonCategory =
+            (configInspection.status === 'unverifiable'
+              ? configInspection.reasonCategory
+              : undefined) ??
+            (dbInspection.status === 'unverifiable' ? dbInspection.reasonCategory : undefined);
+          return {
+            workspaceId: stage.workspaceId,
+            verified: false,
+            outcome: 'unverifiable',
+            ...(reasonCategory ? { reasonCategory } : {}),
+          };
+        }
         // review2-n1-3b9ed6e8e A2: recovery verification must match the original reservation kind.
-        if (!ok || !discoveredKind || (discoveredKind === 'personal') !== reservedPersonal) {
-          return { workspaceId: stage.workspaceId, verified: false };
+        if (
+          configInspection.status !== 'valid' ||
+          dbInspection.status !== 'verified' ||
+          !discoveredKind ||
+          (discoveredKind === 'personal') !== reservedPersonal
+        ) {
+          return { workspaceId: stage.workspaceId, verified: false, outcome: 'incomplete' };
         }
         return {
           workspaceId: stage.workspaceId,
           verified: true,
+          outcome: 'verified',
           workspaceKind: discoveredKind,
-          name: existingName,
+          name: configInspection.name,
         };
       }
 

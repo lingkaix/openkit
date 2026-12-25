@@ -765,27 +765,88 @@ function finishWorkspaceGeneration(
   syncPathFs(dirname(targetPath));
 }
 
+/** Error thrown by a candidate verification callback when required records are proven absent or invalid. */
+export class IncompleteWorkspaceGenerationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IncompleteWorkspaceGenerationError';
+  }
+}
+
+/** Three-way verification outcome for an unpublished Workspace candidate database (A-STO-58). */
+export type WorkspaceGenerationInspection =
+  | { readonly status: 'verified' }
+  | { readonly status: 'incomplete' }
+  | {
+      readonly status: 'unverifiable';
+      readonly reasonCategory?: 'unsupported' | undefined;
+      readonly cause: unknown;
+    };
+
+function isProvenIncompleteWorkspaceDbError(error: unknown): boolean {
+  if (error instanceof IncompleteWorkspaceGenerationError) return true;
+  const code = (error as { readonly code?: unknown } | null)?.code;
+  if (typeof code !== 'string') return false;
+  if (code === 'SQLITE_NOTADB' || code === 'SQLITE_FORMAT') return true;
+  if (code === 'SQLITE_CORRUPT' || code.startsWith('SQLITE_CORRUPT_')) return true;
+  if (code === 'SQLITE_ERROR') {
+    const message = error instanceof Error ? error.message : '';
+    return /^(no such table|no such column):/i.test(message);
+  }
+  return false;
+}
+
+/**
+ * Inspects an unpublished staged Workspace generation read-only without creating any file.
+ * Distinguishes a candidate proven missing, empty, corrupt, or incomplete from one that could not
+ * be checked (permission denied, busy, read error, newer format, or any unclassified error).
+ */
+export function inspectExistingWorkspaceGeneration(
+  targetPath: string,
+  verifyExisting: (tx: StorageReadTx) => void
+): WorkspaceGenerationInspection {
+  if (!targetPath) return { status: 'incomplete' };
+  let stats: ReturnType<typeof statSync>;
+  try {
+    stats = statSync(targetPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'incomplete' };
+    return { status: 'unverifiable', cause: error };
+  }
+  if (!stats.isFile()) {
+    return {
+      status: 'unverifiable',
+      cause: new Error('Staged Workspace candidate path is not a regular file.'),
+    };
+  }
+  if (stats.size === 0) return { status: 'incomplete' };
+  try {
+    const existing = new Database(targetPath, { fileMustExist: true, readonly: true });
+    try {
+      const check = existing.pragma('quick_check', { simple: true });
+      if (check !== 'ok') return { status: 'incomplete' };
+      assertSupportedNativeLedger(existing, 'workspace');
+      verifyExisting(createStagingReadTx(existing));
+      return { status: 'verified' };
+    } finally {
+      existing.close();
+    }
+  } catch (error) {
+    if (isProvenIncompleteWorkspaceDbError(error)) return { status: 'incomplete' };
+    if (error instanceof BootConfigError && error.code.startsWith('migration_unsupported_')) {
+      return { status: 'unverifiable', reasonCategory: 'unsupported', cause: error };
+    }
+    return { status: 'unverifiable', cause: error };
+  }
+}
+
 /** Verifies an unpublished staged Workspace generation read-only without creating any file. */
 export function verifyExistingWorkspaceGeneration(
   targetPath: string,
   verifyExisting: (tx: StorageReadTx) => void
 ): boolean {
-  if (!targetPath || !existsSync(targetPath)) return false;
-  try {
-    if (statSync(targetPath).size === 0) return false;
-    const existing = new Database(targetPath, { fileMustExist: true, readonly: true });
-    try {
-      const check = existing.pragma('quick_check', { simple: true });
-      if (check !== 'ok') return false;
-      assertSupportedNativeLedger(existing, 'workspace');
-      verifyExisting(createStagingReadTx(existing));
-      return true;
-    } finally {
-      existing.close();
-    }
-  } catch {
-    return false;
-  }
+  return inspectExistingWorkspaceGeneration(targetPath, verifyExisting).status === 'verified';
 }
 
 /** Idempotently unlinks an unpublished staged Workspace generation after W3/W2 abort. */

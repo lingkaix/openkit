@@ -12,7 +12,11 @@ import {
   invalidateWorkspaceMembershipSnapshot,
   type WorkspaceMemberRowData,
 } from './auth/identity-port.js';
-import { refuseScope } from './bootstrap/readiness.js';
+import {
+  refuseScope,
+  scopeAuthorityFailure,
+  settleWorkspaceRecoveryScope,
+} from './bootstrap/readiness.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import {
   IdempotencyKeyConflictError,
@@ -518,7 +522,11 @@ export async function recoverRestoringWorkspaces(
               .catch(() => undefined);
           }
           invalidateWorkspaceMembershipSnapshot(dataRoot, row.workspaceId);
-        } else {
+          const priorFailure = scopeAuthorityFailure(dataRoot, 'workspace', row.workspaceId);
+          if (priorFailure?.check === 'recovery' && priorFailure.stage === undefined) {
+            settleWorkspaceRecoveryScope({ dataRoot, failure: priorFailure });
+          }
+        } else if (verified.value.outcome === 'incomplete') {
           await client.write(core, workspaceStorageOperations.ops.lifecycleAbortCreate, {
             caller: CORE_CALLER,
             abort: {
@@ -530,6 +538,17 @@ export async function recoverRestoringWorkspaces(
           removeUnpublishedWorkspaceGeneration(
             workspaceGenerationPath(workspaceLiveDir(dataRoot, row.workspaceId), row.workspaceId, 1)
           );
+        } else {
+          // A-STO-58: an unverifiable candidate keeps its files and reservation; only this Workspace stays closed.
+          refuseScope(dataRoot, {
+            scope: 'workspace',
+            id: row.workspaceId,
+            check: 'recovery',
+            ...(verified.value.reasonCategory
+              ? { reasonCategory: verified.value.reasonCategory }
+              : {}),
+            cause: new Error('Unpublished Workspace candidate could not be checked.'),
+          });
         }
       } catch (error) {
         refuseScope(dataRoot, {
