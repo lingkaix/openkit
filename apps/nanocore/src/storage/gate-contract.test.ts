@@ -765,6 +765,71 @@ describe('Gate public operation contract on the one off-Main shape', () => {
     ).toBe('denied-not-executed');
   });
 
+  it('refuses granting an approval for an unknown or retired command operation through the command check, while allowing denial', async () => {
+    const fixture = createPublicGateFixture();
+
+    for (const operation of ['channel.publish', 'retired.unknown-operation'] as const) {
+      const turnId = fixture.insertFreshRunningTurn();
+      const approvalId = allocateEntityId('ar');
+      await createGate(fixture.dataRoot, fixture.target, {
+        requestId: approvalId,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_ID,
+        raisingTurnId: turnId,
+        requestItemId: allocateEntityId('it'),
+        kind: 'approval',
+        requesterKind: 'person',
+        responsibleUserId: OWNER_USER_ID,
+        expectedGeneration: fixture.generation,
+        expectedTurnRevision: 1,
+        approval: {
+          kind: 'permission',
+          title: `Approve ${operation}`,
+          description: 'Unknown or retired command intent.',
+        },
+        governedIntent: { operation, target: 'ch_1' },
+      });
+
+      const grantAttempt = await fixture.postOperation('approval.respond', {
+        actor: makeActor(OWNER_USER_ID),
+        requestId: randomUUID(),
+        body: {
+          approvalRequestId: approvalId,
+          workspaceId: WORKSPACE_ID,
+          threadId: THREAD_ID,
+          turnId,
+          decision: 'granted',
+        },
+      });
+      expect(grantAttempt.status, operation).toBe(503);
+      expect((grantAttempt.json.error as Record<string, unknown>).code, operation).toBe(
+        'pending_request_check_unavailable'
+      );
+      expect(
+        (await getGate(fixture.dataRoot, fixture.target, approvalId, OWNER_CALLER))?.state,
+        operation
+      ).toBe('pending');
+
+      const denyAttempt = await fixture.postOperation('approval.respond', {
+        actor: makeActor(OWNER_USER_ID),
+        requestId: randomUUID(),
+        body: {
+          approvalRequestId: approvalId,
+          workspaceId: WORKSPACE_ID,
+          threadId: THREAD_ID,
+          turnId,
+          decision: 'denied',
+        },
+      });
+      expect(denyAttempt.status, operation).toBe(200);
+      expect(denyAttempt.json.status, operation).toBe('denied');
+      expect(
+        (await getGate(fixture.dataRoot, fixture.target, approvalId, OWNER_CALLER))?.disposition,
+        operation
+      ).toBe('denied-not-executed');
+    }
+  });
+
   it('proves question.answer, pending-request.withdraw, gate.expire, stale version refusal, and expiry refusal', async () => {
     const fixture = createPublicGateFixture();
 

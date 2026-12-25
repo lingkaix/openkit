@@ -14,14 +14,6 @@ import { type DefinitionReview, readDefinitionReview } from './runtime/tool-defi
 const DETAIL_BYTES = 524_288;
 const unavailable = (reason: string): ApprovalEffectPreview => ({ status: 'unavailable', reason });
 
-/**
- * Operations whose request only refers to what an approval does. The captured intent alone would
- * mislead the person who decides, so such a request can only be denied.
- */
-const ONLY_REFERS: Readonly<Record<string, string>> = {
-  'channel.publish': 'The exact publication body is not available here.',
-};
-
 /** Refuses a grant whose complete effect cannot be shown. A denial needs no effect. */
 export async function requireExactEffect(dataRoot: string, gate: GateRecord): Promise<void> {
   const effect = await approvalEffect(dataRoot, gate, gate.responsibleUserId);
@@ -79,8 +71,6 @@ export async function approvalEffect(
 ): Promise<ApprovalEffectPreview> {
   const { governedIntent, serverId, toolName, argumentsDigest, canonicalArgumentsJson } = gate;
   const operation = governedIntent?.operation;
-  const elsewhere = typeof operation === 'string' ? ONLY_REFERS[operation] : undefined;
-  if (elsewhere) return unavailable(elsewhere);
   const review = serverId ? null : readDefinitionReview(governedIntent);
   const reviewed = review && (await reviewedTools(dataRoot, gate, review));
   // Its digest alone would not tell the person what a changed Tool says to an Agent.
