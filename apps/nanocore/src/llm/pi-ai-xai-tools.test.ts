@@ -105,7 +105,6 @@ function stockXaiFixture() {
   const provider: ResolvedLLMProviderConfig = {
     adapterId: 'xai',
     apiKey: 'synthetic-xai-tools-key',
-    backend: 'pi-ai',
     baseUrl: null,
     displayName: 'Synthetic xAI fixture',
     gatewayCapabilities: { chatCompletions: 'bridged', responses: 'native' },

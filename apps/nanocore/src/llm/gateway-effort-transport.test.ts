@@ -175,11 +175,12 @@ function transport(providerFactory: () => Provider, model: string) {
     provider.id === 'openai-codex'
       ? `synthetic.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'synthetic-account' } })).toString('base64')}.synthetic`
       : 'synthetic-secret';
-  const config = {
+  const config: {
+    -readonly [K in keyof ResolvedLLMProviderConfig]: ResolvedLLMProviderConfig[K];
+  } = {
     adapterId: provider.id,
     vendor: provider.id,
     apiKey,
-    backend: 'pi-ai',
     baseUrl: null,
     displayName: 'Synthetic',
     gatewayCapabilities: { chatCompletions: 'native', responses: 'bridged' },
@@ -187,7 +188,7 @@ function transport(providerFactory: () => Provider, model: string) {
     models: [model],
     requiresApiKey: true,
     ...(provider.id === 'openai-codex' ? { subscriptionProviderId: 'openai-codex' } : {}),
-  } as ResolvedLLMProviderConfig;
+  };
   const client = new PiAiGatewayClient({ models });
   return { bytes, client, config, models, provider };
 }
@@ -345,7 +346,7 @@ describe('stock serialized canonical effort delivery', () => {
       [model]: { reasoning: true, limit: { context: 4096, output: 4000 } },
     };
     const body = await send(f, { endpoint: 'chat', stream: false }, 'none');
-    const native = f.provider.stream(
+    const native = f.models.stream(
       { ...selected, contextWindow: 4096, maxTokens: 4000 },
       { messages: [{ role: 'user', content: 'Hello', timestamp: 1 }] },
       { apiKey: 'synthetic-secret', maxTokens: 1000, temperature: 0.5, cacheRetention: 'none' }

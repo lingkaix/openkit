@@ -67,15 +67,16 @@ function fixture(message: AssistantMessage, events?: AssistantMessageEvent[]) {
     faux.setResponses([invoke]);
   }
   models.setProvider(faux.provider);
-  const provider = {
+  const provider: ResolvedLLMProviderConfig = {
     id: 'declaration-profile',
+    displayName: 'Declaration Profile',
     adapterId: 'declaration-fixture',
     apiKey: 'synthetic',
     baseUrl: null,
     models: ['physical'],
     requiresApiKey: true,
     gatewayCapabilities: { chatCompletions: 'native', responses: 'bridged' },
-  } as ResolvedLLMProviderConfig;
+  };
   return { client: new PiAiGatewayClient({ models }), provider, contexts, invoke };
 }
 
@@ -460,15 +461,16 @@ describe('Chat declaration validation through the stock completions parser', () 
         models.setProvider(stock);
         const model = models.getModels().find((entry) => entry.provider === stock.id);
         if (!model) throw new Error('Stock DeepSeek fixture has no model.');
-        const provider = {
+        const provider: ResolvedLLMProviderConfig = {
           id: 'stock-declaration-profile',
+          displayName: 'Stock Declaration Profile',
           adapterId: stock.id,
           apiKey: 'synthetic',
           baseUrl: null,
           models: [model.id],
           requiresApiKey: true,
           gatewayCapabilities: { chatCompletions: 'native', responses: 'bridged' },
-        } as ResolvedLLMProviderConfig;
+        };
         // The HTTP double is outside both the real stock parser and the Gateway projection.
         const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
           const chunks = [

@@ -138,6 +138,7 @@ describe('loadProviderProfiles', () => {
         schemaVersion: 1 as const,
         enabled: true,
         defaultLogicalModelId: 'gpt-6-astra',
+        requiredFeatures: [],
         logicalModels: [
           {
             id: 'gpt-6-astra',

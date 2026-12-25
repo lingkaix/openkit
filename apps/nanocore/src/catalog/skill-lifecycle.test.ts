@@ -230,23 +230,25 @@ describe('Skill catalog lifecycle', () => {
     }
   });
 
-  it.each([
+  const invalidSkillTrees: Array<
+    readonly [string, Parameters<typeof importWorkspaceSkill>[0]['tree']]
+  > = [
     [
       'missing root',
       [
         {
-          kind: 'file' as const,
+          kind: 'file',
           path: 'notes.md',
           contentBase64: Buffer.from('# Notes').toString('base64'),
         },
       ],
     ],
-    ['directory root', [{ kind: 'directory' as const, path: 'SKILL.md' }]],
+    ['directory root', [{ kind: 'directory', path: 'SKILL.md' }]],
     [
       'invalid UTF-8',
       [
         {
-          kind: 'file' as const,
+          kind: 'file',
           path: 'SKILL.md',
           contentBase64: Buffer.from([255]).toString('base64'),
         },
@@ -257,38 +259,40 @@ describe('Skill catalog lifecycle', () => {
       '---\nname: [broken\n---\n# Broken',
       '---\ndescription: Missing name.\n---\n# Missing',
       '---\nname: alpha\n---\n# Missing description',
-    ].map(
-      (content) =>
-        [
-          'invalid metadata',
-          [
-            {
-              kind: 'file' as const,
-              path: 'SKILL.md',
-              contentBase64: Buffer.from(content).toString('base64'),
-            },
-          ],
-        ] as const
-    ),
-  ])('refuses %s before changing catalog authority', (_reason, invalidTree) => {
-    const f = fixture();
-    try {
-      const path = catalogDocumentPath(f.dataRoot, f.workspaceId);
-      const before = readFileSync(path, 'utf8');
-      expect(() =>
-        importWorkspaceSkill({
-          ...f,
-          activate: false,
-          displayName: 'Invalid',
-          expectedRevision: f.imported.catalog.revision,
-          tree: invalidTree,
-        })
-      ).toThrow(CatalogInputError);
-      expect(readFileSync(path, 'utf8')).toBe(before);
-    } finally {
-      rmSync(f.dataRoot, { recursive: true, force: true });
+    ].map((content): readonly [string, Parameters<typeof importWorkspaceSkill>[0]['tree']] => [
+      'invalid metadata',
+      [
+        {
+          kind: 'file',
+          path: 'SKILL.md',
+          contentBase64: Buffer.from(content).toString('base64'),
+        },
+      ],
+    ]),
+  ];
+
+  it.each(invalidSkillTrees)(
+    'refuses %s before changing catalog authority',
+    (_reason, invalidTree) => {
+      const f = fixture();
+      try {
+        const path = catalogDocumentPath(f.dataRoot, f.workspaceId);
+        const before = readFileSync(path, 'utf8');
+        expect(() =>
+          importWorkspaceSkill({
+            ...f,
+            activate: false,
+            displayName: 'Invalid',
+            expectedRevision: f.imported.catalog.revision,
+            tree: invalidTree,
+          })
+        ).toThrow(CatalogInputError);
+        expect(readFileSync(path, 'utf8')).toBe(before);
+      } finally {
+        rmSync(f.dataRoot, { recursive: true, force: true });
+      }
     }
-  });
+  );
 
   it('reads exact retained content and reports binary inventory differences after reload', () => {
     const f = fixture();

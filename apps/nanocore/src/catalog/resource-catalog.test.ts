@@ -173,6 +173,7 @@ describe('workspace resource catalog', () => {
                       allowedTools: ['echo'],
                       credentialBindings: [],
                       enabled: true,
+                      pinnedSchemaSnapshotId: null,
                       revision: before.mcp.bindings[0]?.revision ?? 0,
                       schemaPolicy: 'tracking',
                       timeoutMs: 60_000,
@@ -1069,10 +1070,21 @@ describe('workspace resource catalog', () => {
         ]);
         expect(second.version.entryId).toBe('other-pack');
         expect(second.catalog.plugins.versions[0]).toEqual(first.version);
-        const originalMembers = kind === 'skill' ? first.catalog.skills : first.catalog.mcp;
-        const updatedMembers = kind === 'skill' ? second.catalog.skills : second.catalog.mcp;
-        expect(updatedMembers.entries).toEqual(expect.arrayContaining(originalMembers.entries));
-        expect(updatedMembers.versions).toEqual(expect.arrayContaining(originalMembers.versions));
+        if (kind === 'skill') {
+          expect(second.catalog.skills.entries).toEqual(
+            expect.arrayContaining(first.catalog.skills.entries)
+          );
+          expect(second.catalog.skills.versions).toEqual(
+            expect.arrayContaining(first.catalog.skills.versions)
+          );
+        } else {
+          expect(second.catalog.mcp.entries).toEqual(
+            expect.arrayContaining(first.catalog.mcp.entries)
+          );
+          expect(second.catalog.mcp.versions).toEqual(
+            expect.arrayContaining(first.catalog.mcp.versions)
+          );
+        }
       } finally {
         rmSync(dataRoot, { recursive: true, force: true });
       }
@@ -1450,6 +1462,7 @@ describe('workspace resource catalog', () => {
                 enabled: true,
                 allowedTools: ['echo'],
                 credentialBindings: [],
+                packageRootDigest: null,
                 pinnedSchemaSnapshotId: null,
                 componentVersionDigest: `sha256:${'6'.repeat(64)}`,
                 bindingRevision: 1,
@@ -1502,6 +1515,7 @@ describe('workspace resource catalog', () => {
               },
             ],
             enabled: true,
+            pinnedSchemaSnapshotId: null,
             revision: 0,
             schemaPolicy: 'tracking',
             timeoutMs: 60_000,
@@ -1654,6 +1668,7 @@ describe('workspace resource catalog', () => {
           allowedTools: ['echo'],
           credentialBindings: [],
           enabled: true,
+          pinnedSchemaSnapshotId: null,
           revision: 0,
           schemaPolicy: 'tracking',
           timeoutMs: 60_000,
@@ -1698,6 +1713,7 @@ describe('workspace resource catalog', () => {
           allowedTools: ['echo'],
           credentialBindings: [],
           enabled: true,
+          pinnedSchemaSnapshotId: null,
           revision: 0,
           schemaPolicy: 'tracking',
           timeoutMs: 60_000,
@@ -1931,6 +1947,7 @@ describe('workspace resource catalog', () => {
           allowedTools: ['echo'],
           credentialBindings: [],
           enabled: true,
+          pinnedSchemaSnapshotId: null,
           revision: 0,
           schemaPolicy: 'tracking',
           timeoutMs: 60_000,

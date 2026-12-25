@@ -55,7 +55,7 @@ it('a Workspace that is created while a reload reads the files is still installe
     writeWorkspaceConfig(dataRoot, before, '{"schemaVersion":1,"workspace":{"name":"Before"}}');
     const manager = createRuntimeConfigManager({ dataRoot });
     await manager.publishWorkspaceConfiguration(before, 'Before');
-    const reloading = manager.reload({ mode: 'safe' });
+    const reloading = manager.reload({ dryRun: false, mode: 'safe' });
     // The scan of the files ends before the creation writes anything, so the tree that the
     // reload would install cannot hold the new Workspace.
     await control.scanned;

@@ -276,6 +276,7 @@ describe('resource catalog durable publication', () => {
               enabled: false,
               allowedTools: ['echo'],
               credentialBindings: [],
+              packageRootDigest: null,
               pinnedSchemaSnapshotId: null,
               componentVersionDigest: `sha256:${'6'.repeat(64)}`,
               bindingRevision: 1,

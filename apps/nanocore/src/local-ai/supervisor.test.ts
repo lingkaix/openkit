@@ -372,7 +372,7 @@ function holdDownload(): {
   release: () => void;
 } {
   let signal: AbortSignal | undefined;
-  let release = () => undefined;
+  let release: () => void = () => {};
   let startedResolve: (() => void) | undefined;
   const started = new Promise<void>((resolve) => {
     startedResolve = resolve;

@@ -29,7 +29,7 @@ function headers(value = body) {
 }
 function fixture(handle = vi.fn(async () => ({ type: 1 as const }))) {
   const app = new Hono<{ Variables: AuthVariables }>();
-  const recoverAttention = vi.fn(async () => undefined);
+  const recoverAttention = vi.fn<() => Promise<void>>(async () => undefined);
   const services = {
     discord: { handleVerified: handle },
     recoverAttention,
@@ -41,7 +41,7 @@ function fixture(handle = vi.fn(async () => ({ type: 1 as const }))) {
     requireOn: async () => {},
   });
   // The signed entry must complete before ordinary App authentication is considered.
-  app.use('/api/*', (c) => c.json({ error: 'ordinary-auth-required' }, 401));
+  app.use('/api/*', async (c) => c.json({ error: 'ordinary-auth-required' }, 401));
   return { app, handle, recoverAttention };
 }
 
@@ -190,9 +190,11 @@ describe('signed Discord HTTP entry', () => {
     expect(ApiErrorSchema.parse(tamperedBody)).toEqual(tamperedBody);
     expect(refused.handle).not.toHaveBeenCalled();
 
-    const failed = fixture(async () => {
-      throw new Error('raw discord failure');
-    });
+    const failed = fixture(
+      vi.fn(async () => {
+        throw new Error('raw discord failure');
+      })
+    );
     const processed = await failed.app.request('/api/channels/discord/interactions', {
       method: 'POST',
       body,

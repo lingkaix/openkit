@@ -58,7 +58,9 @@ describe('Codex subscription quota management', () => {
         },
       ],
     });
-    if (quota.availability !== 'available') throw new Error('Expected available quota.');
+    if (!quota || quota.availability !== 'available') {
+      throw new Error('Expected available quota.');
+    }
     expect(quota.windows[0]).not.toHaveProperty('label');
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0]?.[0]).toBe(usageUrl);
@@ -280,7 +282,7 @@ describe('proveCodexCredentialCurrent', () => {
     vi.useFakeTimers();
     try {
       const pending = proveCodexCredentialCurrent(
-        { read: vi.fn(() => new Promise(() => undefined)) },
+        { read: vi.fn(async () => new Promise<never>(() => undefined)) },
         presented,
         Date.now() + 1_000
       );

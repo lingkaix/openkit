@@ -87,7 +87,7 @@ describe('Assistant resource selection configuration seam', () => {
       resources: { skillIds: ['skill-research', 'skill-review'] },
     });
     writeFileSync(path, nextBytes);
-    expect((await manager.reload({ mode: 'safe' })).status).toBe('applied');
+    expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
     expect(manager.current().workspaceConfigs[0]?.config.workspace.assistant).toEqual({
       repositoryInspection: inspection,
       resources: { skillIds: ['skill-research', 'skill-review'] },
@@ -142,7 +142,7 @@ describe('Assistant resource selection configuration seam', () => {
     ]) {
       const invalidBytes = authoredSelection({ resources });
       writeFileSync(path, invalidBytes);
-      const failed = await manager.reload({ mode: 'safe' });
+      const failed = await manager.reload({ dryRun: false, mode: 'safe' });
       expect(failed.status).toBe('failed');
       expect(manager.current()).toBe(initial);
       expect(readFileSync(path, 'utf8')).toBe(invalidBytes);
@@ -150,7 +150,7 @@ describe('Assistant resource selection configuration seam', () => {
 
     const correctedBytes = authoredSelection({ resources: { skillIds: [] } });
     writeFileSync(path, correctedBytes);
-    expect((await manager.reload({ mode: 'safe' })).status).toBe('applied');
+    expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
     expect(manager.current().workspaceConfigs[0]?.config.workspace.assistant).toMatchObject({
       resources: { skillIds: [] },
     });
@@ -158,7 +158,7 @@ describe('Assistant resource selection configuration seam', () => {
 
     const removedBytes = authoredSelection();
     writeFileSync(path, removedBytes);
-    expect((await manager.reload({ mode: 'safe' })).status).toBe('applied');
+    expect((await manager.reload({ dryRun: false, mode: 'safe' })).status).toBe('applied');
     expect(loadRuntimeConfig(dataRoot).workspaceConfigs).toEqual(
       manager.current().workspaceConfigs
     );

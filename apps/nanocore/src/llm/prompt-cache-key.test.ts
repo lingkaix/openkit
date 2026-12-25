@@ -152,7 +152,10 @@ describe('PromptCacheKeyResolver', () => {
         [providerConfig({ ...provider, accountSlotId: 'other_slot' }), request],
         [providerConfig({ ...provider, subscriptionProviderId: 'xai' }), request],
         [providerConfig({ ...provider, id: 'codex-team-b' }), request],
-        [providerConfig({ ...provider, models: ['gpt-5.2'] }), { ...request, model: 'gpt-5.2' }],
+        [
+          providerConfig({ ...provider, models: ['gpt-5.2'] }),
+          responsesRequest({ ...request, model: 'gpt-5.2' }),
+        ],
       ] as const;
       const otherHint = responsesRequest({
         ...request,

@@ -31,8 +31,9 @@ function setup(api = 'openai-completions') {
   });
   const models = createModels();
   models.setProvider(faux.provider);
-  const provider = {
+  const provider: ResolvedLLMProviderConfig = {
     id: 'profile',
+    displayName: 'Profile',
     adapterId: 'independent',
     apiKey: 'explicit',
     baseUrl: null,
@@ -42,7 +43,7 @@ function setup(api = 'openai-completions') {
       chatCompletions: api === 'openai-completions' ? 'native' : 'bridged',
       responses: api === 'openai-completions' ? 'bridged' : 'native',
     },
-  } as ResolvedLLMProviderConfig;
+  };
   const client = new PiAiGatewayClient({ models });
   return { faux, models, provider, client };
 }
@@ -70,8 +71,9 @@ it.each([
     stock.id === 'openai-codex'
       ? `synthetic.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture' } })).toString('base64url')}.synthetic`
       : 'sk-FAKE_419a';
-  const provider = {
+  const provider: ResolvedLLMProviderConfig = {
     id: 'stock-profile',
+    displayName: 'Stock Profile',
     adapterId: stock.id,
     apiKey: credential,
     baseUrl: null,
@@ -81,7 +83,7 @@ it.each([
       chatCompletions: model!.api === 'anthropic-messages' ? 'native' : 'bridged',
       responses: model!.api === 'anthropic-messages' ? 'bridged' : 'native',
     },
-  } as ResolvedLLMProviderConfig;
+  };
   const payloads: Record<string, unknown>[] = [];
   const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
     const compressed = new Headers(init?.headers).get('content-encoding') === 'zstd';
@@ -229,15 +231,16 @@ it.each(
       .getModels()
       .find((model) => model.provider === stock.id && model.id === 'gemini-2.5-flash')!;
     expect(model.api).toBe('google-generative-ai');
-    const provider = {
+    const provider: ResolvedLLMProviderConfig = {
       id: 'google-profile',
+      displayName: 'Google Profile',
       adapterId: stock.id,
       apiKey: 'synthetic',
       baseUrl: null,
       models: [model.id],
       requiresApiKey: true,
       gatewayCapabilities: { chatCompletions: 'native', responses: 'bridged' },
-    } as ResolvedLLMProviderConfig;
+    };
     const client = new PiAiGatewayClient({ models });
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(
       async () =>
@@ -509,15 +512,16 @@ describe('Gateway stock IR convergence', () => {
       models.setProvider(xaiProvider());
       const model = models.getModel('xai', 'grok-4.7');
       expect(model?.api).toBe('openai-responses');
-      const provider = {
+      const provider: ResolvedLLMProviderConfig = {
         id: 'stock-profile',
+        displayName: 'Stock Profile',
         adapterId: 'xai',
         apiKey: 'synthetic',
         baseUrl: null,
         models: ['grok-4.7'],
         requiresApiKey: true,
         gatewayCapabilities: { chatCompletions: 'bridged', responses: 'native' },
-      } as ResolvedLLMProviderConfig;
+      };
       const reasoning = {
         type: 'reasoning',
         id: 'rs_fixture',
@@ -783,15 +787,16 @@ describe('Gateway stock IR convergence', () => {
       const models = createModels();
       models.setProvider(xaiProvider());
       expect(models.getModel('xai', 'grok-4.7')?.api).toBe('openai-responses');
-      const provider = {
+      const provider: ResolvedLLMProviderConfig = {
         id: 'stock-profile',
+        displayName: 'Stock Profile',
         adapterId: 'xai',
         apiKey: 'synthetic',
         baseUrl: null,
         models: ['grok-4.7'],
         requiresApiKey: true,
         gatewayCapabilities: { chatCompletions: 'bridged', responses: 'native' },
-      } as ResolvedLLMProviderConfig;
+      };
       const first = {
         type: 'reasoning',
         id: 'rs_first',

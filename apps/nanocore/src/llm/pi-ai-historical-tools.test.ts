@@ -37,15 +37,16 @@ function fixture(stock = false) {
   const models = createModels();
   models.setProvider(stock ? openaiProvider() : faux.provider);
   const model = stock ? 'gpt-5.4' : 'physical';
-  const provider = {
+  const provider: ResolvedLLMProviderConfig = {
     id: 'fixture-profile',
+    displayName: 'Fixture Profile',
     adapterId: stock ? 'openai' : 'fixture',
     apiKey: 'synthetic',
     baseUrl: null,
     models: [model],
     requiresApiKey: true,
     gatewayCapabilities: { chatCompletions: 'bridged', responses: 'native' },
-  } as ResolvedLLMProviderConfig;
+  };
   const client = new PiAiGatewayClient({ models });
   const dispatcher = new LLMGatewayProviderDispatcher({ piAiClient: client });
   return { faux, client, dispatcher, provider, model };
@@ -90,7 +91,7 @@ describe('native historical pairs are context without callable authority', () =>
     async ({ kind, anchored }) => {
       const { faux, dispatcher, provider, model } = fixture();
       faux.setResponses([fauxAssistantMessage('summary')]);
-      const input = [
+      const input: Array<Record<string, unknown>> = [
         ...(anchored ? [emptyPrefix] : []),
         ...pair(kind, '', 'default'),
         ...pair(kind, 'left', 'left'),
@@ -310,7 +311,7 @@ describe('native historical pairs are context without callable authority', () =>
             const run = async () => {
               if (!stream) {
                 const response = await client.createResponses(provider, request);
-                for (const item of response.output)
+                for (const item of response.output ?? [])
                   if (item.type === `${kind}_call`) executeTool(item);
                 return;
               }
@@ -455,7 +456,12 @@ describe('native historical pairs are context without callable authority', () =>
       let wire = '';
       const executeTool = vi.fn();
       try {
-        const request = { model, input: [emptyPrefix, ...pair()], tools: [], stream };
+        const request = {
+          model,
+          input: [emptyPrefix, ...pair()] as Array<Record<string, unknown>>,
+          tools: [],
+          stream,
+        };
         // Give this new call real current authority, so syntax rather than historical authority decides refusal.
         request.input[0] = {
           ...emptyPrefix,
@@ -464,7 +470,7 @@ describe('native historical pairs are context without callable authority', () =>
         const run = async () => {
           if (!stream) {
             const response = await client.createResponses(provider, request);
-            for (const item of response.output)
+            for (const item of response.output ?? [])
               if (item.type === 'function_call' || item.type === 'custom_tool_call')
                 executeTool(item);
             return;

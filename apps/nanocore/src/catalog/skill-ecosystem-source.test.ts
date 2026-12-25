@@ -413,10 +413,11 @@ describe('remote ecosystem Skill acquisition', () => {
     const realBufferToString = Buffer.prototype.toString;
     const toStringSpy = vi.spyOn(Buffer.prototype, 'toString').mockImplementation(function (
       this: Buffer,
-      encoding?: BufferEncoding,
-      start?: number,
-      end?: number
+      ...args: unknown[]
     ) {
+      const encoding = typeof args[0] === 'string' ? (args[0] as BufferEncoding) : undefined;
+      const start = typeof args[1] === 'number' ? args[1] : undefined;
+      const end = typeof args[2] === 'number' ? args[2] : undefined;
       if (recordBase64 && encoding === 'base64') {
         const sliceLen =
           start === undefined && end === undefined

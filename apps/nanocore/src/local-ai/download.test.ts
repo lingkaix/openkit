@@ -35,7 +35,7 @@ describe('speech artifact download', () => {
     let fetches = 0;
     const fetchImpl: typeof fetch = async () => {
       fetches += 1;
-      return new Response(body);
+      return new Response(new Uint8Array(body));
     };
     await ensureArtifact(dataRoot, artifact, fetchImpl);
     expect(directoryContainsFiles(join(localAiRoot(dataRoot), 'models/sample'))).toBe(true);
@@ -48,7 +48,7 @@ describe('speech artifact download', () => {
     const body = Buffer.from('good');
     const artifact = pinned(body, 'models/sample');
     const signal = AbortSignal.abort();
-    const fetchImpl: typeof fetch = async () => new Response(body);
+    const fetchImpl: typeof fetch = async () => new Response(new Uint8Array(body));
     await expect(ensureArtifact(dataRoot, artifact, fetchImpl, undefined, signal)).rejects.toThrow(
       /cancelled/
     );
@@ -75,14 +75,16 @@ function pinned(body: Buffer, publishPath: string): LocalArtifact {
 }
 
 function fetchOf(body: Buffer): typeof fetch {
-  return async () => new Response(body);
+  return async () => new Response(new Uint8Array(body));
 }
 
 function gzipArchive(entries: Record<string, string>): Promise<Buffer> {
   const tar = pack();
   const chunks: Buffer[] = [];
   const done = new Promise<Buffer>((resolve, reject) => {
-    tar.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+    tar.on('data', (chunk: unknown) => {
+      if (chunk instanceof Uint8Array) chunks.push(Buffer.from(chunk));
+    });
     tar.on('end', () => resolve(gzipSync(Buffer.concat(chunks))));
     tar.on('error', reject);
   });

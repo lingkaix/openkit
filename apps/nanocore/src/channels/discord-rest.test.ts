@@ -26,7 +26,7 @@ describe('Discord REST private attention transport', () => {
       discordUserId,
       appPath,
       automation: true,
-      beforeSend: () => true,
+      beforeSend: async () => true,
     });
     expect(JSON.parse(fetch.mock.calls[1]![1]!.body as string)).toEqual({
       content: `OpenKit security: action needed within 24 hours.\nOpen OpenKit: https://openkit.example${appPath}`,
@@ -40,7 +40,7 @@ describe('Discord REST private attention transport', () => {
       .fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(dm())
       .mockResolvedValueOnce(Response.json({ id: '423456789012345678', channel_id: channelId }));
-    const beforeSend = vi.fn(() => true);
+    const beforeSend = vi.fn(async () => true);
     const transport = createDiscordRestTransport({
       publicBaseUrl: 'https://openkit.example',
       resolveBotToken: async () => 'fake-discord-bot-token',
@@ -76,8 +76,13 @@ describe('Discord REST private attention transport', () => {
       fetch,
     });
     expect(
-      (await transport.sendAttention({ discordUserId, appPath: '/app', beforeSend: () => true }))
-        .status
+      (
+        await transport.sendAttention({
+          discordUserId,
+          appPath: '/app',
+          beforeSend: async () => true,
+        })
+      ).status
     ).toBe('failed-no-send');
     expect(fetch).not.toHaveBeenCalled();
     const ready = createDiscordRestTransport({
@@ -90,13 +95,13 @@ describe('Discord REST private attention transport', () => {
         await ready.sendAttention({
           discordUserId,
           appPath: '//attacker.example/',
-          beforeSend: () => true,
+          beforeSend: async () => true,
         })
       ).status
     ).toBe('failed-no-send');
     expect(fetch).not.toHaveBeenCalled();
     expect(
-      (await ready.sendAttention({ discordUserId, appPath: '/app', beforeSend: () => false }))
+      (await ready.sendAttention({ discordUserId, appPath: '/app', beforeSend: async () => false }))
         .status
     ).toBe('failed-no-send');
     expect(fetch).toHaveBeenCalledTimes(1);
@@ -104,7 +109,8 @@ describe('Discord REST private attention transport', () => {
       Response.json({ id: channelId, type: 3, recipients: [{ id: discordUserId }] })
     );
     expect(
-      (await ready.sendAttention({ discordUserId, appPath: '/app', beforeSend: () => true })).status
+      (await ready.sendAttention({ discordUserId, appPath: '/app', beforeSend: async () => true }))
+        .status
     ).toBe('failed-no-send');
     expect(fetch).toHaveBeenCalledTimes(2);
   });
@@ -131,7 +137,7 @@ describe('Discord REST private attention transport', () => {
       const result = await transport.sendAttention({
         discordUserId,
         appPath: '/app',
-        beforeSend: () => true,
+        beforeSend: async () => true,
       });
       expect(result.status).toBe('delivery-unknown');
       expect(JSON.stringify(result)).not.toMatch(/secret|private upstream|fake-token/);
@@ -150,7 +156,11 @@ describe('Discord REST private attention transport', () => {
       fetch,
     });
     expect(
-      await transport.sendAttention({ discordUserId, appPath: '/app', beforeSend: () => true })
+      await transport.sendAttention({
+        discordUserId,
+        appPath: '/app',
+        beforeSend: async () => true,
+      })
     ).toEqual({ status: 'failed-no-send', code: 'discord_message_rejected' });
   });
 });

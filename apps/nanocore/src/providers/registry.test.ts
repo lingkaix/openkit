@@ -48,7 +48,6 @@ describe('ProviderRegistry', () => {
         baseUrl: 'https://FAKE_user:FAKE_password@example.com/v1',
         defaultModel: 'gpt-5.1',
         displayName: 'Redacted Provider',
-        gatewayCapabilities: { chatCompletions: 'native', responses: 'bridged' },
         id: 'redacted',
         kind: 'direct',
         models: ['gpt-5.1'],
