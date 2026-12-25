@@ -1080,10 +1080,55 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       .run(goalId, goalThreadId, JSON.stringify(goalPayload));
     f.fixture.workspace
       .prepare(
+        `INSERT INTO goal_cards (card_id, goal_id, payload_json, schema_version)
+         VALUES (?, ?, ?, 1)`
+      )
+      .run(
+        cardId,
+        goalId,
+        JSON.stringify({
+          schemaVersion: 1,
+          goalId,
+          cardId,
+          description: 'Ship one bounded card',
+          priority: 1,
+          revision: 1,
+          cancelled: false,
+          cancellationReason: null,
+          stopping: null,
+          createdAt: BASE_TIME,
+          updatedAt: BASE_TIME,
+        })
+      );
+    f.fixture.workspace
+      .prepare(
         `INSERT INTO goal_card_tasks (thread_id, goal_id, card_id, payload_json, schema_version)
          VALUES (?, ?, ?, ?, 1)`
       )
       .run(f.threadA, goalId, cardId, JSON.stringify(taskLinkPayload));
+    f.fixture.workspace
+      .prepare(`UPDATE control_threads SET task_instances_json = ? WHERE id = ?`)
+      .run(
+        JSON.stringify({
+          [f.threadA]: {
+            taskId: f.threadA,
+            workspaceId: f.fixture.workspaceId,
+            dbGeneration: 1,
+            threadId: f.threadA,
+            agentScopeKey: `ws:${f.fixture.workspaceId}:1:task:${f.threadA}`,
+            originalKey: `task-create:${f.threadA}`,
+            state: 'Active',
+            revision: 1,
+            parent: { kind: 'goal', goalId, cardId },
+            target_terminal: null,
+            terminalReason: null,
+            cleanup_unresolved: false,
+            unresolvedIds: [],
+            terminalReceiptKey: null,
+          },
+        }),
+        f.threadA
+      );
 
     // Goal Task resident + ordinary Task candidate of same person & Agent -> separate Sandbox!
     const decision = await evaluateSandboxSharingAdmission({
