@@ -119,9 +119,8 @@ it('Personal Memory: keeps what the person told as a Proposal, in a run that no 
       task = given(request);
       // The model may name any state and time. Core sets them.
       const content = text('Tea', 'My favourite tea is jasmine.')
-        .replace('openkit_status: "active"', 'openkit_status: "draft"')
         .replace('status: "stable"', 'status: "draft"')
-        .replace('source_refs: []', `source_refs: ["${task.information.reference}"]`);
+        .replace('sources: []', `sources: [{"resource": "${task.information.reference}"}]`);
       return edit({ path: 'tea.md', content });
     },
     () => finish('The favourite tea.')
@@ -154,10 +153,9 @@ it('Personal Memory: keeps what the person told as a Proposal, in a run that no 
   ok(await self('memory.proposal.decide', accepted));
   const tea = await read('tea');
   expect(tea).toContain('My favourite tea is jasmine.');
-  expect(tea).toMatch(/^openkit_status: "?active"?$/m);
   expect(tea).toMatch(/^status: "?stable"?$/m);
-  const created = /^created_at: "?([^"\n]+)"?$/m.exec(tea)![1]!;
-  expect(created >= began).toBe(true);
+  const generatedAt = /\bat:\s*"?([^"\n,}]+)"?/m.exec(tea)![1]!;
+  expect(generatedAt >= began).toBe(true);
 });
 
 it('Personal Memory: answers a repeat with the same result and asks no model again', async () => {
@@ -285,15 +283,14 @@ it('Personal Memory: publishes on the authority that the person gave, and an edi
     const { pageId } = given(request).pages.find(({ path }: Any) => path === 'tea.md');
     return use('knowledge_page_read', { pageId });
   };
-  const created = /^created_at: .*$/m;
-  const updated = /^updated_at: .*$/m;
+  const generatedAtLine = /(\bat:\s*)"?[^"\n,}]+"?/m;
 
   play(
     readTea,
     () =>
       edit({
         path: 'tea.md',
-        content: before.replace(updated, 'updated_at: "2030-01-01T00:00:00.000Z"'),
+        content: before.replace(generatedAtLine, '$1"2030-01-01T00:00:00.000Z"'),
       }),
     () => finish('Only a time.')
   );
@@ -304,7 +301,7 @@ it('Personal Memory: publishes on the authority that the person gave, and an edi
 
   const changed = before
     .replace('jasmine', 'oolong')
-    .replace(created, 'created_at: "2020-01-01T00:00:00.000Z"');
+    .replace(generatedAtLine, '$1"2020-01-01T00:00:00.000Z"');
   play(
     readTea,
     () => edit({ path: 'tea.md', content: changed }),
@@ -314,8 +311,7 @@ it('Personal Memory: publishes on the authority that the person gave, and an edi
   expect(result).toMatchObject({ outcome: 'published', summary: 'Another tea.' });
   const after = await read('tea');
   expect(after).toContain('My favourite tea is oolong.');
-  expect(after.match(created)![0]).toBe(before.match(created)![0]);
-  expect(after.match(updated)![0] > before.match(updated)![0]).toBe(true);
+  expect(after.match(generatedAtLine)![0] > before.match(generatedAtLine)![0]).toBe(true);
 
   // The authority does not reach what the person forgot.
   const forgotten = ok(

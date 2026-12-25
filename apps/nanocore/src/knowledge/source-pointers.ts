@@ -10,6 +10,8 @@ import { WorkOwnershipViolationError } from '../storage/fs-layout.js';
 
 import { NotebookError } from './notebook-error.js';
 import {
+  extractOkfGenerated,
+  OKF_PROFILE_KEYS,
   type ParseScopeKnowledgeSchemaResult,
   parseOkfDocument,
   parseScopeKnowledgeSchema,
@@ -49,7 +51,9 @@ export function decodeSourcePointer(input: {
       throw new NotebookError('recovery_required');
     const schema = input.parsedSchema ?? parseScopeKnowledgeSchema(scopeSchemaText);
     if (!schema.ok) throw new NotebookError('recovery_required');
-    const declaredScope = KnowledgeOwnerScopeSchema.safeParse(parsed.document.frontmatter.scope);
+    const declaredScope = KnowledgeOwnerScopeSchema.safeParse(
+      parsed.document.frontmatter[OKF_PROFILE_KEYS.scope]
+    );
     const profile = validateScopeKnowledgeSchema(
       parsed.document,
       schema.schema,
@@ -57,7 +61,10 @@ export function decodeSourcePointer(input: {
     );
     if (profile.conformance !== 'scope-schema-valid' || profile.errors.length)
       throw new NotebookError('recovery_required');
-    const fields = SourcePointerFieldsSchema.parse(parsed.document.frontmatter);
+    const rawSource = parsed.document.frontmatter[OKF_PROFILE_KEYS.source];
+    const fields = SourcePointerFieldsSchema.parse(rawSource);
+    const generated = extractOkfGenerated(parsed.document);
+    if (!generated) throw new NotebookError('recovery_required');
     const source = SourceMetadataSchema.parse({
       id,
       kind: fields.sourceKind,
@@ -68,8 +75,8 @@ export function decodeSourcePointer(input: {
       originatingTurnId: fields.originatingTurnId,
       originatingFileId: fields.originatingFileId,
       capturedAt: fields.capturedAt,
-      createdAt: parsed.document.frontmatter.created_at,
-      updatedAt: parsed.document.frontmatter.updated_at,
+      createdAt: fields.capturedAt,
+      updatedAt: generated.at,
     });
     // SourceSummary.scope owns this record; a locator inside its content cannot select that owner.
     if (declaredScope.success && !isDeepStrictEqual(declaredScope.data, ownerScope)) {
@@ -115,20 +122,18 @@ export function serializeSourcePointer(input: {
   const schema = parseScopeKnowledgeSchema(scopeSchemaText);
   if (!schema.ok) throw new NotebookError('recovery_required');
   const content = `---\n${stringify({
-    okf_version: '0.2',
     type: 'SourceSummary',
     title: source.title,
-    schema_version: schema.schema.schemaVersion,
-    openkit_status: 'active',
-    scope: ownerScope,
-    required_features: [...REQUIRED_SCOPED_KNOWLEDGE_FEATURES],
-    source_refs: [],
-    review_state: 'user-authored',
-    sensitivity: ownerScope.kind === 'user' ? 'confidential' : 'internal',
-    freshness: 'current',
-    created_at: source.createdAt,
-    updated_at: source.updatedAt,
-    ...fields,
+    status: 'stable',
+    sources: [],
+    generated: { by: 'process:openkit', at: source.updatedAt },
+    [OKF_PROFILE_KEYS.schemaVersion]: schema.schema.schemaVersion,
+    [OKF_PROFILE_KEYS.scope]: ownerScope,
+    [OKF_PROFILE_KEYS.requiredFeatures]: [...REQUIRED_SCOPED_KNOWLEDGE_FEATURES],
+    [OKF_PROFILE_KEYS.reviewState]: 'user-authored',
+    [OKF_PROFILE_KEYS.sensitivity]: ownerScope.kind === 'user' ? 'confidential' : 'internal',
+    [OKF_PROFILE_KEYS.freshness]: 'unknown',
+    [OKF_PROFILE_KEYS.source]: fields,
     ...(input.description === undefined ? {} : { description: input.description }),
     ...(input.tags === undefined ? {} : { tags: [...input.tags] }),
   })}---\n${input.summary ?? ''}`;

@@ -134,8 +134,8 @@ const collapsed = (title: string) => title.replace(/\s+/g, ' ').trim();
 function duplicateTitles(pages: readonly NotebookPage[]): RepairSuggestions {
   const byTitle = new Map<string, NotebookPage[]>();
   for (const page of pages) {
-    const state = page.document && stringFrontmatterField(page.document, 'openkit_status');
-    if (!page.document || ['archived', 'superseded'].includes(state ?? '')) continue;
+    const state = page.document && stringFrontmatterField(page.document, 'status');
+    if (!page.document || state === 'deprecated') continue;
     const key = collapsed(pageTitle(page)).toLowerCase();
     byTitle.set(key, [...(byTitle.get(key) ?? []), page]);
   }

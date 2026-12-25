@@ -47,17 +47,15 @@ function makePage(title: string, body: string, workspaceId: string, reviewState 
     '---',
     'type: "KnowledgePage"',
     `title: ${JSON.stringify(title)}`,
-    'schema_version: "openkit-scope-knowledge-schema-v1"',
-    'openkit_status: "active"',
     'status: "stable"',
-    `scope: ${JSON.stringify({ kind: 'workspace', workspaceId })}`,
-    'required_features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
-    'source_refs: []',
-    `review_state: ${JSON.stringify(reviewState)}`,
-    'sensitivity: "normal"',
-    'freshness: "current"',
-    `created_at: "${authored}"`,
-    `updated_at: "${authored}"`,
+    'sources: []',
+    `generated: ${JSON.stringify({ by: 'human:fixture', at: authored })}`,
+    'x-openkit-schema-version: "openkit-scope-knowledge-schema-v2"',
+    `x-openkit-scope: ${JSON.stringify({ kind: 'workspace', workspaceId })}`,
+    'x-openkit-required-features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
+    `x-openkit-review-state: ${JSON.stringify(reviewState)}`,
+    'x-openkit-sensitivity: "normal"',
+    'x-openkit-freshness: "unknown"',
     '---',
     body,
     '',
@@ -329,7 +327,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       'Proposed guidance',
       fixture.workspaceId,
       'accepted'
-    ).replace('source_refs: []', `source_refs: ${JSON.stringify([sourceUri])}`);
+    ).replace('sources: []', `sources: ${JSON.stringify([{ resource: sourceUri }])}`);
     const draft = await ops['knowledge.proposal.draft'](
       {
         workspaceId: fixture.workspaceId,
@@ -462,7 +460,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       'Initial proposed guidance',
       fixture.workspaceId,
       'accepted'
-    ).replace('source_refs: []', `source_refs: ${JSON.stringify([launchUri])}`);
+    ).replace('sources: []', `sources: ${JSON.stringify([{ resource: launchUri }])}`);
     const draft1 = await ops['knowledge.proposal.draft'](
       {
         workspaceId: fixture.workspaceId,
@@ -546,7 +544,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       'Proposed second page',
       fixture.workspaceId,
       'accepted'
-    ).replace('source_refs: []', `source_refs: ${JSON.stringify([launchUri])}`);
+    ).replace('sources: []', `sources: ${JSON.stringify([{ resource: launchUri }])}`);
     const draft2 = await ops['knowledge.proposal.draft'](
       {
         workspaceId: fixture.workspaceId,
@@ -710,8 +708,8 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       docPage.contentDigest
     );
     const propBytes = makePage('Checked', 'Body', fixture.workspaceId, 'accepted').replace(
-      'source_refs: []',
-      `source_refs: ${JSON.stringify([docUri])}`
+      'sources: []',
+      `sources: ${JSON.stringify([{ resource: docUri }])}`
     );
     const drafted = await ops['knowledge.proposal.draft'](
       {
@@ -826,7 +824,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       'New draft text',
       fixture.workspaceId,
       'accepted'
-    ).replace('source_refs: []', `source_refs: ${JSON.stringify([launchUri])}`);
+    ).replace('sources: []', `sources: ${JSON.stringify([{ resource: launchUri }])}`);
     await expect(
       ops['knowledge.proposal.draft'](
         {
@@ -898,8 +896,8 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         );
       const command = { workspaceId, requestId: randomUUID() };
       const proposed = makePage('Proposed', 'Body', workspaceId, 'accepted').replace(
-        'source_refs: []',
-        `source_refs: ${JSON.stringify([sourceUri])}`
+        'sources: []',
+        `sources: ${JSON.stringify([{ resource: sourceUri }])}`
       );
       const start = {
         'knowledge.source.register': () =>
@@ -993,8 +991,8 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       digestOf(launchText)
     );
     const propBytes = makePage('CorruptTarget', 'Body', fixture.workspaceId, 'accepted').replace(
-      'source_refs: []',
-      `source_refs: ${JSON.stringify([launchUri])}`
+      'sources: []',
+      `sources: ${JSON.stringify([{ resource: launchUri }])}`
     );
     const draft = await ops['knowledge.proposal.draft'](
       {
@@ -1110,7 +1108,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
           'Private Heron',
           'Private heron sighting details.',
           fixture.workspaceId
-        ).replace('source_refs: []', `source_refs: ${JSON.stringify([privateRef])}`),
+        ).replace('sources: []', `sources: ${JSON.stringify([{ resource: privateRef }])}`),
       },
       ownerCtx
     );
@@ -1542,8 +1540,8 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       docPage.contentDigest
     );
     const propBytes = makePage('Agreed', 'Body', fixture.workspaceId, 'accepted').replace(
-      'source_refs: []',
-      `source_refs: ${JSON.stringify([docUri])}`
+      'sources: []',
+      `sources: ${JSON.stringify([{ resource: docUri }])}`
     );
     const draft = await ops['knowledge.proposal.draft'](
       {

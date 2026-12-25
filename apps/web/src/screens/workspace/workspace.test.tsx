@@ -5314,14 +5314,14 @@ describe('Knowledge (board 14)', () => {
 
     await user.click(await screen.findByRole('button', { name: `Edit ${KNOWLEDGE_ENTRY.title}` }));
     const save = screen.getByRole('button', { name: 'Save changes' });
-    expect(screen.getByText('State: active')).toBeInTheDocument();
+    expect(screen.getByText('State: stable')).toBeInTheDocument();
     expect(save).toBeDisabled();
 
     await selectListedOption(
       user,
       document.body,
       'Page state',
-      'Archived — kept, not retrieved by default'
+      'Deprecated — kept, not retrieved by default'
     );
     expect(save).toBeEnabled();
     await user.click(save);
@@ -5338,15 +5338,15 @@ describe('Knowledge (board 14)', () => {
             content: patchKnowledgePageTitleBody({
               path: KNOWLEDGE_LIST_PAGE.path,
               content: KNOWLEDGE_LIST_PAGE.content,
-              state: 'archived',
+              state: 'deprecated',
             }),
           },
         ],
       })
     );
-    const archived = updateKnowledge.mock.calls[0]?.[0]?.changes[0]?.content;
-    expect(archived).toContain('openkit_status: archived');
-    expect(archived).toContain('status: deprecated');
+    const deprecated = updateKnowledge.mock.calls[0]?.[0]?.changes[0]?.content;
+    expect(deprecated).toContain('status: deprecated');
+    expect(deprecated).not.toContain('openkit_status:');
   });
 
   it('lets an authorized user create a draft page from the add form', async () => {
@@ -5364,8 +5364,8 @@ describe('Knowledge (board 14)', () => {
 
     await waitFor(() => expect(createKnowledge).toHaveBeenCalled());
     const content = createKnowledge.mock.calls[0]?.[0]?.content;
-    expect(content).toContain('openkit_status: draft');
     expect(content).toContain('status: draft');
+    expect(content).not.toContain('openkit_status:');
   });
 
   it('keeps update intent and cached bytes until a failed authoritative refetch is retried', async () => {

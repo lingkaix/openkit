@@ -17,12 +17,11 @@ type EditCommand = Parameters<CoreClient['operations']['knowledge.notebook.updat
   requestId: string;
 };
 
-/** Human-facing label for one selectable page state. */
+/** Human-facing label for one selectable OKF 0.3 page status. */
 const PAGE_STATE_LABEL = {
-  active: 'Active — default retrieval includes it',
-  archived: 'Archived — kept, not retrieved by default',
+  stable: 'Stable — default retrieval includes it',
   draft: 'Draft — not retrieved by default',
-  superseded: 'Superseded — replaced by another page',
+  deprecated: 'Deprecated — kept, not retrieved by default',
 } satisfies Record<KnowledgePageState, string>;
 
 const PAGE_STATE_OPTIONS = KNOWLEDGE_PAGE_STATES.map((state) => ({

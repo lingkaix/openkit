@@ -16,6 +16,9 @@ import {
   knowledgePageContentDigest,
 } from './knowledge-test-fixtures';
 
+const FIXTURE_NOTEBOOK_REVISION = '1'.repeat(64);
+const FIXTURE_NOTEBOOK_REVISION_NEXT = '2'.repeat(64);
+const FIXTURE_CITATION_REVISION = '3'.repeat(64);
 const TIMESTAMP = '2026-10-16T00:00:00.000Z';
 const WORKSPACE_ID = allocateEntityId('ws');
 const KNOWLEDGE_BASE_ID = allocateEntityId('kb');
@@ -66,7 +69,7 @@ function renderKnowledgeScreen(page = PAGE) {
         case operationHttpPath('knowledge.notebook.list'):
           body = {
             knowledgeBaseId: KNOWLEDGE_BASE_ID,
-            notebookRevision: 'notebook-fixture-revision',
+            notebookRevision: FIXTURE_NOTEBOOK_REVISION,
             pages: [page],
           };
           break;
@@ -285,7 +288,7 @@ function register_knowledge_citations_test_tsx_1() {
 
   const CITATION = {
     reference: { scopeId: WORKSPACE_PAGE_SCOPE, objectId: PAGE.id },
-    revision: 'reading-room-revision-fixture',
+    revision: FIXTURE_CITATION_REVISION,
     contentDigest: PAGE.contentDigest,
     observedAt: TIMESTAMP,
     sourceCitations: [],
@@ -346,7 +349,7 @@ function register_knowledge_citations_test_tsx_1() {
             if (pageRead) return pageRead();
             body = {
               knowledgeBaseId: KNOWLEDGE_BASE_ID,
-              notebookRevision: 'notebook-fixture-revision',
+              notebookRevision: FIXTURE_NOTEBOOK_REVISION,
               pages: [UNRELATED_PAGE, PAGE],
             };
             break;
@@ -688,7 +691,7 @@ function register_knowledge_source_link_test_tsx_2() {
           case operationHttpPath('knowledge.notebook.list'):
             body = {
               knowledgeBaseId: KNOWLEDGE_BASE_ID,
-              notebookRevision: 'notebook-fixture-revision',
+              notebookRevision: FIXTURE_NOTEBOOK_REVISION,
               pages: creates
                 .filter((command) => command.workspaceId === request.workspaceId)
                 .map((command) => ({
@@ -735,7 +738,7 @@ function register_knowledge_source_link_test_tsx_2() {
               outcome: 'published',
               ownerScope: { kind: 'workspace', workspaceId: request.workspaceId },
               baseRevision: request.baseRevision,
-              notebookRevision: 'notebook-fixture-revision-next',
+              notebookRevision: FIXTURE_NOTEBOOK_REVISION_NEXT,
               changedPageIds: [request.path.replace(/\.md$/, '')],
               receiptRef: {
                 operation: 'knowledge.notebook.create',
@@ -823,7 +826,7 @@ function register_knowledge_source_link_test_tsx_2() {
       await waitFor(() => expect(creates).toHaveLength(1));
       expect(creates[0]).toMatchObject({
         workspaceId: WORKSPACE_A,
-        baseRevision: 'notebook-fixture-revision',
+        baseRevision: FIXTURE_NOTEBOOK_REVISION,
         path: expect.stringMatching(/^notes\/.+\.md$/),
         summary: expect.stringMatching(/^Create notes\/.+\.md$/),
       });
@@ -849,7 +852,7 @@ function register_knowledge_source_link_test_tsx_2() {
       });
       expect(creates[0]?.content).toContain(`title: ${PAGE.title}`);
       expect(creates[0]?.content).toContain(CONTENT);
-      expect(creates[0]?.content).toContain('source_refs: []');
+      expect(creates[0]?.content).toContain('sources: []');
       const paths = fetch.mock.calls.map(([input]) => new URL(String(input)).pathname);
       expect(paths).not.toContain(operationHttpPath('knowledge.source.register'));
       await waitFor(() => expect(screen.queryByText('New notebook page')).not.toBeInTheDocument());
@@ -885,7 +888,7 @@ function register_knowledge_source_link_test_tsx_2() {
         path: expect.stringMatching(/^notes\/.+\.md$/),
       });
       expect(creates[0]?.content).toContain(CONTENT);
-      expect(creates[0]?.content).toContain('source_refs: []');
+      expect(creates[0]?.content).toContain('sources: []');
     });
 
     it('does not offer a foreign Workspace Source returned in the current catalog', async () => {
@@ -1042,11 +1045,11 @@ function register_notebook_history_test_tsx_3() {
 
   const USER = 'usr_00000000-0000-7000-8000-000000000002';
 
-  const BASE = 'a'.repeat(40);
+  const BASE = 'a'.repeat(64);
 
-  const FROM = 'b'.repeat(40);
+  const FROM = 'b'.repeat(64);
 
-  const PUBLISHED = 'c'.repeat(40);
+  const PUBLISHED = 'c'.repeat(64);
 
   const timestamp = '2026-10-16T00:00:00.000Z';
 
@@ -1157,7 +1160,7 @@ function register_notebook_history_test_tsx_3() {
                 producer: { kind: 'user', id: USER },
                 changedPaths: ['notes/one.md'],
               },
-              { revision: 'd'.repeat(40), parentRevision: null, availability: 'unavailable' },
+              { revision: 'd'.repeat(64), parentRevision: null, availability: 'unavailable' },
             ],
           });
         case operationHttpPath('knowledge.notebook.diff'):
@@ -1217,7 +1220,7 @@ function register_notebook_history_test_tsx_3() {
             );
           }
           if (conflictUpdate && updates.length === 1) {
-            currentRevision = 'e'.repeat(40);
+            currentRevision = 'e'.repeat(64);
             return Response.json(
               { protocolVersion: PROTOCOL_VERSION, code: 'conflict', message: 'Notebook changed.' },
               { status: 409 }
@@ -1362,7 +1365,7 @@ function register_notebook_history_test_tsx_3() {
       expect(screen.getByRole('region', { name: 'Restored notes/one.md' })).toHaveTextContent(
         'review_state: user-authored'
       );
-      expect(screen.getByText(`${'d'.repeat(40)} Unavailable`)).toBeVisible();
+      expect(screen.getByText(`${'d'.repeat(64)} Unavailable`)).toBeVisible();
       expect(f.restores).toHaveLength(0);
       expect(f.diffs.find((diff) => diff.forRestore === true)).toMatchObject({
         workspaceId: WORKSPACE,
@@ -1467,7 +1470,7 @@ function register_notebook_history_test_tsx_3() {
       expect(f.updates).toHaveLength(2);
       expect(f.updates[1]).toMatchObject({
         workspaceId: WORKSPACE,
-        baseRevision: 'e'.repeat(40),
+        baseRevision: 'e'.repeat(64),
         changes: [{ path: 'notes/one.md', content: edited }],
         summary: 'Correct the page',
       });

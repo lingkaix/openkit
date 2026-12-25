@@ -3,15 +3,16 @@ import { setImmediate as yieldToMain } from 'node:timers/promises';
 import { compareCodeUnits } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
+  extractOkfSourceReferences,
   type KnowledgeConformance,
   type KnowledgeValidationError,
   knowledgeReferenceErrors,
+  OKF_PROFILE_KEYS,
   parseKnowledgePageSourceReference,
   parseOkfDocument,
   parseScopeKnowledgeSchema,
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
-  stringListFrontmatterField,
   validateKnowledgePageCandidate,
 } from './okf.js';
 
@@ -129,7 +130,7 @@ export async function projectWorkspaceKnowledgeIndexes({
   const edges: WorkspaceKnowledgeLinkEdge[] = [];
   for (const { id, path, content, contentDigest, document } of read) {
     const conceptId = document?.conceptId ?? id;
-    const cited = (document && stringListFrontmatterField(document, 'source_refs')) ?? [];
+    const cited = (document && extractOkfSourceReferences(document)) ?? [];
     const resolvedReferences = new Set(
       cited.filter((reference) => {
         if (resolvedWork.has(reference)) return true;
@@ -148,12 +149,12 @@ export async function projectWorkspaceKnowledgeIndexes({
       registeredSources,
       knowledgeIds,
     });
-    const active = document?.frontmatter.openkit_status === 'active';
+    const active = document?.frontmatter.status === 'stable';
     const title = document && stringFrontmatterField(document, 'title');
     // Whether an accepted page counts depends on its review, which retrieval checks for each answer.
     const indexed =
       active &&
-      stringFrontmatterField(document, 'review_state') === 'user-authored' &&
+      stringFrontmatterField(document, OKF_PROFILE_KEYS.reviewState) === 'user-authored' &&
       conformance === 'scope-schema-valid' &&
       errors.length === 0;
     records.push({
@@ -228,7 +229,7 @@ function classifyReference(
   const document = {
     path: '',
     conceptId: '',
-    frontmatter: { source_refs: [reference] },
+    frontmatter: { sources: [{ resource: reference }] },
     body: '',
     reserved: false,
   };

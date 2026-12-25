@@ -51,7 +51,7 @@ export async function checkSchemaRecords(
         : parsed.ok
           ? candidate
           : parsed;
-    const state = parsed.document?.frontmatter.openkit_status;
+    const state = parsed.document?.frontmatter.status;
     records.push({
       path,
       status: errors.length === 0 ? 'valid' : state === 'draft' ? 'invalid-draft' : 'needs-review',

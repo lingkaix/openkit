@@ -53,17 +53,15 @@ function knowledgePage(
     '---',
     'type: "KnowledgePage"',
     `title: ${JSON.stringify(title)}`,
-    'schema_version: "openkit-scope-knowledge-schema-v1"',
-    'openkit_status: "active"',
     'status: "stable"',
-    `scope: ${JSON.stringify({ kind: 'workspace', workspaceId })}`,
-    'required_features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
-    `source_refs: ${JSON.stringify(sourceRef ? [sourceRef] : [])}`,
-    'review_state: "user-authored"',
-    'sensitivity: "normal"',
-    'freshness: "current"',
-    `created_at: "${authored}"`,
-    `updated_at: "${authored}"`,
+    `sources: ${JSON.stringify(sourceRef ? [{ resource: sourceRef }] : [])}`,
+    `generated: ${JSON.stringify({ by: 'human:fixture', at: authored })}`,
+    'x-openkit-schema-version: "openkit-scope-knowledge-schema-v2"',
+    `x-openkit-scope: ${JSON.stringify({ kind: 'workspace', workspaceId })}`,
+    'x-openkit-required-features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
+    'x-openkit-review-state: "user-authored"',
+    'x-openkit-sensitivity: "normal"',
+    'x-openkit-freshness: "unknown"',
     '---',
     body,
     '',
@@ -1300,5 +1298,256 @@ describe('knowledge package off-Main export and import', () => {
       await core.stop();
       await disposeCores();
     }
+  });
+
+  it('Cases 19 & 20: export and import preserve unknown keys at every level and index metadata, accept newer okf_version best-effort, and refuse unknown x-openkit-required-features', async () => {
+    const ownerId = allocateEntityId('usr');
+    const fixtureA = createStorageFixture([ownerId]);
+    fixtures.push(fixtureA);
+    const ownerCtx = makeContext(ownerId);
+    const opsA = createKnowledgeOperationImplementations({
+      dataRoot: fixtureA.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
+    const fileAdmissionA = new FileStorageAdmission(fixtureA.dataRoot, () => 0n);
+
+    const src = await opsA['knowledge.source.register'](
+      {
+        workspaceId: fixtureA.workspaceId,
+        requestId: randomUUID(),
+        kind: 'document',
+        title: 'Handbook',
+        content: 'Handbook content.',
+      },
+      ownerCtx as never
+    );
+    const listedA0 = await opsA['knowledge.notebook.list'](
+      { workspaceId: fixtureA.workspaceId },
+      ownerCtx as never
+    );
+    const richIndex = [
+      '---',
+      'okf_version: "0.3"',
+      'title: Operations bundle',
+      'description: Core operational notes.',
+      'license: CC-BY-4.0',
+      'x-acme-bundle: { tier: 2 }',
+      '---',
+      '# Operations bundle',
+      '',
+    ].join('\n');
+    const richPage = [
+      '---',
+      'type: "KnowledgePage"',
+      'title: "Launch checklist"',
+      'status: "stable"',
+      'sources:',
+      `  - resource: "source:${src.source.id}@${src.source.contentDigest}"`,
+      '    id: "handbook"',
+      '    x-acme-source-note: "kept-in-source"',
+      'generated:',
+      '  by: "human:fixture"',
+      '  at: "2026-12-01"',
+      '  x-acme-gen-note: "kept-in-generated"',
+      'verified:',
+      '  by: "human:reviewer"',
+      '  at: "2026-12-02"',
+      '  x-acme-ver-note: "kept-in-verified"',
+      'x-openkit-schema-version: "openkit-scope-knowledge-schema-v2"',
+      `x-openkit-scope: ${JSON.stringify({ kind: 'workspace', workspaceId: fixtureA.workspaceId })}`,
+      'x-openkit-required-features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
+      'x-openkit-review-state: "user-authored"',
+      'x-openkit-sensitivity: "normal"',
+      'x-openkit-freshness: "unknown"',
+      'x-openkit-future-flag: "kept-openkit-ext"',
+      'x-acme-top: { nested: [1, "two"] }',
+      '---',
+      'Launch body.',
+      '',
+    ].join('\n');
+
+    await opsA['knowledge.notebook.update'](
+      {
+        workspaceId: fixtureA.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: listedA0.notebookRevision,
+        summary: 'Add rich index and page',
+        changes: [
+          { path: 'index.md', content: richIndex },
+          { path: 'launch.md', content: richPage },
+        ],
+      },
+      ownerCtx as never
+    );
+
+    const exportStage = await createKnowledgePackageStaging(fixtureA.dataRoot);
+    const exportDir = join(exportStage.root, 'package');
+    const exported = await exportKnowledgePackageOffMain({
+      dataRoot: fixtureA.dataRoot,
+      workspaceId: fixtureA.workspaceId,
+      caller: ownerCtx.caller,
+      directory: exportDir,
+      fileAdmission: fileAdmissionA,
+    });
+
+    // Helper to pack exportDir with current manifest.json.
+    const packDir = async (dir: string, manifestObj: typeof exported.manifest) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of knowledgePackageArchive(dir, manifestObj)) {
+        chunks.push(Buffer.from(chunk));
+      }
+      return Buffer.concat(chunks);
+    };
+
+    // Case 19: export -> import into Workspace B preserves unknown keys at every level and index metadata.
+    const tar19 = await packDir(exportDir, exported.manifest);
+    const fixtureB = createStorageFixture([ownerId]);
+    fixtures.push(fixtureB);
+    const fileAdmissionB = new FileStorageAdmission(fixtureB.dataRoot, () => 0n);
+    const stageB = await createKnowledgePackageStaging(fixtureB.dataRoot);
+    const importDirB = join(stageB.root, 'package');
+    mkdirSync(importDirB, { recursive: true });
+    await stageKnowledgePackage(
+      new Request('http://local/import', {
+        method: 'POST',
+        headers: { 'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE },
+        body: tar19,
+      }),
+      importDirB,
+      fileAdmissionB
+    );
+    await importKnowledgePackageOffMain({
+      reviewRequiredPageIds: () => [],
+      dataRoot: fixtureB.dataRoot,
+      workspaceId: fixtureB.workspaceId,
+      requestId: randomUUID(),
+      caller: ownerCtx.caller,
+      actor: ownerCtx.actorRef,
+      directory: importDirB,
+      fileAdmission: fileAdmissionB,
+    });
+    await stageB.remove();
+
+    const opsB = createKnowledgeOperationImplementations({
+      dataRoot: fixtureB.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
+    const ctxB = makeContext(ownerId);
+    const listedB = await opsB['knowledge.notebook.list'](
+      { workspaceId: fixtureB.workspaceId },
+      ctxB as never
+    );
+    const snapshotB = await new KnowledgeNotebook({
+      repositoryPath: join(
+        fixtureB.dataRoot,
+        'workspaces',
+        fixtureB.workspaceId,
+        'knowledge',
+        'notebook.git'
+      ),
+      selectedRevision: listedB.notebookRevision,
+    }).readRevisionAsync(listedB.notebookRevision);
+    const importedIndex = snapshotB.files['index.md'] ?? '';
+    const importedLaunch = listedB.pages.find((p) => p.path === 'launch.md')?.content ?? '';
+    expect(importedIndex).toContain('title: Operations bundle');
+    expect(importedIndex).toContain('description: Core operational notes.');
+    expect(importedIndex).toContain('license: CC-BY-4.0');
+    expect(importedIndex).toContain('x-acme-bundle:');
+    expect(importedLaunch).toMatch(/x-openkit-future-flag:\s*"?kept-openkit-ext"?/);
+    expect(importedLaunch).toContain('x-acme-top:');
+    expect(importedLaunch).toMatch(/x-acme-source-note:\s*"?kept-in-source"?/);
+    expect(importedLaunch).toMatch(/x-acme-gen-note:\s*"?kept-in-generated"?/);
+    expect(importedLaunch).toMatch(/x-acme-ver-note:\s*"?kept-in-verified"?/);
+
+    // Case 20a: a bundle naming newer okf_version "0.4" imports best-effort.
+    const indexPath = join(exportDir, 'pages', 'index.md');
+    const newerIndex = readFileSync(indexPath, 'utf8').replace(
+      'okf_version: "0.3"',
+      'okf_version: "0.4"'
+    );
+    writeFileSync(indexPath, newerIndex);
+    const manifestPath = join(exportDir, 'manifest.json');
+    const manifest20a = JSON.parse(readFileSync(manifestPath, 'utf8')) as typeof exported.manifest;
+    const idxEntry = manifest20a.contentInventory.find((item) => item.path === 'pages/index.md')!;
+    idxEntry.contentDigest = `sha256:${sha256Hex(newerIndex)}`;
+    idxEntry.byteLength = Buffer.byteLength(newerIndex);
+    writeFileSync(manifestPath, `${JSON.stringify(manifest20a, null, 2)}\n`);
+    const tar20a = await packDir(exportDir, manifest20a);
+
+    const fixtureC = createStorageFixture([ownerId]);
+    fixtures.push(fixtureC);
+    const fileAdmissionC = new FileStorageAdmission(fixtureC.dataRoot, () => 0n);
+    const stageC = await createKnowledgePackageStaging(fixtureC.dataRoot);
+    const importDirC = join(stageC.root, 'package');
+    mkdirSync(importDirC, { recursive: true });
+    await stageKnowledgePackage(
+      new Request('http://local/import', {
+        method: 'POST',
+        headers: { 'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE },
+        body: tar20a,
+      }),
+      importDirC,
+      fileAdmissionC
+    );
+    await expect(
+      importKnowledgePackageOffMain({
+        reviewRequiredPageIds: () => [],
+        dataRoot: fixtureC.dataRoot,
+        workspaceId: fixtureC.workspaceId,
+        requestId: randomUUID(),
+        caller: ownerCtx.caller,
+        actor: ownerCtx.actorRef,
+        directory: importDirC,
+        fileAdmission: fileAdmissionC,
+      })
+    ).resolves.toMatchObject({ workspaceId: fixtureC.workspaceId });
+    await stageC.remove();
+
+    // Case 20b: a page declaring an unknown x-openkit-required-features value is refused.
+    const launchPath = join(exportDir, 'pages', 'launch.md');
+    const unknownFeaturePage = readFileSync(launchPath, 'utf8').replace(
+      'openkit.knowledge-git-notebook.v1"]',
+      'openkit.knowledge-git-notebook.v1","openkit.future-unsupported.v9"]'
+    );
+    writeFileSync(launchPath, unknownFeaturePage);
+    const manifest20b = JSON.parse(readFileSync(manifestPath, 'utf8')) as typeof exported.manifest;
+    const pageEntry = manifest20b.contentInventory.find((item) => item.path === 'pages/launch.md')!;
+    pageEntry.contentDigest = `sha256:${sha256Hex(unknownFeaturePage)}`;
+    pageEntry.byteLength = Buffer.byteLength(unknownFeaturePage);
+    writeFileSync(manifestPath, `${JSON.stringify(manifest20b, null, 2)}\n`);
+    const tar20b = await packDir(exportDir, manifest20b);
+    await exportStage.remove();
+
+    const fixtureD = createStorageFixture([ownerId]);
+    fixtures.push(fixtureD);
+    const fileAdmissionD = new FileStorageAdmission(fixtureD.dataRoot, () => 0n);
+    const stageD = await createKnowledgePackageStaging(fixtureD.dataRoot);
+    const importDirD = join(stageD.root, 'package');
+    mkdirSync(importDirD, { recursive: true });
+    await stageKnowledgePackage(
+      new Request('http://local/import', {
+        method: 'POST',
+        headers: { 'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE },
+        body: tar20b,
+      }),
+      importDirD,
+      fileAdmissionD
+    );
+    await expect(
+      importKnowledgePackageOffMain({
+        reviewRequiredPageIds: () => [],
+        dataRoot: fixtureD.dataRoot,
+        workspaceId: fixtureD.workspaceId,
+        requestId: randomUUID(),
+        caller: ownerCtx.caller,
+        actor: ownerCtx.actorRef,
+        directory: importDirD,
+        fileAdmission: fileAdmissionD,
+      })
+    ).rejects.toMatchObject({
+      code: 'invalid_request',
+      diagnostics: expect.arrayContaining(['profile.unsupported_required_feature']),
+    });
+    await stageD.remove();
   });
 });

@@ -126,8 +126,8 @@ it('Knowledge Manager: keeps an edit as a Proposal, and a person puts exactly it
       return edit({
         path: 'harbour.md',
         content: text('harbour', `The harbour opens at six.`).replace(
-          'source_refs: []',
-          `source_refs: ["${task.information.reference}"]`
+          'sources: []',
+          `sources: [{"resource":"${task.information.reference}"}]`
         ),
       });
     },
@@ -297,7 +297,10 @@ it('Knowledge Manager: a page can cite one Item of the shared work behind it', a
   const { threadId } = ok(await call('knowledge.maintain', { instruction: 'Look.' }));
   const [item] = ok(await call('thread.items', { threadId })).items;
   const { notebookRevision: baseRevision } = await pages();
-  const content = text('beach', 'Two beaches.').replace('refs: []', `refs: ["item:${item.id}"]`);
+  const content = text('beach', 'Two beaches.').replace(
+    'sources: []',
+    `sources: [{"resource":"item:${item.id}"}]`
+  );
   const summary = 'Add beach';
   ok(await call('knowledge.notebook.create', { baseRevision, path: 'beach.md', summary, content }));
   expect(await read('beach')).toContain(item.id);
@@ -362,8 +365,8 @@ it('Knowledge Manager: gets nothing that came from a Thread for some members onl
   );
   const { notebookRevision: baseRevision } = await pages();
   const content = text('vault', source.content).replace(
-    'source_refs: []',
-    `source_refs: ["source:${kept.id}@${kept.contentDigest}"]`
+    'sources: []',
+    `sources: [{"resource":"source:${kept.id}@${kept.contentDigest}"}]`
   );
   const summary = 'Add vault';
   ok(await call('knowledge.notebook.create', { baseRevision, path: 'vault.md', summary, content }));

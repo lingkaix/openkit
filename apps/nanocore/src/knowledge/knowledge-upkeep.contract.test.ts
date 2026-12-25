@@ -90,9 +90,8 @@ async function workspace(person: Person = team.owner) {
 
 const set = (field: string, value: unknown) => (bytes: string) =>
   bytes.replace(new RegExp(`^${field}: .*$`, 'm'), `${field}: ${JSON.stringify(value)}`);
-const put = (state: string, status: string) => (bytes: string) =>
-  set('status', status)(set('openkit_status', state)(bytes));
-const cites = (reference: string) => set('source_refs', [reference]);
+const put = (_state: string, status: string) => set('status', status);
+const cites = (reference: string) => set('sources', [{ resource: reference }]);
 const withoutType = (schemaText: string, type: string) =>
   schemaText.replace(`"${type}",`, '').replace(`,"${type}"`, '');
 const family = (report: { dependencyInventory: { family: string }[] }, name: string) =>
@@ -283,7 +282,7 @@ it('knowledge.schema.preview: checks pages, Sources, indexes and pending Proposa
   const propose = async (id: string, type: string) => {
     const reference = `source:${source.id}@${source.contentDigest}`;
     const bytes = text('Tide', 'High at noon.', (page) =>
-      cites(reference)(set('type', type)(set('review_state', 'accepted')(page)))
+      cites(reference)(set('type', type)(set('x-openkit-review-state', 'accepted')(page)))
     );
     return ok(
       await call('knowledge.proposal.draft', {
@@ -529,7 +528,7 @@ it('knowledge.schema.apply: refuses a wrong request and names what is wrong', as
 });
 
 it('the schema in force decides, and not the copy of it that people read', async () => {
-  const { workspaceId, call, revision, text, write, schema, preview } = await workspace();
+  const { workspaceId, call, text, write, schema, preview } = await workspace();
   await write('ferry', text('Ferry', 'It leaves at nine.'));
   const before = await schema();
   const copy = join(core.dataRoot, 'workspaces', workspaceId, 'knowledge/schema/scope-schema.yaml');

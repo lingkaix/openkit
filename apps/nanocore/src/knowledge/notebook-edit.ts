@@ -5,7 +5,11 @@ import { pageBytesContainCredentialPattern } from './credential-review.js';
 import { NotebookError } from './notebook-error.js';
 import { readNotebookPage } from './notebook-page-read.js';
 import { pinnedNotebookPage } from './notebook-validation.js';
-import { attributedNotebookPageBytes, parseOkfDocument } from './okf.js';
+import {
+  attributedNotebookPageBytes,
+  extractOkfSourceReferences,
+  parseOkfDocument,
+} from './okf.js';
 import { assertSourcePointerEdit, type SourcePointer } from './source-pointers.js';
 
 /*
@@ -34,9 +38,7 @@ export function pageScopeOf(owner: KnowledgeOwnerScope, knowledgeBaseId: string)
 export function extractPageSourceRefs(path: string, content: string): readonly string[] {
   const parsed = parseOkfDocument({ path, content });
   if (!parsed.ok) return [];
-  const refs = parsed.document.frontmatter.source_refs;
-  if (!Array.isArray(refs)) return [];
-  return refs.filter((entry): entry is string => typeof entry === 'string');
+  return extractOkfSourceReferences(parsed.document) ?? [];
 }
 
 const digestsOf = (sources: ReadonlyMap<string, SourcePointer>): ReadonlyMap<string, string> =>

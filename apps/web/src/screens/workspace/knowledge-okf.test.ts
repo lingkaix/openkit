@@ -24,17 +24,15 @@ describe('Knowledge OKF page editing', () => {
       '---',
       'type: KnowledgePage',
       'title: Original title',
-      'schema_version: openkit-scope-knowledge-schema-v1',
-      'required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]',
-      'openkit_status: active',
       'status: stable',
-      `scope: {kind: workspace, workspaceId: ${WORKSPACE_ID}}`,
-      'source_refs: []',
-      'review_state: user-authored',
-      'sensitivity: normal',
-      'freshness: current',
-      'created_at: "2026-10-16T00:00:00.000Z"',
-      'updated_at: "2026-10-16T00:00:00.000Z"',
+      'sources: []',
+      'generated: {by: human:web, at: "2026-10-16T00:00:00.000Z", extra: kept}',
+      'x-openkit-schema-version: openkit-scope-knowledge-schema-v2',
+      `x-openkit-scope: {kind: workspace, workspaceId: ${WORKSPACE_ID}}`,
+      'x-openkit-required-features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]',
+      'x-openkit-review-state: user-authored',
+      'x-openkit-sensitivity: normal',
+      'x-openkit-freshness: unknown',
       'custom: {preserved: [one, two]}',
       '---',
       'Original body.',
@@ -52,14 +50,16 @@ describe('Knowledge OKF page editing', () => {
       title: 'Edited title',
       body: 'Edited body.',
       type: 'KnowledgePage',
-      state: 'active',
+      state: 'stable',
+      updatedAt: '2026-10-16T00:00:00.000Z',
     });
     expect(edited).toMatch(/custom:\s*\{\s*preserved:\s*\[\s*one,\s*two\s*\]\s*\}/);
+    expect(edited).toContain('extra: kept');
     expect(edited).not.toContain('Original title');
     expect(edited).not.toContain('Original body.');
   });
 
-  it('composes readable display fields for a new human page', () => {
+  it('composes readable OKF 0.3 display fields for a new human page', () => {
     const content = composeUserAuthoredKnowledgePage({
       workspaceId: WORKSPACE_ID,
       path: PATH,
@@ -67,65 +67,61 @@ describe('Knowledge OKF page editing', () => {
       body: 'Prefer short replies.',
       timestamp: '2026-10-16T00:00:00.000Z',
     });
-    expect(frontmatterLine(content, 'required_features')).toBe('');
+    expect(frontmatterLine(content, 'x-openkit-required-features')).toBe('');
     expect(frontmatterLine(content, 'requiredFeatures')).toBeUndefined();
+    expect(frontmatterLine(content, 'openkit_status')).toBeUndefined();
     expect(readKnowledgePageDisplay(PATH, content)).toEqual({
       title: 'Write in English; keep answers concise',
       body: 'Prefer short replies.',
       type: 'KnowledgePage',
-      state: 'active',
+      state: 'stable',
+      updatedAt: '2026-10-16T00:00:00.000Z',
     });
   });
 
-  it.each(KNOWLEDGE_PAGE_STATES)(
-    'composes selectable state %s with its standard status projection',
-    (state) => {
-      const content = composeUserAuthoredKnowledgePage({
-        workspaceId: WORKSPACE_ID,
-        path: PATH,
-        title: 'Lifecycle page',
-        body: 'Body.',
-        state,
-        timestamp: '2026-10-16T00:00:00.000Z',
-      });
+  it.each(KNOWLEDGE_PAGE_STATES)('composes selectable OKF 0.3 status %s', (state) => {
+    const content = composeUserAuthoredKnowledgePage({
+      workspaceId: WORKSPACE_ID,
+      path: PATH,
+      title: 'Lifecycle page',
+      body: 'Body.',
+      state,
+      timestamp: '2026-10-16T00:00:00.000Z',
+    });
 
-      expect(readKnowledgePageDisplay(PATH, content).state).toBe(state);
-      expect(frontmatterLine(content, 'openkit_status')).toBe(state);
-      expect(frontmatterLine(content, 'status')).toBe(
-        state === 'draft' ? 'draft' : state === 'active' ? 'stable' : 'deprecated'
-      );
-    }
-  );
+    expect(readKnowledgePageDisplay(PATH, content).state).toBe(state);
+    expect(frontmatterLine(content, 'status')).toBe(state);
+    expect(frontmatterLine(content, 'openkit_status')).toBeUndefined();
+  });
 
-  it('changes only the state fields when an edit selects a new state', () => {
+  it('changes only the status field when an edit selects a new status', () => {
     const original = composeUserAuthoredKnowledgePage({
       workspaceId: WORKSPACE_ID,
       path: PATH,
-      title: 'Archive me',
+      title: 'Deprecate me',
       body: 'Body.',
       timestamp: '2026-10-16T00:00:00.000Z',
     });
-    const archived = patchKnowledgePageTitleBody({
+    const deprecated = patchKnowledgePageTitleBody({
       path: PATH,
       content: original,
-      state: 'archived',
+      state: 'deprecated',
     });
 
-    expect(readKnowledgePageDisplay(PATH, archived)).toEqual({
-      title: 'Archive me',
+    expect(readKnowledgePageDisplay(PATH, deprecated)).toEqual({
+      title: 'Deprecate me',
       body: 'Body.',
       type: 'KnowledgePage',
-      state: 'archived',
+      state: 'deprecated',
+      updatedAt: '2026-10-16T00:00:00.000Z',
     });
-    expect(frontmatterLine(archived, 'openkit_status')).toBe('archived');
-    expect(frontmatterLine(archived, 'status')).toBe('deprecated');
-    // The rest of the governed bytes survive the state change unchanged.
-    expect(archived).toContain('review_state: user-authored');
-    expect(archived).toContain(`workspaceId: ${WORKSPACE_ID}`);
+    expect(frontmatterLine(deprecated, 'status')).toBe('deprecated');
+    expect(deprecated).toContain('x-openkit-review-state: user-authored');
+    expect(deprecated).toContain(`workspaceId: ${WORKSPACE_ID}`);
   });
 
-  it('reports no selectable state for unrecognized or absent openkit_status values', () => {
-    const active = composeUserAuthoredKnowledgePage({
+  it('reports no selectable status for unrecognized or absent status values', () => {
+    const stable = composeUserAuthoredKnowledgePage({
       workspaceId: WORKSPACE_ID,
       path: PATH,
       title: 'Odd state',
@@ -134,10 +130,7 @@ describe('Knowledge OKF page editing', () => {
     });
 
     expect(
-      readKnowledgePageDisplay(
-        PATH,
-        active.replace('openkit_status: active', 'openkit_status: deleted')
-      ).state
+      readKnowledgePageDisplay(PATH, stable.replace('status: stable', 'status: deleted')).state
     ).toBeNull();
     expect(readKnowledgePageDisplay(PATH, 'No frontmatter here.\n').state).toBeNull();
   });

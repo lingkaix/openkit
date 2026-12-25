@@ -17,12 +17,6 @@ import {
 
 const TEXT_PREVIEW = 240;
 
-/** Frontmatter timestamp already stored on the page. Missing means no time, not a guessed one. */
-function updatedAtOf(content: string): string | null {
-  const match = /^updated_at:\s*(\S+)\s*$/m.exec(content);
-  return match?.[1] ?? null;
-}
-
 function nodeFromPage(page: KnowledgeNotebookPage): KnowledgeNode {
   const display = readKnowledgePageDisplay(page.path, page.content);
   const published = page.updatedAt;
@@ -33,7 +27,7 @@ function nodeFromPage(page: KnowledgeNotebookPage): KnowledgeNode {
     kind: 'page',
     mediaType: 'text/markdown',
     updatedAt:
-      typeof published === 'string' && published.length > 0 ? published : updatedAtOf(page.content),
+      typeof published === 'string' && published.length > 0 ? published : display.updatedAt,
   };
 }
 

@@ -76,7 +76,7 @@ Decision records are not indexed. Owners link them; list `docs/decisions/` to se
 
 ## External Snapshots
 
-- `docs/okf-spec-v0.2-snapshot.md` — Snapshot kind: external format specification snapshot (verbatim)
+- `docs/okf-spec-v0.3-snapshot.md` — Snapshot kind: external format specification snapshot (verbatim)
 
 ## Cookbooks
 

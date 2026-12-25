@@ -33,8 +33,8 @@ export function knowledgeNotebookPageFixture(input: {
   });
   if (input.extraFrontmatterLine) {
     content = content.replace(
-      'review_state: user-authored',
-      `${input.extraFrontmatterLine}\nreview_state: user-authored`
+      'x-openkit-review-state: user-authored',
+      `${input.extraFrontmatterLine}\nx-openkit-review-state: user-authored`
     );
   }
   const contentDigest = input.contentDigest ?? knowledgePageContentDigest(content);

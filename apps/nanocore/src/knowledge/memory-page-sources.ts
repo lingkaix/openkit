@@ -1,9 +1,9 @@
 import { compareCodeUnits } from '@openkit/protocol';
 import { NotebookError } from './notebook-error.js';
 import {
+  extractOkfSourceReferences,
   parseOkfDocument,
   resolveRegisteredKnowledgeSourceReference,
-  stringListFrontmatterField,
 } from './okf.js';
 
 /** The registered Sources that these pages cite. @throws NotebookError for any other citation. */
@@ -20,9 +20,9 @@ export function admitMemoryPageSources(
     if (path.startsWith('@sources/')) continue;
     const parsed = parseOkfDocument({ path, content });
     if (!parsed.ok) throw new NotebookError('invalid_request');
-    const references = stringListFrontmatterField(parsed.document, 'source_refs');
+    const references = extractOkfSourceReferences(parsed.document);
     if (references === null) {
-      if (!parsed.document.reserved || Object.hasOwn(parsed.document.frontmatter, 'source_refs')) {
+      if (!parsed.document.reserved || Object.hasOwn(parsed.document.frontmatter, 'sources')) {
         throw new NotebookError('invalid_request');
       }
       continue;

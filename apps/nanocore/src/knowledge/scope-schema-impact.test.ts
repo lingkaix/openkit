@@ -63,7 +63,7 @@ it('checks each page and Source against the candidate, and says what is wrong bu
     ['malformed.md', '---\ntype: [broken\n---\n'],
     ['foreign.md', alpha.replaceAll(workspaceId, workspaceId.replace(/1$/, '2'))],
     ['observation.md', ofType('observation.md', 'Observation')],
-    ['draft.md', ofType('draft.md', 'Observation', { openkit_status: 'draft', status: 'draft' })],
+    ['draft.md', ofType('draft.md', 'Observation', { status: 'draft' })],
     [sourcePath, ofType(sourcePath, 'SourceSummary')],
   ]);
   const check = async (schemaText: string) =>

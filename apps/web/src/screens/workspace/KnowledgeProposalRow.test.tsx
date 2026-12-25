@@ -16,34 +16,27 @@ const activePage = composeUserAuthoredKnowledgePage({
   body: 'new tail',
   timestamp: '2026-10-17T00:00:00.000Z',
 });
-const lifecycleLabel =
-  /^(active|draft, excluded from ordinary retrieval|archived|superseded|invalid|deleted)$/;
+const lifecycleLabel = /^(stable|draft, excluded from ordinary retrieval|deprecated)$/;
 
 it.each([
   {
     lifecycle: 'draft',
-    candidate: activePage.replace('status: active\nstatus: stable', 'status: draft\nstatus: draft'),
+    candidate: activePage.replace('status: stable', 'status: draft'),
     label: 'draft, excluded from ordinary retrieval',
   },
   {
-    lifecycle: 'active with expired freshness',
-    candidate: activePage.replace('freshness: current', 'freshness: expired'),
-    label: 'active',
+    lifecycle: 'stable with stale freshness',
+    candidate: activePage.replace('x-openkit-freshness: unknown', 'x-openkit-freshness: stale'),
+    label: 'stable',
   },
-  ...['archived', 'superseded', 'invalid', 'deleted'].map((state) => ({
-    lifecycle: state,
-    candidate: activePage.replace(
-      'status: active\nstatus: stable',
-      `status: ${state}\nstatus: deprecated`
-    ),
-    label: state,
-  })),
+  {
+    lifecycle: 'deprecated',
+    candidate: activePage.replace('status: stable', 'status: deprecated'),
+    label: 'deprecated',
+  },
   {
     lifecycle: 'duplicate lifecycle keys',
-    candidate: activePage.replace(
-      'openkit_status: active',
-      'openkit_status: draft\nopenkit_status: active'
-    ),
+    candidate: activePage.replace('status: stable', 'status: draft\nstatus: stable'),
     label: null,
   },
   {
@@ -58,7 +51,7 @@ it.each([
   },
   {
     lifecycle: 'non-mapping YAML',
-    candidate: '---\n- openkit_status: active\n---\nnew tail\n',
+    candidate: '---\n- status: stable\n---\nnew tail\n',
     label: null,
   },
   {
@@ -70,7 +63,7 @@ it.each([
   'keeps the exact diff and checks the lifecycle label for $lifecycle',
   async ({ candidate, label }) => {
     const user = userEvent.setup();
-    const offset = candidate.indexOf('openkit_status:') + 'openkit_st'.length;
+    const offset = candidate.indexOf('status:') + 'stat'.length;
     const firstPart = candidate.slice(0, offset);
     const after = candidate.slice(offset);
     const source = {

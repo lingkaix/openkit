@@ -17,7 +17,14 @@ import {
   pinnedNotebookPage,
   validateNotebookCandidate,
 } from './notebook-validation.js';
-import { parseOkfDocument, stringListFrontmatterField, updateOkfFrontmatter } from './okf.js';
+import {
+  extractOkfSourceReferences,
+  OKF_PROFILE_KEYS,
+  parseOkfDocument,
+  rewriteOkfSources,
+  stringListFrontmatterField,
+  updateOkfFrontmatter,
+} from './okf.js';
 import { decodeSourcePointer } from './source-pointers.js';
 
 /*
@@ -77,9 +84,11 @@ function remintSingleNotebookPage(input: {
   const parsed = parseOkfDocument({ path: input.path, content: input.content });
   if (!parsed.ok) throw new NotebookError('invalid_request');
   if (parsed.document.reserved) return input.content;
-  const sourceReferences = stringListFrontmatterField(parsed.document, 'source_refs');
+  const sourceReferences = extractOkfSourceReferences(parsed.document);
   if (sourceReferences === null) throw new NotebookError('invalid_request');
-  const scope = KnowledgeOwnerScopeSchema.safeParse(parsed.document.frontmatter.scope);
+  const scope = KnowledgeOwnerScopeSchema.safeParse(
+    parsed.document.frontmatter[OKF_PROFILE_KEYS.scope]
+  );
   if (
     !scope.success ||
     scope.data.kind !== 'workspace' ||
@@ -90,22 +99,30 @@ function remintSingleNotebookPage(input: {
   const rewritten = input.rewriteReferences(sourceReferences);
   const subjects =
     parsed.document.frontmatter.type === 'Observation'
-      ? stringListFrontmatterField(parsed.document, 'subject_refs')
+      ? stringListFrontmatterField(parsed.document, OKF_PROFILE_KEYS.subjectRefs)
       : null;
   const rewrittenSubjects = subjects === null ? null : input.rewriteReferences(subjects);
   const scopeChanged = input.sourceWorkspaceId !== input.targetWorkspaceId;
   const sourcesChanged = rewritten.some((ref, index) => ref !== sourceReferences[index]);
   const subjectsChanged = subjects?.some((ref, index) => ref !== rewrittenSubjects?.[index]);
   if (!scopeChanged && !sourcesChanged && !subjectsChanged) return input.content;
+  let sourceIndex = 0;
   return updateOkfFrontmatter({
     path: input.path,
     content: input.content,
     updates: {
       ...(scopeChanged
-        ? { scope: { kind: 'workspace', workspaceId: input.targetWorkspaceId } }
+        ? { [OKF_PROFILE_KEYS.scope]: { kind: 'workspace', workspaceId: input.targetWorkspaceId } }
         : {}),
-      ...(sourcesChanged ? { source_refs: [...rewritten] } : {}),
-      ...(subjectsChanged ? { subject_refs: rewrittenSubjects } : {}),
+      ...(sourcesChanged
+        ? {
+            sources: rewriteOkfSources(
+              parsed.document.frontmatter.sources,
+              () => rewritten[sourceIndex++]!
+            ),
+          }
+        : {}),
+      ...(subjectsChanged ? { [OKF_PROFILE_KEYS.subjectRefs]: rewrittenSubjects } : {}),
     },
   });
 }
@@ -165,12 +182,13 @@ function remintPackagePages(input: {
       frontmatterRewritten.slice(0, frontmatterRewritten.length - parsed.document.body.length) +
       body;
     const finalContent =
-      parsed.document.reserved || parsed.document.frontmatter.review_state === 'user-authored'
+      parsed.document.reserved ||
+      parsed.document.frontmatter[OKF_PROFILE_KEYS.reviewState] === 'user-authored'
         ? replaced
         : updateOkfFrontmatter({
             path,
             content: replaced,
-            updates: { review_state: 'user-authored' },
+            updates: { [OKF_PROFILE_KEYS.reviewState]: 'user-authored' },
           });
     reminted.set(path, finalContent);
     active.delete(path);
@@ -270,15 +288,26 @@ function remintPackageSources(
       knowledgeBaseId: input.targetKnowledgeBaseId,
       locator: { ...ref.locator, ownerScope: targetScope, path: targetPath },
     };
+    const parsedPointer = parseOkfDocument({ path: `sources/${id}.md`, content });
+    const existingSourceMeta =
+      parsedPointer.ok &&
+      parsedPointer.document.frontmatter[OKF_PROFILE_KEYS.source] &&
+      typeof parsedPointer.document.frontmatter[OKF_PROFILE_KEYS.source] === 'object' &&
+      !Array.isArray(parsedPointer.document.frontmatter[OKF_PROFILE_KEYS.source])
+        ? (parsedPointer.document.frontmatter[OKF_PROFILE_KEYS.source] as Record<string, unknown>)
+        : {};
     const targetContent = updateOkfFrontmatter({
       path: `sources/${id}.md`,
       content,
       updates: {
-        scope: targetScope,
-        contentRef: targetRef,
-        originatingThreadId: null,
-        originatingTurnId: null,
-        uri: pointer.source.uri,
+        [OKF_PROFILE_KEYS.scope]: targetScope,
+        [OKF_PROFILE_KEYS.source]: {
+          ...existingSourceMeta,
+          contentRef: targetRef,
+          originatingThreadId: null,
+          originatingTurnId: null,
+          uri: pointer.source.uri,
+        },
       },
     });
     const decodedTarget = decodeSourcePointer({

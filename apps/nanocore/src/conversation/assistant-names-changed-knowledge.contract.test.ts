@@ -96,7 +96,7 @@ const writeOverview = (...lines: string[]) =>
     changes: [
       {
         path: 'index.md',
-        content: `---\nokf_version: "0.2"\n---\n# Overview\n\n${lines.join('\n')}\n`,
+        content: `---\nokf_version: "0.3"\n---\n# Overview\n\n${lines.join('\n')}\n`,
       },
     ],
   });

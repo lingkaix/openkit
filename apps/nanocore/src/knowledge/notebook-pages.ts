@@ -14,14 +14,17 @@ import { pageScopeOf } from './notebook-edit.js';
 import { workReference } from './notebook-origins.js';
 import { readNotebookPage } from './notebook-page-read.js';
 import {
+  extractOkfSourceReferences,
+  isOkfPageStale,
   type KnowledgeConformance,
   type KnowledgeValidationError,
   knowledgeReferenceErrors,
+  OKF_PROFILE_KEYS,
   type OkfDocument,
+  okfPageLifecycleState,
   parseKnowledgePageSourceReference,
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
-  stringListFrontmatterField,
 } from './okf.js';
 import type { SourcePointer } from './source-pointers.js';
 import {
@@ -360,7 +363,7 @@ export function openNotebook(
     const { document } = page;
     const answer =
       document !== null &&
-      (document.reserved || stringListFrontmatterField(document, 'source_refs') !== null) &&
+      (document.reserved || extractOkfSourceReferences(document) !== null) &&
       page.sourceReferences.every((reference) => {
         const work = workReference(reference);
         if (work) return openWork[work.kind].has(work.id);
@@ -385,8 +388,7 @@ export function openNotebook(
   /** Whether what this text cites can still be read from the current head. */
   function citationsStayReadable(page: Omit<NotebookPage, 'isOpen'>): boolean {
     const { document } = page;
-    if (document === null || stringListFrontmatterField(document, 'source_refs') === null)
-      return false;
+    if (document === null || extractOkfSourceReferences(document) === null) return false;
     return page.sourceReferences.every((reference) => {
       const work = workReference(reference);
       if (work) return openWork[work.kind].has(work.id);
@@ -480,25 +482,24 @@ export function openNotebook(
     ];
     if (errors.length > 0) return lower('validation_errors');
     const field = (name: string) => stringFrontmatterField(document, name);
-    const state = field('openkit_status') as PageState;
+    const state = okfPageLifecycleState(document);
+    if (!state) return lower('validation_errors');
     if (
       state === 'active' &&
       (contradicted.has(page.id) ||
         (['Claim', 'Observation'].includes(field('type') ?? '') &&
-          field('conflict_status') === 'unresolved'))
+          field(OKF_PROFILE_KEYS.conflictStatus) === 'unresolved'))
     )
       return lower('active_conflict_unresolved');
     if (!states.includes(state)) return lower('state_not_selected');
-    const review = field('review_state');
+    const review = field(OKF_PROFILE_KEYS.reviewState);
     if (
       review !== 'accepted' &&
       review !== 'user-authored' &&
       !(review === 'delegated' && (await isDelegated(page)))
     )
       return lower('review_state_ineligible');
-    return ['stale', 'expired'].includes(field('freshness') ?? '')
-      ? { reason: 'freshness_expired', contentDigest }
-      : null;
+    return isOkfPageStale(document) ? { reason: 'freshness_expired', contentDigest } : null;
   }
 
   /** The bytes of one commit, admitted only while the current head still allows that page. */

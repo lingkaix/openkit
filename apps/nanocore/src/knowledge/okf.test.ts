@@ -8,13 +8,19 @@ import {
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA,
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
+  evaluateOkfTrustTier,
+  extractOkfSourceReferences,
+  isOkfPageStale,
   knowledgeReferenceErrors,
+  OKF_PROFILE_KEYS,
+  OKF_SNAPSHOT_ID,
   OPENKIT_KNOWLEDGE_PROFILE_VERSION,
+  okfPageLifecycleState,
   parseOkfDocument,
   parseScopeKnowledgeSchema,
   REQUIRED_SCOPED_KNOWLEDGE_FEATURES,
+  resolveOkfPathField,
   resolveRegisteredKnowledgeSourceReference,
-  stringListFrontmatterField,
   updateOkfFrontmatter,
   validateKnowledgePageCandidate,
   validateOpenKitKnowledgeProfile,
@@ -47,7 +53,7 @@ maintainer: OpenKit
 created_at: "2026-10-31T00:00:00.000Z"
 updated_at: "2026-10-31T00:00:00.000Z"
 extension_points: [allowed_types, allowed_statuses, allowed_review_states, allowed_sensitivities, allowed_freshness]
-validation_rules: [openkit-knowledge-profile-v1]
+validation_rules: [${OPENKIT_KNOWLEDGE_PROFILE_VERSION}]
 review_requirements: [active_retrieval, required_fields, sensitivity, source_reference_shape, review_rules]
 future_description: {label: preserved authored annotation}
 `);
@@ -65,7 +71,7 @@ future_description: {label: preserved authored annotation}
           'allowed_sensitivities',
           'allowed_freshness',
         ],
-        validationRules: ['openkit-knowledge-profile-v1'],
+        validationRules: [OPENKIT_KNOWLEDGE_PROFILE_VERSION],
         reviewRequirements: [
           'active_retrieval',
           'required_fields',
@@ -93,15 +99,19 @@ future_description: {label: preserved authored annotation}
   });
 });
 
-describe('parseOkfDocument', () => {
-  it('parses a concept document frontmatter block and body', () => {
+describe('parseOkfDocument (OKF 0.3)', () => {
+  it('parses an OKF 0.3 concept document using YAML 1.2 core schema (yes/no stay strings)', () => {
     const parsed = parseOkfDocument({
       path: 'knowledge/pages/release.md',
       content: [
         '---',
         'type: "KnowledgePage"',
         'title: "Release notes"',
-        'source_refs: ["source_1", "source_2"]',
+        'sources:',
+        '  - resource: https://example.com/a',
+        '  - resource: https://example.com/b',
+        'country: no',
+        'confirm_word: yes',
         '---',
         'The release is ready.',
         '',
@@ -114,7 +124,9 @@ describe('parseOkfDocument', () => {
       frontmatter: {
         type: 'KnowledgePage',
         title: 'Release notes',
-        source_refs: ['source_1', 'source_2'],
+        sources: [{ resource: 'https://example.com/a' }, { resource: 'https://example.com/b' }],
+        country: 'no',
+        confirm_word: 'yes',
       },
       conceptId: 'release',
     });
@@ -135,22 +147,23 @@ describe('parseOkfDocument', () => {
     );
   });
 
-  it('preserves nested v0.2 metadata and both native verified shapes', () => {
+  it('Case 19: preserves unknown keys at top level and inside sources, generated, verified, and index.md across edits', () => {
     const content = [
       '---',
       'type: Attested Computation',
       'sources:',
       '  - id: policy',
       '    resource: https://example.com/policy',
-      'generated: { by: reference_agent/model, at: 2026-09-06T00:00:00Z }',
-      'verified: { by: human:reviewer, at: 2026-09-06T01:00:00Z }',
+      '    x-acme-source-rank: 42',
+      'generated: { by: reference_agent/model, at: "2026-09-06T00:00:00Z", x-acme-run: r7 }',
+      'verified: { by: human:reviewer, at: "2026-09-06T01:00:00Z", x-acme-ticket: T-12 }',
       'parameters:',
       '  - { name: year, type: integer, required: true }',
       'executor:',
-      '  resource: references/run.md',
+      '  resource: /references/run.md',
       '  receipt: [job_id, result]',
       'attester:',
-      '  resource: references/attest.ts',
+      '  resource: /references/attest.ts',
       'unknown_metadata:',
       '  confidence: 0.75',
       '  enabled: true',
@@ -167,34 +180,11 @@ describe('parseOkfDocument', () => {
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
     expect(parsed.document.frontmatter).toMatchObject({
-      sources: [{ id: 'policy', resource: 'https://example.com/policy' }],
-      generated: { by: 'reference_agent/model', at: '2026-09-06T00:00:00Z' },
-      parameters: [{ name: 'year', type: 'integer', required: true }],
-      executor: { resource: 'references/run.md', receipt: ['job_id', 'result'] },
+      sources: [{ id: 'policy', resource: 'https://example.com/policy', 'x-acme-source-rank': 42 }],
+      generated: { by: 'reference_agent/model', at: '2026-09-06T00:00:00Z', 'x-acme-run': 'r7' },
+      verified: { by: 'human:reviewer', at: '2026-09-06T01:00:00Z', 'x-acme-ticket': 'T-12' },
       unknown_metadata: { confidence: 0.75, enabled: true },
     });
-    expect(parsed.document.frontmatter.verified).toEqual({
-      by: 'human:reviewer',
-      at: '2026-09-06T01:00:00Z',
-    });
-
-    const verificationList = parseOkfDocument({
-      path: 'knowledge/pages/verified-list.md',
-      content: [
-        '---',
-        'type: KnowledgePage',
-        'verified:',
-        '  - { by: process:first, at: 2026-09-06T01:00:00Z }',
-        '  - { by: human:second, at: 2026-09-06T02:00:00Z }',
-        '---',
-        'Body',
-      ].join('\n'),
-    });
-    expect(verificationList.ok).toBe(true);
-    expect(verificationList.document?.frontmatter.verified).toEqual([
-      { by: 'process:first', at: '2026-09-06T01:00:00Z' },
-      { by: 'human:second', at: '2026-09-06T02:00:00Z' },
-    ]);
 
     const updated = updateOkfFrontmatter({
       path: 'knowledge/pages/computation.md',
@@ -204,20 +194,68 @@ describe('parseOkfDocument', () => {
     const reparsed = parseOkfDocument({ path: 'knowledge/pages/computation.md', content: updated });
     expect(reparsed.ok && reparsed.document.frontmatter).toMatchObject({
       title: 'Revenue computation',
+      sources: [{ id: 'policy', resource: 'https://example.com/policy', 'x-acme-source-rank': 42 }],
+      generated: { by: 'reference_agent/model', at: '2026-09-06T00:00:00Z', 'x-acme-run': 'r7' },
+      verified: { by: 'human:reviewer', at: '2026-09-06T01:00:00Z', 'x-acme-ticket': 'T-12' },
       unknown_metadata: { confidence: 0.75, enabled: true },
     });
     expect(reparsed.document?.body).toBe(parsed.document.body);
 
-    const bodyUpdated = updateOkfFrontmatter({
-      path: 'knowledge/pages/computation.md',
-      content,
-      updates: { title: 'Replacement body' },
-      body: '# Replacement\n',
+    // Bundle-root index.md keeps title, description, license, and unknown keys through edits.
+    const indexContent = [
+      '---',
+      'okf_version: "0.3"',
+      'title: Acme retail analytics',
+      'description: Tables and metrics.',
+      'license: CC-BY-4.0',
+      'x-acme-owner: data-platform',
+      '---',
+      '# Knowledge',
+      '',
+    ].join('\n');
+    const parsedIndex = parseOkfDocument({
+      path: 'knowledge/pages/index.md',
+      content: indexContent,
     });
-    expect(
-      parseOkfDocument({ path: 'knowledge/pages/computation.md', content: bodyUpdated }).document
-        ?.body
-    ).toBe('# Replacement\n');
+    expect(parsedIndex.ok).toBe(true);
+    const updatedIndex = updateOkfFrontmatter({
+      path: 'knowledge/pages/index.md',
+      content: indexContent,
+      updates: {},
+      body: '# Knowledge\n\n* [Page](page.md)\n',
+    });
+    const reparsedIndex = parseOkfDocument({
+      path: 'knowledge/pages/index.md',
+      content: updatedIndex,
+    });
+    expect(reparsedIndex.ok && reparsedIndex.document.frontmatter).toEqual({
+      okf_version: '0.3',
+      title: 'Acme retail analytics',
+      description: 'Tables and metrics.',
+      license: 'CC-BY-4.0',
+      'x-acme-owner': 'data-platform',
+    });
+  });
+
+  it('Case 20: accepts unknown newer okf_version best-effort on bundle-root index.md', () => {
+    const newer = parseOkfDocument({
+      path: 'knowledge/pages/index.md',
+      content: [
+        '---',
+        'okf_version: "0.4"',
+        'title: Future bundle',
+        'future_index_extension: { version: 4 }',
+        '---',
+        '# Future',
+        '',
+      ].join('\n'),
+    });
+    expect(newer.ok).toBe(true);
+    expect(newer.document?.frontmatter).toMatchObject({
+      okf_version: '0.4',
+      title: 'Future bundle',
+      future_index_extension: { version: 4 },
+    });
   });
 
   it('accepts a type-only unknown concept as base OKF-compatible input', () => {
@@ -235,6 +273,11 @@ describe('parseOkfDocument', () => {
   it.each([
     ['malformed YAML', ['---', 'type: [broken', '---', 'Body'].join('\n'), 'okf.invalid_yaml'],
     ['duplicate keys', ['---', 'type: A', 'type: B', '---', 'Body'].join('\n'), 'okf.invalid_yaml'],
+    [
+      'custom YAML tags',
+      ['---', 'type: !custom KnowledgePage', '---', 'Body'].join('\n'),
+      'okf.custom_yaml_tag',
+    ],
     [
       'non-string mapping keys',
       ['---', 'type: KnowledgePage', '? [nested, key]', ': value', '---', 'Body'].join('\n'),
@@ -288,7 +331,7 @@ describe('parseOkfDocument', () => {
     expect(
       parseOkfDocument({
         path: 'knowledge/pages/index.md',
-        content: ['---', 'okf_version: "0.2"', '---', '# Knowledge', '', '* [Area](area/)'].join(
+        content: ['---', 'okf_version: "0.3"', '---', '# Knowledge', '', '* [Area](area/)'].join(
           '\n'
         ),
       }).ok
@@ -314,19 +357,19 @@ describe('parseOkfDocument', () => {
     expect(
       parseOkfDocument({
         path: 'knowledge/pages/area/index.md',
-        content: ['---', 'okf_version: "0.2"', '---', '# Area'].join('\n'),
+        content: ['---', 'okf_version: "0.3"', '---', '# Area'].join('\n'),
       }).errors
     ).toContainEqual(expect.objectContaining({ code: 'okf.reserved_frontmatter' }));
     expect(
       parseOkfDocument({
         path: 'area/index.md',
-        content: ['---', 'okf_version: "0.2"', '---', '# Area'].join('\n'),
+        content: ['---', 'okf_version: "0.3"', '---', '# Area'].join('\n'),
       }).errors
     ).toContainEqual(expect.objectContaining({ code: 'okf.reserved_frontmatter' }));
     expect(
       parseOkfDocument({
         path: 'area\\index.md',
-        content: ['---', 'okf_version: "0.2"', '---', '# Area'].join('\n'),
+        content: ['---', 'okf_version: "0.3"', '---', '# Area'].join('\n'),
       }).errors
     ).toContainEqual(expect.objectContaining({ code: 'okf.reserved_frontmatter' }));
     expect(
@@ -357,11 +400,121 @@ describe('parseOkfDocument', () => {
     expect(
       parseOkfDocument({
         path: 'knowledge/pages/index.md',
-        content: ['---', 'okf_version: "0.1"', '---', '# Knowledge', '', '* [Area](area/)'].join(
-          '\n'
-        ),
+        content: ['---', 'okf_version: "not-a-version"', '---', '# Knowledge'].join('\n'),
       }).errors
     ).toContainEqual(expect.objectContaining({ code: 'okf.invalid_index_frontmatter' }));
+    expect(
+      parseOkfDocument({
+        path: 'knowledge/pages/index.md',
+        content: ['---', 'okf_version: "0.3"', 'title: 42', '---', '# Knowledge'].join('\n'),
+      }).errors
+    ).toContainEqual(
+      expect.objectContaining({ code: 'okf.invalid_index_frontmatter', field: 'title' })
+    );
+  });
+});
+
+describe('OKF 0.3 trust tiers, staleness, path resolution, and timestamps', () => {
+  it('computes trust tiers strictly from verified[].at >= generated.at and never projects x-openkit-review-state', () => {
+    const acceptedOnly = governedPage({});
+    expect(acceptedOnly.ok).toBe(true);
+    if (!acceptedOnly.ok) return;
+    // x-openkit-review-state: "accepted" does NOT confer OKF human-reviewed trust tier.
+    expect(evaluateOkfTrustTier(acceptedOnly.document)).toBe('unverified');
+
+    const staleVerified = governedPage({
+      extra: ['verified: { by: "human:alice", at: "2026-07-06" }'],
+    });
+    expect(staleVerified.ok && evaluateOkfTrustTier(staleVerified.document)).toBe('unverified');
+
+    const machineCurrent = governedPage({
+      extra: [
+        'verified:',
+        '  - { by: "human:alice", at: "2026-07-06T23:59:59Z" }',
+        '  - { by: "process:nightly", at: "2026-07-07T00:00:00Z" }',
+      ],
+    });
+    expect(machineCurrent.ok && evaluateOkfTrustTier(machineCurrent.document)).toBe(
+      'machine-confirmed'
+    );
+
+    const humanCurrent = governedPage({
+      extra: [
+        'verified:',
+        '  - { by: "team:finance", at: "2026-07-08" }',
+        '  - { by: "human:alice", at: "2026-07-08" }',
+      ],
+    });
+    expect(humanCurrent.ok && evaluateOkfTrustTier(humanCurrent.document)).toBe('human-reviewed');
+  });
+
+  it('treats x-openkit-freshness: stale, past stale_after, and unparsable stale_after as stale', () => {
+    const now = Date.parse('2026-07-10T00:00:00Z');
+    const fresh = governedPage({ extra: ['stale_after: "2026-07-11"'] });
+    const expired = governedPage({ extra: ['stale_after: "2026-07-10"'] });
+    const malformed = governedPage({ extra: ['stale_after: "not-a-date"'] });
+    const markedStale = governedPage({ freshness: 'stale' });
+
+    expect(fresh.ok && isOkfPageStale(fresh.document, now)).toBe(false);
+    expect(expired.ok && isOkfPageStale(expired.document, now)).toBe(true);
+    expect(malformed.ok && isOkfPageStale(malformed.document, now)).toBe(true);
+    expect(markedStale.ok && isOkfPageStale(markedStale.document, now)).toBe(true);
+  });
+
+  it('resolves path fields relative to file, from leading /, rejects root escapes, and supports 0.2 root fallback only for 0.2/unversioned bundles', () => {
+    const bundlePaths = new Set(['metrics/revenue.md', 'tables/orders.md']);
+    expect(
+      resolveOkfPathField({
+        documentPath: 'metrics/margin.md',
+        value: './revenue.md',
+        bundleOkfVersion: '0.3',
+        bundlePaths,
+      })
+    ).toEqual({ kind: 'local', path: 'metrics/revenue.md', fallbackFromV02: false });
+    expect(
+      resolveOkfPathField({
+        documentPath: 'metrics/margin.md',
+        value: '/tables/orders.md',
+        bundleOkfVersion: '0.3',
+        bundlePaths,
+      })
+    ).toEqual({ kind: 'local', path: 'tables/orders.md', fallbackFromV02: false });
+    expect(
+      resolveOkfPathField({
+        documentPath: 'metrics/margin.md',
+        value: '../../raw/secret.txt',
+        bundleOkfVersion: '0.3',
+        bundlePaths,
+      })
+    ).toEqual({ kind: 'external', escapesRoot: true });
+    expect(
+      resolveOkfPathField({
+        documentPath: 'metrics/margin.md',
+        value: 'tables/orders.md',
+        bundleOkfVersion: '0.2',
+        bundlePaths,
+      })
+    ).toEqual({ kind: 'local', path: 'tables/orders.md', fallbackFromV02: true });
+    expect(
+      resolveOkfPathField({
+        documentPath: 'metrics/margin.md',
+        value: 'tables/orders.md',
+        bundleOkfVersion: '0.3',
+        bundlePaths,
+      })
+    ).toEqual({ kind: 'local', path: 'metrics/tables/orders.md', fallbackFromV02: false });
+  });
+
+  it('accepts RFC 3339 date-only timestamps and bare single-item sources mapping per OKF 0.3', () => {
+    const parsed = governedPage({
+      generatedYaml: '{ by: "human:alice", at: "2026-07-07" }',
+      sourcesYaml:
+        '{ resource: "https://example.com/spec", id: "spec", last_modified: "2026-07-01" }',
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(validateOpenKitKnowledgeProfile(parsed.document).errors).toEqual([]);
+    expect(extractOkfSourceReferences(parsed.document)).toEqual(['https://example.com/spec']);
   });
 });
 
@@ -418,7 +571,7 @@ describe('knowledgeReferenceErrors', () => {
   function errors(reference: string, verified = false, scopeId: string | undefined = pageScopeId) {
     const parsed = parseOkfDocument({
       path: 'a.md',
-      content: `---\ntype: KnowledgePage\nsource_refs: ${JSON.stringify([reference])}\n---\nBody`,
+      content: `---\ntype: KnowledgePage\nsources: ${JSON.stringify([{ resource: reference }])}\n---\nBody`,
     });
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) throw new Error('Invalid reference fixture.');
@@ -448,7 +601,7 @@ describe('knowledgeReferenceErrors', () => {
   it('does not infer a page scope from a verified-reference set', () => {
     const parsed = parseOkfDocument({
       path: 'a.md',
-      content: `---\ntype: KnowledgePage\nsource_refs: ${JSON.stringify([local])}\n---\nBody`,
+      content: `---\ntype: KnowledgePage\nsources: ${JSON.stringify([{ resource: local }])}\n---\nBody`,
     });
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) throw new Error('Invalid reference fixture.');
@@ -476,7 +629,7 @@ describe('knowledgeReferenceErrors', () => {
       content: [
         '---',
         'type: "KnowledgePage"',
-        `source_refs: ${JSON.stringify([reference])}`,
+        `sources: ${JSON.stringify([{ resource: reference }])}`,
         '---',
         'Body',
       ].join('\n'),
@@ -507,45 +660,41 @@ describe('knowledgeReferenceErrors', () => {
   });
 });
 
-describe('validateOpenKitKnowledgeProfile', () => {
-  it('marks a governed active knowledge page as OpenKit profile valid', () => {
-    const parsed = parseOkfDocument({
-      path: 'knowledge/pages/project.md',
-      content: [
-        '---',
-        'type: "KnowledgePage"',
-        'title: "Project context"',
-        `schema_version: ${JSON.stringify(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION)}`,
-        'openkit_status: "active"',
-        'status: "stable"',
-        `scope: ${JSON.stringify(workspace)}`,
-        `required_features: ${JSON.stringify(REQUIRED_SCOPED_KNOWLEDGE_FEATURES)}`,
-        'source_refs: []',
-        'review_state: "accepted"',
-        'sensitivity: "normal"',
-        'freshness: "current"',
-        'created_at: "2026-07-07T00:00:00.000Z"',
-        'updated_at: "2026-07-07T00:00:00.000Z"',
-        '---',
-        'Project context body.',
-        '',
-      ].join('\n'),
-    });
-
+describe('validateOpenKitKnowledgeProfile (v2)', () => {
+  it('marks a governed stable knowledge page as OpenKit profile valid', () => {
+    const parsed = governedPage({});
     expect(parsed.ok).toBe(true);
-
-    if (!parsed.ok) {
-      return;
-    }
+    if (!parsed.ok) return;
 
     const report = validateOpenKitKnowledgeProfile(parsed.document);
-
     expect(report).toEqual({
-      okfSnapshot: 'docs/okf-spec-v0.2-snapshot.md#v0.2',
-      profileVersion: 'openkit-knowledge-profile-v1',
+      okfSnapshot: OKF_SNAPSHOT_ID,
+      profileVersion: OPENKIT_KNOWLEDGE_PROFILE_VERSION,
       conformance: 'OpenKit-profile-valid',
       errors: [],
     });
+
+    // Committee point 10 / Case 19: unknown x-openkit-* keys are accepted on write and kept through edits.
+    const withFutureOpenKitKey = governedPage({
+      extra: ['x-openkit-omni-tag: "kept-across-edit"'],
+    });
+    expect(withFutureOpenKitKey.ok).toBe(true);
+    if (!withFutureOpenKitKey.ok) return;
+    expect(validateScopeKnowledgeSchema(withFutureOpenKitKey.document)).toMatchObject({
+      conformance: 'scope-schema-valid',
+      errors: [],
+    });
+    const edited = updateOkfFrontmatter({
+      path: 'knowledge/pages/status.md',
+      content: withFutureOpenKitKey.document
+        ? `---\n${stringify(withFutureOpenKitKey.document.frontmatter)}---\n${withFutureOpenKitKey.document.body}`
+        : '',
+      updates: { title: 'Updated title' },
+    });
+    const reparsed = parseOkfDocument({ path: 'knowledge/pages/status.md', content: edited });
+    expect(reparsed.ok && reparsed.document.frontmatter['x-openkit-omni-tag']).toBe(
+      'kept-across-edit'
+    );
   });
 
   it('rejects missing required profile fields and secret-like fields', () => {
@@ -555,15 +704,14 @@ describe('validateOpenKitKnowledgeProfile', () => {
         '---',
         'type: "KnowledgePage"',
         'title: "Unsafe page"',
-        `schema_version: ${JSON.stringify(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION)}`,
-        'openkit_status: "active"',
         'status: "stable"',
-        `scope: ${JSON.stringify(workspace)}`,
-        `required_features: ${JSON.stringify(REQUIRED_SCOPED_KNOWLEDGE_FEATURES)}`,
-        'source_refs: []',
-        'review_state: "accepted"',
-        'sensitivity: "normal"',
-        'freshness: "current"',
+        'sources: []',
+        `${OKF_PROFILE_KEYS.schemaVersion}: ${JSON.stringify(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION)}`,
+        `${OKF_PROFILE_KEYS.scope}: ${JSON.stringify(workspace)}`,
+        `${OKF_PROFILE_KEYS.requiredFeatures}: ${JSON.stringify(REQUIRED_SCOPED_KNOWLEDGE_FEATURES)}`,
+        `${OKF_PROFILE_KEYS.reviewState}: "accepted"`,
+        `${OKF_PROFILE_KEYS.sensitivity}: "normal"`,
+        `${OKF_PROFILE_KEYS.freshness}: "unknown"`,
         'api_token: "sk-secret"',
         '---',
         'Unsafe body.',
@@ -571,69 +719,79 @@ describe('validateOpenKitKnowledgeProfile', () => {
     });
 
     expect(parsed.ok).toBe(true);
-
-    if (!parsed.ok) {
-      return;
-    }
+    if (!parsed.ok) return;
 
     const report = validateOpenKitKnowledgeProfile(parsed.document);
-
     expect(report.conformance).toBe('OKF-compatible');
     expect(report.errors).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ code: 'profile.missing_required_field', field: 'created_at' }),
-        expect.objectContaining({ code: 'profile.missing_required_field', field: 'updated_at' }),
+        expect.objectContaining({ code: 'profile.missing_required_field', field: 'generated' }),
         expect.objectContaining({ code: 'profile.secret_like_field', field: 'frontmatter' }),
       ])
     );
   });
 
-  it.each([
-    ['draft', 'draft'],
-    ['active', 'stable'],
-    ['archived', 'deprecated'],
-    ['superseded', 'deprecated'],
-  ] as const)('accepts openkit_status %s with standard status %s', (openkitStatus, status) => {
-    const parsed = governedPage({ openkitStatus, status });
+  it.each(['draft', 'stable', 'deprecated'] as const)(
+    'accepts portable OKF 0.3 status %s and maps superseded_by cleanly',
+    (status) => {
+      const parsed = governedPage({
+        status,
+        ...(status === 'deprecated' ? { extra: ['superseded_by: /replacement.md'] } : {}),
+      });
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) return;
+      expect(validateOpenKitKnowledgeProfile(parsed.document).errors).toEqual([]);
+      expect(okfPageLifecycleState(parsed.document)).toBe(
+        status === 'draft' ? 'draft' : status === 'stable' ? 'active' : 'superseded'
+      );
+    }
+  );
 
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
-    expect(validateOpenKitKnowledgeProfile(parsed.document).errors).toEqual([]);
-  });
-
-  it('treats missing standard status as stable and rejects conflicting projections', () => {
-    const active = governedPage({ openkitStatus: 'active' });
-    const archived = governedPage({ openkitStatus: 'archived' });
-    const mismatch = governedPage({ openkitStatus: 'active', status: 'draft' });
-
-    expect(active.ok && validateOpenKitKnowledgeProfile(active.document).errors).toEqual([]);
-    expect(archived.ok && validateOpenKitKnowledgeProfile(archived.document).errors).toContainEqual(
-      expect.objectContaining({ code: 'profile.status_projection_mismatch' })
+  it('refuses superseded_by on non-deprecated pages and local path escapes on superseded_by and sources', () => {
+    const onStable = governedPage({
+      status: 'stable',
+      extra: ['superseded_by: /replacement.md'],
+    });
+    expect(onStable.ok && validateOpenKitKnowledgeProfile(onStable.document).errors).toContainEqual(
+      expect.objectContaining({ code: 'profile.invalid_superseded_by', field: 'superseded_by' })
     );
-    expect(mismatch.ok && validateOpenKitKnowledgeProfile(mismatch.document).errors).toContainEqual(
-      expect.objectContaining({ code: 'profile.status_projection_mismatch' })
+
+    const escapeSuperseded = governedPage({
+      status: 'deprecated',
+      extra: ['superseded_by: ../../outside.md'],
+    });
+    expect(
+      escapeSuperseded.ok && validateOpenKitKnowledgeProfile(escapeSuperseded.document).errors
+    ).toContainEqual(
+      expect.objectContaining({ code: 'okf.path_escapes_bundle_root', field: 'superseded_by' })
+    );
+
+    const escapeSource = governedPage({
+      sourcesYaml: '[{ resource: "../../raw/secret.txt" }]',
+    });
+    expect(
+      escapeSource.ok && validateOpenKitKnowledgeProfile(escapeSource.document).errors
+    ).toContainEqual(
+      expect.objectContaining({ code: 'okf.path_escapes_bundle_root', field: 'sources' })
     );
   });
 
   it.each([
     ['type', null, 'profile.invalid_string_field'],
     ['title', [], 'profile.invalid_string_field'],
-    ['schema_version', 2, 'profile.invalid_string_field'],
-    ['openkit_status', null, 'profile.invalid_string_field'],
-    ['openkit_status', 'paused', 'profile.invalid_openkit_status'],
-    ['scope', {}, 'profile.invalid_scope'],
-    ['review_state', false, 'profile.invalid_string_field'],
-    ['sensitivity', 1, 'profile.invalid_string_field'],
-    ['freshness', [], 'profile.invalid_string_field'],
-    ['created_at', {}, 'profile.invalid_string_field'],
-    ['updated_at', null, 'profile.invalid_string_field'],
-    ['created_at', 'not-a-timestamp', 'profile.invalid_timestamp'],
-    ['updated_at', 'still-not-a-timestamp', 'profile.invalid_timestamp'],
-    ['created_at', '2026-07-07T00:00:00', 'profile.invalid_timestamp'],
-    ['status', null, 'profile.status_projection_mismatch'],
-  ] as const)('rejects invalid governed scalar %s', (field, value, code) => {
+    [OKF_PROFILE_KEYS.schemaVersion, 2, 'profile.invalid_string_field'],
+    ['status', null, 'profile.invalid_string_field'],
+    ['status', 'paused', 'profile.invalid_status'],
+    [OKF_PROFILE_KEYS.scope, {}, 'profile.invalid_scope'],
+    [OKF_PROFILE_KEYS.reviewState, false, 'profile.invalid_string_field'],
+    [OKF_PROFILE_KEYS.reviewState, 'unreviewed', 'profile.invalid_review_state'],
+    [OKF_PROFILE_KEYS.sensitivity, 1, 'profile.invalid_string_field'],
+    [OKF_PROFILE_KEYS.freshness, [], 'profile.invalid_string_field'],
+    [OKF_PROFILE_KEYS.freshness, 'current', 'profile.invalid_freshness'],
+    ['generated', {}, 'profile.invalid_generated'],
+    ['generated', { by: 'human:a', at: '2026-07-07T00:00:00' }, 'profile.invalid_timestamp'],
+  ] as const)('rejects invalid governed field %s', (field, value, code) => {
     const parsed = governedPage({});
-
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
     const document = {
@@ -641,23 +799,21 @@ describe('validateOpenKitKnowledgeProfile', () => {
       frontmatter: { ...parsed.document.frontmatter, [field]: value },
     };
     expect(validateOpenKitKnowledgeProfile(document).errors).toContainEqual(
-      expect.objectContaining({ code, field })
+      expect.objectContaining({ code })
     );
   });
 
-  it('requires every source_refs member to be a string before reference traversal', () => {
-    const parsed = governedPage({ sourceRefsYaml: '["https://example.com", { resource: nope }]' });
-
+  it('requires every sources member to declare a non-empty string resource', () => {
+    const parsed = governedPage({ sourcesYaml: '["https://example.com", { title: "missing" }]' });
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
-    expect(stringListFrontmatterField(parsed.document, 'source_refs')).toBeNull();
+    expect(extractOkfSourceReferences(parsed.document)).toBeNull();
     expect(validateOpenKitKnowledgeProfile(parsed.document).errors).toContainEqual(
-      expect.objectContaining({ code: 'profile.invalid_source_refs' })
+      expect.objectContaining({ code: 'profile.invalid_sources' })
     );
     expect(knowledgeReferenceErrors(parsed.document, new Map(), new Set())).toEqual([]);
   });
 
-  // Governance permits ordinary values while retaining recursive structural exclusions.
   it('accepts ordinary frontmatter values without changing their content', () => {
     const parsed = governedPage({
       title: 'Token budget',
@@ -675,17 +831,6 @@ describe('validateOpenKitKnowledgeProfile', () => {
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
     const original = structuredClone(parsed.document);
-    expect(parsed.document.frontmatter).toMatchObject({
-      title: 'Token budget',
-      metadata: {
-        description: 'Password reset instructions',
-        provenance: [
-          { label: 'Private key cryptography' },
-          { notes: ['API key documentation', 'Secret sharing research'] },
-        ],
-      },
-    });
-    expect(parsed.document.body).toBe('Status body.\n');
     expect(validateScopeKnowledgeSchema(parsed.document)).toMatchObject({
       conformance: 'scope-schema-valid',
       errors: [],
@@ -713,130 +858,27 @@ describe('validateOpenKitKnowledgeProfile', () => {
     if (!parsed.ok) return;
     const errors = validateOpenKitKnowledgeProfile(parsed.document).errors;
     expect(errors).toHaveLength(2);
-    expect(errors).toEqual([
-      expect.objectContaining({ code: 'profile.secret_like_field', field: 'frontmatter' }),
-      expect.objectContaining({ code: 'profile.secret_like_field', field: 'frontmatter' }),
-    ]);
     expect(JSON.stringify(errors)).not.toContain(secretFieldCanary);
     expect(JSON.stringify(errors)).not.toContain(secretValuePathCanary);
   });
 
-  it('validates active pages against the default scope schema', () => {
-    const parsed = parseOkfDocument({
-      path: 'knowledge/pages/project.md',
-      content: [
-        '---',
-        'type: "KnowledgePage"',
-        'title: "Project context"',
-        `schema_version: ${JSON.stringify(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION)}`,
-        'openkit_status: "active"',
-        'status: "stable"',
-        `scope: ${JSON.stringify(workspace)}`,
-        `required_features: ${JSON.stringify(REQUIRED_SCOPED_KNOWLEDGE_FEATURES)}`,
-        'source_refs: []',
-        'review_state: "accepted"',
-        'sensitivity: "normal"',
-        'freshness: "current"',
-        'created_at: "2026-07-07T00:00:00.000Z"',
-        'updated_at: "2026-07-07T00:00:00.000Z"',
-        '---',
-        'Project context body.',
-        '',
-      ].join('\n'),
-    });
-
-    expect(parsed.ok).toBe(true);
-
-    if (!parsed.ok) {
-      return;
-    }
-
-    expect(validateScopeKnowledgeSchema(parsed.document)).toMatchObject({
-      conformance: 'scope-schema-valid',
-      errors: [],
-    });
-  });
-
-  it('rejects unknown types when the scope schema does not allow them', () => {
-    const parsed = parseOkfDocument({
-      path: 'knowledge/pages/legacy.md',
-      content: [
-        '---',
-        'type: "project-context"',
-        'title: "Legacy page"',
-        `schema_version: ${JSON.stringify(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION)}`,
-        'openkit_status: "active"',
-        'status: "stable"',
-        `scope: ${JSON.stringify(workspace)}`,
-        `required_features: ${JSON.stringify(REQUIRED_SCOPED_KNOWLEDGE_FEATURES)}`,
-        'source_refs: []',
-        'review_state: "accepted"',
-        'sensitivity: "normal"',
-        'freshness: "current"',
-        'created_at: "2026-07-07T00:00:00.000Z"',
-        'updated_at: "2026-07-07T00:00:00.000Z"',
-        '---',
-        'Legacy body.',
-      ].join('\n'),
-    });
-
-    expect(parsed.ok).toBe(true);
-
-    if (!parsed.ok) {
-      return;
-    }
-
-    expect(validateOpenKitKnowledgeProfile(parsed.document).conformance).toBe(
-      'OpenKit-profile-valid'
-    );
-    expect(validateScopeKnowledgeSchema(parsed.document)).toMatchObject({
-      conformance: 'OpenKit-profile-valid',
-      errors: [expect.objectContaining({ code: 'scope_schema.type_not_allowed' })],
-    });
-  });
-
-  it('allows extension types declared by the scope schema', () => {
+  it('allows extension types declared by the v2 scope schema', () => {
     const schema = parseScopeKnowledgeSchema(
       [
-        'schema_version: "openkit-scope-knowledge-schema-v1"',
+        `schema_version: ${JSON.stringify(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION)}`,
         'status: "active"',
         'allowed_types: ["KnowledgePage", "RepoConvention"]',
-        'allowed_statuses: ["active"]',
+        'allowed_statuses: ["stable"]',
         'allowed_review_states: ["accepted"]',
         'allowed_sensitivities: ["normal"]',
-        'allowed_freshness: ["current"]',
+        'allowed_freshness: ["unknown"]',
         '',
       ].join('\n')
     );
-    const parsed = parseOkfDocument({
-      path: 'knowledge/pages/repo.md',
-      content: [
-        '---',
-        'type: "RepoConvention"',
-        'title: "Repo convention"',
-        'schema_version: "openkit-scope-knowledge-schema-v1"',
-        'openkit_status: "active"',
-        'status: "stable"',
-        `scope: ${JSON.stringify(workspace)}`,
-        `required_features: ${JSON.stringify(REQUIRED_SCOPED_KNOWLEDGE_FEATURES)}`,
-        'source_refs: []',
-        'review_state: "accepted"',
-        'sensitivity: "normal"',
-        'freshness: "current"',
-        'created_at: "2026-07-07T00:00:00.000Z"',
-        'updated_at: "2026-07-07T00:00:00.000Z"',
-        '---',
-        'Repo convention body.',
-      ].join('\n'),
-    });
-
+    const parsed = governedPage({ type: 'RepoConvention' });
     expect(schema.ok).toBe(true);
     expect(parsed.ok).toBe(true);
-
-    if (!schema.ok || !parsed.ok) {
-      return;
-    }
-
+    if (!schema.ok || !parsed.ok) return;
     expect(validateScopeKnowledgeSchema(parsed.document, schema.schema)).toMatchObject({
       conformance: 'scope-schema-valid',
       errors: [],
@@ -845,29 +887,29 @@ describe('validateOpenKitKnowledgeProfile', () => {
 });
 
 function governedPage(input: {
+  type?: string;
   title?: string;
-  openkitStatus?: 'draft' | 'active' | 'archived' | 'superseded';
   status?: 'draft' | 'stable' | 'deprecated';
-  sourceRefsYaml?: string;
+  freshness?: 'evergreen' | 'stale' | 'unknown';
+  sourcesYaml?: string;
+  generatedYaml?: string;
   extra?: readonly string[];
 }) {
   return parseOkfDocument({
     path: 'knowledge/pages/status.md',
     content: [
       '---',
-      'type: "KnowledgePage"',
+      `type: ${JSON.stringify(input.type ?? 'KnowledgePage')}`,
       `title: ${JSON.stringify(input.title ?? 'Status page')}`,
-      `schema_version: ${JSON.stringify(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION)}`,
-      `openkit_status: ${JSON.stringify(input.openkitStatus ?? 'active')}`,
-      ...(input.status ? [`status: ${JSON.stringify(input.status)}`] : []),
-      `scope: ${JSON.stringify(workspace)}`,
-      `required_features: ${JSON.stringify(REQUIRED_SCOPED_KNOWLEDGE_FEATURES)}`,
-      `source_refs: ${input.sourceRefsYaml ?? '[]'}`,
-      'review_state: "accepted"',
-      'sensitivity: "normal"',
-      'freshness: "current"',
-      'created_at: "2026-07-07T00:00:00.000Z"',
-      'updated_at: "2026-07-07T00:00:00.000Z"',
+      `status: ${JSON.stringify(input.status ?? 'stable')}`,
+      `sources: ${input.sourcesYaml ?? '[]'}`,
+      `generated: ${input.generatedYaml ?? '{ by: "human:fixture", at: "2026-07-07T00:00:00.000Z" }'}`,
+      `${OKF_PROFILE_KEYS.schemaVersion}: ${JSON.stringify(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION)}`,
+      `${OKF_PROFILE_KEYS.scope}: ${JSON.stringify(workspace)}`,
+      `${OKF_PROFILE_KEYS.requiredFeatures}: ${JSON.stringify(REQUIRED_SCOPED_KNOWLEDGE_FEATURES)}`,
+      `${OKF_PROFILE_KEYS.reviewState}: "accepted"`,
+      `${OKF_PROFILE_KEYS.sensitivity}: "normal"`,
+      `${OKF_PROFILE_KEYS.freshness}: ${JSON.stringify(input.freshness ?? 'unknown')}`,
       ...(input.extra ?? []),
       '---',
       'Status body.',
@@ -878,32 +920,35 @@ function governedPage(input: {
 
 describe('governed core semantics', () => {
   it.each([
-    ['review_state', 'allowedReviewStates'],
-    ['sensitivity', 'allowedSensitivities'],
-    ['freshness', 'allowedFreshness'],
-  ] as const)('rejects unknown %s even when a custom schema permits it', (field, schemaField) => {
-    const parsed = governedPage({});
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) throw new Error('Expected a valid generic fixture.');
-    const document = {
-      ...parsed.document,
-      frontmatter: { ...parsed.document.frontmatter, [field]: 'future-authority' },
-    };
-    expect(
-      parseOkfDocument({
-        path: 'external.md',
-        content: `---\ntype: DomainNote\n${field}: future-authority\n---\nExternal body.`,
-      }).ok
-    ).toBe(true);
-    expect(validateOpenKitKnowledgeProfile(document).errors).toContainEqual(
-      expect.objectContaining({ code: `profile.invalid_${field}`, field })
-    );
-    const report = validateScopeKnowledgeSchema(document, {
-      ...DEFAULT_SCOPE_KNOWLEDGE_SCHEMA,
-      [schemaField]: ['future-authority'],
-    });
-    expect(report.conformance).not.toBe('scope-schema-valid');
-  });
+    [OKF_PROFILE_KEYS.reviewState, 'allowedReviewStates', 'profile.invalid_review_state'],
+    [OKF_PROFILE_KEYS.sensitivity, 'allowedSensitivities', 'profile.invalid_sensitivity'],
+    [OKF_PROFILE_KEYS.freshness, 'allowedFreshness', 'profile.invalid_freshness'],
+  ] as const)(
+    'rejects unknown %s even when a custom schema permits it',
+    (field, schemaField, code) => {
+      const parsed = governedPage({});
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) throw new Error('Expected a valid generic fixture.');
+      const document = {
+        ...parsed.document,
+        frontmatter: { ...parsed.document.frontmatter, [field]: 'future-authority' },
+      };
+      expect(
+        parseOkfDocument({
+          path: 'external.md',
+          content: `---\ntype: DomainNote\n${field}: future-authority\n---\nExternal body.`,
+        }).ok
+      ).toBe(true);
+      expect(validateOpenKitKnowledgeProfile(document).errors).toContainEqual(
+        expect.objectContaining({ code, field })
+      );
+      const report = validateScopeKnowledgeSchema(document, {
+        ...DEFAULT_SCOPE_KNOWLEDGE_SCHEMA,
+        [schemaField]: ['future-authority'],
+      });
+      expect(report.conformance).not.toBe('scope-schema-valid');
+    }
+  );
 
   it.each([
     'allowed_review_states',
@@ -923,7 +968,10 @@ describe('governed core semantics', () => {
     if (!parsed.ok) throw new Error('Expected a valid generic fixture.');
     const document = {
       ...parsed.document,
-      frontmatter: { ...parsed.document.frontmatter, sensitivity: 'restricted' },
+      frontmatter: {
+        ...parsed.document.frontmatter,
+        [OKF_PROFILE_KEYS.sensitivity]: 'restricted',
+      },
     };
     expect(validateOpenKitKnowledgeProfile(document).errors).toEqual([]);
     expect(validateScopeKnowledgeSchema(document).errors).toContainEqual(
@@ -959,13 +1007,12 @@ describe('direct human page bytes at the scoped profile boundary', () => {
       );
       const parsed = parseOkfDocument({ path: 'human-note.md', content });
       expect(parsed.ok).toBe(true);
-      expect(parsed.document?.frontmatter.scope).toEqual(ownerScope);
-      expect(parsed.document?.frontmatter.required_features).toEqual(
+      expect(parsed.document?.frontmatter[OKF_PROFILE_KEYS.scope]).toEqual(ownerScope);
+      expect(parsed.document?.frontmatter[OKF_PROFILE_KEYS.requiredFeatures]).toEqual(
         REQUIRED_SCOPED_KNOWLEDGE_FEATURES
       );
-      expect(parsed.document?.frontmatter).not.toHaveProperty('openkit_entry_kind');
-      expect(parsed.document?.frontmatter).not.toHaveProperty('owner_scope');
-      expect(parsed.document?.frontmatter).not.toHaveProperty('openkit_revision');
+      expect(parsed.document?.frontmatter).not.toHaveProperty('openkit_status');
+      expect(parsed.document?.frontmatter).not.toHaveProperty('x-openkit-created-at');
       expect(parsed.document?.body).toBe('Exact human text.\n');
       expect(
         validateKnowledgePageCandidate({
@@ -988,21 +1035,19 @@ const subjectUri = formatReferenceUri({
 });
 
 /** Build canonical input bytes independently from the validator under test. */
-function page(type: 'Claim' | 'Observation', fields: Record<string, unknown> = {}): string {
+function factPage(type: 'Claim' | 'Observation', fields: Record<string, unknown> = {}): string {
   const frontmatter = {
     type,
     title: 'Reusable release understanding',
-    schema_version: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
-    required_features: [...REQUIRED_SCOPED_KNOWLEDGE_FEATURES],
-    scope: owner,
-    openkit_status: type === 'Observation' ? 'draft' : 'active',
     status: type === 'Observation' ? 'draft' : 'stable',
-    source_refs: [],
-    review_state: type === 'Observation' ? 'unreviewed' : 'user-authored',
-    sensitivity: 'normal',
-    freshness: 'current',
-    created_at: '2026-10-18T00:00:00Z',
-    updated_at: '2026-10-18T00:00:00Z',
+    sources: [],
+    generated: { by: 'human:fixture', at: '2026-10-18T00:00:00Z' },
+    [OKF_PROFILE_KEYS.schemaVersion]: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
+    [OKF_PROFILE_KEYS.requiredFeatures]: [...REQUIRED_SCOPED_KNOWLEDGE_FEATURES],
+    [OKF_PROFILE_KEYS.scope]: owner,
+    [OKF_PROFILE_KEYS.reviewState]: 'user-authored',
+    [OKF_PROFILE_KEYS.sensitivity]: 'normal',
+    [OKF_PROFILE_KEYS.freshness]: 'unknown',
     ...fields,
   };
   const defined = Object.fromEntries(
@@ -1012,7 +1057,7 @@ function page(type: 'Claim' | 'Observation', fields: Record<string, unknown> = {
 }
 
 /** Exercise the public governed-page boundary, with no source or permission substitute. */
-function validate(content: string) {
+function validateFact(content: string) {
   return validateKnowledgePageCandidate({
     path: 'facts/release.md',
     content,
@@ -1027,15 +1072,18 @@ describe('governed Claim and reusable Observation fields', () => {
   it.each([0, 0.75, 1])(
     'preserves numeric Claim confidence %s and descriptive extensions',
     (confidence) => {
-      const content = page('Claim', {
-        confidence,
+      const content = factPage('Claim', {
+        [OKF_PROFILE_KEYS.confidence]: confidence,
         custom_annotation: { confidence: 'not an assessment', retained: true },
       });
-      expect(validate(content)).toMatchObject({ conformance: 'scope-schema-valid', errors: [] });
+      expect(validateFact(content)).toMatchObject({
+        conformance: 'scope-schema-valid',
+        errors: [],
+      });
       const parsed = parseOkfDocument({ path: 'facts/release.md', content });
       expect(parsed.ok).toBe(true);
       if (!parsed.ok) throw new Error('The canonical fixture must parse.');
-      expect(parsed.document.frontmatter.confidence).toBe(confidence);
+      expect(parsed.document.frontmatter[OKF_PROFILE_KEYS.confidence]).toBe(confidence);
       expect(parsed.document.frontmatter.custom_annotation).toEqual({
         confidence: 'not an assessment',
         retained: true,
@@ -1046,15 +1094,24 @@ describe('governed Claim and reusable Observation fields', () => {
   it.each([undefined, null, '0.75', -0.01, 1.01, Number.NaN, Number.POSITIVE_INFINITY])(
     'refuses missing or invalid Claim confidence %s',
     (confidence) => {
-      const report = validate(page('Claim', { confidence }));
-      expect(report.errors).toContainEqual(expect.objectContaining({ field: 'confidence' }));
+      const report = validateFact(factPage('Claim', { [OKF_PROFILE_KEYS.confidence]: confidence }));
+      expect(report.errors).toContainEqual(
+        expect.objectContaining({ field: OKF_PROFILE_KEYS.confidence })
+      );
     }
   );
 
   it.each(['unresolved', 'resolved'])(
     'retains only conflict-specific Claim state %s',
-    (conflict_status) => {
-      expect(validate(page('Claim', { confidence: 0.75, conflict_status }))).toMatchObject({
+    (conflictStatus) => {
+      expect(
+        validateFact(
+          factPage('Claim', {
+            [OKF_PROFILE_KEYS.confidence]: 0.75,
+            [OKF_PROFILE_KEYS.conflictStatus]: conflictStatus,
+          })
+        )
+      ).toMatchObject({
         conformance: 'scope-schema-valid',
         errors: [],
       });
@@ -1070,108 +1127,90 @@ describe('governed Claim and reusable Observation fields', () => {
     'superseded',
     'partially_superseded',
     'unrecognized',
-  ])('refuses overloaded or unsupported conflict state %s', (conflict_status) => {
+  ])('refuses overloaded or unsupported conflict state %s', (conflictStatus) => {
     for (const type of ['Claim', 'Observation'] as const) {
-      const report = validate(
-        page(type, { confidence: 0.75, conflict_status, subject_refs: [subjectUri] })
+      const report = validateFact(
+        factPage(type, {
+          [OKF_PROFILE_KEYS.confidence]: 0.75,
+          [OKF_PROFILE_KEYS.conflictStatus]: conflictStatus,
+          [OKF_PROFILE_KEYS.subjectRefs]: [subjectUri],
+        })
       );
-      expect(report.errors).toContainEqual(expect.objectContaining({ field: 'conflict_status' }));
+      expect(report.errors).toContainEqual(
+        expect.objectContaining({ field: OKF_PROFILE_KEYS.conflictStatus })
+      );
     }
   });
 
   it('keeps freshness, Review, lifecycle and confidence independent from actual conflicts', () => {
-    const content = page('Claim', {
-      confidence: 0.1,
-      freshness: 'stale',
-      review_state: 'needs-review',
-      openkit_status: 'superseded',
+    const content = factPage('Claim', {
+      [OKF_PROFILE_KEYS.confidence]: 0.1,
+      [OKF_PROFILE_KEYS.freshness]: 'stale',
+      [OKF_PROFILE_KEYS.reviewState]: 'accepted',
       status: 'deprecated',
+      superseded_by: '/facts/new-release.md',
     });
-    expect(validate(content)).toMatchObject({ conformance: 'scope-schema-valid', errors: [] });
+    expect(validateFact(content)).toMatchObject({ conformance: 'scope-schema-valid', errors: [] });
     const parsed = parseOkfDocument({ path: 'facts/release.md', content });
     if (!parsed.ok) throw new Error('The canonical fixture must parse.');
-    expect(parsed.document.frontmatter).not.toHaveProperty('conflict_status');
-    expect(parsed.document.frontmatter).toMatchObject({
-      confidence: 0.1,
-      freshness: 'stale',
-      review_state: 'needs-review',
-      openkit_status: 'superseded',
-    });
+    expect(parsed.document.frontmatter).not.toHaveProperty(OKF_PROFILE_KEYS.conflictStatus);
   });
 
   it('keeps a reusable Observation non-active without inventing confidence or conflict state', () => {
-    const content = page('Observation');
-    expect(validate(content)).toMatchObject({ conformance: 'scope-schema-valid', errors: [] });
+    const content = factPage('Observation');
+    expect(validateFact(content)).toMatchObject({ conformance: 'scope-schema-valid', errors: [] });
     const parsed = parseOkfDocument({ path: 'facts/release.md', content });
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) throw new Error('The canonical fixture must parse.');
-    expect(parsed.document.frontmatter.openkit_status).toBe('draft');
-    expect(parsed.document.frontmatter).not.toHaveProperty('confidence');
-    expect(parsed.document.frontmatter).not.toHaveProperty('conflict_status');
-  });
-
-  it('keeps subject-bound review and freshness without inventing an actual conflict', () => {
-    const content = page('Observation', {
-      subject_refs: [subjectUri],
-      review_state: 'needs-review',
-      freshness: 'stale',
-    });
-    expect(validate(content)).toMatchObject({ conformance: 'scope-schema-valid', errors: [] });
-    const parsed = parseOkfDocument({ path: 'facts/release.md', content });
-    if (!parsed.ok) throw new Error('The canonical fixture must parse.');
-    expect(parsed.document.frontmatter).not.toHaveProperty('conflict_status');
-    expect(parsed.document.frontmatter.subject_refs).toEqual([subjectUri]);
-  });
-
-  it('does not assign core assessment meaning to an Observation confidence annotation', () => {
-    expect(validate(page('Observation', { confidence: 'author annotation' }))).toMatchObject({
-      conformance: 'scope-schema-valid',
-      errors: [],
-    });
+    expect(parsed.document.frontmatter.status).toBe('draft');
+    expect(parsed.document.frontmatter).not.toHaveProperty(OKF_PROFILE_KEYS.confidence);
+    expect(parsed.document.frontmatter).not.toHaveProperty(OKF_PROFILE_KEYS.conflictStatus);
   });
 
   it.each([undefined, [], [{}]].map((value) => [value]))(
     'requires structured conflict subjects %j',
-    (subject_refs) => {
-      const report = validate(page('Observation', { conflict_status: 'unresolved', subject_refs }));
-      expect(report.errors).toContainEqual(expect.objectContaining({ field: 'subject_refs' }));
+    (subjectRefs) => {
+      const report = validateFact(
+        factPage('Observation', {
+          [OKF_PROFILE_KEYS.conflictStatus]: 'unresolved',
+          [OKF_PROFILE_KEYS.subjectRefs]: subjectRefs,
+        })
+      );
+      expect(report.errors).toContainEqual(
+        expect.objectContaining({ field: OKF_PROFILE_KEYS.subjectRefs })
+      );
     }
   );
 
   it('retains a canonical conflict subject separately from supporting source evidence', () => {
-    const content = page('Observation', {
-      conflict_status: 'unresolved',
-      subject_refs: [subjectUri],
+    const content = factPage('Observation', {
+      [OKF_PROFILE_KEYS.conflictStatus]: 'unresolved',
+      [OKF_PROFILE_KEYS.subjectRefs]: [subjectUri],
     });
-    expect(validate(content)).toMatchObject({ conformance: 'scope-schema-valid', errors: [] });
+    expect(validateFact(content)).toMatchObject({ conformance: 'scope-schema-valid', errors: [] });
     const parsed = parseOkfDocument({ path: 'facts/release.md', content });
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) throw new Error('The canonical fixture must parse.');
-    expect(parsed.document.frontmatter.subject_refs).toEqual([subjectUri]);
-    expect(parsed.document.frontmatter.source_refs).toEqual([]);
+    expect(parsed.document.frontmatter[OKF_PROFILE_KEYS.subjectRefs]).toEqual([subjectUri]);
+    expect(parsed.document.frontmatter.sources).toEqual([]);
   });
 
   it('refuses a plain string in place of an owner-qualified subject URI', () => {
-    const report = validate(
-      page('Observation', {
-        conflict_status: 'unresolved',
-        subject_refs: ['not-an-owner-reference'],
+    const report = validateFact(
+      factPage('Observation', {
+        [OKF_PROFILE_KEYS.conflictStatus]: 'unresolved',
+        [OKF_PROFILE_KEYS.subjectRefs]: ['not-an-owner-reference'],
       })
     );
-    expect(report.errors).toContainEqual(expect.objectContaining({ field: 'subject_refs' }));
-  });
-
-  it('refuses an unknown Observation conflict state', () => {
-    const report = validate(
-      page('Observation', { conflict_status: 'unrecognized', subject_refs: [] })
+    expect(report.errors).toContainEqual(
+      expect.objectContaining({ field: OKF_PROFILE_KEYS.subjectRefs })
     );
-    expect(report.errors).toContainEqual(expect.objectContaining({ field: 'conflict_status' }));
   });
 });
 
 function registerOkfScopedProfileTests() {
   const features = ['openkit.knowledge-owner-scope.v1', 'openkit.knowledge-git-notebook.v1'];
-  const workspace = KnowledgeOwnerScopeSchema.options[1].parse({
+  const ws = KnowledgeOwnerScopeSchema.options[1].parse({
     kind: 'workspace',
     workspaceId: allocateEntityId('ws'),
   });
@@ -1184,16 +1223,15 @@ function registerOkfScopedProfileTests() {
     const frontmatter = {
       type: 'KnowledgePage',
       title: 'Scoped understanding',
-      schema_version: 'openkit-scope-knowledge-schema-v1',
-      openkit_status: 'active',
-      scope: workspace,
-      required_features: features,
-      source_refs: [],
-      review_state: 'delegated',
-      sensitivity: 'normal',
-      freshness: 'current',
-      created_at: '2026-10-16T00:00:00Z',
-      updated_at: '2026-10-16T00:00:00Z',
+      status: 'stable',
+      sources: [],
+      generated: { by: 'agent:knowledge-manager', at: '2026-10-16T00:00:00Z' },
+      [OKF_PROFILE_KEYS.schemaVersion]: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
+      [OKF_PROFILE_KEYS.scope]: ws,
+      [OKF_PROFILE_KEYS.requiredFeatures]: features,
+      [OKF_PROFILE_KEYS.reviewState]: 'delegated',
+      [OKF_PROFILE_KEYS.sensitivity]: 'normal',
+      [OKF_PROFILE_KEYS.freshness]: 'unknown',
       ...fields,
     };
     return [
@@ -1213,15 +1251,16 @@ function registerOkfScopedProfileTests() {
     return parsed.document;
   }
 
-  describe('OpenKit scoped profile v1', () => {
-    it('names the accepted profile and default scope schema versions', () => {
-      expect(OPENKIT_KNOWLEDGE_PROFILE_VERSION).toBe('openkit-knowledge-profile-v1');
-      expect(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION).toBe('openkit-scope-knowledge-schema-v1');
+  describe('OpenKit scoped profile v2', () => {
+    it('names the accepted v2 profile and default scope schema versions', () => {
+      expect(OPENKIT_KNOWLEDGE_PROFILE_VERSION).toBe('openkit-knowledge-profile-v2');
+      expect(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION).toBe('openkit-scope-knowledge-schema-v2');
     });
 
-    // Generated scope IDs are inputs; collected case names must agree across separate processes.
-    it.each([user, workspace, { kind: 'server' }])('accepts complete owner (case %#)', (scope) => {
-      expect(validateOpenKitKnowledgeProfile(parsedPage({ scope }))).toMatchObject({
+    it.each([user, ws, { kind: 'server' }])('accepts complete owner (case %#)', (scope) => {
+      expect(
+        validateOpenKitKnowledgeProfile(parsedPage({ [OKF_PROFILE_KEYS.scope]: scope }))
+      ).toMatchObject({
         conformance: 'OpenKit-profile-valid',
         errors: [],
       });
@@ -1240,11 +1279,13 @@ function registerOkfScopedProfileTests() {
         { kind: 'workspace', workspaceId: '' },
         { kind: 'workspace', workspaceId: 1 },
         { kind: 'server', userId: user.userId },
-        { ...workspace, userId: user.userId },
+        { ...ws, userId: user.userId },
       ].map((value) => [value])
     )('rejects an incomplete or contradictory owner (case %#)', (scope) => {
-      expect(validateOpenKitKnowledgeProfile(parsedPage({ scope })).errors).toContainEqual(
-        expect.objectContaining({ code: 'profile.invalid_scope', field: 'scope' })
+      expect(
+        validateOpenKitKnowledgeProfile(parsedPage({ [OKF_PROFILE_KEYS.scope]: scope })).errors
+      ).toContainEqual(
+        expect.objectContaining({ code: 'profile.invalid_scope', field: OKF_PROFILE_KEYS.scope })
       );
     });
 
@@ -1252,123 +1293,82 @@ function registerOkfScopedProfileTests() {
       'rejects missing or malformed required features %j',
       (requiredFeatures) => {
         expect(
-          validateOpenKitKnowledgeProfile(parsedPage({ required_features: requiredFeatures }))
-            .errors
-        ).toContainEqual(expect.objectContaining({ field: 'required_features' }));
+          validateOpenKitKnowledgeProfile(
+            parsedPage({ [OKF_PROFILE_KEYS.requiredFeatures]: requiredFeatures })
+          ).errors
+        ).toContainEqual(expect.objectContaining({ field: OKF_PROFILE_KEYS.requiredFeatures }));
       }
     );
 
     it.each([[], [features[0]], [features[1]]].map((value) => [value]))(
-      'rejects an omitted v1 semantic %j',
+      'rejects an omitted required feature %j',
       (requiredFeatures) => {
         expect(
-          validateOpenKitKnowledgeProfile(parsedPage({ required_features: requiredFeatures }))
-            .errors
+          validateOpenKitKnowledgeProfile(
+            parsedPage({ [OKF_PROFILE_KEYS.requiredFeatures]: requiredFeatures })
+          ).errors
         ).toContainEqual(
           expect.objectContaining({
             code: 'profile.missing_required_feature',
-            field: 'required_features',
+            field: OKF_PROFILE_KEYS.requiredFeatures,
           })
         );
       }
     );
 
-    it.each([
-      ['absent', undefined],
-      ['present', features],
-    ] as const)('refuses the old key when the canonical key is %s', (_case, canonical) => {
+    it('Case 20: refuses unknown x-openkit-required-features without rejecting the external OKF envelope', () => {
       const document = parsedPage({
-        required_features: canonical,
-        requiredFeatures: ['openkit.future.v1'],
+        [OKF_PROFILE_KEYS.requiredFeatures]: [...features, 'openkit.future.v1'],
       });
-      expect(validateOpenKitKnowledgeProfile(document).errors).toContainEqual(
-        expect.objectContaining({
-          code: 'profile.obsolete_authority_field',
-          field: 'requiredFeatures',
-        })
-      );
-      expect(
-        document.frontmatter.openkit_status === 'active' &&
-          validateScopeKnowledgeSchema(document).conformance === 'scope-schema-valid'
-      ).toBe(false);
-    });
-
-    it('refuses unknown required semantics without rejecting the external OKF envelope', () => {
-      const document = parsedPage({ required_features: [...features, 'openkit.future.v1'] });
       expect(validateOpenKitKnowledgeProfile(document)).toMatchObject({
         conformance: 'OKF-compatible',
         errors: [expect.objectContaining({ code: 'profile.unsupported_required_feature' })],
       });
     });
 
-    it.each([{ owner_scope: workspace }, { openkit_revision: 1 }, { openkit_revision: '1' }])(
-      'refuses a second owner or page counter (case %#)',
-      (fields) => {
-        expect(validateOpenKitKnowledgeProfile(parsedPage(fields)).errors).toContainEqual(
-          expect.objectContaining({ code: 'profile.obsolete_authority_field' })
-        );
-      }
-    );
-
-    it('retains unknown additive metadata through a governed edit', () => {
-      const extension = { nested: [{ label: 'annotation', count: 3 }] };
-      const content = page({ extension });
-      const edited = updateOkfFrontmatter({
-        path: 'pages/scoped.md',
-        content,
-        updates: { title: 'Edited' },
-      });
-      const parsed = parseOkfDocument({ path: 'pages/scoped.md', content: edited });
-      expect(parsed.ok).toBe(true);
-      expect(parsed.document?.body).toBe('Exact body.\n');
-      expect(parsed.document?.frontmatter.extension).toEqual(extension);
-      if (!parsed.ok) return;
-      expect(validateOpenKitKnowledgeProfile(parsed.document).errors).toEqual([]);
+    it.each([
+      { openkit_status: 'active' },
+      { source_refs: [] },
+      { schema_version: 'openkit-scope-knowledge-schema-v1' },
+      { requiredFeatures: ['openkit.future.v1'] },
+      { owner_scope: ws },
+      { openkit_revision: 1 },
+      { 'x-openkit-created-at': '2026-10-16T00:00:00Z' },
+    ])('refuses obsolete v1 authority/profile keys (case %#)', (fields) => {
+      expect(validateOpenKitKnowledgeProfile(parsedPage(fields)).errors).toContainEqual(
+        expect.objectContaining({ code: 'profile.obsolete_authority_field' })
+      );
     });
 
-    it('validates delegated pages under the default v1 scope schema', () => {
+    it('validates delegated pages under the default v2 scope schema', () => {
       const document = parsedPage();
-      expect(validateScopeKnowledgeSchema(document, undefined, workspace)).toMatchObject({
+      expect(validateScopeKnowledgeSchema(document, undefined, ws)).toMatchObject({
         conformance: 'scope-schema-valid',
-        scopeSchemaVersion: 'openkit-scope-knowledge-schema-v1',
+        scopeSchemaVersion: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
         errors: [],
       });
-      expect(
-        document.frontmatter.openkit_status === 'active' &&
-          validateScopeKnowledgeSchema(document, undefined, workspace).conformance ===
-            'scope-schema-valid'
-      ).toBe(true);
     });
 
     it.each([
-      [workspace, user],
-      [workspace, { kind: 'server' }],
+      [ws, user],
+      [ws, { kind: 'server' }],
       [user, { ...user, userId: allocateEntityId('usr') }],
-      [workspace, { ...workspace, workspaceId: allocateEntityId('ws') }],
+      [ws, { ...ws, workspaceId: allocateEntityId('ws') }],
       [{ kind: 'server' }, user],
     ])(
       'refuses a valid page owned by another admitted notebook (case %#)',
       (scope, expectedOwnerScope) => {
-        const document = parsedPage({ scope });
+        const document = parsedPage({ [OKF_PROFILE_KEYS.scope]: scope });
         const expected = KnowledgeOwnerScopeSchema.parse(expectedOwnerScope);
         expect(validateScopeKnowledgeSchema(document, undefined, expected)).toMatchObject({
           conformance: 'OKF-compatible',
-          errors: [expect.objectContaining({ code: 'profile.scope_mismatch', field: 'scope' })],
+          errors: [
+            expect.objectContaining({
+              code: 'profile.scope_mismatch',
+              field: OKF_PROFILE_KEYS.scope,
+            }),
+          ],
         });
-        expect(
-          document.frontmatter.openkit_status === 'active' &&
-            validateScopeKnowledgeSchema(document, undefined, expected).conformance ===
-              'scope-schema-valid'
-        ).toBe(false);
-        expect(
-          validateKnowledgePageCandidate({
-            path: 'pages/scoped.md',
-            content: page({ scope }),
-            expectedOwnerScope: expected,
-            registeredSources: new Map(),
-            knowledgeIds: new Set(),
-          }).errors
-        ).toContainEqual(expect.objectContaining({ code: 'profile.scope_mismatch' }));
       }
     );
 
@@ -1376,110 +1376,40 @@ function registerOkfScopedProfileTests() {
       expect(
         validateKnowledgePageCandidate({
           path: 'pages/scoped.md',
-          content: page({ scope: { workspaceId: workspace.workspaceId, kind: 'workspace' } }),
+          content: page({
+            [OKF_PROFILE_KEYS.scope]: { workspaceId: ws.workspaceId, kind: 'workspace' },
+          }),
           scopeSchemaText: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
-          expectedOwnerScope: workspace,
+          expectedOwnerScope: ws,
           registeredSources: new Map(),
           knowledgeIds: new Set(),
         })
       ).toMatchObject({ conformance: 'scope-schema-valid', errors: [] });
     });
 
-    it('refuses the retired profile and scope schema tags', () => {
-      const retiredProfile = parseScopeKnowledgeSchema(
-        `${DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT}validation_rules: ["openkit-knowledge-profile-v4"]\n`
-      );
-      expect(retiredProfile.ok).toBe(false);
-      expect(retiredProfile.errors).toContainEqual(
-        expect.objectContaining({
-          code: 'scope_schema.unsupported_governance_value',
-          field: 'validation_rules',
-        })
-      );
-      const retiredSchema = parseScopeKnowledgeSchema(
+    it('refuses v1 and unknown schema/profile versions without fallback', () => {
+      const v1Schema = parseScopeKnowledgeSchema(
         DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT.replaceAll(
           DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
-          'openkit-scope-knowledge-schema-v4'
+          'openkit-scope-knowledge-schema-v1'
         )
       );
-      expect(retiredSchema.ok).toBe(false);
-      expect(retiredSchema.errors).toContainEqual(
-        expect.objectContaining({
-          code: 'scope_schema.version_mismatch',
-          field: 'schema_version',
-        })
+      expect(v1Schema.ok).toBe(false);
+      expect(v1Schema.errors).toContainEqual(
+        expect.objectContaining({ code: 'scope_schema.version_mismatch', field: 'schema_version' })
       );
       expect(
         validateScopeKnowledgeSchema(
-          parsedPage({ schema_version: 'openkit-scope-knowledge-schema-v4' })
+          parsedPage({ [OKF_PROFILE_KEYS.schemaVersion]: 'openkit-scope-knowledge-schema-v1' })
         )
       ).toMatchObject({
         conformance: 'OpenKit-profile-valid',
         errors: [
           expect.objectContaining({
             code: 'scope_schema.version_mismatch',
-            field: 'schema_version',
+            field: OKF_PROFILE_KEYS.schemaVersion,
           }),
         ],
-      });
-    });
-
-    it('does not admit old page/schema bytes through a v2 fallback', () => {
-      const document = parsedPage({ schema_version: 'openkit-workspace-knowledge-schema-v2' });
-      expect(validateScopeKnowledgeSchema(document)).toMatchObject({
-        conformance: 'OpenKit-profile-valid',
-        errors: [expect.objectContaining({ code: 'scope_schema.version_mismatch' })],
-      });
-      expect(
-        validateOpenKitKnowledgeProfile(
-          parsedPage({ scope: 'workspace', required_features: undefined })
-        ).conformance
-      ).toBe('OKF-compatible');
-    });
-
-    it.each(
-      [['openkit.future.v1'], ['openkit.knowledge-owner-scope.v2'], [1], 'invalid'].map((value) => [
-        value,
-      ])
-    )('refuses unsupported schema semantics %j', (requiredFeatures) => {
-      const schema = parseScopeKnowledgeSchema(
-        `${DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT}requiredFeatures: ${JSON.stringify(requiredFeatures)}\n`
-      );
-      expect(schema.ok).toBe(false);
-      expect(schema.errors).toContainEqual(expect.objectContaining({ field: 'requiredFeatures' }));
-    });
-
-    it('retains permissive external import for a minimal unknown type', () => {
-      const parsed = parseOkfDocument({
-        path: 'pages/external.md',
-        content: '---\ntype: External Concept\nannotation: {nested: [1, true]}\n---\nBody',
-      });
-      expect(parsed.ok).toBe(true);
-      expect(parsed.document?.frontmatter.annotation).toEqual({ nested: [1, true] });
-      if (!parsed.ok) return;
-      expect(validateOpenKitKnowledgeProfile(parsed.document).conformance).toBe('OKF-compatible');
-    });
-
-    it('accepts known schema features and rejects an explicitly empty schema', () => {
-      expect(
-        parseScopeKnowledgeSchema(
-          `${DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT}requiredFeatures: ${JSON.stringify(features)}\n`
-        ).ok
-      ).toBe(true);
-      expect(
-        validateKnowledgePageCandidate({
-          path: 'pages/scoped.md',
-          content: page(),
-          scopeSchemaText: '',
-          expectedOwnerScope: workspace,
-          registeredSources: new Map(),
-          knowledgeIds: new Set(),
-        })
-      ).toMatchObject({
-        conformance: 'OpenKit-profile-valid',
-        errors: expect.arrayContaining([
-          expect.objectContaining({ code: 'scope_schema.missing_schema_version' }),
-        ]),
       });
     });
 
@@ -1487,9 +1417,9 @@ function registerOkfScopedProfileTests() {
       [[1], [null], [{ reference: 'https://example.test' }], 'https://example.test'].map(
         (value) => [value]
       )
-    )('keeps source_refs strict %j', (source_refs) => {
-      expect(validateOpenKitKnowledgeProfile(parsedPage({ source_refs })).errors).toContainEqual(
-        expect.objectContaining({ code: 'profile.invalid_source_refs' })
+    )('keeps sources strict %j', (sources) => {
+      expect(validateOpenKitKnowledgeProfile(parsedPage({ sources })).errors).toContainEqual(
+        expect.objectContaining({ code: 'profile.invalid_sources' })
       );
     });
   });

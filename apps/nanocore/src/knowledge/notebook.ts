@@ -33,7 +33,7 @@ export const MINIMUM_NOTEBOOK_GIT_VERSION = [2, 45] as const;
 /** Canonical tree path of the Scope Schema inside every notebook commit. */
 export const NOTEBOOK_SCHEMA_TREE_PATH = 'schema/scope-schema.yaml' as const;
 /** Exact initial reserved navigation bytes used by fresh notebooks. */
-export const DEFAULT_NOTEBOOK_INDEX = '---\nokf_version: "0.2"\n---\n# Notebook\n';
+export const DEFAULT_NOTEBOOK_INDEX = '---\nokf_version: "0.3"\n---\n# Notebook\n';
 
 /** Parses a `git --version` output string into `[major, minor]`, or null when unreadable. */
 export function parseNotebookGitVersion(output: string): readonly [number, number] | null {

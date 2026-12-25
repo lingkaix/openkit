@@ -52,17 +52,15 @@ function makeUserMemoryPage(userId: string, title: string, body: string): string
     '---',
     'type: "KnowledgePage"',
     `title: ${JSON.stringify(title)}`,
-    'schema_version: "openkit-scope-knowledge-schema-v1"',
-    'openkit_status: "active"',
     'status: "stable"',
-    `scope: ${JSON.stringify({ kind: 'user', userId })}`,
-    'required_features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
-    'source_refs: []',
-    'review_state: "user-authored"',
-    'sensitivity: "confidential"',
-    'freshness: "current"',
-    `created_at: "${authored}"`,
-    `updated_at: "${authored}"`,
+    'sources: []',
+    `generated: ${JSON.stringify({ by: 'human:fixture', at: authored })}`,
+    'x-openkit-schema-version: "openkit-scope-knowledge-schema-v2"',
+    `x-openkit-scope: ${JSON.stringify({ kind: 'user', userId })}`,
+    'x-openkit-required-features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
+    'x-openkit-review-state: "user-authored"',
+    'x-openkit-sensitivity: "confidential"',
+    'x-openkit-freshness: "unknown"',
     '---',
     `# ${title}`,
     '',
@@ -77,17 +75,15 @@ function makeWorkspacePage(title: string, body: string, workspaceId: string): st
     '---',
     'type: "KnowledgePage"',
     `title: ${JSON.stringify(title)}`,
-    'schema_version: "openkit-scope-knowledge-schema-v1"',
-    'openkit_status: "active"',
     'status: "stable"',
-    `scope: ${JSON.stringify({ kind: 'workspace', workspaceId })}`,
-    'required_features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
-    'source_refs: []',
-    'review_state: "user-authored"',
-    'sensitivity: "normal"',
-    'freshness: "current"',
-    `created_at: "${authored}"`,
-    `updated_at: "${authored}"`,
+    'sources: []',
+    `generated: ${JSON.stringify({ by: 'human:fixture', at: authored })}`,
+    'x-openkit-schema-version: "openkit-scope-knowledge-schema-v2"',
+    `x-openkit-scope: ${JSON.stringify({ kind: 'workspace', workspaceId })}`,
+    'x-openkit-required-features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
+    'x-openkit-review-state: "user-authored"',
+    'x-openkit-sensitivity: "normal"',
+    'x-openkit-freshness: "unknown"',
     '---',
     `# ${title}`,
     '',
@@ -955,8 +951,8 @@ describe('CR-MEMORY-DECISION-1222 internal: User Memory final decision, head, dr
       sha256(guideText)
     );
     const proposedGuideText = makeWorkspacePage('Guide', 'v2 proposed', wsFixture.workspaceId)
-      .replace('review_state: "user-authored"', 'review_state: "accepted"')
-      .replace('source_refs: []', `source_refs: ${JSON.stringify([guideUri])}`);
+      .replace('x-openkit-review-state: "user-authored"', 'x-openkit-review-state: "accepted"')
+      .replace('sources: []', `sources: ${JSON.stringify([{ resource: guideUri }])}`);
     const wsDraft = await wsOps['knowledge.proposal.draft'](
       {
         workspaceId: wsFixture.workspaceId,

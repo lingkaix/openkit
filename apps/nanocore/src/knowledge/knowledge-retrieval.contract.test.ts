@@ -88,15 +88,18 @@ it('A-STO-48: ranks the pages that answer a query, and names the exact bytes of 
 it('Retrieval And Context: tells why a page is no fact, and nothing more about a sensitive one', async () => {
   const set = (field: string, value: string) => (bytes: string) =>
     bytes.replace(new RegExp(`^${field}: .*$`, 'm'), `${field}: ${JSON.stringify(value)}`);
-  await write('lantern-stale', 'Lantern', 'Lantern oil is delivered.', set('freshness', 'stale'));
-  await write('lantern-draft', 'Lantern', 'Lantern oil is cheap.', (bytes) =>
-    set('status', 'draft')(set('openkit_status', 'draft')(bytes))
+  await write(
+    'lantern-stale',
+    'Lantern',
+    'Lantern oil is delivered.',
+    set('x-openkit-freshness', 'stale')
   );
+  await write('lantern-draft', 'Lantern', 'Lantern oil is cheap.', set('status', 'draft'));
   await write(
     'lantern-hidden',
     'Lantern',
     'Lantern code 4711.',
-    set('sensitivity', 'confidential')
+    set('x-openkit-sensitivity', 'confidential')
   );
   await write('lantern', 'Lantern', 'Lantern oil is kept in the shed.');
   const found = await search('lantern oil');
@@ -129,7 +132,7 @@ it('Scope And Relationships: a page is closed to the people to whom its conversa
     })
   );
   const cites = (reference: string) => (bytes: string) =>
-    bytes.replace('source_refs: []', `source_refs: ${JSON.stringify([reference])}`);
+    bytes.replace('sources: []', `sources: ${JSON.stringify([{ resource: reference }])}`);
   await write(
     'comet',
     'Comet',

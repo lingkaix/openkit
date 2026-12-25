@@ -162,7 +162,7 @@ describe('a Worker', () => {
     const { call, work } = await openThread(core, host);
     const writeOverview = async (line: string) => {
       const { notebookRevision: baseRevision } = await call('knowledge.notebook.list');
-      const content = `---\nokf_version: "0.2"\n---\n# Overview\n\n${line}\n`;
+      const content = `---\nokf_version: "0.3"\n---\n# Overview\n\n${line}\n`;
       const changes = [{ path: 'index.md', content }];
       await call('knowledge.notebook.update', { baseRevision, summary: 'Change it.', changes });
     };

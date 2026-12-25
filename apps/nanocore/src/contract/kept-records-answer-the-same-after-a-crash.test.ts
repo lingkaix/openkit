@@ -164,7 +164,7 @@ const GROUPS: Readonly<Record<string, Write>> = {
       contentDigest(page('Launch', 'Page lapwing', scope))
     );
     const text = page('Proposal', 'Page dunlin', scope)
-      .replace('source_refs: []', `source_refs: ${JSON.stringify([source])}`)
+      .replace('sources: []', `sources: ${JSON.stringify([{ resource: source }])}`)
       .replace('user-authored', 'accepted');
     const draft = await call(
       'knowledge.proposal.draft',

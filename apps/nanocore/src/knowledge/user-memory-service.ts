@@ -96,12 +96,13 @@ import { withNotebookGate } from './notebook-gate.js';
 import {
   attributedNotebookPageBytes,
   createDefaultScopeKnowledgeSchemaText,
+  extractOkfSourceReferences,
   KnowledgePageValidationError,
+  OKF_PROFILE_KEYS,
   parseOkfDocument,
   parseScopeKnowledgeSchema,
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
-  stringListFrontmatterField,
   validateScopeKnowledgeSchema,
 } from './okf.js';
 import {
@@ -383,15 +384,15 @@ function memoryPageFacts(path: string, content: string) {
   const parsed = parseOkfDocument({ path, content });
   if (!parsed.ok) return null;
   if (parsed.document.reserved) return null;
-  const sensitivity = stringFrontmatterField(parsed.document, 'sensitivity');
+  const sensitivity = stringFrontmatterField(parsed.document, OKF_PROFILE_KEYS.sensitivity);
   if (!sensitivity || !['public', 'normal', 'internal', 'confidential'].includes(sensitivity)) {
     return null;
   }
-  const reviewState = stringFrontmatterField(parsed.document, 'review_state') ?? '';
+  const reviewState = stringFrontmatterField(parsed.document, OKF_PROFILE_KEYS.reviewState) ?? '';
   if (!['user-authored', 'delegated', 'accepted'].includes(reviewState)) {
     return null;
   }
-  const sources = stringListFrontmatterField(parsed.document, 'source_refs');
+  const sources = extractOkfSourceReferences(parsed.document);
   if (
     !sources ||
     sources.some(
@@ -2057,7 +2058,7 @@ export async function proposeMaintainedMemory(
   const sourceReferences = attributed.flatMap(([path, content]) => {
     if (content === null) return [];
     const parsed = parseOkfDocument({ path: path as string, content: content as string });
-    return parsed.ok ? (stringListFrontmatterField(parsed.document, 'source_refs') ?? []) : [];
+    return parsed.ok ? (extractOkfSourceReferences(parsed.document) ?? []) : [];
   });
   const { proposalId, candidateRevision } = await draftUserMemoryProposalAsync({
     ...edit,
@@ -2096,10 +2097,10 @@ export function createUserMemoryOperationImplementations(dependencies: {
       const parsed = parseOkfDocument({ path, content });
       if (!parsed.ok) throw new NotebookError('recovery_required');
       if (parsed.document.reserved) {
-        const sources = stringListFrontmatterField(parsed.document, 'source_refs');
+        const sources = extractOkfSourceReferences(parsed.document);
         if (
           sources?.length ||
-          (sources === null && Object.hasOwn(parsed.document.frontmatter, 'source_refs'))
+          (sources === null && Object.hasOwn(parsed.document.frontmatter, 'sources'))
         ) {
           throw new MemoryPageUnavailableError();
         }

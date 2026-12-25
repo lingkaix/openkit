@@ -1,3 +1,4 @@
+import { posix } from 'node:path';
 import {
   isEntityId,
   type KnowledgeOwnerScope,
@@ -10,49 +11,48 @@ import { type Document, isMap, isScalar, isSeq, parseDocument } from 'yaml';
 
 import { NotebookError } from './notebook-error.js';
 
-export const OKF_SNAPSHOT_ID = 'docs/okf-spec-v0.2-snapshot.md#v0.2';
-/** Accepted governed profile for complete notebook ownership and Git content history. */
-export const OPENKIT_KNOWLEDGE_PROFILE_VERSION = 'openkit-knowledge-profile-v1';
-/** Default schema identity for User, Workspace and Server notebooks. */
-export const DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION = 'openkit-scope-knowledge-schema-v1';
+export const OKF_SNAPSHOT_ID = 'docs/okf-spec-v0.3-snapshot.md#v0.3';
+/** Accepted governed profile for OKF v0.3 complete notebook ownership and Git content history. */
+export const OPENKIT_KNOWLEDGE_PROFILE_VERSION = 'openkit-knowledge-profile-v2';
+/** Default schema identity for User, Workspace and Server notebooks (OKF v0.3). */
+export const DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION = 'openkit-scope-knowledge-schema-v2';
 
-/** Required semantics for every version 1 scoped notebook page. */
+/** Required semantics for every scoped notebook page (unchanged meaning, retained at v1). */
 export const REQUIRED_SCOPED_KNOWLEDGE_FEATURES = [
   'openkit.knowledge-owner-scope.v1',
   'openkit.knowledge-git-notebook.v1',
 ] as const;
 
+/**
+ * Single constant table for every OpenKit-only frontmatter extension key (OKF 0.3 section 4.1).
+ *
+ * Every OpenKit reader, writer, remint helper and validator imports key names from here so the
+ * profile stays synchronized with Omni and the stored-format specification in one place.
+ */
+export const OKF_PROFILE_KEYS = {
+  schemaVersion: 'x-openkit-schema-version',
+  scope: 'x-openkit-scope',
+  requiredFeatures: 'x-openkit-required-features',
+  sensitivity: 'x-openkit-sensitivity',
+  reviewState: 'x-openkit-review-state',
+  freshness: 'x-openkit-freshness',
+  appliesTo: 'x-openkit-applies-to',
+  basis: 'x-openkit-basis',
+  lastCheckedAt: 'x-openkit-last-checked-at',
+  confidence: 'x-openkit-confidence',
+  conflictStatus: 'x-openkit-conflict-status',
+  subjectRefs: 'x-openkit-subject-refs',
+  source: 'x-openkit-source',
+} as const;
+
 const RESERVED_MARKDOWN_FILES = new Set(['index.md', 'log.md']);
-const REQUIRED_PROFILE_FIELDS = [
-  'type',
-  'title',
-  'schema_version',
-  'openkit_status',
-  'scope',
-  'required_features',
-  'source_refs',
-  'review_state',
-  'sensitivity',
-  'freshness',
-  'created_at',
-  'updated_at',
-] as const;
-const PROFILE_STRING_FIELDS = [
-  'type',
-  'title',
-  'schema_version',
-  'openkit_status',
-  'review_state',
-  'sensitivity',
-  'freshness',
-  'created_at',
-  'updated_at',
-] as const;
-const PROFILE_TIMESTAMP_FIELDS = ['created_at', 'updated_at'] as const;
+const OKF_VERSION_PATTERN = /^\d+\.\d+$/;
+const URI_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const ISO_8601_OFFSET_DATETIME_PATTERN =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+  /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:\d{2})$/;
 const SECRET_FIELD_PATTERN =
   /(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|private[_-]?key|secret|token)/i;
+
 const OPENKIT_BASE_TYPES = new Set([
   'SourceSummary',
   'KnowledgePage',
@@ -70,34 +70,63 @@ const OPENKIT_BASE_TYPES = new Set([
 const OPENKIT_DOMAIN_TYPES = new Set(['Rule', 'Effect', 'Objective']);
 /** Conflict truth is separate from freshness, Review and whole-page lifecycle. */
 const KNOWLEDGE_CONFLICT_STATES = new Set(['unresolved', 'resolved']);
-const DEFAULT_STATUS_VALUES = ['draft', 'active', 'archived', 'superseded'];
-const STANDARD_STATUS_BY_OPENKIT_STATUS = {
-  active: 'stable',
-  archived: 'deprecated',
-  draft: 'draft',
-  superseded: 'deprecated',
-} as const;
-const YAML_ALIAS_LIMIT = 50;
-const DEFAULT_REVIEW_STATE_VALUES = [
-  'unreviewed',
-  'user-authored',
-  'delegated',
-  'accepted',
-  'rejected',
-  'deferred',
-  'needs-review',
-];
+
+/** Portable OKF 0.3 lifecycle statuses. */
+export const OKF_STATUS_VALUES = ['draft', 'stable', 'deprecated'] as const;
+/** Governed publication-entry labels that have a production writer. */
+export const OKF_REVIEW_STATE_VALUES = ['user-authored', 'delegated', 'accepted'] as const;
+/** Governed non-date freshness labels; time-based expiry lives in OKF `stale_after`. */
+export const OKF_FRESHNESS_VALUES = ['evergreen', 'stale', 'unknown'] as const;
+
+const DEFAULT_STATUS_VALUES: readonly string[] = [...OKF_STATUS_VALUES];
+const DEFAULT_REVIEW_STATE_VALUES: readonly string[] = [...OKF_REVIEW_STATE_VALUES];
 const DEFAULT_SENSITIVITY_VALUES = ['public', 'normal', 'internal', 'confidential'];
 // Restricted is a known denial label; recognizing it does not widen a schema's allowed values.
 const KNOWN_SENSITIVITY_VALUES = [...DEFAULT_SENSITIVITY_VALUES, 'restricted'];
-const DEFAULT_FRESHNESS_VALUES = [
-  'evergreen',
-  'time-bound',
-  'stale',
-  'expired',
-  'unknown',
-  'current',
-];
+const DEFAULT_FRESHNESS_VALUES: readonly string[] = [...OKF_FRESHNESS_VALUES];
+const YAML_ALIAS_LIMIT = 50;
+
+const REQUIRED_PROFILE_FIELDS = [
+  'type',
+  'title',
+  'status',
+  'sources',
+  'generated',
+  OKF_PROFILE_KEYS.schemaVersion,
+  OKF_PROFILE_KEYS.scope,
+  OKF_PROFILE_KEYS.requiredFeatures,
+  OKF_PROFILE_KEYS.reviewState,
+  OKF_PROFILE_KEYS.sensitivity,
+  OKF_PROFILE_KEYS.freshness,
+] as const;
+
+const PROFILE_STRING_FIELDS = [
+  'type',
+  'title',
+  'status',
+  OKF_PROFILE_KEYS.schemaVersion,
+  OKF_PROFILE_KEYS.reviewState,
+  OKF_PROFILE_KEYS.sensitivity,
+  OKF_PROFILE_KEYS.freshness,
+] as const;
+
+const OBSOLETE_PROFILE_FIELDS = [
+  'openkit_status',
+  'x-openkit-status',
+  'source_refs',
+  'schema_version',
+  'scope',
+  'required_features',
+  'requiredFeatures',
+  'review_state',
+  'sensitivity',
+  'freshness',
+  'created_at',
+  'updated_at',
+  'x-openkit-created-at',
+  'owner_scope',
+  'openkit_revision',
+] as const;
 
 /** Initial active schema constraints, serialized without page or source authority. */
 export const DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT = [
@@ -228,6 +257,16 @@ export type ParseScopeKnowledgeSchemaResult =
   | { ok: true; schema: ScopeKnowledgeSchema; errors: [] }
   | { ok: false; schema: null; errors: KnowledgeValidationError[] };
 
+/** Advisory trust tier calculated strictly from current OKF `verified` events (section 5.3). */
+export type OkfTrustTier = 'unverified' | 'machine-confirmed' | 'human-reviewed';
+
+/** Result of resolving one OKF path field or link target (OKF 0.3 section 6). */
+export type ResolvedOkfPath =
+  | { readonly kind: 'uri'; readonly value: string }
+  | { readonly kind: 'local'; readonly path: string; readonly fallbackFromV02: boolean }
+  | { readonly kind: 'external'; readonly escapesRoot: true }
+  | { readonly kind: 'invalid' };
+
 /** Default active constraints for governed notebook pages. */
 export const DEFAULT_SCOPE_KNOWLEDGE_SCHEMA: ScopeKnowledgeSchema = {
   schemaVersion: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
@@ -253,10 +292,191 @@ export class KnowledgePageValidationError extends Error {
 }
 
 /**
- * Parses one first-slice OKF Markdown document.
+ * Parses an OKF 0.3 timestamp (RFC 3339 date-time with explicit offset or date-only `YYYY-MM-DD`,
+ * interpreted as `00:00:00Z` per section 5) into epoch milliseconds, or returns null when invalid.
+ */
+export function parseOkfTimestampMs(value: unknown): number | null {
+  if (typeof value !== 'string') return null;
+  if (isIsoDate(value)) {
+    const ms = Date.parse(`${value}T00:00:00.000Z`);
+    return Number.isNaN(ms) ? null : ms;
+  }
+  if (!ISO_8601_OFFSET_DATETIME_PATTERN.test(value)) return null;
+  const datePart = value.slice(0, 10);
+  if (!isIsoDate(datePart)) return null;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/** Reports whether a value is a valid OKF 0.3 RFC 3339 date-time (with offset) or date-only string. */
+export function isOkfTimestamp(value: unknown): value is string {
+  return parseOkfTimestampMs(value) !== null;
+}
+
+/**
+ * Resolves an OKF 0.3 path field or link target (section 6 & section 12.1).
  *
- * @param input Markdown path and content.
- * @returns Parsed document or validation errors.
+ * Values with a URI scheme are external URIs; leading `/` resolves from the bundle root; all other
+ * paths resolve relative to the containing file. Any path climbing above the bundle root is marked
+ * external (`escapesRoot: true`) and must never be read locally.
+ */
+export function resolveOkfPathField(input: {
+  readonly documentPath: string;
+  readonly value: string;
+  readonly bundleOkfVersion?: string | undefined;
+  readonly bundlePaths?: ReadonlySet<string> | undefined;
+}): ResolvedOkfPath {
+  const { value, bundleOkfVersion, bundlePaths } = input;
+  if (URI_SCHEME_PATTERN.test(value)) {
+    return { kind: 'uri', value };
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(value.split(/[?#]/, 1)[0] ?? '');
+  } catch {
+    return { kind: 'invalid' };
+  }
+  if (!decoded || decoded.includes('\\')) {
+    return { kind: 'invalid' };
+  }
+  const normalizedDoc = normalizeBundleDocumentPath(input.documentPath);
+  const fromRoot = decoded.startsWith('/');
+  const baseSegments = fromRoot
+    ? []
+    : posix
+        .dirname(normalizedDoc)
+        .split('/')
+        .filter((segment) => segment && segment !== '.');
+  const resolved = walkRelativeSegments(baseSegments, decoded.slice(fromRoot ? 1 : 0));
+  if (resolved === null) {
+    return { kind: 'external', escapesRoot: true };
+  }
+  if (
+    !fromRoot &&
+    (bundleOkfVersion === '0.2' || bundleOkfVersion === undefined) &&
+    bundlePaths &&
+    !bundlePaths.has(resolved)
+  ) {
+    const rootFallback = walkRelativeSegments([], decoded);
+    if (rootFallback !== null && bundlePaths.has(rootFallback)) {
+      return { kind: 'local', path: rootFallback, fallbackFromV02: true };
+    }
+  }
+  return { kind: 'local', path: resolved, fallbackFromV02: false };
+}
+
+/** Extracts `sources[].resource` references from OKF 0.3 frontmatter (accepting a bare mapping per section 11.2). */
+export function extractOkfSourceReferences(document: OkfDocument): string[] | null {
+  const raw = document.frontmatter.sources;
+  if (raw === undefined || raw === null) return null;
+  const entries = isPlainRecord(raw) ? [raw] : Array.isArray(raw) ? raw : null;
+  if (!entries) return null;
+  const references: string[] = [];
+  for (const entry of entries) {
+    if (!isPlainRecord(entry) || !nonEmptyString(entry.resource)) return null;
+    references.push(entry.resource);
+  }
+  return references;
+}
+
+/** Formats canonical source references as OKF 0.3 `sources` entries. */
+export function formatOkfSources(
+  references: readonly string[]
+): readonly { readonly resource: string }[] {
+  return references.map((resource) => ({ resource }));
+}
+
+/**
+ * Rewrites `sources[].resource` entries while retaining every known optional key (`id`, `title`,
+ * `author`, `usage_count`, `last_modified`) and every unknown extension key inside each entry.
+ */
+export function rewriteOkfSources(
+  rawSources: unknown,
+  rewrite: (resource: string) => string
+): unknown {
+  if (isPlainRecord(rawSources) && nonEmptyString(rawSources.resource)) {
+    return { ...rawSources, resource: rewrite(rawSources.resource) };
+  }
+  if (!Array.isArray(rawSources)) return rawSources;
+  return rawSources.map((entry) =>
+    isPlainRecord(entry) && nonEmptyString(entry.resource)
+      ? { ...entry, resource: rewrite(entry.resource) }
+      : entry
+  );
+}
+
+/** Reads valid OKF 0.3 `generated: { by, at }` metadata, or null when absent or invalid. */
+export function extractOkfGenerated(
+  document: OkfDocument
+): { readonly by: string; readonly at: string } | null {
+  const raw = document.frontmatter.generated;
+  if (!isPlainRecord(raw)) return null;
+  if (!nonEmptyString(raw.by) || !isOkfTimestamp(raw.at)) return null;
+  return { by: raw.by, at: raw.at };
+}
+
+/**
+ * Calculates the advisory OKF 0.3 trust tier (section 5.3) strictly from `verified` events whose
+ * timestamp is `>= generated.at` (or all valid `verified` events when `generated` is absent).
+ *
+ * `x-openkit-review-state` is never projected onto `verified`.
+ */
+export function evaluateOkfTrustTier(document: OkfDocument): OkfTrustTier {
+  const rawVerified = document.frontmatter.verified;
+  if (rawVerified === undefined || rawVerified === null) return 'unverified';
+  const entries = isPlainRecord(rawVerified)
+    ? [rawVerified]
+    : Array.isArray(rawVerified)
+      ? rawVerified
+      : [];
+  const generated = document.frontmatter.generated;
+  const generatedMs =
+    isPlainRecord(generated) && generated.at !== undefined
+      ? parseOkfTimestampMs(generated.at)
+      : null;
+  let hasMachine = false;
+  for (const entry of entries) {
+    if (!isPlainRecord(entry) || !nonEmptyString(entry.by)) continue;
+    const verifiedMs = parseOkfTimestampMs(entry.at);
+    if (verifiedMs === null) continue;
+    if (generatedMs !== null && verifiedMs < generatedMs) continue;
+    if (entry.by.startsWith('human:')) return 'human-reviewed';
+    hasMachine = true;
+  }
+  return hasMachine ? 'machine-confirmed' : 'unverified';
+}
+
+/**
+ * Reports whether an OKF 0.3 page is stale: either `x-openkit-freshness === 'stale'` or
+ * `stale_after` is present and `now >= stale_after` (or unparsable, which per OKF 0.3 section 5.5
+ * is never treated as fresh).
+ */
+export function isOkfPageStale(document: OkfDocument, nowMs: number = Date.now()): boolean {
+  if (document.frontmatter[OKF_PROFILE_KEYS.freshness] === 'stale') return true;
+  const staleAfter = document.frontmatter.stale_after;
+  if (staleAfter === undefined || staleAfter === null || staleAfter === '') return false;
+  const staleMs = parseOkfTimestampMs(staleAfter);
+  if (staleMs === null) return true;
+  return nowMs >= staleMs;
+}
+
+/** Projects OKF 0.3 `status` + `superseded_by` onto OpenKit's retrieval filter state. */
+export function okfPageLifecycleState(
+  document: OkfDocument
+): 'draft' | 'active' | 'archived' | 'superseded' | null {
+  const rawStatus = document.frontmatter.status;
+  const status = rawStatus === undefined ? 'stable' : rawStatus;
+  if (status === 'draft') return 'draft';
+  if (status === 'stable') return 'active';
+  if (status === 'deprecated') {
+    return nonEmptyString(document.frontmatter.superseded_by) ? 'superseded' : 'archived';
+  }
+  return null;
+}
+
+/**
+ * Parses one OKF 0.3 Markdown document using YAML 1.2 core schema, rejecting duplicate keys,
+ * custom YAML tags, cyclic aliases, and alias bombs while preserving unknown keys at every level.
  */
 export function parseOkfDocument(input: { path: string; content: string }): ParseOkfDocumentResult {
   const reserved = RESERVED_MARKDOWN_FILES.has(normalizedBasename(input.path));
@@ -303,7 +523,7 @@ export function parseOkfDocument(input: { path: string; content: string }): Pars
 }
 
 /**
- * Validates one parsed OKF document against the OpenKit Knowledge Profile.
+ * Validates one parsed OKF 0.3 document against the OpenKit Knowledge Profile v2.
  *
  * @param document Parsed OKF document.
  * @param expectedOwnerScope Trusted owner to compare with page metadata, when supplied.
@@ -330,7 +550,6 @@ export function validateOpenKitKnowledgeProfile(
 
   for (const field of PROFILE_STRING_FIELDS) {
     const value = document.frontmatter[field];
-
     if (value !== undefined && !nonEmptyString(value)) {
       errors.push({
         code: 'profile.invalid_string_field',
@@ -340,90 +559,232 @@ export function validateOpenKitKnowledgeProfile(
     }
   }
 
-  for (const [field, known] of [
-    ['review_state', DEFAULT_REVIEW_STATE_VALUES],
-    ['sensitivity', KNOWN_SENSITIVITY_VALUES],
-    ['freshness', DEFAULT_FRESHNESS_VALUES],
+  if (
+    typeof document.frontmatter.status === 'string' &&
+    !DEFAULT_STATUS_VALUES.includes(document.frontmatter.status)
+  ) {
+    errors.push({
+      code: 'profile.invalid_status',
+      field: 'status',
+      message: 'OpenKit Knowledge Profile field status must be draft, stable, or deprecated.',
+    });
+  }
+
+  const supersededBy = document.frontmatter.superseded_by;
+  if (supersededBy !== undefined && supersededBy !== null && supersededBy !== '') {
+    if (!nonEmptyString(supersededBy)) {
+      errors.push({
+        code: 'profile.invalid_superseded_by',
+        field: 'superseded_by',
+        message: 'Field superseded_by must be a non-empty path or URI.',
+      });
+    } else {
+      if (document.frontmatter.status !== 'deprecated') {
+        errors.push({
+          code: 'profile.invalid_superseded_by',
+          field: 'superseded_by',
+          message: 'Field superseded_by is valid only when status is deprecated.',
+        });
+      }
+      const resolved = resolveOkfPathField({ documentPath: document.path, value: supersededBy });
+      if (resolved.kind === 'external') {
+        errors.push({
+          code: 'okf.path_escapes_bundle_root',
+          field: 'superseded_by',
+          message: 'Local path field superseded_by must not escape the bundle root.',
+        });
+      } else if (resolved.kind === 'invalid') {
+        errors.push({
+          code: 'profile.invalid_superseded_by',
+          field: 'superseded_by',
+          message: 'Field superseded_by must be a valid path or URI.',
+        });
+      }
+    }
+  }
+
+  const resource = document.frontmatter.resource;
+  if (resource !== undefined && resource !== null && resource !== '') {
+    if (!nonEmptyString(resource)) {
+      errors.push({
+        code: 'profile.invalid_string_field',
+        field: 'resource',
+        message: 'Field resource must be a non-empty string when present.',
+      });
+    } else if (looksLikeLocalPath(resource)) {
+      const resolved = resolveOkfPathField({ documentPath: document.path, value: resource });
+      if (resolved.kind === 'external') {
+        errors.push({
+          code: 'okf.path_escapes_bundle_root',
+          field: 'resource',
+          message: 'Local path field resource must not escape the bundle root.',
+        });
+      }
+    }
+  }
+
+  for (const [field, known, code] of [
+    [OKF_PROFILE_KEYS.reviewState, DEFAULT_REVIEW_STATE_VALUES, 'profile.invalid_review_state'],
+    [OKF_PROFILE_KEYS.sensitivity, KNOWN_SENSITIVITY_VALUES, 'profile.invalid_sensitivity'],
+    [OKF_PROFILE_KEYS.freshness, DEFAULT_FRESHNESS_VALUES, 'profile.invalid_freshness'],
   ] as const) {
     const value = document.frontmatter[field];
-    if (typeof value === 'string' && !known.includes(value))
+    if (typeof value === 'string' && !known.includes(value)) {
       errors.push({
-        code: `profile.invalid_${field}`,
+        code,
         field,
         message: `OpenKit Knowledge Profile field ${field} has unsupported governance semantics.`,
       });
+    }
   }
 
-  for (const field of PROFILE_TIMESTAMP_FIELDS) {
-    const value = document.frontmatter[field];
-
-    if (nonEmptyString(value) && !isMachineReadableTimestamp(value)) {
+  if (document.frontmatter.generated !== undefined) {
+    const generated = document.frontmatter.generated;
+    if (!isPlainRecord(generated) || !nonEmptyString(generated.by)) {
+      errors.push({
+        code: 'profile.invalid_generated',
+        field: 'generated',
+        message: 'OKF field generated must be a mapping with non-empty by and timestamp at.',
+      });
+    } else if (!isOkfTimestamp(generated.at)) {
       errors.push({
         code: 'profile.invalid_timestamp',
-        field,
-        message: `OpenKit Knowledge Profile field ${field} must be a machine-readable timestamp.`,
+        field: 'generated.at',
+        message: 'OKF field generated.at must be an RFC 3339 date-time with offset or date-only.',
       });
     }
   }
 
-  if (
-    document.frontmatter.source_refs !== undefined &&
-    (!Array.isArray(document.frontmatter.source_refs) ||
-      !document.frontmatter.source_refs.every((reference) => typeof reference === 'string'))
-  ) {
-    errors.push({
-      code: 'profile.invalid_source_refs',
-      field: 'source_refs',
-      message: 'OpenKit Knowledge Profile field source_refs must be a string array.',
-    });
-  }
-
-  const openkitStatus = document.frontmatter.openkit_status;
-  if (
-    typeof openkitStatus === 'string' &&
-    !Object.hasOwn(STANDARD_STATUS_BY_OPENKIT_STATUS, openkitStatus)
-  ) {
-    errors.push({
-      code: 'profile.invalid_openkit_status',
-      field: 'openkit_status',
-      message:
-        'OpenKit Knowledge Profile field openkit_status must use a governed lifecycle value.',
-    });
-  }
-  if (
-    typeof openkitStatus === 'string' &&
-    Object.hasOwn(STANDARD_STATUS_BY_OPENKIT_STATUS, openkitStatus)
-  ) {
-    const expectedStatus =
-      STANDARD_STATUS_BY_OPENKIT_STATUS[
-        openkitStatus as keyof typeof STANDARD_STATUS_BY_OPENKIT_STATUS
-      ];
-    const standardStatus =
-      document.frontmatter.status === undefined ? 'stable' : document.frontmatter.status;
-    if (standardStatus !== expectedStatus) {
+  const staleAfter = document.frontmatter.stale_after;
+  if (staleAfter !== undefined && staleAfter !== null && staleAfter !== '') {
+    if (!isOkfTimestamp(staleAfter)) {
       errors.push({
-        code: 'profile.status_projection_mismatch',
-        field: 'status',
-        message: `Standard OKF status must project openkit_status ${openkitStatus} as ${expectedStatus}.`,
+        code: 'profile.invalid_timestamp',
+        field: 'stale_after',
+        message: 'OKF field stale_after must be an RFC 3339 date-time with offset or date-only.',
       });
     }
   }
 
-  validateOwnerScope(document.frontmatter.scope, expectedOwnerScope, errors);
-  validateRequiredFeatures(document.frontmatter.required_features, errors, 'profile', true);
-  if (Object.hasOwn(document.frontmatter, 'requiredFeatures')) {
-    errors.push({
-      code: 'profile.obsolete_authority_field',
-      field: 'requiredFeatures',
-      message: 'OKF frontmatter uses required_features for required semantics.',
-    });
+  const usageWindow = document.frontmatter.usage_window;
+  if (usageWindow !== undefined && usageWindow !== null) {
+    if (!isPlainRecord(usageWindow)) {
+      errors.push({
+        code: 'profile.invalid_usage_window',
+        field: 'usage_window',
+        message: 'OKF field usage_window must be a mapping.',
+      });
+    } else {
+      for (const bound of ['from', 'to'] as const) {
+        const value = usageWindow[bound];
+        if (value !== undefined && value !== null && value !== '' && !isOkfTimestamp(value)) {
+          errors.push({
+            code: 'profile.invalid_timestamp',
+            field: `usage_window.${bound}`,
+            message: `OKF field usage_window.${bound} must be a valid OKF timestamp.`,
+          });
+        }
+      }
+    }
   }
-  for (const field of ['owner_scope', 'openkit_revision']) {
+
+  const verified = document.frontmatter.verified;
+  if (verified !== undefined && verified !== null) {
+    const entries = isPlainRecord(verified)
+      ? [verified]
+      : Array.isArray(verified)
+        ? verified
+        : null;
+    if (!entries) {
+      errors.push({
+        code: 'profile.invalid_verified',
+        field: 'verified',
+        message: 'OKF field verified must be a verification event or list of events.',
+      });
+    } else {
+      for (const entry of entries) {
+        if (!isPlainRecord(entry)) {
+          errors.push({
+            code: 'profile.invalid_verified',
+            field: 'verified',
+            message: 'Each OKF verified entry must be a mapping.',
+          });
+          break;
+        }
+        if (entry.at !== undefined && entry.at !== null && !isOkfTimestamp(entry.at)) {
+          errors.push({
+            code: 'profile.invalid_timestamp',
+            field: 'verified.at',
+            message:
+              'OKF field verified[].at must be an RFC 3339 date-time with offset or date-only.',
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  if (document.frontmatter.sources !== undefined) {
+    const rawSources = document.frontmatter.sources;
+    const entries = isPlainRecord(rawSources)
+      ? [rawSources]
+      : Array.isArray(rawSources)
+        ? rawSources
+        : null;
+    if (
+      !entries ||
+      entries.some((entry) => !isPlainRecord(entry) || !nonEmptyString(entry.resource))
+    ) {
+      errors.push({
+        code: 'profile.invalid_sources',
+        field: 'sources',
+        message:
+          'OKF field sources must be a list of mappings each declaring a non-empty resource.',
+      });
+    } else {
+      for (const entry of entries) {
+        const ref = entry.resource as string;
+        if (looksLikeLocalPath(ref)) {
+          const resolved = resolveOkfPathField({ documentPath: document.path, value: ref });
+          if (resolved.kind === 'external') {
+            errors.push({
+              code: 'okf.path_escapes_bundle_root',
+              field: 'sources',
+              message: 'Local path in sources[].resource must not escape the bundle root.',
+            });
+          }
+        }
+        const lastModified = entry.last_modified;
+        if (
+          lastModified !== undefined &&
+          lastModified !== null &&
+          lastModified !== '' &&
+          !isOkfTimestamp(lastModified)
+        ) {
+          errors.push({
+            code: 'profile.invalid_timestamp',
+            field: 'sources.last_modified',
+            message: 'OKF field sources[].last_modified must be a valid OKF timestamp.',
+          });
+        }
+      }
+    }
+  }
+
+  validateOwnerScope(document.frontmatter[OKF_PROFILE_KEYS.scope], expectedOwnerScope, errors);
+  validateRequiredFeatures(
+    document.frontmatter[OKF_PROFILE_KEYS.requiredFeatures],
+    errors,
+    'profile',
+    true
+  );
+
+  for (const field of OBSOLETE_PROFILE_FIELDS) {
     if (Object.hasOwn(document.frontmatter, field)) {
       errors.push({
         code: 'profile.obsolete_authority_field',
         field,
-        message: 'Profile v1 uses only scope for ownership and Git for notebook revision.',
+        message: `Profile v2 uses OKF 0.3 base keys and x-openkit-* profile keys, not ${field}.`,
       });
     }
   }
@@ -470,7 +831,6 @@ export function parseScopeKnowledgeSchema(content: string): ParseScopeKnowledgeS
     allowedFreshness: readStringList(fields, 'allowed_freshness', errors),
   };
 
-  // Retained files may omit metadata. Present declarations must not claim unsupported governance.
   if (Object.hasOwn(fields, 'status')) {
     if (fields.status === 'active') schema.status = fields.status;
     else
@@ -600,38 +960,36 @@ export function validateScopeKnowledgeSchema(
     typeof document.frontmatter.type === 'string' &&
     OPENKIT_DOMAIN_TYPES.has(document.frontmatter.type)
   ) {
-    const appliesTo = document.frontmatter.applies_to;
+    const appliesTo = document.frontmatter[OKF_PROFILE_KEYS.appliesTo];
     if (!Array.isArray(appliesTo) || appliesTo.length === 0 || !appliesTo.every(nonEmptyString)) {
       errors.push({
         code: 'scope_schema.invalid_applies_to',
-        field: 'applies_to',
-        message:
-          'Rule, Effect and Objective pages require applies_to as a nonempty list of tool or work-step identifiers.',
+        field: OKF_PROFILE_KEYS.appliesTo,
+        message: `Rule, Effect and Objective pages require ${OKF_PROFILE_KEYS.appliesTo} as a nonempty list of tool or work-step identifiers.`,
       });
     }
   }
   if (document.frontmatter.type === 'Effect') {
-    if (!nonEmptyString(document.frontmatter.basis)) {
+    if (!nonEmptyString(document.frontmatter[OKF_PROFILE_KEYS.basis])) {
       errors.push({
         code: 'scope_schema.invalid_effect_basis',
-        field: 'basis',
-        message: 'Effect pages require a nonempty descriptive basis.',
+        field: OKF_PROFILE_KEYS.basis,
+        message: `Effect pages require a nonempty descriptive ${OKF_PROFILE_KEYS.basis}.`,
       });
     }
-    const lastCheckedAt = document.frontmatter.last_checked_at;
+    const lastCheckedAt = document.frontmatter[OKF_PROFILE_KEYS.lastCheckedAt];
     if (!nonEmptyString(lastCheckedAt) || !isMachineReadableTimestamp(lastCheckedAt)) {
       errors.push({
         code: 'scope_schema.invalid_effect_last_check',
-        field: 'last_checked_at',
-        message:
-          'Effect pages require last_checked_at as a machine-readable timestamp with an explicit offset.',
+        field: OKF_PROFILE_KEYS.lastCheckedAt,
+        message: `Effect pages require ${OKF_PROFILE_KEYS.lastCheckedAt} as a machine-readable timestamp with an explicit offset.`,
       });
     }
   }
 
   const factType = document.frontmatter.type;
   if (factType === 'Claim') {
-    const confidence = document.frontmatter.confidence;
+    const confidence = document.frontmatter[OKF_PROFILE_KEYS.confidence];
     if (
       typeof confidence !== 'number' ||
       !Number.isFinite(confidence) ||
@@ -640,28 +998,29 @@ export function validateScopeKnowledgeSchema(
     ) {
       errors.push({
         code: 'scope_schema.invalid_confidence',
-        field: 'confidence',
+        field: OKF_PROFILE_KEYS.confidence,
         message: 'Claim confidence must be a finite number from zero through one.',
       });
     }
   }
   if (factType === 'Claim' || factType === 'Observation') {
-    const conflictStatus = document.frontmatter.conflict_status;
+    const conflictStatus = document.frontmatter[OKF_PROFILE_KEYS.conflictStatus];
     if (
       conflictStatus !== undefined &&
       (typeof conflictStatus !== 'string' || !KNOWLEDGE_CONFLICT_STATES.has(conflictStatus))
     ) {
       errors.push({
         code: 'scope_schema.invalid_conflict_status',
-        field: 'conflict_status',
+        field: OKF_PROFILE_KEYS.conflictStatus,
         message: 'A recorded conflict assessment must be unresolved or resolved.',
       });
     }
     if (
       factType === 'Observation' &&
-      (conflictStatus !== undefined || document.frontmatter.subject_refs !== undefined)
+      (conflictStatus !== undefined ||
+        document.frontmatter[OKF_PROFILE_KEYS.subjectRefs] !== undefined)
     ) {
-      const subjects = document.frontmatter.subject_refs;
+      const subjects = document.frontmatter[OKF_PROFILE_KEYS.subjectRefs];
       if (
         !Array.isArray(subjects) ||
         subjects.length === 0 ||
@@ -669,7 +1028,7 @@ export function validateScopeKnowledgeSchema(
       ) {
         errors.push({
           code: 'scope_schema.invalid_conflict_subjects',
-          field: 'subject_refs',
+          field: OKF_PROFILE_KEYS.subjectRefs,
           message:
             'Subject assessments require nonempty canonical reference URIs; the reference owner admits their targets.',
         });
@@ -687,37 +1046,37 @@ export function validateScopeKnowledgeSchema(
   expectAllowedValue(
     document,
     schema.allowedStatuses,
-    'openkit_status',
+    'status',
     'scope_schema.status_not_allowed',
     errors
   );
   expectAllowedValue(
     document,
     schema.allowedReviewStates,
-    'review_state',
+    OKF_PROFILE_KEYS.reviewState,
     'scope_schema.review_state_not_allowed',
     errors
   );
   expectAllowedValue(
     document,
     schema.allowedSensitivities,
-    'sensitivity',
+    OKF_PROFILE_KEYS.sensitivity,
     'scope_schema.sensitivity_not_allowed',
     errors
   );
   expectAllowedValue(
     document,
     schema.allowedFreshness,
-    'freshness',
+    OKF_PROFILE_KEYS.freshness,
     'scope_schema.freshness_not_allowed',
     errors
   );
 
-  if (document.frontmatter.schema_version !== schema.schemaVersion) {
+  if (document.frontmatter[OKF_PROFILE_KEYS.schemaVersion] !== schema.schemaVersion) {
     errors.push({
       code: 'scope_schema.version_mismatch',
-      field: 'schema_version',
-      message: `Knowledge page schema_version must match scope schema ${schema.schemaVersion}.`,
+      field: OKF_PROFILE_KEYS.schemaVersion,
+      message: `Knowledge page ${OKF_PROFILE_KEYS.schemaVersion} must match scope schema ${schema.schemaVersion}.`,
     });
   }
 
@@ -837,10 +1196,8 @@ export function stringListFrontmatterField(document: OkfDocument, field: string)
 }
 
 /**
- * Updates native YAML frontmatter once while retaining unknown metadata and exact body bytes.
- *
- * @param input Existing OKF bytes, replacement fields, and an optional exact body.
- * @returns One final serialized OKF document.
+ * Updates native YAML frontmatter once while retaining unknown metadata (at top level and nested
+ * inside untouched fields) and exact body bytes.
  */
 export function updateOkfFrontmatter(input: {
   readonly path: string;
@@ -870,10 +1227,6 @@ export function updateOkfFrontmatter(input: {
  *
  * Pins constrain the existing capture's registry digest; malformed pins never fall back to an id.
  * Captured-byte integrity and review proof remain with the acceptance and retrieval owners.
- *
- * @param reference Exact declared Page citation, retained unchanged.
- * @param registeredSources Source ids and nullable digests from the owning scope's registry.
- * @returns Parsed target identity and whether its complete registry constraint resolves.
  */
 export function resolveRegisteredKnowledgeSourceReference(
   reference: string,
@@ -907,14 +1260,7 @@ export function parseKnowledgePageSourceReference(
 }
 
 /**
- * Validates local and external references declared by one Knowledge Page.
- *
- * @param document Parsed candidate document.
- * @param registeredSources Registered Source ids and digests in the owning scope.
- * @param knowledgeIds Knowledge page ids that exist after the candidate write.
- * @param resolvedReferences Exact references verified by their owners.
- * @param pageScopeId Exact page scope supplied by current owner admission.
- * @returns Reference-resolution errors.
+ * Validates local and external references declared by one Knowledge Page in OKF 0.3 `sources`.
  */
 export function knowledgeReferenceErrors(
   document: OkfDocument,
@@ -923,12 +1269,9 @@ export function knowledgeReferenceErrors(
   resolvedReferences: ReadonlySet<string> = new Set(),
   pageScopeId?: string
 ): KnowledgeValidationError[] {
-  const sourceRefs = document.frontmatter.source_refs;
+  const sourceRefs = extractOkfSourceReferences(document);
 
-  if (
-    !Array.isArray(sourceRefs) ||
-    !sourceRefs.every((reference) => typeof reference === 'string')
-  ) {
+  if (sourceRefs === null) {
     return [];
   }
 
@@ -956,6 +1299,24 @@ export function knowledgeReferenceErrors(
       return [];
     }
 
+    if (looksLikeLocalPath(reference)) {
+      const resolved = resolveOkfPathField({ documentPath: document.path, value: reference });
+      if (resolved.kind === 'external') {
+        return [
+          {
+            code: 'okf.path_escapes_bundle_root',
+            field: 'sources',
+            message: 'Local path in sources[].resource must not escape the bundle root.',
+          },
+        ];
+      }
+      if (resolved.kind === 'local' && resolved.path.endsWith('.md')) {
+        const targetId = resolved.path.slice(0, -'.md'.length);
+        return knowledgeIds.has(targetId) ? [] : [referenceError('reference.unresolved_knowledge')];
+      }
+      return [referenceError('reference.invalid_external')];
+    }
+
     try {
       const url = new URL(reference);
 
@@ -968,14 +1329,8 @@ export function knowledgeReferenceErrors(
   });
 }
 
-/**
- * Creates one bounded source-reference validation error.
- *
- * @param code Stable validation error code.
- * @returns Product-safe validation diagnostic.
- */
 function referenceError(code: string): KnowledgeValidationError {
-  return { code, field: 'source_refs', message: 'Knowledge source reference does not resolve.' };
+  return { code, field: 'sources', message: 'Knowledge source reference does not resolve.' };
 }
 
 /** Checks complete owner semantics without treating declared ownership as permission. */
@@ -988,18 +1343,17 @@ function validateOwnerScope(
   if (!scope.success) {
     errors.push({
       code: 'profile.invalid_scope',
-      field: 'scope',
-      message: 'Profile v1 scope must identify one complete User, Workspace or Server owner.',
+      field: OKF_PROFILE_KEYS.scope,
+      message: `Profile v2 ${OKF_PROFILE_KEYS.scope} must identify one complete User, Workspace or Server owner.`,
     });
     return;
   }
   if (expectedOwnerScope === undefined) return;
   const expected = KnowledgeOwnerScopeSchema.safeParse(expectedOwnerScope);
-  // Both values are reconstructed by the same closed schema, with deterministic key order.
   if (!expected.success || JSON.stringify(scope.data) !== JSON.stringify(expected.data)) {
     errors.push({
       code: 'profile.scope_mismatch',
-      field: 'scope',
+      field: OKF_PROFILE_KEYS.scope,
       message: 'Page scope must match the owner resolved by current operation admission.',
     });
   }
@@ -1012,7 +1366,7 @@ function validateRequiredFeatures(
   prefix: 'profile' | 'scope_schema',
   requireScopedFeatures: boolean
 ): void {
-  const field = prefix === 'profile' ? 'required_features' : 'requiredFeatures';
+  const field = prefix === 'profile' ? OKF_PROFILE_KEYS.requiredFeatures : 'requiredFeatures';
   if (!Array.isArray(value) || !value.every(nonEmptyString)) {
     errors.push({
       code: `${prefix}.invalid_required_features`,
@@ -1037,7 +1391,7 @@ function validateRequiredFeatures(
     errors.push({
       code: `${prefix}.missing_required_feature`,
       field,
-      message: 'Profile v1 requires scoped ownership and Git notebook semantics.',
+      message: 'Profile v2 requires scoped ownership and Git notebook semantics.',
     });
   }
 }
@@ -1076,18 +1430,50 @@ function expectAllowedValue(
   });
 }
 
-function deriveConceptId(path: string): string {
+function normalizeBundleDocumentPath(path: string): string {
   const normalized = path.replaceAll('\\', '/');
-  const withoutPrefix = normalized.includes('/pages/')
-    ? normalized.slice(normalized.indexOf('/pages/') + '/pages/'.length)
-    : normalized.replace(/^\.\//, '');
+  if (normalized.includes('/pages/')) {
+    return normalized.slice(normalized.indexOf('/pages/') + '/pages/'.length);
+  }
+  if (normalized.startsWith('pages/')) {
+    return normalized.slice('pages/'.length);
+  }
+  return normalized.replace(/^\.\//, '');
+}
 
+function deriveConceptId(path: string): string {
+  const withoutPrefix = normalizeBundleDocumentPath(path);
   return withoutPrefix.endsWith('.md') ? withoutPrefix.slice(0, -'.md'.length) : withoutPrefix;
 }
 
 function normalizedBasename(path: string): string {
   const normalized = path.replaceAll('\\', '/');
   return normalized.split('/').at(-1) ?? normalized;
+}
+
+function walkRelativeSegments(base: readonly string[], relativePath: string): string | null {
+  const segments = [...base];
+  for (const part of relativePath.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (segments.length === 0) return null;
+      segments.pop();
+    } else {
+      segments.push(part);
+    }
+  }
+  return segments.join('/');
+}
+
+function looksLikeLocalPath(value: string): boolean {
+  if (URI_SCHEME_PATTERN.test(value)) return false;
+  return (
+    value.startsWith('/') ||
+    value.startsWith('./') ||
+    value.startsWith('../') ||
+    value === '..' ||
+    value.endsWith('.md')
+  );
 }
 
 interface OkfDocumentFraming {
@@ -1117,7 +1503,7 @@ function splitOkfDocument(content: string): OkfDocumentFraming {
 }
 
 function parseYamlMapping(source: string, errors: KnowledgeValidationError[]): ParsedYamlMapping {
-  const document = parseDocument(source, { uniqueKeys: true });
+  const document = parseDocument(source, { uniqueKeys: true, schema: 'core' });
   if (document.errors.length > 0) {
     errors.push({
       code: 'okf.invalid_yaml',
@@ -1133,7 +1519,7 @@ function parseYamlMapping(source: string, errors: KnowledgeValidationError[]): P
     return { document: null, value: {} };
   }
   const errorCount = errors.length;
-  validateYamlStringKeys(document.contents, errors);
+  validateYamlAst(document.contents, errors);
   if (errors.length > errorCount) {
     return { document: null, value: {} };
   }
@@ -1167,13 +1553,20 @@ function parseYamlMapping(source: string, errors: KnowledgeValidationError[]): P
   return { document, value };
 }
 
-function validateYamlStringKeys(
+function validateYamlAst(
   node: unknown,
   errors: KnowledgeValidationError[],
   visited: Set<unknown> = new Set()
 ): void {
-  if (visited.has(node)) return;
+  if (visited.has(node) || !node || typeof node !== 'object') return;
   visited.add(node);
+  const tag = (node as { readonly tag?: unknown }).tag;
+  if (typeof tag === 'string' && !tag.startsWith('tag:yaml.org,2002:')) {
+    errors.push({
+      code: 'okf.custom_yaml_tag',
+      message: 'OKF YAML must not use custom tags.',
+    });
+  }
   if (isMap(node)) {
     for (const pair of node.items) {
       if (!isScalar(pair.key) || typeof pair.key.value !== 'string') {
@@ -1182,10 +1575,11 @@ function validateYamlStringKeys(
           message: 'OKF YAML mappings must use string keys.',
         });
       }
-      validateYamlStringKeys(pair.value, errors, visited);
+      validateYamlAst(pair.key, errors, visited);
+      validateYamlAst(pair.value, errors, visited);
     }
   } else if (isSeq(node)) {
-    for (const item of node.items) validateYamlStringKeys(item, errors, visited);
+    for (const item of node.items) validateYamlAst(item, errors, visited);
   }
 }
 
@@ -1208,22 +1602,33 @@ function validateReservedDocument(
   if (filename === 'index.md') {
     const rootIndex = document.conceptId === 'index';
     if (hasFrontmatter) {
-      const keys = Object.keys(document.frontmatter);
       if (!rootIndex) {
         errors.push({
           code: 'okf.reserved_frontmatter',
           message: 'Only the bundle-root index.md may contain frontmatter.',
         });
-      } else if (
-        keys.length !== 1 ||
-        keys[0] !== 'okf_version' ||
-        document.frontmatter.okf_version !== '0.2'
-      ) {
-        errors.push({
-          code: 'okf.invalid_index_frontmatter',
-          field: 'okf_version',
-          message: 'Bundle-root index.md frontmatter must declare only okf_version 0.2.',
-        });
+      } else {
+        const okfVersion = document.frontmatter.okf_version;
+        if (
+          okfVersion !== undefined &&
+          (typeof okfVersion !== 'string' || !OKF_VERSION_PATTERN.test(okfVersion))
+        ) {
+          errors.push({
+            code: 'okf.invalid_index_frontmatter',
+            field: 'okf_version',
+            message: 'Bundle-root index.md okf_version must be a <major>.<minor> version string.',
+          });
+        }
+        for (const metaField of ['title', 'description', 'license'] as const) {
+          const val = document.frontmatter[metaField];
+          if (val !== undefined && val !== null && typeof val !== 'string') {
+            errors.push({
+              code: 'okf.invalid_index_frontmatter',
+              field: metaField,
+              message: `Bundle-root index.md ${metaField} must be a string.`,
+            });
+          }
+        }
       }
     }
     if (!/^#{1,6}\s+\S.*$/m.test(document.body)) {
@@ -1276,7 +1681,9 @@ function isIsoDate(value: string): boolean {
 }
 
 function isMachineReadableTimestamp(value: string): boolean {
-  return ISO_8601_OFFSET_DATETIME_PATTERN.test(value) && !Number.isNaN(Date.parse(value));
+  if (!ISO_8601_OFFSET_DATETIME_PATTERN.test(value)) return false;
+  if (!isIsoDate(value.slice(0, 10))) return false;
+  return !Number.isNaN(Date.parse(value));
 }
 
 function collectSecretLikeErrors(
@@ -1341,7 +1748,11 @@ function readStringList(
   return [];
 }
 
-/** Normalizes service-owned attribution before publication or retention of an exact Review candidate. */
+/**
+ * Normalizes service-owned publication-entry attribution before publication or retention of an
+ * exact Review candidate (`x-openkit-review-state` means how this text enters the published
+ * revision; it means nothing in an unpublished revision).
+ */
 export function attributedNotebookPageBytes(
   path: string,
   content: string,
@@ -1363,7 +1774,11 @@ export function attributedNotebookPageBytes(
       undefined,
       profile.errors.map(({ code }) => code)
     );
-  return parsed.document.frontmatter.review_state === reviewState
+  return parsed.document.frontmatter[OKF_PROFILE_KEYS.reviewState] === reviewState
     ? content
-    : updateOkfFrontmatter({ path, content, updates: { review_state: reviewState } });
+    : updateOkfFrontmatter({
+        path,
+        content,
+        updates: { [OKF_PROFILE_KEYS.reviewState]: reviewState },
+      });
 }

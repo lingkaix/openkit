@@ -19,7 +19,7 @@ import type {
 import { admitMemoryUse, readMemoryPages } from './memory-pages.js';
 import { NotebookError } from './notebook.js';
 import type { NotebookPages } from './notebook-pages.js';
-import { parseOkfDocument, updateOkfFrontmatter } from './okf.js';
+import { OKF_PROFILE_KEYS, parseOkfDocument, updateOkfFrontmatter } from './okf.js';
 import {
   ensureInitializedUserMemoryAsync,
   mapMemoryError,
@@ -56,18 +56,40 @@ function completeTold(copy: Copy, { pages }: NotebookPages): Copy {
       );
     const before = pages.get(path.slice(0, -'.md'.length));
     const kept = before?.document?.frontmatter;
+    const keptGenerated =
+      kept?.generated && typeof kept.generated === 'object' && !Array.isArray(kept.generated)
+        ? (kept.generated as Record<string, unknown>)
+        : null;
+    const currentGenerated =
+      page.document.frontmatter.generated &&
+      typeof page.document.frontmatter.generated === 'object' &&
+      !Array.isArray(page.document.frontmatter.generated)
+        ? (page.document.frontmatter.generated as Record<string, unknown>)
+        : null;
     const updates = kept
       ? Object.fromEntries(
-          ['openkit_status', 'status', 'created_at', 'updated_at', 'review_state'].flatMap(
-            (name) => (kept[name] === undefined ? [] : [[name, kept[name]]])
+          ['status', 'superseded_by', 'generated', OKF_PROFILE_KEYS.reviewState].flatMap((name) =>
+            kept[name] === undefined ? [] : [[name, kept[name]]]
           )
         )
-      : { openkit_status: 'active', status: 'stable', created_at: now, updated_at: now };
+      : {
+          status: 'stable',
+          generated: { ...(currentGenerated ?? { by: 'agent:knowledge-manager' }), at: now },
+        };
     const told = updateOkfFrontmatter({ path, content, updates });
     if (told !== before?.content)
       complete.set(
         path,
-        updateOkfFrontmatter({ path, content: told, updates: { updated_at: now } })
+        updateOkfFrontmatter({
+          path,
+          content: told,
+          updates: {
+            generated: {
+              ...(keptGenerated ?? currentGenerated ?? { by: 'agent:knowledge-manager' }),
+              at: now,
+            },
+          },
+        })
       );
   }
   return complete;

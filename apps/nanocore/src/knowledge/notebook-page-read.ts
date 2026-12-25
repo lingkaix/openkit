@@ -2,13 +2,14 @@ import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { parseDocument } from 'yaml';
 import {
+  extractOkfSourceReferences,
   type KnowledgeConformance,
   type KnowledgeValidationError,
+  OKF_PROFILE_KEYS,
   type OkfDocument,
   type ParseScopeKnowledgeSchemaResult,
   parseOkfDocument,
   stringFrontmatterField,
-  stringListFrontmatterField,
   validateKnowledgePageProfile,
 } from './okf.js';
 
@@ -55,8 +56,8 @@ export function readNotebookPage(
 } {
   const path = `knowledge/pages/${id}.md`;
   const { document, ok } = parseOkfDocument({ path, content });
-  const references = document && stringListFrontmatterField(document, 'source_refs');
-  const sensitivity = document && stringFrontmatterField(document, 'sensitivity');
+  const references = document && extractOkfSourceReferences(document);
+  const sensitivity = document && stringFrontmatterField(document, OKF_PROFILE_KEYS.sensitivity);
   const parsed = ok ? document : null;
   const report = validateKnowledgePageProfile({
     path,

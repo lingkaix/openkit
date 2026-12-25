@@ -74,8 +74,10 @@ test('reviews a structured Knowledge page from the phone sections bar', async ({
   expect(createResponse.status()).toBe(200);
   expect(creates).toBe(1);
   const createdPage = createResponse.request().postDataJSON() as { content?: string };
-  expect(createdPage.content).toContain('schema_version: openkit-scope-knowledge-schema-v1');
-  expect(createdPage.content).toContain('openkit_status: draft');
+  expect(createdPage.content).toContain(
+    'x-openkit-schema-version: openkit-scope-knowledge-schema-v2'
+  );
+  expect(createdPage.content).toContain('status: draft');
   expect(createdPage.content).toContain('type: KnowledgePage');
 
   const pages = page.getByRole('list', { name: 'Pages' });
@@ -109,7 +111,7 @@ test('reviews a structured Knowledge page from the phone sections bar', async ({
   expect(updates).toBe(0);
   await page.getByRole('button', { name: /Page state/ }).click();
   await page
-    .getByRole('option', { name: 'Archived — kept, not retrieved by default', exact: true })
+    .getByRole('option', { name: 'Deprecated — kept, not retrieved by default', exact: true })
     .click();
   await expect(saveChanges).toBeEnabled();
   const archived = page.waitForResponse(
@@ -126,9 +128,8 @@ test('reviews a structured Knowledge page from the phone sections bar', async ({
     summary?: string;
   };
   expect(archivedPage.summary).toBe(`Edit ${path}`);
-  expect(archivedPage.changes?.[0]?.content).toContain('openkit_status: archived');
   expect(archivedPage.changes?.[0]?.content).toContain('status: deprecated');
-  await expect(pages.getByText('State: archived', { exact: true })).toBeVisible();
+  await expect(pages.getByText('State: deprecated', { exact: true })).toBeVisible();
 
   await page.getByRole('button', { name: 'Notebook history', exact: true }).click();
   const revision = page.getByRole('radio', { name: `Create ${path}`, exact: true });
@@ -150,7 +151,7 @@ test('reviews a structured Knowledge page from the phone sections bar', async ({
   expect(updates).toBe(1);
   await editor.getByRole('button', { name: /Page state/ }).click();
   await page
-    .getByRole('option', { name: 'Superseded — replaced by another page', exact: true })
+    .getByRole('option', { name: 'Stable — default retrieval includes it', exact: true })
     .click();
   await expect(apply).toBeDisabled();
   await page.getByRole('textbox', { name: 'Edit summary', exact: true }).fill(SUMMARY);
@@ -171,12 +172,11 @@ test('reviews a structured Knowledge page from the phone sections bar', async ({
     summary?: string;
   };
   expect(published.summary).toBe(SUMMARY);
-  expect(published.changes?.[0]?.content).toContain('openkit_status: superseded');
-  expect(published.changes?.[0]?.content).toContain('status: deprecated');
+  expect(published.changes?.[0]?.content).toContain('status: stable');
   await expect(
     page.getByText('Page was published in a new revision.', { exact: true })
   ).toBeVisible();
-  await expect(pages.getByText('State: superseded', { exact: true })).toBeVisible();
+  await expect(pages.getByText('State: stable', { exact: true })).toBeVisible();
 
   await pages.getByRole('button', { name: TITLE, exact: true }).click();
   await expect(page.getByRole('article', { name: 'Preview' })).toBeVisible();

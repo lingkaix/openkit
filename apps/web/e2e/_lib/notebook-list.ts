@@ -9,6 +9,6 @@ export function waitForSupersededNotebookList(page: Page): Promise<Response> {
       !response.ok()
     )
       return false;
-    return (await response.text()).includes('openkit_status: superseded');
+    return (await response.text()).includes('status: stable');
   });
 }

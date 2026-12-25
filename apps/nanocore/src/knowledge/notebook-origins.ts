@@ -6,11 +6,11 @@ import { NotebookError } from './notebook-error.js';
 import { pageDigest } from './notebook-validation.js';
 import {
   attributedNotebookPageBytes,
+  extractOkfSourceReferences,
   parseKnowledgePageSourceReference,
   parseOkfDocument,
   parseScopeKnowledgeSchema,
   resolveRegisteredKnowledgeSourceReference,
-  stringListFrontmatterField,
 } from './okf.js';
 import { decodeSourcePointer } from './source-pointers.js';
 
@@ -228,7 +228,7 @@ export async function readNotebookOrigins(
     if (content === null) return follow(state, []);
     if (!path.startsWith('@sources/')) {
       const { document } = parseOkfDocument({ path, content });
-      const named = (document && stringListFrontmatterField(document, 'source_refs')) ?? [];
+      const named = (document && extractOkfSourceReferences(document)) ?? [];
       return follow(state, [...new Set([...named, ...(await namedBeside(place, content))])]);
     }
     const id = path.slice('@sources/'.length, -'.md'.length);

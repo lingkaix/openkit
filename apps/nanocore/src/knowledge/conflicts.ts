@@ -1,5 +1,5 @@
 import { parseReferenceUri } from '@openkit/protocol';
-import { type OkfDocument, stringListFrontmatterField } from './okf.js';
+import { OKF_PROFILE_KEYS, type OkfDocument, stringListFrontmatterField } from './okf.js';
 
 /**
  * Pages of a notebook that an Observation reports as contradicted and that nobody has settled.
@@ -20,11 +20,12 @@ export function unresolvedNotebookSubjects(
   for (const { document } of pages.values()) {
     if (
       document?.frontmatter.type !== 'Observation' ||
-      document.frontmatter.conflict_status !== 'unresolved' ||
-      !['draft', 'active'].includes(String(document.frontmatter.openkit_status))
+      document.frontmatter[OKF_PROFILE_KEYS.conflictStatus] !== 'unresolved' ||
+      !['draft', 'stable'].includes(String(document.frontmatter.status ?? 'stable'))
     )
       continue;
-    for (const reference of stringListFrontmatterField(document, 'subject_refs') ?? []) {
+    for (const reference of stringListFrontmatterField(document, OKF_PROFILE_KEYS.subjectRefs) ??
+      []) {
       const subject = parseReferenceUri(reference);
       if (subject?.reference.scopeId !== pageScopeId) continue;
       const about = subject.contentDigest;

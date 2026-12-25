@@ -9,9 +9,9 @@ import * as coreClientExports from './index.js';
 
 const timestamp = '2026-05-28T00:00:00.000Z';
 const requestId = '00000000-0000-4000-8000-000000000001';
-const notebookBaseRevision = '1'.repeat(40);
-const notebookCandidateRevision = '2'.repeat(40);
-const notebookReverseRevision = '3'.repeat(40);
+const notebookBaseRevision = '1'.repeat(64);
+const notebookCandidateRevision = '2'.repeat(64);
+const notebookReverseRevision = '3'.repeat(64);
 
 interface RecordedRequest {
   readonly body: unknown;
@@ -2861,17 +2861,15 @@ describe('createCoreClient', () => {
       '---',
       'type: "KnowledgePage"',
       'title: "Release review"',
-      'schema_version: "openkit-workspace-knowledge-schema-v2"',
-      'openkit_status: "active"',
       'status: "stable"',
-      'scope: "workspace"',
-      `source_refs: ${JSON.stringify([proposalSourceReference])}`,
-      'review_state: "accepted"',
-      'sensitivity: "normal"',
-      'freshness: "current"',
-      `created_at: ${JSON.stringify(timestamp)}`,
-      `updated_at: ${JSON.stringify(timestamp)}`,
-      'openkit_entry_id: "lessons/release-review"',
+      `sources: ${JSON.stringify([{ resource: proposalSourceReference }])}`,
+      `generated: ${JSON.stringify({ by: 'human:fixture', at: timestamp })}`,
+      'x-openkit-schema-version: "openkit-scope-knowledge-schema-v2"',
+      'x-openkit-scope: {"kind":"workspace","workspaceId":"ws_00000000-0000-7000-8000-000000000001"}',
+      'x-openkit-required-features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
+      'x-openkit-review-state: "accepted"',
+      'x-openkit-sensitivity: "normal"',
+      'x-openkit-freshness: "unknown"',
       '---',
       'Release reviews happen every Friday.',
       '',
@@ -3163,7 +3161,7 @@ describe('createCoreClient', () => {
           selected: [
             {
               reference: { scopeId: knowledgePageScopeId, objectId: 'release-plan' },
-              revision: retrievedPageDigest,
+              revision: notebookBaseRevision,
               contentDigest: retrievedPageDigest,
               score: 4,
               sourceReferences: ['source:ks_00000000-0000-7ef0-a551-80b39073108f'],
@@ -3190,7 +3188,7 @@ describe('createCoreClient', () => {
           selected: [
             {
               reference: { scopeId: knowledgePageScopeId, objectId: 'release-plan' },
-              revision: retrievedPageDigest,
+              revision: notebookBaseRevision,
               contentDigest: retrievedPageDigest,
               score: 4,
               sourceReferences: ['source:ks_00000000-0000-7ef0-a551-80b39073108f'],
@@ -3597,7 +3595,7 @@ describe('createCoreClient', () => {
       selected: [
         {
           reference: { scopeId: knowledgePageScopeId, objectId: 'release-plan' },
-          revision: retrievedPageDigest,
+          revision: notebookBaseRevision,
           contentDigest: retrievedPageDigest,
           score: 4,
           sourceReferences: ['source:ks_00000000-0000-7ef0-a551-80b39073108f'],
@@ -3630,7 +3628,7 @@ describe('createCoreClient', () => {
       selected: [
         {
           reference: { scopeId: knowledgePageScopeId, objectId: 'release-plan' },
-          revision: retrievedPageDigest,
+          revision: notebookBaseRevision,
           contentDigest: retrievedPageDigest,
           score: 4,
           sourceReferences: ['source:ks_00000000-0000-7ef0-a551-80b39073108f'],

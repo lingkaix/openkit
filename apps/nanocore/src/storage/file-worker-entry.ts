@@ -69,7 +69,12 @@ import { NotebookError } from '../knowledge/notebook-error.js';
 import { type NotebookIdentity, readNotebookOrigins } from '../knowledge/notebook-origins.js';
 import { readNotebookPage } from '../knowledge/notebook-page-read.js';
 import { pageDigest, validateNotebookCandidate } from '../knowledge/notebook-validation.js';
-import { parseOkfDocument, parseScopeKnowledgeSchema } from '../knowledge/okf.js';
+import {
+  extractOkfGenerated,
+  extractOkfSourceReferences,
+  parseOkfDocument,
+  parseScopeKnowledgeSchema,
+} from '../knowledge/okf.js';
 import { runSubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import {
   findAgentEnvironmentPackageSnapshotInWorker,
@@ -1084,19 +1089,16 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         }
         if (parsed.document.reserved) continue;
         if (
-          typeof parsed.document.frontmatter.openkit_status === 'string' &&
-          parsed.document.frontmatter.openkit_status !== 'active'
+          typeof parsed.document.frontmatter.status === 'string' &&
+          parsed.document.frontmatter.status !== 'stable'
         ) {
           continue;
         }
-        const rawRefs = parsed.document.frontmatter.source_refs;
-        if (
-          rawRefs !== undefined &&
-          (!Array.isArray(rawRefs) || rawRefs.some((entry) => typeof entry !== 'string'))
-        ) {
+        const rawSources = parsed.document.frontmatter.sources;
+        if (rawSources !== undefined && extractOkfSourceReferences(parsed.document) === null) {
           throw new WorkerTaskError(
             'recovery_required',
-            `Workspace Knowledge page "${pagePath}" has invalid source_refs metadata.`
+            `Workspace Knowledge page "${pagePath}" has invalid sources metadata.`
           );
         }
         const rawTitle =
@@ -1135,10 +1137,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       for (const [path, content] of Object.entries(snapshot.files)) {
         const id = path.slice(0, -3);
         const parsed = parseOkfDocument({ path, content });
-        const updatedAt =
-          parsed.ok && typeof parsed.document.frontmatter.updated_at === 'string'
-            ? parsed.document.frontmatter.updated_at
-            : null;
+        const updatedAt = parsed.ok ? (extractOkfGenerated(parsed.document)?.at ?? null) : null;
         pages.push({
           id,
           path,

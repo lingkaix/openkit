@@ -79,7 +79,7 @@ async function guide(agent: OutsideAgent, workspaceId?: string) {
   return { text: context, ...JSON.parse(context) };
 }
 
-const overviewPage = (body: string) => `---\nokf_version: "0.2"\n---\n# Overview\n\n${body}\n`;
+const overviewPage = (body: string) => `---\nokf_version: "0.3"\n---\n# Overview\n\n${body}\n`;
 
 /** The administrator writes pages into the notebook of a Workspace. */
 async function writePages(

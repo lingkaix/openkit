@@ -99,12 +99,11 @@ const EXCLUSION_REASON_LABEL = {
 
 const SOURCE_KIND_ITEMS = Object.entries(SOURCE_KIND_LABEL).map(([id, label]) => ({ id, label }));
 
-/** Human-facing label for one selectable page lifecycle state. */
+/** Human-facing label for one selectable OKF 0.3 page lifecycle status. */
 const PAGE_STATE_LABEL = {
-  active: 'Active — default retrieval includes it',
-  archived: 'Archived — kept, not retrieved by default',
+  stable: 'Stable — default retrieval includes it',
   draft: 'Draft — not retrieved by default',
-  superseded: 'Superseded — replaced by another page',
+  deprecated: 'Deprecated — kept, not retrieved by default',
 } satisfies Record<KnowledgePageState, string>;
 
 const PAGE_STATE_OPTIONS = KNOWLEDGE_PAGE_STATES.map((state) => ({
@@ -202,7 +201,7 @@ const EMPTY_ADD_DRAFT: AddDraft = {
   title: '',
   content: '',
   sourceReference: null,
-  state: 'active',
+  state: 'stable',
 };
 
 type EditDraft = {

@@ -9,9 +9,10 @@ import MarkdownIt from 'markdown-it';
 import type { NotebookRevision } from './notebook.js';
 import { NotebookError } from './notebook-error.js';
 import {
+  extractOkfSourceReferences,
+  OKF_PROFILE_KEYS,
   parseKnowledgePageSourceReference,
   parseOkfDocument,
-  stringListFrontmatterField,
   validateKnowledgePageCandidate,
 } from './okf.js';
 
@@ -165,7 +166,11 @@ function validatePreparedNotebookCandidate(
       fail(pageId, 'notebook.invalid_document');
       continue;
     }
-    if (path === 'index.md' && parsed.document.frontmatter.okf_version !== '0.2') {
+    if (
+      path === 'index.md' &&
+      (typeof parsed.document.frontmatter.okf_version !== 'string' ||
+        !/^\d+\.\d+$/.test(parsed.document.frontmatter.okf_version))
+    ) {
       fail(pageId, 'notebook.invalid_document');
       continue;
     }
@@ -190,13 +195,11 @@ function validatePreparedNotebookCandidate(
       const declaredId = parsed.document.frontmatter.openkit_entry_id;
       if (!path.startsWith('@sources/') && declaredId !== undefined && declaredId !== pageId)
         fail(pageId, 'notebook.page_identity_mismatch');
-      const references = parsed.document.frontmatter.source_refs;
-      if (Array.isArray(references))
-        for (const reference of references)
-          if (typeof reference === 'string') sources.add(reference);
+      const references = extractOkfSourceReferences(parsed.document);
+      if (references) for (const reference of references) sources.add(reference);
       // Subjects are affected objects, not supporting evidence or a new Source family.
       if (parsed.document.frontmatter.type === 'Observation') {
-        const subjects = parsed.document.frontmatter.subject_refs;
+        const subjects = parsed.document.frontmatter[OKF_PROFILE_KEYS.subjectRefs];
         if (Array.isArray(subjects))
           for (const reference of subjects) {
             const subject =
@@ -234,10 +237,9 @@ function validatePreparedNotebookCandidate(
     }
     // A Source-style local page citation must also survive removal, even in an unchanged referrer.
     if (!changed.has(path)) {
-      const references = parsed.document.frontmatter.source_refs;
-      if (Array.isArray(references))
+      const references = extractOkfSourceReferences(parsed.document);
+      if (references)
         for (const reference of references) {
-          if (typeof reference !== 'string') continue;
           const parsedReference = parseKnowledgePageSourceReference(reference, input.pageScopeId);
           if (!parsedReference) continue;
           const target = parsedReference.reference.objectId;
@@ -285,7 +287,7 @@ export function importedWorkspaceNotebookReferences(
     Object.entries(files).map(([path, content]) => {
       const parsed = parseOkfDocument({ path, content });
       if (!parsed.ok) throw new NotebookError('invalid_request');
-      const refs = stringListFrontmatterField(parsed.document, 'source_refs');
+      const refs = extractOkfSourceReferences(parsed.document);
       if (refs === null && !parsed.document.reserved) throw new NotebookError('invalid_request');
       return [
         path.slice(0, -3),

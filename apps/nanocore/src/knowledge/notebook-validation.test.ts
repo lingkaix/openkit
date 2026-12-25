@@ -4,6 +4,7 @@ import { validateNotebookCandidate } from './notebook-validation.js';
 import {
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA,
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
+  OKF_PROFILE_KEYS,
   parseOkfDocument,
   parseScopeKnowledgeSchema,
   updateOkfFrontmatter,
@@ -17,24 +18,22 @@ const ownerScope = {
 } as const;
 const pageScopeId = `page/workspace/${ownerScope.workspaceId}/kb_00000000-0000-7000-8000-000000000001`;
 const schema =
-  'schema_version: openkit-scope-knowledge-schema-v1\nstatus: active\nallowed_types: [KnowledgePage]\nallowed_statuses: [active, archived]\nallowed_review_states: [user-authored]\nallowed_sensitivities: [normal]\nallowed_freshness: [current]\n';
+  'schema_version: openkit-scope-knowledge-schema-v2\nstatus: active\nallowed_types: [KnowledgePage]\nallowed_statuses: [stable, deprecated]\nallowed_review_states: [user-authored]\nallowed_sensitivities: [normal]\nallowed_freshness: [unknown]\n';
 
 /** Exact proposed bytes remain caller-owned; validation must not rewrite them. */
 function page(id: string, body = 'A stable note.', extra = ''): string {
   return `---
 type: KnowledgePage
 title: ${id}
-schema_version: openkit-scope-knowledge-schema-v1
-required_features: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]
-openkit_status: active
 status: stable
-scope: ${JSON.stringify(ownerScope)}
-source_refs: []
-review_state: user-authored
-sensitivity: normal
-freshness: current
-created_at: "2026-10-16T00:00:00.000Z"
-updated_at: "2026-10-16T00:00:00.000Z"
+sources: []
+generated: {by: "human:fixture", at: "2026-10-16T00:00:00.000Z"}
+${OKF_PROFILE_KEYS.schemaVersion}: openkit-scope-knowledge-schema-v2
+${OKF_PROFILE_KEYS.scope}: ${JSON.stringify(ownerScope)}
+${OKF_PROFILE_KEYS.requiredFeatures}: [openkit.knowledge-owner-scope.v1, openkit.knowledge-git-notebook.v1]
+${OKF_PROFILE_KEYS.reviewState}: user-authored
+${OKF_PROFILE_KEYS.sensitivity}: normal
+${OKF_PROFILE_KEYS.freshness}: unknown
 ${extra}---
 ${body}
 `;
@@ -43,9 +42,9 @@ ${body}
 /** The content reader proves immutable Git integrity separately; this seam validates final page relationships. */
 function revision(files: Record<string, string>): NotebookRevision {
   return {
-    revision: 'a'.repeat(40),
+    revision: 'a'.repeat(64),
     parentRevision: null,
-    files: { 'index.md': '---\nokf_version: "0.2"\n---\n# Notebook\n', ...files },
+    files: { 'index.md': '---\nokf_version: "0.3"\n---\n# Notebook\n', ...files },
     metadata: {
       summary: 'Validation fixture',
       changeRequest: { requestId: 'validation-fixture', inputDigest: `sha256:${'1'.repeat(64)}` },
@@ -72,16 +71,16 @@ function validate(base: Record<string, string>, candidate: Record<string, string
 describe('Notebook final immutable tree validation', () => {
   it('accepts canonical page references in the exact local base', () => {
     const referrer = page('a').replace(
-      'source_refs: []',
-      `source_refs: ["openkit:${pageScopeId}/b"]`
+      'sources: []',
+      `sources: [{"resource": "openkit:${pageScopeId}/b"}]`
     );
     expect(validate({}, { 'a.md': referrer, 'b.md': page('b') }).errors).toEqual([]);
   });
 
   it('rejects removal of a page named by an unchanged canonical source reference', () => {
     const referrer = page('a').replace(
-      'source_refs: []',
-      `source_refs: ["openkit:${pageScopeId}/b"]`
+      'sources: []',
+      `sources: [{"resource": "openkit:${pageScopeId}/b"}]`
     );
     expect(
       validate({ 'a.md': referrer, 'b.md': page('b') }, { 'a.md': referrer }).errors
@@ -93,7 +92,7 @@ describe('Notebook final immutable tree validation', () => {
       `openkit:page/workspace/${ownerScope.workspaceId}/kb_00000000-0000-7000-8000-000000000002/b`,
       'knowledge:b',
     ]) {
-      const referrer = page('a').replace('source_refs: []', `source_refs: ["${reference}"]`);
+      const referrer = page('a').replace('sources: []', `sources: [{"resource": "${reference}"}]`);
       expect(validate({}, { 'a.md': referrer, 'b.md': page('b') }).errors).toContainEqual({
         pageId: 'a',
         code: 'notebook.invalid_page',
@@ -106,6 +105,21 @@ describe('Notebook final immutable tree validation', () => {
       pageId: 'index',
       code: 'notebook.invalid_document',
     });
+  });
+
+  it('accepts bundle-root index.md with OKF 0.3 title, description, license, extension keys, and newer okf_version', () => {
+    const richIndex = [
+      '---',
+      'okf_version: "0.4"',
+      'title: Operations handbook',
+      'description: Core procedures and references.',
+      'license: CC-BY-4.0',
+      'x-acme-bundle: { tier: 2 }',
+      '---',
+      '# Operations handbook',
+      '',
+    ].join('\n');
+    expect(validate({}, { 'index.md': richIndex }).errors).toEqual([]);
   });
 
   it('resolves joint multi-file edits and relative/reference Markdown links in the complete tree', () => {
@@ -227,19 +241,18 @@ function registerProcedureOwnedBySkillsTests() {
       ...Object.entries({
         type,
         title: 'Reusable context',
-        schema_version: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA.schemaVersion,
-        scope: ownerScope,
-        required_features: [
+        status: 'stable',
+        sources: [],
+        generated: { by: 'agent:knowledge-manager', at: '2026-10-18T00:00:00Z' },
+        [OKF_PROFILE_KEYS.schemaVersion]: DEFAULT_SCOPE_KNOWLEDGE_SCHEMA.schemaVersion,
+        [OKF_PROFILE_KEYS.scope]: ownerScope,
+        [OKF_PROFILE_KEYS.requiredFeatures]: [
           'openkit.knowledge-owner-scope.v1',
           'openkit.knowledge-git-notebook.v1',
         ],
-        openkit_status: 'active',
-        source_refs: [],
-        review_state: 'delegated',
-        sensitivity: 'normal',
-        freshness: 'current',
-        created_at: '2026-10-18T00:00:00Z',
-        updated_at: '2026-10-18T00:00:00Z',
+        [OKF_PROFILE_KEYS.reviewState]: 'delegated',
+        [OKF_PROFILE_KEYS.sensitivity]: 'normal',
+        [OKF_PROFILE_KEYS.freshness]: 'unknown',
         ...fields,
       }).map(([key, value]) => `${key}: ${JSON.stringify(value)}`),
       '---',
@@ -342,11 +355,17 @@ function registerProcedureOwnedBySkillsTests() {
     it('preserves descriptive Topic context, exact Skill references and extensions through edits', () => {
       const skill = `https://example.test/skills/invoice/${'a'.repeat(40)}/SKILL.md`;
       const extension = { labels: ['regional'], annotation: { retained: true } };
-      const content = page('Topic', { source_refs: [skill], extension });
+      const content = page('Topic', {
+        sources: [{ resource: skill, id: 'skill-ref', custom_source_flag: true }],
+        extension,
+      });
       const edited = updateOkfFrontmatter({ path, content, updates: { title: 'Updated context' } });
       const parsed = parseOkfDocument({ path, content: edited });
       expect(parsed.ok).toBe(true);
-      expect(parsed.document?.frontmatter).toMatchObject({ extension, source_refs: [skill] });
+      expect(parsed.document?.frontmatter).toMatchObject({
+        extension,
+        sources: [{ resource: skill, id: 'skill-ref', custom_source_flag: true }],
+      });
       expect(parsed.document?.body).toBe(
         'Descriptive context and a reference to the selected Skill.\n'
       );

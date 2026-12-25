@@ -48,7 +48,7 @@ import {
   type PageState,
   readNotebookPages,
 } from './notebook-pages.js';
-import { stringFrontmatterField, stringListFrontmatterField } from './okf.js';
+import { OKF_PROFILE_KEYS, stringFrontmatterField, stringListFrontmatterField } from './okf.js';
 import { readServerNotebookPages } from './server-knowledge-service.js';
 import { mapKnowledgeError } from './workspace-knowledge-service.js';
 
@@ -372,7 +372,8 @@ async function selectPages(
   const matchesSelectors = ({ document }: NotebookPage): boolean => {
     const { types, appliesTo } = request;
     const type = (document && stringFrontmatterField(document, 'type')) ?? '';
-    const subjects = (document && stringListFrontmatterField(document, 'applies_to')) ?? [];
+    const subjects =
+      (document && stringListFrontmatterField(document, OKF_PROFILE_KEYS.appliesTo)) ?? [];
     return (
       (!types || types.includes(type)) &&
       (!appliesTo ||
