@@ -1,8 +1,8 @@
-import type { CommunicationCredentials } from './auth/credential-operations.js';
-import type { createDiscordOwner } from './channels/discord-owner.js';
-import { discordStorage } from './channels/discord-storage.js';
-import { getCoreStorageClient } from './storage/core-write-entry.js';
-import { coreTarget } from './storage/workspace-target.js';
+import type { CommunicationCredentials } from '../auth/credential-operations.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { coreTarget } from '../storage/workspace-target.js';
+import type { createDiscordOwner } from './discord-owner.js';
+import { discordStorage } from './discord-storage.js';
 
 export interface ChannelServices {
   readonly discord: ReturnType<typeof createDiscordOwner> | null;

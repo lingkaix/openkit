@@ -1,7 +1,7 @@
+import { registerDiscordInteractionRoutes } from '../channels/discord-interaction-routes.js';
 import { createDiscordOwner } from '../channels/discord-owner.js';
 import { createDiscordRestTransport } from '../channels/discord-rest.js';
 import { discordStorage } from '../channels/discord-storage.js';
-import { registerDiscordInteractionRoutes } from '../discord-interaction-routes.js';
 import { createDelivery } from '../notifications/delivery.js';
 import { OperationError } from '../operation-error.js';
 import { resolveEnvSecretRef } from '../providers/registry.js';

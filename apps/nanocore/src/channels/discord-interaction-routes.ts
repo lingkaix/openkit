@@ -1,12 +1,12 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
-import { apiErrorPayload } from './api-errors.js';
-import type { AuthVariables } from './auth/middleware.js';
+import { apiErrorPayload } from '../api-errors.js';
+import type { AuthVariables } from '../auth/middleware.js';
+import type { OpenKitConfig } from '../config/openkit-config.js';
+import { OperationError } from '../operation-error.js';
 import type { ChannelServices } from './channel-services.js';
-import { discordPrivateReply, verifyDiscordInteraction } from './channels/discord-interaction.js';
-import type { OpenKitConfig } from './config/openkit-config.js';
-import { OperationError } from './operation-error.js';
+import { discordPrivateReply, verifyDiscordInteraction } from './discord-interaction.js';
 
 /** Registers Discord's separately signed entry before ordinary App authentication middleware. */
 export function registerDiscordInteractionRoutes(input: {

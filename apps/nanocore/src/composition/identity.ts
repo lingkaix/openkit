@@ -4,7 +4,7 @@ import {
   lookupCanonicalUserOffMain,
   readBootstrapAuthorityOffMain,
 } from '../auth/identity-storage.js';
-import { createCommunicationCredentials } from '../channel-services.js';
+import { createCommunicationCredentials } from '../channels/channel-services.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { readAdmittedServerPolicy } from '../policy/admitted-document.js';

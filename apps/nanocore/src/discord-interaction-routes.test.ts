@@ -3,8 +3,8 @@ import { ApiErrorSchema, PROTOCOL_VERSION } from '@openkit/protocol';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AuthVariables } from './auth/middleware.js';
-import type { ChannelServices } from './channel-services.js';
-import { registerDiscordInteractionRoutes } from './discord-interaction-routes.js';
+import type { ChannelServices } from './channels/channel-services.js';
+import { registerDiscordInteractionRoutes } from './channels/discord-interaction-routes.js';
 
 const keys = generateKeyPairSync('ed25519');
 const config = {
