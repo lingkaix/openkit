@@ -505,7 +505,7 @@
                     },
                     "notebookRevision": {
                       "type": "string",
-                      "minLength": 1
+                      "pattern": "^[a-f0-9]{64}$"
                     }
                   },
                   "required": [
@@ -50190,7 +50190,7 @@
               },
               "knowledgeNotebookRevision": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               "exportCreatedAt": {
                 "type": "string",
@@ -58926,11 +58926,11 @@
                                           },
                                           "notebookRevision": {
                                             "type": "string",
-                                            "minLength": 1
+                                            "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                                           },
                                           "candidateRevision": {
                                             "type": "string",
-                                            "minLength": 1
+                                            "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                                           },
                                           "proposalId": {
                                             "type": "string",
@@ -62294,11 +62294,11 @@
                                             },
                                             "notebookRevision": {
                                               "type": "string",
-                                              "minLength": 1
+                                              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                                             },
                                             "candidateRevision": {
                                               "type": "string",
-                                              "minLength": 1
+                                              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                                             },
                                             "proposalId": {
                                               "type": "string",
@@ -66120,11 +66120,11 @@
                                     },
                                     "notebookRevision": {
                                       "type": "string",
-                                      "minLength": 1
+                                      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                                     },
                                     "candidateRevision": {
                                       "type": "string",
-                                      "minLength": 1
+                                      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                                     },
                                     "proposalId": {
                                       "type": "string",
@@ -69522,11 +69522,11 @@
                                             },
                                             "notebookRevision": {
                                               "type": "string",
-                                              "minLength": 1
+                                              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                                             },
                                             "candidateRevision": {
                                               "type": "string",
-                                              "minLength": 1
+                                              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                                             },
                                             "proposalId": {
                                               "type": "string",
@@ -73082,11 +73082,11 @@
                       },
                       "notebookRevision": {
                         "type": "string",
-                        "minLength": 1
+                        "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                       },
                       "candidateRevision": {
                         "type": "string",
-                        "minLength": 1
+                        "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                       },
                       "proposalId": {
                         "type": "string",
@@ -76117,11 +76117,11 @@
                         },
                         "notebookRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                         },
                         "candidateRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                         },
                         "proposalId": {
                           "type": "string",
@@ -79596,11 +79596,11 @@
                                       },
                                       "notebookRevision": {
                                         "type": "string",
-                                        "minLength": 1
+                                        "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                                       },
                                       "candidateRevision": {
                                         "type": "string",
-                                        "minLength": 1
+                                        "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                                       },
                                       "proposalId": {
                                         "type": "string",
@@ -81087,11 +81087,11 @@
                             },
                             "baseRevision": {
                               "type": "string",
-                              "minLength": 1
+                              "pattern": "^[a-f0-9]{64}$"
                             },
                             "candidateRevision": {
                               "type": "string",
-                              "minLength": 1
+                              "pattern": "^[a-f0-9]{64}$"
                             },
                             "workspaceId": {
                               "type": "string",
@@ -84099,11 +84099,11 @@
                               },
                               "notebookRevision": {
                                 "type": "string",
-                                "minLength": 1
+                                "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                               },
                               "candidateRevision": {
                                 "type": "string",
-                                "minLength": 1
+                                "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                               },
                               "proposalId": {
                                 "type": "string",
@@ -85132,7 +85132,7 @@
                         },
                         "baseRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                         },
                         "trigger": {
                           "type": "string",
@@ -88252,11 +88252,11 @@
                         },
                         "notebookRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                         },
                         "candidateRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                         },
                         "proposalId": {
                           "type": "string",
@@ -89285,7 +89285,7 @@
                   },
                   "baseRevision": {
                     "type": "string",
-                    "minLength": 1
+                    "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                   },
                   "trigger": {
                     "type": "string",
@@ -92027,11 +92027,11 @@
                         },
                         "notebookRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                         },
                         "candidateRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                         },
                         "proposalId": {
                           "type": "string",
@@ -93060,7 +93060,7 @@
                   },
                   "baseRevision": {
                     "type": "string",
-                    "minLength": 1
+                    "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                   },
                   "trigger": {
                     "type": "string",
@@ -96017,11 +96017,11 @@
                         },
                         "notebookRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                         },
                         "candidateRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                         },
                         "proposalId": {
                           "type": "string",
@@ -97050,7 +97050,7 @@
                   },
                   "baseRevision": {
                     "type": "string",
-                    "minLength": 1
+                    "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                   },
                   "trigger": {
                     "type": "string",
@@ -97741,11 +97741,11 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "proposalId": {
             "type": "string",
@@ -97826,11 +97826,11 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "proposalId": {
             "type": "string",
@@ -99098,7 +99098,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               {
                 "type": "null"
@@ -99227,7 +99227,7 @@
                 },
                 "revision": {
                   "type": "string",
-                  "minLength": 1
+                  "pattern": "^[a-f0-9]{64}$"
                 },
                 "contentDigest": {
                   "type": "string",
@@ -99557,7 +99557,7 @@
                   "anyOf": [
                     {
                       "type": "string",
-                      "minLength": 1
+                      "pattern": "^[a-f0-9]{64}$"
                     },
                     {
                       "type": "null"
@@ -99752,7 +99752,7 @@
                 },
                 "revision": {
                   "type": "string",
-                  "minLength": 1
+                  "pattern": "^[a-f0-9]{64}$"
                 },
                 "contentDigest": {
                   "type": "string",
@@ -100082,7 +100082,7 @@
                   "anyOf": [
                     {
                       "type": "string",
-                      "minLength": 1
+                      "pattern": "^[a-f0-9]{64}$"
                     },
                     {
                       "type": "null"
@@ -100160,7 +100160,7 @@
         "properties": {
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "knowledgePageId": {
             "type": "string",
@@ -100302,11 +100302,11 @@
               },
               "baseRevision": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               "candidateRevision": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               "knowledgePageId": {
                 "type": "string",
@@ -100818,11 +100818,11 @@
           },
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "paths": {
             "minItems": 1,
@@ -100919,11 +100919,11 @@
           },
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "workspaceId": {
             "type": "string",
@@ -101014,11 +101014,11 @@
               },
               "baseRevision": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               "candidateRevision": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               "reviewId": {
                 "type": "string",
@@ -101201,7 +101201,7 @@
                   },
                   "notebookRevision": {
                     "type": "string",
-                    "minLength": 1
+                    "pattern": "^[a-f0-9]{64}$"
                   }
                 },
                 "required": [
@@ -101229,7 +101229,7 @@
         "properties": {
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "confirmRemoval": {
             "type": "boolean",
@@ -101305,7 +101305,7 @@
               },
               "notebookRevision": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               }
             },
             "required": [
@@ -101333,7 +101333,7 @@
           },
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "schemaText": {
             "type": "string"
@@ -101347,7 +101347,7 @@
               },
               "notebookRevision": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               "baseSchemaDigest": {
                 "type": "string",
@@ -101557,7 +101557,7 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "baseSchemaDigest": {
             "type": "string",
@@ -101596,7 +101596,7 @@
           },
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "schemaText": {
             "type": "string"
@@ -101620,7 +101620,7 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "baseSchemaDigest": {
             "type": "string",
@@ -101817,7 +101817,7 @@
         "properties": {
           "revision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "limit": {
             "type": "integer",
@@ -101840,7 +101840,7 @@
         "properties": {
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "revisions": {
             "maxItems": 100,
@@ -101852,13 +101852,13 @@
                   "properties": {
                     "revision": {
                       "type": "string",
-                      "minLength": 1
+                      "pattern": "^[a-f0-9]{64}$"
                     },
                     "parentRevision": {
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^[a-f0-9]{64}$"
                         },
                         {
                           "type": "null"
@@ -101991,13 +101991,13 @@
                   "properties": {
                     "revision": {
                       "type": "string",
-                      "minLength": 1
+                      "pattern": "^[a-f0-9]{64}$"
                     },
                     "parentRevision": {
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^[a-f0-9]{64}$"
                         },
                         {
                           "type": "null"
@@ -102023,7 +102023,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               {
                 "type": "null"
@@ -102044,11 +102044,11 @@
         "properties": {
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "fromRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "pageIds": {
             "minItems": 1,
@@ -102080,11 +102080,11 @@
         "properties": {
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "fromRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "forRestore": {
             "type": "boolean"
@@ -102149,11 +102149,11 @@
         "properties": {
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "fromRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "pageIds": {
             "minItems": 1,
@@ -102212,11 +102212,11 @@
           },
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "changedPageIds": {
             "maxItems": 256,
@@ -102280,7 +102280,7 @@
         "properties": {
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "changes": {
             "minItems": 1,
@@ -102358,11 +102358,11 @@
           },
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "changedPageIds": {
             "maxItems": 256,
@@ -102457,7 +102457,7 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "pages": {
             "type": "array",
@@ -102531,7 +102531,7 @@
         "properties": {
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "path": {
             "type": "string",
@@ -102586,11 +102586,11 @@
           },
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "changedPageIds": {
             "maxItems": 256,
@@ -102658,7 +102658,7 @@
         "properties": {
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "path": {
             "type": "string",
@@ -102719,11 +102719,11 @@
           },
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "changedPageIds": {
             "maxItems": 256,
@@ -102929,11 +102929,11 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "proposalId": {
             "type": "string",
@@ -103014,11 +103014,11 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "proposalId": {
             "type": "string",
@@ -103087,11 +103087,11 @@
           },
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "paths": {
             "minItems": 1,
@@ -103188,11 +103188,11 @@
           },
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "proposalId": {
             "type": "string",
@@ -103251,11 +103251,11 @@
               },
               "baseRevision": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               "candidateRevision": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               "reviewId": {
                 "type": "string",
@@ -103437,7 +103437,7 @@
                   },
                   "notebookRevision": {
                     "type": "string",
-                    "minLength": 1
+                    "pattern": "^[a-f0-9]{64}$"
                   }
                 },
                 "required": [
@@ -103676,7 +103676,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               {
                 "type": "null"
@@ -103805,7 +103805,7 @@
                 },
                 "revision": {
                   "type": "string",
-                  "minLength": 1
+                  "pattern": "^[a-f0-9]{64}$"
                 },
                 "contentDigest": {
                   "type": "string",
@@ -104135,7 +104135,7 @@
                   "anyOf": [
                     {
                       "type": "string",
-                      "minLength": 1
+                      "pattern": "^[a-f0-9]{64}$"
                     },
                     {
                       "type": "null"
@@ -104663,7 +104663,7 @@
         "properties": {
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "pages": {
             "type": "array",
@@ -104766,7 +104766,7 @@
                   },
                   "notebookRevision": {
                     "type": "string",
-                    "minLength": 1
+                    "pattern": "^[a-f0-9]{64}$"
                   },
                   "content": {
                     "type": "string"
@@ -104802,7 +104802,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               {
                 "type": "null"
@@ -104857,7 +104857,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               {
                 "type": "null"
@@ -104866,7 +104866,7 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "changedPageIds": {
             "maxItems": 256,
@@ -104935,7 +104935,7 @@
         "properties": {
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "pageId": {
             "type": "string"
@@ -104985,7 +104985,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               {
                 "type": "null"
@@ -104994,7 +104994,7 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "changedPageIds": {
             "maxItems": 256,
@@ -105063,7 +105063,7 @@
         "properties": {
           "revision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "limit": {
             "type": "integer",
@@ -105079,7 +105079,7 @@
         "properties": {
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "revisions": {
             "maxItems": 100,
@@ -105091,13 +105091,13 @@
                   "properties": {
                     "revision": {
                       "type": "string",
-                      "minLength": 1
+                      "pattern": "^[a-f0-9]{64}$"
                     },
                     "parentRevision": {
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^[a-f0-9]{64}$"
                         },
                         {
                           "type": "null"
@@ -105230,13 +105230,13 @@
                   "properties": {
                     "revision": {
                       "type": "string",
-                      "minLength": 1
+                      "pattern": "^[a-f0-9]{64}$"
                     },
                     "parentRevision": {
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^[a-f0-9]{64}$"
                         },
                         {
                           "type": "null"
@@ -105262,7 +105262,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               {
                 "type": "null"
@@ -105283,11 +105283,11 @@
         "properties": {
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "fromRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "pageIds": {
             "minItems": 1,
@@ -105314,11 +105314,11 @@
         "properties": {
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "fromRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "forRestore": {
             "type": "boolean"
@@ -105383,11 +105383,11 @@
         "properties": {
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "fromRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "pageIds": {
             "minItems": 1,
@@ -105439,7 +105439,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               {
                 "type": "null"
@@ -105448,7 +105448,7 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "changedPageIds": {
             "maxItems": 256,
@@ -105524,7 +105524,7 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "digest": {
             "type": "string",
@@ -105587,7 +105587,7 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "digest": {
             "type": "string",
@@ -105662,7 +105662,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               {
                 "type": "null"
@@ -105671,7 +105671,7 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "changedPageIds": {
             "maxItems": 256,
@@ -128345,11 +128345,11 @@
                             },
                             "notebookRevision": {
                               "type": "string",
-                              "minLength": 1
+                              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                             },
                             "candidateRevision": {
                               "type": "string",
-                              "minLength": 1
+                              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                             },
                             "proposalId": {
                               "type": "string",
@@ -129378,7 +129378,7 @@
                       },
                       "baseRevision": {
                         "type": "string",
-                        "minLength": 1
+                        "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                       },
                       "trigger": {
                         "type": "string",
@@ -131952,11 +131952,11 @@
                       },
                       "notebookRevision": {
                         "type": "string",
-                        "minLength": 1
+                        "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                       },
                       "candidateRevision": {
                         "type": "string",
-                        "minLength": 1
+                        "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                       },
                       "proposalId": {
                         "type": "string",
@@ -135371,11 +135371,11 @@
                             },
                             "notebookRevision": {
                               "type": "string",
-                              "minLength": 1
+                              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                             },
                             "candidateRevision": {
                               "type": "string",
-                              "minLength": 1
+                              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                             },
                             "proposalId": {
                               "type": "string",
@@ -136404,7 +136404,7 @@
                       },
                       "baseRevision": {
                         "type": "string",
-                        "minLength": 1
+                        "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                       },
                       "trigger": {
                         "type": "string",
@@ -137404,11 +137404,11 @@
                         },
                         "baseRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^[a-f0-9]{64}$"
                         },
                         "candidateRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^[a-f0-9]{64}$"
                         },
                         "workspaceId": {
                           "type": "string",
@@ -147418,11 +147418,11 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "proposalId": {
             "type": "string",
@@ -147491,11 +147491,11 @@
           },
           "notebookRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "proposalId": {
             "type": "string",
@@ -150380,11 +150380,11 @@
                               },
                               "notebookRevision": {
                                 "type": "string",
-                                "minLength": 1
+                                "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                               },
                               "candidateRevision": {
                                 "type": "string",
-                                "minLength": 1
+                                "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                               },
                               "proposalId": {
                                 "type": "string",
@@ -151336,7 +151336,7 @@
                         },
                         "baseRevision": {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                         },
                         "trigger": {
                           "type": "string",
@@ -151562,11 +151562,11 @@
           },
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "paths": {
             "minItems": 1,
@@ -151659,11 +151659,11 @@
           },
           "baseRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
-            "minLength": 1
+            "pattern": "^[a-f0-9]{64}$"
           },
           "decision": {
             "type": "string",
@@ -151709,11 +151709,11 @@
               },
               "baseRevision": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               "candidateRevision": {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               "reviewId": {
                 "type": "string",
@@ -151871,7 +151871,7 @@
             "anyOf": [
               {
                 "type": "string",
-                "minLength": 1
+                "pattern": "^[a-f0-9]{64}$"
               },
               {
                 "type": "null"
@@ -157087,7 +157087,7 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                         },
                         {
                           "type": "null"
@@ -157096,7 +157096,11 @@
                     },
                     "candidateRevision": {
                       "type": "string",
-                      "minLength": 1
+                      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                    },
+                    "decidedRevision": {
+                      "type": "string",
+                      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                     },
                     "producer": {
                       "anyOf": [
@@ -157214,6 +157218,11 @@
                             "proposalId": {
                               "type": "string",
                               "minLength": 1
+                            },
+                            "versionNumber": {
+                              "type": "integer",
+                              "exclusiveMinimum": 0,
+                              "maximum": 9007199254740991
                             }
                           },
                           "required": [
@@ -158334,7 +158343,7 @@
                       "anyOf": [
                         {
                           "type": "string",
-                          "minLength": 1
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                         },
                         {
                           "type": "null"
@@ -158343,7 +158352,11 @@
                     },
                     "candidateRevision": {
                       "type": "string",
-                      "minLength": 1
+                      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                    },
+                    "decidedRevision": {
+                      "type": "string",
+                      "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                     },
                     "producer": {
                       "anyOf": [
@@ -158461,6 +158474,11 @@
                             "proposalId": {
                               "type": "string",
                               "minLength": 1
+                            },
+                            "versionNumber": {
+                              "type": "integer",
+                              "exclusiveMinimum": 0,
+                              "maximum": 9007199254740991
                             }
                           },
                           "required": [
@@ -174147,11 +174165,11 @@
                             },
                             "notebookRevision": {
                               "type": "string",
-                              "minLength": 1
+                              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                             },
                             "candidateRevision": {
                               "type": "string",
-                              "minLength": 1
+                              "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                             },
                             "proposalId": {
                               "type": "string",
@@ -175180,7 +175198,7 @@
                       },
                       "baseRevision": {
                         "type": "string",
-                        "minLength": 1
+                        "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                       },
                       "trigger": {
                         "type": "string",
@@ -177754,11 +177772,11 @@
                       },
                       "notebookRevision": {
                         "type": "string",
-                        "minLength": 1
+                        "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                       },
                       "candidateRevision": {
                         "type": "string",
-                        "minLength": 1
+                        "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
                       },
                       "proposalId": {
                         "type": "string",
@@ -193914,5 +193932,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:3fa142c93c62b4816e1abbcd950bf0cb6f21ba55e8b48b317b29ff1c2e57c960"
+  "x-openkit-source-digest": "sha256:6e45b5ae4dfc191e2b5dc61fb29960f2598d35453cfa81433ebea31d1a2585ba"
 }
