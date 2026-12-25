@@ -199,6 +199,12 @@ const unreadable = (cause?: unknown) =>
     { cause }
   );
 
+/** A file that is damaged, or that something else took the place of, is lost like one that is gone. */
+const isLost = (error: unknown): never => {
+  if ((error as { code?: unknown } | null)?.code === 'recovery_required') throw unreadable(error);
+  throw error;
+};
+
 /** Proves that Core still has each file of a package with the bytes that the Worker got. */
 async function requireFiles(
   scope: WorkspaceHistoryScope,
@@ -209,10 +215,7 @@ async function requireFiles(
   const measured = await fileWorkerMeasureFiles(
     files.map(({ path }) => join(directory, path)),
     scope.signal
-  ).catch((error: unknown) => {
-    if ((error as { code?: unknown } | null)?.code === 'recovery_required') throw unreadable(error);
-    throw error;
-  });
+  ).catch(isLost);
   if (files.some((file, index) => file.contentDigest !== measured[index]?.contentDigest))
     throw unreadable();
 }
@@ -230,6 +233,6 @@ async function readPlaced(
     [`${directory}.json`, join(directory, 'package.json')].map((path) =>
       fileWorkerReadText(path, { optional: true, signal: scope.signal })
     )
-  );
+  ).catch(isLost);
   return record?.text && index?.text ? readKeptContext(record.text, index.text) : null;
 }

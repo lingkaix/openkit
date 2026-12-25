@@ -254,7 +254,7 @@ describe('the stored records of the work of a Worker', () => {
     const older = () => change(core, task.turnId, checkpoint, () => null);
     const unreadable = replace(record, (path) => mkdirSync(path));
     const [answer, backup] = await answersAfter(core, task, [older, unreadable]);
-    expect(answer).toBeGreaterThanOrEqual(400);
+    expect(answer).toBe(409);
     expect(backup).toEqual(good);
   }, 300_000);
 
