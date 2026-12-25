@@ -15,6 +15,7 @@ import {
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { reportEnvironment, reportOfProcess, testBuildDirectory } from './coverage-reports.js';
 
@@ -71,6 +72,7 @@ interface Written {
   isComplete: boolean;
 }
 const written = new Set<Written>();
+const writtenBy = new WeakMap<Core, Written>();
 
 interface CaseHelper {
   readonly label: string;
@@ -199,12 +201,40 @@ function unknownErrors(): string[] {
       // A notice that a library repeats for each call would push the cause out of the report.
       let told = [...new Set(errors.slice(seen.errors).split('\n'))].join('\n');
       for (const [value, what] of internal) told = told.replaceAll(value, `[${what}]`);
-      found.push(`Core answered 500 to ${routes.join(', ')}. It wrote:\n${told.slice(-6000)}`);
+      const when = isComplete ? '' : ' (maybe in an earlier case of the same Core)';
+      found.push(
+        `Core answered 500 to ${routes.join(', ')}${when}. It wrote:\n${told.slice(-6000)}`
+      );
+      seen.errors = errors.length;
     }
-    process.seen = { output: seen.output + lines.length, errors: errors.length };
+    // The cause can arrive before the line of the request log, so it stays unread until that line came.
+    seen.output += lines.length;
     if (isComplete) written.delete(process);
   }
   return found;
+}
+
+/**
+ * Sends one request that has to end in an error that Core does not know, because the case broke
+ * something on purpose. Only this answer 500 does not fail the case.
+ */
+export async function unknownErrorOf(core: Core, request: () => Promise<Reply>): Promise<Reply> {
+  const reply = await request();
+  if (reply.status !== 500) throw new Error(`Core answered ${reply.status}, not 500: ${reply.raw}`);
+  const wrote = writtenBy.get(core);
+  // The answer can be here before the line of the request log.
+  for (let left = 100; wrote && left > 0; left -= 1) {
+    const line = / status=500 .*\n/.exec(wrote.output.slice(wrote.seen.output));
+    if (line) {
+      wrote.seen = {
+        output: wrote.seen.output + line.index + line[0].length,
+        errors: wrote.errors.length,
+      };
+      return reply;
+    }
+    await delay(50);
+  }
+  throw new Error('The request log of Core does not show the answer 500.');
 }
 
 // Registered while the file is collected, so the file's own hooks run first and this one sees what they left.
@@ -554,6 +584,7 @@ export async function startCore(options: CoreStart) {
   };
   running.add(core);
   caseOf.set(core, scopeNow());
+  writtenBy.set(core, wrote);
   startedWith.set(core, options);
   const deadline = Date.now() + 60_000;
   for (;;) {

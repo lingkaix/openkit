@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok } from '../test-support/core-process.js';
+import { type Core, disposeCores, ok, unknownErrorOf } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
@@ -78,8 +78,7 @@ describe('a Worker whose start cannot be recorded', () => {
        END`
     );
     try {
-      const first = await core.call('task.start', input, owner.session, requestId);
-      expect(first.status).toBeGreaterThanOrEqual(400);
+      await unknownErrorOf(core, () => core.call('task.start', input, owner.session, requestId));
       expect(started(host)).toEqual([]);
       expect(host.turns).toEqual([]);
     } finally {
