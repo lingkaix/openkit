@@ -49,6 +49,11 @@ export const APPROVED_STORAGE_REFUSALS = {
     message: 'The Goal changed, so this request can no longer be approved. Nothing was approved.',
   },
   card_cancelled: { status: 409, message: 'The Goal card is stopping or cancelled.' },
+  goal_task_not_allowed: {
+    status: 403,
+    message:
+      'Only the person responsible for this Goal can continue its Task. You can start a Task of your own.',
+  },
   agent_start_conflict: { status: 409, message: 'Chat Agent cannot start at this revision.' },
   workspace_access_denied: { status: 403, message: 'Workspace access denied.' },
   pending_request_forbidden: { status: 403, message: 'Pending request access denied.' },

@@ -154,8 +154,7 @@ export function whyGoalTaskEnvelopeRefuses(
     return {
       code: 'goal_task_not_allowed',
       status: 403,
-      message:
-        'Only the person responsible for this Goal can continue its Task. You can start a Task of your own.',
+      message: APPROVED_STORAGE_REFUSALS.goal_task_not_allowed.message,
     };
   }
   if (task.ended === 'card') {

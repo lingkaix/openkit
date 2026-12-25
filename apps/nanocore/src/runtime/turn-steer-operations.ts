@@ -4,6 +4,7 @@ import {
   deriveEntityId,
   type Item,
   ItemIdSchema,
+  responsibleUserIdForActor,
   type UserMessageItemSchema,
 } from '@openkit/protocol';
 import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
@@ -189,6 +190,9 @@ function requireRunningTurn(ctx: StorageReadContext, input: SteerInput): void {
     now: Date.now(),
   });
   if (goalTask) {
+    if (responsibleUserIdForActor(input.actor) !== goalTask.responsibleUserId) {
+      refuse('goal_task_not_allowed', 'steer-goal-responsible');
+    }
     const agentId = turn.agentId;
     const allowed =
       goalTask.ended === null &&

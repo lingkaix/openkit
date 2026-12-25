@@ -86,7 +86,8 @@ export function refuse(
     | 'private_artifact'
     | 'idempotency_key_conflict'
     | 'steer_target_stale'
-    | 'shared_conversation_required',
+    | 'shared_conversation_required'
+    | 'goal_task_not_allowed',
   check: string
 ): never {
   throw new StorageOperationRefusalError(code, { owner: 'History', check, stage: 'load' });

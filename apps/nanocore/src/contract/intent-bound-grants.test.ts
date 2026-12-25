@@ -558,11 +558,6 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
     await goal.decide('goal.plan.approve');
     const worker1 = await goal.worker();
     const { threadId } = worker1.lineage;
-    worker1.say('Turn 1 finished.');
-    accepted(await worker1.finish());
-    await expect
-      .poll(async () => (await goal.turn(threadId, worker1.lineage.turnId)).completedAt, patient)
-      .not.toBeNull();
 
     const expectedNonResponsible = {
       status: 403,
@@ -572,6 +567,43 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
           'Only the person responsible for this Goal can continue its Task. You can start a Task of your own.',
       },
     };
+
+    // Non-responsible Workspace member and non-responsible administrator cannot steer a running
+    // Goal Task: refused 403 in the open transaction with no command sent to the Host and no Item.
+    await joinWorkspace(goal.core(), workspaceId, owner, administrator);
+    const itemsBeforeRefusedSteer = await goal.items(threadId);
+    for (const caller of [member, administrator]) {
+      expect(
+        await goal.as(caller)('task.steer', {
+          threadId,
+          turnId: worker1.lineage.turnId,
+          input: 'Steer another person Goal Task.',
+        })
+      ).toMatchObject(expectedNonResponsible);
+    }
+    expect(goal.host.commands.filter(({ operation }) => operation === 'turn.steer')).toHaveLength(
+      0
+    );
+    expect(await goal.items(threadId)).toHaveLength(itemsBeforeRefusedSteer.length);
+
+    // Responsible person can still steer the running Goal Task cleanly.
+    ok(
+      await goal.call('task.steer', {
+        threadId,
+        turnId: worker1.lineage.turnId,
+        input: 'Responsible person steer.',
+      })
+    );
+    expect(goal.host.commands.filter(({ operation }) => operation === 'turn.steer')).toHaveLength(
+      1
+    );
+
+    worker1.say('Turn 1 finished.');
+    accepted(await worker1.finish());
+    await expect
+      .poll(async () => (await goal.turn(threadId, worker1.lineage.turnId)).completedAt, patient)
+      .not.toBeNull();
+
     const { targets } = ok(await goal.as(member)('conversation.targets', { threadId }));
     const workerTarget = targets.find((candidate: { targetRef: string }) =>
       candidate.targetRef.startsWith('running-worker:')
@@ -579,7 +611,6 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
     expect(typeof workerTarget).toBe('string');
 
     // Non-responsible Workspace member and non-responsible administrator are refused before a Turn exists.
-    await joinWorkspace(goal.core(), workspaceId, owner, administrator);
     const turnsBefore = (await goal.read()).tasks[0].turns.length;
     for (const caller of [member, administrator]) {
       expect(
