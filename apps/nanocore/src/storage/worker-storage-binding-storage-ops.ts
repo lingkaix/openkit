@@ -38,7 +38,7 @@ import {
   onlineHostSubject,
   type SandboxParticipantSubjectKey,
 } from './lifecycle-bindings-execution.js';
-import { isKnownUnfencedPhysicalEpoch } from './lifecycle-bindings-hosts.js';
+import { isAdmittedPhysicalEpoch } from './lifecycle-bindings-hosts.js';
 import {
   type LifecycleEffect,
   runLifecycleTransition,
@@ -356,7 +356,7 @@ function assertOnlineHostForPurgeProofInTx(
   const host = onlineHostSubject(readTx, binding.runtimeTargetId, binding.deploymentId);
   if (
     !host ||
-    !isKnownUnfencedPhysicalEpoch(
+    !isAdmittedPhysicalEpoch(
       readTx,
       binding.deploymentId,
       binding.runtimeTargetId,
@@ -2339,7 +2339,7 @@ function readTimelyDurablePurgeProofInTx(
     !desired ||
     !desired.last_status_json ||
     !desired.last_observed_epoch ||
-    !isKnownUnfencedPhysicalEpoch(
+    !isAdmittedPhysicalEpoch(
       readTx,
       binding.deploymentId,
       binding.runtimeTargetId,

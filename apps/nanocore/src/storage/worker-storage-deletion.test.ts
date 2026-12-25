@@ -1813,6 +1813,28 @@ describe('The deletion of a Worker storage', () => {
       pendingSameStore.attachmentGeneration
     );
 
+    // Seed a companion Volume on epoch1 to verify direct purge-settle also accepts a replaced Epoch.
+    const volReplacedDirect = await seedMaterializedIdleVolume({
+      fixture,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      userId: env.adminUserId,
+      targetId,
+      deploymentId,
+      physicalEpoch: epoch1,
+      receiptStoreId: STORE_ID,
+    });
+    const reqReplacedDirect = randomUUID();
+    const pendingReplacedDirect = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-pending',
+      storageRef: volReplacedDirect.storageRef,
+      expectedRevision: volReplacedDirect.revision,
+      deleteRequestId: reqReplacedDirect,
+      deleteDeadlineAt: '2026-12-22T03:05:00.000Z',
+      now: '2026-12-22T03:00:00.000Z',
+    });
+
     // Seed a second Volume to test that an Epoch Core never admitted is refused by V7.
     const volUnadmitted = await seedMaterializedIdleVolume({
       fixture,
@@ -1914,6 +1936,21 @@ describe('The deletion of a Worker storage', () => {
       slotCount: 2,
     });
 
+    // Record epoch1 as replaced by epoch2 (as host-epoch-successor-1225 does when a newer Host
+    // process replaces an older one): the kept erasure proof from epoch1 MUST still count for V7.
+    const successorDb = new Database(serverStoragePath(fixture.dataRoot, 'nanohost'));
+    try {
+      successorDb
+        .prepare(
+          `UPDATE nanohost_physical_epochs
+           SET fenced_by_epoch = ?, fence_proof_ref = ?
+           WHERE deployment_id = ? AND runtime_target_id = ? AND physical_epoch = ?`
+        )
+        .run(epoch2, `host-readiness:${targetId}:${epoch2}:1`, deploymentId, targetId, epoch1);
+    } finally {
+      successorDb.close();
+    }
+
     const restartedReadiness = {
       targetId,
       identityId: targetId,
@@ -1969,6 +2006,25 @@ describe('The deletion of a Worker storage', () => {
     expect(
       (await readWorkerStorageBindingOffMain(fixture.dataRoot, volSameStore.storageRef))?.state
     ).toBe('purged');
+
+    // Direct purge-settle also accepts the kept proof from epoch1 after epoch1 is marked replaced by epoch2.
+    const settledDirect = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-settle',
+      storageRef: volReplacedDirect.storageRef,
+      expectedRevision: pendingReplacedDirect.revision,
+      outcome: 'purged',
+      erasureProof: {
+        kind: 'storage_purge_ack',
+        storageRef: volReplacedDirect.storageRef,
+        attachmentGeneration: pendingReplacedDirect.attachmentGeneration,
+        deleteRequestId: reqReplacedDirect,
+        physicalEpoch: epoch1,
+        receiptStoreId: STORE_ID,
+        observedAt: '2026-12-22T03:00:02.000Z',
+      },
+      now: '2026-12-22T03:00:06.000Z',
+    });
+    expect(settledDirect.state).toBe('purged');
 
     // Case 2: An Epoch that Core never admitted is refused by V7.
     await expect(

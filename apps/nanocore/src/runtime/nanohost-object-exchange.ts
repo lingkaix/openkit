@@ -3642,7 +3642,7 @@ export function createNanoHostObjectExchange(
       return null;
     }
     // Every admitted Epoch for a target shares one immutable receipt_store_id pin
-    // (lifecycle-bindings-hosts.ts), so the stored target's pin covers earlier unfenced Epochs too.
+    // (lifecycle-bindings-hosts.ts), so the stored target's pin covers earlier admitted Epochs too.
     const core = deps.readCoreDb();
     if (!core) return null;
     const durableTarget = await readNanoHostRuntimeTargetOffMain(core.dataRoot, resolved).catch(

@@ -192,6 +192,25 @@ export function isKnownUnfencedPhysicalEpoch(
   );
 }
 
+/** True when Core admitted `physicalEpoch` for this target, even after a newer Host process replaced it. */
+export function isAdmittedPhysicalEpoch(
+  tx: StorageReadTx,
+  deploymentId: string,
+  targetId: string,
+  physicalEpoch: string
+): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM nanohost_physical_epochs
+       WHERE deployment_id = ? AND runtime_target_id = ? AND physical_epoch = ?
+       LIMIT 1`,
+      deploymentId,
+      targetId,
+      physicalEpoch
+    ) !== undefined
+  );
+}
+
 function maxClosedGeneration(tx: StorageReadTx, deploymentId: string, targetId: string): number {
   return (
     tx.get<{ readonly closedUpToGeneration: number | null }>(
