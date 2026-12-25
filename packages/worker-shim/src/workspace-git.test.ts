@@ -890,7 +890,7 @@ async function withScriptedGit(
     catFile?: 'fail';
     shaFetch: 'hang-after-refusal' | 'tls' | 'unrecognized' | 'missing-ref';
   },
-  body: () => Promise<void>
+  body: () => Promise<unknown>
 ): Promise<void> {
   const bin = join(root, 'bin');
   mkdirSync(bin);
@@ -964,7 +964,7 @@ process.exit(result.status === null ? 1 : result.status);
 async function withShaRefusingGit(
   root: string,
   failAdvertisedFetch: boolean,
-  body: () => Promise<void>
+  body: () => Promise<unknown>
 ): Promise<void> {
   const bin = join(root, 'bin');
   mkdirSync(bin);

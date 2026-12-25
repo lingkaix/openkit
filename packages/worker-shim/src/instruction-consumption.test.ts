@@ -19,19 +19,21 @@ const codexMessage = (role: string, text: string) => ({
 const hint = { runtimeFamily: 'codex', requestKind: 'turn', nativeTurnId: 'native-turn' };
 /** One inference request of the native work of each adapter that takes instructions. */
 const REQUESTS = {
-  codex: (role: string, texts: readonly string[], isMain = true) =>
-    [
-      '/inference/v1/responses',
-      {
-        openkit_runtime_hint: { ...hint, ...(isMain ? {} : { parentNativeThreadId: 'parent' }) },
-        input: texts.map((text) => codexMessage(role, text)),
-      },
-    ] as const,
-  pi: (role: string, texts: readonly string[]) =>
-    [
-      '/inference/v1/chat/completions',
-      { messages: texts.map((content) => ({ role, content })) },
-    ] as const,
+  codex: (
+    role: string,
+    texts: readonly string[],
+    isMain = true
+  ): readonly [string, Record<string, unknown>] => [
+    '/inference/v1/responses',
+    {
+      openkit_runtime_hint: { ...hint, ...(isMain ? {} : { parentNativeThreadId: 'parent' }) },
+      input: texts.map((text) => codexMessage(role, text)),
+    },
+  ],
+  pi: (role: string, texts: readonly string[]): readonly [string, Record<string, unknown>] => [
+    '/inference/v1/chat/completions',
+    { messages: texts.map((content) => ({ role, content })) },
+  ],
 };
 
 /** Runs a Turn whose native work goes on until the case ends it. */

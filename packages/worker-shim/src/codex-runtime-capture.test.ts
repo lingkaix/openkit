@@ -55,7 +55,12 @@ it('RET E r2 REVIEW R1 refuses a split credential in a real rollout just as in o
     });
     await wholeCapture.finish();
     expect(whole.flatMap(({ body }) => (body ? [body] : []))).toEqual([]);
-    expect(whole.some(({ record }) => record.content.reason === 'credential-excluded')).toBe(true);
+    expect(
+      whole.some(
+        ({ record }) =>
+          record.content.state === 'unavailable' && record.content.reason === 'credential-excluded'
+      )
+    ).toBe(true);
 
     // The real producer reads this larger file in 64 KiB pieces; no collector or read seam is mocked.
     await writeFile(f.path('root'), bytes);
@@ -74,6 +79,7 @@ it('RET E r2 REVIEW R1 refuses a split credential in a real rollout just as in o
         f.received.some(
           ({ record }) =>
             record.sourceRef === `${runtimeRef('rts', input.packageSnapshotId, 'root')}:native` &&
+            record.content.state === 'unavailable' &&
             record.content.reason === 'credential-excluded'
         )
       )

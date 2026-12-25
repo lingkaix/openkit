@@ -20,6 +20,10 @@ const appendControl = vi.hoisted(() => ({
   total: 0,
 }));
 
+function releaseHeldAppend(): void {
+  appendControl.release?.();
+}
+
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
 
@@ -199,7 +203,7 @@ describe('WorkerTranscriptWriter', () => {
     if (appendControl.total === 2) {
       await secondCompleted;
     }
-    appendControl.release?.();
+    releaseHeldAppend();
     const terminalRecord = await terminalWrite;
     await eventWrite;
 
@@ -315,14 +319,14 @@ describe('WorkerTranscriptWriter', () => {
       expect(readJsonl(join(sessionDir, 'events.jsonl'))).toHaveLength(1);
       // The held real append now fails with ENOENT; no writer promise may leave that failure unobserved.
       rmSync(sessionDir, { recursive: true });
-      appendControl.release?.();
+      releaseHeldAppend();
       await localSettled;
       expect(await write).toBeInstanceOf(Error);
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(unhandled).toEqual([]);
       expect(appendEvent).toHaveBeenCalledTimes(1);
     } finally {
-      appendControl.release?.();
+      releaseHeldAppend();
       await localSettled;
       await write;
       appendControl.settled = null;
@@ -515,7 +519,7 @@ describe('WorkerTranscriptWriter', () => {
       await vi.waitFor(() => expect(appendControl.release).toBeTypeOf('function'));
       writer.stopObservationDelivery();
       expect(appendEvent).not.toHaveBeenCalled();
-      appendControl.release?.();
+      releaseHeldAppend();
       await observation;
       expect(appendEvent).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({
@@ -525,7 +529,7 @@ describe('WorkerTranscriptWriter', () => {
       );
       expect(readJsonl(join(sessionDir, 'events.jsonl'))).toEqual([appendEvent.mock.calls[0]![0]]);
     } finally {
-      appendControl.release?.();
+      releaseHeldAppend();
       await Promise.allSettled([observation]);
       appendControl.holdNext = false;
       appendControl.release = null;
@@ -610,7 +614,7 @@ describe('WorkerTranscriptWriter', () => {
   it('refuses un-admitted or descriptor-mismatched observation bodies before advancing sequence or writing files', async () => {
     const sessionDir = mkdtempSync(join(tmpdir(), 'openkit-transcript-obs-mismatch-'));
     const body = Buffer.from('admitted observation payload');
-    const sha256 = `sha256:${createHash('sha256').update(body).digest('hex')}`;
+    const sha256: `sha256:${string}` = `sha256:${createHash('sha256').update(body).digest('hex')}`;
     const appendEvent = vi.fn(async () => undefined);
     const writer = new WorkerTranscriptWriter({ appendEvent, lineage, sessionDir });
     const baseFact: RuntimeObservation['fact'] = {
@@ -636,32 +640,33 @@ describe('WorkerTranscriptWriter', () => {
         )
       ).rejects.toThrow('Runtime observation body was not admitted.');
 
-      for (const invalidContent of [
+      const invalidContents: Array<RuntimeObservation['content']> = [
         {
-          boundary: 'runtime.assistant.text' as const,
+          boundary: 'runtime.assistant.text',
           bytes: body.byteLength + 1,
           chunkCount: 1,
           mediaType: 'text/plain',
           sha256,
-          state: 'expected' as const,
+          state: 'expected',
         },
         {
-          boundary: 'runtime.assistant.text' as const,
+          boundary: 'runtime.assistant.text',
           bytes: body.byteLength,
           chunkCount: 1,
           mediaType: 'text/plain',
           sha256: `sha256:${'0'.repeat(64)}`,
-          state: 'expected' as const,
+          state: 'expected',
         },
         {
-          boundary: 'runtime.assistant.text' as const,
+          boundary: 'runtime.assistant.text',
           bytes: body.byteLength,
           chunkCount: 2,
           mediaType: 'text/plain',
           sha256,
-          state: 'expected' as const,
+          state: 'expected',
         },
-      ]) {
+      ];
+      for (const invalidContent of invalidContents) {
         await expect(
           writer.writeObservation(
             {

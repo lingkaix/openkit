@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { cp, mkdtemp, rm } from 'node:fs/promises';
-import { createServer } from 'node:http2';
+import { createServer, type ServerHttp2Stream } from 'node:http2';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,7 +39,7 @@ it('relays only the selected Action Skill through one Turn and cuts an outstandi
   const entries: unknown[] = [];
   const pending = Promise.withResolvers<void>();
   const bridge = createServer();
-  bridge.on('stream', (stream, headers) => {
+  bridge.on('stream', (stream: ServerHttp2Stream, headers) => {
     let body = '';
     stream.on('error', () => undefined);
     stream.on('data', (chunk) => {

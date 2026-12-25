@@ -442,9 +442,11 @@ describe('cancellation final after ordinary append refusal', () => {
       ]);
       // The map is an admitted extension; its exact key is not a new shared schema contract.
       expect(terminal.event.data).toHaveProperty('diagnostics');
+      const terminalDiagnostics =
+        'diagnostics' in terminal.event.data ? terminal.event.data.diagnostics : undefined;
       expect(
-        Object.values((terminal.event.data.diagnostics ?? {}) as Record<string, string>).some(
-          (value) => /\bincomplete\b/i.test(value)
+        Object.values((terminalDiagnostics ?? {}) as Record<string, string>).some((value) =>
+          /\bincomplete\b/i.test(value)
         )
       ).toBe(true);
       expect(f.finals[0]).toEqual({

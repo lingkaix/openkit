@@ -2440,7 +2440,7 @@ describe('deepseek resident adapter', () => {
       const notify = internals.connection.agent.notify.bind(internals.connection.agent);
       internals.connection.agent.notify = (method, params) =>
         method === methods.agent.session.cancel
-          ? new Promise(() => undefined)
+          ? new Promise<void>(() => undefined)
           : notify(method, params);
       const interruptBoundMs = LIFECYCLE_DEFAULTS.nativeStopMs + INTERRUPT_SCHEDULING_MARGIN_MS;
       let watchdog: ReturnType<typeof setTimeout> | undefined;
@@ -3936,7 +3936,10 @@ it.each([{ levels: [] }, { levels: ['low'] }])(
       session.startTurn({ ...input('unknown-core'), reasoningEffort: 'ultra' as ReasoningEffort })
     ).rejects.toThrow();
     expect(bodies()).toHaveLength(count);
-    const invalidRoute = { ...reasoning, reasoningEffortLevels: ['ultra'] as ReasoningEffort[] };
+    const invalidRoute = {
+      ...reasoning,
+      reasoningEffortLevels: ['ultra'] as unknown as ReasoningEffort[],
+    };
     await expect(
       session.startTurn({
         ...input('unknown-route'),
@@ -3987,9 +3990,11 @@ it('s4: rejects an unproved native effort acknowledgement before prompting', asy
     if (params.configId !== 'reasoning_effort') return updated;
     return {
       ...updated,
-      configOptions: updated.configOptions.map((option) =>
-        option.id === 'reasoning_effort' ? { ...option, currentValue: 'low' } : option
-      ),
+      configOptions: updated.configOptions.map((option) => {
+        if (option.id !== 'reasoning_effort') return option;
+        expect(option.type).toBe('select');
+        return option.type === 'select' ? { ...option, currentValue: 'low' } : option;
+      }),
     };
   });
   await expect(

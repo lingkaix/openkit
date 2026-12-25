@@ -289,10 +289,12 @@ it.each([false, true])(
     // single-valued control uses its last defined entry (Config.latest), while
     // the existing marker proves this overlay still permits authored plugins.
     const entries = await nativeClient.config.get({ location: { directory: work } });
-    const last = (key: 'share' | 'update' | 'lsp') =>
-      entries.findLast((entry) => entry.type === 'document' && entry.info[key] !== undefined)?.info[
-        key
-      ];
+    const last = (key: 'share' | 'update' | 'lsp') => {
+      const entry = entries.findLast(
+        (candidate) => candidate.type === 'document' && candidate.info[key] !== undefined
+      );
+      return entry?.type === 'document' ? entry.info[key] : undefined;
+    };
     expect({ share: last('share'), update: last('update'), lsp: last('lsp') }).toEqual({
       share: 'disabled',
       update: 'disable',

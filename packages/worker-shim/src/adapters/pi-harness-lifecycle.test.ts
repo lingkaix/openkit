@@ -3,7 +3,11 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { request as requestHttp } from 'node:http';
-import { createServer as createH2Server, type ServerHttp2Session } from 'node:http2';
+import {
+  createServer as createH2Server,
+  type ServerHttp2Session,
+  type ServerHttp2Stream,
+} from 'node:http2';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -295,11 +299,11 @@ async function fixture(
     h2Sessions.add(session);
     session.on('error', () => undefined);
   });
-  bridge.on('stream', (stream, headers) => {
+  bridge.on('stream', (stream: ServerHttp2Stream, headers) => {
     stream.on('error', () => undefined);
     const path = String(headers[':path']);
     const chunks: Buffer[] = [];
-    stream.on('data', (chunk) => chunks.push(chunk));
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
     stream.on('end', () => {
       const body = Buffer.concat(chunks).toString('utf8');
       upstream.push({ path, body, authorization: String(headers.authorization) });

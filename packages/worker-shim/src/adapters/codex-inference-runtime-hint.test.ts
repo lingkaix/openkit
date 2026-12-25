@@ -18,7 +18,7 @@ function createCodexRuntimeHintFixture(
   readonly headers: Headers;
   readonly turnMetadata: Record<string, unknown>;
 } {
-  const turnMetadata = {
+  const turnMetadata: Record<string, unknown> = {
     request_kind: 'turn',
     session_id: '018f2f55-7f6d-7d95-a4d0-5f4b6f2b5e01',
     thread_id: '018f2f55-7f6d-7d95-a4d0-5f4b6f2b5e02',

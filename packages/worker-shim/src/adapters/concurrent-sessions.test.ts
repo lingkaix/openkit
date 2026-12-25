@@ -359,7 +359,7 @@ it.each(['codex', 'pi', 'opencode', 'deepseek'] as const)(
       const retainedHandle = family === 'codex' ? await sessions[0]!.nativeHandle() : undefined;
       await expect(sessions[0]!.close()).resolves.toBeUndefined();
       if (family === 'deepseek') {
-        expect(sessions[0]!.nativeEvidence?.().persistencePreservingClose).toBe(true);
+        expect(sessions[0]!.nativeEvidence?.()).toHaveProperty('persistencePreservingClose', true);
       } else {
         expect(sessions[0]!.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
       }

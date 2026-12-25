@@ -640,7 +640,7 @@ describe('Sandbox Integration', () => {
         bridgeSession = session;
       });
       const commandBody = '{"schemaVersion":2,"operation":"harness.drain"}';
-      bridge.on('stream', (stream) => {
+      bridge.on('stream', (stream: ServerHttp2Stream) => {
         stream.on('error', () => undefined);
         stream.resume();
         stream.once('end', () => {
@@ -713,7 +713,7 @@ describe('Sandbox Integration', () => {
       bridge.on('session', (session) => {
         bridgeSession = session;
       });
-      bridge.on('stream', (stream, headers) => {
+      bridge.on('stream', (stream: ServerHttp2Stream, headers) => {
         stream.on('error', () => undefined);
         const chunks: Buffer[] = [];
         stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
@@ -847,7 +847,7 @@ describe('Sandbox Integration', () => {
     bridge.on('session', (session) => {
       bridgeSession = session;
     });
-    bridge.on('stream', (stream, headers) => {
+    bridge.on('stream', (stream: ServerHttp2Stream, headers) => {
       const chunks: Buffer[] = [];
       stream.on('data', (chunk: Buffer) => chunks.push(chunk));
       stream.on('end', () => {
@@ -943,7 +943,7 @@ describe('Sandbox Integration', () => {
     bridge.on('session', (session) => {
       bridgeSession = session;
     });
-    bridge.on('stream', (stream, headers) => {
+    bridge.on('stream', (stream: ServerHttp2Stream, headers) => {
       const chunks: Buffer[] = [];
       stream.on('data', (chunk: Buffer) => chunks.push(chunk));
       stream.on('end', () => {
@@ -1282,8 +1282,9 @@ describe('Sandbox Integration', () => {
       expect(requests).toHaveLength(rejectedBeforeStream);
       await expect(
         integration.workerControlFetch('/worker-control/oversized-response', {
+          body: '{}',
           headers: { authorization: `Bearer ${controlToken}` },
-          method: 'GET',
+          method: 'POST',
         })
       ).rejects.toThrow('response exceeds');
 
@@ -1298,12 +1299,14 @@ describe('Sandbox Integration', () => {
 
       await expect(
         integration.workerControlFetch('/worker-control/reset', {
+          body: '{}',
           headers: { authorization: `Bearer ${controlToken}` },
           method: 'POST',
         })
       ).rejects.toBeInstanceOf(TypeError);
       const closedBeforeHeaders = integration
         .workerControlFetch('/worker-control/close-before-headers', {
+          body: '{}',
           headers: { authorization: `Bearer ${controlToken}` },
           method: 'POST',
         })
@@ -1321,6 +1324,7 @@ describe('Sandbox Integration', () => {
       expect.soft(bridgeSession?.state.remoteWindowSize).toBe(5 * 1024 * 1024);
       await expect(
         integration.workerControlFetch('/worker-control/reset-after-headers', {
+          body: '{}',
           headers: { authorization: `Bearer ${controlToken}` },
           method: 'POST',
         })

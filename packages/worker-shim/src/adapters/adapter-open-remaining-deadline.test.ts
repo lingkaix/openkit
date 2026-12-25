@@ -774,10 +774,22 @@ describe('session.open cancellation and native establishment', () => {
   );
 });
 
+type FakeChildProcess = Omit<
+  ChildProcessWithoutNullStreams,
+  'stdin' | 'stdout' | 'stderr' | 'pid' | 'exitCode' | 'signalCode'
+> & {
+  stdin: PassThrough;
+  stdout: PassThrough;
+  stderr: PassThrough;
+  pid: number;
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | null;
+};
+
 // Script only the native peer. The real adapters and supervisor still own admission,
 // command order, remaining time, process exit evidence and cleanup.
-function scriptedHost() {
-  const child = new EventEmitter() as ChildProcessWithoutNullStreams;
+function scriptedHost(): FakeChildProcess {
+  const child = new EventEmitter() as FakeChildProcess;
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   child.stdin = new PassThrough();

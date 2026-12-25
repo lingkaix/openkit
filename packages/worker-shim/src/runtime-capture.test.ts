@@ -738,7 +738,7 @@ it('RET E r2 REVIEW R2 keeps a limit-only native hold labelled as a limit throug
     received.some(
       ({ record }) =>
         record.fact.reason === 'credential-excluded' ||
-        record.content.reason === 'credential-excluded'
+        (record.content.state === 'unavailable' && record.content.reason === 'credential-excluded')
     )
   ).toBe(false);
 }, 30_000);
