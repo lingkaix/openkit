@@ -22,6 +22,7 @@ import { createWorkerEnvironmentOperations } from '../worker-environments/worker
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { serverStoragePath } from './fs-layout.js';
 import { readNanoHostDesiredObjectOffMain } from './nanohost-desired-objects-storage-ops.js';
+import { fenceHost } from './test-support/fenced-host.js';
 import {
   bringHostOnline,
   closeWorkerEnvironmentFixtures,
@@ -1670,5 +1671,421 @@ describe('The deletion of a Worker storage', () => {
       shutdown.abort();
       await restartedExecution.stop?.();
     }
+  });
+
+  it('accepts a timely purge proof after the Host restarts on its pinned store, and refuses unadmitted Epochs, late proofs, or a fenced Host', async () => {
+    // A-STO-99, A-STO-101, V7, V8
+    const env = await setupAdminFixture();
+    const { fixture, workThreadId } = env;
+    const targetId = 'nh_v7_epoch_restart';
+    const deploymentId = allocateEntityId('dep');
+    const epoch1 = allocateEntityId('hepoch');
+    const epoch2 = allocateEntityId('hepoch');
+    const unadmittedEpoch = allocateEntityId('hepoch');
+    await bringHostOnline(fixture.dataRoot, targetId, deploymentId, epoch1, STORE_ID);
+
+    const firstReadiness = {
+      targetId,
+      identityId: targetId,
+      deploymentId,
+      connectionGeneration: 1,
+      connectionId: `${targetId}:${epoch1}:1`,
+      physicalEpoch: epoch1,
+      receiptStoreId: STORE_ID,
+    };
+    const firstExchange = createNanoHostObjectExchange({
+      now: () => '2026-12-22T03:00:02.000Z',
+      requireExchangeReadiness: () => firstReadiness,
+      readCurrentReadiness: () => firstReadiness,
+      readFallbackTargetId: () => targetId,
+      readNativeStorage: () => undefined,
+      readCoreDb: () => ({ dataRoot: fixture.dataRoot }),
+      onHealthySync: () => {},
+      readSettledPreparedImage: async () => null,
+      settlePreparedImage: async () => {},
+      createNotEnqueuedError: (operation, objectId, message) =>
+        new NanoHostEffectNotEnqueuedError(operation, objectId, message),
+    });
+    const fakeConn = {};
+    let exchangeSeq = 0;
+    const settledObjects: {
+      readonly id: string;
+      readonly kind: 'storage';
+      readonly phase: 'succeeded';
+      readonly attempt: 1;
+      readonly result: { readonly storageRef: string; readonly state: 'purged' };
+    }[] = [];
+    const recordPurgeAnswer = async (
+      objectId: string,
+      storageRef: string,
+      attachmentGeneration: number
+    ) => {
+      await firstExchange.admitStorageObject({
+        objectId,
+        targetId,
+        operation: 'storage.purge',
+        spec: {
+          operation: 'purge',
+          storageRef,
+          attachmentGeneration,
+        },
+        volumeTarget: {
+          targetId,
+          identityId: targetId,
+          deploymentId,
+          connectionGeneration: 1,
+          physicalEpoch: epoch1,
+          hostStoreId: STORE_ID,
+        },
+      });
+      exchangeSeq += 1;
+      const sync = await firstExchange.exchange(
+        fakeConn,
+        Buffer.from(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: epoch1,
+              connectionGeneration: 1,
+              receiptStoreId: STORE_ID,
+            },
+            appliedRevision: 0,
+            seq: exchangeSeq,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects: settledObjects,
+          }),
+          'utf8'
+        )
+      );
+      settledObjects.push({
+        id: objectId,
+        kind: 'storage',
+        phase: 'succeeded',
+        attempt: 1,
+        result: { storageRef, state: 'purged' },
+      });
+      exchangeSeq += 1;
+      await firstExchange.exchange(
+        fakeConn,
+        Buffer.from(
+          JSON.stringify({
+            schemaVersion: 1,
+            session: {
+              physicalEpoch: epoch1,
+              connectionGeneration: 1,
+              receiptStoreId: STORE_ID,
+            },
+            appliedRevision: sync.revision,
+            seq: exchangeSeq,
+            health: { status: 'healthy', ownerReviewLagMs: 0 },
+            objects: settledObjects,
+          }),
+          'utf8'
+        )
+      );
+    };
+
+    // Case 1: Host restarts into epoch2 with the same hostStoreId between Write 1 (epoch1) and Write 2 (V7).
+    const volSameStore = await seedMaterializedIdleVolume({
+      fixture,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      userId: env.adminUserId,
+      targetId,
+      deploymentId,
+      physicalEpoch: epoch1,
+      receiptStoreId: STORE_ID,
+    });
+    const reqSameStore = randomUUID();
+    const pendingSameStore = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-pending',
+      storageRef: volSameStore.storageRef,
+      expectedRevision: volSameStore.revision,
+      deleteRequestId: reqSameStore,
+      deleteDeadlineAt: '2026-12-22T03:05:00.000Z',
+      now: '2026-12-22T03:00:00.000Z',
+    });
+    const objSameStore = workerEnvironmentEffectRequestId(reqSameStore, 'storage.purge');
+    await recordPurgeAnswer(
+      objSameStore,
+      volSameStore.storageRef,
+      pendingSameStore.attachmentGeneration
+    );
+
+    // Seed a second Volume to test that an Epoch Core never admitted is refused by V7.
+    const volUnadmitted = await seedMaterializedIdleVolume({
+      fixture,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      userId: env.adminUserId,
+      targetId,
+      deploymentId,
+      physicalEpoch: epoch1,
+      receiptStoreId: STORE_ID,
+    });
+    const reqUnadmitted = randomUUID();
+    const pendingUnadmitted = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-pending',
+      storageRef: volUnadmitted.storageRef,
+      expectedRevision: volUnadmitted.revision,
+      deleteRequestId: reqUnadmitted,
+      deleteDeadlineAt: '2026-12-22T03:05:00.000Z',
+      now: '2026-12-22T03:00:00.000Z',
+    });
+
+    // Seed a third Volume whose kept proof arrived AFTER its original delete deadline (V8, not V7).
+    const volLate = await seedMaterializedIdleVolume({
+      fixture,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      userId: env.adminUserId,
+      targetId,
+      deploymentId,
+      physicalEpoch: epoch1,
+      receiptStoreId: STORE_ID,
+    });
+    const reqLate = randomUUID();
+    const pendingLate = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-pending',
+      storageRef: volLate.storageRef,
+      expectedRevision: volLate.revision,
+      deleteRequestId: reqLate,
+      deleteDeadlineAt: '2026-12-22T03:00:01.000Z',
+      now: '2026-12-22T03:00:00.000Z',
+    });
+    const objLate = workerEnvironmentEffectRequestId(reqLate, 'storage.purge');
+    await recordPurgeAnswer(objLate, volLate.storageRef, pendingLate.attachmentGeneration);
+
+    // Seed a fourth Volume on epoch1 to test that a fenced Host settles to V8 (unknown), not V7 (purged).
+    const volFenced = await seedMaterializedIdleVolume({
+      fixture,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      userId: env.adminUserId,
+      targetId,
+      deploymentId,
+      physicalEpoch: epoch1,
+      receiptStoreId: STORE_ID,
+    });
+    const reqFenced = randomUUID();
+    const pendingFenced = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+      kind: 'purge-pending',
+      storageRef: volFenced.storageRef,
+      expectedRevision: volFenced.revision,
+      deleteRequestId: reqFenced,
+      deleteDeadlineAt: '2026-12-22T03:05:00.000Z',
+      now: '2026-12-22T03:00:00.000Z',
+    });
+    const objFenced = workerEnvironmentEffectRequestId(reqFenced, 'storage.purge');
+    await recordPurgeAnswer(objFenced, volFenced.storageRef, pendingFenced.attachmentGeneration);
+
+    // Host restarts into epoch2 with the SAME hostStoreId.
+    await mutateNanoHostRuntimeTargetOffMain(fixture.dataRoot, {
+      kind: 'close',
+      targetId,
+      closedGeneration: 1,
+      authoritativeGeneration: null,
+      observedAt: '2026-12-22T03:00:03.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(fixture.dataRoot, {
+      kind: 'allocate',
+      targetId,
+      identityId: targetId,
+      deploymentId,
+      observedAt: '2026-12-22T03:00:04.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(fixture.dataRoot, {
+      kind: 'ready',
+      targetId,
+      identityId: targetId,
+      deploymentId,
+      connectionGeneration: 2,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch2,
+      receiptStoreId: STORE_ID,
+      hostSequence: 1,
+      observedAt: '2026-12-22T03:00:05.000Z',
+      slotCount: 2,
+    });
+
+    const restartedReadiness = {
+      targetId,
+      identityId: targetId,
+      deploymentId,
+      connectionId: `${targetId}:${epoch2}:2`,
+      connectionGeneration: 2,
+      physicalEpoch: epoch2,
+      receiptStoreId: STORE_ID,
+      deleteRepeatSupported: true,
+      liveSandboxes: [],
+      liveMounts: [],
+      physicalConnection: {},
+    };
+    const exchangeAfterRestart = createNanoHostObjectExchange({
+      requireExchangeReadiness: () => restartedReadiness,
+      readCurrentReadiness: () => restartedReadiness,
+      readFallbackTargetId: () => targetId,
+      readNativeStorage: () => undefined,
+      readCoreDb: () => ({ dataRoot: fixture.dataRoot }),
+      onHealthySync: () => {},
+      readSettledPreparedImage: async () => null,
+      settlePreparedImage: async () => {},
+      createNotEnqueuedError: (operation, objectId, message) =>
+        new NanoHostEffectNotEnqueuedError(operation, objectId, message),
+    });
+    const proofAfterRestart = await exchangeAfterRestart.readStoragePurgeProof(
+      objSameStore,
+      targetId
+    );
+    expect(proofAfterRestart).toEqual({
+      kind: 'storage_purge_ack',
+      objectId: objSameStore,
+      attempt: 1,
+      storageRef: volSameStore.storageRef,
+      attachmentGeneration: pendingSameStore.attachmentGeneration,
+      physicalEpoch: epoch1,
+      receiptStoreId: STORE_ID,
+      observedAt: '2026-12-22T03:00:02.000Z',
+    });
+
+    const settledSameStore = await settleExpiredWorkerStoragePurgesOffMain(fixture.dataRoot, {
+      storageRef: volSameStore.storageRef,
+      now: '2026-12-22T03:00:06.000Z',
+      settleTimelyBeforeDeadline: true,
+    });
+    expect(settledSameStore.settled).toEqual([
+      expect.objectContaining({
+        storageRef: volSameStore.storageRef,
+        state: 'purged',
+        deleteLossReason: null,
+      }),
+    ]);
+    expect(
+      (await readWorkerStorageBindingOffMain(fixture.dataRoot, volSameStore.storageRef))?.state
+    ).toBe('purged');
+
+    // Case 2: An Epoch that Core never admitted is refused by V7.
+    await expect(
+      mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+        kind: 'purge-settle',
+        storageRef: volUnadmitted.storageRef,
+        expectedRevision: pendingUnadmitted.revision,
+        outcome: 'purged',
+        erasureProof: {
+          kind: 'storage_purge_ack',
+          storageRef: volUnadmitted.storageRef,
+          attachmentGeneration: pendingUnadmitted.attachmentGeneration,
+          deleteRequestId: reqUnadmitted,
+          physicalEpoch: unadmittedEpoch,
+          receiptStoreId: STORE_ID,
+          observedAt: '2026-12-22T03:00:02.000Z',
+        },
+        now: '2026-12-22T03:00:07.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+    expect(
+      (await readWorkerStorageBindingOffMain(fixture.dataRoot, volUnadmitted.storageRef))?.state
+    ).toBe('purge-pending');
+
+    // Case 3: A kept proof observed AFTER the original delete deadline is refused by V7 and settles to V8.
+    await expect(
+      mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+        kind: 'purge-settle',
+        storageRef: volLate.storageRef,
+        expectedRevision: pendingLate.revision,
+        outcome: 'purged',
+        erasureProof: {
+          kind: 'storage_purge_ack',
+          storageRef: volLate.storageRef,
+          attachmentGeneration: pendingLate.attachmentGeneration,
+          deleteRequestId: reqLate,
+          physicalEpoch: epoch1,
+          receiptStoreId: STORE_ID,
+          observedAt: '2026-12-22T03:00:02.000Z',
+        },
+        now: '2026-12-22T03:00:08.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+    const sweptLate = await settleExpiredWorkerStoragePurgesOffMain(fixture.dataRoot, {
+      storageRef: volLate.storageRef,
+      now: '2026-12-22T03:00:08.000Z',
+      settleTimelyBeforeDeadline: true,
+    });
+    expect(sweptLate.settled).toEqual([
+      expect.objectContaining({
+        storageRef: volLate.storageRef,
+        state: 'unknown',
+        deleteLossReason: 'unresolved_cleanup',
+      }),
+    ]);
+
+    // Case 4: A fenced Host goes to V8 (unknown, host_fenced) and NOT to V7 (purged), even with a kept answer.
+    await fenceHost(fixture.dataRoot, targetId);
+    expect(await exchangeAfterRestart.readStoragePurgeProof(objFenced, targetId)).toBeNull();
+    expect(
+      await readWorkerStorageBindingOffMain(fixture.dataRoot, volFenced.storageRef)
+    ).toMatchObject({
+      state: 'unknown',
+      deleteLossReason: 'host_fenced',
+    });
+    // Also exercise the purge-settle refusal and sweep V8 path when a purge-pending row remains on a fenced Host.
+    const nanohostDb = new Database(serverStoragePath(fixture.dataRoot, 'nanohost'));
+    try {
+      nanohostDb
+        .prepare(
+          `UPDATE worker_storage_bindings
+           SET state = 'purge-pending', delete_loss_reason = NULL, purged_at = NULL
+           WHERE storage_ref = ?`
+        )
+        .run(volFenced.storageRef);
+    } finally {
+      nanohostDb.close();
+    }
+    const fencedPending = await readWorkerStorageBindingOffMain(
+      fixture.dataRoot,
+      volFenced.storageRef
+    );
+    await expect(
+      mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+        kind: 'purge-settle',
+        storageRef: volFenced.storageRef,
+        expectedRevision: fencedPending!.revision,
+        outcome: 'purged',
+        erasureProof: {
+          kind: 'storage_purge_ack',
+          storageRef: volFenced.storageRef,
+          attachmentGeneration: pendingFenced.attachmentGeneration,
+          deleteRequestId: reqFenced,
+          physicalEpoch: epoch1,
+          receiptStoreId: STORE_ID,
+          observedAt: '2026-12-22T03:00:02.000Z',
+        },
+        now: '2026-12-22T03:00:11.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'storage_fenced' });
+    const sweptFenced = await settleExpiredWorkerStoragePurgesOffMain(fixture.dataRoot, {
+      storageRef: volFenced.storageRef,
+      now: '2026-12-22T03:00:11.000Z',
+      settleTimelyBeforeDeadline: true,
+    });
+    expect(sweptFenced.settled).toEqual([
+      expect.objectContaining({
+        storageRef: volFenced.storageRef,
+        state: 'unknown',
+        deleteLossReason: 'host_fenced',
+      }),
+    ]);
+    expect(
+      await readWorkerStorageBindingOffMain(fixture.dataRoot, volFenced.storageRef)
+    ).toMatchObject({
+      state: 'unknown',
+      deleteLossReason: 'host_fenced',
+    });
   });
 });

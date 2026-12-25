@@ -38,6 +38,7 @@ import {
   onlineHostSubject,
   type SandboxParticipantSubjectKey,
 } from './lifecycle-bindings-execution.js';
+import { isKnownUnfencedPhysicalEpoch } from './lifecycle-bindings-hosts.js';
 import {
   type LifecycleEffect,
   runLifecycleTransition,
@@ -336,6 +337,35 @@ function requireOnlineHostForVolumeInTx(
     throw new WorkerStorageBindingError(
       'storage_fenced',
       'Host is not Online on the requested physical Epoch and store for Volume transition.'
+    );
+  }
+  return host;
+}
+
+function assertOnlineHostForPurgeProofInTx(
+  readTx: StorageReadTx,
+  binding: WorkerStorageBinding,
+  proofPhysicalEpoch: string | undefined
+): OnlineHostSubject {
+  if (typeof proofPhysicalEpoch !== 'string' || proofPhysicalEpoch.trim().length === 0) {
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Worker storage transition requires the Host physical Epoch.'
+    );
+  }
+  const host = onlineHostSubject(readTx, binding.runtimeTargetId, binding.deploymentId);
+  if (
+    !host ||
+    !isKnownUnfencedPhysicalEpoch(
+      readTx,
+      binding.deploymentId,
+      binding.runtimeTargetId,
+      proofPhysicalEpoch
+    )
+  ) {
+    throw new WorkerStorageBindingError(
+      'storage_fenced',
+      'Host is not Online or physical Epoch is not recognized for Volume erasure.'
     );
   }
   return host;
@@ -1432,7 +1462,7 @@ function mutateVolumeInTx(
         'Volume erasure proof arrived after the original delete deadline expired.'
       );
     }
-    const liveHost = assertRequiredCreateStorageEpochInTx(readTx, binding, proof.physicalEpoch);
+    const liveHost = assertOnlineHostForPurgeProofInTx(readTx, binding, proof.physicalEpoch);
     if (
       !binding.hostStoreId ||
       binding.hostStoreId !== liveHost.receiptStoreId ||
@@ -2305,7 +2335,17 @@ function readTimelyDurablePurgeProofInTx(
     binding.runtimeTargetId,
     objectId
   );
-  if (!desired || !desired.last_status_json || desired.last_observed_epoch !== host.physicalEpoch) {
+  if (
+    !desired ||
+    !desired.last_status_json ||
+    !desired.last_observed_epoch ||
+    !isKnownUnfencedPhysicalEpoch(
+      readTx,
+      binding.deploymentId,
+      binding.runtimeTargetId,
+      desired.last_observed_epoch
+    )
+  ) {
     return null;
   }
   const observedAt = desired.settled_at ?? desired.updated_at;

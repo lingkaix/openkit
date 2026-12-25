@@ -10,6 +10,7 @@ import {
   requireNonEmptyId,
   ruleNotWritten,
 } from './lifecycle-binding.js';
+import { isKnownUnfencedPhysicalEpoch } from './lifecycle-bindings-hosts.js';
 
 /**
  * Discriminated authenticated evidence for Volume, Sandbox, and SandboxParticipant lifecycle edges
@@ -761,10 +762,17 @@ const volumeIsErased: EdgeGuard<'Volume'> = ({ tx, current, evidence }) => {
   if (!Number.isFinite(deadlineMs) || !Number.isFinite(observedMs) || observedMs > deadlineMs) {
     return 'verified erasure evidence observed before the original delete deadline expired';
   }
+  // Every admitted Epoch for this target worked on the same immutable receipt_store_id pin
+  // (lifecycle-bindings-hosts.ts), so a kept erasure proof from an earlier unfenced Epoch proves erasure on that store.
   return evidence?.kind === 'volume-erased' &&
     (evidence.proofKind === 'storage_purge_ack' || evidence.proofKind === 'erasure_tombstone') &&
     evidence.storageRef === current.storage_ref &&
-    evidence.physicalEpoch === host.physicalEpoch &&
+    isKnownUnfencedPhysicalEpoch(
+      tx,
+      current.deployment_id,
+      current.runtime_target_id,
+      evidence.physicalEpoch
+    ) &&
     evidence.receiptStoreId === current.host_store_id &&
     evidence.attachmentGeneration === current.attachment_generation &&
     evidence.deleteRequestId === current.delete_request_id

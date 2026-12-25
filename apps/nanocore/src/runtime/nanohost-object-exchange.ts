@@ -3641,47 +3641,24 @@ export function createNanoHostObjectExchange(
     ) {
       return null;
     }
-    const currentReady = deps.readCurrentReadiness();
-    if (
-      currentReady &&
-      currentReady.targetId === resolved &&
-      currentReady.physicalEpoch === record.lastObservedEpoch &&
-      currentReady.receiptStoreId
-    ) {
-      return {
-        kind: 'storage_purge_ack',
-        objectId: record.objectId,
-        attempt: record.lastStatus.attempt,
-        storageRef: spec.storageRef,
-        attachmentGeneration: spec.attachmentGeneration,
-        physicalEpoch: record.lastObservedEpoch,
-        receiptStoreId: currentReady.receiptStoreId,
-        observedAt,
-      };
-    }
+    // Every admitted Epoch for a target shares one immutable receipt_store_id pin
+    // (lifecycle-bindings-hosts.ts), so the stored target's pin covers earlier unfenced Epochs too.
     const core = deps.readCoreDb();
-    if (core) {
-      const durableTarget = await readNanoHostRuntimeTargetOffMain(core.dataRoot, resolved).catch(
-        () => null
-      );
-      if (
-        durableTarget &&
-        durableTarget.physicalEpoch === record.lastObservedEpoch &&
-        durableTarget.receiptStoreId
-      ) {
-        return {
-          kind: 'storage_purge_ack',
-          objectId: record.objectId,
-          attempt: record.lastStatus.attempt,
-          storageRef: spec.storageRef,
-          attachmentGeneration: spec.attachmentGeneration,
-          physicalEpoch: record.lastObservedEpoch,
-          receiptStoreId: durableTarget.receiptStoreId,
-          observedAt,
-        };
-      }
-    }
-    return null;
+    if (!core) return null;
+    const durableTarget = await readNanoHostRuntimeTargetOffMain(core.dataRoot, resolved).catch(
+      () => null
+    );
+    if (!durableTarget || durableTarget.fenced || !durableTarget.receiptStoreId) return null;
+    return {
+      kind: 'storage_purge_ack',
+      objectId: record.objectId,
+      attempt: record.lastStatus.attempt,
+      storageRef: spec.storageRef,
+      attachmentGeneration: spec.attachmentGeneration,
+      physicalEpoch: record.lastObservedEpoch,
+      receiptStoreId: durableTarget.receiptStoreId,
+      observedAt,
+    };
   }
 
   async function withdrawStorageObject(objectId: string, targetId?: string): Promise<number> {

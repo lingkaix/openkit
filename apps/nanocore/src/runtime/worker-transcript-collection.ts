@@ -171,11 +171,25 @@ export async function readKeptTranscript(
     credentials: { secrets: [] },
     subject,
   };
-  let read: ReadTranscriptResult = { events: null, items: null, messages: [], problem: NOT_READ };
+  let read: ReadTranscriptResult = {
+    events: null,
+    items: null,
+    messages: [],
+    problem: KEPT_NOT_READ,
+  };
   for (let looksLeft = KEPT_LOOKS; looksLeft > 0; looksLeft -= 1) {
     try {
       read = await fileWorkerReadWorkerTranscript(look);
-      break;
+      const failure = keptReadFailure(read);
+      if (!failure) break;
+      signal.throwIfAborted();
+      logRedactedErrorCause(
+        'worker_transcript_not_read',
+        Object.assign(new Error(failure.code), { code: failure.code }),
+        { turnId: subject.turn.id, name: failure.name, code: failure.code }
+      );
+      if (PERMANENT_KEPT_READ_ERRORS.has(failure.code)) break;
+      if (looksLeft > 1) await pause(LOOK_AGAIN_MS, undefined, { signal });
     } catch (error) {
       // The files are still there. The file worker can have ended on the work of somebody else.
       signal.throwIfAborted();
@@ -192,7 +206,7 @@ export async function readKeptTranscript(
     };
   });
   const isLost = files.some(({ byteLength }) => byteLength === null);
-  return isLost ? { files, messages: [], problem: NOT_READ } : { ...read, files };
+  return isLost ? { files, messages: [], problem: KEPT_NOT_READ } : { ...read, files };
 }
 
 /** Looks at the files that arrived, without the main thread, and tells what is wrong with them. */
@@ -230,15 +244,38 @@ const NOT_READ = {
   message: 'Required Worker events transcript did not arrive.',
 };
 
+const KEPT_NOT_READ = {
+  code: 'worker_transcript_unreadable',
+  message:
+    'The kept Worker transcript could not be read. Check the server storage and start a new Task to continue.',
+};
+
+/** OS read errors that mean the kept file path itself cannot be read on a retry. */
+const PERMANENT_KEPT_READ_ERRORS = new Set(['ENOENT', 'ENOTDIR', 'EISDIR']);
+
+function keptReadFailure(
+  read: ReadTranscriptResult
+): { readonly name: TranscriptFile['name']; readonly code: string } | null {
+  if (read.events && 'readFailure' in read.events) {
+    return { name: 'events.jsonl', code: read.events.readFailure };
+  }
+  if (read.items && 'readFailure' in read.items) {
+    return { name: 'items.jsonl', code: read.items.readFailure };
+  }
+  return null;
+}
+
 /** A file that could not be read failed like its transfer, and its copy goes. */
 async function withoutUnread(
   from: TransferredTranscript,
   read: ReadTranscriptResult['events']
 ): Promise<CollectedTranscript> {
   if (!read || !('readFailure' in read)) return collected(from, read);
-  logRedactedErrorCause('worker_transcript_not_read', new Error(read.readFailure), {
-    name: from.name,
-  });
+  logRedactedErrorCause(
+    'worker_transcript_not_read',
+    Object.assign(new Error(read.readFailure), { code: read.readFailure }),
+    { name: from.name, code: read.readFailure }
+  );
   if (from.stagingPath) await removeCopy(from.stagingPath);
   return collected({ ...from, stagingPath: null, failure: 'not_read' }, null);
 }

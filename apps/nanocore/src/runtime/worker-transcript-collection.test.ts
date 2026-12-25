@@ -5,9 +5,15 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as pause } from 'node:timers/promises';
 import { canonicalJsonText } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
-import { expect, it, onTestFinished } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { contentMount } from '../storage/content-body.js';
-import { shutdownFileWorker } from '../storage/file-worker-client.js';
+import {
+  fileWorkerReadWorkerTranscript,
+  shutdownFileWorker,
+} from '../storage/file-worker-client.js';
+
+vi.mock('../storage/file-worker-client.js', { spy: true });
+
 import {
   readKeptTranscript,
   readTransferredTranscript,
@@ -113,8 +119,8 @@ it.each(['events.jsonl', 'items.jsonl'] as const)(
   }
 );
 
-/** The transcript of a Worker as an earlier Core kept it, and one read of it. */
-function keptTranscript() {
+/** The transcript of a Worker as an earlier Core kept it, and the place where it lives. */
+function seedKeptTranscript() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-transcript-'));
   onTestFinished(() => rmSync(dataRoot, { recursive: true, force: true }));
   const { workspaceId, packageSnapshotId } = LINEAGE;
@@ -129,8 +135,14 @@ function keptTranscript() {
     writeFileSync(join(directory, name), bodies[name]);
     return { name, contentDigest: `sha256:${sha256Hex(bodies[name])}` };
   });
-  const { signal } = new AbortController();
-  return readKeptTranscript(dataRoot, LINEAGE, files, subject([completed(1)], 1), signal);
+  const read = (signal = new AbortController().signal) =>
+    readKeptTranscript(dataRoot, LINEAGE, files, subject([completed(1)], 1), signal);
+  return { dataRoot, directory, files, read };
+}
+
+/** The transcript of a Worker as an earlier Core kept it, and one read of it. */
+function keptTranscript() {
+  return seedKeptTranscript().read();
 }
 
 it('reads a kept answer again when its look ended with the file worker', async () => {
@@ -148,12 +160,52 @@ it('says that a kept answer was not read when each look ends with the file worke
     await shutdownFileWorker();
     await pause(5);
   }
-  expect(await read).toMatchObject({
+  const result = await read;
+  expect(result).toMatchObject({
     files: [{ byteLength: null }, { byteLength: null }],
     messages: [],
-    problem: { code: 'worker_transcript_missing' },
+    problem: { code: 'worker_transcript_unreadable' },
   });
+  expect(result.problem?.message).not.toMatch(/did not arrive/i);
 }, 30_000);
+
+it('says that a missing kept file could not be read without claiming it did not arrive', async () => {
+  const { directory, read } = seedKeptTranscript();
+  rmSync(join(directory, 'events.jsonl'));
+  const reader = vi.mocked(fileWorkerReadWorkerTranscript);
+  reader.mockClear();
+  const result = await read();
+  expect(reader).toHaveBeenCalledTimes(1);
+  expect(result).toMatchObject({
+    files: [{ name: 'events.jsonl', byteLength: null }, { name: 'items.jsonl' }],
+    messages: [],
+    problem: { code: 'worker_transcript_unreadable' },
+  });
+  expect(result.problem?.message).not.toMatch(/did not arrive/i);
+});
+
+it('looks again at a kept transcript after an ordinary read error and logs the error code without a path', async () => {
+  const { dataRoot, read } = seedKeptTranscript();
+  const reader = vi.mocked(fileWorkerReadWorkerTranscript);
+  reader.mockClear();
+  reader.mockResolvedValueOnce({
+    events: { readFailure: 'EMFILE' },
+    items: null,
+    messages: [],
+    problem: null,
+  });
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  onTestFinished(() => errors.mockRestore());
+
+  const result = await read();
+  expect(result).toMatchObject({ messages: [{ text: 'It is done.' }], problem: null });
+  expect(reader).toHaveBeenCalledTimes(2);
+  const logged = errors.mock.calls.filter(([event]) => event === 'worker_transcript_not_read');
+  expect(logged).toHaveLength(1);
+  const serialized = JSON.stringify(logged[0]);
+  expect(serialized).toContain('EMFILE');
+  expect(serialized).not.toContain(dataRoot);
+});
 
 it('keeps a credential out of the answer, and does not take bytes that are no text for text', async () => {
   const events = await arrived('events.jsonl', completed(1));
