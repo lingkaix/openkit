@@ -78,7 +78,7 @@ const BASE_LAYOUT: WorkerStorageLayout = {
   uid: 1000,
   gid: 1000,
   workingDirectory: '/workspace',
-  targets: [{ target: '/workspace', volumeRef: 'vol_workspace' }],
+  targets: [{ target: '/workspace' }],
 };
 
 const cleanupFns: Array<() => Promise<void> | void> = [];
@@ -345,7 +345,6 @@ async function setupOnlineHostAndReadySandbox(
     storageRef,
     expectedRevision: 1,
     deploymentId: 'dep_s8',
-    scopeDigest: SCOPE_DIGEST,
     runtimeTargetId: targetId,
     workspaceId: fixture.workspaceId,
     layout: BASE_LAYOUT,

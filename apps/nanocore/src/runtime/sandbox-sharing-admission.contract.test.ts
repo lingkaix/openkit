@@ -54,7 +54,6 @@ import {
 const BASE_TIME = '2026-12-25T10:00:00.000Z';
 const IMAGE_DIGEST = `sha256:${'a'.repeat(64)}`;
 const LAYOUT_DIGEST = `sha256:${'b'.repeat(64)}`;
-const SCOPE_DIGEST = `sha256:${'c'.repeat(64)}`;
 const RECEIPT_STORE_ID = 'd'.repeat(64);
 const PHYSICAL_EPOCH = 'hepoch_00000000-0000-7000-8000-000000000002';
 
@@ -65,7 +64,7 @@ const BASE_LAYOUT: WorkerStorageLayout = {
   uid: 1000,
   gid: 1000,
   workingDirectory: '/workspace',
-  targets: [{ target: '/workspace', volumeRef: 'vol_ws' }],
+  targets: [{ target: '/workspace' }],
 };
 
 const cleanupFns: Array<() => Promise<void>> = [];
@@ -84,7 +83,7 @@ function makeManifest(workspaceId: string): SandboxStaticManifest {
     imageDigest: IMAGE_DIGEST,
     environmentClass: 'default',
     layoutDigest: LAYOUT_DIGEST,
-    targets: BASE_LAYOUT.targets,
+    targets: [{ target: '/workspace', volumeRef: 'vol_ws' }],
     ownerUid: 1000,
     ownerGid: 1000,
     workingDirectory: '/workspace',
@@ -117,7 +116,7 @@ function makeRuntimeConfig(
             },
           },
         ],
-      }) as ReturnType<RuntimeConfigManager['current']>,
+      }) as unknown as ReturnType<RuntimeConfigManager['current']>,
   };
 }
 
@@ -929,7 +928,6 @@ describe('Sprint S8 sharing admission and call-time parity contracts', () => {
       storageRef,
       expectedRevision: 1,
       deploymentId: 'dep_fence',
-      scopeDigest: SCOPE_DIGEST,
       runtimeTargetId: targetId,
       workspaceId: f.fixture.workspaceId,
       layout: BASE_LAYOUT,
