@@ -92,18 +92,24 @@ test('every required candidate observation matches one current workflow job afte
   const images = JSON.parse(readFileSync('containers/images.json', 'utf8')).images.filter(
     (image) => image.release
   );
+  const ofKind = (kind) => images.filter((image) => image.kind === kind);
   const matrices = new Map([
-    ['candidate-images', candidateMatrix(images).include],
-    ['candidate-index', images],
+    ['candidate-worker-images', candidateMatrix(ofKind('worker')).include],
+    ['candidate-worker-index', ofKind('worker')],
+    ['candidate-app-images', candidateMatrix(ofKind('app')).include],
+    ['candidate-app-index', ofKind('app')],
   ]);
-  assert.equal(
-    workflow.jobs['candidate-images'].strategy.matrix,
-    actionExpression('fromJSON(needs.candidate-plan.outputs.matrix)')
-  );
-  assert.equal(
-    workflow.jobs['candidate-index'].strategy.matrix,
-    actionExpression('fromJSON(needs.container-image-matrix.outputs.matrix)')
-  );
+  for (const [id, matrix] of [
+    ['candidate-worker-images', 'candidate-plan.outputs.worker-matrix'],
+    ['candidate-worker-index', 'container-image-matrix.outputs.worker-publication-matrix'],
+    ['candidate-app-images', 'candidate-plan.outputs.app-matrix'],
+    ['candidate-app-index', 'container-image-matrix.outputs.app-matrix'],
+  ])
+    assert.equal(
+      workflow.jobs[id].strategy.matrix,
+      actionExpression(`fromJSON(needs.${matrix})`),
+      id
+    );
   const names = Object.entries(workflow.jobs).flatMap(([id, job]) => {
     if (!job.name.includes('${{')) return [job.name];
     let rows = matrices.get(id);
@@ -139,7 +145,7 @@ test('every required candidate observation matches one current workflow job afte
 });
 
 test('release identity build arguments come from the exact candidate image owner', () => {
-  const job = workflow.jobs['candidate-images'];
+  const job = workflow.jobs['candidate-worker-images'];
   const identity = step(job, 'Compute the exact-P intended image identity');
   const candidate = step(job, 'Build one native digest-only candidate');
   const workerBuild = step(workflow.jobs['smoke-worker-images'], 'Build worker image');
@@ -158,7 +164,7 @@ test('release identity build arguments come from the exact candidate image owner
 test('tag publication promotes the proved candidate digest without rebuilding or moving Latest early', () => {
   const job = workflow.jobs['publish-container-images'];
   const existing = step(job, 'Inspect existing immutable identity');
-  const candidateJob = workflow.jobs['candidate-images'];
+  const candidateJob = workflow.jobs['candidate-worker-images'];
   const candidate = step(candidateJob, 'Build one native digest-only candidate');
   const smoke = step(candidateJob, 'Smoke and record the exact registry platform digest');
   const gate = workflow.jobs['release-security'];
@@ -248,14 +254,50 @@ test('candidate matrix smokes each catalog platform exactly once on a native run
   assert.equal(new Set(matrix.include.map((i) => i.jobName)).size, expected.length);
   for (const i of matrix.include)
     assert.equal(i.runner, i.platform === 'linux/arm64' ? 'ubuntu-24.04-arm' : 'ubuntu-24.04');
-  assert.equal(workflow.jobs['candidate-images']['runs-on'], actionExpression('matrix.runner'));
+  for (const id of ['candidate-worker-images', 'candidate-app-images'])
+    assert.equal(workflow.jobs[id]['runs-on'], actionExpression('matrix.runner'));
+});
+
+test('an App image is built after the Worker images passed on every platform and have their index', () => {
+  const { jobs } = workflow;
+  assert.deepEqual(jobs['candidate-app-images'].needs, [
+    'candidate-plan',
+    'candidate-worker-index',
+  ]);
+  assert.ok(jobs['candidate-worker-index'].needs.includes('candidate-worker-images'));
+  for (const id of ['candidate-app-images', 'candidate-app-index', 'candidate-worker-index'])
+    assert.doesNotMatch(jobs[id].if, /always\(\)|cancelled\(\)|failure\(\)/u, id);
+  const app = jobs['candidate-app-images'];
+  const record = step(app, "Download this attempt's Worker index record");
+  const retained = step(
+    jobs['candidate-worker-index'],
+    'Retain the immutable candidate index record'
+  );
+  assert.equal(
+    record.with.name,
+    retained.with.name.replace(actionExpression('matrix.id'), 'worker-runtimes')
+  );
+  assert.equal(record.if, "matrix.kind == 'app'");
+  for (const name of [
+    'Compute the exact-P intended image identity',
+    'Smoke and record the exact registry platform digest',
+  ])
+    assert.ok(
+      step(app, name).run.includes(`--worker-record ${record.with.path}/worker-runtimes.json`),
+      name
+    );
 });
 
 test('any candidate platform failure prevents index assembly and tag promotion has no rebuild fallback', () => {
-  const job = workflow.jobs['candidate-index'];
-  assert.equal(workflow.jobs['candidate-images'].strategy['fail-fast'], false);
-  assert.deepEqual(job.needs, ['candidate-plan', 'candidate-images', 'container-image-matrix']);
-  assert.doesNotMatch(job.if, /always\(\)|failure\(\)/u);
+  const job = workflow.jobs['candidate-app-index'];
+  for (const kind of ['worker', 'app']) {
+    assert.equal(workflow.jobs[`candidate-${kind}-images`].strategy['fail-fast'], false);
+    assert.deepEqual(workflow.jobs[`candidate-${kind}-index`].needs, [
+      'candidate-plan',
+      `candidate-${kind}-images`,
+      'container-image-matrix',
+    ]);
+  }
   assert.equal(
     step(job, "Download this attempt's platform observations").with.pattern,
     'candidate-platform-$' + '{{ matrix.id }}-*-$' + '{{ github.run_attempt }}'
@@ -684,8 +726,10 @@ const unchangedJobNames = [
 const candidateJobNames = [
   'candidate-registry',
   'candidate-plan',
-  'candidate-images',
-  'candidate-index',
+  'candidate-worker-images',
+  'candidate-worker-index',
+  'candidate-app-images',
+  'candidate-app-index',
 ];
 
 const shardJobNames = [
@@ -1041,11 +1085,13 @@ test('a candidate tag publishes although the jobs of main are skipped, and any f
   const results = pushJobResults('refs/tags/v0.2.0-rc.7', candidate);
   assert.deepEqual(jobsWith(results, 'skipped'), [
     'app-image-admin-recovery',
-    'candidate-images',
-    'candidate-index',
+    'candidate-app-images',
+    'candidate-app-index',
     'candidate-plan',
     'candidate-publication',
     'candidate-registry',
+    'candidate-worker-images',
+    'candidate-worker-index',
     'direct-release-admission',
     'image-security-diagnostic',
     'pr-check',
@@ -1667,7 +1713,7 @@ test('registry admission runs only after the complete gates, with read-only pack
   assert.deepEqual(job.permissions, { contents: 'read', actions: 'read', packages: 'read' });
   assert.deepEqual(job.needs, [
     'candidate-plan',
-    'candidate-index',
+    'candidate-app-index',
     'l0-l2',
     'nano-core-e2e',
     'web-e2e',

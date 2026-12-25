@@ -15,7 +15,10 @@ import {
 import { canonical, sha as digest } from '../scripts/release-safety.mjs';
 
 /** Actual local Git objects let false, missing and changed byte claims fail independently of fixtures. */
-function repository({ moved = false } = {}) {
+function repository({
+  moved = false,
+  candidateStages = ['candidate-images', 'candidate-index'],
+} = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'release-publication-git-'));
   after(() => rmSync(root, { recursive: true, force: true }));
   const env = {
@@ -41,13 +44,7 @@ function repository({ moved = false } = {}) {
         'github-release',
         'verify-release',
         ...(moved
-          ? [
-              'candidate-plan',
-              'candidate-images',
-              'candidate-index',
-              'candidate-registry',
-              'container-image-matrix',
-            ]
+          ? ['candidate-plan', ...candidateStages, 'candidate-registry', 'container-image-matrix']
           : []),
       ]
         .map((n) => `  ${n}:\n    steps:\n      - run: node scripts/release-notes.mjs\n`)
@@ -120,6 +117,23 @@ function workerSeedRepository() {
   mkdirSync(path.join(r.root, 'fixtures'), { recursive: true });
   return r;
 }
+
+test('publication proof binds the Worker and the App stage of a candidate and refuses half of them', () => {
+  const stages = [
+    'candidate-worker-images',
+    'candidate-worker-index',
+    'candidate-app-images',
+    'candidate-app-index',
+  ];
+  const whole = repository({ moved: true, candidateStages: stages });
+  const proof = publicationInputsAt(whole.root, whole.head);
+  for (const name of stages) assert.ok(proof.jobs[name], name);
+  const half = repository({ moved: true, candidateStages: stages.slice(1) });
+  assert.throws(
+    () => publicationInputsAt(half.root, half.head),
+    /publication job missing: candidate-worker-images/
+  );
+});
 
 test('publication proof includes every moved job and image-construction input', () => {
   const r = repository({ moved: true });

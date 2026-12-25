@@ -194,7 +194,7 @@ The workflow then:
 - runs the isolated fixed-path NanoHost installer gate without service lifecycle,
 - builds the portable Skill and native amd64 and arm64 NanoHost assets,
 - derives the image matrix from `containers/images.json`,
-- pushes digest-only multi-platform image candidates,
+- pushes digest-only multi-platform image candidates, first the Workers and then the App, which carries the digest reference of the Worker image that passed in the same run attempt,
 - smokes each exact candidate digest on every declared platform,
 - promotes the passed digest to immutable version and source-revision tags,
 - preserves `latest` for prereleases,

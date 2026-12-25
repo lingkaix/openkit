@@ -134,7 +134,7 @@ test('GitHub provenance signing covers image and archive subjects with tag-only 
       for (const step of job.steps ?? []) {
         if (
           step.uses?.startsWith('docker/build-push-action@') &&
-          (id === 'candidate-images' || step.with?.provenance !== undefined)
+          (/^candidate-(?:worker|app)-images$/u.test(id) || step.with?.provenance !== undefined)
         )
           assert.equal(
             step.with?.provenance,

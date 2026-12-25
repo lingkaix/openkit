@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { findReusableJob } from './release-ci-reuse.mjs';
 import { parseReleaseNotesInput } from './release-notes.mjs';
 import {
@@ -68,6 +68,29 @@ export function validateCandidate(record, { repository, sha, tag, inputs, proof,
     validatePlatform(entry, { repository, sha, tag, image });
   }
   return record;
+}
+
+/** Name the Worker image that an App carries, from the index record of the same source and run attempt. */
+export function workerImageOf(record, { repository, sha, tag, runId, attempt }) {
+  requireFact(
+    record?.id === 'worker-runtimes' &&
+      record.repository === repository &&
+      record.sha === sha &&
+      record.tag === tag &&
+      record.provenance?.runId === runId &&
+      record.provenance.attempt === attempt,
+    'Worker index of this attempt'
+  );
+  requireFact(
+    digestPattern.test(record.digest ?? '') &&
+      record.platforms?.length > 0 &&
+      record.platforms.every((p) => digestPattern.test(p.digest ?? '')),
+    'Worker index digests'
+  );
+  return {
+    reference: `${record.image}@${record.digest}`,
+    platforms: record.platforms.map(({ platform, digest }) => ({ platform, digest })),
+  };
 }
 
 /** Apply the same immutable platform identity rules before index construction and before promotion. */
@@ -149,7 +172,7 @@ export function selectTag({ explicit = '', notes, tags, repository }) {
   return candidates[0] ?? '';
 }
 
-/** Derive every native platform build once and retain the existing Worker smoke job identities. */
+/** Derive every native platform build once and retain the existing Worker smoke job identities. The Workers come first, because an App carries the reference of its Worker image. */
 export function candidateMatrix(images) {
   return {
     include: images.flatMap((i) =>
@@ -167,8 +190,8 @@ export function candidateMatrix(images) {
   };
 }
 
-/** Preserve release OCI labels and supply the same immutable identity to App and Worker builds. */
-export function imageIdentity({ repository, sha, tag, created, image }) {
+/** Preserve release OCI labels and supply the same immutable identity to App and Worker builds. Only an App build takes `workerImage`. */
+export function imageIdentity({ repository, sha, tag, created, image, workerImage }) {
   requireFact(candidateTag(tag), 'candidate tag identity');
   const labels = [
     `org.opencontainers.image.title=${image.repository}`,
@@ -184,12 +207,18 @@ export function imageIdentity({ repository, sha, tag, created, image }) {
   if (image.runtimes?.length)
     labels.push(`org.openkit.worker.runtimes=${image.runtimes.join(',')}`);
   if (image.workerContract) labels.push(`org.openkit.worker.contract=${image.workerContract}`);
+  const args = ['app', 'worker'].includes(image.kind)
+    ? [`OPENKIT_RELEASE_TAG=${tag}`, `OPENKIT_SOURCE_COMMIT=${sha}`]
+    : [];
+  if (workerImage)
+    args.push(
+      `OPENKIT_WORKER_IMAGE=${workerImage.reference}`,
+      `OPENKIT_WORKER_IMAGE_PLATFORMS=${workerImage.platforms.map((p) => `${p.platform}=${p.digest}`).join(' ')}`
+    );
   return {
     image: `ghcr.io/${repository.split('/')[0].toLowerCase()}/${image.repository}`,
     labels: labels.join('\n'),
-    args: ['app', 'worker'].includes(image.kind)
-      ? `OPENKIT_RELEASE_TAG=${tag}\nOPENKIT_SOURCE_COMMIT=${sha}`
-      : '',
+    args: args.join('\n'),
   };
 }
 
@@ -224,7 +253,7 @@ export function candidateReference({ image, sha, runId, attempt }) {
 }
 
 /** Run exact registry bytes, then record metadata and the App identity from that same immutable image. */
-function smokePlatform({ image, digest, platform, definition }) {
+function smokePlatform({ image, digest, platform, definition, workerImage }) {
   requireFact(digestPattern.test(digest), 'built platform digest');
   const reference = `${image}@${digest}`;
   run('docker', ['pull', '--platform', platform, reference]);
@@ -239,7 +268,7 @@ function smokePlatform({ image, digest, platform, definition }) {
     labels: observed.Config.Labels,
     smoke: { sha: process.env.GITHUB_SHA, digest, conclusion: 'success' },
   };
-  if (definition.kind === 'app')
+  if (definition.kind === 'app') {
     result.appIdentity = JSON.parse(
       run('docker', [
         'run',
@@ -252,6 +281,11 @@ function smokePlatform({ image, digest, platform, definition }) {
         '/usr/local/lib/openkit/release-identity.json',
       ])
     );
+    requireFact(
+      isDeepStrictEqual(result.appIdentity.workerImage, workerImage),
+      'Worker image that the App carries'
+    );
+  }
   return result;
 }
 
@@ -338,6 +372,7 @@ async function main() {
       platform: { type: 'string' },
       digest: { type: 'string' },
       directory: { type: 'string' },
+      'worker-record': { type: 'string' },
     },
   });
   const action = positionals[0];
@@ -356,13 +391,25 @@ async function main() {
       enabled: String(Boolean(tag)),
       direct: String(isDirectStableTag(tag)),
       tag,
-      matrix: candidateMatrix(images),
+      'worker-matrix': candidateMatrix(images.filter((i) => i.kind === 'worker')),
+      'app-matrix': candidateMatrix(images.filter((i) => i.kind === 'app')),
     });
     return;
   }
   const identity = source();
   const image = images.find((i) => i.id === values.id);
   requireFact(image && values.tag, 'catalog image and intended tag');
+  /** Read the Worker image for an App build or smoke; a Worker carries none. */
+  const workerImage = () => {
+    if (image.kind !== 'app') return undefined;
+    requireFact(values['worker-record'], 'an App needs the index record of its Worker image');
+    return workerImageOf(JSON.parse(readFileSync(values['worker-record'], 'utf8')), {
+      ...identity,
+      tag: values.tag,
+      runId: Number(process.env.GITHUB_RUN_ID),
+      attempt: Number(process.env.GITHUB_RUN_ATTEMPT),
+    });
+  };
   if (action === 'identity') {
     output(
       imageIdentity({
@@ -370,6 +417,7 @@ async function main() {
         tag: values.tag,
         image,
         created: run('git', ['show', '-s', '--format=%cI', identity.sha]),
+        workerImage: workerImage(),
       })
     );
   } else if (action === 'platform') {
@@ -380,6 +428,7 @@ async function main() {
       digest: values.digest,
       platform: values.platform,
       definition: image,
+      workerImage: workerImage(),
     });
     const record = {
       ...identity,

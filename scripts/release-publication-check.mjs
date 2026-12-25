@@ -382,8 +382,15 @@ export function publicationInputsAt(repoRoot, sourceCommit) {
   if (blocks.has('direct-release-admission')) publicationJobIds.push('release-preflight');
   const movedJobs = [
     'candidate-plan',
-    'candidate-images',
-    'candidate-index',
+    // An earlier source builds all images in one job; a present one builds the Workers before the App.
+    ...(blocks.has('candidate-app-images')
+      ? [
+          'candidate-worker-images',
+          'candidate-worker-index',
+          'candidate-app-images',
+          'candidate-app-index',
+        ]
+      : ['candidate-images', 'candidate-index']),
     ...(blocks.has('candidate-registry') ? ['candidate-registry'] : []),
   ];
   const hasMovedWork = movedJobs.some((name) => blocks.has(name));

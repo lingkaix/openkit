@@ -11,6 +11,7 @@ import {
   selectTag,
   validateCandidate,
   verifyIndex,
+  workerImageOf,
 } from '../scripts/release-candidate.mjs';
 import { publicationInputsAt } from '../scripts/release-publication-check.mjs';
 
@@ -104,6 +105,134 @@ test('App and Worker candidates embed the same exact release identity with deter
   assert.equal(app.labels, imageIdentity(input).labels);
   assert.match(app.labels, /org.opencontainers.image.created=2026-10-15T00:00:00Z/);
 });
+
+/** Put a Cargo double on the path. The publication proof of every platform record asks Cargo for its inputs. */
+function fakeCargo(directory, log) {
+  const extractor = join(directory, 'seed-extractor');
+  // Publication proof reads Cargo dep-info and validates its package-relative inputs in Git.
+  writeFileSync(`${extractor}.d`, 'nanohost: src/main.rs\n\nsrc/main.rs:\n');
+  writeFileSync(
+    join(directory, 'cargo'),
+    `#!${process.execPath}
+const fs = require('node:fs');
+// Publication proof uses a restricted environment without CALLS.
+process.env.CALLS ??= ${JSON.stringify(log)};
+fs.appendFileSync(process.env.CALLS, JSON.stringify({args:['cargo', ...process.argv.slice(2)]})+'\\n');
+// Like a runner with an empty Cargo home: an offline build finds only what a locked fetch brought.
+const fetched = ${JSON.stringify(join(directory, 'crates-fetched'))};
+if (process.argv[2] === 'fetch') {
+  if (!process.argv.includes('--locked')) process.exit(47);
+  fs.writeFileSync(fetched, '');
+  process.exit(0);
+}
+if (process.argv.includes('--offline') && !fs.existsSync(fetched)) process.exit(101);
+console.log(JSON.stringify({reason:'compiler-artifact', manifest_path:require('node:path').join(process.cwd(),'apps/nanohost/Cargo.toml'), target:{name:'nanohost',kind:['bin']}, profile:{test:true}, executable:${JSON.stringify(extractor)}, filenames:[${JSON.stringify(extractor)}]}));
+console.log(JSON.stringify({reason:'build-finished', success:true}));
+`,
+    { mode: 0o755 }
+  );
+  return extractor;
+}
+
+/** The index record that the Worker stage of the same run attempt leaves for the App build. */
+function workerRecord({ sha = 'a'.repeat(40), ...change } = {}) {
+  return {
+    ...fixture().record,
+    sha,
+    id: 'worker-runtimes',
+    image: 'ghcr.io/example/openkit-worker-runtimes',
+    digest: `sha256:${'e'.repeat(64)}`,
+    ...change,
+  };
+}
+const workerImage = {
+  reference: `ghcr.io/example/openkit-worker-runtimes@sha256:${'e'.repeat(64)}`,
+  platforms: [
+    { platform: 'linux/amd64', digest: `sha256:${'1'.repeat(64)}` },
+    { platform: 'linux/arm64', digest: `sha256:${'2'.repeat(64)}` },
+  ],
+};
+
+test('an App build takes the Worker image only from the index record of its own source and run attempt', () => {
+  const { context } = fixture();
+  const own = { ...context, runId: 41, attempt: 2 };
+  assert.deepEqual(workerImageOf(workerRecord(), own), workerImage);
+  for (const change of [
+    { sha: 'b'.repeat(40) },
+    { tag: 'v0.1.0-rc.98' },
+    { provenance: { runId: 41, attempt: 1 } },
+    { provenance: { runId: 40, attempt: 2 } },
+    { id: 'worker-common' },
+    { digest: undefined },
+    { platforms: [] },
+    { platforms: [{ platform: 'linux/amd64' }] },
+  ])
+    assert.throws(
+      () => workerImageOf(workerRecord(change), own),
+      /Candidate refused: Worker index/,
+      JSON.stringify(change)
+    );
+  assert.equal(
+    imageIdentity({ ...context, created: '', workerImage })
+      .args.split('\n')
+      .slice(2)
+      .join('\n'),
+    `OPENKIT_WORKER_IMAGE=${workerImage.reference}\nOPENKIT_WORKER_IMAGE_PLATFORMS=linux/amd64=sha256:${'1'.repeat(64)} linux/arm64=sha256:${'2'.repeat(64)}`
+  );
+});
+
+for (const [name, carried, expected] of [
+  ['records an App that carries its Worker image', workerImage, 0],
+  ['refuses an App that carries no Worker image', undefined, 1],
+  [
+    'refuses an App that carries another Worker image',
+    { ...workerImage, reference: workerImage.reference.replace(/e{64}$/u, 'f'.repeat(64)) },
+    1,
+  ],
+])
+  test(`the App smoke ${name}`, (t) => {
+    const directory = mkdtempSync(join(tmpdir(), 'openkit-candidate-app-'));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const sha = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+    fakeCargo(directory, join(directory, 'calls.log'));
+    const record = join(directory, 'worker-runtimes.json');
+    writeFileSync(record, JSON.stringify(workerRecord({ sha })));
+    const identity = { releaseTag: 'v0.1.0-rc.99', sourceCommit: sha, workerImage: carried };
+    writeFileSync(
+      join(directory, 'docker'),
+      `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.includes('--entrypoint')) console.log(${JSON.stringify(JSON.stringify(identity))});
+else if (args[0] === 'image') console.log('[{"Config":{"Labels":{}}}]');
+else if (!['pull', 'run'].includes(args[0])) process.exit(46);
+`,
+      { mode: 0o755 }
+    );
+    const result = spawnSync(
+      process.execPath,
+      [
+        'scripts/release-candidate.mjs',
+        'platform',
+        ...['--id', 'app', '--tag', 'v0.1.0-rc.99', '--platform', 'linux/amd64'],
+        ...['--digest', `sha256:${'d'.repeat(64)}`, '--worker-record', record],
+        ...['--directory', join(directory, 'observations')],
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${directory}:${process.env.PATH}`,
+          GITHUB_REPOSITORY: 'example/openkit',
+          GITHUB_SHA: sha,
+          GITHUB_RUN_ID: '41',
+          GITHUB_RUN_ATTEMPT: '2',
+        },
+      }
+    );
+    assert.equal(result.status, expected, result.stderr);
+    if (expected) assert.match(result.stderr, /Worker image that the App carries/);
+    assert.equal(existsSync(join(directory, 'observations/app-amd64.json')), !expected);
+  });
 
 test('candidate-only references cannot select any public release tag or Latest pointer', () => {
   const reference = candidateReference({
@@ -219,29 +348,7 @@ for (const platform of ['linux/amd64', 'linux/arm64'])
       const digest = `sha256:${'d'.repeat(64)}`;
       const log = join(directory, 'calls.log');
       const output = join(directory, 'observations');
-      const extractor = join(directory, 'seed-extractor');
-      // Publication proof reads Cargo dep-info and validates its package-relative inputs in Git.
-      writeFileSync(`${extractor}.d`, 'nanohost: src/main.rs\n\nsrc/main.rs:\n');
-      writeFileSync(
-        join(directory, 'cargo'),
-        `#!${process.execPath}
-const fs = require('node:fs');
-// Publication proof uses a restricted environment without CALLS.
-process.env.CALLS ??= ${JSON.stringify(log)};
-fs.appendFileSync(process.env.CALLS, JSON.stringify({args:['cargo', ...process.argv.slice(2)]})+'\\n');
-// Like a runner with an empty Cargo home: an offline build finds only what a locked fetch brought.
-const fetched = ${JSON.stringify(join(directory, 'crates-fetched'))};
-if (process.argv[2] === 'fetch') {
-  if (!process.argv.includes('--locked')) process.exit(47);
-  fs.writeFileSync(fetched, '');
-  process.exit(0);
-}
-if (process.argv.includes('--offline') && !fs.existsSync(fetched)) process.exit(101);
-console.log(JSON.stringify({reason:'compiler-artifact', manifest_path:require('node:path').join(process.cwd(),'apps/nanohost/Cargo.toml'), target:{name:'nanohost',kind:['bin']}, profile:{test:true}, executable:${JSON.stringify(extractor)}, filenames:[${JSON.stringify(extractor)}]}));
-console.log(JSON.stringify({reason:'build-finished', success:true}));
-`,
-        { mode: 0o755 }
-      );
+      const extractor = fakeCargo(directory, log);
       writeFileSync(
         extractor,
         `#!${process.execPath}

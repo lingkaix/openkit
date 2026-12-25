@@ -22,7 +22,7 @@ The program that updates a deployment runs on the host and not in the image; [ap
 ## Rules for the build
 
 - Every download is checked against a committed digest. Caddy comes from its own release, because the one in Debian is older.
-- The build writes the release tag and the commit to `/usr/local/lib/openkit/release-identity.json`. It is a file and not an environment value, because an update copies the environment of the old container. A build that does not know its commit writes no file, and Core then reports an unknown version.
+- The build writes the release tag and the commit to `/usr/local/lib/openkit/release-identity.json`. It is a file and not an environment value, because an update copies the environment of the old container. A build that does not know its commit writes no file, and Core then reports an unknown version. A release build also writes `workerImage` there: the reference of the Worker image of the same release, by its digest, and the digest for each platform. The release workflow builds the App after that Worker image passed its test on every platform, and the test of the App compares the two. Any other build leaves it out.
 - `UV_THREADPOOL_SIZE` is set in the image, because Node reads it only at its start.
 - The license notices of the search program are in `/usr/local/share/licenses/retrieval-kernel/`.
 

@@ -104,6 +104,30 @@ test('writes App release identity from build arguments and does not publish it a
         releaseTag: releaseTag || null,
       });
     }
+    const digest = (character) => `sha256:${character.repeat(64)}`;
+    const reference = `ghcr.io/example/openkit-worker-runtimes@${digest('e')}`;
+    const released = spawnSync(process.execPath, ['-e', isolated], {
+      env: {
+        ...process.env,
+        OPENKIT_SOURCE_COMMIT: sourceCommit,
+        OPENKIT_RELEASE_TAG: 'v0.1.0-rc.10',
+        OPENKIT_WORKER_IMAGE: reference,
+        OPENKIT_WORKER_IMAGE_PLATFORMS: `linux/amd64=${digest('1')} linux/arm64=${digest('2')}`,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(released.status, 0, released.stderr);
+    assert.deepEqual(JSON.parse(await readFile(join(root, 'release-identity.json'), 'utf8')), {
+      sourceCommit,
+      releaseTag: 'v0.1.0-rc.10',
+      workerImage: {
+        reference,
+        platforms: [
+          { platform: 'linux/amd64', digest: digest('1') },
+          { platform: 'linux/arm64', digest: digest('2') },
+        ],
+      },
+    });
     await rm(join(root, 'release-identity.json'));
     const uninjected = spawnSync(process.execPath, ['-e', isolated], {
       env: { ...process.env, OPENKIT_SOURCE_COMMIT: '', OPENKIT_RELEASE_TAG: '' },
