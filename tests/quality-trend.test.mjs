@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -14,7 +15,9 @@ import {
   readStaticQuality,
 } from '../scripts/quality-trend.mjs';
 
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const script = fileURLToPath(new URL('../scripts/quality-trend.mjs', import.meta.url));
+const { parse: parseYaml } = createRequire(join(repoRoot, 'package.json'))('yaml');
 
 function withTempDir(files, run) {
   const root = mkdtempSync(join(tmpdir(), 'quality-trend-'));
@@ -338,5 +341,143 @@ test('CLI --static-out and --from format one stable trend line, append summary, 
       assert.equal(missingStatic.status, 1);
       assert.match(missingStatic.stderr, /static\.json/);
     });
+  });
+});
+
+test('CI workflow wires non-blocking quality trend steps and preserves latency failure under bash pipefail', () => {
+  const workflow = parseYaml(readFileSync(join(repoRoot, '.github/workflows/ci.yml'), 'utf8'));
+
+  // pr-check: separate non-blocking trend step with timeout.
+  const prTrend = workflow.jobs['pr-check'].steps.find(
+    (s) => s.name === 'Report quality trend (non-blocking)'
+  );
+  assert.ok(prTrend);
+  assert.equal(prTrend['continue-on-error'], true);
+  assert.ok(Number.isInteger(prTrend['timeout-minutes']) && prTrend['timeout-minutes'] > 0);
+  assert.match(prTrend.run, /node scripts\/quality-trend\.mjs/u);
+
+  // l0-l2-shards: writes static.json into temp/ci-shards/quality/ (never top-level *.json).
+  const shardTrend = workflow.jobs['l0-l2-shards'].steps.find(
+    (s) => s.name === 'Collect static quality trend (advisory)'
+  );
+  assert.ok(shardTrend);
+  assert.equal(shardTrend['continue-on-error'], true);
+  assert.ok(Number.isInteger(shardTrend['timeout-minutes']) && shardTrend['timeout-minutes'] > 0);
+  assert.equal(shardTrend.if, "steps.reuse.outputs.reused != 'true'");
+  assert.match(
+    shardTrend.run,
+    /node scripts\/quality-trend\.mjs --static-out temp\/ci-shards\/quality\/static\.json/u
+  );
+
+  // l0-l2-latency: shell: bash + pipefail + non-blocking artifact upload.
+  const measure = workflow.jobs['l0-l2-latency'].steps.find(
+    (s) => s.name === 'Measure the nanoCoreLatencyFiles serially'
+  );
+  assert.ok(measure);
+  assert.equal(measure.shell, 'bash');
+  assert.match(measure.run, /set -o pipefail/u);
+  assert.match(
+    measure.run,
+    /node scripts\/ci-l0-l2\.mjs --latency \| tee temp\/ci-latency\/latency\.log/u
+  );
+
+  const uploadLatency = workflow.jobs['l0-l2-latency'].steps.find(
+    (s) => s.name === 'Retain latency trend observation'
+  );
+  assert.ok(uploadLatency);
+  assert.equal(uploadLatency['continue-on-error'], true);
+  assert.ok(
+    Number.isInteger(uploadLatency['timeout-minutes']) && uploadLatency['timeout-minutes'] > 0
+  );
+  assert.equal(uploadLatency.with['if-no-files-found'], 'ignore');
+  assert.equal(uploadLatency.with.path, 'temp/ci-latency/latency.log');
+
+  // l0-l2: non-blocking latency download + bare-Node trend report.
+  const dlLatency = workflow.jobs['l0-l2'].steps.find(
+    (s) => s.name === 'Download latency trend observation'
+  );
+  assert.ok(dlLatency);
+  assert.equal(dlLatency['continue-on-error'], true);
+  assert.ok(Number.isInteger(dlLatency['timeout-minutes']) && dlLatency['timeout-minutes'] > 0);
+  assert.equal(dlLatency.with.name, uploadLatency.with.name);
+  assert.equal(dlLatency.with.path, 'temp/ci-latency');
+
+  const joinTrend = workflow.jobs['l0-l2'].steps.find(
+    (s) => s.name === 'Report quality trend (non-blocking)'
+  );
+  assert.ok(joinTrend);
+  assert.equal(joinTrend['continue-on-error'], true);
+  assert.ok(Number.isInteger(joinTrend['timeout-minutes']) && joinTrend['timeout-minutes'] > 0);
+  assert.match(
+    joinTrend.run,
+    /node scripts\/quality-trend\.mjs --from temp\/ci-shards --latency-log temp\/ci-latency\/latency\.log --summary "\$\{GITHUB_STEP_SUMMARY\}"/u
+  );
+
+  // Execute the exact latency step script under bash (matching GitHub Actions shell: bash)
+  // to prove that a failing --latency test still fails the gating step behind `| tee`.
+  withTempDir({}, (work) => {
+    const bin = join(work, 'bin');
+    const home = join(work, 'home');
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(bin, 'chown'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(
+      join(bin, 'runuser'),
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *--latency*)',
+        '    printf "%s\\n" "$FAKE_LATENCY_LINE"',
+        '    exit "$FAKE_LATENCY_STATUS"',
+        '    ;;',
+        'esac',
+        'exit 0',
+        '',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    const baseEnv = {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      GITHUB_WORKSPACE: work,
+      HOME: home,
+      GITHUB_SHA: 'a'.repeat(40),
+      GITHUB_RUN_ID: '123',
+      GITHUB_RUN_ATTEMPT: '1',
+      GITHUB_JOB: 'l0-l2-latency',
+    };
+
+    // Failing latency test MUST exit non-zero even though `tee` succeeds.
+    const failed = spawnSync(
+      'bash',
+      ['--noprofile', '--norc', '-eo', 'pipefail', '-c', measure.run],
+      {
+        cwd: work,
+        env: { ...baseEnv, FAKE_LATENCY_LINE: 'latency test failed', FAKE_LATENCY_STATUS: '42' },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(failed.status, 42);
+    assert.match(
+      readFileSync(join(work, 'temp/ci-latency/latency.log'), 'utf8'),
+      /latency test failed/
+    );
+
+    // Passing latency test captures the Core line cleanly for readLatencyLog.
+    const sampleLine =
+      'main-loop-stays-free load=0.10 0.10 0.10 duration_ms=1300.0 core samples=1283 raw_p99=4.624ms raw_p99.9=8.774ms raw_max=12.943ms lateness_p99=3.624ms lateness_p99.9=7.774ms lateness_max=11.943ms over1ms=12 causes=none empty samples=1283 raw_p99=1.071ms raw_p99.9=1.078ms raw_max=1.150ms lateness_p99=0.071ms lateness_p99.9=0.078ms lateness_max=0.150ms over1ms=0 causes=none miss=none';
+    const passed = spawnSync(
+      'bash',
+      ['--noprofile', '--norc', '-eo', 'pipefail', '-c', measure.run],
+      {
+        cwd: work,
+        env: { ...baseEnv, FAKE_LATENCY_LINE: sampleLine, FAKE_LATENCY_STATUS: '0' },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(passed.status, 0, passed.stderr);
+    const parsed = readLatencyLog(join(work, 'temp/ci-latency/latency.log'));
+    assert.equal(parsed.rawP99Ms, 4.624);
+    assert.equal(parsed.latenessP999Ms, 7.774);
   });
 });
