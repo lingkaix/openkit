@@ -1,6 +1,7 @@
 import type { AgentEnvironmentPackage, WorkerCredentialFileBinding } from '@openkit/config-schema';
 import {
   canonicalJsonText,
+  compareCodeUnits,
   type PolicyDocumentV1,
   responsibleUserIdForActor,
 } from '@openkit/protocol';
@@ -170,7 +171,7 @@ function normalizeStaticManifest(manifest: SandboxStaticManifest) {
     imageDigest: manifest.imageDigest,
     environmentClass: manifest.environmentClass,
     layoutDigest: manifest.layoutDigest,
-    targets: [...manifest.targets].sort((a, b) => a.target.localeCompare(b.target)),
+    targets: [...manifest.targets].sort((a, b) => compareCodeUnits(a.target, b.target)),
     ownerUid: manifest.ownerUid,
     ownerGid: manifest.ownerGid,
     workingDirectory: manifest.workingDirectory,
@@ -178,7 +179,7 @@ function normalizeStaticManifest(manifest: SandboxStaticManifest) {
     platformArchitecture: manifest.platformArchitecture,
     policyIntent: manifest.policyIntent,
     createCredentialBindings: [...manifest.createCredentialBindings].sort((a, b) =>
-      a.target.path.localeCompare(b.target.path)
+      compareCodeUnits(a.target.path, b.target.path)
     ),
   };
 }
@@ -510,7 +511,7 @@ function canonicalMcpServers(aep: AgentEnvironmentPackage) {
       bindingScope: server.bindingScope,
       allowedTools: [...server.allowedTools].sort(),
     }))
-    .sort((a, b) => a.id.localeCompare(b.id));
+    .sort((a, b) => compareCodeUnits(a.id, b.id));
 }
 
 function evaluateWorkerReachInSnapshot(input: {
@@ -633,7 +634,7 @@ function evaluateWorkerReachInSnapshot(input: {
           vaultReferenceId: grant.vaultReferenceId,
           paths: [...grant.allowedInjectionPaths].sort(),
         }))
-        .sort((a, b) => a.grantId.localeCompare(b.grantId))
+        .sort((a, b) => compareCodeUnits(a.grantId, b.grantId))
     : [];
 
   const effectivePolicyStatements = projectEffectivePolicyStatements(
@@ -674,10 +675,10 @@ function evaluateWorkerReachInSnapshot(input: {
         vaultGrantId: d.vaultGrantId,
         visibility: d.visibility,
         targetPath: 'targetPath' in d ? d.targetPath : null,
-        envName: 'envName' in d ? d.envName : null,
+        targetEnvVarName: 'targetEnvVarName' in d ? d.targetEnvVarName : null,
         consumer: 'consumer' in d ? d.consumer : null,
       }))
-      .sort((a, b) => a.id.localeCompare(b.id)),
+      .sort((a, b) => compareCodeUnits(a.id, b.id)),
   };
 
   const reachKey = canonicalJsonText(reachPayload);
