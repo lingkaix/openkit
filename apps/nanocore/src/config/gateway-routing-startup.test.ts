@@ -30,7 +30,11 @@ import {
 import * as runtime from './runtime-config.js';
 import { RuntimeConfigFileService } from './runtime-config-files.js';
 
-type Preparation = { lock?: DataRootLock | null; removedPaths?: readonly string[] };
+type Preparation = {
+  migrated?: boolean;
+  lock?: DataRootLock | null;
+  removedPaths?: readonly string[];
+};
 async function prepare(dataRoot: string, bootId: string): Promise<Preparation> {
   const owner = Reflect.get(runtime, 'prepareGatewayConfigForStartup') as
     | ((root: string, options: { bootId: string }) => Preparation | Promise<Preparation>)

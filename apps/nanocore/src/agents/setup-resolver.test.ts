@@ -951,7 +951,9 @@ describe('explicit Codex Login setup metadata', () => {
 
   it('refuses ambiguous native identities rather than choosing the first route', () => {
     const f = codexLoginComposition();
-    f.gateway.logicalModels[0]!.routes.push({
+    const firstRoutes = f.gateway.logicalModels[0]!.routes;
+    if (!Array.isArray(firstRoutes)) throw new Error('Expected explicit route list.');
+    firstRoutes.push({
       id: 'other',
       providerProfileId: 'codex-native-metadata',
       providerModel: 'gpt-5.1-codex-mini',
