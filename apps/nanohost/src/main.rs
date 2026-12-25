@@ -3591,18 +3591,6 @@ mod tests {
         request_id
     }
 
-    fn create_fixture() -> serde_json::Value {
-        let fixture: serde_json::Value =
-            serde_json::from_str(include_str!("core-effect-command-fixture.json")).unwrap();
-        fixture
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["kind"] == "sandbox.create")
-            .unwrap()["command"]
-            .clone()
-    }
-
     // R2/R6: require the Host to report the same attempt after the next
     // accepted snapshot. A lost ACK cannot turn uncertainty into failure.
     async fn create_peer(
@@ -3710,7 +3698,7 @@ mod tests {
                         coordinator.fixture_invalidation_reports(&root);
                         let members = coordinator.fixture_invalidation_requester();
                         std::fs::write(worktree.join("retained"), b"retained Worker bytes").unwrap();
-                let mut command = create_fixture();
+                let mut command = crate::boundary_tests::test_support::session_fixture::create_command();
                 assert_eq!(command["sandboxId"], SANDBOX);
                 assert_eq!(command["incarnationId"], INCARNATION);
                 command["storage"] = serde_json::json!({
@@ -3821,7 +3809,7 @@ mod tests {
             coordinator.fixture_storage_failure = Some(storage_error);
             coordinator.fixture_invalidation_reports(&root);
             let members = coordinator.fixture_invalidation_requester();
-            let mut input = create_fixture();
+            let mut input = crate::boundary_tests::test_support::session_fixture::create_command();
             let q = stamp_fixture_create(&mut input);
             let (peer, continued_rx) = create_peer(input, coordinator.physical_epoch()).await;
             let inputs = loopback_session_inputs(&root, &peer.url);

@@ -16,14 +16,15 @@ pub(crate) use file_transfer::{TransferExportWorkerDeps, TransferImportWorkerDep
 
 pub(crate) use image_acquisition::ImageWorkerDeps;
 #[cfg(test)]
-pub(crate) use image_acquisition::{BuildDefinition, BuildPlan, ImageEffectRequest};
+pub(crate) use image_acquisition::{EMPTY_BUILD_CONTEXT_DIGEST, EMPTY_BUILD_CONTEXT_REF};
 
 pub(crate) use sandbox_worker::{
     ControlPublicationMsg, OwnerControlBridge, SandboxStopWorkerDeps, SandboxWorkerDeps,
 };
 #[cfg(test)]
 pub(crate) use sandbox_worker::{
-    parse_sandbox_environment, parse_storage_attachment, storage_targets_allowed,
+    canonical_create_input, parse_sandbox_environment, parse_storage_attachment,
+    storage_targets_allowed,
 };
 
 pub(crate) use workspace_collect::TransferCollectWorkerDeps;

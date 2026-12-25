@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -16,7 +15,9 @@ import {
  * @param overrides Package field overrides.
  * @returns Package-like input accepted by the planner.
  */
-function packageFixture(overrides: Record<string, unknown> = {}) {
+function packageFixture(
+  overrides: SessionWorkspacePlanningPackage = {}
+): SessionWorkspacePlanningPackage {
   return {
     packageId: 'aepkg_demo',
     snapshotId: 'aepsnap_demo',
@@ -92,18 +93,7 @@ function packageFixture(overrides: Record<string, unknown> = {}) {
 
 describe('session workspace layout schema', () => {
   it.each(['retained', '..retained', ''])('rejects retained-root overlap at "/%s"', (child) => {
-    const hostEffects = JSON.parse(
-      readFileSync(
-        new URL('../../../apps/nanohost/src/core-effect-command-fixture.json', import.meta.url),
-        'utf8'
-      )
-    ) as Array<{ kind: string; command: { slot?: string; body?: { hex: string } } }>;
-    const packageImport = hostEffects.find(
-      (effect) => effect.kind === 'reference.import' && effect.command.slot === 'package-config'
-    )!;
-    const environmentPackage = JSON.parse(
-      Buffer.from(packageImport.command.body!.hex, 'hex').toString('utf8')
-    ) as SessionWorkspacePlanningPackage;
+    const environmentPackage = packageFixture();
     const baseline = planSessionWorkspaceMaterialization({ environmentPackage });
     const turnInputs = baseline.layout.slots.find((slot) => slot.id === 'turn-inputs')!;
 
@@ -121,7 +111,7 @@ describe('session workspace layout schema', () => {
     // Concurrency And Slot Hygiene forbids automatic cleanup inside retained volumes.
     expect(turnSlots.length).toBeGreaterThan(0);
     for (const slot of turnSlots) {
-      expect(slot.path.startsWith(`/openkit/sessions/${environmentPackage.scope.launchId}/`)).toBe(
+      expect(slot.path.startsWith(`/openkit/sessions/${environmentPackage.scope?.launchId}/`)).toBe(
         true
       );
     }
@@ -318,7 +308,7 @@ describe('session workspace planner', () => {
   it.each([
     ['unsupported source kind', { source: { kind: 's3' } }],
     ['missing source kind', { source: {} }],
-    ['access escalation', { access: 'read-write' }],
+    ['access escalation', { access: 'read-write' as const }],
   ])('refuses an input outside its selected slot envelope: %s', (_label, change) => {
     expect(() =>
       planSessionWorkspaceMaterialization({

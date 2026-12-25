@@ -31,8 +31,7 @@ pub(crate) use object_contract::HostDesiredObject;
 pub(crate) use object_contract::{
     CANCEL_JOIN_GRACE_MS, DEADLINE_IMAGE_ACQUIRE_MS, DEADLINE_IMAGE_BUILD_MS,
     DEADLINE_IMAGE_INSPECT_MS, EXCHANGE_INTERVAL_MS, HostSessionRef, MAX_OBJECTS,
-    MAX_SNAPSHOT_BYTES, OBJECT_SCHEMA_VERSION, canonical_json_string, parse_image_spec,
-    parse_sandbox_spec, parse_storage_spec, parse_transfer_spec,
+    MAX_SNAPSHOT_BYTES, OBJECT_SCHEMA_VERSION, canonical_json_string,
 };
 pub(crate) use object_contract::{
     FailureResidue, HostDesiredSet, HostHealth, HostHealthStatus, HostImageObjectSpec,
@@ -81,7 +80,7 @@ pub(crate) use shared_values::{
     OUTER_MAX_CONCURRENT_STREAMS, PER_STREAM_RECEIVE_WINDOW_BYTES, PERSISTENT_VOLUME_ROOT,
     SANDBOX_INTEGRATION_TARGET, WORKER_CONTROL_IN_FLIGHT_BYTES, WORKSPACE_SCAN_ROOT,
     collect_result_is_admissible, hex_id, is_physical_epoch, parse_bindings, route_family,
-    route_stream_limit, validate_digest, validate_opaque_ref,
+    route_stream_limit,
 };
 pub(crate) use shared_values::{
     CollectHeader, CollectMode, CredentialBinding, MemberFailure, MemberFailureSubject,

@@ -1,5 +1,6 @@
 //! Host boundary tests and their shared fixtures.
 
+mod core_command_tests;
 mod core_connection_loss_tests;
 mod core_identity_tests;
 #[path = "../credential_carrier_acceptance_tests.rs"]
@@ -19,8 +20,6 @@ pub(crate) mod image_import_tests;
 pub(crate) mod live_inspection_tests;
 #[path = "../nanocore_connection_tests.rs"]
 pub(crate) mod nanocore_connection_tests;
-#[path = "../nanocore_fixture_contract_tests.rs"]
-pub(crate) mod nanocore_fixture_contract_tests;
 #[path = "../nanocore_tls_io_tests.rs"]
 pub(crate) mod nanocore_tls_io_tests;
 #[path = "../nanocore_tls_tests.rs"]

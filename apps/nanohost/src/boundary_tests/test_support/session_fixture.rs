@@ -1040,6 +1040,31 @@ pub(crate) async fn completion(session: &mut SessionControlLoop) -> Observation 
     event
 }
 
+/// One Sandbox command with every field that the Host reads. `core_command_tests` asks whether Core's
+/// own commands are accepted, so a case that only needs some command can take this one.
+pub(crate) fn create_command() -> Value {
+    const ID: &str = "sbxi_00000000-0000-7000-8000-000000000001";
+    let volume = |target: &str, number: u8| {
+        json!({"target": target, "volumeRef": format!("wsv_{number:032}")})
+    };
+    json!({
+        "incarnationId": ID, "sandboxId": ID, "backendSessionId": ID,
+        "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
+        "packageSnapshotId": "snapshot-1",
+        "credentialBindings": [],
+        "environment": {},
+        "imageDigest": format!("sha256:{}", "a".repeat(64)),
+        "policyIntent": {},
+        "storage": {
+            "storageRef": "wst_00000000-0000-7000-8000-000000000001",
+            "attachmentGeneration": 1,
+            "layoutDigest": format!("sha256:{}", "b".repeat(64)),
+            "scopeDigest": format!("sha256:{}", "c".repeat(64)),
+            "targets": [volume("/openkit/threads", 1), volume("/sandbox", 2), volume("/workspace", 3)],
+        },
+    })
+}
+
 // --- slow_pull_sibling fixture helpers (from s6_incarnation_witness_tests.rs) ---
 pub(super) fn create_command_for(
     coordinator: &EpochCoordinator,
@@ -1049,15 +1074,7 @@ pub(super) fn create_command_for(
     storage_ref: &str,
     generation: u64,
 ) -> Value {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../../core-effect-command-fixture.json")).unwrap();
-    let mut input = fixture
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["kind"] == "sandbox.create")
-        .unwrap()["command"]
-        .clone();
+    let mut input = create_command();
     let scope_digest = coordinator
         .inspect_storage(storage_ref, 1)
         .get("scopeDigest")
@@ -1066,11 +1083,9 @@ pub(super) fn create_command_for(
         .unwrap_or_else(|| format!("sha256:{}", "b".repeat(64)));
     let package_snapshot_id = format!("aepsnap_s6_{attempt_seq}");
     let obj = input.as_object_mut().unwrap();
-    obj.remove("requestId");
     if coordinator.has_s0_docker() {
         obj.insert("imageDigest".into(), json!("openkit-worker-test-image"));
     }
-    obj.insert("credentialBindings".into(), json!([]));
     obj.insert("incarnationId".into(), json!(incarnation_id));
     obj.insert("sandboxId".into(), json!(sandbox_id));
     obj.insert("backendSessionId".into(), json!(incarnation_id));

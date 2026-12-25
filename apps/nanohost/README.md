@@ -57,6 +57,6 @@ pnpm --filter @openkit/nanohost lint
 pnpm --filter @openkit/nanohost format
 ```
 
-`mise.toml` pins the Rust version. The tests run one at a time, because several starts at once take longer than their time limit. `src/session_test_peer.rs` starts the built Core; `CorePeer` in `src/boundary_tests/test_support/session_fixture.rs` is a scripted Core for exchanges that a test must hold back or count. `node --test tests/nanohost-transport-assumptions.test.mjs` checks the assumptions about OpenShell.
+`mise.toml` pins the Rust version. The tests run one at a time, because several starts at once take longer than their time limit. `src/session_test_peer.rs` starts the built Core; `CorePeer` in `src/boundary_tests/test_support/session_fixture.rs` is a scripted Core for exchanges that a test must hold back or count. `src/boundary_tests/core_command_tests.rs` lets the built Core print every command that it can send (`apps/nanocore/src/test-support/host-commands.ts`) and checks that the Host accepts each one. `node --test tests/nanohost-transport-assumptions.test.mjs` checks the assumptions about OpenShell.
 
 Tests with `#[ignore]` need a prepared machine, for example root in its own namespaces, a real Gateway or a real collector. The ordinary run says nothing about them; their text says what each one needs. Run one with its exact name, `--ignored` and `--exact`, and check that it ran. `epoch_runtime::epoch_coordinator::tests::nhc_imp_5o_private_member_resolver_mount_drives_real_dns` has no recorded run on the current code.

@@ -10,7 +10,7 @@ import {
 
 /*
  * Core and NanoHost compare JSON by its bytes, so both have to write the same ones. NanoHost checks the
- * same vectors in `nanocore_fixture_contract_tests.rs`.
+ * same vectors in `boundary_tests/core_command_tests.rs`.
  */
 const vectors: { value: unknown; bytes: string }[] = JSON.parse(
   readFileSync(
