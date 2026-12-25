@@ -146,7 +146,7 @@ export function withScopeAdmissionReadiness(
           failure.detail === 'unpublished-candidate-kept'
             ? failure.reasonCategory === 'unsupported'
               ? ' A Workspace that was being created could not be checked because it uses a newer storage format; its files are kept.'
-              : ' A Workspace that was being created could not be checked because its files could not be read; its files are kept.'
+              : ' A Workspace that was being created could not be checked because its files could not be read; its files are kept. Make the files readable, then start Core again.'
             : '';
         return {
           code:
