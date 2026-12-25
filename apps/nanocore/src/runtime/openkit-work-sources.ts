@@ -41,7 +41,12 @@ import { openTurnFile } from './turn-files.js';
 import { getTurnMetadata, workspaceHistory } from './work-history.js';
 import { readerOf } from './worker-context.js';
 import { contextPathRef, readKeptContext } from './worker-context-format.js';
-import type { CallingWorker, CheckedCall, ToolUse } from './worker-tool-server.js';
+import {
+  type CallingWorker,
+  type CheckedCall,
+  resultTooLong,
+  type ToolUse,
+} from './worker-tool-server.js';
 
 /*
  * The sources that a Worker got with its work: `work.source.read`, `work.source.search` and
@@ -530,7 +535,7 @@ export function createWorkSourceTools(services: CoreServices) {
       await recheck(environment, selected, use);
       return { ...page, ...facts };
     };
-    return { run };
+    return { run, tooLong: resultTooLong };
   };
 
   const search: Tool = ({ environment }, value, use) => {
@@ -571,7 +576,7 @@ export function createWorkSourceTools(services: CoreServices) {
         ...found,
       };
     };
-    return { run };
+    return { run, tooLong: resultTooLong };
   };
 
   const view: Tool = ({ environment }, value, use) => {
@@ -628,7 +633,7 @@ export function createWorkSourceTools(services: CoreServices) {
         ],
       };
     };
-    return { run, givesMcpResult: true };
+    return { run, givesMcpResult: true, tooLong: resultTooLong };
   };
 
   return {

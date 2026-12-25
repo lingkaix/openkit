@@ -17,9 +17,13 @@ import {
   OPENKIT_GENERATIVE_TOOL_OPERATIONS,
   OPENKIT_GENERATIVE_TOOLS,
 } from './openkit-generative-supply.js';
-import { MCP_RESULT_MAX_BYTES, MCP_RESULT_TOO_LARGE_MESSAGE } from './worker-mcp-gateway.js';
 import { availableOperations, requestOfCall, workerEntry } from './worker-operation-entry.js';
-import { type ToolResult, type ToolServer, UnknownToolOutcomeError } from './worker-tool-server.js';
+import {
+  resultTooLong,
+  type ToolResult,
+  type ToolServer,
+  UnknownToolOutcomeError,
+} from './worker-tool-server.js';
 
 /*
  * The Tools with which a running Worker builds Light Apps, publishes pages, runs Actions, asks
@@ -106,7 +110,10 @@ export function createOpenkitGenerativeTools(
               input,
               workerEntry(environment, definition, randomUUID(), use)
             );
-            return { run: (callId) => run(callId, input) };
+            return {
+              run: (callId) => run(callId, input),
+              ...(definition.mutating ? {} : { tooLong: resultTooLong }),
+            };
           },
         };
       },
@@ -115,19 +122,10 @@ export function createOpenkitGenerativeTools(
 }
 
 /** What the agent gets. A page comes with its content, so that a client that can show it does. */
-function resultOf({ mutating, outputSchema }: OperationDefinition, output: unknown): ToolResult {
-  const result =
-    outputSchema === PublishGenerativePresentationResponseSchema
-      ? pageResult(output as PublishGenerativePresentationResponse)
-      : textResult(output);
-  if (Buffer.byteLength(JSON.stringify(result)) <= MCP_RESULT_MAX_BYTES) return result;
-  if (!mutating)
-    throw new OperationError('mcp-result-too-large', MCP_RESULT_TOO_LARGE_MESSAGE, 413);
-  return textResult({
-    code: 'result_too_large',
-    message: 'This call took effect, but its result is too long to be shown. Read what it changed.',
-  });
-}
+const resultOf = ({ outputSchema }: OperationDefinition, output: unknown): ToolResult =>
+  outputSchema === PublishGenerativePresentationResponseSchema
+    ? pageResult(output as PublishGenerativePresentationResponse)
+    : textResult(output);
 
 const textResult = (value: unknown): ToolResult => ({
   content: [{ type: 'text', text: JSON.stringify(value) }],

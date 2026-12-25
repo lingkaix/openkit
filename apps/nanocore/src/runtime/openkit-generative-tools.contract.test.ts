@@ -190,6 +190,30 @@ it('UI Tools: publishes a page in the Thread of the Worker, and gives a client i
   });
 });
 
+it('Kernel Tools: a change that took effect is told as done, and a read is refused, when the answer is too long', async () => {
+  const { worker, read } = await runWorker(seed);
+  const { structuredContent: app } = await call(worker, 'kernel_apps_create', NOTES);
+  const { appId, schemaRevision } = app;
+  // The Worker gets the facts as text and as structure, so an answer is longer than its request.
+  const note = '"'.repeat(3000);
+  const requests = Array.from({ length: 50 }, () => ({
+    method: 'POST',
+    url: '/api/collections/entries/records',
+    body: { data: { note } },
+  }));
+  const written = await call(worker, 'kernel_records_batch', { appId, schemaRevision, requests });
+  expect(written.isError, written.content[0].text.slice(0, 500)).toBeUndefined();
+  expect(written.structuredContent.code).toBe('result_too_large');
+  const where = { appId, collection: 'entries', schemaRevision };
+  expect((await read('kernel.records.list', { ...where, perPage: 100 })).items).toHaveLength(50);
+
+  const all = await call(worker, 'kernel_records_list', { ...where, perPage: 100 });
+  expect(all.structuredContent.code).toBe('mcp-result-too-large');
+  expect(all.isError).toBe(true);
+  const some = await call(worker, 'kernel_records_list', { ...where, perPage: 10 });
+  expect(some.structuredContent.items).toHaveLength(10);
+});
+
 it('Kernel Tools, UI Tools: refuses a place that the model names, and a Workspace that is not its own', async () => {
   const { worker, read } = await runWorker(seed);
   for (const place of [

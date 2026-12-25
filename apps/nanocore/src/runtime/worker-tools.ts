@@ -928,13 +928,23 @@ export function createWorkerTools(
           isSending = true;
           const result = await call.run(id);
           used = true;
-          if (call.answersFromKnowledge) deliveredKnowledgeAnswer = resultText(result);
-          return {
+          const end: CallEnd = {
             status: 'succeeded',
             code: null,
             result,
-            ...(call.givesMcpResult ? { isMcpResult: true } : {}),
+            ...(server.givesMcpResults || call.givesMcpResult ? { isMcpResult: true } : {}),
           };
+          // The gateway already checked what a server of the team answered.
+          if (server.needsRunningTurn && jsonBytes(asMcpResult(end)) > MCP_RESULT_MAX_BYTES) {
+            if (call.tooLong) throw call.tooLong();
+            return ended(
+              'succeeded',
+              'result_too_large',
+              'This call took effect, but its result is too long to be shown. Read what it changed.'
+            );
+          }
+          if (call.answersFromKnowledge) deliveredKnowledgeAnswer = resultText(result);
+          return end;
         } catch (error) {
           used = !isWithoutContact(error, server);
           if (recordsTeamDecision && isDecisionRefusal(error) && startDecision?.result === 'allow')
@@ -1055,14 +1065,9 @@ export function createWorkerTools(
       // A client that starts again counts from the start, so the number alone names no call.
       sha256CanonicalJson(call),
     ]);
-    const end = await endOf(() =>
-      callTool(environment, server, { id, ...call }, authorize, null, signal)
+    return asMcpResult(
+      await endOf(() => callTool(environment, server, { id, ...call }, authorize, null, signal))
     );
-    return (server.givesMcpResults || end.isMcpResult) &&
-      end.status === 'succeeded' &&
-      end.code === null
-      ? (end.result as CallToolResult)
-      : asResult(end);
   }
 
   /** Serves one server of the package as an MCP server of its own. */
@@ -1221,6 +1226,10 @@ const asResult = ({ status, result }: CallEnd): CallToolResult => ({
   content: [{ type: 'text', text: resultText(result) }],
   structuredContent: result,
 });
+
+/** Exactly what the agent gets for a call. */
+const asMcpResult = (end: CallEnd): CallToolResult =>
+  end.isMcpResult ? (end.result as CallToolResult) : asResult(end);
 
 /** What an agent reads as reference. A list that is too long is refused, never shortened. */
 function asText(value: unknown): CallToolResult {

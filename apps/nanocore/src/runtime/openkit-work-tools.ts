@@ -10,7 +10,7 @@ import { deriveEntityId, MAX_ARTIFACT_FILE_BYTES } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import type { CoreServices } from '../composition/core-module.js';
-import { assertAnswerLength } from '../knowledge/knowledge-answer.js';
+import { answerTooLong } from '../knowledge/knowledge-answer.js';
 import { OperationError } from '../operation-error.js';
 import { MAX_ARTIFACT_MATERIAL_TEXT_BYTES } from '../storage/artifacts/file-records.js';
 import { contentMount } from '../storage/content-body.js';
@@ -240,11 +240,9 @@ export function createOpenkitWorkTools(
     const run = async (callId: string) => {
       const definition = OPERATION_DEFINITIONS['knowledge.ask'];
       const entry = workerEntry(environment, definition, requestOfCall(callId), use);
-      const answer = await services.invoke('knowledge.ask', input, entry);
-      assertAnswerLength(answer);
-      return answer;
+      return await services.invoke('knowledge.ask', input, entry);
     };
-    return { run, answersFromKnowledge: true };
+    return { run, answersFromKnowledge: true, tooLong: answerTooLong };
   };
 
   const tellKnowledge: Tool = ({ environment }, value, use) => {

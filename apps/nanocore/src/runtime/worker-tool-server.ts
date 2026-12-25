@@ -1,6 +1,8 @@
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
+import { OperationError } from '../operation-error.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
+import { MCP_RESULT_TOO_LARGE_MESSAGE } from './worker-mcp-gateway.js';
 
 /*
  * One MCP server that a running Worker can use. `worker-tools.ts` runs each call of its Tools with the
@@ -44,7 +46,15 @@ export interface CheckedCall {
    * other results are facts.
    */
   readonly givesMcpResult?: boolean;
+  /**
+   * How the call fails when its result is too long for the Worker. Set only for a call that changes
+   * nothing. The Worker of any other call learns that it took effect, or it would make the change again.
+   */
+  readonly tooLong?: () => OperationError;
 }
+
+export const resultTooLong = () =>
+  new OperationError('mcp-result-too-large', MCP_RESULT_TOO_LARGE_MESSAGE, 413);
 
 /** A call failed after its effect can have happened. */
 export class UnknownToolOutcomeError extends Error {

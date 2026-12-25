@@ -142,6 +142,30 @@ it('knowledge.md: the record of a call keeps exactly the answer of the Knowledge
   expect(delivered.filter(Boolean)).toEqual([JSON.stringify(answer)]);
 });
 
+it('knowledge.md: an answer that is too long for the Worker is refused, and its record says that nothing was delivered', async () => {
+  const { core, host, worker, workspaceId } = await runningWorker();
+  // The Worker gets the facts as text and as structure, so this answer takes twice its length.
+  const answer = 'heron '.repeat(50_000);
+  provider.answer = (request) =>
+    lastToolResult(request) === undefined
+      ? findsNothing(request)
+      : {
+          toolCalls: [
+            {
+              name: 'knowledge_result',
+              arguments: { answer, citationIds: [], uncertainty: 'No page tells.' },
+            },
+          ],
+        };
+  expect(await use(worker, KNOWLEDGE, { question: 'Which birds?' })).toEqual({
+    code: 'knowledge_query_failed',
+    message: 'The answer is too long. Ask a narrower question.',
+  });
+  await core.stop();
+  await host.disconnect();
+  expect(await deliveredIn(core, workspaceId, worker.lineage.turnId)).toEqual([null]);
+});
+
 it('knowledge.md: what a Worker tells becomes a Source of its Turn, and the Worker gets what became of it', async () => {
   const { worker, read } = await runningWorker();
   provider.answer = () => ({
