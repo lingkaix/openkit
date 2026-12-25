@@ -169,7 +169,25 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
       current: () => ({ version: 1 }) as never,
       reload: async () => {
         reloads += 1;
-        return { status: 'applied' as const };
+        return {
+          status: 'applied' as const,
+          runtimeConfig: {
+            currentVersion: 1,
+            loadedAt: '2026-01-01T00:00:00.000Z',
+            lastReload: null,
+            lastFailedReload: null,
+            pendingRestart: [],
+          },
+          plan: {
+            previousVersion: 1,
+            nextVersion: 1,
+            applied: [],
+            deferred: [],
+            requiresRestart: [],
+            rejected: [],
+            warnings: [],
+          },
+        };
       },
       matchesWorkspaceMcpEntry: () => true,
     },
@@ -189,24 +207,24 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
     },
   });
 
-  const runWs = <T>(
+  const runWs = async <T>(
     userId: string,
-    fn: (context: AdmittedOperationContext) => Promise<T>,
+    fn: (context: AdmittedOperationContext) => T | Promise<T>,
     isDeploymentAdministrator = true
-  ) => {
+  ): Promise<Awaited<T>> => {
     const context = makeContext(fixture.workspaceId, userId, isDeploymentAdministrator);
-    return withWorkerWorkspaceMembership(
+    return await withWorkerWorkspaceMembership(
       { dataRoot: fixture.dataRoot },
       { mode: 'workspace', workspaceId: fixture.workspaceId, memberUserIds: [userId] },
       () => fn(context)
     );
   };
 
-  const runServer = <T>(
+  const runServer = async <T>(
     userId: string,
-    fn: (context: AdmittedOperationContext) => Promise<T>,
+    fn: (context: AdmittedOperationContext) => T | Promise<T>,
     isDeploymentAdministrator = true
-  ) => fn(makeServerContext(userId, isDeploymentAdministrator));
+  ): Promise<Awaited<T>> => await fn(makeServerContext(userId, isDeploymentAdministrator));
 
   let coreDb: Database.Database = fixture.core;
   let workspaceDb: Database.Database = fixture.workspace;
