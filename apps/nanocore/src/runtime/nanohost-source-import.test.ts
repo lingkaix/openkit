@@ -6,9 +6,11 @@ import { Hono } from 'hono';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
 import type { NanoHostTransportSessionAuthority } from '../auth/nanohost-transport-session.js';
-import type { NanoHostObjectExchange } from './nanohost-object-exchange.js';
+import type {
+  HostTransferImportSource,
+  NanoHostObjectExchange,
+} from './nanohost-object-exchange.js';
 import { registerNanoHostTransportObjectRoutes } from './nanohost-transport-objects.js';
-import type { NanoHostFileImportSource } from './worker-governance-backend.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -16,7 +18,7 @@ afterEach(async () => {
 });
 
 /** Tests raw object-byte import carriage below the separately tested object exchange, using a real HTTP/2 connection and fixed route. */
-async function carriage(source: NanoHostFileImportSource, byteLength: number, sha256: string) {
+async function carriage(source: HostTransferImportSource, byteLength: number, sha256: string) {
   const objectId = 'a'.repeat(64);
   const spec = {
     operation: 'import' as const,
@@ -104,7 +106,7 @@ it('streams a large original through the fixed route without eager buffering and
   const firstYield = new Promise<void>((resolve) => {
     markFirstYield = resolve;
   });
-  const source: NanoHostFileImportSource = {
+  const source: HostTransferImportSource = {
     async *open(signal) {
       try {
         while (produced < total) {
@@ -151,7 +153,7 @@ it.each(['short', 'long', 'digest', 'chunk', 'read'] as const)(
   'refuses %s source failure instead of completing exact carriage',
   async (kind) => {
     let closed = false;
-    const source: NanoHostFileImportSource = {
+    const source: HostTransferImportSource = {
       async *open() {
         try {
           if (kind === 'read') throw new Error('Private source failure.');
@@ -178,7 +180,7 @@ it.each(['short', 'long', 'digest', 'chunk', 'read'] as const)(
 it('cancels the private producer and releases carriage after an actual H2 reset', async () => {
   let closed = false;
   let produced = 0;
-  const source: NanoHostFileImportSource = {
+  const source: HostTransferImportSource = {
     async *open(signal) {
       try {
         while (true) {

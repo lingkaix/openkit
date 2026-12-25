@@ -15,7 +15,6 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   type SandboxIntegrationClient,
   WorkerHarness,
-  type WorkerHostManagedLogin,
   type WorkerResidentAdapter,
 } from '../../../../packages/worker-shim/src/index.js';
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
@@ -266,7 +265,7 @@ function expectNoCredentialLeft(worker: RunningWorker) {
 it('gives the login to the Harness of the running Turn and records that it arrived', async () => {
   const worker = await runningWorker();
   const { environment, requests, send } = worker;
-  let login: WorkerHostManagedLogin | undefined;
+  let login: Parameters<WorkerResidentAdapter['openSession']>[0]['hostManagedLogin'];
   const received: unknown[] = [];
   const adapter: WorkerResidentAdapter = {
     createInputConsumptionObserver: () => async () => {},

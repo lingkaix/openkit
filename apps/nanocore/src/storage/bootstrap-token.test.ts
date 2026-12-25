@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { RetainedRecordVersionError } from '@openkit/protocol';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
 import { ensureServerBootstrapTokenForStartup } from '../auth/bootstrap-ensure.js';
@@ -119,14 +118,21 @@ describe('server bootstrap token', () => {
         .run('{', 'auth.bootstrap_token');
 
       // Prove exact refusal order at the retained-record reader: unsupported schema version
-      // refuses with RetainedRecordVersionError BEFORE malformed JSON decoding runs.
+      // refuses with readRetainedV1's TypeError BEFORE malformed JSON decoding runs (which would throw SyntaxError).
       const readTx = {
         get: <T>(sql: string, ...params: unknown[]) =>
           coreDb.sqlite.prepare(sql).get(...params) as T | undefined,
         all: <T>(sql: string, ...params: unknown[]) =>
           coreDb.sqlite.prepare(sql).all(...params) as T[],
       };
-      expect(() => readBootstrapSettingInTx(readTx)).toThrow(RetainedRecordVersionError);
+      let thrown: unknown;
+      try {
+        readBootstrapSettingInTx(readTx);
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(TypeError);
+      expect((thrown as Error).message).toBe('Unsupported retained record format.');
 
       await expect(ensureServerBootstrapTokenForStartup(coreDb)).rejects.toThrow();
       expect(
