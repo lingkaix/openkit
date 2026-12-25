@@ -6,6 +6,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { createHostFenceOperations } from '../runtime/host-fence.js';
+import { settleHostFencesOffMain } from '../runtime/host-fence-storage.js';
 import {
   type Core,
   disposeCores,
@@ -16,9 +17,12 @@ import {
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  configureNewHost,
   endOfTask,
+  enrollHost,
   openWorkers,
   seedWorkers,
+  startTask,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
 import * as files from '../test-support/worker-files.js';
@@ -153,6 +157,39 @@ it('names the person who fenced the Host, when another one sends a request befor
   expect(reply).toMatchObject({ status: 409, body: { code: 'nanohost_fenced' } });
   expect(await records(core)).toEqual([requested(owner), fenced(owner)]);
 });
+
+it('keeps only the places of its own Host when another release wrote the outcome', async () => {
+  const { owner, administrator, workspaceId } = seed.team;
+  const work = await files.taskWithFiles(seed, (turn) => turn.start());
+  work.begin();
+  await crash(work);
+  const { dataRoot } = work.core;
+  await fenceHost(dataRoot, HOST, owner.userId);
+  await settleHostFencesOffMain(dataRoot, { hostId: HOST, notDoneBecause: null });
+  await shutdownAllCoreStorageClients();
+  const version = (value: number) =>
+    change(
+      coreDbPath(dataRoot),
+      `UPDATE audit_events SET schema_version = ${value} WHERE action = 'nanohost.fence'`
+    );
+  version(2);
+
+  const { core, host } = await configureNewHost(work.core, 'new-host');
+  await enrollHost(core, administrator);
+  await host.connect();
+  const task = await startTask(core, workspaceId, owner);
+  expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+  // The place of the new Host is free again, and that of the lost one waits for a record that Core can read.
+  const places = async () =>
+    (await files.heldSandboxes(core, seed)).map(({ target }) => target.runtimeTargetId);
+  await expect.poll(places, PATIENCE).toEqual([HOST]);
+  const ofTheLost = async () =>
+    (await files.fileRecords(core, seed)).filter(({ turnId }) => turnId === work.task.turnId);
+  expect(await ofTheLost()).toEqual([]);
+  version(1);
+  await files.released(core, seed);
+  expect(await ofTheLost()).toMatchObject([{ action: 'files.capture.unavailable' }]);
+}, 180_000);
 
 it('records that nothing came of a request when Core ended before the decision', async () => {
   const { owner, administrator } = seed.team;

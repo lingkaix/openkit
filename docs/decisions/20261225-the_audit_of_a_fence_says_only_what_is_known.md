@@ -28,7 +28,7 @@ Engineering Doctrine D-P4, D-P6 and D-P15; A-STO-102, A-STO-103, A-EVO-85 and A-
 
 ## Choice
 
-A request keeps the counts as `ends`, because nothing has ended yet, and has `schemaVersion` 1. An outcome keeps no counts. The public answer of `nanohost.fence` does not change. A count that a later release adds does not reach that answer. Another version, a damaged row, and an outcome that does not fit its request are refused with `recovery_required`. A refused call ends only its own request. The register names the meaning of the revision, of the time of an outcome and of its codes, and says that a retention rule keeps both events together.
+A request keeps the counts as `ends`, because nothing has ended yet, and has `schemaVersion` 1. An outcome keeps no counts. The public answer of `nanohost.fence` does not change. A count that a later release adds does not reach that answer. Another version, a damaged row, and an outcome that does not fit its request are refused with `recovery_required`. Where Core lists the Sandboxes of all Hosts, an outcome of another version is no proof that its Host is fenced: the Sandboxes of that Host keep their places, and the other Hosts go on. A refused call ends only its own request. The register names the meaning of the revision, of the time of an outcome and of its codes, and says that a retention rule keeps both events together.
 
 ## Premises
 
