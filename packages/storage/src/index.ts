@@ -1,5 +1,4 @@
 export * from './contract.js';
-export * from './files-port.js';
 export {
   appendTelemetrySegment,
   assertCanonicalDirectory,
@@ -32,7 +31,6 @@ export {
   ensureTreeDirectory as ensureCanonicalDirectoryAsync,
   hasTelemetryHeadroom,
   installKnowledgePackageFilesSync,
-  LocalStorage,
   linkStagedFiles,
   listCanonicalDirectoryNames,
   listCanonicalFileNames,
