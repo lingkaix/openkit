@@ -103,19 +103,19 @@ describe('a Worker that cannot use the Codex configuration of the person', () =>
       'session.open',
       'harness_session_open_failed',
       { entry: 'mine', problem: 'command_and_url' },
-      'the MCP entry "mine" of your Codex configuration has both a command and a url',
+      'the MCP entry "mine" in the Codex configuration of this Worker environment has both a command and a url',
     ],
     [
       'turn.start',
       'harness_turn_start_failed',
       { entry: 'mine', problem: 'required_not_connected' },
-      'the MCP entry "mine" of your Codex configuration is required, but it did not connect',
+      'the MCP entry "mine" in the Codex configuration of this Worker environment is required, but it did not connect',
     ],
     [
       'turn.start',
       'harness_turn_start_failed',
       { entry: null, problem: 'required_not_connected' },
-      'an MCP entry of your Codex configuration is required, but it did not connect',
+      'an MCP entry in the Codex configuration of this Worker environment is required, but it did not connect',
     ],
   ])(
     'says what to correct when %s is refused (%s, %j), in a new and in an earlier conversation',

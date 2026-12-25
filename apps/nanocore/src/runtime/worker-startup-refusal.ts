@@ -35,13 +35,16 @@ const CONFIGURATION_PROBLEMS: Record<HarnessNativeConfigurationRefusal['problem'
   invalid: 'is not valid',
 };
 
-/** Says what a person must correct in their own Codex configuration. A new Task fails in the same way. */
+/** Says what to correct. The members of a Workspace share its Worker environment, so the text does not say "your". A new Task fails in the same way. */
 function configurationSentence({ entry, problem }: HarnessNativeConfigurationRefusal): string {
   const [subject, object] = entry
-    ? [`the MCP entry "${entry}" of your Codex configuration`, 'this entry']
+    ? [
+        `the MCP entry "${entry}" in the Codex configuration of this Worker environment`,
+        'this entry',
+      ]
     : problem === 'required_not_connected'
-      ? ['an MCP entry of your Codex configuration', 'this entry']
-      : ['your Codex configuration', 'the configuration'];
+      ? ['an MCP entry in the Codex configuration of this Worker environment', 'this entry']
+      : ['the Codex configuration of this Worker environment', 'the configuration'];
   return `The Worker could not start, because ${subject} ${CONFIGURATION_PROBLEMS[problem]}. Correct ${object}, and then send the request again.`;
 }
 
