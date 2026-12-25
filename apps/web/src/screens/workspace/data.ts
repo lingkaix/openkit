@@ -637,18 +637,33 @@ export function knowledgeProposalDecisionErrorMessage(
   return { message: "Couldn't submit that proposal decision.", uncertain: false };
 }
 
-/** List Workspace Knowledge masks (active and lifted) when the caller holds mask access. */
+/** List Workspace Knowledge masks (active and lifted) across all pages when the caller holds mask access. */
 export function useWorkspaceNotebookMasks(workspaceId: string | null) {
   const client = useCoreClient();
   const operation = client.operations['knowledge.notebook.masks'];
   return useQuery({
     queryKey: workspaceKeys.knowledgeMasks(workspaceId ?? ''),
-    queryFn: () =>
-      operation({
-        workspaceId: workspaceId as string,
-        includeLifted: true,
-        limit: 200,
-      }),
+    queryFn: async ({ signal }) => {
+      const masks: WorkspaceNotebookMask[] = [];
+      let cursor: string | undefined;
+      let resolvedWorkspaceId = workspaceId as string;
+      const seenCursors = new Set<string>();
+      for (;;) {
+        signal.throwIfAborted();
+        const page = await operation({
+          workspaceId: workspaceId as string,
+          includeLifted: true,
+          limit: 200,
+          ...(cursor ? { cursor } : {}),
+        });
+        resolvedWorkspaceId = page.workspaceId;
+        masks.push(...page.masks);
+        if (!page.nextCursor || seenCursors.has(page.nextCursor)) break;
+        seenCursors.add(page.nextCursor);
+        cursor = page.nextCursor;
+      }
+      return { workspaceId: resolvedWorkspaceId, masks, nextCursor: null };
+    },
     enabled: Boolean(workspaceId && typeof operation === 'function'),
     ...knowledgeListQuery,
   });
