@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 
-import { execFileSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, type SpawnOptions } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
@@ -95,11 +95,10 @@ vi.mock('node:child_process', async (importOriginal) => {
       options?: { env?: NodeJS.ProcessEnv; shell?: boolean; stdio?: unknown }
     ) {
       spawnCalls.push([command, args, options]);
-      const child = actual.spawn(
-        command,
-        args as string[] | undefined,
-        options as Parameters<typeof actual.spawn>[2]
-      );
+      const child: ChildProcess =
+        options === undefined
+          ? actual.spawn(command, args ?? [])
+          : actual.spawn(command, args ?? [], options as SpawnOptions);
       const tracked = child as (typeof spawnControl.children)[number];
       tracked.realKill = child.kill.bind(child);
       // Observe the private launch and wait-status reports, not the reaper's PID or signal.
@@ -115,7 +114,11 @@ vi.mock('node:child_process', async (importOriginal) => {
   };
 });
 
-import { WORKER_ADAPTERS, type WorkerResidentTurnInput } from '../adapter-registry.js';
+import {
+  WORKER_ADAPTERS,
+  type WorkerResidentSession,
+  type WorkerResidentTurnInput,
+} from '../adapter-registry.js';
 import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import {
   type SyntheticCapability,
@@ -131,8 +134,7 @@ import {
   createPiResidentAdapter,
   createPiResidentAdapterWithClock,
   PI_RUNTIME_HOST_EXECUTABLE,
-  type PiResidentBinding,
-  type PiTurnSettledFrame,
+  PiResidentBinding,
   piAgentDirectory,
   piResidentAdapter,
   projectPiTurnSettlement,
@@ -145,6 +147,15 @@ import {
   parsePiHostFrame,
   redactPiText,
 } from './pi-channel.js';
+
+type PiTurnSettledFrame = Parameters<typeof projectPiTurnSettlement>[0];
+
+function expectPiBinding(session: WorkerResidentSession): PiResidentBinding {
+  if (!(session instanceof PiResidentBinding)) {
+    throw new Error('Expected PiResidentBinding from Pi adapter.');
+  }
+  return session;
+}
 
 const UNPERSISTED_HOST = `import { createHash } from 'node:crypto';
 import { Socket } from 'node:net';
@@ -322,24 +333,26 @@ async function fixture(
     inference,
     inferenceCredential,
     open: async (resume = null, env = {}) => {
-      const session = await adapter.openSession({
-        launchId: 'session-a',
-        controlRoot: join(dirs.root, 'control'),
-        environment: {
-          HOME: dirs.home,
-          PATH: process.env.PATH ?? '',
-          TMPDIR: dirs.root,
-          ...env,
-        },
-        loopback: {
-          capabilityBaseUrl: capability.base,
-          capabilityCredential,
-          inferenceBaseUrl: inference.url,
-          inferenceCredential,
-        },
-        resumeReference: resume,
-        stateRoot: dirs.stateRoot,
-      });
+      const session = expectPiBinding(
+        await adapter.openSession({
+          launchId: 'session-a',
+          controlRoot: join(dirs.root, 'control'),
+          environment: {
+            HOME: dirs.home,
+            PATH: process.env.PATH ?? '',
+            TMPDIR: dirs.root,
+            ...env,
+          },
+          loopback: {
+            capabilityBaseUrl: capability.base,
+            capabilityCredential,
+            inferenceBaseUrl: inference.url,
+            inferenceCredential,
+          },
+          resumeReference: resume,
+          stateRoot: dirs.stateRoot,
+        })
+      );
       sessions.push(session);
       await readiness;
       return session;
@@ -930,20 +943,22 @@ describe('Pi resume proof', () => {
         `require('node:fs').writeFileSync(${JSON.stringify(marker)}, '1'); import(${JSON.stringify(PEER_BIN)});`,
       ],
     });
-    const open = (reference: string) =>
-      adapter.openSession({
-        launchId: 'session-a',
-        controlRoot: join(dirs.root, 'control'),
-        environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
-        loopback: {
-          capabilityBaseUrl: 'http://127.0.0.1:9/capabilities',
-          capabilityCredential: credential(),
-          inferenceBaseUrl: 'http://127.0.0.1:9/inference/v1',
-          inferenceCredential: credential(),
-        },
-        resumeReference: new Uint8Array(Buffer.from(reference)),
-        stateRoot: dirs.stateRoot,
-      });
+    const open = async (reference: string) =>
+      expectPiBinding(
+        await adapter.openSession({
+          launchId: 'session-a',
+          controlRoot: join(dirs.root, 'control'),
+          environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
+          loopback: {
+            capabilityBaseUrl: 'http://127.0.0.1:9/capabilities',
+            capabilityCredential: credential(),
+            inferenceBaseUrl: 'http://127.0.0.1:9/inference/v1',
+            inferenceCredential: credential(),
+          },
+          resumeReference: new Uint8Array(Buffer.from(reference)),
+          stateRoot: dirs.stateRoot,
+        })
+      );
     const cases: Array<[string, string]> = [
       ['{', 'Pi resume handle is malformed.'],
       [JSON.stringify({ extra: 1, ...JSON.parse(canonical) }), 'Pi resume handle is malformed.'],
@@ -1110,19 +1125,21 @@ process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`;
     const adapter = clock
       ? createPiResidentAdapterWithClock(adapterOptions, clock)
       : createPiResidentAdapter(adapterOptions);
-    return adapter.openSession({
-      launchId: 'session-a',
-      controlRoot: join(dirs.root, 'control'),
-      environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
-      loopback: {
-        capabilityBaseUrl: 'http://127.0.0.1:9/capabilities',
-        capabilityCredential: credential(),
-        inferenceBaseUrl: 'http://127.0.0.1:9/inference/v1',
-        inferenceCredential: credential(),
-      },
-      resumeReference: null,
-      stateRoot: dirs.stateRoot,
-    });
+    return expectPiBinding(
+      await adapter.openSession({
+        launchId: 'session-a',
+        controlRoot: join(dirs.root, 'control'),
+        environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
+        loopback: {
+          capabilityBaseUrl: 'http://127.0.0.1:9/capabilities',
+          capabilityCredential: credential(),
+          inferenceBaseUrl: 'http://127.0.0.1:9/inference/v1',
+          inferenceCredential: credential(),
+        },
+        resumeReference: null,
+        stateRoot: dirs.stateRoot,
+      })
+    );
   }
 
   function latestChild(): (typeof spawnControl.children)[number] {
@@ -1317,19 +1334,21 @@ ${
     const adapter = options.clock
       ? createPiResidentAdapterWithClock(adapterOptions, options.clock)
       : createPiResidentAdapter(adapterOptions);
-    return adapter.openSession({
-      launchId: 'session-a',
-      controlRoot: join(dirs.root, 'control'),
-      environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
-      loopback: {
-        capabilityBaseUrl: 'http://127.0.0.1:9/capabilities',
-        capabilityCredential: credential(),
-        inferenceBaseUrl: 'http://127.0.0.1:9/inference/v1',
-        inferenceCredential: credential(),
-      },
-      resumeReference: null,
-      stateRoot: dirs.stateRoot,
-    });
+    return expectPiBinding(
+      await adapter.openSession({
+        launchId: 'session-a',
+        controlRoot: join(dirs.root, 'control'),
+        environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
+        loopback: {
+          capabilityBaseUrl: 'http://127.0.0.1:9/capabilities',
+          capabilityCredential: credential(),
+          inferenceBaseUrl: 'http://127.0.0.1:9/inference/v1',
+          inferenceCredential: credential(),
+        },
+        resumeReference: null,
+        stateRoot: dirs.stateRoot,
+      })
+    );
   }
 
   it('admits a delayed listener before immediate no-Turn close with exit 0 and output EOF', async () => {
@@ -1421,19 +1440,21 @@ describe('Pi controlled channel faults', () => {
       inferenceBaseUrl: 'http://127.0.0.1:9/inference/v1',
       inferenceCredential: credential(),
     };
-    const session = await adapter.openSession({
-      launchId: 'session-a',
-      controlRoot: join(dirs.root, 'control'),
-      environment: {
-        HOME: dirs.home,
-        PATH: process.env.PATH ?? '',
-        PI_PEER_MODE: mode,
-        ...(marker ? { PI_PEER_MARKER: marker } : {}),
-      },
-      loopback,
-      resumeReference: null,
-      stateRoot: dirs.stateRoot,
-    });
+    const session = expectPiBinding(
+      await adapter.openSession({
+        launchId: 'session-a',
+        controlRoot: join(dirs.root, 'control'),
+        environment: {
+          HOME: dirs.home,
+          PATH: process.env.PATH ?? '',
+          PI_PEER_MODE: mode,
+          ...(marker ? { PI_PEER_MARKER: marker } : {}),
+        },
+        loopback,
+        resumeReference: null,
+        stateRoot: dirs.stateRoot,
+      })
+    );
     sessions.push(session);
     await readiness;
     return { dirs, loopback, session };
@@ -3071,19 +3092,21 @@ describe('Pi resident host', () => {
     const adapter = createPiResidentAdapter({
       hostCommand: [process.execPath, script],
     });
-    const session = await adapter.openSession({
-      launchId: 'session-a',
-      controlRoot: join(dirs.root, 'control'),
-      environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
-      loopback: {
-        capabilityBaseUrl: 'http://127.0.0.1:9/capabilities',
-        capabilityCredential: credential(),
-        inferenceBaseUrl: 'http://127.0.0.1:9/inference/v1',
-        inferenceCredential: credential(),
-      },
-      resumeReference: null,
-      stateRoot: dirs.stateRoot,
-    });
+    const session = expectPiBinding(
+      await adapter.openSession({
+        launchId: 'session-a',
+        controlRoot: join(dirs.root, 'control'),
+        environment: { HOME: dirs.home, PATH: process.env.PATH ?? '' },
+        loopback: {
+          capabilityBaseUrl: 'http://127.0.0.1:9/capabilities',
+          capabilityCredential: credential(),
+          inferenceBaseUrl: 'http://127.0.0.1:9/inference/v1',
+          inferenceCredential: credential(),
+        },
+        resumeReference: null,
+        stateRoot: dirs.stateRoot,
+      })
+    );
     sessions.push(session);
     expect((await session.nativeHandle()).state).toBe('pending');
     const turn = await session.startTurn(
@@ -3124,20 +3147,22 @@ describe('Pi resident host', () => {
           channel = value;
         },
       });
-      const open = () =>
-        adapter.openSession({
-          launchId: 'session-a',
-          controlRoot: join(dirs.root, 'control'),
-          environment: { HOME: dirs.home, PATH: process.env.PATH ?? '', TMPDIR: dirs.root },
-          loopback: {
-            capabilityBaseUrl: capability.base,
-            capabilityCredential,
-            inferenceBaseUrl: inference.url,
-            inferenceCredential,
-          },
-          resumeReference: null,
-          stateRoot: dirs.stateRoot,
-        });
+      const open = async () =>
+        expectPiBinding(
+          await adapter.openSession({
+            launchId: 'session-a',
+            controlRoot: join(dirs.root, 'control'),
+            environment: { HOME: dirs.home, PATH: process.env.PATH ?? '', TMPDIR: dirs.root },
+            loopback: {
+              capabilityBaseUrl: capability.base,
+              capabilityCredential,
+              inferenceBaseUrl: inference.url,
+              inferenceCredential,
+            },
+            resumeReference: null,
+            stateRoot: dirs.stateRoot,
+          })
+        );
       capability.bound = true;
       const session = await open();
       sessions.push(session);
@@ -4179,7 +4204,10 @@ it.each([{ levels: [] }, { levels: ['low'] }])(
       session.startTurn({ ...input('unknown-core'), reasoningEffort: 'ultra' as ReasoningEffort })
     ).rejects.toThrow();
     expect(bodies()).toHaveLength(count);
-    const invalidRoute = { ...reasoning, reasoningEffortLevels: ['ultra'] as ReasoningEffort[] };
+    const invalidRoute = {
+      ...reasoning,
+      reasoningEffortLevels: ['ultra'] as unknown as ReasoningEffort[],
+    };
     await expect(
       session.startTurn({
         ...input('unknown-route'),

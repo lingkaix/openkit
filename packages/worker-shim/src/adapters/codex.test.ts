@@ -781,16 +781,21 @@ describe('Codex App Server adapter', () => {
       const models = createDefaultPiAiGatewayModels();
       const stock = models.getProvider('openai')!;
       const template = models.getModels().find((model) => model.api === 'openai-responses')!;
-      models.setProvider({ ...stock, models: [{ ...template, id: 'gpt-6-astra' }] });
-      const provider = {
+      models.setProvider({
+        ...stock,
+        getModels: () => [{ ...template, id: 'gpt-6-astra' }],
+        getAllModels: () => [{ ...template, id: 'gpt-6-astra' }],
+      });
+      const provider: ResolvedLLMProviderConfig = {
         id: 'local-stock',
+        displayName: 'Local Stock',
         adapterId: stock.id,
         apiKey: INFERENCE_SECRET,
         baseUrl: `http://127.0.0.1:${providerTransport.port}/v1`,
         models: ['gpt-6-astra'],
         requiresApiKey: true,
         gatewayCapabilities: { chatCompletions: 'bridged', responses: 'native' },
-      } as ResolvedLLMProviderConfig;
+      };
       const dispatcher = new LLMGatewayProviderDispatcher({
         piAiClient: new PiAiGatewayClient({ models }),
       });
@@ -1425,7 +1430,7 @@ describe('Codex App Server adapter', () => {
       sessions.push(session);
       expect(await session.nativeHandle()).toEqual({ state: 'pending' });
       const packagePath = join(roots.control, 'package.json');
-      const finalStatuses: unknown[] = [];
+      const finalStatuses: Array<{ body: { diagnostics: { timeline: string } } }> = [];
       const startupFailures: unknown[] = [];
       let started = false;
       const lineage = {
@@ -3041,7 +3046,7 @@ let buffer = ''; process.stdin.on('data', chunk => { buffer += chunk; let i; whi
     await expect(session.close()).rejects.toThrow();
   });
 
-  it.each(['terminal-same-chunk', 'terminal-before'])(
+  it.each(['terminal-same-chunk', 'terminal-before'] as const)(
     'notifies Codex input acceptance once when terminal evidence races the ACK: %s',
     async (mode) => {
       const roots = await tempRoots();
@@ -3097,7 +3102,7 @@ let buffer = ''; process.stdin.on('data', chunk => { buffer += chunk; let i; whi
     'terminal-unknown-status',
     'terminal-in-progress',
     'terminal-malformed-assistant',
-  ])('fails closed on invalid correlated terminal: %s', async (mode) => {
+  ] as const)('fails closed on invalid correlated terminal: %s', async (mode) => {
     const roots = await tempRoots();
     closers.push(async () => rm(roots.base, { recursive: true, force: true }));
     const child = spawnScriptedCodex(mode);
@@ -3129,7 +3134,7 @@ let buffer = ''; process.stdin.on('data', chunk => { buffer += chunk; let i; whi
     const roots = await tempRoots();
     closers.push(async () => rm(roots.base, { recursive: true, force: true }));
     const session = await openCodexResidentSession(openInput(roots), {
-      spawnProcess: childThatNeverExits,
+      spawnProcess: () => childThatNeverExits(),
       // The peer never exits; the short grace exercises unproved-stop fencing.
       stopGraceMs: 20,
     });
@@ -4069,7 +4074,7 @@ describe('round 4 failure boundaries', () => {
     ['string response ID', -32600, 'no active turn to steer', 'unknown', 'outcome_unknown', true],
   ] as const)(
     'classifies definite Codex steer refusal only with exact native evidence: %s',
-    async (_case, code, message, disposition, reasonCode, stringResponseId = false) => {
+    async (_case, code, message, disposition, reasonCode, stringResponseId: boolean = false) => {
       const roots = await tempRoots();
       closers.push(() => rm(roots.base, { recursive: true, force: true }));
       let calls = 0;
@@ -5055,7 +5060,7 @@ function controlledPeer(
       reply: (result: unknown) => void
     ) => boolean;
   } = {}
-): ChildProcessWithoutNullStreams {
+): FakeChildProcess {
   const child = childThatNeverExits(false);
   child.stdin.on('data', (chunk) => {
     for (const line of chunk.toString().trim().split('\n')) {
@@ -5217,15 +5222,27 @@ function trackChild(child: ChildProcessWithoutNullStreams): void {
   );
 }
 
+type FakeChildProcess = Omit<
+  ChildProcessWithoutNullStreams,
+  'stdin' | 'stdout' | 'stderr' | 'pid' | 'exitCode' | 'signalCode'
+> & {
+  stdin: PassThrough;
+  stdout: PassThrough;
+  stderr: PassThrough;
+  pid: number;
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | null;
+};
+
 /**
  * Stdio peer that never emits `exit`. Its initialize error fails the open, and `kill` leaves
  * the process looking live so the adapter must not reject the open as a clean refusal.
  */
-function childThatNeverExits(initializeError = true): ChildProcessWithoutNullStreams {
-  const child = new EventEmitter() as ChildProcessWithoutNullStreams;
+function childThatNeverExits(initializeError = true): FakeChildProcess {
+  const child = new EventEmitter() as FakeChildProcess;
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
-  child.stdin = new PassThrough() as ChildProcessWithoutNullStreams['stdin'];
+  child.stdin = new PassThrough();
   child.exitCode = null;
   child.signalCode = null;
   child.pid = 1_000_000_001;
@@ -5393,7 +5410,7 @@ async function responsesServer(
 }> {
   const bodies: string[] = [];
   let hang = false;
-  let resolveHung = () => undefined;
+  let resolveHung: () => void = () => {};
   const hung = new Promise<void>((resolve) => {
     resolveHung = resolve;
   });
@@ -5501,7 +5518,7 @@ async function mcpServer(
     authorization: string | undefined;
     method?: string;
   }> = [];
-  let resolveHeld = () => undefined;
+  let resolveHeld: () => void = () => {};
   const held = new Promise<void>((resolve) => {
     resolveHeld = resolve;
   });
@@ -5830,7 +5847,10 @@ it.each([{ levels: [] }, { levels: ['low'] }])(
       session.startTurn({ ...input('unknown-core'), reasoningEffort: 'ultra' as ReasoningEffort })
     ).rejects.toThrow();
     expect(bodies()).toHaveLength(count);
-    const invalidRoute = { ...reasoning, reasoningEffortLevels: ['ultra'] as ReasoningEffort[] };
+    const invalidRoute = {
+      ...reasoning,
+      reasoningEffortLevels: ['ultra'] as unknown as ReasoningEffort[],
+    };
     await expect(
       session.startTurn({
         ...input('unknown-route'),
@@ -5859,7 +5879,7 @@ it.each(['turn', 'route'])(
     const base = turnInput(roots, []);
     const route = {
       ...base.llmRoute,
-      reasoningEffortLevels: (where === 'route' ? ['ultra'] : []) as ReasoningEffort[],
+      reasoningEffortLevels: (where === 'route' ? ['ultra'] : []) as unknown as ReasoningEffort[],
     };
     await expect(
       session.startTurn({

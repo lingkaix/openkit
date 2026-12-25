@@ -292,7 +292,8 @@ describe('normalized Turn failure cause', () => {
       const cancellation = new AbortController();
       let settleNative!: (result: WorkerAdapterResult) => void;
       const requested = 'requested' in testCase && testCase.requested;
-      const nativeStatus = 'nativeStatus' in testCase ? testCase.nativeStatus : 'failed';
+      const nativeStatus =
+        ('nativeStatus' in testCase ? testCase.nativeStatus : undefined) ?? 'failed';
       const expectedStatus =
         nativeStatus === 'length' ? 'blocked' : requested ? 'interrupted' : 'failed';
       const diagnostics = testCase.diagnostics;
@@ -317,6 +318,7 @@ describe('normalized Turn failure cause', () => {
         });
       if (
         'adapter' in testCase &&
+        typeof testCase.adapter === 'string' &&
         ['pi-self-abort', 'pi-self-abort-late', 'pi-requested'].includes(testCase.adapter)
       ) {
         // Feed actual host correlation and shim projection into the shared terminal publisher.
@@ -386,7 +388,7 @@ describe('normalized Turn failure cause', () => {
             await native.close();
           }
         }
-        const turnOptions = {
+        let turnOptions: Parameters<typeof runResidentTurn>[0] = {
           adapterId: 'fixture',
           credentialValues: ['secret-value'],
           environment: {},
@@ -424,7 +426,7 @@ describe('normalized Turn failure cause', () => {
             capabilityToken: 'capability-value',
           },
           turnDirectory: join(root, 'turn'),
-        } satisfies Parameters<typeof runResidentTurn>[0];
+        };
         let captureRequests = 0;
         let interruptDeliveries = 0;
         if (
@@ -438,33 +440,36 @@ describe('normalized Turn failure cause', () => {
             testCase.requestTiming
           );
           native = opened.session;
-          turnOptions.resident = {
-            ...turnOptions.resident,
-            startTurn: async (input: WorkerResidentTurnInput) => {
-              const active = await opened.session.startTurn({
-                ...input,
-                mcpServerIds: [],
-                runtimeCapture: {
-                  ...input.runtimeCapture,
-                  emit: async (record, body) => {
-                    if (opened.isFinalCapture(record.fact)) {
-                      captureRequests += 1;
-                      cancellation.abort();
-                    }
-                    await input.runtimeCapture.emit(record, body);
+          turnOptions = {
+            ...turnOptions,
+            resident: {
+              ...turnOptions.resident,
+              startTurn: async (input: WorkerResidentTurnInput) => {
+                const active = await opened.session.startTurn({
+                  ...input,
+                  mcpServerIds: [],
+                  runtimeCapture: {
+                    ...input.runtimeCapture,
+                    emit: async (record, body) => {
+                      if (opened.isFinalCapture(record.fact)) {
+                        captureRequests += 1;
+                        cancellation.abort();
+                      }
+                      await input.runtimeCapture.emit(record, body);
+                    },
                   },
-                },
-              });
-              return {
-                settled: active.settled,
-                interrupt: async () => {
-                  interruptDeliveries += 1;
-                  await active.interrupt();
-                },
-              };
+                });
+                return {
+                  settled: active.settled,
+                  interrupt: async () => {
+                    interruptDeliveries += 1;
+                    await active.interrupt();
+                  },
+                };
+              },
             },
+            onStarted: opened.finish,
           };
-          turnOptions.onStarted = opened.finish;
         }
         await expect(runResidentTurn(turnOptions)).resolves.toEqual({
           status: expectedStatus,
@@ -579,22 +584,32 @@ async function captureBoundaryResident(
         fact.kind === 'assistant' && fact.phase === 'interrupted',
     };
   }
-  const child = Object.assign(new EventEmitter(), {
-    stdin: new PassThrough(),
-    stdout: new PassThrough(),
-    stderr: new PassThrough(),
-    exitCode: null as number | null,
-    signalCode: null,
-    pid: 424242,
-    kill() {
-      this.exitCode = 0;
-      this.emit('exit', 0, null);
-      this.stdout.end();
-      this.stderr.end();
-      this.emit('close', 0, null);
-      return true;
-    },
-  }) as unknown as ChildProcessWithoutNullStreams;
+  type FakeChildProcess = Omit<
+    ChildProcessWithoutNullStreams,
+    'stdin' | 'stdout' | 'stderr' | 'pid' | 'exitCode' | 'signalCode'
+  > & {
+    stdin: PassThrough;
+    stdout: PassThrough;
+    stderr: PassThrough;
+    pid: number;
+    exitCode: number | null;
+    signalCode: NodeJS.Signals | null;
+  };
+  const child = new EventEmitter() as FakeChildProcess;
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.exitCode = null;
+  child.signalCode = null;
+  child.pid = 424242;
+  child.kill = () => {
+    child.exitCode = 0;
+    child.emit('exit', 0, null);
+    child.stdout.end();
+    child.stderr.end();
+    child.emit('close', 0, null);
+    return true;
+  };
   if (adapter === 'codex') {
     const threadId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
     child.stdin.on('data', (chunk) => {
@@ -695,7 +710,7 @@ async function captureBoundaryResident(
     },
   };
   const module = { OpenCode: { make: () => client } } as unknown as Awaited<
-    ReturnType<NonNullable<Parameters<typeof createOpenCodeAdapter>[0]['loadClient']>>
+    ReturnType<NonNullable<NonNullable<Parameters<typeof createOpenCodeAdapter>[0]>['loadClient']>>
   >;
   const session = await createOpenCodeAdapter({
     loadClient: async () => module,

@@ -94,6 +94,35 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
+function fakePromptUser(id: string) {
+  return {
+    id,
+    sessionID: 'sess-1',
+    time: { created: 0 },
+    type: 'user' as const,
+    payload: { text: '' },
+    delivery: 'steer' as const,
+  };
+}
+
+function fakeSessionInfo(overrides: {
+  readonly id?: string;
+  readonly model?: { readonly id: string; readonly providerID: string };
+  readonly outcome?: 'succeeded' | 'failed' | 'interrupted';
+  readonly time?: { readonly idle?: number };
+}) {
+  return {
+    id: overrides.id ?? 'sess-1',
+    projectID: 'proj-1',
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    location: { directory: '/unused' },
+    ...(overrides.model ? { model: overrides.model } : {}),
+    ...(overrides.outcome ? { outcome: overrides.outcome } : {}),
+    time: { created: 0, updated: 0, ...overrides.time },
+  };
+}
+
 describe('OpenCode resident adapter', () => {
   /** Uses the existing SDK-shaped double and child peer to observe retained conversation collection. */
   function timelineFixture(second: 'new' | 'empty' | 'failed' | 'completed', parts: object[] = []) {
@@ -148,15 +177,15 @@ describe('OpenCode resident adapter', () => {
           { id: 'user-1', type: 'user' },
           { id: 'idle-1', type: 'idle', outcome: 'failed' },
         ];
-      return { id: `user-${turn}` };
+      return fakePromptUser(`user-${turn}`);
     };
-    client.session.get = async () => ({
-      id: 'sess-1',
-      model: { id: 'prompt-model', providerID: OPENCODE_PROVIDER_ID },
-      time: { idle: Number.MAX_SAFE_INTEGER },
-      outcome:
-        (turn === 1 && second !== 'failed') || second === 'completed' ? 'succeeded' : 'failed',
-    });
+    client.session.get = async () =>
+      fakeSessionInfo({
+        model: { id: 'prompt-model', providerID: OPENCODE_PROVIDER_ID },
+        time: { idle: Number.MAX_SAFE_INTEGER },
+        outcome:
+          (turn === 1 && second !== 'failed') || second === 'completed' ? 'succeeded' : 'failed',
+      });
     client.message.list = async (input) =>
       ({
         cursor: {},
@@ -468,7 +497,7 @@ describe('OpenCode resident adapter', () => {
       text: 'FOREIGN OR REPLACED SOURCE',
     };
     const prompt = f.client.session.prompt;
-    f.client.session.prompt = vi.fn(async (...args) => {
+    f.client.session.prompt = vi.fn(async (...args: Parameters<typeof prompt>) => {
       prompted = true;
       return prompt(...args);
     });
@@ -924,16 +953,15 @@ describe('OpenCode resident adapter', () => {
       });
       f.client.session.prompt = async () => {
         prompted = true;
-        return { id: 'user-1' };
+        return fakePromptUser('user-1');
       };
       f.client.session.get = async () => {
         if (prompted) await ready;
-        return {
-          id: 'sess-1',
+        return fakeSessionInfo({
           model: { id: 'prompt-model', providerID: OPENCODE_PROVIDER_ID },
           time: { idle: nativeInterrupted ? Number.MAX_SAFE_INTEGER : 0 },
           ...(nativeInterrupted ? { outcome: 'interrupted' } : {}),
-        };
+        });
       };
       f.client.message.list = async (input) => {
         const data = !prompted
@@ -1240,7 +1268,7 @@ describe('OpenCode resident adapter', () => {
       const list = f.client.message.list;
       f.client.message.list = async (...args) => {
         const response = await list(...args);
-        let data = response.data.map((row) =>
+        const mapped: unknown[] = response.data.map((row) =>
           row.type === 'assistant'
             ? {
                 ...row,
@@ -1261,12 +1289,21 @@ describe('OpenCode resident adapter', () => {
                 }
               : row
         );
+        let data = mapped;
         if (prompted && options.malformed) {
           controller.abort();
+          const idleRow = mapped.find(
+            (row): row is Record<string, unknown> =>
+              typeof row === 'object' && row !== null && 'type' in row && row.type === 'idle'
+          );
           data =
             options.malformed === 'duplicate idle'
-              ? [{ ...data.find((row) => row.type === 'idle'), id: 'unrelated-idle' }, ...data]
-              : data.map((row) => (row.type === 'user' ? { ...row, id: 'wrong-prompt' } : row));
+              ? [{ ...idleRow, id: 'unrelated-idle' }, ...mapped]
+              : mapped.map((row) =>
+                  typeof row === 'object' && row !== null && 'type' in row && row.type === 'user'
+                    ? { ...row, id: 'wrong-prompt' }
+                    : row
+                );
         }
         return { ...response, data } as never;
       };
@@ -1659,7 +1696,7 @@ describe('OpenCode resident adapter', () => {
       expect((await turn.settled).status).toBe('completed');
       expect(exitSubscriptions).not.toHaveBeenCalled();
       for (const signal of new Set(listen.mock.contexts))
-        expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+        expect(getEventListeners(signal as EventTarget, 'abort')).toHaveLength(0);
     } finally {
       exitSubscriptions.mockRestore();
       listen.mockRestore();
@@ -1951,11 +1988,11 @@ describe('OpenCode resident adapter', () => {
         }
         return true;
       };
-      f.client.session.get = async () => ({
-        id: 'sess-1',
-        time: { idle: 0 },
-        model: { id: 'prompt-model', providerID: OPENCODE_PROVIDER_ID },
-      });
+      f.client.session.get = async () =>
+        fakeSessionInfo({
+          time: { idle: 0 },
+          model: { id: 'prompt-model', providerID: OPENCODE_PROVIDER_ID },
+        });
       f.client.session.interrupt = async () => ({ interrupted: true }) as never;
       const adapter = createOpenCodeAdapter({
         loadClient: async () => ({ OpenCode: { make: () => f.client } }),
@@ -2190,7 +2227,7 @@ describe('OpenCode resident adapter', () => {
       const get = f.client.session.get;
       f.client.session.get = async (input) => {
         const info = await get(input);
-        return terminal ? info : { ...info, time: { idle: 0 } };
+        return terminal ? info : { ...info, time: { ...info.time, idle: 0 } };
       };
       const list = f.client.message.list;
       f.client.message.list = async (input) => {
@@ -2379,16 +2416,16 @@ describe('OpenCode resident adapter', () => {
     let prompted = false;
     client.session.prompt = async () => {
       prompted = true;
-      return { id: 'user-1' };
+      return fakePromptUser('user-1');
     };
     // A live admitted prompt remains readable while interruption proof is withheld.
     client.message.list = async () =>
       ({ cursor: {}, data: prompted ? [{ id: 'user-1', type: 'user' }] : [] }) as never;
-    client.session.get = async () => ({
-      id: 'sess-1',
-      time: { idle: 0 },
-      model: { id: 'prompt-model', providerID: OPENCODE_PROVIDER_ID },
-    });
+    client.session.get = async () =>
+      fakeSessionInfo({
+        time: { idle: 0 },
+        model: { id: 'prompt-model', providerID: OPENCODE_PROVIDER_ID },
+      });
     client.session.interrupt = async () => ({ interrupted: true });
     originalModule.OpenCode.make = () => client;
     const adapter = createOpenCodeAdapter({
@@ -4164,16 +4201,16 @@ describe('W4 round-five proof regressions', () => {
     let prompted = false;
     client.session.prompt = async () => {
       prompted = true;
-      return { id: 'user-1' };
+      return fakePromptUser('user-1');
     };
     // A live admitted prompt remains readable while interruption proof is withheld.
     client.message.list = async () =>
       ({ cursor: {}, data: prompted ? [{ id: 'user-1', type: 'user' }] : [] }) as never;
-    client.session.get = async () => ({
-      id: 'sess-1',
-      time: { idle: 0 },
-      model: { id: 'model', providerID: OPENCODE_PROVIDER_ID },
-    });
+    client.session.get = async () =>
+      fakeSessionInfo({
+        time: { idle: 0 },
+        model: { id: 'model', providerID: OPENCODE_PROVIDER_ID },
+      });
     client.model.list = async () =>
       ({ data: [{ id: 'model', providerID: OPENCODE_PROVIDER_ID, enabled: true }] }) as never;
     client.session.interrupt = async () => ({ interrupted: true });
@@ -5228,7 +5265,7 @@ function absentRowModule() {
       },
     },
   } as unknown as Awaited<
-    ReturnType<NonNullable<Parameters<typeof createOpenCodeAdapter>[0]['loadClient']>>
+    ReturnType<NonNullable<NonNullable<Parameters<typeof createOpenCodeAdapter>[0]>['loadClient']>>
   >;
 }
 
@@ -5283,7 +5320,7 @@ function failingModule(method: 'create' | 'prompt') {
       },
     },
   } as unknown as Awaited<
-    ReturnType<NonNullable<Parameters<typeof createOpenCodeAdapter>[0]['loadClient']>>
+    ReturnType<NonNullable<NonNullable<Parameters<typeof createOpenCodeAdapter>[0]>['loadClient']>>
   >;
 }
 
@@ -5461,7 +5498,7 @@ describe('W4 round-six admitted catalog', () => {
     const b = { ...acceptedRoute(creds, 'org/catalog-b'), id: 'b' };
     const input = (
       text: string,
-      preferred = a,
+      preferred: WorkerAdapterLlmRoute = a,
       allowed: readonly WorkerAdapterLlmRoute[] = [a, b]
     ) => ({
       ...turnInput(layout, creds, text, preferred.model, preferred),
@@ -5888,7 +5925,7 @@ describe('W4 round-eight refused setup cleanup', () => {
             if (stop === 'unproved') {
               const module = failingModule('prompt');
               const client = module.OpenCode.make({ baseUrl: 'http://127.0.0.1:9' });
-              client.model.list = async () => ({ data: [] });
+              client.model.list = async () => ({ location: { directory: '/unused' }, data: [] });
               client.session.prompt = async () => {
                 prompts += 1;
                 throw new Error('unexpected prompt');
@@ -6402,7 +6439,10 @@ it.each([{ levels: [] }, { levels: ['low'] }])(
       session.startTurn({ ...input('unknown-core'), reasoningEffort: 'ultra' as ReasoningEffort })
     ).rejects.toThrow();
     expect(bodies()).toHaveLength(count);
-    const invalidRoute = { ...reasoning, reasoningEffortLevels: ['ultra'] as ReasoningEffort[] };
+    const invalidRoute = {
+      ...reasoning,
+      reasoningEffortLevels: ['ultra'] as unknown as ReasoningEffort[],
+    };
     await expect(
       session.startTurn({
         ...input('unknown-route'),
