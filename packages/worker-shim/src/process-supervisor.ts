@@ -388,42 +388,65 @@ for stream in range(fd):
 # requests; block them before publishing readiness and consume synchronously.
 events = {signal.SIGCHLD, signal.SIGTERM, signal.SIGUSR2}
 signal.pthread_sigmask(signal.SIG_BLOCK, events)
+self_pid = os.getpid()
 report(host.pid)
 status = None
 WALL = 0x40000000  # include clone children regardless of exit signal
-while True:
-    try:
-        pid, result = os.waitpid(-1, os.WNOHANG | WALL)
-    except ChildProcessError:
-        if status is None:
-            os._exit(1)
-        code = os.waitstatus_to_exitcode(status)
-        report(code if code >= 0 else signal.Signals(-code).name)
-        # The shim must receive the proof before it observes our exit.
-        os._exit(0 if os.read(fd, 1) == b'1' else 1)
-    if pid:
-        if pid == host.pid:
-            status = result
-        continue
-    if status is None:
-        event = signal.sigwait(events)
-        if event != signal.SIGCHLD:
-            try:
-                os.killpg(host.pid, signal.SIGTERM if event == signal.SIGTERM else signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        continue
 
-    # The list can omit children during concurrent exit. It is a work list,
-    # never proof. No other thread reaps, so no PID can be recycled between
-    # this read and the signal. Orphaned grandchildren become direct children.
-    with open(children_path) as children:
-        for child in children.read().split():
-            try:
-                os.kill(int(child), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-    signal.sigtimedwait(events, 0.01)
+def direct_children():
+    try:
+        with open(children_path) as children:
+            return [int(child) for child in children.read().split() if child.isdigit()]
+    except OSError:
+        return []
+
+def signal_pid(target_pid, sig):
+    if target_pid <= 1 or target_pid == self_pid:
+        return
+    try:
+        os.kill(target_pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+try:
+    while True:
+        try:
+            pid, result = os.waitpid(-1, os.WNOHANG | WALL)
+        except ChildProcessError:
+            if status is None:
+                os._exit(1)
+            code = os.waitstatus_to_exitcode(status)
+            report(code if code >= 0 else signal.Signals(-code).name)
+            # The shim must receive the proof before it observes our exit.
+            os._exit(0 if os.read(fd, 1) == b'1' else 1)
+        if pid:
+            if pid == host.pid:
+                status = result
+            continue
+        if status is None:
+            event = signal.sigwait(events)
+            if event != signal.SIGCHLD:
+                # OpenShell seccomp rejects negative-PID process-group kills with EPERM.
+                # Signal direct children individually; no other thread reaps them, so PIDs
+                # cannot be recycled between read and kill. Non-direct descendants are
+                # reparented to this subreaper once host exits and are killed below.
+                target_sig = signal.SIGTERM if event == signal.SIGTERM else signal.SIGKILL
+                signal_pid(host.pid, target_sig)
+                for child in direct_children():
+                    if child != host.pid:
+                        signal_pid(child, target_sig)
+            continue
+
+        # The list can omit children during concurrent exit. It is a work list,
+        # never proof. No other thread reaps, so no PID can be recycled between
+        # this read and the signal. Orphaned grandchildren become direct children.
+        for child in direct_children():
+            signal_pid(child, signal.SIGKILL)
+        signal.sigtimedwait(events, 0.01)
+except BaseException:
+    # Never fake a custody report or exit 0 on an unexpected error; the Shim sees
+    # non-zero exit without proof and marks the stop unproved.
+    os._exit(1)
 `;
 
 type BindingCustody = {
@@ -991,33 +1014,9 @@ export async function startSupervisedProcess(
     }
 
     let signalFailed = false;
-    let groupSignaled = false;
-    if (!rootExited && pinnedRoot.isSessionLeader && !alreadySignaled.has('session_group')) {
-      const freshRoot = readProcStat(pinnedRoot.pid);
-      if (
-        freshRoot.kind === 'ok' &&
-        freshRoot.stat.startTimeTicks === pinnedRoot.startTimeTicks &&
-        freshRoot.stat.pgrp === pinnedRoot.pid &&
-        freshRoot.stat.session === pinnedRoot.pid
-      ) {
-        alreadySignaled.add('session_group');
-        for (const member of members) {
-          if (member.pgrp === pinnedRoot.pid) {
-            alreadySignaled.add(`${member.pid}:${member.startTimeTicks}`);
-          }
-        }
-        sentAny = true;
-        try {
-          process.kill(-pinnedRoot.pid, sig);
-          groupSignaled = true;
-        } catch (error) {
-          if (!isProcessGoneError(error)) signalFailed = true;
-        }
-      }
-    }
-
+    // OpenShell seccomp rejects negative-PID process-group kills with EPERM. Signal every
+    // verified member individually after re-checking `(pid, startTimeTicks)`.
     for (const member of members) {
-      if (groupSignaled && member.pgrp === pinnedRoot.pid) continue;
       const key = `${member.pid}:${member.startTimeTicks}`;
       if (alreadySignaled.has(key)) continue;
       const fresh = readProcStat(member.pid);

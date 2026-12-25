@@ -1129,4 +1129,252 @@ os.read(0, 1)
     expect(finalStop.stopProved).toBe(false);
     expect(fakeChild.listenerCount('exit')).toBe(0);
   });
+
+  it('proves soft and hard stops under an OpenShell-style seccomp filter that returns EPERM for negative/zero kill PIDs', () => {
+    const outer = mkdtempSync(join(tmpdir(), 'proc-sup-seccomp-'));
+    cleanupPaths.push(outer);
+    const fixtureProject = join(outer, 'vitest-project');
+    mkdirSync(fixtureProject);
+    const vitestEntryUrl = pathToFileURL(join(VITEST_DIR, 'dist', 'index.js')).href;
+    const supervisorUrl = pathToFileURL(join(PACKAGE_ROOT, 'src', 'process-supervisor.ts')).href;
+    const deadlineUrl = pathToFileURL(join(PACKAGE_ROOT, 'src', 'lifecycle-deadline.ts')).href;
+
+    const seccompExecWrapper = `
+import ctypes, errno, os, platform, struct, sys
+
+machine = platform.machine()
+sys_kill = 62 if machine == 'x86_64' else 129 if machine == 'aarch64' else None
+if sys_kill is None:
+    raise RuntimeError(f'unsupported architecture for seccomp test: {machine}')
+
+PR_SET_NO_NEW_PRIVS = 38
+PR_SET_SECCOMP = 22
+SECCOMP_MODE_FILTER = 2
+SECCOMP_RET_ALLOW = 0x7fff0000
+SECCOMP_RET_ERRNO = 0x00050000
+BPF_LD, BPF_W, BPF_ABS = 0x00, 0x00, 0x20
+BPF_JMP, BPF_JEQ, BPF_JSET, BPF_K = 0x05, 0x10, 0x40, 0x00
+BPF_RET = 0x06
+
+# Mirrors OpenShell 0.1.10 child_seccomp.rs ("Negative PID arguments"):
+# return EPERM for kill(pid <= 0, sig), while permitting single-PID positive kill().
+insns = [
+    (BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
+    (BPF_JMP | BPF_JEQ | BPF_K, 0, 4, sys_kill),
+    (BPF_LD | BPF_W | BPF_ABS, 0, 0, 16),
+    (BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 0),
+    (BPF_JMP | BPF_JSET | BPF_K, 0, 1, 0x80000000),
+    (BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | errno.EPERM),
+    (BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
+]
+prog = b''.join(struct.pack('HBBI', code, jt, jf, k) for code, jt, jf, k in insns)
+buf = ctypes.create_string_buffer(prog)
+class SockFprog(ctypes.Structure):
+    _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.c_void_p)]
+fprog = SockFprog(len(insns), ctypes.addressof(buf))
+
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+    raise OSError(ctypes.get_errno(), 'PR_SET_NO_NEW_PRIVS failed')
+if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(fprog), 0, 0) != 0:
+    raise OSError(ctypes.get_errno(), 'PR_SET_SECCOMP failed')
+
+os.execv(sys.argv[1], sys.argv[1:])
+`;
+
+    writeFileSync(
+      join(fixtureProject, 'seccomp-stop.test.ts'),
+      `import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { expect, test } from ${JSON.stringify(vitestEntryUrl)};
+import { LifecycleDeadline } from ${JSON.stringify(deadlineUrl)};
+import { startSupervisedProcess } from ${JSON.stringify(supervisorUrl)};
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+function readStartTicks(pid: number): string | null {
+  try {
+    const raw = readFileSync('/proc/' + pid + '/stat', 'utf8');
+    const close = raw.lastIndexOf(')');
+    return raw.slice(close + 2).trim().split(/\\s+/u)[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function killVerified(pid: number, startTicks: string | null): void {
+  if (!startTicks) return;
+  if (readStartTicks(pid) !== startTicks) return;
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {}
+}
+
+test('seccomp blocks process-group kills while bindingHost soft/hard stop and non-binding stop all prove absence', async () => {
+  // Sanity: confirm OpenShell-equivalent seccomp filter returns EPERM for pid <= 0.
+  for (const target of [0, -process.pid]) {
+    let errCode: string | undefined;
+    try {
+      process.kill(target, 0);
+    } catch (error) {
+      errCode = (error as NodeJS.ErrnoException).code;
+    }
+    expect(errCode).toBe('EPERM');
+  }
+  expect(isAlive(process.pid)).toBe(true);
+
+  const workerScript = (ignoreTerm: boolean) => \`
+import os, signal, time
+if \${ignoreTerm ? 'True' : 'False'}:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+else:
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+
+r, w = os.pipe()
+# Direct child kept under this Worker
+direct = os.fork()
+if direct == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.close(r)
+    os.close(w)
+    time.sleep(60)
+    os._exit(0)
+# Detached double-forked grandchild in a new session
+mid = os.fork()
+if mid == 0:
+    os.setsid()
+    grand = os.fork()
+    if grand != 0:
+        os._exit(0)
+    for fd in range(3):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    os.write(w, f'{direct},{os.getpid()}'.encode())
+    os.close(w)
+    time.sleep(60)
+    os._exit(0)
+os.close(w)
+os.waitpid(mid, 0)
+line = os.read(r, 64)
+os.close(r)
+os.write(1, line)
+while True:
+    time.sleep(1)
+\`;
+
+  const sibling = await startSupervisedProcess({
+    bindingHost: true,
+    command: 'python3',
+    args: ['-c', 'import time; time.sleep(60)'],
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+  });
+  const toClean: Array<[number, string | null]> = [[sibling.pid, readStartTicks(sibling.pid)]];
+  try {
+    // 1. bindingHost soft stop (SIGTERM exits cleanly) + detached grandchild reaped
+    const softHost = await startSupervisedProcess({
+      bindingHost: true,
+      command: 'python3',
+      args: ['-c', workerScript(false)],
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+    });
+    toClean.push([softHost.pid, readStartTicks(softHost.pid)]);
+    try {
+      const [readyBuf] = await once(softHost.stdout, 'data');
+      const [directPid, grandPid] = String(readyBuf).trim().split(',').map(Number);
+      toClean.push([directPid!, readStartTicks(directPid!)], [grandPid!, readStartTicks(grandPid!)]);
+      const softRes = await softHost.stop({ deadline: new LifecycleDeadline(3_000, 1_000), termGraceMs: 1_000 });
+      expect(softRes.stopProved).toBe(true);
+      expect(softRes.exitCode).toBe(0);
+      expect(softRes.exitSignal).toBeNull();
+      expect(isAlive(directPid!)).toBe(false);
+      expect(isAlive(grandPid!)).toBe(false);
+      expect(isAlive(sibling.pid)).toBe(true);
+    } finally {
+      await softHost.stop({ deadline: new LifecycleDeadline(500, 500), termGraceMs: 0 });
+    }
+
+    // 2. bindingHost hard stop (SIGTERM ignored -> SIGUSR2 -> SIGKILL) + direct child + detached grandchild reaped
+    const hardHost = await startSupervisedProcess({
+      bindingHost: true,
+      command: 'python3',
+      args: ['-c', workerScript(true)],
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+    });
+    toClean.push([hardHost.pid, readStartTicks(hardHost.pid)]);
+    try {
+      const [readyBuf] = await once(hardHost.stdout, 'data');
+      const [directPid, grandPid] = String(readyBuf).trim().split(',').map(Number);
+      toClean.push([directPid!, readStartTicks(directPid!)], [grandPid!, readStartTicks(grandPid!)]);
+      const hardRes = await hardHost.stop({ deadline: new LifecycleDeadline(3_000, 1_000), termGraceMs: 100 });
+      expect(hardRes.stopProved).toBe(true);
+      expect(hardRes.exitSignal).toBe('SIGKILL');
+      expect(isAlive(directPid!)).toBe(false);
+      expect(isAlive(grandPid!)).toBe(false);
+      expect(isAlive(sibling.pid)).toBe(true);
+    } finally {
+      await hardHost.stop({ deadline: new LifecycleDeadline(500, 500), termGraceMs: 0 });
+    }
+
+    // 3. non-binding session closure (signalVerifiedClosure): ignores SIGTERM, has in-pgrp child
+    const nonBinding = await startSupervisedProcess({
+      command: 'python3',
+      args: ['-c', \`
+import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = os.fork()
+if child == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    time.sleep(60)
+    os._exit(0)
+os.write(1, str(child).encode())
+while True:
+    time.sleep(1)
+\`],
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+    });
+    toClean.push([nonBinding.pid, readStartTicks(nonBinding.pid)]);
+    try {
+      const [readyBuf] = await once(nonBinding.stdout, 'data');
+      const childPid = Number(String(readyBuf).trim());
+      toClean.push([childPid, readStartTicks(childPid)]);
+      const nbRes = await nonBinding.stop({ deadline: new LifecycleDeadline(3_000, 1_000), termGraceMs: 100 });
+      expect(nbRes.stopProved).toBe(true);
+      expect(nbRes.survivorPids).toEqual([]);
+      expect(isAlive(childPid)).toBe(false);
+      expect(isAlive(sibling.pid)).toBe(true);
+    } finally {
+      await nonBinding.stop({ deadline: new LifecycleDeadline(500, 500), termGraceMs: 0 });
+    }
+  } finally {
+    await sibling.stop({ deadline: new LifecycleDeadline(500, 500), termGraceMs: 0 });
+    for (const [pid, ticks] of toClean) killVerified(pid, ticks);
+  }
+}, 20_000);
+`
+    );
+    writeFileSync(
+      join(fixtureProject, 'vitest.config.mjs'),
+      `export default { test: { include: ['seccomp-stop.test.ts'], pool: 'forks', maxWorkers: 1, fileParallelism: false } };\n`
+    );
+
+    const childRun = spawnSync(
+      'python3',
+      ['-c', seccompExecWrapper, process.execPath, join(VITEST_DIR, 'vitest.mjs'), 'run'],
+      {
+        cwd: fixtureProject,
+        encoding: 'utf8',
+        timeout: 30_000,
+      }
+    );
+    expect(childRun.status, childRun.stdout + childRun.stderr).toBe(0);
+  }, 45_000);
 });
