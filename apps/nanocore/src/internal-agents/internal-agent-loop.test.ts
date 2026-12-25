@@ -630,7 +630,9 @@ describe('internal Agent loop', () => {
       description: 'Read status.',
       input: z.object({}),
       execute: async () => ({
-        content: [{ type: 'text', text: 'authorization: Bearer secret-value token=abc123' }],
+        content: [
+          { type: 'text', text: 'authorization: Bearer secret-value token=QUARTZ_TOKEN_9Z' },
+        ],
         details: { private: 'must stay server-side' },
       }),
     };
@@ -658,7 +660,7 @@ describe('internal Agent loop', () => {
 
     expect(result.kind).toBe('quiescent');
     expect(JSON.stringify(call.mock.calls[1]?.[0].messages)).not.toContain('secret-value');
-    expect(JSON.stringify(call.mock.calls[1]?.[0].messages)).not.toContain('abc123');
+    expect(JSON.stringify(call.mock.calls[1]?.[0].messages)).not.toContain('QUARTZ_TOKEN_9Z');
     expect(JSON.stringify(call.mock.calls[1]?.[0].messages)).not.toContain('must stay server-side');
   });
 });

@@ -365,7 +365,7 @@ describe('the Material of a Thread', () => {
     const conversation = await openThread(core, host);
     const { materialId, revisionId, queued } = await attach(
       conversation,
-      'The combination is 4711.',
+      'The combination is QUARTZ-VAULT-4711.',
       why === 'restricted' ? 'restricted' : 'internal'
     );
     if (why === 'excluded')
@@ -377,7 +377,7 @@ describe('the Material of a Thread', () => {
         expectedQueuedRevisionId: revisionId,
       });
     const { given, turnId } = await conversation.work('Do the plan.');
-    expect([...given.files.values()].join('\n')).not.toContain('4711');
+    expect([...given.files.values()].join('\n')).not.toContain('QUARTZ-VAULT-4711');
     expect(await queued()).toBe(revisionId);
     const reason = why === 'restricted' ? 'sensitive_content' : 'explicit_scope_excluded';
     expect((await conversation.record(turnId)).materialExclusions).toEqual([
@@ -392,7 +392,7 @@ describe('the Material of a Thread', () => {
     await writePage(conversation, 'Gate', 'The gate of the garden is painted green.');
     const { materialId, revisionId, queued } = await attach(
       conversation,
-      'The combination is 4711.'
+      'The combination is QUARTZ-VAULT-4711.'
     );
     const readers = [owner];
     await restrictThread(core, workspaceId, owner, {
@@ -405,7 +405,7 @@ describe('the Material of a Thread', () => {
     });
     const { given, turnId } = await conversation.work('Which colour has the gate of the garden?');
     expect(given.text('instructions.md')).toBe('Which colour has the gate of the garden?');
-    expect([...given.files.values()].join('\n')).not.toContain('4711');
+    expect([...given.files.values()].join('\n')).not.toContain('QUARTZ-VAULT-4711');
     expect(await queued()).toBe(revisionId);
     // Core knows why it stayed there. The Worker learns nothing of it.
     expect((await conversation.record(turnId)).materialExclusions).toEqual([

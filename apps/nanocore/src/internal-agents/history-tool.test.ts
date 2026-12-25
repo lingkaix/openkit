@@ -148,13 +148,13 @@ it('shows a shared conversation nothing of a Thread that its Policy opens to som
   const conversation = await addThread('workspace');
   const restricted = await addThread('workspace');
   const ordinary = await addThread('workspace');
-  const secret = await say(restricted, 'The blue door code is 4711.');
+  const secret = await say(restricted, 'The blue door code is QUARTZ-VAULT-4711.');
   const open = await say(ordinary, 'The blue door is painted.');
   const { read } = reader(conversation, [restricted]);
 
   const found = await read({ query: 'blue door' });
   expect(found.items.map(({ itemId }: { itemId: string }) => itemId)).toEqual([open]);
-  expect(JSON.stringify(found)).not.toContain('4711');
+  expect(JSON.stringify(found)).not.toContain('QUARTZ-VAULT-4711');
 
   const range = (threadId: string, itemId: string) => ({
     range: { threadId, firstItemId: itemId, lastItemId: itemId },

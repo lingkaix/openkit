@@ -549,11 +549,11 @@ describe('work_source_read', () => {
   it('gives nothing of the Material of a Thread that its rules closed to the Agent meanwhile', async () => {
     const { owner, workspaceId } = seed.team;
     const { core, worker, threadId } = await workerWith([], owner, async (thread) => {
-      await attach(thread, 'The combination is 4711.');
+      await attach(thread, 'The combination is QUARTZ-VAULT-4711.');
     });
     const { materialSelections } = await packageIndex(core, worker);
     const path = materialSelections[0]?.packagePath as string;
-    expect((await facts(worker, 'work_source_read', { path })).text).toContain('4711');
+    expect((await facts(worker, 'work_source_read', { path })).text).toContain('QUARTZ-VAULT-4711');
     await restrictThread(core, workspaceId, owner, {
       ...{ target: threadId, readers: [owner] },
       actions: [
@@ -564,7 +564,7 @@ describe('work_source_read', () => {
     });
     const reply = await worker.tool('openkit-work', 'work_source_read', { path });
     expect(reply.status !== 200 || reply.text.includes('"isError":true')).toBe(true);
-    expect(reply.text).not.toContain('4711');
+    expect(reply.text).not.toContain('QUARTZ-VAULT-4711');
   });
 });
 

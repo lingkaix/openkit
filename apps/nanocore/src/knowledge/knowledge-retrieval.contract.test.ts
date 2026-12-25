@@ -98,7 +98,7 @@ it('Retrieval And Context: tells why a page is no fact, and nothing more about a
   await write(
     'lantern-hidden',
     'Lantern',
-    'Lantern code 4711.',
+    'Lantern code QUARTZ-VAULT-4711.',
     set('x-openkit-sensitivity', 'confidential')
   );
   await write('lantern', 'Lantern', 'Lantern oil is kept in the shed.');
@@ -112,7 +112,7 @@ it('Retrieval And Context: tells why a page is no fact, and nothing more about a
     'lantern-draft': { reason: 'lower_conformance', eligibilityReason: 'state_not_selected' },
     'lantern-hidden': { reason: 'sensitive_content', contentDigest: null, sourceReferences: [] },
   });
-  expect(JSON.stringify(found)).not.toContain('4711');
+  expect(JSON.stringify(found)).not.toContain('QUARTZ-VAULT-4711');
   expect(ids((await search('lantern oil', { states: ['draft'] })).selected)).toEqual([
     'lantern-draft',
   ]);
