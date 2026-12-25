@@ -1,7 +1,9 @@
+import { ApiCallError } from '@openkit/core-client';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { useSendTurn } from '../data';
 import { ThreadStream } from '../ThreadStream';
 import {
   B,
@@ -260,4 +262,298 @@ it('paints a timeline run after the dashboard answers with no turns', async () =
   await waitFor(() => expect(readDashboard.mock.calls.length).toBeGreaterThan(1));
   await waitFor(() => expect(screen.getByText('Boundary note B')).toBeVisible());
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+});
+
+function emptyPage(): ReturnType<typeof page> {
+  return { ...page([]), anchor: null, catchUpAnchor: null };
+}
+
+function emptyDashboard(): ReturnType<typeof dashboard> {
+  return { ...dashboard(), turns: [] };
+}
+
+function setOnline(online: boolean) {
+  Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => online });
+  act(() => {
+    window.dispatchEvent(new Event(online ? 'online' : 'offline'));
+  });
+}
+
+it('shows loading instead of an empty state while a stale empty dashboard catches up, and recovers if that read fails', async () => {
+  const cache = ownedCache();
+  let timelineData = emptyPage();
+  let dashboardCall = 0;
+  let releaseCatchUp = () => {};
+  const catchUpPending = new Promise<ReturnType<typeof dashboard>>((resolve) => {
+    releaseCatchUp = () => resolve(dashboard());
+  });
+  releases.push(() => releaseCatchUp());
+  const readDashboard = vi.fn(() => {
+    dashboardCall += 1;
+    if (dashboardCall === 1) return Promise.resolve(emptyDashboard());
+    return catchUpPending;
+  });
+  renderChat(
+    {
+      'thread.timeline': async () => timelineData,
+      'thread.dashboard': readDashboard,
+    },
+    cache
+  );
+  expect(await screen.findByText("This conversation hasn't started yet.")).toBeVisible();
+
+  timelineData = page([run([note('Boundary note B')])]);
+  await act(async () => {
+    await cache.invalidateQueries({ queryKey: ['thread-timeline'] });
+  });
+  await waitFor(() => expect(readDashboard).toHaveBeenCalledTimes(2));
+  expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+  expect(document.querySelector('[aria-busy="true"]')).not.toBeNull();
+
+  await act(async () => {
+    releaseCatchUp();
+  });
+  expect(await screen.findByText('Boundary note B')).toBeVisible();
+  expect(screen.getByText('What started this run · Worker')).toBeVisible();
+  expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+  expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+
+  cleanup();
+  const failCache = ownedCache();
+  let failCall = 0;
+  const failDashboard = vi.fn(() => {
+    failCall += 1;
+    if (failCall === 1) return Promise.resolve(emptyDashboard());
+    return Promise.reject(new ApiCallError(503, 'busy'));
+  });
+  renderChat(
+    {
+      'thread.timeline': async () => page([run([note('Boundary note B')])]),
+      'thread.dashboard': failDashboard,
+    },
+    failCache
+  );
+  await waitFor(() => expect(failDashboard).toHaveBeenCalledTimes(2));
+  expect(await screen.findByText('Boundary note B')).toBeVisible();
+  expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+  expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+});
+
+it('refreshes a stale empty timeline once when the dashboard reports runs, without showing an empty state', async () => {
+  const cache = ownedCache();
+  let dashboardData = emptyDashboard();
+  let timelineCall = 0;
+  let releaseCatchUp = () => {};
+  const catchUpPending = new Promise<ReturnType<typeof page>>((resolve) => {
+    releaseCatchUp = () => resolve(page([run([note('Boundary note B')])]));
+  });
+  releases.push(() => releaseCatchUp());
+  const readTimeline = vi.fn(() => {
+    timelineCall += 1;
+    if (timelineCall === 1) return Promise.resolve(emptyPage());
+    return catchUpPending;
+  });
+  renderChat(
+    {
+      'thread.timeline': readTimeline,
+      'thread.dashboard': async () => dashboardData,
+    },
+    cache
+  );
+  expect(await screen.findByText("This conversation hasn't started yet.")).toBeVisible();
+
+  dashboardData = dashboard();
+  await act(async () => {
+    await cache.invalidateQueries({ queryKey: ['thread-dashboard'] });
+  });
+  await waitFor(() => expect(readTimeline).toHaveBeenCalledTimes(2));
+  expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+  expect(document.querySelector('[aria-busy="true"]')).not.toBeNull();
+
+  await act(async () => {
+    releaseCatchUp();
+  });
+  expect(await screen.findByText('Boundary note B')).toBeVisible();
+  expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+  expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+});
+
+it('stops loading without an empty state when a timeline catch-up fails, stays empty, or is offline', async () => {
+  try {
+    const failedCache = ownedCache();
+    let dashboardData = emptyDashboard();
+    let timelineCall = 0;
+    const failTimeline = vi.fn(() => {
+      timelineCall += 1;
+      if (timelineCall === 1) return Promise.resolve(emptyPage());
+      return Promise.reject(new ApiCallError(503, 'busy'));
+    });
+    renderChat(
+      {
+        'thread.timeline': failTimeline,
+        'thread.dashboard': async () => dashboardData,
+      },
+      failedCache
+    );
+    expect(await screen.findByText("This conversation hasn't started yet.")).toBeVisible();
+
+    dashboardData = dashboard();
+    await act(async () => {
+      await failedCache.invalidateQueries({ queryKey: ['thread-dashboard'] });
+    });
+    await waitFor(() => expect(failTimeline).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("Couldn't load this thread.")).toBeVisible();
+    expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+    expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+
+    cleanup();
+    const stillEmptyCache = ownedCache();
+    const emptyTimeline = vi.fn(async () => emptyPage());
+    renderChat(
+      {
+        'thread.timeline': emptyTimeline,
+        'thread.dashboard': async () => dashboard(),
+      },
+      stillEmptyCache
+    );
+    await waitFor(() => expect(emptyTimeline).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("Couldn't load this thread.")).toBeVisible();
+    expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+    expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+
+    cleanup();
+    const offlineCache = ownedCache();
+    let offlineDashboard = emptyDashboard();
+    const offlineTimeline = vi.fn(async () => emptyPage());
+    renderChat(
+      {
+        'thread.timeline': offlineTimeline,
+        'thread.dashboard': async () => offlineDashboard,
+      },
+      offlineCache
+    );
+    expect(await screen.findByText("This conversation hasn't started yet.")).toBeVisible();
+    setOnline(false);
+    offlineDashboard = dashboard();
+    await act(async () => {
+      offlineCache.setQueryData(['thread-dashboard', WS, THREAD], offlineDashboard);
+    });
+    expect(await screen.findByText("Couldn't load this thread.")).toBeVisible();
+    expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+    expect(document.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(offlineTimeline).toHaveBeenCalledTimes(1);
+  } finally {
+    setOnline(true);
+  }
+});
+
+function SendTestMessageButton() {
+  const send = useSendTurn();
+  return (
+    <button
+      type="button"
+      onClick={() =>
+        void send.mutate({
+          workspaceId: WS,
+          threadId: THREAD,
+          draft: {
+            input: 'Hello',
+            targetRef: 'target',
+            artifactRefs: [],
+            requestId: 'req_00000000-0000-7000-8000-000000000001',
+          },
+        })
+      }
+    >
+      Send test message
+    </button>
+  );
+}
+
+it('invalidates the thread timeline when sending a message', async () => {
+  const user = userEvent.setup();
+  const cache = ownedCache();
+  let runs: ReturnType<typeof run>[] = [];
+  const readTimeline = vi.fn(async () => (runs.length > 0 ? page(runs) : emptyPage()));
+  const submit = vi.fn(async () => {
+    runs = [run([note('Boundary note B')])];
+    return {
+      outcome: 'answered',
+      receivingWorkspaceId: WS,
+      receivingThreadId: THREAD,
+    };
+  });
+  renderChat(
+    {
+      'thread.timeline': readTimeline,
+      'thread.dashboard': async () => (runs.length > 0 ? dashboard() : emptyDashboard()),
+      'conversation.submit': submit,
+    },
+    cache,
+    <SendTestMessageButton />
+  );
+  expect(await screen.findByText("This conversation hasn't started yet.")).toBeVisible();
+  expect(readTimeline).toHaveBeenCalledTimes(1);
+  await user.click(screen.getByRole('button', { name: 'Send test message' }));
+  await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+  expect(await screen.findByText('Boundary note B')).toBeVisible();
+  expect(readTimeline.mock.calls.length).toBeGreaterThanOrEqual(2);
+});
+
+it('replaces an in-flight stale empty timeline read instead of joining it when the dashboard reports a turn', async () => {
+  const cache = ownedCache();
+  let dashboardData = emptyDashboard();
+  let timelineCall = 0;
+  let releaseStaleRead = () => {};
+  const staleReadPending = new Promise<ReturnType<typeof page>>((resolve) => {
+    releaseStaleRead = () => resolve(emptyPage());
+  });
+  let releaseFreshRead = () => {};
+  const freshReadPending = new Promise<ReturnType<typeof page>>((resolve) => {
+    releaseFreshRead = () => resolve(page([run([note('Boundary note B')])]));
+  });
+  releases.push(
+    () => releaseStaleRead(),
+    () => releaseFreshRead()
+  );
+  const readTimeline = vi.fn(() => {
+    timelineCall += 1;
+    if (timelineCall === 1) return Promise.resolve(emptyPage());
+    if (timelineCall === 2) return staleReadPending;
+    return freshReadPending;
+  });
+  renderChat(
+    {
+      'thread.timeline': readTimeline,
+      'thread.dashboard': async () => dashboardData,
+    },
+    cache
+  );
+  expect(await screen.findByText("This conversation hasn't started yet.")).toBeVisible();
+
+  // Start a timeline read before the Turn exists; keep it in flight while the dashboard learns the Turn.
+  void cache.invalidateQueries({ queryKey: ['thread-timeline'] });
+  await waitFor(() => expect(readTimeline).toHaveBeenCalledTimes(2));
+
+  dashboardData = dashboard();
+  await act(async () => {
+    await cache.invalidateQueries({ queryKey: ['thread-dashboard'] });
+  });
+
+  // The catch-up read must cancel the stale in-flight read and start a fresh one.
+  await waitFor(() => expect(readTimeline).toHaveBeenCalledTimes(3));
+  await act(async () => {
+    releaseStaleRead();
+  });
+  expect(screen.queryByText("Couldn't load this thread.")).not.toBeInTheDocument();
+  expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+  expect(document.querySelector('[aria-busy="true"]')).not.toBeNull();
+
+  await act(async () => {
+    releaseFreshRead();
+  });
+  expect(await screen.findByText('Boundary note B')).toBeVisible();
+  expect(screen.queryByText("Couldn't load this thread.")).not.toBeInTheDocument();
+  expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
+  expect(document.querySelector('[aria-busy="true"]')).toBeNull();
 });

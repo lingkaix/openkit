@@ -1399,6 +1399,9 @@ export function useSendTurn() {
         queryKey: chatKeys.items(response.receivingWorkspaceId, response.receivingThreadId),
       });
       void queryClient.invalidateQueries({
+        queryKey: ['thread-timeline', response.receivingWorkspaceId, response.receivingThreadId],
+      });
+      void queryClient.invalidateQueries({
         queryKey: chatKeys.dashboard(response.receivingWorkspaceId, response.receivingThreadId),
       });
       void queryClient.invalidateQueries({

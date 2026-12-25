@@ -1450,37 +1450,59 @@ export function ThreadStream({
   useEffect(() => {
     if (missingRequest) void refreshDashboard({ cancelRefetch: false });
   }, [missingRequest, refreshDashboard]);
+  const timelineLoaded = Boolean(timelineOn && timelineWindow.data);
+  const dashboardLoaded = Boolean(dashboard);
   const windowHasRuns = Boolean(windowRuns?.length);
   const dashboardHasTurns = (dashboard?.turns.length ?? 0) > 0;
-  const [dashboardCaughtUp, setDashboardCaughtUp] = useState(false);
-  const dashboardCatchUpScope = `${workspaceId}:${threadId}`;
-  const dashboardCatchUpScopeRef = useRef(dashboardCatchUpScope);
-  if (dashboardCatchUpScopeRef.current !== dashboardCatchUpScope) {
-    dashboardCatchUpScopeRef.current = dashboardCatchUpScope;
-    if (dashboardCaughtUp) setDashboardCaughtUp(false);
-  }
-  // The timeline window can learn a run before the dashboard poll. Read the
-  // dashboard once for that first window so the first paint has the names and
-  // the divider. A later window change must keep the runs already on screen.
-  // A timeline that the dashboard never lists still paints after that read.
+  const behindRead: 'dashboard' | 'timeline' | null =
+    timelineLoaded && dashboardLoaded
+      ? windowHasRuns && !dashboardHasTurns
+        ? 'dashboard'
+        : !windowHasRuns && dashboardHasTurns
+          ? 'timeline'
+          : null
+      : null;
+  const [settledCatchUp, setSettledCatchUp] = useState<{
+    scope: string;
+    dashboard: boolean;
+    timeline: boolean;
+  }>(() => ({ scope: scopeKey, dashboard: false, timeline: false }));
+  const catchUpDone =
+    settledCatchUp.scope === scopeKey
+      ? settledCatchUp
+      : { scope: scopeKey, dashboard: false, timeline: false };
+  const behindReadError =
+    behindRead === 'dashboard'
+      ? live.isError
+      : behindRead === 'timeline'
+        ? timelineWindow.isError
+        : false;
+  const catchUpNeeded: 'dashboard' | 'timeline' | null =
+    behindRead && connection.connected && !behindReadError && !catchUpDone[behindRead]
+      ? behindRead
+      : null;
+  const refreshTimeline = timelineWindow.refetch;
+  // The timeline window and the dashboard read on separate cadences. The page
+  // says "empty" only when both say so. When they disagree, read the side that
+  // is behind once for this Thread and show loading until that read ends.
   useEffect(() => {
-    if (!windowHasRuns || dashboardHasTurns || live.isError || !dashboard || dashboardCaughtUp)
-      return;
+    if (!catchUpNeeded) return;
     let cancelled = false;
-    void refreshDashboard({ cancelRefetch: false }).finally(() => {
-      if (!cancelled) setDashboardCaughtUp(true);
+    const refetch = catchUpNeeded === 'dashboard' ? refreshDashboard : refreshTimeline;
+    void refetch().finally(() => {
+      if (cancelled) return;
+      setSettledCatchUp((current) => {
+        const base =
+          current.scope === scopeKey
+            ? current
+            : { scope: scopeKey, dashboard: false, timeline: false };
+        return base[catchUpNeeded] ? base : { ...base, [catchUpNeeded]: true };
+      });
     });
     return () => {
       cancelled = true;
     };
-  }, [
-    dashboard,
-    dashboardCaughtUp,
-    dashboardHasTurns,
-    live.isError,
-    refreshDashboard,
-    windowHasRuns,
-  ]);
+  }, [catchUpNeeded, refreshDashboard, refreshTimeline, scopeKey]);
   if (holdContent) {
     return (
       <div className="flex min-h-dvh flex-col gap-5" aria-busy="true">
@@ -1843,15 +1865,57 @@ export function ThreadStream({
     chromeOutside && chromeHost && chrome ? createPortal(chrome, chromeHost) : chrome;
   const inlineLens: LensName = phone ? 'work' : lens;
 
-  // A dashboard that has not answered yet is loading, not an empty conversation.
-  const awaitingDashboard =
-    windowHasRuns &&
-    Boolean(dashboard) &&
-    !dashboardHasTurns &&
-    !live.isError &&
-    !dashboardCaughtUp;
+  const lensToolbar = (
+    <div className="flex flex-wrap items-center gap-2">
+      {lensProp === undefined ? (
+        <ActionGroup aria-label={timelineCopy.lensName} size="sm">
+          <ShortcutToggleButton
+            size="sm"
+            aria-label={timelineCopy.lensWorkName}
+            aria-keyshortcuts="Control+Shift+4"
+            data-timeline-lens-choice="work"
+            isSelected={lens === 'work'}
+            onPress={() => applyLens('work')}
+          >
+            {timelineCopy.lensWork}
+          </ShortcutToggleButton>
+          <ShortcutToggleButton
+            size="sm"
+            aria-label={timelineCopy.lensFullName}
+            aria-keyshortcuts="Control+Shift+4"
+            data-timeline-lens-choice="full"
+            isSelected={lens === 'full'}
+            onPress={() => applyLens('full')}
+          >
+            {timelineCopy.lensFull}
+          </ShortcutToggleButton>
+        </ActionGroup>
+      ) : null}
+      {shortcutHelp}
+    </div>
+  );
 
-  if ((groups.length === 0 || awaitingDashboard) && !live.isError) {
+  if (catchUpNeeded) {
+    return (
+      <TimelineNowProvider now={clock}>
+        {placedChrome}
+        {renderDecisionSheet()}
+        <div
+          ref={timelineRoot}
+          className="ok-timeline flex flex-col gap-5"
+          data-timeline-lens={lens}
+          aria-busy="true"
+        >
+          {lensToolbar}
+          <div className="ok-run-skeleton" aria-hidden="true">
+            <Skeleton lines={3} />
+          </div>
+        </div>
+      </TimelineNowProvider>
+    );
+  }
+
+  if (groups.length === 0 && !live.isError) {
     if (unavailableTurn)
       return <p className="text-sm text-fg-muted">{timelineCopy.runUnavailable}</p>;
     return (
@@ -1863,52 +1927,37 @@ export function ThreadStream({
           className="ok-timeline flex flex-col gap-5"
           data-timeline-lens={lens}
         >
-          <div className="flex flex-wrap items-center gap-2">
-            {lensProp === undefined ? (
-              <ActionGroup aria-label={timelineCopy.lensName} size="sm">
-                <ShortcutToggleButton
-                  size="sm"
-                  aria-label={timelineCopy.lensWorkName}
-                  aria-keyshortcuts="Control+Shift+4"
-                  data-timeline-lens-choice="work"
-                  isSelected={lens === 'work'}
-                  onPress={() => applyLens('work')}
-                >
-                  {timelineCopy.lensWork}
-                </ShortcutToggleButton>
-                <ShortcutToggleButton
-                  size="sm"
-                  aria-label={timelineCopy.lensFullName}
-                  aria-keyshortcuts="Control+Shift+4"
-                  data-timeline-lens-choice="full"
-                  isSelected={lens === 'full'}
-                  onPress={() => applyLens('full')}
-                >
-                  {timelineCopy.lensFull}
-                </ShortcutToggleButton>
-              </ActionGroup>
-            ) : null}
-            {shortcutHelp}
-          </div>
-          <EmptyState
-            icon="chat"
-            title={
-              narrativeOnly
-                ? (emptyTitle ?? timelineCopy.emptyGoalTitle)
-                : mode === 'task'
-                  ? timelineCopy.emptyTaskTitle
-                  : mode === 'chat'
-                    ? timelineCopy.emptyChatTitle
-                    : (emptyTitle ?? timelineCopy.emptyChatTitle)
-            }
-            hint={
-              narrativeOnly
-                ? timelineCopy.emptyGoalHint
-                : mode === 'task'
-                  ? timelineCopy.emptyTaskHint
-                  : timelineCopy.emptyChatHint
-            }
-          />
+          {lensToolbar}
+          {behindRead === 'timeline' ? (
+            <InlineAlert
+              message="Couldn't load this thread."
+              onRetry={
+                connection.connected
+                  ? () => void (timelineOn ? timelineWindow.refetch() : items.refetch())
+                  : undefined
+              }
+            />
+          ) : (
+            <EmptyState
+              icon="chat"
+              title={
+                narrativeOnly
+                  ? (emptyTitle ?? timelineCopy.emptyGoalTitle)
+                  : mode === 'task'
+                    ? timelineCopy.emptyTaskTitle
+                    : mode === 'chat'
+                      ? timelineCopy.emptyChatTitle
+                      : (emptyTitle ?? timelineCopy.emptyChatTitle)
+              }
+              hint={
+                narrativeOnly
+                  ? timelineCopy.emptyGoalHint
+                  : mode === 'task'
+                    ? timelineCopy.emptyTaskHint
+                    : timelineCopy.emptyChatHint
+              }
+            />
+          )}
         </div>
       </TimelineNowProvider>
     );
@@ -2235,33 +2284,7 @@ export function ThreadStream({
               {fresh ?? retainedStale}
             </p>
           ) : null}
-          <div className="flex flex-wrap items-center gap-2">
-            {lensProp === undefined ? (
-              <ActionGroup aria-label={timelineCopy.lensName} size="sm">
-                <ShortcutToggleButton
-                  size="sm"
-                  aria-label={timelineCopy.lensWorkName}
-                  aria-keyshortcuts="Control+Shift+4"
-                  data-timeline-lens-choice="work"
-                  isSelected={lens === 'work'}
-                  onPress={() => applyLens('work')}
-                >
-                  {timelineCopy.lensWork}
-                </ShortcutToggleButton>
-                <ShortcutToggleButton
-                  size="sm"
-                  aria-label={timelineCopy.lensFullName}
-                  aria-keyshortcuts="Control+Shift+4"
-                  data-timeline-lens-choice="full"
-                  isSelected={lens === 'full'}
-                  onPress={() => applyLens('full')}
-                >
-                  {timelineCopy.lensFull}
-                </ShortcutToggleButton>
-              </ActionGroup>
-            ) : null}
-            {shortcutHelp}
-          </div>
+          {lensToolbar}
           {!windowRuns && earlierCursor ? (
             <ActionButton
               isQuiet
