@@ -95,6 +95,7 @@ import {
   createNanoHostEffectRequest,
   deriveNanoHostSandboxDeleteRequestId,
   NANOHOST_SANDBOX_DELETE_OPERATION,
+  NanoHostEffectNotEnqueuedError,
 } from './nanohost-effect-identity.js';
 import { readNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
 import {
@@ -2448,18 +2449,26 @@ export function createWorkerTurnRunner(deps: {
         // 6. Open Sandbox on Host and verify initialized storage outcomeDigest.
         const storage = workerStorageCarriage(binding);
         // Mark admitted BEFORE executeTurnSandboxObject so an unknown creation outcome ALWAYS requires
-        // an authenticated exact_stop proof before releasing the Sandbox or Volume (A1).
+        // an authenticated exact_stop proof before releasing the Sandbox or Volume (A1). If admission
+        // proves no desired-object row was enqueued (NanoHostEffectNotEnqueuedError), reset the flag so
+        // cleanup closes the Sandbox directly via never-admitted without sending a spurious delete.
         sandboxCreateAdmitted = true;
-        const createResult = await timed('materialization', () =>
-          createTurnSandbox(hosts.objectExchange, {
-            ...{ identity, attemptId },
-            originPhysicalEpoch: slot.physicalEpoch,
-            targetId: slot.targetId,
-            create: { ...sandboxSetup, storage },
-            binding: { sandboxBindingRef, sandboxIntegrationBindingRef },
-            signal: placementController.signal,
-          })
-        );
+        let createResult: Record<string, unknown>;
+        try {
+          createResult = await timed('materialization', () =>
+            createTurnSandbox(hosts.objectExchange, {
+              ...{ identity, attemptId },
+              originPhysicalEpoch: slot.physicalEpoch,
+              targetId: slot.targetId,
+              create: { ...sandboxSetup, storage },
+              binding: { sandboxBindingRef, sandboxIntegrationBindingRef },
+              signal: placementController.signal,
+            })
+          );
+        } catch (error) {
+          if (error instanceof NanoHostEffectNotEnqueuedError) sandboxCreateAdmitted = false;
+          throw error;
+        }
 
         // The Host proves the whole storage, also a directory that a former image used.
         const initializedTargets = binding.targets.map((target) => ({
