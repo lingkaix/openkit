@@ -164,6 +164,8 @@ export type RecordHarnessResult = (result: ArrivedHarnessResult) => Promise<stri
 interface PendingHarnessCommand {
   readonly operationId: string;
   readonly operation: HarnessOperation;
+  /** Validated static body when caller passed a plain object (immediately dispatchable). */
+  readonly staticBody?: Readonly<Record<string, unknown>> | undefined;
   /** Gives the body each time that the command is about to go out, or refuses to send it. */
   readonly bodyAt: (place: HarnessCommandPlace) => Promise<Readonly<Record<string, unknown>>>;
   /** Settles when the caller has its result or no longer waits for one. */
@@ -174,6 +176,15 @@ interface PendingHarnessCommand {
   abandoned: boolean;
   resolve(result: BrokerHarnessResult): void;
   reject(error: Error): void;
+}
+
+interface PreparedHarnessCommand {
+  readonly command: PendingHarnessCommand;
+  readonly sequence: number;
+  readonly forLost: boolean;
+  state: 'pending' | 'ready' | 'failed' | 'abandoned';
+  body?: Readonly<Record<string, unknown>> | undefined;
+  refusal?: { readonly cause: unknown } | undefined;
 }
 
 interface LiveHarnessSession {
@@ -203,8 +214,8 @@ interface LiveHarnessSession {
       | undefined;
   } | null;
   resultRefused: boolean;
-  /** A poll is waiting for the body of the next command. Every other poll gets nothing meanwhile. */
-  isPreparing: boolean;
+  /** Per-session async command body preparation; never blocks sibling Harnesses on the shared poll. */
+  preparing: PreparedHarnessCommand | null;
   readonly settledByOperationId: Map<string, { readonly fingerprint: string }>;
   readonly compatibleWaiters: Array<{
     resolve(): void;
@@ -216,6 +227,7 @@ interface LiveSandboxHarnesses {
   readonly sandboxBindingRef: string;
   readonly sandboxIntegrationBindingRef: string;
   readonly sessions: Map<string, LiveHarnessSession>;
+  readonly pollWaiters: Set<() => void>;
   pollCursor: number;
   canonicalReport: string | null;
   incompatibleError: WorkerReleaseIncompatibleError | null;
@@ -663,30 +675,50 @@ export function createWorkerHarnessBroker(deps: {
     };
   }
 
-  /** Asks for the body of a command that is about to go out. It stops when nobody waits any more. */
-  async function bodyFor(
+  function notifyPollWaiters(sandbox: LiveSandboxHarnesses): void {
+    for (const wake of [...sandbox.pollWaiters]) wake();
+    sandbox.pollWaiters.clear();
+  }
+
+  /** Starts per-session async body preparation without blocking polls for sibling Harnesses. */
+  function startPreparation(
+    sandbox: LiveSandboxHarnesses,
     session: LiveHarnessSession,
-    { bodyAt, over }: PendingHarnessCommand,
-    sequence: number
-  ): Promise<{
-    readonly body?: Readonly<Record<string, unknown>>;
-    readonly refusal?: { readonly cause: unknown };
-  }> {
+    command: PendingHarnessCommand,
+    sequence: number,
+    forLost: boolean
+  ): PreparedHarnessCommand {
+    const prep: PreparedHarnessCommand = {
+      command,
+      sequence,
+      forLost,
+      state: 'pending',
+    };
+    session.preparing = prep;
     const { harnessInstanceId } = session;
-    session.isPreparing = true;
-    try {
-      return await Promise.race([
-        bodyAt({ harnessInstanceId, sequence }).then((body) => ({ body })),
-        over.then(() => ({})),
-      ]);
-    } catch (cause) {
-      return { refusal: { cause } };
-    } finally {
-      session.isPreparing = false;
-    }
+    void Promise.race([
+      command.bodyAt({ harnessInstanceId, sequence }).then(
+        (body) => ({ kind: 'ready' as const, body }),
+        (cause) => ({ kind: 'failed' as const, refusal: { cause } })
+      ),
+      command.over.then(() => ({ kind: 'abandoned' as const })),
+    ]).then((outcome) => {
+      if (outcome.kind === 'ready') {
+        prep.state = 'ready';
+        prep.body = outcome.body;
+      } else if (outcome.kind === 'failed') {
+        prep.state = 'failed';
+        prep.refusal = outcome.refusal;
+      } else {
+        prep.state = 'abandoned';
+      }
+      notifyPollWaiters(sandbox);
+    });
+    return prep;
   }
 
   function rejectHarness(session: LiveHarnessSession, error: Error): void {
+    session.preparing = null;
     const waiters = session.compatibleWaiters.splice(0);
     for (const waiter of waiters) waiter.reject(error);
     const sent = session.inflight;
@@ -719,6 +751,7 @@ export function createWorkerHarnessBroker(deps: {
           sandboxBindingRef: input.sandboxBindingRef,
           sandboxIntegrationBindingRef: input.sandboxIntegrationBindingRef,
           sessions: new Map(),
+          pollWaiters: new Set(),
           pollCursor: 0,
           canonicalReport: null,
           incompatibleError: null,
@@ -742,7 +775,7 @@ export function createWorkerHarnessBroker(deps: {
         queue: [],
         inflight: null,
         resultRefused: false,
-        isPreparing: false,
+        preparing: null,
         settledByOperationId: new Map(),
         compatibleWaiters: [],
       });
@@ -757,6 +790,7 @@ export function createWorkerHarnessBroker(deps: {
         rejectHarness(session, error);
       }
       sandbox.sessions.clear();
+      notifyPollWaiters(sandbox);
     },
 
     unregisterHarnessInstance(sandboxBindingRef, harnessInstanceId, reason) {
@@ -769,6 +803,7 @@ export function createWorkerHarnessBroker(deps: {
         sandboxesByBinding.delete(sandboxBindingRef);
       }
       rejectHarness(existing, reason ?? new Error('Harness session closed.'));
+      notifyPollWaiters(sandbox);
     },
 
     waitForCompatiblePoll(sandboxBindingRef, signal, options) {
@@ -858,31 +893,38 @@ export function createWorkerHarnessBroker(deps: {
       }
       const parseBody = (value: unknown) =>
         HarnessCommandBodySchemas[operation].parse(value) as Readonly<Record<string, unknown>>;
+      let staticBody: Readonly<Record<string, unknown>> | undefined;
       let bodyAt: PendingHarnessCommand['bodyAt'];
       if (typeof body === 'function') bodyAt = async (place) => parseBody(await body(place));
       else
         try {
-          const parsedBody = parseBody(body);
-          bodyAt = async () => parsedBody;
+          staticBody = parseBody(body);
+          bodyAt = async () => staticBody!;
         } catch (error) {
           return Promise.reject(
             new HarnessCommandUnsentError(`Invalid Harness ${operation} command.`, { cause: error })
           );
         }
+      const sandbox = sandboxesByBinding.get(sandboxBindingRef);
       return new Promise<BrokerHarnessResult>((resolve, reject) => {
         const takeBack = (): boolean => {
           const index = session.queue.indexOf(command);
           if (index < 0) return false;
           session.queue.splice(index, 1);
+          if (session.preparing?.command === command) {
+            session.preparing = null;
+          }
           command.reject(
             new HarnessCommandUnsentError(`Harness ${operation} was taken back before it was sent.`)
           );
+          if (sandbox) notifyPollWaiters(sandbox);
           return true;
         };
         const onAbort = () => {
           if (takeBack()) return;
           command.abandoned = true;
           command.reject(new Error(`Aborted while awaiting Harness ${operation}.`));
+          if (sandbox) notifyPollWaiters(sandbox);
         };
         let markOver: () => void = () => {};
         const over = new Promise<void>((done) => {
@@ -896,6 +938,7 @@ export function createWorkerHarnessBroker(deps: {
         const command: PendingHarnessCommand = {
           operationId,
           operation,
+          staticBody,
           bodyAt,
           over,
           record,
@@ -912,6 +955,7 @@ export function createWorkerHarnessBroker(deps: {
         signal?.addEventListener('abort', onAbort, { once: true });
         whileQueued?.addEventListener('abort', takeBack, { once: true });
         session.queue.push(command);
+        if (sandbox) notifyPollWaiters(sandbox);
       });
     },
 
@@ -1100,92 +1144,147 @@ export function createWorkerHarnessBroker(deps: {
 
         const harnesses = parsed.data.harnesses;
         const nothing = () => new Response(null, { status: 204 });
-        const sessions = [...sandbox.sessions.values()];
-        if (sessions.length === 0) return nothing();
-        const start = sandbox.pollCursor % sessions.length;
-        for (let offset = 0; offset < sessions.length; offset += 1) {
-          const index = (start + offset) % sessions.length;
-          const session = sessions[index]!;
-          if (
-            sandbox.sessions.get(session.harnessInstanceId) !== session ||
-            session.incompatibleError ||
-            session.resultRefused ||
-            session.isPreparing ||
-            session.inflight?.result
-          )
-            continue;
-          const advertised = harnesses?.find(
-            (entry) => entry.harnessInstanceId === session.harnessInstanceId
-          );
-          // A Harness currently executing a command or retrying its result must not receive a
-          // duplicate or successor command, while sibling Harnesses in the Sandbox proceed freely.
-          if (advertised?.busy) continue;
-          // Each Harness works on one command at a time and reports the number that it expects next.
-          const expects = (sequence: number): boolean =>
-            harnesses !== undefined &&
-            (advertised === undefined ? sequence === 0 : advertised.nextSequence === sequence);
-          const lost = session.inflight;
-          if (lost?.command.abandoned) {
-            // Nobody waits for this command any more, so it never goes out again. A Harness that still
-            // expects its number did not get it, and the next command takes the number: otherwise no
-            // command, also no interrupt, could ever follow. A Harness that did get it after all refuses
-            // the number or gives a result that Core refuses. A peer without numbers asks for more work
-            // only after it is done with the last command.
-            if (expects(lost.envelope.sequence)) session.nextSequence = lost.envelope.sequence;
-            else if (harnesses !== undefined) continue;
-            session.inflight = null;
-          } else if (lost) {
-            // A command that did not arrive goes out again exactly as it was, never as another one.
-            if (!expects(lost.envelope.sequence)) continue;
-            const { sequence } = lost.envelope;
-            const { refusal } = await bodyFor(session, lost.command, sequence);
+        const requestSignal = c.req.raw.signal;
+        for (;;) {
+          const sessions = [...sandbox.sessions.values()];
+          if (sessions.length === 0) return nothing();
+          const start = sandbox.pollCursor % sessions.length;
+          let hasPendingPreparation = false;
+          for (let offset = 0; offset < sessions.length; offset += 1) {
+            const index = (start + offset) % sessions.length;
+            const session = sessions[index]!;
             if (
               sandbox.sessions.get(session.harnessInstanceId) !== session ||
-              session.inflight !== lost
+              session.incompatibleError ||
+              session.resultRefused ||
+              session.inflight?.result
             )
               continue;
-            if (!refusal && !lost.command.abandoned) {
-              sandbox.pollCursor = (index + 1) % sessions.length;
-              return c.json(lost.envelope, 200);
+            const advertised = harnesses?.find(
+              (entry) => entry.harnessInstanceId === session.harnessInstanceId
+            );
+            // A Harness currently executing a command or retrying its result must not receive a
+            // duplicate or successor command, while sibling Harnesses in the Sandbox proceed freely.
+            if (advertised?.busy) continue;
+            // Each Harness works on one command at a time and reports the number that it expects next.
+            const expects = (sequence: number): boolean =>
+              harnesses !== undefined &&
+              (advertised === undefined ? sequence === 0 : advertised.nextSequence === sequence);
+            const lost = session.inflight;
+            if (lost?.command.abandoned) {
+              // Nobody waits for this command any more, so it never goes out again. A Harness that still
+              // expects its number did not get it, and the next command takes the number: otherwise no
+              // command, also no interrupt, could ever follow. A Harness that did get it after all refuses
+              // the number or gives a result that Core refuses. A peer without numbers asks for more work
+              // only after it is done with the last command.
+              if (expects(lost.envelope.sequence)) session.nextSequence = lost.envelope.sequence;
+              else if (harnesses !== undefined) continue;
+              if (session.preparing?.command === lost.command) session.preparing = null;
+              session.inflight = null;
+            } else if (lost) {
+              // A command that did not arrive goes out again exactly as it was, never as another one.
+              if (!expects(lost.envelope.sequence)) continue;
+              const { sequence } = lost.envelope;
+              if (lost.command.staticBody !== undefined) {
+                if (!lost.command.abandoned) {
+                  sandbox.pollCursor = (index + 1) % sessions.length;
+                  return c.json(lost.envelope, 200);
+                }
+                continue;
+              }
+              const prep =
+                session.preparing &&
+                session.preparing.command === lost.command &&
+                session.preparing.sequence === sequence &&
+                session.preparing.forLost
+                  ? session.preparing
+                  : startPreparation(sandbox, session, lost.command, sequence, true);
+              if (prep.state === 'pending') {
+                hasPendingPreparation = true;
+                continue;
+              }
+              session.preparing = null;
+              if (
+                sandbox.sessions.get(session.harnessInstanceId) !== session ||
+                session.inflight !== lost
+              )
+                continue;
+              if (prep.state === 'ready' && !lost.command.abandoned) {
+                sandbox.pollCursor = (index + 1) % sessions.length;
+                return c.json(lost.envelope, 200);
+              }
+              // It went out once already, so this is not a proof that it had no effect.
+              lost.command.abandoned = true;
+              lost.command.reject(
+                new Error(`Harness ${lost.command.operation} may not be sent again.`, prep.refusal)
+              );
+              continue;
             }
-            // It went out once already, so this is not a proof that it had no effect.
-            lost.command.abandoned = true;
-            lost.command.reject(
-              new Error(`Harness ${lost.command.operation} may not be sent again.`, refusal)
-            );
-            continue;
+            const sequence = session.nextSequence;
+            const command = session.queue[0];
+            if (!command || (harnesses !== undefined && !expects(sequence))) continue;
+            let body: Readonly<Record<string, unknown>> | undefined;
+            if (command.staticBody !== undefined) {
+              body = command.staticBody;
+            } else {
+              const prep =
+                session.preparing &&
+                session.preparing.command === command &&
+                session.preparing.sequence === sequence &&
+                !session.preparing.forLost
+                  ? session.preparing
+                  : startPreparation(sandbox, session, command, sequence, false);
+              if (prep.state === 'pending') {
+                hasPendingPreparation = true;
+                continue;
+              }
+              session.preparing = null;
+              if (
+                sandbox.sessions.get(session.harnessInstanceId) !== session ||
+                session.queue[0] !== command
+              )
+                continue;
+              if (prep.state !== 'ready' || !prep.body) {
+                session.queue.shift();
+                command.reject(
+                  new HarnessCommandUnsentError(
+                    `Harness ${command.operation} was not sent.`,
+                    prep.refusal
+                  )
+                );
+                continue;
+              }
+              body = prep.body;
+            }
+            session.queue.shift();
+            const envelope = HarnessCommandEnvelopeSchema.parse({
+              schemaVersion: 2,
+              harnessInstanceId: session.harnessInstanceId,
+              operationId: command.operationId,
+              sequence,
+              operation: command.operation,
+              body,
+            });
+            session.nextSequence = sequence + 1;
+            session.inflight = { command, envelope };
+            sandbox.pollCursor = (index + 1) % sessions.length;
+            return c.json(envelope, 200);
           }
-          const sequence = session.nextSequence;
-          const command = session.queue[0];
-          if (!command || (harnesses !== undefined && !expects(sequence))) continue;
-          const { body, refusal } = await bodyFor(session, command, sequence);
-          // It was taken back, or the session ended, while its body was prepared.
-          if (
-            sandbox.sessions.get(session.harnessInstanceId) !== session ||
-            session.queue[0] !== command
-          )
-            continue;
-          session.queue.shift();
-          if (!body) {
-            command.reject(
-              new HarnessCommandUnsentError(`Harness ${command.operation} was not sent.`, refusal)
-            );
-            continue;
-          }
-          const envelope = HarnessCommandEnvelopeSchema.parse({
-            schemaVersion: 2,
-            harnessInstanceId: session.harnessInstanceId,
-            operationId: command.operationId,
-            sequence,
-            operation: command.operation,
-            body,
+          if (!hasPendingPreparation || requestSignal.aborted) return nothing();
+          await new Promise<void>((resolve) => {
+            const onWake = () => {
+              requestSignal.removeEventListener('abort', onAbort);
+              sandbox.pollWaiters.delete(onWake);
+              resolve();
+            };
+            const onAbort = () => {
+              sandbox.pollWaiters.delete(onWake);
+              resolve();
+            };
+            sandbox.pollWaiters.add(onWake);
+            requestSignal.addEventListener('abort', onAbort, { once: true });
           });
-          session.nextSequence = sequence + 1;
-          session.inflight = { command, envelope };
-          sandbox.pollCursor = (index + 1) % sessions.length;
-          return c.json(envelope, 200);
         }
-        return nothing();
       });
 
       app.post('/worker-control/harness/result', async (c) => {
