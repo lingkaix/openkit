@@ -11,15 +11,15 @@ use tokio::time::Instant;
 use super::core_connection_loss_tests::on_a_wide_stack;
 use super::session_test_peer::FixtureRoot;
 use super::test_support::session_fixture::{
-    CorePeer, CreateFault, Reply, admit, desired, exchange, join_fixture_create, next_exit,
-    open_session, post_docker_container_create, sandbox, sandbox_with_polling_worker,
-    second_sandbox, status, third_sandbox_on_storage_two,
+    CorePeer, CreateFault, HealthMode, Reply, StockGatewayPeer, admit, desired, exchange,
+    join_fixture_create, next_exit, open_session, post_docker_container_create, sandbox,
+    sandbox_with_polling_worker, second_sandbox, status, third_sandbox_on_storage_two,
 };
 use crate::contract::{HostDesiredObject, HostObjectKind, HostObjectWant};
-use crate::epoch_runtime::EpochCoordinator;
+use crate::epoch_runtime::{EpochCoordinator, GatewayHealthSignals, GatewayHealthWatchConfig};
 use crate::exec_core::{
     AttemptExitNotice, AttemptResidue, AttemptReturns, Clock, ControlAction, ControlEvent,
-    ExecutorOutcome,
+    ExecutorOutcome, ManualClock,
 };
 
 /// When Core withdraws the Sandbox whose Create stays open.
@@ -780,4 +780,613 @@ fn unprovable_stops_fail_closed_and_keep_the_epoch_healthy() {
             assert!(!root.0.join("fence-started").exists());
         });
     }
+}
+
+/// Drives one silent `/Health` probe cycle on `ManualClock` (advance to cadence, await fresh RPC
+/// arrival at `StockGatewayPeer`, advance 10 s timeout, await `on_probe` completion).
+async fn step_silent_health_probe(
+    clock: &ManualClock,
+    gateway: &StockGatewayPeer,
+    signals: &GatewayHealthSignals,
+    probe_index: u64,
+    advance_before_probe: Duration,
+) {
+    clock.advance(advance_before_probe);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        gateway.wait_for_health_calls(probe_index as usize),
+    )
+    .await
+    .expect("fresh /Health probe must arrive at Gateway");
+    clock.advance(Duration::from_secs(10));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        signals.wait_for_completed_probes(probe_index),
+    )
+    .await
+    .expect("silent /Health probe must time out at 10 s");
+}
+
+/// Drives one replying `/Health` probe cycle on `ManualClock`.
+async fn step_reply_health_probe(
+    clock: &ManualClock,
+    gateway: &StockGatewayPeer,
+    signals: &GatewayHealthSignals,
+    probe_index: u64,
+    advance_before_probe: Duration,
+) {
+    clock.advance(advance_before_probe);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        gateway.wait_for_health_calls(probe_index as usize),
+    )
+    .await
+    .expect("fresh /Health probe must arrive at Gateway");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        signals.wait_for_completed_probes(probe_index),
+    )
+    .await
+    .expect("replying /Health probe must complete");
+}
+
+/// Case 1: Slow-disk silence (180 s, > 90 s idle bound and < 300 s active bound) suspends ONLY new
+/// Sandbox starts (`waitsFor: ["gateway:health"]`, zero `CreateSandbox` sent while slot 2 is free),
+/// keeps the running Worker polling Core with `health.status == "healthy"` and no `fence-started`,
+/// and resumes normal starts as soon as `/Health` answers `Healthy`.
+#[test]
+fn a_silent_gateway_suspends_new_sandboxes_and_keeps_running_workers_through_slow_disk_writes() {
+    on_a_wide_stack(|| async {
+        let root = FixtureRoot::new("gw-silent-slow-disk");
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        coordinator.fixture_empty_stop_daemon(&root.0);
+        coordinator.fixture_invalidation_reports(&root.0);
+        coordinator.fixture_image_probe("/usr/bin/true".into());
+        let (working, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
+        let (second, second_name) = second_sandbox(&mut coordinator, &root.0);
+        let working_id = working["id"].as_str().unwrap().to_owned();
+        let second_id = second["id"].as_str().unwrap().to_owned();
+
+        let clock = Arc::new(ManualClock::new(0));
+        let _watch_abort = coordinator.fixture_start_gateway_health_watch(
+            gateway.endpoint.clone(),
+            GatewayHealthWatchConfig::production(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        let signals = coordinator.gateway_health_signals();
+        let send_second = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let send_second_peer = Arc::clone(&send_second);
+        let working_peer = working.clone();
+        let second_peer = second.clone();
+
+        let mut peer = CorePeer::start(move |seen, _| {
+            if seen.path.ends_with("/worker-control/harness/poll") {
+                return Reply::Status(204);
+            }
+            if send_second_peer.load(Ordering::Acquire) {
+                exchange(seen, 2, &[working_peer.clone(), second_peer.clone()])
+            } else {
+                exchange(seen, 1, std::slice::from_ref(&working_peer))
+            }
+        })
+        .await;
+
+        let host = crate::run_sessions_fixture(
+            crate::tests::loopback_session_inputs(&root.0, &peer.url),
+            coordinator,
+            None,
+            Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
+        );
+        let scenario = async {
+            // Wait until Worker 1 is running and polling Core (slot 2 remains free).
+            loop {
+                let seen = peer.seen();
+                let running = seen
+                    .iter()
+                    .rfind(|r| r.body["objects"].is_array())
+                    .and_then(|r| status(r, &working_id))
+                    .and_then(|e| e["phase"].as_str())
+                    == Some("running");
+                if running && gateway.answered_polls.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                peer.version.changed().await.unwrap();
+            }
+            // Wait until SessionControlLoop syncs active_work = true.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !signals.has_active_work() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("active_work must be true while Worker 1 runs");
+
+            // Gateway stops answering /Health.
+            gateway.set_health_mode(HealthMode::Silent);
+            // Probe 1 at t=15s -> timeout at t=25s (not yet suspected).
+            step_silent_health_probe(&clock, &gateway, &signals, 1, Duration::from_secs(15)).await;
+            assert!(!signals.is_suspected());
+            // Probe 2 at t=30s -> timeout at t=40s -> suspicion engages.
+            step_silent_health_probe(&clock, &gateway, &signals, 2, Duration::from_secs(5)).await;
+            assert!(signals.is_suspected());
+
+            // Now Core requests Sandbox 2 while slot 2 is FREE: Host must queue it with
+            // waitsFor=["gateway:health"] and send ZERO CreateSandbox RPCs for it.
+            send_second.store(true, Ordering::Release);
+            let polls_before = gateway.answered_polls.load(Ordering::SeqCst);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let seen = peer.seen();
+                    if let Some(last) = seen.iter().rfind(|r| r.body["objects"].is_array())
+                        && let Some(entry) = status(last, &second_id)
+                        && entry["phase"] == json!("queued")
+                        && entry["waitsFor"] == json!(["gateway:health"])
+                    {
+                        assert_eq!(last.body["health"]["status"], json!("healthy"));
+                        break;
+                    }
+                    peer.version.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("Sandbox 2 must report queued waiting on gateway:health");
+            assert_eq!(
+                gateway.calls_for("CreateSandbox", &second_name),
+                0,
+                "suspicion must not send CreateSandbox to a silent Gateway"
+            );
+
+            // Continue silent probes across 180 s (probes 3..13: t=55..205s, continuous 180 s
+            // since first failure at t=25s; well past 90 s idle bound and below 300 s active).
+            for probe in 3..=13_u64 {
+                step_silent_health_probe(&clock, &gateway, &signals, probe, Duration::from_secs(5))
+                    .await;
+            }
+            assert!(signals.is_suspected());
+            assert!(!root.0.join("fence-started").exists());
+            assert_eq!(gateway.calls_for("CreateSandbox", &second_name), 0);
+            // Worker 1 kept polling Core throughout the 180 s silence.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while gateway.answered_polls.load(Ordering::SeqCst) <= polls_before {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("Worker 1 must keep polling Core during 180 s Gateway silence");
+
+            // Gateway recovers: next fresh /Health probe clears suspicion and starts Sandbox 2.
+            gateway.set_health_mode(HealthMode::Healthy);
+            step_reply_health_probe(&clock, &gateway, &signals, 14, Duration::from_secs(5)).await;
+            assert!(!signals.is_suspected());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let seen = peer.seen();
+                    if let Some(last) = seen.iter().rfind(|r| r.body["objects"].is_array())
+                        && status(last, &second_id).and_then(|e| e["phase"].as_str())
+                            == Some("running")
+                        && status(last, &working_id).and_then(|e| e["phase"].as_str())
+                            == Some("running")
+                    {
+                        break;
+                    }
+                    peer.version.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("Sandbox 2 must start and reach running once Gateway health recovers");
+            assert_eq!(gateway.calls_for("CreateSandbox", &second_name), 1);
+            assert!(!root.0.join("fence-started").exists());
+        };
+        tokio::select! {
+            result = host => panic!(
+                "Host ended during survivable slow-disk silence: {}",
+                result.unwrap_err()
+            ),
+            () = scenario => {}
+        }
+    });
+}
+
+/// Case 2a, 2b, 2c: Continuous not-healthy Gateway fences at 90 s while idle, fences at 300 s while
+/// a Worker runs, and when the last Worker finishes after 90 s (>= 90 s, < 300 s) the same 90 s
+/// idle rule fences immediately without waiting for 300 s.
+#[test]
+fn a_sustained_unhealthy_gateway_fences_at_90s_idle_and_300s_active_and_on_last_worker_end() {
+    on_a_wide_stack(|| async {
+        // Subcase 2a: Idle (0 Workers, 0 image writes) -> fences at 90 s with HealthCheckFailed.
+        {
+            let root = FixtureRoot::new("gw-fence-idle-90s");
+            let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+            coordinator.fixture_empty_stop_daemon(&root.0);
+            coordinator.fixture_invalidation_reports(&root.0);
+            let (_, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
+            gateway.set_health_mode(HealthMode::Silent);
+            let clock = Arc::new(ManualClock::new(0));
+            let _watch_abort = coordinator.fixture_start_gateway_health_watch(
+                gateway.endpoint.clone(),
+                GatewayHealthWatchConfig::production(),
+                Arc::clone(&clock) as Arc<dyn Clock>,
+            );
+            let signals = coordinator.gateway_health_signals();
+            let mut peer = CorePeer::start(|seen, _| exchange(seen, 1, &[])).await;
+            let host = crate::run_sessions_fixture(
+                crate::tests::loopback_session_inputs(&root.0, &peer.url),
+                coordinator,
+                None,
+                Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
+            );
+            tokio::pin!(host);
+            // Wait for initial empty exchange and drive probes 1..6 while polling host.
+            let drive_before_fence = async {
+                loop {
+                    if peer.seen().iter().any(|r| r.body["objects"].is_array()) {
+                        break;
+                    }
+                    peer.version.changed().await.unwrap();
+                }
+                // Probe 1 at t=15s -> t=25s (elapsed 0s); probes 2..6 at t=40,55,70,85,100s (elapsed 75s).
+                step_silent_health_probe(&clock, &gateway, &signals, 1, Duration::from_secs(15))
+                    .await;
+                for probe in 2..=6_u64 {
+                    step_silent_health_probe(&clock, &gateway, &signals, probe, Duration::from_secs(5))
+                        .await;
+                }
+                assert!(!root.0.join("fence-started").exists());
+            };
+            tokio::select! {
+                result = &mut host => panic!("Host ended before 90 s idle fence: {}", result.unwrap_err()),
+                () = drive_before_fence => {}
+            }
+            // Probe 7 at t=105s -> timeout at t=115s (115 - 25 = 90 s >= 90 s) -> fences!
+            let (host_res, ()) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(5), &mut host),
+                step_silent_health_probe(&clock, &gateway, &signals, 7, Duration::from_secs(5)),
+            );
+            let err = host_res
+                .expect("idle 90 s fence must end Host")
+                .expect_err("idle 90 s fence is terminal");
+            assert!(root.0.join("fence-started").is_file());
+            let crate::NanoHostRunFailure::OuterSession(failure) = err else {
+                panic!("expected outer-session terminal failure, got {err}");
+            };
+            assert_eq!(
+                failure.member_failure().map(|f| f.journal_tokens()),
+                Some(
+                    "subject=openshell-gateway observation=proof-unavailable proof=health-check-failed"
+                        .to_owned()
+                )
+            );
+        }
+
+        // Subcase 2b: Active Worker -> stays alive past 90 s and up to 285 s, then fences at 300 s.
+        {
+            let root = FixtureRoot::new("gw-fence-active-300s");
+            let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+            coordinator.fixture_empty_stop_daemon(&root.0);
+            coordinator.fixture_invalidation_reports(&root.0);
+            coordinator.fixture_image_probe("/usr/bin/true".into());
+            let (working, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
+            let working_id = working["id"].as_str().unwrap().to_owned();
+            let clock = Arc::new(ManualClock::new(0));
+            let _watch_abort = coordinator.fixture_start_gateway_health_watch(
+                gateway.endpoint.clone(),
+                GatewayHealthWatchConfig::production(),
+                Arc::clone(&clock) as Arc<dyn Clock>,
+            );
+            let signals = coordinator.gateway_health_signals();
+            let working_peer = working.clone();
+            let mut peer = CorePeer::start(move |seen, _| {
+                if seen.path.ends_with("/worker-control/harness/poll") {
+                    return Reply::Status(204);
+                }
+                exchange(seen, 1, std::slice::from_ref(&working_peer))
+            })
+            .await;
+            let host = crate::run_sessions_fixture(
+                crate::tests::loopback_session_inputs(&root.0, &peer.url),
+                coordinator,
+                None,
+                Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
+            );
+            tokio::pin!(host);
+            let drive_active_to_300s = async {
+                loop {
+                    if peer
+                        .seen()
+                        .iter()
+                        .rfind(|r| r.body["objects"].is_array())
+                        .and_then(|r| status(r, &working_id))
+                        .and_then(|e| e["phase"].as_str())
+                        == Some("running")
+                        && signals.has_active_work()
+                    {
+                        break;
+                    }
+                    peer.version.changed().await.unwrap();
+                }
+                gateway.set_health_mode(HealthMode::Silent);
+                // Probe 1 -> t=25s (elapsed 0); probes 2..20 -> t=310s (elapsed 285s < 300s).
+                step_silent_health_probe(&clock, &gateway, &signals, 1, Duration::from_secs(15))
+                    .await;
+                for probe in 2..=20_u64 {
+                    step_silent_health_probe(&clock, &gateway, &signals, probe, Duration::from_secs(5))
+                        .await;
+                }
+                assert!(!root.0.join("fence-started").exists());
+            };
+            tokio::select! {
+                result = &mut host => panic!("Host ended before 300 s active fence: {}", result.unwrap_err()),
+                () = drive_active_to_300s => {}
+            }
+            // Probe 21 -> t=325s (elapsed 300s >= 300s) -> fences!
+            let (host_res, ()) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(5), &mut host),
+                step_silent_health_probe(&clock, &gateway, &signals, 21, Duration::from_secs(5)),
+            );
+            let err = host_res
+                .expect("active 300 s fence must end Host")
+                .expect_err("active 300 s fence is terminal");
+            assert!(root.0.join("fence-started").is_file());
+            let crate::NanoHostRunFailure::OuterSession(failure) = err else {
+                panic!("expected outer-session terminal failure, got {err}");
+            };
+            assert_eq!(
+                failure.member_failure().map(|f| f.journal_tokens()),
+                Some(
+                    "subject=openshell-gateway observation=proof-unavailable proof=health-check-failed"
+                        .to_owned()
+                )
+            );
+        }
+
+        // Subcase 2c: Worker runs past 90 s (to 120 s), then finishes cleanly -> same 90 s idle
+        // rule fences immediately without advancing to 300 s.
+        {
+            let root = FixtureRoot::new("gw-fence-last-worker-end");
+            let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+            coordinator.fixture_empty_stop_daemon(&root.0);
+            coordinator.fixture_invalidation_reports(&root.0);
+            coordinator.fixture_image_probe("/usr/bin/true".into());
+            let (working, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
+            let working_id = working["id"].as_str().unwrap().to_owned();
+            let mut withdrawn = working.clone();
+            withdrawn["want"] = json!("absent");
+            let clock = Arc::new(ManualClock::new(0));
+            let _watch_abort = coordinator.fixture_start_gateway_health_watch(
+                gateway.endpoint.clone(),
+                GatewayHealthWatchConfig::production(),
+                Arc::clone(&clock) as Arc<dyn Clock>,
+            );
+            let signals = coordinator.gateway_health_signals();
+            let stop_worker = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_worker_peer = Arc::clone(&stop_worker);
+            let working_peer = working.clone();
+            let withdrawn_peer = withdrawn.clone();
+            let mut peer = CorePeer::start(move |seen, _| {
+                if seen.path.ends_with("/worker-control/harness/poll") {
+                    return Reply::Status(204);
+                }
+                if stop_worker_peer.load(Ordering::Acquire) {
+                    exchange(seen, 2, std::slice::from_ref(&withdrawn_peer))
+                } else {
+                    exchange(seen, 1, std::slice::from_ref(&working_peer))
+                }
+            })
+            .await;
+            let host = crate::run_sessions_fixture(
+                crate::tests::loopback_session_inputs(&root.0, &peer.url),
+                coordinator,
+                None,
+                Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
+            );
+            tokio::pin!(host);
+            let drive_past_90s = async {
+                loop {
+                    if peer
+                        .seen()
+                        .iter()
+                        .rfind(|r| r.body["objects"].is_array())
+                        .and_then(|r| status(r, &working_id))
+                        .and_then(|e| e["phase"].as_str())
+                        == Some("running")
+                        && signals.has_active_work()
+                    {
+                        break;
+                    }
+                    peer.version.changed().await.unwrap();
+                }
+                gateway.set_health_mode(HealthMode::Silent);
+                // Probe 1 -> t=25s; probes 2..9 -> t=145s (elapsed 120s >= 90s, < 300s).
+                step_silent_health_probe(&clock, &gateway, &signals, 1, Duration::from_secs(15))
+                    .await;
+                for probe in 2..=9_u64 {
+                    step_silent_health_probe(&clock, &gateway, &signals, probe, Duration::from_secs(5))
+                        .await;
+                }
+                assert!(!root.0.join("fence-started").exists());
+            };
+            tokio::select! {
+                result = &mut host => panic!("Host ended before last Worker stopped: {}", result.unwrap_err()),
+                () = drive_past_90s => {}
+            }
+            // Withdraw Worker 1 -> once it stops cleanly, active_work flips false and the 90 s rule
+            // fences IMMEDIATELY without advancing clock past 145 s.
+            stop_worker.store(true, Ordering::Release);
+            let err = tokio::time::timeout(Duration::from_secs(10), &mut host)
+                .await
+                .expect("finishing last Worker past 90 s unhealthy must fence immediately")
+                .expect_err("fence is terminal");
+            assert!(root.0.join("fence-started").is_file());
+            let crate::NanoHostRunFailure::OuterSession(failure) = err else {
+                panic!("expected outer-session terminal failure, got {err}");
+            };
+            assert_eq!(
+                failure.member_failure().map(|f| f.journal_tokens()),
+                Some(
+                    "subject=openshell-gateway observation=proof-unavailable proof=health-check-failed"
+                        .to_owned()
+                )
+            );
+        }
+    });
+}
+
+/// Case 3: A definite `/Health` reply carrying a wrong release version ends the Epoch immediately.
+#[test]
+fn a_gateway_health_wrong_release_fences_epoch_immediately() {
+    on_a_wide_stack(|| async {
+        let root = FixtureRoot::new("gw-health-wrong-release");
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        coordinator.fixture_empty_stop_daemon(&root.0);
+        coordinator.fixture_invalidation_reports(&root.0);
+        let (_, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
+        gateway.set_health_mode(HealthMode::WrongVersion("0.0.0-wrong-release".into()));
+        let clock = Arc::new(ManualClock::new(0));
+        let _watch_abort = coordinator.fixture_start_gateway_health_watch(
+            gateway.endpoint.clone(),
+            GatewayHealthWatchConfig::production(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        let signals = coordinator.gateway_health_signals();
+        let mut peer = CorePeer::start(|seen, _| exchange(seen, 1, &[])).await;
+        let host = crate::run_sessions_fixture(
+            crate::tests::loopback_session_inputs(&root.0, &peer.url),
+            coordinator,
+            None,
+            Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
+        );
+        tokio::pin!(host);
+        let wait_ready = async {
+            loop {
+                if peer.seen().iter().any(|r| r.body["objects"].is_array()) {
+                    break;
+                }
+                peer.version.changed().await.unwrap();
+            }
+        };
+        tokio::select! {
+            result = &mut host => panic!("Host ended before wrong-release probe: {}", result.unwrap_err()),
+            () = wait_ready => {}
+        }
+        // Single first probe sees wrong version and fences immediately.
+        let (host_res, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), &mut host),
+            step_reply_health_probe(&clock, &gateway, &signals, 1, Duration::from_secs(15)),
+        );
+        let err = host_res
+            .expect("wrong release version must fence immediately")
+            .expect_err("wrong release fence is terminal");
+        assert!(root.0.join("fence-started").is_file());
+        let crate::NanoHostRunFailure::OuterSession(failure) = err else {
+            panic!("expected outer-session terminal failure, got {err}");
+        };
+        assert_eq!(failure.reason(), "nanohost epoch member failed");
+    });
+}
+
+/// Case 4: `NotServing` and gRPC refusal count identically toward the 2-probe suspicion rule,
+/// while a single transient failure followed by `Healthy` resets without engaging suspicion.
+#[test]
+fn gateway_not_serving_and_refused_count_same_and_single_transient_resets() {
+    on_a_wide_stack(|| async {
+        let root = FixtureRoot::new("gw-health-not-serving-refused");
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        coordinator.fixture_empty_stop_daemon(&root.0);
+        coordinator.fixture_invalidation_reports(&root.0);
+        let (_, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
+        let clock = Arc::new(ManualClock::new(0));
+        let _watch_abort = coordinator.fixture_start_gateway_health_watch(
+            gateway.endpoint.clone(),
+            GatewayHealthWatchConfig::production(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        let signals = coordinator.gateway_health_signals();
+
+        // Single NotServing followed by Healthy resets cleanly (zero suspicion).
+        gateway.set_health_mode(HealthMode::NotServing);
+        step_reply_health_probe(&clock, &gateway, &signals, 1, Duration::from_secs(15)).await;
+        assert!(!signals.is_suspected());
+        gateway.set_health_mode(HealthMode::Healthy);
+        step_reply_health_probe(&clock, &gateway, &signals, 2, Duration::from_secs(15)).await;
+        assert!(!signals.is_suspected());
+
+        // NotServing then Refused (2 consecutive non-healthy) engages suspicion, then Healthy clears.
+        gateway.set_health_mode(HealthMode::NotServing);
+        step_reply_health_probe(&clock, &gateway, &signals, 3, Duration::from_secs(15)).await;
+        assert!(!signals.is_suspected());
+        gateway.set_health_mode(HealthMode::Refused);
+        step_reply_health_probe(&clock, &gateway, &signals, 4, Duration::from_secs(15)).await;
+        assert!(signals.is_suspected());
+        gateway.set_health_mode(HealthMode::Healthy);
+        step_reply_health_probe(&clock, &gateway, &signals, 5, Duration::from_secs(15)).await;
+        assert!(!signals.is_suspected());
+        assert!(!root.0.join("fence-started").exists());
+    });
+}
+
+/// Case 5: Unexpected termination of the Gateway health watch clears suspicion immediately and
+/// fences the Epoch so new Sandboxes can never wait forever in `waitsFor: ["gateway:health"]`.
+#[test]
+fn gateway_health_watch_unexpected_exit_clears_suspicion_and_fences_epoch() {
+    on_a_wide_stack(|| async {
+        let root = FixtureRoot::new("gw-health-watch-exit");
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        coordinator.fixture_empty_stop_daemon(&root.0);
+        coordinator.fixture_invalidation_reports(&root.0);
+        let (_, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
+        gateway.set_health_mode(HealthMode::Refused);
+        let clock = Arc::new(ManualClock::new(0));
+        let watch_abort = coordinator.fixture_start_gateway_health_watch(
+            gateway.endpoint.clone(),
+            GatewayHealthWatchConfig::production(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        let signals = coordinator.gateway_health_signals();
+        let mut peer = CorePeer::start(|seen, _| exchange(seen, 1, &[])).await;
+        let host = crate::run_sessions_fixture(
+            crate::tests::loopback_session_inputs(&root.0, &peer.url),
+            coordinator,
+            None,
+            Instant::now() + crate::STARTUP_READINESS_HARD_LIMIT,
+        );
+        tokio::pin!(host);
+        let wait_and_suspect = async {
+            loop {
+                if peer.seen().iter().any(|r| r.body["objects"].is_array()) {
+                    break;
+                }
+                peer.version.changed().await.unwrap();
+            }
+            // Engage suspicion via 2 refused probes.
+            step_reply_health_probe(&clock, &gateway, &signals, 1, Duration::from_secs(15)).await;
+            step_reply_health_probe(&clock, &gateway, &signals, 2, Duration::from_secs(15)).await;
+            assert!(signals.is_suspected());
+        };
+        tokio::select! {
+            result = &mut host => panic!("Host ended before unexpected watch abort: {}", result.unwrap_err()),
+            () = wait_and_suspect => {}
+        }
+
+        // Unexpected watch exit: HealthWatchGuard clears suspicion AND fences the Epoch.
+        watch_abort.abort();
+        let err = tokio::time::timeout(Duration::from_secs(5), &mut host)
+            .await
+            .expect("unexpected watch exit must fence the Epoch")
+            .expect_err("unexpected watch exit is terminal");
+        assert!(
+            !signals.is_suspected(),
+            "suspicion must be cleared when health watch ends"
+        );
+        assert!(root.0.join("fence-started").is_file());
+        let crate::NanoHostRunFailure::OuterSession(failure) = err else {
+            panic!("expected outer-session terminal failure, got {err}");
+        };
+        assert_eq!(
+            failure.member_failure().map(|f| f.journal_tokens()),
+            Some(
+                "subject=openshell-gateway observation=proof-unavailable proof=monitor-disconnected"
+                    .to_owned()
+            )
+        );
+    });
 }

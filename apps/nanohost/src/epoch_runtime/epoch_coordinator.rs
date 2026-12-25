@@ -19,9 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-#[cfg(test)]
-use std::time::Instant;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{Context, KeyValue};
@@ -49,8 +47,9 @@ use super::fault::{
     member_failure_from_child_wait,
 };
 use super::fault::{
-    EpochFault, EpochIncarnationBindings, FenceCompletionLatch, MemberFailureSignal,
-    OPENKIT_NANOHOST_SLICE, SandboxIncarnation,
+    EpochFault, EpochIncarnationBindings, FenceCompletionLatch, GATEWAY_HEALTH_ACTIVE_FENCE_LIMIT,
+    GATEWAY_HEALTH_IDLE_FENCE_LIMIT, GATEWAY_HEALTH_INTERVAL, GATEWAY_HEALTH_SUSPICION_THRESHOLD,
+    GATEWAY_HEALTH_TIMEOUT, MemberFailureSignal, OPENKIT_NANOHOST_SLICE, SandboxIncarnation,
 };
 #[cfg(test)]
 use super::fixtures::tests::{
@@ -71,7 +70,9 @@ use crate::contract::{RuntimeEffectKind, StorageAttachmentRequest};
 use crate::durable_store::ImageStore;
 use crate::exec_core::{SystemClock, WriterAbsenceProof};
 
-use super::openshell_client::{HarnessTaskHandles, NanoHostOpenShellClient};
+use super::openshell_client::{
+    GatewayHealthProbeOutcome, GatewayHealthTarget, HarnessTaskHandles, NanoHostOpenShellClient,
+};
 use crate::durable_store::PersistentVolumeStore;
 
 #[cfg(test)]
@@ -714,6 +715,199 @@ pub struct EpochCoordinator {
     pub fixture_storage_layout: Option<crate::durable_store::ImageStorageLayout>,
 }
 
+/// Lock-free signals shared between `EpochMemberMonitor`'s Gateway health watch and `HostControl`.
+#[derive(Clone)]
+pub(crate) struct GatewayHealthSignals {
+    suspected: Arc<AtomicBool>,
+    active_work: Arc<AtomicBool>,
+    active_work_notify: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    completed_probes: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    probe_notify: Arc<tokio::sync::Notify>,
+}
+
+impl GatewayHealthSignals {
+    pub(crate) fn new() -> Self {
+        Self {
+            suspected: Arc::new(AtomicBool::new(false)),
+            active_work: Arc::new(AtomicBool::new(false)),
+            active_work_notify: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            completed_probes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(test)]
+            probe_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_probe_completed(&self) {
+        self.completed_probes.fetch_add(1, Ordering::AcqRel);
+        self.probe_notify.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_completed_probes(&self, at_least: u64) {
+        loop {
+            let notified = self.probe_notify.notified();
+            if self.completed_probes.load(Ordering::Acquire) >= at_least {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn is_suspected(&self) -> bool {
+        self.suspected.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_suspected(&self, suspected: bool) {
+        self.suspected.store(suspected, Ordering::Release);
+    }
+
+    pub(crate) fn has_active_work(&self) -> bool {
+        self.active_work.load(Ordering::Acquire)
+    }
+
+    /// Updates active work (`Running` Sandbox or active `exec:image` write) and wakes the health
+    /// watch immediately when the last active work ends so the idle fence bound applies without delay.
+    pub(crate) fn set_active_work(&self, active: bool) {
+        let previous = self.active_work.swap(active, Ordering::AcqRel);
+        if previous && !active {
+            self.active_work_notify.notify_waiters();
+        }
+    }
+}
+
+/// Bounds for the single fresh-connection Gateway `/Health` watch inside `EpochMemberMonitor`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GatewayHealthWatchConfig {
+    pub(crate) interval: Duration,
+    pub(crate) timeout: Duration,
+    pub(crate) idle_fence_limit: Duration,
+    pub(crate) active_fence_limit: Duration,
+    pub(crate) suspicion_threshold: u32,
+}
+
+impl GatewayHealthWatchConfig {
+    pub(crate) const fn production() -> Self {
+        Self {
+            interval: GATEWAY_HEALTH_INTERVAL,
+            timeout: GATEWAY_HEALTH_TIMEOUT,
+            idle_fence_limit: GATEWAY_HEALTH_IDLE_FENCE_LIMIT,
+            active_fence_limit: GATEWAY_HEALTH_ACTIVE_FENCE_LIMIT,
+            suspicion_threshold: GATEWAY_HEALTH_SUSPICION_THRESHOLD,
+        }
+    }
+}
+
+/// Deterministic decision state for continuous Gateway health watching.
+struct GatewayHealthWatchState {
+    config: GatewayHealthWatchConfig,
+    first_unhealthy_at: Option<Instant>,
+    consecutive_unhealthy: u32,
+}
+
+impl GatewayHealthWatchState {
+    fn new(config: GatewayHealthWatchConfig) -> Self {
+        Self {
+            config,
+            first_unhealthy_at: None,
+            consecutive_unhealthy: 0,
+        }
+    }
+
+    fn evaluate_fence(&self, now: Instant, active_work: bool) -> Option<EpochFault> {
+        let since = self.first_unhealthy_at?;
+        let limit = if active_work {
+            self.config.active_fence_limit
+        } else {
+            self.config.idle_fence_limit
+        };
+        if now.saturating_duration_since(since) >= limit {
+            Some(EpochFault::MemberExited(Some(MemberFailure::new(
+                MemberFailureSubject::OpenShellGateway,
+                MemberObservation::ProofUnavailable(MemberProofKind::HealthCheckFailed),
+            ))))
+        } else {
+            None
+        }
+    }
+
+    fn on_probe(
+        &mut self,
+        outcome: GatewayHealthProbeOutcome,
+        now: Instant,
+        active_work: bool,
+        signals: &GatewayHealthSignals,
+    ) -> Option<EpochFault> {
+        match outcome {
+            GatewayHealthProbeOutcome::WrongRelease => {
+                signals.set_suspected(false);
+                Some(EpochFault::IdentityMismatch)
+            }
+            GatewayHealthProbeOutcome::Healthy => {
+                self.first_unhealthy_at = None;
+                self.consecutive_unhealthy = 0;
+                signals.set_suspected(false);
+                None
+            }
+            GatewayHealthProbeOutcome::NotHealthy => {
+                self.first_unhealthy_at.get_or_insert(now);
+                self.consecutive_unhealthy = self.consecutive_unhealthy.saturating_add(1);
+                if self.consecutive_unhealthy >= self.config.suspicion_threshold {
+                    signals.set_suspected(true);
+                }
+                self.evaluate_fence(now, active_work)
+            }
+        }
+    }
+}
+
+/// Waits until `clock.now() >= deadline`, supporting both `SystemClock` and `ManualClock`.
+async fn wait_until_clock(clock: &dyn crate::exec_core::Clock, deadline: Instant) {
+    loop {
+        let now = clock.now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return;
+        }
+        if let Some(notify) = clock.tick_notify() {
+            let notified = notify.notified();
+            if clock.now() >= deadline {
+                return;
+            }
+            notified.await;
+        } else {
+            crate::exec_core::ExecCtx::sleep_async_step(remaining).await;
+            return;
+        }
+    }
+}
+
+/// Drop guard ensuring a stopped or crashed Gateway health watch never leaves suspicion stuck.
+struct HealthWatchGuard {
+    signals: GatewayHealthSignals,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+    fence_tx: mpsc::SyncSender<Option<EpochFault>>,
+    member_failure_signal: MemberFailureSignal,
+}
+
+impl Drop for HealthWatchGuard {
+    fn drop(&mut self) {
+        self.signals.set_suspected(false);
+        if !*self.stop_rx.borrow() && !self.member_failure_signal.is_failed() {
+            self.member_failure_signal.fail();
+            let _ = self.fence_tx.try_send(Some(EpochFault::MemberExited(Some(
+                MemberFailure::new(
+                    MemberFailureSubject::OpenShellGateway,
+                    MemberObservation::ProofUnavailable(MemberProofKind::MonitorDisconnected),
+                ),
+            ))));
+        }
+    }
+}
+
 /// Exact lifecycle bindings retained by the live Docker ingress until Epoch teardown.
 /// Secret-bearing string scrubbed in-place on drop (C7, A7).
 struct EpochMemberMonitor {
@@ -725,6 +919,9 @@ struct EpochMemberMonitor {
     inspection: Option<Arc<crate::observe::InspectionState>>,
     member_failure_signal: MemberFailureSignal,
     fence_completed_signal: FenceCompletionLatch,
+    gateway_health: GatewayHealthSignals,
+    health_watch_stop: Option<tokio::sync::watch::Sender<bool>>,
+    health_watch_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Child-handle aggregate whose normal drop always kills and reaps the group.
@@ -846,6 +1043,111 @@ impl EpochMemberMonitor {
             inspection,
             member_failure_signal,
             fence_completed_signal,
+            gateway_health: GatewayHealthSignals::new(),
+            health_watch_stop: None,
+            health_watch_task: None,
+        }
+    }
+
+    /// Starts the single fresh-connection Gateway `/Health` watch inside `EpochMemberMonitor`.
+    fn start_gateway_health_watch(
+        &mut self,
+        runtime: &Handle,
+        target: GatewayHealthTarget,
+        config: GatewayHealthWatchConfig,
+        clock: Arc<dyn crate::exec_core::Clock>,
+    ) {
+        self.stop_gateway_health_watch();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let signals = self.gateway_health.clone();
+        let fence_tx = self.fence.clone();
+        let member_failure_signal = self.member_failure_signal.clone();
+        let guard_stop_rx = stop_rx.clone();
+        let mut next_probe_at = clock.now() + config.interval;
+        let _runtime_guard = runtime.enter();
+        let task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
+            "gateway-health-watch",
+            async move {
+                let _guard = HealthWatchGuard {
+                    signals: signals.clone(),
+                    stop_rx: guard_stop_rx,
+                    fence_tx: fence_tx.clone(),
+                    member_failure_signal: member_failure_signal.clone(),
+                };
+                let mut state = GatewayHealthWatchState::new(config);
+                loop {
+                    loop {
+                        if *stop_rx.borrow() || member_failure_signal.is_failed() {
+                            return;
+                        }
+                        if let Some(fault) =
+                            state.evaluate_fence(clock.now(), signals.has_active_work())
+                        {
+                            signals.set_suspected(false);
+                            let _ = fence_tx.try_send(Some(fault));
+                            return;
+                        }
+                        if clock.now() >= next_probe_at {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow() {
+                                    return;
+                                }
+                            }
+                            _ = signals.active_work_notify.notified() => {}
+                            () = wait_until_clock(clock.as_ref(), next_probe_at) => {
+                                break;
+                            }
+                        }
+                    }
+                    let probe_deadline = clock.now() + config.timeout;
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() {
+                                return;
+                            }
+                            GatewayHealthProbeOutcome::NotHealthy
+                        }
+                        () = wait_until_clock(clock.as_ref(), probe_deadline) => {
+                            GatewayHealthProbeOutcome::NotHealthy
+                        }
+                        outcome = target.probe_fresh_health_unbounded() => outcome,
+                    };
+                    let observed_at = clock.now();
+                    let fault =
+                        state.on_probe(outcome, observed_at, signals.has_active_work(), &signals);
+                    #[cfg(test)]
+                    signals.record_probe_completed();
+                    if let Some(fault) = fault {
+                        signals.set_suspected(false);
+                        let _ = fence_tx.try_send(Some(fault));
+                        return;
+                    }
+                    let scheduled_next = next_probe_at + config.interval;
+                    next_probe_at = if scheduled_next > observed_at {
+                        scheduled_next
+                    } else {
+                        observed_at + config.interval
+                    };
+                }
+            },
+        );
+        self.health_watch_stop = Some(stop_tx);
+        self.health_watch_task = Some(task);
+    }
+
+    /// Cleanly stops the Gateway health watch and clears any active suspicion.
+    fn stop_gateway_health_watch(&mut self) {
+        self.gateway_health.set_suspected(false);
+        if let Some(stop_tx) = self.health_watch_stop.take() {
+            let _ = stop_tx.send(true);
+        }
+        if let Some(task) = self.health_watch_task.take() {
+            task.abort();
         }
     }
 
@@ -986,6 +1288,7 @@ impl EpochMemberMonitor {
     fn fence(&mut self, fault: EpochFault) {
         // R2-4 CR2 Rule 8: signal Epoch failure lock-free FIRST, before inspection close, fence IO, or join.
         self.member_failure_signal.fail();
+        self.stop_gateway_health_watch();
         if let Some(inspection) = &self.inspection {
             inspection.close();
         }
@@ -1011,6 +1314,7 @@ impl EpochMemberMonitor {
     fn stop(&mut self) {
         // R2-4 CR2 Rule 8: signal Epoch failure lock-free FIRST, before inspection close or worker.join.
         self.member_failure_signal.fail();
+        self.stop_gateway_health_watch();
         if let Some(inspection) = &self.inspection {
             inspection.close();
         }
@@ -1028,6 +1332,7 @@ impl Drop for EpochMemberMonitor {
     fn drop(&mut self) {
         // R2-4 CR2 Rule 8: signal Epoch failure lock-free FIRST, before inspection close or worker.join.
         self.member_failure_signal.fail();
+        self.stop_gateway_health_watch();
         if let Some(inspection) = &self.inspection {
             inspection.close();
         }
@@ -1363,14 +1668,21 @@ impl EpochCoordinator {
         let startup_context = startup.context().span().span_context().clone();
         // Local Gateway health ends startup; later Core acknowledgement owns readiness.
         startup.finish(true);
+        let mut monitor = EpochMemberMonitor::start_with_signal(
+            children,
+            Some(private_namespaces),
+            PathBuf::from(REBUILD_FENCE_STARTED_PATH),
+            inspection,
+            member_failure_signal,
+        );
+        monitor.start_gateway_health_watch(
+            &runtime,
+            client.health_target(),
+            GatewayHealthWatchConfig::production(),
+            Arc::new(SystemClock::new()),
+        );
         Ok(Self {
-            monitor: EpochMemberMonitor::start_with_signal(
-                children,
-                Some(private_namespaces),
-                PathBuf::from(REBUILD_FENCE_STARTED_PATH),
-                inspection,
-                member_failure_signal,
-            ),
+            monitor,
             inspection_server,
             runtime,
             client,
@@ -1423,6 +1735,11 @@ impl EpochCoordinator {
         if let Some(bindings) = self.incarnation_bindings_mut() {
             bindings.max_slots = slots.max(1);
         }
+    }
+
+    /// Returns the lock-free Gateway health signals owned by this Epoch's member monitor.
+    pub(crate) fn gateway_health_signals(&self) -> GatewayHealthSignals {
+        self.monitor.gateway_health.clone()
     }
 }
 
@@ -4240,6 +4557,9 @@ mod tests {
             inspection: None,
             member_failure_signal: super::MemberFailureSignal::new(),
             fence_completed_signal: super::FenceCompletionLatch::new(),
+            gateway_health: super::GatewayHealthSignals::new(),
+            health_watch_stop: None,
+            health_watch_task: None,
         }
     }
 

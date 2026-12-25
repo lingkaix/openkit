@@ -116,6 +116,9 @@ impl EpochCoordinator {
                     inspection: None,
                     member_failure_signal: MemberFailureSignal::new(),
                     fence_completed_signal: FenceCompletionLatch::new(),
+                    gateway_health: super::GatewayHealthSignals::new(),
+                    health_watch_stop: None,
+                    health_watch_task: None,
                 },
                 inspection_server: None,
                 runtime: Handle::current(),
@@ -521,6 +524,23 @@ impl EpochCoordinator {
     /// Injects a fault through the real monitor's report-before-fence path.
     pub(crate) fn fixture_invalidation_requester(&self) -> mpsc::SyncSender<Option<EpochFault>> {
         self.monitor.fence.clone()
+    }
+
+    /// Starts the real fresh-connection Gateway health watch against a fixture HTTP/2 endpoint.
+    pub(crate) fn fixture_start_gateway_health_watch(
+        &mut self,
+        endpoint: String,
+        config: super::GatewayHealthWatchConfig,
+        clock: Arc<dyn crate::exec_core::Clock>,
+    ) -> tokio::task::AbortHandle {
+        let target = super::super::openshell_client::GatewayHealthTarget::loopback_fixture(endpoint);
+        self.monitor
+            .start_gateway_health_watch(&self.runtime, target, config, clock);
+        self.monitor
+            .health_watch_task
+            .as_ref()
+            .expect("gateway health watch task")
+            .abort_handle()
     }
 
     pub(crate) fn resolve_collection(

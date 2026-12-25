@@ -101,6 +101,22 @@ function readActualLimits() {
       'apps/nanohost/src/epoch_runtime/epoch_evidence.rs',
       'REBUILD_HARD_LIMIT'
     ),
+    gatewayHealthIntervalMs: parseRustDurationMs(
+      'apps/nanohost/src/epoch_runtime/fault.rs',
+      'GATEWAY_HEALTH_INTERVAL'
+    ),
+    gatewayHealthTimeoutMs: parseRustDurationMs(
+      'apps/nanohost/src/epoch_runtime/fault.rs',
+      'GATEWAY_HEALTH_TIMEOUT'
+    ),
+    gatewayHealthIdleFenceMs: parseRustDurationMs(
+      'apps/nanohost/src/epoch_runtime/fault.rs',
+      'GATEWAY_HEALTH_IDLE_FENCE_LIMIT'
+    ),
+    gatewayHealthActiveFenceMs: parseRustDurationMs(
+      'apps/nanohost/src/epoch_runtime/fault.rs',
+      'GATEWAY_HEALTH_ACTIVE_FENCE_LIMIT'
+    ),
     contractDeadlinesMs: contract.deadlinesMs,
     hostDeadlinesMs: {
       'sandbox.run': parseRustU64Ms(
@@ -176,7 +192,25 @@ function checkNanoHostCoreTimeLimits(limits) {
     `startup-rebuild-budget: STARTUP_READINESS_HARD_LIMIT (${limits.startupReadinessHardLimitMs} ms) must not exceed REBUILD_HARD_LIMIT (${limits.rebuildHardLimitMs} ms); otherwise a slow boot exceeds the Host rebuild recovery limit before startup itself times out.`
   );
 
-  // 6. Remaining Host class deadlines not checked in apps/nanohost/src/exec_core/kernel.rs against the shared contract.
+  // 6. Gateway health-watch bounds fit each other and the Sandbox create deadline.
+  assert.ok(
+    limits.gatewayHealthTimeoutMs < limits.gatewayHealthIntervalMs,
+    `gateway-health-probe-budget: GATEWAY_HEALTH_TIMEOUT (${limits.gatewayHealthTimeoutMs} ms) must stay below GATEWAY_HEALTH_INTERVAL (${limits.gatewayHealthIntervalMs} ms); otherwise one slow health check overlaps the next.`
+  );
+  assert.ok(
+    limits.gatewayHealthIntervalMs * 2 < limits.gatewayHealthIdleFenceMs,
+    `gateway-health-suspicion-budget: two health intervals (${limits.gatewayHealthIntervalMs * 2} ms) must stay below GATEWAY_HEALTH_IDLE_FENCE_LIMIT (${limits.gatewayHealthIdleFenceMs} ms); otherwise suspicion cannot engage before an idle fence.`
+  );
+  assert.ok(
+    limits.gatewayHealthIdleFenceMs < limits.gatewayHealthActiveFenceMs,
+    `gateway-health-active-budget: GATEWAY_HEALTH_IDLE_FENCE_LIMIT (${limits.gatewayHealthIdleFenceMs} ms) must stay below GATEWAY_HEALTH_ACTIVE_FENCE_LIMIT (${limits.gatewayHealthActiveFenceMs} ms); otherwise running Workers and image writes get no extra tolerance over an idle Host.`
+  );
+  assert.ok(
+    limits.gatewayHealthActiveFenceMs <= limits.contractDeadlinesMs['sandbox.run'],
+    `gateway-health-create-budget: GATEWAY_HEALTH_ACTIVE_FENCE_LIMIT (${limits.gatewayHealthActiveFenceMs} ms) must not exceed sandbox.run (${limits.contractDeadlinesMs['sandbox.run']} ms); otherwise a permanently silent Gateway outlives the Sandbox creation deadline.`
+  );
+
+  // 7. Remaining Host class deadlines not checked in apps/nanohost/src/exec_core/kernel.rs against the shared contract.
   for (const [operation, hostMs] of Object.entries(limits.hostDeadlinesMs)) {
     const contractMs = limits.contractDeadlinesMs[operation];
     assert.equal(
@@ -228,6 +262,38 @@ test('NanoHost/NanoCore time-limit check goes red for every perturbed relation a
         startupReadinessHardLimitMs: baseline.rebuildHardLimitMs + 1_000,
       }),
     /startup-rebuild-budget/u
+  );
+  assert.throws(
+    () =>
+      checkNanoHostCoreTimeLimits({
+        ...baseline,
+        gatewayHealthTimeoutMs: baseline.gatewayHealthIntervalMs,
+      }),
+    /gateway-health-probe-budget/u
+  );
+  assert.throws(
+    () =>
+      checkNanoHostCoreTimeLimits({
+        ...baseline,
+        gatewayHealthIdleFenceMs: baseline.gatewayHealthIntervalMs * 2,
+      }),
+    /gateway-health-suspicion-budget/u
+  );
+  assert.throws(
+    () =>
+      checkNanoHostCoreTimeLimits({
+        ...baseline,
+        gatewayHealthActiveFenceMs: baseline.gatewayHealthIdleFenceMs,
+      }),
+    /gateway-health-active-budget/u
+  );
+  assert.throws(
+    () =>
+      checkNanoHostCoreTimeLimits({
+        ...baseline,
+        gatewayHealthActiveFenceMs: baseline.contractDeadlinesMs['sandbox.run'] + 1_000,
+      }),
+    /gateway-health-create-budget/u
   );
   assert.throws(
     () =>

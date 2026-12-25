@@ -696,6 +696,7 @@ struct SessionControlLoop {
     shared_receipts: SharedReceiptStore,
     review_tick: tokio::time::Interval,
     cleanup_tasks: tokio::task::JoinSet<()>,
+    gateway_health: epoch_runtime::GatewayHealthSignals,
     #[cfg(test)]
     test_transfer_client: Option<Arc<dyn workers::SandboxTransferClient>>,
 }
@@ -710,6 +711,7 @@ impl SessionControlLoop {
         worker_env: RootWorkerPorts,
         shared_receipts: SharedReceiptStore,
         clock: Arc<SystemClock>,
+        gateway_health: epoch_runtime::GatewayHealthSignals,
     ) -> Self {
         // U6 / U8 / R2-2: share the single Epoch permit and read-only ArcSwap receipt root.
         let epoch_cancel = worker_env.epoch_cancel.clone();
@@ -743,8 +745,26 @@ impl SessionControlLoop {
             shared_receipts,
             review_tick,
             cleanup_tasks: tokio::task::JoinSet::new(),
+            gateway_health,
             #[cfg(test)]
             test_transfer_client: None,
+        }
+    }
+
+    fn sync_gateway_health(
+        &mut self,
+        authority: Option<&str>,
+        sender: Option<&session::SessionSender>,
+    ) -> Result<bool, OuterSessionFailure> {
+        self.gateway_health
+            .set_active_work(self.control.has_active_gateway_work());
+        let actions = self
+            .control
+            .set_gateway_health_suspected(self.gateway_health.is_suspected(), self.clock.now());
+        if actions.is_empty() {
+            Ok(false)
+        } else {
+            self.apply_control_actions(actions, authority, sender)
         }
     }
 
@@ -1233,7 +1253,9 @@ impl SessionControlLoop {
     ) -> Result<bool, OuterSessionFailure> {
         let actions =
             workers::OwnerControlBridge::handle_message(&mut self.control, msg, self.clock.now());
-        self.apply_control_actions(actions, authority, sender)
+        let mut should_exchange = self.apply_control_actions(actions, authority, sender)?;
+        should_exchange |= self.sync_gateway_health(authority, sender)?;
+        Ok(should_exchange)
     }
 
     fn handle_attempt_exit(
@@ -1245,7 +1267,9 @@ impl SessionControlLoop {
         let actions = self
             .control
             .step(ControlEvent::AttemptExited(notice), self.clock.now());
-        self.apply_control_actions(actions, authority, sender)
+        let mut should_exchange = self.apply_control_actions(actions, authority, sender)?;
+        should_exchange |= self.sync_gateway_health(authority, sender)?;
+        Ok(should_exchange)
     }
 
     fn handle_tick(
@@ -1254,7 +1278,7 @@ impl SessionControlLoop {
         sender: Option<&session::SessionSender>,
     ) -> Result<bool, OuterSessionFailure> {
         self.reap_finished_cleanup_tasks();
-        let mut should_exchange = false;
+        let mut should_exchange = self.sync_gateway_health(authority, sender)?;
         let standing_losses = self.control.poll_standing_health_losses();
         for (object_id, incarnation_id) in standing_losses {
             if let Some(key) = self.control.running_attempt_key(&object_id) {
@@ -2357,6 +2381,11 @@ async fn run_object_exchange(
     };
     match exchanged {
         Ok((desired, canonical_bytes)) => {
+            should_exchange |= session_loop
+                .sync_gateway_health(Some(authority), Some(connected.sender()))
+                .map_err(|failure| {
+                    AttemptExit::Failure(failure.with_reconnect_after(Some(generation)))
+                })?;
             let actions = session_loop.control.step(
                 ControlEvent::ExchangeCompleted {
                     generation: result_gen,
@@ -2370,6 +2399,11 @@ async fn run_object_exchange(
             );
             should_exchange |= session_loop
                 .apply_control_actions(actions, Some(authority), Some(connected.sender()))
+                .map_err(|failure| {
+                    AttemptExit::Failure(failure.with_reconnect_after(Some(generation)))
+                })?;
+            should_exchange |= session_loop
+                .sync_gateway_health(Some(authority), Some(connected.sender()))
                 .map_err(|failure| {
                     AttemptExit::Failure(failure.with_reconnect_after(Some(generation)))
                 })?;
@@ -2463,6 +2497,7 @@ async fn run_sessions(
         worker_env,
         shared_receipts.clone(),
         Arc::clone(&clock),
+        coordinator.gateway_health_signals(),
     );
     let selection_context = session_inputs.selection_context.clone();
     let mut reconnect_after = None;

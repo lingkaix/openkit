@@ -630,6 +630,7 @@ pub(crate) fn session_with_store(
         crate::RootWorkerPorts::from_coordinator(host),
         receipts,
         Arc::new(SystemClock::new()),
+        host.gateway_health_signals(),
     );
     session.control.step(
         ControlEvent::SessionConnected {
@@ -1175,6 +1176,17 @@ pub(crate) enum CreateFault {
     RefusedThenUnlisted,
 }
 
+/// Behaviour of `/openshell.v1.OpenShell/Health` on `StockGatewayPeer`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) enum HealthMode {
+    #[default]
+    Healthy,
+    Silent,
+    NotServing,
+    Refused,
+    WrongVersion(String),
+}
+
 #[derive(Default)]
 pub(super) struct GatewayFaultConfig {
     /// The provider name of the Sandbox whose Create stays open, and how.
@@ -1183,6 +1195,8 @@ pub(super) struct GatewayFaultConfig {
     pub(super) foreign_ready: Option<String>,
     /// `ForwardTcp` runs a Worker that polls Core with this body over nested H2, without end.
     worker_poll: Option<bytes::Bytes>,
+    /// Behaviour of `/Health` RPC calls on fresh connections.
+    health_mode: HealthMode,
 }
 
 type GatewayCallRecord = (String, String, HashMap<String, String>);
@@ -1191,7 +1205,9 @@ type LiveSandboxRecord = (String, HashMap<String, String>);
 /// Stock OpenShell gRPC protocol peer supporting Create/Get/List/Delete/Exec/SSH/ForwardTcp.
 pub(crate) struct StockGatewayPeer {
     pub(super) task: tokio::task::JoinHandle<()>,
+    pub(crate) endpoint: String,
     calls: Arc<Mutex<Vec<GatewayCallRecord>>>,
+    health_notify: Arc<tokio::sync::Notify>,
     pub(super) revoked_tokens: Arc<Mutex<Vec<String>>>,
     /// How many polls of the Worker got a successful answer from Core.
     pub(crate) answered_polls: Arc<AtomicU64>,
@@ -1203,6 +1219,21 @@ pub(crate) struct StockGatewayPeer {
 }
 
 impl StockGatewayPeer {
+    /// Changes the reply mode of `/openshell.v1.OpenShell/Health`.
+    pub(crate) fn set_health_mode(&self, mode: HealthMode) {
+        self.faults.lock().unwrap().health_mode = mode;
+    }
+
+    /// Waits deterministically until at least `at_least` fresh `/Health` probes have arrived.
+    pub(crate) async fn wait_for_health_calls(&self, at_least: usize) {
+        loop {
+            let notified = self.health_notify.notified();
+            if self.calls_of("Health") >= at_least {
+                return;
+            }
+            notified.await;
+        }
+    }
     /// How often the Host called one method of the Gateway.
     pub(crate) fn calls_of(&self, method: &str) -> usize {
         let calls = self.calls.lock().unwrap();
@@ -1398,6 +1429,7 @@ pub(super) async fn start_stock_gateway_peer(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let health_notify = Arc::new(tokio::sync::Notify::new());
     let revoked_tokens = Arc::new(Mutex::new(Vec::new()));
     let answered_polls = Arc::new(AtomicU64::new(0));
     let faults = Arc::new(Mutex::new(faults));
@@ -1405,6 +1437,7 @@ pub(super) async fn start_stock_gateway_peer(
     let forward_stream_closed = Arc::new(AtomicBool::new(false));
 
     let calls_ref = Arc::clone(&calls);
+    let health_notify_ref = Arc::clone(&health_notify);
     let revoked_ref = Arc::clone(&revoked_tokens);
     let answered_ref = Arc::clone(&answered_polls);
     let faults_ref = Arc::clone(&faults);
@@ -1420,6 +1453,7 @@ pub(super) async fn start_stock_gateway_peer(
     let task = tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let calls_conn = Arc::clone(&calls_ref);
+            let health_notify_conn = Arc::clone(&health_notify_ref);
             let revoked_conn = Arc::clone(&revoked_ref);
             let answered_conn = Arc::clone(&answered_ref);
             let faults_conn = Arc::clone(&faults_ref);
@@ -1439,6 +1473,7 @@ pub(super) async fn start_stock_gateway_peer(
                 while let Some(Ok((req, mut respond))) = conn.accept().await {
                     let method = req.uri().path().rsplit('/').next().unwrap_or("").to_owned();
                     let calls_req = Arc::clone(&calls_conn);
+                    let health_notify_req = Arc::clone(&health_notify_conn);
                     let revoked_req = Arc::clone(&revoked_conn);
                     let answered_req = Arc::clone(&answered_conn);
                     let faults_req = Arc::clone(&faults_conn);
@@ -1641,12 +1676,53 @@ pub(super) async fn start_stock_gateway_peer(
                             name.clone(),
                             labels.clone(),
                         ));
-                        let create_fault = faults_req.lock().unwrap().create_fault.clone();
+                        if method == "Health" {
+                            health_notify_req.notify_waiters();
+                        }
+                        let (create_fault, health_mode) = {
+                            let guard = faults_req.lock().unwrap();
+                            (guard.create_fault.clone(), guard.health_mode.clone())
+                        };
                         let fault_of_this = create_fault
                             .as_ref()
                             .filter(|(sandbox, _)| *sandbox == name)
                             .map(|(_, fault)| fault.clone());
                         let (grpc_status, payload) = match method.as_str() {
+                            "Health" => match health_mode {
+                                HealthMode::Silent => {
+                                    let _ = std::future::poll_fn(|cx| respond.poll_reset(cx)).await;
+                                    return;
+                                }
+                                HealthMode::Refused => ("14", Vec::new()),
+                                HealthMode::NotServing => {
+                                    let version =
+                                        crate::contract::Contract::version().unwrap_or_default();
+                                    let mut out = vec![0x08, 3];
+                                    out.extend_from_slice(&proto_len_field(
+                                        0x12,
+                                        version.as_bytes(),
+                                    ));
+                                    ("0", out)
+                                }
+                                HealthMode::WrongVersion(version) => {
+                                    let mut out = vec![0x08, 1];
+                                    out.extend_from_slice(&proto_len_field(
+                                        0x12,
+                                        version.as_bytes(),
+                                    ));
+                                    ("0", out)
+                                }
+                                HealthMode::Healthy => {
+                                    let version =
+                                        crate::contract::Contract::version().unwrap_or_default();
+                                    let mut out = vec![0x08, 1];
+                                    out.extend_from_slice(&proto_len_field(
+                                        0x12,
+                                        version.as_bytes(),
+                                    ));
+                                    ("0", out)
+                                }
+                            },
                             "CreateSandbox"
                                 if fault_of_this == Some(CreateFault::RefusedThenUnlisted) =>
                             {
@@ -1846,7 +1922,9 @@ pub(super) async fn start_stock_gateway_peer(
         ),
         StockGatewayPeer {
             task,
+            endpoint: format!("http://{addr}"),
             calls,
+            health_notify,
             revoked_tokens,
             answered_polls,
             exec_stream_alive,

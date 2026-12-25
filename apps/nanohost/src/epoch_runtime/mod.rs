@@ -43,9 +43,9 @@ pub(crate) use fixtures::{
 #[allow(unused_imports)]
 pub(crate) use fixtures::{VaultHoldGuard, hold_session_vault};
 
-pub(crate) use epoch_coordinator::{EpochCoordinator, EpochPlan};
+pub(crate) use epoch_coordinator::{EpochCoordinator, EpochPlan, GatewayHealthSignals};
 #[cfg(test)]
-pub(crate) use epoch_coordinator::{RuntimeBackend, configured_backend};
+pub(crate) use epoch_coordinator::{GatewayHealthWatchConfig, RuntimeBackend, configured_backend};
 
 pub(crate) use epoch_evidence::observe_recovery_at;
 #[cfg(test)]

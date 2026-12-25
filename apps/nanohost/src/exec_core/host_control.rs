@@ -2243,6 +2243,28 @@ impl HostControl {
         &self.epoch_health
     }
 
+    /// Updates Gateway health suspicion in `HostKernel`, immediately queuing or releasing new
+    /// Sandbox starts while leaving running Sandboxes, stops, and image writes untouched.
+    pub fn set_gateway_health_suspected(
+        &mut self,
+        suspected: bool,
+        now: Instant,
+    ) -> Vec<ControlAction> {
+        let now_ms = self.clock_ms_for(now);
+        let lookup = ControlKernelLookup(&self.driver_index);
+        let kernel_actions = self
+            .kernel
+            .set_gateway_health_suspected(suspected, now_ms, &lookup);
+        let mut actions = Vec::new();
+        self.translate_kernel_actions(kernel_actions, now, &mut actions);
+        actions
+    }
+
+    /// Returns whether any Sandbox is running or any image write is currently active.
+    pub fn has_active_gateway_work(&self) -> bool {
+        self.kernel.has_active_gateway_work()
+    }
+
     /// Returns true iff the Epoch has not been invalidated.
     pub fn is_epoch_healthy(&self) -> bool {
         matches!(self.epoch_health, EpochHealth::Healthy) && !self.epoch_cancel.is_invalidated()

@@ -562,6 +562,121 @@ pub(super) async fn observed_release_identity_with_ctx(
         .map_err(|_| EpochFault::PartialStart)?
 }
 
+/// Result of one fresh-connection `/openshell.v1.OpenShell/Health` probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GatewayHealthProbeOutcome {
+    Healthy,
+    WrongRelease,
+    NotHealthy,
+}
+
+/// Owned connection inputs for fresh-connection Gateway health probes outside the shared channel.
+#[derive(Clone)]
+pub(super) struct GatewayHealthTarget {
+    endpoint: String,
+    auth_path: PathBuf,
+    network_namespace: Option<Arc<OwnedFd>>,
+}
+
+impl GatewayHealthTarget {
+    #[cfg(test)]
+    pub(super) fn loopback_fixture(endpoint: String) -> Self {
+        Self {
+            endpoint,
+            auth_path: PathBuf::new(),
+            network_namespace: None,
+        }
+    }
+
+    /// Opens a fresh connection to the Gateway and evaluates one `/Health` RPC.
+    pub(super) async fn probe_fresh_health_unbounded(&self) -> GatewayHealthProbeOutcome {
+        let channel = match self.connect_fresh_channel().await {
+            Ok(channel) => channel,
+            Err(()) => return GatewayHealthProbeOutcome::NotHealthy,
+        };
+        let client = OpenShellClient::from_parts(channel, EdgeAuthInterceptor::noop());
+        match client.health().await {
+            Ok(health) => {
+                if Some(health.version.as_str()) != crate::contract::Contract::version().as_deref()
+                {
+                    GatewayHealthProbeOutcome::WrongRelease
+                } else if health.status == ServiceStatus::Healthy {
+                    GatewayHealthProbeOutcome::Healthy
+                } else {
+                    GatewayHealthProbeOutcome::NotHealthy
+                }
+            }
+            Err(_) => GatewayHealthProbeOutcome::NotHealthy,
+        }
+    }
+
+    async fn connect_fresh_channel(&self) -> Result<Channel, ()> {
+        if let Some(namespace_descriptor) = self.network_namespace.as_ref() {
+            let namespace_descriptor = Arc::clone(namespace_descriptor);
+            let ca = fs::read(self.auth_path.join("ca.crt")).map_err(|_| ())?;
+            let cert = fs::read(self.auth_path.join("client/tls.crt")).map_err(|_| ())?;
+            let key = fs::read(self.auth_path.join("client/tls.key")).map_err(|_| ())?;
+            let tls = ClientTlsConfig::new()
+                .domain_name("127.0.0.1")
+                .ca_certificate(Certificate::from_pem(ca))
+                .identity(Identity::from_pem(cert, key));
+            let endpoint = Endpoint::from_shared(self.endpoint.clone())
+                .map_err(|_| ())?
+                .tls_config(tls)
+                .map_err(|_| ())?;
+            let connector = service_fn(move |uri: http::Uri| {
+                let namespace_descriptor = Arc::clone(&namespace_descriptor);
+                async move {
+                    let host = uri
+                        .host()
+                        .filter(|host| *host == "127.0.0.1")
+                        .ok_or_else(|| io::Error::other("Gateway connector host rejected"))?
+                        .to_string();
+                    let port = uri
+                        .port_u16()
+                        .filter(|port| *port == 17670)
+                        .ok_or_else(|| io::Error::other("Gateway connector port rejected"))?;
+                    let worker = crate::exec_core::ExecCtx::spawn_epoch_thread(
+                        "gateway-health-connect",
+                        move || {
+                            // SAFETY: this dedicated connector thread changes only its own
+                            // network namespace and exits after producing one socket.
+                            if unsafe { setns(namespace_descriptor.as_raw_fd(), CLONE_NEWNET) } != 0
+                            {
+                                return Err(io::Error::last_os_error());
+                            }
+                            let stream = TcpStream::connect((host.as_str(), port))?;
+                            stream.set_nonblocking(true)?;
+                            Ok(stream)
+                        },
+                    )?;
+                    let stream = worker
+                        .join()
+                        .map_err(|_| io::Error::other("Gateway connector thread panicked"))??;
+                    tokio::net::TcpStream::from_std(stream).map(TokioIo::new)
+                }
+            });
+            endpoint
+                .connect_with_connector(connector)
+                .await
+                .map_err(|_| ())
+        } else {
+            #[cfg(test)]
+            {
+                Endpoint::from_shared(self.endpoint.clone())
+                    .map_err(|_| ())?
+                    .connect()
+                    .await
+                    .map_err(|_| ())
+            }
+            #[cfg(not(test))]
+            {
+                Err(())
+            }
+        }
+    }
+}
+
 /// Classification of static provider activation failure at the delivery point (H-P4 / H-P5).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StaticProviderActivationError {
@@ -576,6 +691,15 @@ impl NanoHostOpenShellClient {
     /// Returns the Gateway endpoint already bound to this Epoch's SDK.
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// Captures the connection target for independent fresh-connection Gateway health checks.
+    pub(super) fn health_target(&self) -> GatewayHealthTarget {
+        GatewayHealthTarget {
+            endpoint: self.endpoint.clone(),
+            auth_path: self.auth_path.clone(),
+            network_namespace: self.network_namespace.clone(),
+        }
     }
 
     /// Describes the epoch-local Gateway connection before it becomes ready.

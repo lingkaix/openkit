@@ -800,6 +800,9 @@ pub(super) struct HostKernel {
     /// R2-1: admission-time single-owner registry mapping each Sandbox `createRequestId` /
     /// `deleteRequestId` to its owning `(object_id, incarnation_id)`.
     request_id_owners: BTreeMap<String, RequestIdOwner>,
+    /// True while `EpochMemberMonitor` suspects the OpenShell Gateway after consecutive failed
+    /// health probes; holds back only new Sandbox starts (`waitsFor: ["gateway:health"]`).
+    gateway_health_suspected: bool,
 }
 
 impl HostKernel {
@@ -825,7 +828,36 @@ impl HostKernel {
             ending_cause: None,
             generation_ended: false,
             request_id_owners: BTreeMap::new(),
+            gateway_health_suspected: false,
         }
+    }
+
+    /// Updates Gateway health suspicion and reschedules queued Sandboxes immediately.
+    pub(super) fn set_gateway_health_suspected(
+        &mut self,
+        suspected: bool,
+        now_ms: u64,
+        receipt_index: &impl SettledStopLookup,
+    ) -> Vec<KernelAction> {
+        if self.gateway_health_suspected == suspected {
+            return Vec::new();
+        }
+        self.gateway_health_suspected = suspected;
+        let mut actions = Vec::new();
+        self.schedule(now_ms, receipt_index, &mut actions);
+        if self.dirty && self.connected && !self.exchange_in_flight {
+            actions.push(KernelAction::SendExchange);
+        }
+        actions
+    }
+
+    /// Returns whether any Sandbox is currently running or any image write is in progress.
+    pub(super) fn has_active_gateway_work(&self) -> bool {
+        self.pool_used("exec:image") > 0
+            || self.objects.values().any(|obj| {
+                obj.kind == HostObjectKind::Sandbox
+                    && matches!(obj.phase, ObjectPhaseState::Running { .. })
+            })
     }
 
     /// Returns whether the kernel has at least one active or retained object.
@@ -3250,6 +3282,9 @@ impl HostKernel {
             if active_executors >= aggregate_limit {
                 busy.push("exec:aggregate".to_string());
             }
+            if kind == HostObjectKind::Sandbox && self.gateway_health_suspected {
+                busy.push("gateway:health".to_string());
+            }
             if !busy.is_empty() {
                 if let Some(obj) = self.objects.get_mut(&id)
                     && let ObjectPhaseState::Queued { waits_for, .. } = &mut obj.phase
@@ -5655,6 +5690,124 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbx-new")),
             "fresh E3 receiving prior-Epoch Sandbox only as Absent must free slot and volume immediately"
+        );
+    }
+
+    #[test]
+    fn gateway_health_suspicion_gates_only_new_sandboxes_and_tracks_active_work() {
+        let mut k = connected_kernel(2);
+        assert!(!k.has_active_gateway_work());
+
+        // Start Sandbox 1 and advance it to Running.
+        let sbx1 = sandbox_obj("sbx-1", "vol-1", HostObjectWant::Run);
+        let actions = k.decide(desired_event(1, vec![sbx1.clone()]), 10);
+        let exec1 = actions
+            .iter()
+            .find_map(|a| match a {
+                KernelAction::StartObject { id, attempt, .. } if id == "sbx-1" => Some(*attempt),
+                _ => None,
+            })
+            .expect("sbx-1 starts");
+        assert!(!k.has_active_gateway_work());
+        k.decide(
+            KernelEvent::ExecutorRunning {
+                id: "sbx-1".to_owned(),
+                attempt: exec1,
+                facts: serde_json::json!({"sandboxId": "native-1"}),
+            },
+            20,
+        );
+        assert!(
+            k.has_active_gateway_work(),
+            "Running Sandbox counts as active Gateway work"
+        );
+
+        // Engage suspicion: new Sandbox 2 queues with waitsFor=["gateway:health"] even though slot 2
+        // is free, while Image writes and Stops still dispatch and health.status stays Healthy.
+        let _ = k.set_gateway_health_suspected(true, 30, &EmptySettledStopLookup);
+        let sbx2 = sandbox_obj("sbx-2", "vol-2", HostObjectWant::Run);
+        let img1 = image_acquire_obj("img-1", HostObjectWant::Run);
+        let during_suspicion = k.decide(
+            desired_event(2, vec![sbx1.clone(), sbx2.clone(), img1.clone()]),
+            40,
+        );
+        assert!(
+            !during_suspicion
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbx-2")),
+            "new Sandbox must wait while Gateway health is suspected"
+        );
+        let img_exec = during_suspicion
+            .iter()
+            .find_map(|a| match a {
+                KernelAction::StartObject { id, attempt, .. } if id == "img-1" => Some(*attempt),
+                _ => None,
+            })
+            .expect("Image write must not be blocked by Gateway suspicion");
+        let inv = k.snapshot_inventory(40).unwrap();
+        assert_eq!(inv.health.status, HostHealthStatus::Healthy);
+        assert!(inv.objects.iter().any(|o| matches!(
+            o,
+            HostObjectStatus::Queued { id, waits_for, .. }
+                if id == "sbx-2" && *waits_for == vec!["gateway:health".to_owned()]
+        )));
+
+        // Stop Sandbox 1 while suspicion is active: Stop still dispatches immediately.
+        let sbx1_absent = sandbox_obj("sbx-1", "vol-1", HostObjectWant::Absent);
+        let stop_actions = k.decide(
+            desired_event(3, vec![sbx1_absent, sbx2, img1]),
+            50,
+        );
+        let stop_exec = stop_exec_id(&stop_actions, "sbx-1");
+        k.decide(
+            KernelEvent::ExecutorFinished {
+                id: "sbx-1".to_owned(),
+                attempt: stop_exec,
+                outcome: ExecutorOutcome::Absent {
+                    proof: ExactStopProof::for_kernel_test(HostObjectAbsenceProof::ExactStop {
+                        incarnation_id: "sbx-1".to_owned(),
+                        sandbox_id: "sbx-1".to_owned(),
+                        origin_physical_epoch: TEST_EPOCH.to_owned(),
+                        observing_physical_epoch: TEST_EPOCH.to_owned(),
+                        writer_observation: serde_json::json!({
+                            "state": "detached",
+                            "storageRef": "vol-1",
+                            "scopeDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                            "attachmentGeneration": 1,
+                        }),
+                        resource_summary: None,
+                    }),
+                },
+            },
+            60,
+        );
+        // Active image write alone keeps has_active_gateway_work() true until it finishes.
+        assert!(
+            k.has_active_gateway_work(),
+            "active exec:image write counts as active Gateway work"
+        );
+        k.decide(
+            KernelEvent::ExecutorFinished {
+                id: "img-1".to_owned(),
+                attempt: img_exec,
+                outcome: ExecutorOutcome::Succeeded {
+                    result: serde_json::json!({"digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"}),
+                },
+            },
+            70,
+        );
+        assert!(
+            !k.has_active_gateway_work(),
+            "once Running Sandboxes and image writes end, active Gateway work is false"
+        );
+
+        // Lifting suspicion starts queued sbx-2 immediately.
+        let lifted = k.set_gateway_health_suspected(false, 80, &EmptySettledStopLookup);
+        assert!(
+            lifted
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbx-2")),
+            "lifting suspicion must release queued Sandbox immediately"
         );
     }
 }

@@ -429,6 +429,7 @@ pub enum MemberProofKind {
     WaitError,
     LockFailure,
     MonitorDisconnected,
+    HealthCheckFailed,
     #[cfg(test)]
     TasksAbsent,
 }
@@ -440,6 +441,7 @@ impl MemberProofKind {
             Self::WaitError => "wait-error",
             Self::LockFailure => "lock-failure",
             Self::MonitorDisconnected => "monitor-disconnected",
+            Self::HealthCheckFailed => "health-check-failed",
             #[cfg(test)]
             Self::TasksAbsent => "tasks-absent",
         }
