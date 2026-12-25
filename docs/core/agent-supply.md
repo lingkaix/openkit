@@ -102,7 +102,7 @@ An administrator-published Sandbox template supplies an exact image and environm
 
 It may declare the runtime, the inputs from the Workspace, the models, Tools, Skills and instructions, the profiles, the required capabilities, permissions and approvals, the Sandbox expectations and the resource limits. This list is open; the configuration schema owns the exact fields.
 
-- An Agent Manifest MUST NOT embed secret values, absolute local paths, provider-native payloads, or adapter-private launch details as canonical fields. (`A-SUP-4`; tier 1; enforced by: `apps/nanocore/src/config/agents-loader.test.ts` cases "rejects unsafe workspace paths and overlapping targets" and "rejects executable or credential-bearing MCP entries", review)
+- An Agent Manifest MUST NOT embed secret values, absolute local paths, provider-native payloads, or adapter-private launch details as canonical fields. (`A-SUP-4`; tier 1; enforced by: `apps/nanocore/src/config/agents-loader.test.ts` case "rejects executable or credential-bearing MCP entries", review)
 
 ## AgentProfile
 
@@ -187,7 +187,7 @@ A person who may configure an active Workspace can attach one public repository 
 - Core MUST read the repository without credentials and MUST store the exact commit, not a name that can move. (`A-SUP-13`; tier 1; enforced by: review)
 - The attachment MUST NOT give a credential, a network grant or the right to publish. The network rules of the Agent and of the Workspace still decide whether a Worker can fetch the repository. (`A-SUP-14`; tier 1; enforced by: review)
 - Core MUST refuse an attachment that it cannot prove usable under the current source rules and for the Agent that would use it. (`A-SUP-15`; tier 1; enforced by: `apps/nanocore/src/storage/repository-supply.test.ts` case "B1: shares one pure source Policy decision between attachment and Worker admission for unrelated Workspaces and future Threads", review)
-- A refresh moves only the commit. This operation MUST NOT change the attachment to another repository, and MUST refuse a change that was not based on the current state. (`A-SUP-16`; tier 2; enforced by: review)
+- A refresh moves only the commit. This operation MUST NOT change the attachment to another repository, and MUST refuse a change that was not based on the current state. (`A-SUP-16`; tier 1; enforced by: review)
 - Only a person who may configure the Workspace MAY see the state of the attachment. (`A-SUP-17`; tier 1; enforced by: review)
 - The attachment MUST NOT replace a catalog of data sources that an operator wrote. (`A-SUP-18`; tier 1; enforced by: review)
 - Each change of the attachment or of its commit MUST have an Audit record. (`A-SUP-19`; tier 1; enforced by: `apps/nanocore/src/storage/repository-supply.test.ts` case "A1 + A2: records redacted durable Audit on first attach and changed pin, skips unchanged pin, refuses failed Audit without activation or retry, and runs off Main", review)

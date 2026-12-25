@@ -26,9 +26,9 @@ Engineering Doctrine D-P6, D-P11 and D-P12; the Keep Test and the Anchors sectio
 
 ## Choice
 
-The document has the promises A-COM-1 to A-COM-39. The tiers follow the rule of the evidence, security, mediation and runtime documents: tier 1 for authority, secrets, protected content, durability and a report of something that did not happen, and tier 2 for form, identity of records, links and contracts at a real boundary.
+The document has the promises A-COM-1 to A-COM-38. The tiers follow the rule of the evidence, security, mediation and runtime documents: tier 1 for authority, secrets, protected content, durability and a report of something that did not happen, and tier 2 for form, identity of records, links and contracts at a real boundary.
 
-The separation of the four planes was stated six times. A-COM-32 and A-COM-33 now hold it with every detail.
+The separation of the four planes was stated six times. A-COM-31 and A-COM-32 now hold it with every detail.
 
 The section about observable acceptance and the closing list repeated the rules of the sections above them. Their details are now in the promises of those sections.
 
@@ -46,7 +46,8 @@ A test is named only where it fails when a part of the promise is broken, and "r
 
 ## Effects
 
-- `docs/core/communication.md`: A-COM-1 to A-COM-39 are new numbers for existing rules; repeated statements are removed or replaced by a link.
+- `docs/core/storage.md`: A-STO-67 gets two details from the communication document, the Turn IDs and the condition that the resulting state is equivalent for replay. Communication links to it.
+- `docs/core/communication.md`: A-COM-1 to A-COM-38 are new numbers for existing rules; repeated statements are removed or replaced by a link.
 
 ## Reasoning
 

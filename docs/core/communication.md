@@ -97,7 +97,7 @@ The [communication owner](storage.md#server-storage-owners) is authoritative for
 
 At the effect boundary, recheck current User authority and the binding revision. For an effect requiring disclosure, also recheck its digest and expiry. For a Pending decision, match the exact current request. Deduplicate authenticated inbound events across principals under the original occurrence. Restart inspects the original reservation, origin evidence, and settlement. If the owner is unavailable or restore leaves its currentness unproved, refuse channel effects. Keep kernel sign-in and token revocation independent. Retain Discord data through disable and repair until administrator deletion or opted-in expiry. Expired challenges and disclosures confer no authority.
 
-- An inbound message of a channel MUST start work at most once. Core keeps the original receipt of the message, with the identity of the message and a digest of its sender, content and route, but not the raw identifier of the sender. Work starts only from a newly stored receipt and only with the exact content that the receipt names. A repeat with changed content conflicts. A dispatch that was not finished stays unknown, also after a restart. An unseen message that is too old is refused. (`A-COM-6`; tier 1; enforced by: `apps/nanocore/src/channels/discord-guild-gateway.test.ts` case "ignores attachments and display metadata; binds exact text, author and route to the independent key", review)
+- An inbound message of a channel MUST start work at most once. Core keeps the original receipt of the message, with the identity of the message and a digest of its sender, content and route, but not the raw identifier of the sender. Work starts only from a newly stored receipt and only with the exact content that the receipt names. A repeat with changed content conflicts. A dispatch that was not finished stays unknown, also after a restart. An unseen message that is too old is refused. (`A-COM-6`; tier 1; enforced by: `apps/nanocore/src/channels/discord-guild-gateway.test.ts` case "ignores attachments and display metadata; binds exact text, author and route to the independent key", `apps/nanocore/src/storage/discord-storage.test.ts` case "A-IDN-13: a signed occurrence is reserved once across restart, not once per principal", review)
 
 Direct decisions are limited to Pending Request kinds explicitly admitted by the common channel contract, with current responsible-user, source/audience, exact-request, and stale/duplicate checks. An unlisted kind links back to its authorized App decision surface. The channel owner must retain definite failure versus delivery-unknown and current-authority behavior across retry, restart, and account revocation.
 
@@ -182,7 +182,7 @@ Contradictory human intent is not a communication arbitration problem. NanoCore 
 
 Communication does not define a generic active-turn input route or safe-point policy. A transport may carry input to an active Turn only through an active-work delivery contract defined by the owner of that work. A response to a pending approval or user-input request is not active-Turn input: it addresses the request, and a blocking Gate outcome re-enters its bound Turn through the lifecycle transition defined in `docs/core/protocol.md`.
 
-- The transport MUST preserve the target identifiers, the request correlation, the result, and the typed failure of that contract. A client, a channel adapter, or a transport bridge MUST NOT infer queueing, application, the creation of a follow-up, or safe points, or any other outcome of the delivery beyond the result that Core returns. (`A-COM-20`; tier 2; enforced by: review)
+- The transport MUST preserve the target identifiers, the request correlation, the result, and the typed failure of that contract. A client, a channel adapter, or a transport bridge MUST NOT infer queueing, application, the creation of a follow-up, or safe points, or any other outcome of the delivery beyond the result that Core returns. (`A-COM-20`; tier 1; enforced by: review)
 
 ## Item Streaming Projection
 
@@ -231,11 +231,11 @@ For a turn-scoped stream:
 
 Clients should close a turn stream only after receiving that matching terminal Turn event or after a reconnect/replay path confirms the same terminal state.
 
-- Status-aware HTTP replay MAY return `204 No Content` only when the reconnect cursor is already at or beyond a retained matching terminal Turn event. (`A-COM-26`; tier 2; enforced by: review)
+- Status-aware HTTP replay MAY return `204 No Content` only when the reconnect cursor is already at or beyond a retained matching terminal Turn event. (`A-COM-26`; tier 1; enforced by: review)
 
 In the HTTP/SSE projection, that status is the only silent terminal replay signal. Opaque SSE close events, transport errors, or EventSource error callbacks are not terminal proof unless the client has already observed that canonical envelope.
 
-- A client that cannot observe the HTTP status MUST rely on the matching terminal Turn event or on a surfaced failure of the stream. (`A-COM-27`; tier 2; enforced by: review)
+- A client that cannot observe the HTTP status MUST rely on the matching terminal Turn event or on a surfaced failure of the stream. (`A-COM-27`; tier 1; enforced by: review)
 - A reconnection of the transport MUST NOT invent or advance the `since` value that the caller owns. (`A-COM-28`; tier 2; enforced by: review)
 
 A status-aware replay client may also rely on the explicit HTTP response above. A protocol-validation failure closes the active transport and makes that subscription hard-incompatible: it exposes no private recovery cursor, performs no automatic recovery, and adds no public recovery shape. Later subscriptions follow [Protocol](protocol.md#stream-cursor-and-replay).
@@ -253,7 +253,8 @@ Streams have separate cursor scopes by stream kind. This table defines the scope
 The protocol owns sequence semantics, abstract replay semantics, cursor-expired errors, and terminal-proof rules. Communication owns only their transport binding, including the HTTP `204 No Content` confirmation and the rule that an opaque SSE close is not proof.
 
 - A transport binding SHOULD offer replay as a `since` cursor or an equivalent field when retained events are available. (`A-COM-29`; tier 2; enforced by: review)
-- Compaction MUST NOT change the meaning of Item IDs, Turn IDs, or completed Item payloads that were already emitted. It MAY replace fine-grained deltas with a completed Item snapshot when the resulting state of the Item is equivalent for replay. (`A-COM-30`; tier 1; enforced by: review)
+
+What compaction may replace, and what it must not change, is A-STO-67 in [Storage](storage.md).
 
 ## Approval Communication Flow
 
@@ -276,7 +277,7 @@ A user-input request follows the same flow with `user-input-request`, an answer 
 
 Approval decisions must be auditable.
 
-- A communication projection MUST deliver each request Item through the Item stream of the Turn that raised it, and each decision or answer Item through the Item stream of its publication Turn: the first Turn that freezes it for delivery, or the Core-local Turn that closes it out. (`A-COM-31`; tier 2; enforced by: review)
+- A communication projection MUST deliver each request Item through the Item stream of the Turn that raised it, and each decision or answer Item through the Item stream of its publication Turn: the first Turn that freezes it for delivery, or the Core-local Turn that closes it out. (`A-COM-30`; tier 2; enforced by: review)
 
 A waiting Turn projects publicly as `running`. That a client infers no public pause status from a request is A-PRT-79 in [Protocol](protocol.md#pending-request-semantics).
 
@@ -316,8 +317,8 @@ Capability - LLM, MCP, vault, knowledge base, external APIs, network proxy
 
 These planes have different owners, authorization scopes, payload bounds, ordering needs, retry rules, and failure semantics.
 
-- The control, workspace, artifact, and capability planes MUST remain logically distinct in every deployment shape, also when they share one connection, process, transport session, network path, host, container network, or tunnel. Two or more planes MAY share these when the projection keeps their differences and prevents traffic from being interpreted under another plane's authority. (`A-COM-32`; tier 1; enforced by: review)
-- Sharing MUST NOT create a shared token, permission scope, payload limit, ordering, retry rule, failure meaning, or protocol owner. (`A-COM-33`; tier 1; enforced by: review)
+- The control, workspace, artifact, and capability planes MUST remain logically distinct in every deployment shape, also when they share one connection, process, transport session, network path, host, container network, or tunnel. Two or more planes MAY share these when the projection keeps their differences and prevents traffic from being interpreted under another plane's authority. (`A-COM-31`; tier 1; enforced by: review)
+- Sharing MUST NOT create a shared token, permission scope, payload limit, ordering, retry rule, failure meaning, or protocol owner. (`A-COM-32`; tier 1; enforced by: review)
 
 The adapter chooses a transport binding for each plane based on the owning `AgentManifest` defined by `docs/core/agent-supply.md`, deployment mode, runtime capability, and workspace policy.
 
@@ -328,13 +329,13 @@ Communication with agents has three directions, each with one standard interface
 - **Upward, worker to NanoCore.** A worker reaches Core operations and NanoCore-managed integrated external systems as MCP tools that NanoCore serves through its gateway and that the runtime loads as MCP servers. A runtime that cannot speak MCP is not supported. A worker's approval and user-input requests use the same path, and the tool returns a pending result at once. Model inference keeps its own governed inference route, and worker-control traffic keeps the worker-control contract; neither becomes an MCP tool.
 - **Between workers.** Workers never communicate directly, and no worker holds a control edge to another. Delegated work is a tree whose control edges, such as dispatch, answer, and cancel, run only between a parent and its child through Core. A worker may read, and only read, a bounded, product-safe projection of Core's records about the other participants in its own Sandbox, through NanoCore-served tools. The projection never exposes native handle identity or native runtime state, co-residency neither widens it nor changes shared-Sandbox admission, and the read creates no control edge.
 
-- Workers MUST NOT communicate with each other directly. A control edge between Workers MUST exist only as an edge between a parent and its child through Core. (`A-COM-34`; tier 1; enforced by: review)
-- A Worker's upward access to Core operations and to integrated external systems that NanoCore manages MUST use MCP that NanoCore serves through the gateway. Inference and worker-control traffic keep their own interfaces and owners. (`A-COM-35`; tier 1; enforced by: review)
-- The Tools that a Worker sees MUST change only at a Turn boundary, never inside a Turn. (`A-COM-36`; tier 1; enforced by: review)
+- Workers MUST NOT communicate with each other directly. A control edge between Workers MUST exist only as an edge between a parent and its child through Core. (`A-COM-33`; tier 1; enforced by: review)
+- A Worker's upward access to Core operations and to integrated external systems that NanoCore manages MUST use MCP that NanoCore serves through the gateway. Inference and worker-control traffic keep their own interfaces and owners. (`A-COM-34`; tier 1; enforced by: review)
+- The Tools that a Worker sees MUST change only at a Turn boundary, never inside a Turn. (`A-COM-35`; tier 1; enforced by: review)
 
 Inside the Sandbox, the worker's own configuration and tools, including MCP servers configured there, are the worker's. These directions govern only traffic that crosses the Sandbox boundary; storage and network containment still apply there. External routing follows [Sandbox](sandbox.md). [Mediation](mediation.md#routing) owns the managed-supply route and the REST exception. This exception creates no upward route or NanoCore-managed MCP supply route.
 
-- The selection of a transport MUST preserve the contracts of the managed-supply route and of the REST exception. (`A-COM-37`; tier 1; enforced by: review)
+- The selection of a transport MUST preserve the contracts of the managed-supply route and of the REST exception. (`A-COM-36`; tier 1; enforced by: review)
 
 ## Control Plane
 
@@ -342,8 +343,8 @@ The control plane starts Workers, starts turns, interrupts turns, receives agent
 
 Governed workers use one authenticated end-to-end worker-control contract.
 
-- A transport intermediary MAY carry the worker-control contract over a shared connection. It MUST preserve the identity, ordering, correlation, replay, and failure semantics of worker control, and it MUST NOT create an alternative contract or authority for it. (`A-COM-38`; tier 1; enforced by: review)
-- An adapter MAY project worker control into a governed runtime-native structured interface. Mechanisms for deployment, lifecycle, capability, and diagnostics MUST NOT replace or reinterpret the worker-control contract. (`A-COM-39`; tier 1; enforced by: review)
+- A transport intermediary MAY carry the worker-control contract over a shared connection. It MUST preserve the identity, ordering, correlation, replay, and failure semantics of worker control, and it MUST NOT create an alternative contract or authority for it. (`A-COM-37`; tier 1; enforced by: review)
+- An adapter MAY project worker control into a governed runtime-native structured interface. Mechanisms for deployment, lifecycle, capability, and diagnostics MUST NOT replace or reinterpret the worker-control contract. (`A-COM-38`; tier 1; enforced by: review)
 
 Screen scraping and keystroke-only adapters are not the default communication model because they cannot reliably preserve approvals, interrupts, item boundaries, and lifecycle events.
 
