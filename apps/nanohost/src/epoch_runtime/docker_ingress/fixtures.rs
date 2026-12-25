@@ -1,7 +1,6 @@
 //! Test-only fixtures for `epoch_runtime::docker_ingress`.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -9,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 use crate::exec_core::{EpochCancelToken, SystemClock};
 
-use super::{DockerIngress, Incarnation, STARTUP_OWNER};
+use super::{ClosedIngress, DockerIngress, Incarnation, STARTUP_OWNER};
 
 impl DockerIngress {
     pub(crate) fn start(path: &Path, upstream: &Path) -> io::Result<Self> {
@@ -47,7 +46,7 @@ impl DockerIngress {
     pub(crate) fn closed_mutations(
         &self,
         name: &str,
-    ) -> Result<Option<BTreeSet<String>>, &'static str> {
+    ) -> Result<Option<ClosedIngress>, &'static str> {
         let state = self
             .state
             .lock()

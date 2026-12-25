@@ -1084,7 +1084,7 @@ async fn run_sandbox_start_inner(
                 },
                 returns: AttemptReturns {
                     sandbox_id: Some(spec.sandbox_id.clone()),
-                    carrier: None,
+                    carrier: carrier.take().map(|held| deps.vault.hold_carrier(held)),
                     bridge: None,
                     late_native_id: cleanup_facts.native_id.clone(),
                     cleanup_facts: Some(cleanup_facts),
@@ -2046,7 +2046,6 @@ async fn issue_sandbox_create(
             )
         }
         Ok(IncarnationCreate::Rejected(resident)) => {
-            let absent = resident.is_none();
             let resident_id = resident.map(|s| s.id);
             let stop_handle = handle.without_create_unwind();
             let stopped = execute_physical_stop_once(
@@ -2066,7 +2065,6 @@ async fn issue_sandbox_create(
                 &storage,
                 carrier,
                 &[],
-                absent,
                 ctx,
             )
             .await;
@@ -2222,7 +2220,7 @@ mod create_unwind {
                 }
                 Kind::CloseIngress { ingress, name } => Output::OkFlag(matches!(
                     ingress.close(&name),
-                    Ok(Some(admitted)) if admitted.is_empty()
+                    Ok(Some(closed)) if closed.containers.is_empty() && closed.native_id.is_none()
                 )),
                 Kind::WithdrawProjection { sources, name } => Output::OkFlag(
                     sources
@@ -2388,7 +2386,6 @@ async fn execute_physical_stop_once(
     storage: &StorageAttachmentRequest,
     carrier: &mut Option<CredentialCarrier>,
     providers: &[StaticProviderBinding],
-    rejected_create_absent: bool,
     ctx: &ExecCtx,
 ) -> PhysicalStopStep {
     let stop_res: Result<Option<Value>, std::borrow::Cow<'static, str>> = async {
@@ -2410,7 +2407,7 @@ async fn execute_physical_stop_once(
         }
 
         // Step A: Close Docker ingress for `name` until all in-flight mutations join.
-        let admitted = loop {
+        let closed = loop {
             ctx.check()
                 .map_err(|_| "original Sandbox stop allowance ended")?;
             let ingress_c = ingress.clone();
@@ -2424,15 +2421,23 @@ async fn execute_physical_stop_once(
                     BlockingError::Aborted(_) => "original Sandbox stop allowance ended",
                     BlockingError::Failed(_) => "sandbox stop ingress close panicked",
                 })??;
-            if let Some(admitted) = joined {
-                break admitted;
+            if let Some(closed) = joined {
+                break closed;
             }
             ctx.sleep_bounded(Duration::from_millis(20))
                 .await
                 .map_err(|_| "original Docker mutations remain unproved")?;
         };
 
-        if native.is_none() && (!rejected_create_absent || !admitted.is_empty()) {
+        let effective_native = match (native, closed.native_id.as_deref()) {
+            (Some(known), Some(seen)) if known != seen => {
+                return Err("original native Sandbox identity conflicts".into());
+            }
+            (Some(known), _) => Some(known),
+            (None, Some(seen)) => Some(seen),
+            (None, None) => None,
+        };
+        if effective_native.is_none() && !closed.containers.is_empty() {
             return Err("original native Sandbox identity unavailable".into());
         }
         ctx.check()
@@ -2443,8 +2448,8 @@ async fn execute_physical_stop_once(
             .run_cancellable(StopContainers::observe(
                 deps.docker_socket,
                 name,
-                native,
-                admitted,
+                effective_native,
+                closed.containers,
                 #[cfg(test)]
                 deps.fixture_stop_cgroup_root.as_deref(),
             ))
@@ -2454,7 +2459,7 @@ async fn execute_physical_stop_once(
             .map_err(|_| "original Sandbox stop allowance ended")?;
 
         // Step C: Bounded pre-delete resource summary observation (single 1s cap from entry context).
-        let resource_summary = match native {
+        let resource_summary = match effective_native {
             Some(native_id) => {
                 crate::observe::Observation::before_delete(
                     handle,
@@ -3133,9 +3138,14 @@ async fn issue_sandbox_stop(
         }
         let step = if created_nothing {
             match reprove_rejected_create(deps, handle, spec, locator, storage_req, ctx).await {
-                Ok(()) => PhysicalStopStep::Deleted {
+                Ok(RejectedReproof::Absent) => PhysicalStopStep::Deleted {
                     resource_summary: None,
                 },
+                Ok(RejectedReproof::Present(found_id)) => {
+                    created_nothing = false;
+                    native_id = Some(found_id);
+                    continue;
+                }
                 Err(reason) => {
                     eprintln!("nanohost rejected Create stop re-proof pending: {reason}");
                     PhysicalStopStep::Pending {
@@ -3169,7 +3179,6 @@ async fn issue_sandbox_stop(
                 storage_req,
                 carrier_slot,
                 providers,
-                false,
                 ctx,
             )
             .await
@@ -3247,8 +3256,14 @@ async fn find_open_create(
     found.await.ok().flatten().map(|sandbox| sandbox.id)
 }
 
+enum RejectedReproof {
+    Absent,
+    Present(String),
+}
+
 /// Proves again that a rejected Create left nothing: Docker ingress closed, no Sandbox at the
-/// Gateway, no container, and no writer on the volume.
+/// Gateway, no container, and no writer on the volume. If a native Sandbox identity appears at
+/// ingress or Gateway, switches Stop onto the physical stop path for that Sandbox.
 async fn reprove_rejected_create(
     deps: &SandboxStopWorkerDeps,
     handle: &AttemptHandle,
@@ -3256,7 +3271,7 @@ async fn reprove_rejected_create(
     locator: &str,
     storage_req: &StorageAttachmentRequest,
     ctx: &ExecCtx,
-) -> Result<(), &'static str> {
+) -> Result<RejectedReproof, &'static str> {
     ctx.check()
         .map_err(|_| "original Sandbox stop re-proof allowance ended")?;
     let ingress = deps
@@ -3265,7 +3280,7 @@ async fn reprove_rejected_create(
         .ok_or("Docker admission unavailable")?
         .clone();
     let name_c = locator.to_owned();
-    let admitted = handle
+    let closed = handle
         .run_blocking("sandbox-stop-reprove-ingress", move || {
             ingress.closed_mutations(&name_c)
         })
@@ -3275,7 +3290,40 @@ async fn reprove_rejected_create(
             BlockingError::Failed(_) => "sandbox stop re-proof ingress panicked",
         })??
         .ok_or("original Docker mutations remain unproved")?;
-    if !admitted.is_empty() {
+    ctx.check()
+        .map_err(|_| "original Sandbox stop re-proof allowance ended")?;
+    let scope = ProviderScope {
+        gateway: deps.client.endpoint(),
+        workspace: crate::contract::Contract::GATEWAY_WORKSPACE,
+        host_epoch: &deps.physical_epoch,
+    };
+    let mut rows = [IncarnationRow {
+        scope,
+        incarnation: &spec.incarnation_id,
+        mapping_version: 1,
+        create_intent: &spec.create_request_id,
+        native_id: None,
+        attachment_generation: spec.storage.attachment_generation,
+        stopped: true,
+    }];
+    let address = BoundAddress::from_rows(scope, &mut rows, &spec.incarnation_id)
+        .map_err(|_| "rejected Create stop address conflicts")?;
+    let observed = deps
+        .client
+        .observe_create_rejection_scope_with_ctx(ctx, &address)
+        .await?;
+    if let (Some(seen), Some(sandbox)) = (closed.native_id.as_deref(), observed.as_ref())
+        && seen != sandbox.id
+    {
+        return Err("original native Sandbox identity conflicts");
+    }
+    if let Some(sandbox) = observed {
+        return Ok(RejectedReproof::Present(sandbox.id));
+    }
+    if let Some(seen) = closed.native_id {
+        return Ok(RejectedReproof::Present(seen));
+    }
+    if !closed.containers.is_empty() {
         return Err("rejected Create has retained Docker mutations");
     }
     #[cfg(not(test))]
@@ -3302,35 +3350,12 @@ async fn reprove_rejected_create(
     }
     ctx.check()
         .map_err(|_| "original Sandbox stop re-proof allowance ended")?;
-    let scope = ProviderScope {
-        gateway: deps.client.endpoint(),
-        workspace: crate::contract::Contract::GATEWAY_WORKSPACE,
-        host_epoch: &deps.physical_epoch,
-    };
-    let mut rows = [IncarnationRow {
-        scope,
-        incarnation: &spec.incarnation_id,
-        mapping_version: 1,
-        create_intent: &spec.create_request_id,
-        native_id: None,
-        attachment_generation: spec.storage.attachment_generation,
-        stopped: true,
-    }];
-    let address = BoundAddress::from_rows(scope, &mut rows, &spec.incarnation_id)
-        .map_err(|_| "rejected Create stop address conflicts")?;
-    let observed = deps
-        .client
-        .observe_create_rejection_scope_with_ctx(ctx, &address)
-        .await?;
-    if observed.is_some() {
-        return Err("rejected Create is present in Gateway inventory");
-    }
     ctx.run_cancellable(async {
         StopContainers::observe(
             &deps.docker_socket,
             locator,
             None,
-            admitted,
+            closed.containers,
             #[cfg(test)]
             deps.fixture_stop_cgroup_root.as_deref(),
         )
@@ -3354,7 +3379,7 @@ async fn reprove_rejected_create(
             BlockingError::Aborted(_) => "original Sandbox stop re-proof allowance ended",
             BlockingError::Failed(_) => "sandbox stop re-proof volume check panicked",
         })??;
-    Ok(())
+    Ok(RejectedReproof::Absent)
 }
 
 fn build_exact_stop_issue_result(

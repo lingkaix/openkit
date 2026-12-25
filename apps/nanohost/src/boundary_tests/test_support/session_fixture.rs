@@ -1135,10 +1135,25 @@ pub(super) fn close_bridge_command_for(create_cmd: &Value) -> Value {
 }
 
 /// How the Gateway leaves the result of one Create open.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CreateFault {
     /// The Gateway keeps the Sandbox, and its answer to the Create is lost.
     AnswerLost,
+    /// The Gateway never records the Sandbox (`GetSandbox` returns NotFound) and drops the Create.
+    NeverShown,
+    /// The Gateway holds `CreateSandbox` open without answering while Core withdraws the Sandbox.
+    HangCreate,
+    /// The Gateway creates a container through `DockerIngress` (`g.sock`) and then drops Create without recording it.
+    NeverShownWithContainer {
+        ingress_socket: std::path::PathBuf,
+        native_id: String,
+    },
+    /// The Gateway creates a container through `DockerIngress` with `ingress_native_id`, then records a different `gateway_native_id`.
+    ConflictingNativeId {
+        ingress_socket: std::path::PathBuf,
+        ingress_native_id: String,
+        gateway_native_id: String,
+    },
     /// The Sandbox reports an error instead of becoming ready.
     SandboxError,
     /// The Sandbox stays in creation.
@@ -1171,6 +1186,7 @@ pub(crate) struct StockGatewayPeer {
     pub(super) exec_stream_alive: Arc<AtomicBool>,
     pub(crate) forward_stream_closed: Arc<AtomicBool>,
     faults: Arc<Mutex<GatewayFaultConfig>>,
+    state: Arc<Mutex<HashMap<String, LiveSandboxRecord>>>,
 }
 
 impl StockGatewayPeer {
@@ -1196,6 +1212,57 @@ impl StockGatewayPeer {
     pub(crate) fn end_fault(&self) {
         self.faults.lock().unwrap().create_fault = None;
     }
+
+    /// Inserts a late Sandbox record into Gateway inventory (without creating any Docker container).
+    pub(crate) fn insert_late_sandbox(
+        &self,
+        name: &str,
+        id: &str,
+        labels: HashMap<String, String>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), (id.to_owned(), labels));
+    }
+}
+
+/// Sends one HTTP/1.1 `POST /v1.44/containers/create` to a Docker UNIX socket (for example `g.sock`).
+pub(crate) async fn post_docker_container_create(
+    socket_path: &std::path::Path,
+    container_name: &str,
+    sandbox_name: &str,
+    native_id: &str,
+) -> http::StatusCode {
+    let stream = tokio::net::UnixStream::connect(socket_path).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = serde_json::json!({
+        "Image": "openkit-worker-test",
+        "Labels": {
+            "openshell.ai/managed-by": "openshell",
+            "openshell.ai/sandbox-name": sandbox_name,
+            "openshell.ai/sandbox-id": native_id,
+            "openshell.ai/isolation-role": "sandbox",
+        }
+    });
+    let body = bytes::Bytes::from(serde_json::to_vec(&payload).unwrap());
+    let req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(format!("/v1.44/containers/create?name={container_name}"))
+        .header(http::header::HOST, "localhost")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(http_body_util::Full::new(body))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status();
+    let _ = http_body_util::BodyExt::collect(resp.into_body()).await;
+    status
 }
 
 impl Drop for StockGatewayPeer {
@@ -1333,6 +1400,7 @@ pub(super) async fn start_stock_gateway_peer(
 
     let state: Arc<Mutex<HashMap<String, LiveSandboxRecord>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let state_peer = Arc::clone(&state);
     let next_id = Arc::new(AtomicU64::new(1));
     let next_tok = Arc::new(AtomicU64::new(1));
 
@@ -1564,12 +1632,73 @@ pub(super) async fn start_stock_gateway_peer(
                         let fault_of_this = create_fault
                             .as_ref()
                             .filter(|(sandbox, _)| *sandbox == name)
-                            .map(|(_, fault)| *fault);
+                            .map(|(_, fault)| fault.clone());
                         let (grpc_status, payload) = match method.as_str() {
                             "CreateSandbox"
                                 if fault_of_this == Some(CreateFault::RefusedThenUnlisted) =>
                             {
                                 ("3", Vec::new())
+                            }
+                            "CreateSandbox"
+                                if fault_of_this == Some(CreateFault::NeverShown) =>
+                            {
+                                respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                                return;
+                            }
+                            "CreateSandbox"
+                                if fault_of_this == Some(CreateFault::HangCreate) =>
+                            {
+                                std::future::pending::<()>().await;
+                                return;
+                            }
+                            "CreateSandbox"
+                                if matches!(
+                                    fault_of_this,
+                                    Some(CreateFault::NeverShownWithContainer { .. })
+                                ) =>
+                            {
+                                if let Some(CreateFault::NeverShownWithContainer {
+                                    ingress_socket,
+                                    native_id,
+                                }) = fault_of_this.clone()
+                                {
+                                    let _ = post_docker_container_create(
+                                        &ingress_socket,
+                                        "sbx-open-ctr",
+                                        &name,
+                                        &native_id,
+                                    )
+                                    .await;
+                                }
+                                respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                                return;
+                            }
+                            "CreateSandbox"
+                                if matches!(
+                                    fault_of_this,
+                                    Some(CreateFault::ConflictingNativeId { .. })
+                                ) =>
+                            {
+                                if let Some(CreateFault::ConflictingNativeId {
+                                    ingress_socket,
+                                    ingress_native_id,
+                                    gateway_native_id,
+                                }) = fault_of_this.clone()
+                                {
+                                    let _ = post_docker_container_create(
+                                        &ingress_socket,
+                                        "sbx-conflict-ctr",
+                                        &name,
+                                        &ingress_native_id,
+                                    )
+                                    .await;
+                                    state_req
+                                        .lock()
+                                        .unwrap()
+                                        .insert(name.clone(), (gateway_native_id, labels.clone()));
+                                }
+                                respond.send_reset(h2::Reason::INTERNAL_ERROR);
+                                return;
                             }
                             "ListSandboxes"
                                 if create_fault.as_ref().is_some_and(|(_, fault)| {
@@ -1636,7 +1765,16 @@ pub(super) async fn start_stock_gateway_peer(
                                     ("5", Vec::new())
                                 }
                             }
-                            "ListSandboxes" => ("0", Vec::new()),
+                            "ListSandboxes" => {
+                                let guard = state_req.lock().unwrap();
+                                let mut out = Vec::new();
+                                for (sbx_name, (id, labels)) in guard.iter() {
+                                    out.extend_from_slice(&encode_sandbox_response(
+                                        id, sbx_name, "default", labels, 2,
+                                    ));
+                                }
+                                ("0", out)
+                            }
                             "CreateSshSession" => {
                                 let id = state_req
                                     .lock()
@@ -1705,6 +1843,7 @@ pub(super) async fn start_stock_gateway_peer(
             exec_stream_alive,
             forward_stream_closed,
             faults,
+            state: state_peer,
         },
     )
 }
@@ -1789,5 +1928,13 @@ pub(crate) fn second_sandbox(
         .release_writer(&WriterAbsenceProof::fixture(Some("sandbox-two")))
         .unwrap();
     let create = create_command_for(coordinator, INCARNATION, INCARNATION, 3, "storage-two", 2);
+    (standing(create, coordinator.physical_epoch()), name)
+}
+
+/// Prepares a third Sandbox on the same Host targeting the same `storage-two` Volume (generation 3).
+pub(crate) fn third_sandbox_on_storage_two(coordinator: &EpochCoordinator) -> (Value, String) {
+    let third_id = "sbxi_019af584-0000-7abc-8123-000000000003";
+    let name = crate::contract::sandbox_name(third_id).unwrap();
+    let create = create_command_for(coordinator, third_id, third_id, 4, "storage-two", 3);
     (standing(create, coordinator.physical_epoch()), name)
 }

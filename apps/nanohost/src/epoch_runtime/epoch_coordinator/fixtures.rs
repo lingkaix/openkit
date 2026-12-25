@@ -24,6 +24,13 @@ use super::{
     openshell_create_gateway_fixture_for,
 };
 
+pub(crate) struct FixtureDockerDaemon {
+    pub(crate) ingress_socket: PathBuf,
+    pub(crate) containers: Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>,
+    pub(crate) create_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) delete_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
 impl EpochCoordinator {
     pub const COLLECTION_FIXTURE_ID: &str = "sbxi_00000000-0000-7000-8000-000000000001";
     pub const COLLECTION_FIXTURE_NAME: &str = "nh-asjzlhxwhcrey2dr";
@@ -249,6 +256,172 @@ impl EpochCoordinator {
     /// Substitutes only the Gateway endpoint; all create and cleanup owners remain real.
     pub(crate) fn fixture_gateway(&mut self, client: openshell_sdk::OpenShellClient) {
         self.client.fixture_client(client);
+    }
+
+    /// Serves a stateful private Docker daemon behind `DockerIngress` (`g.sock` -> `d.sock`)
+    /// so boundary tests can exercise real container create, inspect, list, remove, and 500 faults.
+    pub(crate) fn fixture_stateful_stop_daemon(
+        &mut self,
+        root: &Path,
+        fail_creates_with_500: bool,
+    ) -> FixtureDockerDaemon {
+        let daemon_socket = root.join("d.sock");
+        let ingress_socket = root.join("g.sock");
+        let cgroups = root.join("cgroups");
+        fs::create_dir(&cgroups).unwrap();
+        let daemon = tokio::net::UnixListener::bind(&daemon_socket).unwrap();
+        let ingress = super::DockerIngress::start(&ingress_socket, &daemon_socket)
+            .expect("fixture private Docker ingress");
+        ingress.finish_startup().unwrap();
+        self.docker_ingress = Some(ingress);
+        self.image_backend = DockerImageBackend::new(daemon_socket);
+        self.fixture_stop_cgroup_root = Some(cgroups);
+        let containers = Arc::new(Mutex::new(
+            BTreeMap::<String, BTreeMap<String, String>>::new(),
+        ));
+        let create_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delete_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let containers_srv = Arc::clone(&containers);
+        let creates_srv = Arc::clone(&create_calls);
+        let deletes_srv = Arc::clone(&delete_calls);
+        let next_id = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        self.fixture_stop_daemon = Some(crate::exec_core::spawn_epoch_standing_task(
+            "fixture-stateful-stop-daemon",
+            async move {
+                use http_body_util::BodyExt;
+                while let Ok((socket, _)) = daemon.accept().await {
+                    let containers_c = Arc::clone(&containers_srv);
+                    let creates_c = Arc::clone(&creates_srv);
+                    let deletes_c = Arc::clone(&deletes_srv);
+                    let next_c = Arc::clone(&next_id);
+                    let service = hyper::service::service_fn(
+                        move |request: http::Request<hyper::body::Incoming>| {
+                            let containers_r = Arc::clone(&containers_c);
+                            let creates_r = Arc::clone(&creates_c);
+                            let deletes_r = Arc::clone(&deletes_c);
+                            let next_r = Arc::clone(&next_c);
+                            async move {
+                                let method = request.method().clone();
+                                let path = request.uri().path().to_owned();
+                                let (status, body): (http::StatusCode, Vec<u8>) = match (
+                                    &method,
+                                    path.as_str(),
+                                ) {
+                                    (&http::Method::HEAD, "/_ping") => {
+                                        (http::StatusCode::OK, Vec::new())
+                                    }
+                                    (&http::Method::POST, p) if p.ends_with("/containers/create") => {
+                                        creates_r.fetch_add(1, Ordering::SeqCst);
+                                        let raw = request
+                                            .into_body()
+                                            .collect()
+                                            .await
+                                            .map(|c| c.to_bytes())
+                                            .unwrap_or_default();
+                                        if fail_creates_with_500 {
+                                            (
+                                                http::StatusCode::INTERNAL_SERVER_ERROR,
+                                                b"{}".to_vec(),
+                                            )
+                                        } else {
+                                            let parsed: serde_json::Value =
+                                                serde_json::from_slice(&raw).unwrap_or_default();
+                                            let mut labels = BTreeMap::new();
+                                            if let Some(map) = parsed["Labels"].as_object() {
+                                                for (k, v) in map {
+                                                    if let Some(s) = v.as_str() {
+                                                        labels.insert(k.clone(), s.to_owned());
+                                                    }
+                                                }
+                                            }
+                                            let seq = next_r.fetch_add(1, Ordering::SeqCst);
+                                            let cid = format!("{seq:064x}");
+                                            containers_r.lock().unwrap().insert(cid.clone(), labels);
+                                            let out = serde_json::json!({ "Id": cid });
+                                            (
+                                                http::StatusCode::CREATED,
+                                                serde_json::to_vec(&out).unwrap(),
+                                            )
+                                        }
+                                    }
+                                    (&http::Method::GET, p) if p.ends_with("/containers/json") => {
+                                        let rows: Vec<serde_json::Value> = containers_r
+                                            .lock()
+                                            .unwrap()
+                                            .iter()
+                                            .map(|(id, labels)| {
+                                                serde_json::json!({
+                                                    "Id": id,
+                                                    "Labels": labels,
+                                                    "State": "exited",
+                                                })
+                                            })
+                                            .collect();
+                                        (
+                                            http::StatusCode::OK,
+                                            serde_json::to_vec(&rows).unwrap(),
+                                        )
+                                    }
+                                    (&http::Method::GET, p)
+                                        if p.contains("/containers/") && p.ends_with("/json") =>
+                                    {
+                                        let id = p
+                                            .rsplit("/containers/")
+                                            .next()
+                                            .and_then(|rest| rest.strip_suffix("/json"))
+                                            .unwrap_or("");
+                                        if let Some(labels) =
+                                            containers_r.lock().unwrap().get(id).cloned()
+                                        {
+                                            let out = serde_json::json!({
+                                                "Id": id,
+                                                "Config": { "Labels": labels },
+                                                "State": { "Status": "exited", "Running": false, "Pid": 0 },
+                                            });
+                                            (
+                                                http::StatusCode::OK,
+                                                serde_json::to_vec(&out).unwrap(),
+                                            )
+                                        } else {
+                                            (http::StatusCode::NOT_FOUND, b"{}".to_vec())
+                                        }
+                                    }
+                                    (&http::Method::DELETE, p) if p.contains("/containers/") => {
+                                        let id = p.rsplit("/containers/").next().unwrap_or("");
+                                        deletes_r.fetch_add(1, Ordering::SeqCst);
+                                        if containers_r.lock().unwrap().remove(id).is_some() {
+                                            (http::StatusCode::NO_CONTENT, Vec::new())
+                                        } else {
+                                            (http::StatusCode::NOT_FOUND, b"{}".to_vec())
+                                        }
+                                    }
+                                    (m, p) => {
+                                        panic!("unexpected stateful fixture Docker request: {m} {p}")
+                                    }
+                                };
+                                Ok::<_, std::convert::Infallible>(
+                                    http::Response::builder()
+                                        .status(status)
+                                        .header("api-version", "1.44")
+                                        .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
+                        .await;
+                }
+            },
+        ));
+        FixtureDockerDaemon {
+            ingress_socket,
+            containers,
+            create_calls,
+            delete_calls,
+        }
     }
 
     /// Serves an empty private daemon census for the unmounted receipt fixture.

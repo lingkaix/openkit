@@ -349,6 +349,10 @@ A nearby identity refusal does not prove the cause of a failed package download.
 
 Inspect the newest protected quarantined recovery set and the redacted invalidation/disposition evidence to diagnose the original cause. Only the newest completed quarantined recovery set is retained; an interrupted replacement can also retain the previous set until its moves complete. A volatile quarantined recovery directory does not survive a host restart. Retained Worker bytes, Image Store content, Workspace scans, NanoHost identity and credential slots remain under their existing owners. No manual root move or isolated marker removal is needed. A recovery-quarantine, cleanup, trust or readiness failure remains non-ready and needs diagnosis through its existing owner; quarantined recovery contents are evidence, not permission to bypass a guard.
 
+### Free A Held Sandbox Place On A Live NanoHost
+
+When a live NanoHost cannot prove that a stopping Sandbox is gone (for example after an uncertain Docker mutation or an unjoinable process), it keeps that Sandbox's place and Volume held without ending sibling Sandboxes or restarting itself. If held Sandboxes remain stuck in `releasing` or `unknown` and fill the Host's places, inspect `administration.cleanup-read` first, then run `sudo systemctl restart openkit-nanohost.service` on that Host to replace its Epoch. Restarting the service interrupts every running Worker on that Host with an unknown outcome and ends all warm Sandboxes there; when the fresh Host Epoch connects, NanoCore settles the held places and new work resumes.
+
 ### End A NanoHost That Is Gone For Good
 
 When the machine of a NanoHost cannot come back, for example because its disk is dead or the rented server is gone, NanoCore still holds the places of its Sandboxes. NanoCore never gives them up by itself, because it cannot tell a machine that is gone from one that is away. An administrator decides it with two operations.

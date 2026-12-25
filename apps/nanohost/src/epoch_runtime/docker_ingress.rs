@@ -118,6 +118,13 @@ impl Drop for MarkListenerDead {
     }
 }
 
+/// Closed Docker admission state for one Sandbox name after all in-flight mutations joined.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ClosedIngress {
+    pub containers: BTreeSet<String>,
+    pub native_id: Option<String>,
+}
+
 /// Cloneable lock-free handle to the Epoch's Docker admission state (C6).
 #[derive(Clone)]
 pub struct DockerIngressHandle {
@@ -158,7 +165,10 @@ impl DockerIngressHandle {
     }
 
     /// Closes ingress before reporting whether every admitted mutation is joined.
-    pub fn close(&self, name: &str) -> Result<Option<BTreeSet<String>>, &'static str> {
+    ///
+    /// A name never admitted in this Epoch is sealed empty only when the single Epoch listener is
+    /// still live and startup bootstrap closed cleanly; otherwise closure fails closed as unknown.
+    pub fn close(&self, name: &str) -> Result<Option<ClosedIngress>, &'static str> {
         let mut state = self
             .state
             .lock()
@@ -166,12 +176,11 @@ impl DockerIngressHandle {
         if !self.is_live() {
             return Err("Docker admission listener unavailable");
         }
-        state.active.remove(name);
-        DockerIngress::joined_mutations(&state, name)
+        DockerIngress::close_locked(&mut state, name)
     }
 
     /// Reads the original closed gate without changing any live admission.
-    pub fn closed_mutations(&self, name: &str) -> Result<Option<BTreeSet<String>>, &'static str> {
+    pub fn closed_mutations(&self, name: &str) -> Result<Option<ClosedIngress>, &'static str> {
         let state = self
             .state
             .lock()
@@ -260,27 +269,44 @@ impl DockerIngress {
     }
 
     /// Closes ingress before reporting whether every admitted mutation is joined.
-    pub fn close(&self, name: &str) -> Result<Option<BTreeSet<String>>, &'static str> {
+    pub fn close(&self, name: &str) -> Result<Option<ClosedIngress>, &'static str> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| "Docker admission unavailable")?;
-        if self.listener.is_finished() {
+        if self.listener.is_finished() || !self.live.load(Ordering::Acquire) {
             return Err("Docker admission listener unavailable");
         }
-        state.active.remove(name);
-        Self::joined_mutations(&state, name)
+        Self::close_locked(&mut state, name)
     }
 
-    fn joined_mutations(
-        state: &State,
-        name: &str,
-    ) -> Result<Option<BTreeSet<String>>, &'static str> {
+    fn close_locked(state: &mut State, name: &str) -> Result<Option<ClosedIngress>, &'static str> {
+        state.active.remove(name);
+        if !state.entries.contains_key(name) {
+            let startup_closed_cleanly = name != STARTUP_OWNER
+                && !state.active.contains(STARTUP_OWNER)
+                && state
+                    .entries
+                    .get(STARTUP_OWNER)
+                    .is_some_and(|entry| entry.in_flight == 0 && !entry.uncertain)
+                && !state.owners.values().any(|res| res.owner == name);
+            if !startup_closed_cleanly {
+                return Err("Docker admission startup unproved");
+            }
+            state.entries.insert(name.to_owned(), Incarnation::default());
+        }
+        Self::joined_mutations(state, name)
+    }
+
+    fn joined_mutations(state: &State, name: &str) -> Result<Option<ClosedIngress>, &'static str> {
         let entry = state
             .entries
             .get(name)
             .ok_or("Docker admission original unavailable")?;
-        Ok((entry.in_flight == 0 && !entry.uncertain).then(|| entry.containers.clone()))
+        Ok((entry.in_flight == 0 && !entry.uncertain).then(|| ClosedIngress {
+            containers: entry.containers.clone(),
+            native_id: entry.native.clone(),
+        }))
     }
 }
 
@@ -952,7 +978,10 @@ mod tests {
         drop(writer);
         assert_eq!(
             gate.closed_mutations("nh-a").unwrap(),
-            Some(BTreeSet::from([id]))
+            Some(ClosedIngress {
+                containers: BTreeSet::from([id]),
+                native_id: Some("id-a".to_owned()),
+            })
         );
         assert!(begin(MutationTarget::Volume("volume-a")).is_none());
         assert!(create("nh-a", "id-a", "late").is_none());
@@ -973,7 +1002,82 @@ mod tests {
         drop(second);
         assert_eq!(
             gate.closed_mutations("nh-b").unwrap(),
-            Some(BTreeSet::new())
+            Some(ClosedIngress {
+                containers: BTreeSet::new(),
+                native_id: Some("id-b".to_owned()),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn close_never_admitted_fails_closed_before_startup_finishes_or_when_listener_dead() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "openkit-ingress-never-{}-{suffix}.sock",
+            std::process::id()
+        ));
+        let gate = DockerIngress::start(&path, &path.with_extension("daemon")).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let handle = gate.handle();
+
+        // Point 2: while startup bootstrap is still active, a never-admitted name is unknown, not empty.
+        assert_eq!(
+            handle.close("nh-before-startup"),
+            Err("Docker admission startup unproved")
+        );
+
+        gate.finish_startup().unwrap();
+        // Once startup closed cleanly and the listener is live, closing seals the name empty permanently.
+        assert_eq!(
+            handle.close("nh-never-admitted"),
+            Ok(Some(ClosedIngress::default()))
+        );
+        assert_eq!(
+            handle.closed_mutations("nh-never-admitted"),
+            Ok(Some(ClosedIngress::default()))
+        );
+        assert!(gate.admit("nh-never-admitted").is_err());
+        assert!(
+            Mutation::begin(
+                gate.state.clone(),
+                MutationTarget::ContainerCreate {
+                    scope: "nh-never-admitted",
+                    native: "late-id",
+                    name: "late-ctr",
+                }
+            )
+            .is_none()
+        );
+
+        // If bootstrap carried uncertainty, sealing a never-admitted name stays fail-closed.
+        gate.state
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut(STARTUP_OWNER)
+            .unwrap()
+            .uncertain = true;
+        assert_eq!(
+            handle.close("nh-uncertain-startup"),
+            Err("Docker admission startup unproved")
+        );
+        gate.state
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut(STARTUP_OWNER)
+            .unwrap()
+            .uncertain = false;
+
+        // Point 2: once the single Epoch listener ends, closing any name fails closed as unknown.
+        drop(gate);
+        assert!(!handle.is_live());
+        assert_eq!(
+            handle.close("nh-after-listener-dead"),
+            Err("Docker admission listener unavailable")
         );
     }
 

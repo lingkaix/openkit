@@ -2405,7 +2405,7 @@ impl EpochCoordinator {
         &mut self,
         original: &SandboxIncarnation,
         name: &str,
-        rejected_create_absent: bool,
+        _rejected_create_absent: bool,
         cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
     ) -> Result<Option<serde_json::Value>, std::borrow::Cow<'static, str>> {
         let deadline = original
@@ -2429,7 +2429,7 @@ impl EpochCoordinator {
             return Err("Sandbox source projections unavailable".into());
         }
         // Closing is the first native cut and is monotonic across retries.
-        let admitted = {
+        let closed = {
             let mut joined = ingress.close(name)?;
             while joined.is_none()
                 && Instant::now() < deadline
@@ -2445,10 +2445,20 @@ impl EpochCoordinator {
             }
             joined.ok_or("original Docker mutations remain unproved")
         }?;
-        let native = original.native_id.as_deref();
-        if native.is_none() && (!rejected_create_absent || !admitted.is_empty()) {
-            return Err("original native Sandbox identity unavailable".into());
-        }
+        let admitted = closed.containers;
+        let native = match (original.native_id.as_deref(), closed.native_id.as_deref()) {
+            (Some(from_gateway), Some(from_ingress)) if from_gateway != from_ingress => {
+                return Err("Sandbox Gateway identity conflicts with Docker admission".into());
+            }
+            (Some(from_gateway), _) => Some(from_gateway),
+            (None, Some(from_ingress)) => Some(from_ingress),
+            (None, None) => {
+                if !admitted.is_empty() {
+                    return Err("original native Sandbox identity unavailable".into());
+                }
+                None
+            }
+        };
         let resources = self.live_sandboxes.get_mut(&original.id);
         // The route owns the token. Local shutdown does not touch any sibling or the Gateway.
         if let Some(resources) = resources {
@@ -2576,12 +2586,13 @@ impl EpochCoordinator {
         {
             return Err("original Sandbox stop re-proof allowance ended");
         }
-        let admitted = self
+        let closed = self
             .docker_ingress
             .as_ref()
             .ok_or("Docker admission unavailable")?
             .closed_mutations(name)?
             .ok_or("original Docker mutations remain unproved")?;
+        let admitted = closed.containers;
         let sources = self.source_projection.as_ref();
         #[cfg(not(test))]
         if sources.is_none() {
