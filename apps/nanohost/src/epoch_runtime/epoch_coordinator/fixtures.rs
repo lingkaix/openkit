@@ -116,6 +116,7 @@ impl EpochCoordinator {
                     inspection: None,
                     member_failure_signal: MemberFailureSignal::new(),
                     fence_completed_signal: FenceCompletionLatch::new(),
+                    observed_fault: Arc::new(std::sync::OnceLock::new()),
                     gateway_health: super::GatewayHealthSignals::new(),
                     health_watch_stop: None,
                     health_watch_task: None,

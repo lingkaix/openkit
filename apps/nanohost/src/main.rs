@@ -3210,6 +3210,22 @@ async fn run_sessions(
     }
     }
     .await;
+    let run_result = match run_result {
+        Ok(()) => Ok(()),
+        Err(NanoHostRunFailure::OuterSession(failure)) => {
+            let failure = if failure.member_failure().is_none()
+                && (member_failure.is_failed()
+                    || failure.reason() == "nanohost epoch member failed")
+            {
+                let fault = coordinator.wait_for_observed_fault().await;
+                attach_member_failure(failure, fault)
+            } else {
+                failure
+            };
+            Err(NanoHostRunFailure::OuterSession(failure))
+        }
+        Err(other) => Err(other),
+    };
     if run_result.is_err() {
         session_loop
             .shutdown_and_drain("nanohost session ended")

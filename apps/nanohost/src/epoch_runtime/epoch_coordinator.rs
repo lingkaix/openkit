@@ -842,10 +842,7 @@ impl GatewayHealthWatchState {
         signals: &GatewayHealthSignals,
     ) -> Option<EpochFault> {
         match outcome {
-            GatewayHealthProbeOutcome::WrongRelease => {
-                signals.set_suspected(false);
-                Some(EpochFault::IdentityMismatch)
-            }
+            GatewayHealthProbeOutcome::WrongRelease => Some(EpochFault::IdentityMismatch),
             GatewayHealthProbeOutcome::Healthy => {
                 self.first_unhealthy_at = None;
                 self.consecutive_unhealthy = 0;
@@ -885,19 +882,18 @@ async fn wait_until_clock(clock: &dyn crate::exec_core::Clock, deadline: Instant
     }
 }
 
-/// Drop guard ensuring a stopped or crashed Gateway health watch never leaves suspicion stuck.
+/// Drop guard ensuring an unexpected Gateway health-watch exit reports `MonitorDisconnected` once
+/// to `EpochMemberMonitor` without closing the Epoch permit itself or firing after an orderly fence.
 struct HealthWatchGuard {
-    signals: GatewayHealthSignals,
     stop_rx: tokio::sync::watch::Receiver<bool>,
     fence_tx: mpsc::SyncSender<Option<EpochFault>>,
     member_failure_signal: MemberFailureSignal,
+    fault_sent: bool,
 }
 
 impl Drop for HealthWatchGuard {
     fn drop(&mut self) {
-        self.signals.set_suspected(false);
-        if !*self.stop_rx.borrow() && !self.member_failure_signal.is_failed() {
-            self.member_failure_signal.fail();
+        if !self.fault_sent && !*self.stop_rx.borrow() && !self.member_failure_signal.is_failed() {
             let _ =
                 self.fence_tx
                     .try_send(Some(EpochFault::MemberExited(Some(MemberFailure::new(
@@ -919,6 +915,7 @@ struct EpochMemberMonitor {
     inspection: Option<Arc<crate::observe::InspectionState>>,
     member_failure_signal: MemberFailureSignal,
     fence_completed_signal: FenceCompletionLatch,
+    observed_fault: Arc<std::sync::OnceLock<EpochFault>>,
     gateway_health: GatewayHealthSignals,
     health_watch_stop: Option<tokio::sync::watch::Sender<bool>>,
     health_watch_task: Option<tokio::task::JoinHandle<()>>,
@@ -1007,6 +1004,10 @@ impl EpochMemberMonitor {
         let worker_signal = member_failure_signal.clone();
         let fence_completed_signal = FenceCompletionLatch::new();
         let worker_fence_completed = fence_completed_signal.clone();
+        let observed_fault = Arc::new(std::sync::OnceLock::new());
+        let worker_observed_fault = Arc::clone(&observed_fault);
+        let gateway_health = GatewayHealthSignals::new();
+        let worker_gateway_health = gateway_health.clone();
         let worker = crate::exec_core::ExecCtx::spawn_epoch_thread("epoch-supervisor", move || {
             let mut children = OwnedEpochChildren {
                 children,
@@ -1015,11 +1016,13 @@ impl EpochMemberMonitor {
             if let Some(fault) =
                 Self::observe_members(&mut children.children, &fence_rx, &watched_tasks)
             {
+                let _ = worker_observed_fault.set(fault.clone());
                 #[cfg(test)]
                 crate::exec_core::test_points::record_member_exit_observed();
                 // R2-4 CR2 Rule 8: signal Epoch failure FIRST, before trace, inspection close,
                 // or fence I/O so no session can observe a live Epoch after exit is known.
                 worker_signal.fail();
+                worker_gateway_health.set_suspected(false);
                 #[cfg(test)]
                 crate::exec_core::test_points::hit_member_monitor_after_fail_blocking();
                 if let EpochFault::MemberExited(Some(failure)) = &fault {
@@ -1043,7 +1046,8 @@ impl EpochMemberMonitor {
             inspection,
             member_failure_signal,
             fence_completed_signal,
-            gateway_health: GatewayHealthSignals::new(),
+            observed_fault,
+            gateway_health,
             health_watch_stop: None,
             health_watch_task: None,
         }
@@ -1068,11 +1072,11 @@ impl EpochMemberMonitor {
         let task = crate::exec_core::AttemptRuntime::spawn_epoch_standing_task(
             "gateway-health-watch",
             async move {
-                let _guard = HealthWatchGuard {
-                    signals: signals.clone(),
+                let mut guard = HealthWatchGuard {
                     stop_rx: guard_stop_rx,
                     fence_tx: fence_tx.clone(),
                     member_failure_signal: member_failure_signal.clone(),
+                    fault_sent: false,
                 };
                 let mut state = GatewayHealthWatchState::new(config);
                 loop {
@@ -1083,7 +1087,7 @@ impl EpochMemberMonitor {
                         if let Some(fault) =
                             state.evaluate_fence(clock.now(), signals.has_active_work())
                         {
-                            signals.set_suspected(false);
+                            guard.fault_sent = true;
                             let _ = fence_tx.try_send(Some(fault));
                             return;
                         }
@@ -1123,7 +1127,7 @@ impl EpochMemberMonitor {
                     #[cfg(test)]
                     signals.record_probe_completed();
                     if let Some(fault) = fault {
-                        signals.set_suspected(false);
+                        guard.fault_sent = true;
                         let _ = fence_tx.try_send(Some(fault));
                         return;
                     }
@@ -1292,9 +1296,11 @@ impl EpochMemberMonitor {
         if let Some(inspection) = &self.inspection {
             inspection.close();
         }
-        let _ = self.fence.try_send(Some(fault));
+        let _ = self.fence.try_send(Some(fault.clone()));
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
+        } else {
+            let _ = self.observed_fault.set(fault);
         }
     }
 
@@ -3758,6 +3764,20 @@ impl EpochCoordinator {
         self.member_failure().await
     }
 
+    /// Waits for any in-flight monitor fence to finish and returns the single latched `EpochFault`.
+    pub async fn wait_for_observed_fault(&self) -> EpochFault {
+        if self.monitor.worker.is_some() && self.monitor.observed_fault.get().is_some() {
+            self.monitor.fence_completed_signal.wait().await;
+        }
+        if let Some(fault) = self.monitor.observed_fault.get() {
+            return fault.clone();
+        }
+        match self.monitor.member_failure.try_recv() {
+            Ok(fault) => fault,
+            Err(_) => EpochFault::TerminalSession,
+        }
+    }
+
     /// Shares the monitor's fence decision so connect and admission can observe it
     /// without borrowing the coordinator for the whole session.
     pub fn member_failure_signal(&self) -> MemberFailureSignal {
@@ -4557,6 +4577,7 @@ mod tests {
             inspection: None,
             member_failure_signal: super::MemberFailureSignal::new(),
             fence_completed_signal: super::FenceCompletionLatch::new(),
+            observed_fault: Arc::new(std::sync::OnceLock::new()),
             gateway_health: super::GatewayHealthSignals::new(),
             health_watch_stop: None,
             health_watch_task: None,
@@ -7832,5 +7853,103 @@ mod tests {
             Some("native-1")
         );
         assert!(control.is_epoch_healthy());
+    }
+
+    #[test]
+    fn gateway_health_watch_keeps_suspicion_until_epoch_ends_and_guard_does_not_fire_after_fence() {
+        let signals = super::GatewayHealthSignals::new();
+        let mut state =
+            super::GatewayHealthWatchState::new(super::GatewayHealthWatchConfig::production());
+        let start = super::SystemClock::std_now();
+        assert!(
+            state
+                .on_probe(
+                    super::GatewayHealthProbeOutcome::NotHealthy,
+                    start,
+                    false,
+                    &signals
+                )
+                .is_none()
+        );
+        assert!(!signals.is_suspected());
+        assert!(
+            state
+                .on_probe(
+                    super::GatewayHealthProbeOutcome::NotHealthy,
+                    start + std::time::Duration::from_secs(15),
+                    false,
+                    &signals
+                )
+                .is_none()
+        );
+        assert!(signals.is_suspected());
+        // Returning a fence fault (WrongRelease or 90 s idle) must NOT drop suspicion before the
+        // monitor closes the Epoch permit.
+        let wrong = state.on_probe(
+            super::GatewayHealthProbeOutcome::WrongRelease,
+            start + std::time::Duration::from_secs(30),
+            false,
+            &signals,
+        );
+        assert_eq!(wrong, Some(super::EpochFault::IdentityMismatch));
+        assert!(
+            signals.is_suspected(),
+            "suspicion must remain true until the Epoch itself ends"
+        );
+        let fence = state.on_probe(
+            super::GatewayHealthProbeOutcome::NotHealthy,
+            start + std::time::Duration::from_secs(90),
+            false,
+            &signals,
+        );
+        assert!(matches!(fence, Some(super::EpochFault::MemberExited(_))));
+        assert!(
+            signals.is_suspected(),
+            "suspicion must not clear before monitor closes the Epoch"
+        );
+
+        // Orderly fence (fault_sent = true): dropping HealthWatchGuard sends nothing and never
+        // closes member_failure_signal itself.
+        let (fence_tx, fence_rx) = std::sync::mpsc::sync_channel(2);
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let signal = super::MemberFailureSignal::new();
+        {
+            let _guard = super::HealthWatchGuard {
+                stop_rx: stop_rx.clone(),
+                fence_tx: fence_tx.clone(),
+                member_failure_signal: signal.clone(),
+                fault_sent: true,
+            };
+        }
+        assert!(!signal.is_failed());
+        assert!(fence_rx.try_recv().is_err());
+
+        // Unexpected watch end (fault_sent = false, stop_rx = false): sends MonitorDisconnected
+        // once to fence_tx, and still leaves closing member_failure_signal solely to the monitor.
+        {
+            let _guard = super::HealthWatchGuard {
+                stop_rx,
+                fence_tx,
+                member_failure_signal: signal.clone(),
+                fault_sent: false,
+            };
+        }
+        assert!(
+            !signal.is_failed(),
+            "HealthWatchGuard must never close the Epoch permit itself"
+        );
+        let sent = fence_rx.try_recv().expect("unexpected exit sends fault");
+        assert_eq!(
+            sent,
+            Some(super::EpochFault::MemberExited(Some(
+                super::MemberFailure::new(
+                    super::MemberFailureSubject::OpenShellGateway,
+                    super::MemberObservation::ProofUnavailable(
+                        super::MemberProofKind::MonitorDisconnected
+                    ),
+                )
+            )))
+        );
+        assert!(fence_rx.try_recv().is_err());
     }
 }
