@@ -1,11 +1,10 @@
 // openkit-test-platform: posix
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, stopCores } from '../test-support/core-process.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { type Core, disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
   holdAnswer,
-  type OutsideHost,
   openBeforeTheHost,
   openWorkers,
   readTask,
@@ -18,30 +17,15 @@ import {
 let provider: ModelProvider;
 let seed: WorkerSeed;
 
-/** The stand-in Hosts of the case that runs, closed before its Cores stop. */
-const hosts: OutsideHost[] = [];
-
 beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
 }, 300_000);
 
-afterEach(async () => {
-  await Promise.all(hosts.splice(0).map((host) => host.disconnect()));
-  await stopCores();
-});
-
 afterAll(async () => {
   await disposeCores();
   await provider?.close();
 });
-
-/** Opens one copy of the seed with its Host connected, and closes both in the case cleanup. */
-async function openConnected() {
-  const opened = await openWorkers(seed);
-  hosts.push(opened.host);
-  return opened;
-}
 
 /** Every server audit event one admitted read returns. */
 async function serverAudit(core: Core, session: string) {
@@ -64,7 +48,7 @@ async function serverAudit(core: Core, session: string) {
 describe('the credentials of a person include their work', () => {
   it('a running Worker appears in the credential list of its person', async () => {
     const { workspaceId, member } = seed.team;
-    const { core, host } = await openConnected();
+    const { core, host } = await openWorkers(seed);
     host.worker = (turn) => turn.start();
     const task = await startTask(core, workspaceId, member);
     const worker = await workerTurn(host, task);
@@ -83,7 +67,7 @@ describe('the credentials of a person include their work', () => {
 
   it('revoking the credential of a running Worker ends its Turn', async () => {
     const { workspaceId, member } = seed.team;
-    const { core, host } = await openConnected();
+    const { core, host } = await openWorkers(seed);
     host.worker = (turn) => turn.start();
     const task = await startTask(core, workspaceId, member);
     await workerTurn(host, task);
@@ -107,7 +91,7 @@ describe('the credentials of a person include their work', () => {
 
   it('a cancelled Worker run is closing, and revoking it asks nothing more of it', async () => {
     const { workspaceId, member } = seed.team;
-    const { core, host } = await openConnected();
+    const { core, host } = await openWorkers(seed);
     const held = holdAnswer(host, 'session.open');
     try {
       const task = await startTask(core, workspaceId, member);
@@ -166,7 +150,7 @@ describe('the credentials of a person include their work', () => {
     // docs/specs/20260704-remote_auth_credential_bootstrap.md line 159: a revoked Token admits no
     // new session, and its live ones close; the lifecycle Audit event is written before the answer.
     const { administrator } = seed.team;
-    const { core } = await openConnected();
+    const { core } = await openWorkers(seed);
 
     const target = ok(await core.call('nanohost.runtime-target', {}, administrator.session));
     expect(target.ready).toBe(true);

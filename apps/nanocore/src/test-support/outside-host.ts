@@ -23,6 +23,7 @@ import {
   type Core,
   type CoreStart,
   copyRoot,
+  endsWhenItsCaseEnds,
   neverInReplies,
   ok,
   type Person,
@@ -508,7 +509,11 @@ export class OutsideHost {
   #applied = 0;
   #loop: Promise<void> | undefined;
   #cutLine: (() => void) | undefined;
+  #closeRelay: (() => void) | undefined;
   #stopped = false;
+  readonly #isOpen = (): boolean =>
+    this.#client !== undefined || this.#loop !== undefined || this.#closeRelay !== undefined;
+  readonly #closeForCase = (): Promise<void> => this.disconnect();
 
   /** @param like The Host whose state this one continues, when the case copied the Data Root that knows it. */
   constructor(place: HostPlace, like?: OutsideHost) {
@@ -565,6 +570,7 @@ export class OutsideHost {
 
   /** Connects to Core, reports ready and works until the case disconnects it. */
   async connect(): Promise<void> {
+    endsWhenItsCaseEnds('outside host', this.#isOpen, this.#closeForCase);
     const client = await this.#reach();
     this.#client = client;
     const secret = (await readFile(join(this.#place.slots, 'A.token'), 'utf8')).trim();
@@ -578,7 +584,7 @@ export class OutsideHost {
       }
     );
     if (admitted.status !== 200) {
-      client.destroy();
+      await this.disconnect();
       throw new Error(`Core did not admit the Host: ${admitted.status} ${admitted.text}`);
     }
     this.#generation = JSON.parse(admitted.text).connectionGeneration;
@@ -597,7 +603,7 @@ export class OutsideHost {
       liveMounts: [],
     });
     if (ready.status !== 204) {
-      client.destroy();
+      await this.disconnect();
       throw new Error(`Core did not accept the Host: ${ready.status} ${ready.text}`);
     }
     this.#stopped = false;
@@ -638,17 +644,26 @@ export class OutsideHost {
     });
     relay.unref();
     await new Promise<void>((resolve) => relay.listen(0, '127.0.0.1', resolve));
-    this.#cutLine = () => {
-      cut = true;
+    let closed = false;
+    const closeServer = () => {
+      if (closed) return;
+      closed = true;
       relay.close();
     };
+    this.#cutLine = () => {
+      cut = true;
+      closeServer();
+    };
+    this.#closeRelay = closeServer;
     return (relay.address() as { port: number }).port;
   }
 
   /** Loses the network under the connection. The Host gives it up, and Core hears nothing of that. */
   async loseNetwork(): Promise<void> {
-    if (!this.#cutLine) throw new Error('This connection cannot lose its network.');
-    this.#cutLine();
+    const cutLine = this.#cutLine;
+    if (!cutLine) throw new Error('This connection cannot lose its network.');
+    this.#cutLine = undefined;
+    cutLine();
     this.canLoseNetwork = false;
     await this.disconnect();
   }
@@ -656,8 +671,16 @@ export class OutsideHost {
   /** Ends the connection, as a network fault or the end of the Host does. */
   async disconnect(): Promise<void> {
     this.#stopped = true;
-    this.#client?.destroy();
-    await this.#loop;
+    const client = this.#client;
+    this.#client = undefined;
+    client?.destroy();
+    const loop = this.#loop;
+    this.#loop = undefined;
+    await loop;
+    const closeRelay = this.#closeRelay;
+    this.#closeRelay = undefined;
+    this.#cutLine = undefined;
+    closeRelay?.();
   }
 
   /** Starts the process of the Host again after a crash. Its Sandboxes ended, and its volumes stay. */

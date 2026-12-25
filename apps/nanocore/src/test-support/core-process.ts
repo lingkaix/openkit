@@ -138,12 +138,12 @@ async function releaseHelpers(scope: object): Promise<string[]> {
  * It also fails when Core answered a request with 500, see `unknownErrors`.
  */
 async function endStartedBy(scope: object): Promise<void> {
+  const stuck = await releaseHelpers(scope);
   const cores = coresOf(scope);
   await Promise.all(cores.map((core) => core.stop()));
   const overdue = [...hung].filter((core) => caseOf.get(core) === scope);
   for (const core of overdue) hung.delete(core);
   const survived = overdue.length;
-  const stuck = await releaseHelpers(scope);
   const lines = unknownErrors();
   if (survived > 0) {
     const count = survived > 1 ? ` (${survived})` : '';
@@ -234,7 +234,9 @@ export function endsWhenItsCaseEnds(
   alive: () => boolean,
   stop: () => Promise<void>
 ): void {
-  helpers.push({ label, scope: scopeNow(), alive, stop });
+  const scope = scopeNow();
+  if (helpers.some((helper) => helper.scope === scope && helper.stop === stop)) return;
+  helpers.push({ label, scope, alive, stop });
 }
 
 /**

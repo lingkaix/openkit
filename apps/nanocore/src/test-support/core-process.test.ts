@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -16,6 +16,9 @@ import {
 const APP_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const CORE_PROCESS_URL = pathToFileURL(
   fileURLToPath(new URL('./core-process.ts', import.meta.url))
+).href;
+const OUTSIDE_HOST_URL = pathToFileURL(
+  fileURLToPath(new URL('./outside-host.ts', import.meta.url))
 ).href;
 const VITEST_BIN = fileURLToPath(new URL('../../node_modules/vitest/vitest.mjs', import.meta.url));
 
@@ -48,6 +51,7 @@ describe('core-process per-case lifecycle', () => {
   let sharedCore: Core;
   let earlierCaseCore: Core;
   let helperStopped = false;
+  let coreAliveWhenHelperStopped = false;
 
   beforeAll(async () => {
     sharedCore = await startCore({ dataRoot: join(await fixtureRoot(), 'shared') });
@@ -61,6 +65,7 @@ describe('core-process per-case lifecycle', () => {
       'test helper',
       () => !helperStopped,
       async () => {
+        coreAliveWhenHelperStopped = !(await hasExited(earlierCaseCore));
         helperStopped = true;
       }
     );
@@ -71,6 +76,7 @@ describe('core-process per-case lifecycle', () => {
   it('ends the earlier case Core and helper before the next case while keeping the beforeAll Core alive', async () => {
     expect(await hasExited(earlierCaseCore)).toBe(true);
     expect(helperStopped).toBe(true);
+    expect(coreAliveWhenHelperStopped).toBe(true);
     expect(await isHealthy(sharedCore)).toBe(true);
   });
 
@@ -155,6 +161,132 @@ it('starts a Core that ignores SIGTERM', async () => {
       expect(isPidAlive(corePid)).toBe(false);
       expect(code, output).not.toBe(0);
       expect(output).toContain('did not end in time after it was asked to stop');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('disconnects an OutsideHost once when its case ends after a reconnect and clears its breakable relay', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'openkit-outside-host-cleanup-'));
+    const slotsDir = join(dir, 'slots');
+    const fixtureFile = join(dir, 'outside-host-cleanup.test.ts');
+    const configFile = join(dir, 'vitest.config.mjs');
+
+    try {
+      await mkdir(slotsDir, { recursive: true });
+      await writeFile(join(slotsDir, 'A.token'), 'test-host-token\n');
+      await writeFile(
+        configFile,
+        `export default {
+  root: ${JSON.stringify(dir)},
+  test: {
+    include: ['outside-host-cleanup.test.ts'],
+    globalSetup: [],
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
+    maxWorkers: 1,
+  },
+};\n`
+      );
+      await writeFile(
+        fixtureFile,
+        `import { createServer, type Http2Server, type ServerHttp2Session } from 'node:http2';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { OutsideHost } from ${JSON.stringify(OUTSIDE_HOST_URL)};
+
+const sessions: ServerHttp2Session[] = [];
+let server: Http2Server;
+let port = 0;
+let generation = 0;
+let host: OutsideHost;
+let caseEndDisconnects = 0;
+
+beforeAll(async () => {
+  server = createServer();
+  server.on('session', (session) => {
+    session.on('error', () => {});
+    sessions.push(session);
+  });
+  server.on('stream', (stream, headers) => {
+    stream.on('error', () => {});
+    const path = String(headers[':path'] ?? '');
+    const chunks: Buffer[] = [];
+    stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on('end', () => {
+      if (stream.destroyed || stream.closed) return;
+      if (path === '/api/nanohost/transport/session/admit') {
+        generation += 1;
+        stream.respond({ ':status': 200, 'content-type': 'application/json' });
+        stream.end(JSON.stringify({ connectionGeneration: generation }));
+        return;
+      }
+      if (path === '/api/nanohost/transport/session/readiness') {
+        stream.respond({ ':status': 204 });
+        stream.end();
+        return;
+      }
+      if (path === '/api/nanohost/transport/objects/exchange') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { session: unknown };
+        stream.respond({ ':status': 200, 'content-type': 'application/json' });
+        stream.end(JSON.stringify({ schemaVersion: 1, session: body.session, revision: 1, objects: [] }));
+        return;
+      }
+      stream.respond({ ':status': 404 });
+      stream.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  port = (server.address() as { port: number }).port;
+});
+
+afterAll(async () => {
+  await host?.disconnect();
+  for (const session of sessions) session.destroy();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+it('connects and restarts an OutsideHost without manual disconnect', async () => {
+  host = new OutsideHost({ port, slots: ${JSON.stringify(slotsDir)} });
+  host.canLoseNetwork = true;
+  await host.connect();
+  await host.restart();
+  const originalDisconnect = host.disconnect.bind(host);
+  host.disconnect = async () => {
+    caseEndDisconnects += 1;
+    return originalDisconnect();
+  };
+  expect(sessions).toHaveLength(2);
+  expect(sessions[1]?.closed).toBe(false);
+});
+
+it('disconnected the host once at case end and cleared its breakable relay', async () => {
+  expect(caseEndDisconnects).toBe(1);
+  await expect.poll(() => sessions[1]?.closed).toBe(true);
+  await expect(host.loseNetwork()).rejects.toThrow('This connection cannot lose its network.');
+  await expect(host.disconnect()).resolves.toBeUndefined();
+});
+`
+      );
+
+      const nestedEnv: NodeJS.ProcessEnv = { ...process.env, TMPDIR: tmpdir() };
+      delete nestedEnv.NODE_V8_COVERAGE;
+      delete nestedEnv.OPENKIT_COVERAGE_RUN;
+      const child = spawn(
+        process.execPath,
+        [VITEST_BIN, 'run', '--config', configFile, '--reporter=tap-flat'],
+        { cwd: APP_ROOT, env: nestedEnv, stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let output = '';
+      for (const stream of [child.stdout, child.stderr]) {
+        stream.on('data', (chunk) => {
+          output += String(chunk);
+        });
+      }
+      const code = await new Promise<number | null>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', (exitCode) => resolve(exitCode));
+      });
+      expect(code, output).toBe(0);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
