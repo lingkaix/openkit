@@ -275,7 +275,6 @@ function fixture() {
       ],
       pendingRequests: [],
       artifacts: [],
-      runtimeActivity: [],
     };
   }
   const responses: Partial<Record<OperationId, (input: Record<string, unknown>) => unknown>> = {

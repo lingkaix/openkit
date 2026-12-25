@@ -29,25 +29,7 @@ const THREAD = {
   updatedAt: '2026-07-21T00:00:00.000Z',
 };
 
-/** Safe dashboard activity is informational even when its outward text requests a decision. */
-const RUNTIME_ACTIVITY = [
-  {
-    turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
-    contentCapture: 'on' as const,
-    coverage: 'partial' as const,
-    entries: [
-      {
-        sequence: 3,
-        observedAt: '2026-07-21T00:00:01.000Z',
-        kind: 'progress' as const,
-        label: 'Child 1: verification running',
-        text: 'Please approve the reported proposal.',
-        textTruncated: false,
-      },
-    ],
-    omittedEntryCount: 0,
-  },
-];
+const STATE_UNKNOWN = 'The state of this thread cannot be read now. Retry to refresh.';
 
 const CONVERSATION_TARGET = {
   workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
@@ -1948,7 +1930,6 @@ describe('chat thread (boards 02/03)', () => {
             },
           ],
           turns: [APPROVAL_TURN],
-          runtimeActivity: RUNTIME_ACTIVITY,
         }),
       }
     );
@@ -1956,11 +1937,6 @@ describe('chat thread (boards 02/03)', () => {
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       client
     );
-    expect(await screen.findByText('Child 1: verification running')).toBeInTheDocument();
-    expect(screen.getAllByRole('button', { name: 'Approve' })).toHaveLength(1);
-    expect(
-      screen.getByRole('region', { name: 'Runtime activity' }).querySelector('button')
-    ).toBeNull();
     await user.click(await screen.findByRole('button', { name: 'Approve' }));
     expect(respondApproval).not.toHaveBeenCalled();
     await user.click(await screen.findByRole('button', { name: 'Confirm approval' }));
@@ -2271,7 +2247,6 @@ describe('chat thread (boards 02/03)', () => {
               items: USER_INPUT_ITEMS,
             },
           ],
-          runtimeActivity: RUNTIME_ACTIVITY,
         }),
       }
     );
@@ -2280,11 +2255,7 @@ describe('chat thread (boards 02/03)', () => {
       client
     );
 
-    expect(await screen.findByText('Child 1: verification running')).toBeInTheDocument();
-    const activity = screen.getByRole('region', { name: 'Runtime activity' });
-    expect(activity).toHaveAttribute('aria-live', 'polite');
-    expect(activity.querySelector('input, button')).toBeNull();
-    expect(screen.getByRole('status', { name: 'Needs your input' })).toBeInTheDocument();
+    expect(await screen.findByRole('status', { name: 'Needs your input' })).toBeInTheDocument();
     await user.type(await screen.findByRole('textbox', { name: 'Audience' }), 'Operators');
     await user.click(screen.getByRole('radio', { name: 'Concise' }));
     await user.click(screen.getByRole('button', { name: 'Submit answers' }));
@@ -4977,7 +4948,7 @@ describe('open thread external activity', () => {
   it.each(
     [500, 401, 403].flatMap((status) => [true, false].map((hasItems) => ({ status, hasItems })))
   )(
-    'suppresses cached activity after a $status refresh with Items=$hasItems until retry succeeds',
+    'says that the state cannot be read after a $status refresh with Items=$hasItems until retry succeeds',
     async ({ status, hasItems }) => {
       localStorage.setItem('openkit.timeline.lens', 'full');
       const user = userEvent.setup();
@@ -4998,10 +4969,6 @@ describe('open thread external activity', () => {
           },
         ],
         turns: [hasItems ? APPROVAL_TURN : { ...idleTurn, items: [] }],
-        runtimeActivity: RUNTIME_ACTIVITY.map((activity) => ({
-          ...activity,
-          coverage: 'collecting' as const,
-        })),
       };
       const getThreadDashboard = vi.fn().mockResolvedValue(initialDashboard);
       const queryClient = renderApp(
@@ -5015,9 +4982,12 @@ describe('open thread external activity', () => {
           { 'thread.dashboard': getThreadDashboard }
         )
       );
-      expect(await screen.findByText('Activity collection is ongoing.')).toBeInTheDocument();
-      expect(screen.getByText('Please approve the reported proposal.')).toBeInTheDocument();
-      if (hasItems) expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument();
+      expect(
+        await (hasItems
+          ? screen.findByRole('button', { name: 'Approve' })
+          : screen.findByText("This conversation hasn't started yet."))
+      ).toBeInTheDocument();
+      expect(screen.queryByText(STATE_UNKNOWN)).not.toBeInTheDocument();
 
       getThreadDashboard.mockRejectedValue(new ApiCallError(status, 'Private refresh diagnostic'));
       await act(async () => {
@@ -5045,17 +5015,8 @@ describe('open thread external activity', () => {
           )
         )
       ).toEqual(initialDashboard);
-      await waitFor(() =>
-        expect(screen.queryByText('Activity collection is ongoing.')).not.toBeInTheDocument()
-      );
-      expect(screen.queryByText('Please approve the reported proposal.')).not.toBeInTheDocument();
-      expect(
-        screen.queryByText('Full-content capture was enabled for this run.')
-      ).not.toBeInTheDocument();
+      expect(await screen.findByText(STATE_UNKNOWN)).toBeInTheDocument();
       expect(screen.queryByText('Private refresh diagnostic')).not.toBeInTheDocument();
-      expect(
-        screen.getByText('Runtime activity is unavailable. Retry to refresh.')
-      ).toBeInTheDocument();
       if (hasItems) {
         expect(screen.getByText('Draft a competitive teardown.')).toBeInTheDocument();
         expect(screen.getByText('Approve $5 spend')).toBeInTheDocument();
@@ -5075,57 +5036,13 @@ describe('open thread external activity', () => {
           )?.fetchStatus
         ).toBe('fetching')
       );
-      expect(screen.queryByText('Please approve the reported proposal.')).not.toBeInTheDocument();
-      expect(screen.queryByText('Activity collection is ongoing.')).not.toBeInTheDocument();
       await act(async () => {
-        recovery.resolve({
-          ...initialDashboard,
-          runtimeActivity: initialDashboard.runtimeActivity.map((activity) => ({
-            ...activity,
-            entries: activity.entries.map((entry) => ({
-              ...entry,
-              text: 'Fresh authorized activity after recovery.',
-            })),
-          })),
-        });
+        recovery.resolve(initialDashboard);
       });
-      expect(
-        await screen.findByText('Fresh authorized activity after recovery.')
-      ).toBeInTheDocument();
-      expect(screen.getByText('Activity collection is ongoing.')).toBeInTheDocument();
-      expect(
-        screen.queryByText('Runtime activity is unavailable. Retry to refresh.')
-      ).not.toBeInTheDocument();
-      expect(screen.queryByText('Please approve the reported proposal.')).not.toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByText(STATE_UNKNOWN)).not.toBeInTheDocument());
       if (hasItems) expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument();
     }
   );
-
-  it('refreshes runtime activity on the existing dashboard poll without new Items', async () => {
-    localStorage.setItem('openkit.timeline.lens', 'full');
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    let reported = false;
-    const getThreadDashboard = vi.fn(async () => ({
-      turns: [idleTurn],
-      runtimeActivity: reported ? RUNTIME_ACTIVITY : [],
-    }));
-    const listThreadItems = vi.fn(async () => ({ items: ITEMS, nextCursor: null }));
-    renderApp(
-      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
-      makeClient({ 'thread.items': listThreadItems }, { 'thread.dashboard': getThreadDashboard })
-    );
-    await waitFor(() => {
-      expect(screen.getByText('On it — gathering the details.')).toBeInTheDocument();
-    });
-    expect(screen.queryByRole('region', { name: 'Runtime activity' })).not.toBeInTheDocument();
-    reported = true;
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(15_000);
-    });
-    expect(await screen.findByText('Child 1: verification running')).toBeInTheDocument();
-    expect(screen.getAllByRole('region', { name: 'Runtime activity' })).toHaveLength(1);
-    expect(screen.getAllByText('On it — gathering the details.')).toHaveLength(1);
-  });
 
   it('does not refetch idle items over five minutes while the dashboard keeps polling', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });

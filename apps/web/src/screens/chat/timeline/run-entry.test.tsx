@@ -51,7 +51,6 @@ function renderFixture(
             }}
             inspected={false}
             onInspect={() => {}}
-            showActivity={false}
             previews={extras?.previews}
             onShowFullText={extras?.onShowFullText}
           />

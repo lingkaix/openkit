@@ -25,7 +25,6 @@ import {
   summaryLine,
   voiceClass,
 } from './present';
-import { ReportedActivityView } from './reported-activity';
 import type { TimelineEntry, TimelineTurn } from './source';
 import { TurnChangesPanel } from './TurnChangesPanel';
 import { PlanSegments, PolicyBadge } from './tb7';
@@ -177,9 +176,6 @@ function RunEntryBody({
   onOpenAllSteps,
   stepsSheetOpen,
   runningStatus,
-  showActivity,
-  activityLine,
-  workerCue,
   previews,
   onShowFullText,
   requests,
@@ -213,9 +209,6 @@ function RunEntryBody({
   onOpenAllSteps?: () => void;
   stepsSheetOpen?: boolean;
   runningStatus?: ReactNode;
-  showActivity: boolean;
-  activityLine?: ReactNode;
-  workerCue?: boolean;
   /** Previews in read order. They stay at the Item they follow, including when not truncated. */
   previews?: readonly NarrativePreview[];
   onShowFullText?: (preview: NarrativePreview) => void;
@@ -612,16 +605,6 @@ function RunEntryBody({
           threadId={factsScope?.threadId ?? null}
           facts="standing"
         />
-      ) : null}
-      {workerCue ? (
-        <p data-voice="claim" className="ok-voice-claim ok-meta">
-          {timelineCopy.reportedByWorker}
-        </p>
-      ) : null}
-      {runLens === 'full' && Object.hasOwn(entry, 'reportedActivity') ? (
-        <ReportedActivityView activity={entry.reportedActivity ?? null} />
-      ) : showActivity ? (
-        activityLine
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
         <ActionButton

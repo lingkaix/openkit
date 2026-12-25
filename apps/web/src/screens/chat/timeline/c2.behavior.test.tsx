@@ -228,7 +228,6 @@ function fixture(empty = false) {
       ],
       pendingRequests: [],
       artifacts: [],
-      runtimeActivity: [],
       workStatus: {
         selectedAgentId: null,
         activeTurnStatus: 'completed',

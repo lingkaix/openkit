@@ -181,7 +181,6 @@ export function dashboard() {
     ],
     pendingRequests: [],
     artifacts: [],
-    runtimeActivity: [],
   };
 }
 

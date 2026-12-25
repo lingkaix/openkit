@@ -48,7 +48,6 @@ function renderRun(
         renderItem={() => null}
         inspected={false}
         onInspect={() => {}}
-        showActivity={false}
       />
     </MemoryRouter>
   );
@@ -187,7 +186,6 @@ describe('per-run environment line', () => {
           renderItem={() => null}
           inspected={false}
           onInspect={() => {}}
-          showActivity={false}
         />
       </MemoryRouter>
     );

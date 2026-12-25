@@ -1370,23 +1370,7 @@ describe('email/password session operations', () => {
         {
           viewerUserId: 'usr_00000000-0000-7ff3-9f32-dc25d3615313',
           participants: [],
-          runtimeActivity: [
-            {
-              turnId: 'tu_00000000-0000-7ac2-90bc-b76f463334e2',
-              contentCapture: 'on',
-              coverage: 'partial',
-              omittedEntryCount: 0,
-              entries: [
-                {
-                  sequence: 1,
-                  observedAt: '2026-09-22T00:00:00.000Z',
-                  kind: 'result',
-                  text: 'actor-a-only-outward-activity',
-                  textTruncated: false,
-                },
-              ],
-            },
-          ],
+          thread: { preview: 'actor-a-only-outward-activity' },
         }
       );
       useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-78af-bc8c-cfa7324da1ab' });

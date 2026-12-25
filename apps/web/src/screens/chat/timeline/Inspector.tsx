@@ -10,9 +10,7 @@ import { timelineCopy } from './copy';
 import { RunEnvironment } from './environment';
 import { OwnerRunError } from './owner-error';
 import { isStepItem } from './present';
-import { ReportedActivityView } from './reported-activity';
 import { auditUsageHref } from './resolve';
-import { captureCopy, coverageCopy, omittedActivityCopy } from './source';
 import { TurnChangesPanel } from './TurnChangesPanel';
 
 function scopeOf(items: readonly ThreadItem[]): { workspaceId: string; threadId: string } | null {
@@ -25,21 +23,6 @@ function scopeOf(items: readonly ThreadItem[]): { workspaceId: string; threadId:
   return null;
 }
 
-/** Worker-reported activity as today's dashboard returns it. */
-export interface ReportedActivity {
-  contentCapture: string;
-  coverage: string;
-  omittedEntryCount: number;
-  entries: {
-    sequence: number;
-    observedAt: string;
-    kind: 'child-started' | 'progress' | 'result' | 'failure';
-    label?: string;
-    text?: string;
-    textTruncated: boolean;
-  }[];
-}
-
 /**
  * One run's identifiers, raw outputs, audit link, and worker-reported markers.
  * Desktop uses the side slot. Phone uses the same panel as a sheet.
@@ -47,7 +30,6 @@ export interface ReportedActivity {
 export function Inspector({
   turnId,
   items,
-  activity,
   interrupted,
   onClose,
   panelRef,
@@ -58,7 +40,6 @@ export function Inspector({
   fallback = null,
   presentation = null,
   skillSupply = undefined,
-  runActivity,
   workspaceId = null,
   threadId = null,
 }: {
@@ -73,13 +54,6 @@ export function Inspector({
    */
   skillSupply?: readonly { id: string; digest: string; selectionSource: string | null }[] | null;
   items: readonly ThreadItem[];
-  activity?: ReportedActivity | null;
-  /**
-   * Reported activity from the exact displayed timeline run.
-   * Omitted when this inspector has no admitted run, so the dashboard activity remains.
-   * Null means that run omitted the field or returned null.
-   */
-  runActivity?: TimelineRunEntry['reportedActivity'] | null;
   /** Today's read has no interrupt actor, so an interrupted run says so here. */
   interrupted?: boolean;
   onClose: () => void;
@@ -220,49 +194,6 @@ export function Inspector({
           {timelineCopy.auditRecords}
         </Link>
       </p>
-      {runActivity !== undefined ? (
-        <ReportedActivityView activity={runActivity} />
-      ) : activity ? (
-        <section aria-label="Runtime activity" aria-live="polite" className="mt-4 text-sm">
-          <h3 className="font-bold text-fg">Runtime activity</h3>
-          {activity.entries.length > 0 ? (
-            <p className="mt-1 text-fg-muted">{timelineCopy.reportedByWorker}</p>
-          ) : null}
-          <p className="mt-1 text-fg-muted">{coverageCopy(activity.coverage)}</p>
-          <p className="mt-1 text-fg-muted">{captureCopy(activity.contentCapture)}</p>
-          {activity.omittedEntryCount > 0 ? (
-            <p className="mt-1 text-fg-muted">{omittedActivityCopy(activity.omittedEntryCount)}</p>
-          ) : null}
-          {activity.entries.length > 0 ? (
-            <ol className="mt-3 flex flex-col gap-3">
-              {activity.entries.map((entry) => (
-                <li key={entry.sequence}>
-                  <div className="flex flex-wrap items-baseline gap-2">
-                    <span className="font-medium text-fg">
-                      {entry.label ??
-                        {
-                          'child-started': timelineCopy.childStarted,
-                          progress: timelineCopy.reportedProgress,
-                          result: timelineCopy.reportedResult,
-                          failure: timelineCopy.reportedFailure,
-                        }[entry.kind]}
-                    </span>
-                    <time dateTime={entry.observedAt} className="text-xs text-fg-muted">
-                      {new Date(entry.observedAt).toLocaleTimeString()}
-                    </time>
-                  </div>
-                  {entry.text !== undefined ? (
-                    <p className="mt-1 whitespace-pre-wrap break-words text-fg">{entry.text}</p>
-                  ) : null}
-                  {entry.textTruncated ? (
-                    <p className="mt-1 text-xs text-fg-muted">{timelineCopy.textShortened}</p>
-                  ) : null}
-                </li>
-              ))}
-            </ol>
-          ) : null}
-        </section>
-      ) : null}
       {interrupted ? (
         <p className="mt-4 text-xs text-fg-muted">{timelineCopy.actorNotRecorded}</p>
       ) : null}

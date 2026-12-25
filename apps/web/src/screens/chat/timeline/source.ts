@@ -37,12 +37,6 @@ export interface TimelineEntry {
   policies?: readonly { id: string; policy: TimelineItem['policy'] }[];
   /** Owner presentation from this exact run. Absence is not filled from another run. */
   errorPresentation?: NonNullable<TimelineRunEntry['error']>['presentation'] | null;
-  /**
-   * Reported activity from this exact timeline run.
-   * Absent on entries that were not projected from a run.
-   * Null means the run omitted the field or returned null, and stays unavailable.
-   */
-  reportedActivity?: TimelineRunEntry['reportedActivity'];
 }
 
 export interface TimelineTurn {
@@ -61,12 +55,11 @@ export interface ProjectedTimeline {
   groups: { turnId: string; items: ThreadItem[] }[];
 }
 
-/** Item-log groups plus dashboard activity or historical failures for runs with no items. */
+/** Item-log groups plus historical failures for runs with no items. */
 function groupsForTurns(
   items: ThreadItem[],
   turns: readonly { id: string; status: string }[] | undefined,
   latestTurnId: string | undefined,
-  activityTurnIds: ReadonlySet<string>,
   focusTurnId?: string | null
 ): { turnId: string; items: ThreadItem[] }[] {
   const groups = groupItemsByTurn(items);
@@ -75,7 +68,7 @@ function groupsForTurns(
   for (const [index, turn] of orderedTurns.entries()) {
     const historicalFailure = turn.status === 'failed' && turn.id !== latestTurnId;
     if (
-      (!historicalFailure && !activityTurnIds.has(turn.id) && turn.id !== focusTurnId) ||
+      (!historicalFailure && turn.id !== focusTurnId) ||
       groups.some((group) => group.turnId === turn.id)
     )
       continue;
@@ -99,18 +92,11 @@ export function projectTimeline(input: {
   turns?: readonly TimelineTurn[];
   latestTurnId?: string;
   focusTurnId?: string | null;
-  activityTurnIds?: ReadonlySet<string>;
 }): ProjectedTimeline {
   const items = [...input.items];
   const turns = input.turns ?? [];
   const byTurn = new Map(turns.map((turn) => [turn.id, turn]));
-  const groups = groupsForTurns(
-    items,
-    turns,
-    input.latestTurnId,
-    input.activityTurnIds ?? new Set<string>(),
-    input.focusTurnId
-  );
+  const groups = groupsForTurns(items, turns, input.latestTurnId, input.focusTurnId);
   const entries = groups.map((group) => {
     const turn = byTurn.get(group.turnId);
     const assistants = group.items.filter((item) => item.type === 'assistant-message');
@@ -157,22 +143,6 @@ export function projectTimeline(input: {
     detailItems: items.filter((item) => isStepItem(item)),
     groups,
   };
-}
-
-export function coverageCopy(coverage: string | undefined): string {
-  if (coverage === 'collecting') return timelineCopy.activityCollecting;
-  if (coverage === 'partial') return timelineCopy.activityPartial;
-  return timelineCopy.activityCoverageUnavailable;
-}
-
-export function captureCopy(capture: string | undefined): string {
-  if (capture === 'on') return timelineCopy.captureOn;
-  if (capture === 'off') return timelineCopy.captureOff;
-  return timelineCopy.captureUnknown;
-}
-
-export function omittedActivityCopy(count: number): string {
-  return fillCopy(timelineCopy.omittedActivity, { count });
 }
 
 export function runSeparatorCopy(index: number): string {

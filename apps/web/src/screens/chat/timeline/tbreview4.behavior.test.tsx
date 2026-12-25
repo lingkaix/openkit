@@ -255,7 +255,6 @@ function fixture(options: { sameTurn?: boolean; recordedEnvironment?: boolean } 
       ],
       pendingRequests: [],
       artifacts: [],
-      runtimeActivity: [],
       workStatus: {
         selectedAgentId: null,
         activeTurnStatus: 'completed',

@@ -30,7 +30,7 @@ import {
 } from '../chat/data';
 import { useThreadAudience } from '../chat/timeline/audience';
 import { BackLink } from '../chat/timeline/BackLink';
-import { fillCopy, timelineCopy } from '../chat/timeline/copy';
+import { timelineCopy } from '../chat/timeline/copy';
 import { isDeniedRead } from '../chat/timeline/degraded';
 import { PhoneSheetFrame } from '../chat/timeline/PhoneChrome';
 import { ArtifactReviewPanel } from '../goal/ArtifactReviewScreen';

@@ -147,7 +147,6 @@ function renderRun(lens: 'work' | 'full', coverage: 'complete' | 'partial') {
         }}
         inspected={false}
         onInspect={() => {}}
-        showActivity={false}
       />
     </MemoryRouter>
   );

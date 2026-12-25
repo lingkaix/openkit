@@ -5,11 +5,4 @@ export { AGENT_PROFILES, selectAgentProfile } from './profiles';
 export type { EntryKind } from './registry';
 export { NON_ITEM_ENTRY_KINDS, registryRow, TIMELINE_REGISTRY } from './registry';
 export type { ProjectedTimeline, TimelineEntry } from './source';
-export {
-  captureCopy,
-  contextSummaryCopy,
-  coverageCopy,
-  omittedActivityCopy,
-  projectTimeline,
-  runSeparatorCopy,
-} from './source';
+export { contextSummaryCopy, projectTimeline, runSeparatorCopy } from './source';

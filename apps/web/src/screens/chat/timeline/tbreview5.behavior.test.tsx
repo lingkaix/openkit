@@ -258,7 +258,6 @@ function fixture(options: { earlier?: 'scoped' | 'absent'; segments?: boolean } 
       ],
       pendingRequests: [],
       artifacts: [],
-      runtimeActivity: [],
       workStatus: {
         selectedAgentId: null,
         activeTurnStatus: 'completed',

@@ -87,13 +87,7 @@ import { selectAgentProfile } from './timeline/profiles';
 import { RunEntry } from './timeline/RunEntry';
 import { ShortcutActionButton, ShortcutToggleButton } from './timeline/shortcut-controls';
 import { type TimelineShortcutId, timelineShortcutForEvent } from './timeline/shortcuts';
-import {
-  captureCopy,
-  coverageCopy,
-  omittedActivityCopy,
-  projectTimeline,
-  runSeparatorCopy,
-} from './timeline/source';
+import { projectTimeline, runSeparatorCopy } from './timeline/source';
 import {
   bindScrollPadding,
   captureVisibleTextAnchor,
@@ -103,7 +97,6 @@ import {
   type VisibleTextAnchor,
 } from './timeline/TimelineScroll';
 import { TimelineShortcutHelp } from './timeline/TimelineShortcutHelp';
-import { TimelineTime } from './timeline/TimelineTime';
 import {
   durationDateTime,
   TimelineNowProvider,
@@ -438,7 +431,7 @@ export interface ThreadStreamProps {
  * flight, an inline error with retry, a calm empty block, or the populated stream
  * grouped by Turn (Thread → Turn → Item). Each durable failed Turn that is not the
  * latest keeps its recorded dashboard error beside that Turn, including Turns with no
- * Items. Authorized runtime activity appears once at each Turn's final Item group, or an empty group, as plain text with explicit coverage and presentation omissions; it creates no pending request or execution state. A failed dashboard refresh suppresses cached activity until a successful read, with retry owned by the existing dashboard query. Unresolved approvals and non-secret input requests are
+ * Items. A failed dashboard refresh is said on the page, with retry owned by the existing dashboard query. Unresolved approvals and non-secret input requests are
  * actionable inline unless read-only. Baseline readiness stays sticky only for the current
  * Workspace and Thread so later command refetches cannot tear down its live subscription.
  */
@@ -1534,9 +1527,6 @@ export function ThreadStream({
   }
 
   const latestTurnId = dashboard?.turns.at(-1)?.id;
-  const activityByTurn = new Map(
-    live.isError ? [] : dashboard?.runtimeActivity?.map((activity) => [activity.turnId, activity])
-  );
   const timeline = shownRuns
     ? {
         groups: shownRuns.map((run) => ({
@@ -1550,7 +1540,6 @@ export function ThreadStream({
         turns: dashboard?.turns,
         latestTurnId,
         focusTurnId: selectedTurn ? focusTurnId : null,
-        activityTurnIds: new Set(activityByTurn.keys()),
       });
   const groups = timeline.groups;
   const entryByTurn = new Map(timeline.entries.map((entry) => [entry.turnId, entry]));
@@ -2162,22 +2151,14 @@ export function ThreadStream({
   }
 
   const inspectedItems = feedItems.filter((item) => item.turnId === activeInspectId);
-  const inspectedActivity = activeInspectId ? activityByTurn.get(activeInspectId) : undefined;
-  const inspectedEntry = activeInspectId ? entryByTurn.get(activeInspectId) : undefined;
   const inspectedTurn = dashboard?.turns.find((turn) => turn.id === activeInspectId);
   const inspectedRun = windowRuns?.find((run) => run.id === activeInspectId);
-  const admittedActivity =
-    inspectedEntry && Object.hasOwn(inspectedEntry, 'reportedActivity')
-      ? { runActivity: inspectedEntry.reportedActivity ?? null }
-      : {};
   const inspector = activeInspectId ? (
     <Inspector
       turnId={activeInspectId}
       items={inspectedItems}
       workspaceId={workspaceId}
       threadId={threadId}
-      activity={inspectedActivity}
-      {...admittedActivity}
       interrupted={inspectedTurn?.status === 'interrupted'}
       onClose={closeInspector}
       panelRef={panelRef}
@@ -2296,7 +2277,7 @@ export function ThreadStream({
           ) : null}
           {live.isError ? (
             <InlineAlert
-              message="Runtime activity is unavailable. Retry to refresh."
+              message="The state of this thread cannot be read now. Retry to refresh."
               onRetry={() => void live.refetch()}
             />
           ) : null}
@@ -2331,8 +2312,6 @@ export function ThreadStream({
               const groupTurn = dashboard?.turns.find((turn) => turn.id === group.turnId);
               const isLastGroup =
                 groups.findLastIndex((candidate) => candidate.turnId === group.turnId) === index;
-              const activity =
-                groupTurn && isLastGroup ? activityByTurn.get(group.turnId) : undefined;
               const projected = entryByTurn.get(group.turnId);
               const historicalFailure =
                 groupTurn?.status === 'failed' && groupTurn.id !== latestTurnId && isLastGroup
@@ -2344,8 +2323,6 @@ export function ThreadStream({
                 ? participantNames.get(`agent:${groupTurn.agentId}`)
                 : undefined;
               const actorName = plainActorName(namedAgent, 'worker');
-              const runLens =
-                !phone && (lens === 'full' || expandedTurnId === group.turnId) ? 'full' : 'work';
               const firstViewerMessage = group.items.find(
                 (item) =>
                   item.type === 'user-message' &&
@@ -2511,9 +2488,6 @@ export function ThreadStream({
                         </div>
                       ) : null
                     }
-                    workerCue={
-                      Boolean(activity && activity.entries.length > 0) && runLens === 'work'
-                    }
                     previews={displayedPreviews(
                       timelineRun?.narrative ?? [],
                       timelineRun?.plan ?? null,
@@ -2541,60 +2515,6 @@ export function ThreadStream({
                         }));
                       });
                     }}
-                    showActivity={Boolean(activity) && runLens === 'full'}
-                    activityLine={
-                      activity ? (
-                        <section
-                          aria-label="Runtime activity"
-                          aria-live="polite"
-                          className="rounded-ok border border-border bg-sunken p-4 text-sm"
-                        >
-                          <h3 className="font-bold text-fg">Runtime activity</h3>
-                          {activity.entries.length > 0 ? (
-                            <p className="mt-1 text-fg-muted">{timelineCopy.reportedByWorker}</p>
-                          ) : null}
-                          <p className="mt-1 text-fg-muted">{coverageCopy(activity.coverage)}</p>
-                          <p className="mt-1 text-fg-muted">
-                            {captureCopy(activity.contentCapture)}
-                          </p>
-                          {activity.omittedEntryCount > 0 ? (
-                            <p className="mt-1 text-fg-muted">
-                              {omittedActivityCopy(activity.omittedEntryCount)}
-                            </p>
-                          ) : null}
-                          {activity.entries.length > 0 ? (
-                            <ol className="mt-3 flex flex-col gap-3">
-                              {activity.entries.map((report) => (
-                                <li key={report.sequence}>
-                                  <div className="flex flex-wrap items-baseline gap-2">
-                                    <span className="font-medium text-fg">
-                                      {report.label ??
-                                        {
-                                          'child-started': timelineCopy.childStarted,
-                                          progress: timelineCopy.reportedProgress,
-                                          result: timelineCopy.reportedResult,
-                                          failure: timelineCopy.reportedFailure,
-                                        }[report.kind]}
-                                    </span>
-                                    <TimelineTime iso={report.observedAt} now={clock} />
-                                  </div>
-                                  {report.text !== undefined ? (
-                                    <p className="mt-1 whitespace-pre-wrap break-words text-fg">
-                                      {report.text}
-                                    </p>
-                                  ) : null}
-                                  {report.textTruncated ? (
-                                    <p className="mt-1 text-xs text-fg-muted">
-                                      {timelineCopy.textShortened}
-                                    </p>
-                                  ) : null}
-                                </li>
-                              ))}
-                            </ol>
-                          ) : null}
-                        </section>
-                      ) : null
-                    }
                   />
                   {groupTurn?.status === 'failed' ? (
                     groupTurn.error?.presentation ? (

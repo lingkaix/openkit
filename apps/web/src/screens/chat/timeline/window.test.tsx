@@ -281,7 +281,6 @@ describe('Open all steps', () => {
         inspected={false}
         onInspect={() => undefined}
         onOpenAllSteps={onOpenAllSteps}
-        showActivity={false}
       />
     );
     expect(screen.getByRole('button', { name: '501 steps' })).toBeVisible();

@@ -12,7 +12,6 @@ export const NON_ITEM_ENTRY_KINDS = [
   'run-trigger',
   'run-outcome',
   'run-queued',
-  'runtime-activity',
   'phase-marker',
   'environment',
   'policy-attribute',
@@ -199,16 +198,6 @@ export const TIMELINE_REGISTRY = {
     'ambient',
     ['none'],
     'run-queued',
-    true
-  ),
-  'runtime-activity': row(
-    'claim',
-    'hidden',
-    'grouped',
-    'none',
-    'none',
-    ['inspector'],
-    'runtime-activity',
     true
   ),
   // TB2: no phase-marker read on thread.dashboard or thread.items.
