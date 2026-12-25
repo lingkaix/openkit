@@ -20,6 +20,14 @@ export const KnowledgeConflictReasonSchema = z.enum([
   'suppressed_page_conflict',
 ]);
 
+/** Structured `details` payload returned on `409 conflict` for Knowledge suppression/edit conflicts. */
+export const KnowledgeConflictDetailsSchema = z
+  .object({
+    reason: KnowledgeConflictReasonSchema,
+    pageIds: z.array(KnowledgeNotebookPageIdSchema).min(1).optional(),
+  })
+  .strict();
+
 /** Administrator-visible mask record without page text, title, or source fingerprints. */
 export const NotebookMaskRecordSchema = z
   .object({
@@ -115,6 +123,8 @@ export const UnmaskServerNotebookPagesResponseSchema = z
 export const ListNotebookMasksRequestSchema = z
   .object({
     includeLifted: z.boolean().optional(),
+    limit: z.number().int().positive().max(200).optional(),
+    cursor: z.string().min(1).optional(),
   })
   .strict();
 
@@ -123,6 +133,7 @@ export const ListWorkspaceNotebookMasksResponseSchema = z
   .object({
     workspaceId: WorkspaceIdSchema,
     masks: z.array(NotebookMaskRecordSchema),
+    nextCursor: z.string().nullable(),
   })
   .strict();
 
@@ -130,6 +141,7 @@ export const ListWorkspaceNotebookMasksResponseSchema = z
 export const ListServerNotebookMasksResponseSchema = z
   .object({
     masks: z.array(NotebookMaskRecordSchema),
+    nextCursor: z.string().nullable(),
   })
   .strict();
 
@@ -152,6 +164,7 @@ export const RestoreServerKnowledgeNotebookResponseSchema = z
   .strict();
 
 export type KnowledgeConflictReason = z.infer<typeof KnowledgeConflictReasonSchema>;
+export type KnowledgeConflictDetails = z.infer<typeof KnowledgeConflictDetailsSchema>;
 export type NotebookMaskRecord = z.infer<typeof NotebookMaskRecordSchema>;
 export type SuppressionAffected = z.infer<typeof SuppressionAffectedSchema>;
 export type SuppressionConfirmationDetails = z.infer<typeof SuppressionConfirmationDetailsSchema>;

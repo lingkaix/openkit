@@ -1146,7 +1146,7 @@ export type NotebookSuppressPagesInput<S extends NotebookStorageScopeKind> = Sco
   readonly actor: Extract<ActorRef, { readonly kind: 'user' }>;
   readonly responseId?: string | undefined;
   readonly reason?: string | null | undefined;
-  readonly pages: readonly NotebookSuppressionPageInput[];
+  readonly pages?: readonly NotebookSuppressionPageInput[] | undefined;
   readonly expectedHead?: NotebookHeadRecord | undefined;
   readonly nextHead?: NotebookHeadRecord | undefined;
   readonly semanticInput: Readonly<Record<string, unknown>>;
@@ -3085,7 +3085,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             actor: HumanActorSchema,
             responseId: KnowledgeNotebookRevisionSchema.optional(),
             reason: z.string().min(1).max(2048).nullable().optional(),
-            pages: z.array(SuppressionPageInputSchema).min(1).max(256),
+            pages: z.array(SuppressionPageInputSchema).min(1).max(256).optional(),
             expectedHead: NotebookHeadRecordSchema.optional(),
             nextHead: NotebookHeadRecordSchema.optional(),
             semanticInput: z.record(z.string(), z.unknown()),
@@ -3107,9 +3107,11 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
         if (scopeKind !== 'user' && !parsed.data.reason) {
           invalidRequest('mask-requires-reason');
         }
-        const uniqueIds = new Set(parsed.data.pages.map((page) => page.pageId));
-        if (uniqueIds.size !== parsed.data.pages.length) {
-          invalidRequest('suppress-duplicate-page-ids');
+        if (parsed.data.pages !== undefined) {
+          const uniqueIds = new Set(parsed.data.pages.map((page) => page.pageId));
+          if (uniqueIds.size !== parsed.data.pages.length) {
+            invalidRequest('suppress-duplicate-page-ids');
+          }
         }
         assertActorIsCaller(parsed.data.actor, caller);
         return { ...scope, ...parsed.data, caller };
@@ -3143,50 +3145,32 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           const suppressions = rows.map((row) =>
             decodeNotebookSuppressionRow(row, scopeKind, 'project')
           );
-          if (suppressions.length !== input.pages.length) {
+          if (
+            suppressions.length === 0 ||
+            (input.pages !== undefined && suppressions.length !== input.pages.length)
+          ) {
             recoveryRequired('suppress-project-rows-mismatch', 'project');
           }
           const action = scopeKind === 'user' ? 'memory.forget' : 'knowledge.notebook.mask';
           const workspaceId = config.auditWorkspaceIdOf(input);
           const ownerScope = config.ownerScopeOf(input);
-          const admitRows = queryAuditRows(tx, workspaceId, input.requestId, [
-            'knowledge.notebook.admit',
-          ]).filter((row) =>
-            isDeepStrictEqual(parseStoredActorStrict(row.actor_json, 'project'), input.actor)
-          );
-          if (admitRows.length === 1) {
-            for (const entry of suppressions) {
-              verifyAdmissionAuditPairInTx(tx, {
-                workspaceId,
-                ownerScope,
-                requestId: input.requestId,
-                actor: input.actor,
-                completionAction: action,
-                admitResource: `knowledge-notebook:${notebookRevision}`,
-                completionResource: `knowledge-suppression:${entry.suppressionId}`,
-                completionResourceRevision: null,
-                authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
-                candidateRevision: notebookRevision,
-                inputDigest: semanticInputDigest(input.semanticInput),
-                producer: input.actor,
-                completionHasAdmission: false,
-                stage: 'project',
-              });
-            }
-          } else if (admitRows.length === 0 && scopeKind !== 'user') {
-            for (const entry of suppressions) {
-              requireExactAuditRow(tx, {
-                workspaceId,
-                requestId: input.requestId,
-                action,
-                resource: `knowledge-suppression:${entry.suppressionId}`,
-                resourceRevision: null,
-                actor: input.actor,
-                stage: 'project',
-              });
-            }
-          } else {
-            recoveryRequired('suppress-missing-admit-audit', 'project');
+          for (const entry of suppressions) {
+            verifyAdmissionAuditPairInTx(tx, {
+              workspaceId,
+              ownerScope,
+              requestId: input.requestId,
+              actor: input.actor,
+              completionAction: action,
+              admitResource: `knowledge-notebook:${notebookRevision}`,
+              completionResource: `knowledge-suppression:${entry.suppressionId}`,
+              completionResourceRevision: null,
+              authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
+              candidateRevision: notebookRevision,
+              inputDigest: semanticInputDigest(input.semanticInput),
+              producer: input.actor,
+              completionHasAdmission: false,
+              stage: 'project',
+            });
           }
           const head = requireNotebookHeadInTx(tx, suppressions[0]!.knowledgeBaseId, 'project');
           return {
@@ -3234,44 +3218,23 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           const action = scopeKind === 'user' ? 'memory.forget' : 'knowledge.notebook.mask';
           const workspaceId = config.auditWorkspaceIdOf(input);
           const ownerScope = config.ownerScopeOf(input);
-          const admitRows = queryAuditRows(ctx.tx, workspaceId, input.requestId, [
-            'knowledge.notebook.admit',
-          ]).filter((row) =>
-            isDeepStrictEqual(parseStoredActorStrict(row.actor_json, 'replay'), input.actor)
-          );
-          if (admitRows.length === 1) {
-            for (const entry of suppressions) {
-              verifyAdmissionAuditPairInTx(ctx.tx, {
-                workspaceId,
-                ownerScope,
-                requestId: input.requestId,
-                actor: input.actor,
-                completionAction: action,
-                admitResource: `knowledge-notebook:${existing.responseId}`,
-                completionResource: `knowledge-suppression:${entry.suppressionId}`,
-                completionResourceRevision: null,
-                authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
-                candidateRevision: existing.responseId,
-                inputDigest: `sha256:${existing.inputHash}`,
-                producer: input.actor,
-                completionHasAdmission: false,
-                stage: 'replay',
-              });
-            }
-          } else if (admitRows.length === 0 && scopeKind !== 'user') {
-            for (const entry of suppressions) {
-              requireExactAuditRow(ctx.tx, {
-                workspaceId,
-                requestId: input.requestId,
-                action,
-                resource: `knowledge-suppression:${entry.suppressionId}`,
-                resourceRevision: null,
-                actor: input.actor,
-                stage: 'replay',
-              });
-            }
-          } else {
-            recoveryRequired('suppress-missing-admit-audit', 'replay');
+          for (const entry of suppressions) {
+            verifyAdmissionAuditPairInTx(ctx.tx, {
+              workspaceId,
+              ownerScope,
+              requestId: input.requestId,
+              actor: input.actor,
+              completionAction: action,
+              admitResource: `knowledge-notebook:${existing.responseId}`,
+              completionResource: `knowledge-suppression:${entry.suppressionId}`,
+              completionResourceRevision: null,
+              authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
+              candidateRevision: existing.responseId,
+              inputDigest: `sha256:${existing.inputHash}`,
+              producer: input.actor,
+              completionHasAdmission: false,
+              stage: 'replay',
+            });
           }
           requireNotebookHeadInTx(ctx.tx, suppressions[0]!.knowledgeBaseId, 'replay');
           return auth;
@@ -3307,81 +3270,41 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           ]).filter((row) =>
             isDeepStrictEqual(parseStoredActorStrict(row.actor_json, 'replay'), input.actor)
           );
-          if (admitRows.length === 1 && admitRows[0]!.resource) {
-            let admission: KnowledgeNotebookAdmission | null = null;
-            for (const entry of suppressions) {
-              admission = verifyAdmissionAuditPairInTx(tx, {
-                workspaceId,
-                ownerScope,
-                requestId: input.requestId,
-                actor: input.actor,
-                completionAction: action,
-                admitResource: admitRows[0]!.resource,
-                completionResource: `knowledge-suppression:${entry.suppressionId}`,
-                completionResourceRevision: null,
-                authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
-                producer: input.actor,
-                completionHasAdmission: false,
-                stage: 'replay',
-              }).admission;
-            }
-            if (
-              !admission ||
-              admitRows[0]!.resource !== `knowledge-notebook:${admission.candidateRevision}`
-            ) {
-              recoveryRequired('suppress-admit-resource-mismatch', 'replay');
-            }
-            verifyExpiredOrPrunedReceiptInTx(tx, {
-              commitTimestamp: suppressions[0]!.createdAt,
-              expiredReceipt,
-              expectedResponseId: admission.candidateRevision,
-              expectedInputDigest: admission.inputDigest,
-              checkPrefix: 'suppress-pages',
-            });
-            return admission.inputDigest === semanticInputDigest(input.semanticInput)
-              ? { repeats: admission.candidateRevision }
-              : 'key-used';
-          }
-          if (admitRows.length > 1 || scopeKind === 'user') {
+          if (admitRows.length !== 1 || !admitRows[0]!.resource) {
             recoveryRequired('suppress-missing-admit-audit', 'replay');
           }
-          // History-only mask (no head advance): verify mask completion Audits, head, and input.
+          let admission: KnowledgeNotebookAdmission | null = null;
           for (const entry of suppressions) {
-            requireExactAuditRow(tx, {
+            admission = verifyAdmissionAuditPairInTx(tx, {
               workspaceId,
+              ownerScope,
               requestId: input.requestId,
-              action,
-              resource: `knowledge-suppression:${entry.suppressionId}`,
-              resourceRevision: null,
               actor: input.actor,
+              completionAction: action,
+              admitResource: admitRows[0]!.resource,
+              completionResource: `knowledge-suppression:${entry.suppressionId}`,
+              completionResourceRevision: null,
+              authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
+              producer: input.actor,
+              completionHasAdmission: false,
               stage: 'replay',
-            });
+            }).admission;
           }
-          const head = requireNotebookHeadInTx(tx, suppressions[0]!.knowledgeBaseId, 'replay');
-          const expectedResponseId = expiredReceipt?.responseId ?? head.notebookCommit;
+          if (
+            !admission ||
+            admitRows[0]!.resource !== `knowledge-notebook:${admission.candidateRevision}`
+          ) {
+            recoveryRequired('suppress-admit-resource-mismatch', 'replay');
+          }
           verifyExpiredOrPrunedReceiptInTx(tx, {
             commitTimestamp: suppressions[0]!.createdAt,
             expiredReceipt,
-            expectedResponseId,
+            expectedResponseId: admission.candidateRevision,
+            expectedInputDigest: admission.inputDigest,
             checkPrefix: 'suppress-pages',
           });
-          if (
-            expiredReceipt !== null &&
-            `sha256:${expiredReceipt.inputHash}` !== semanticInputDigest(input.semanticInput)
-          ) {
-            return 'key-used';
-          }
-          const storedKey = suppressions
-            .map((row) => `${row.pageId}:${row.lastRevision}:${row.pageDigest}:${row.reason ?? ''}`)
-            .sort();
-          const inputKey = input.pages
-            .map(
-              (page) =>
-                `${page.pageId}:${page.lastRevision}:${page.pageDigest}:${input.reason ?? ''}`
-            )
-            .sort();
-          return isDeepStrictEqual(storedKey, inputKey)
-            ? { repeats: expectedResponseId }
+          return admission.inputDigest === semanticInputDigest(input.semanticInput)
+            ? { repeats: admission.candidateRevision }
             : 'key-used';
         },
       },
@@ -3389,7 +3312,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
         ctx: StorageWriteContext,
         input: NotebookSuppressPagesInput<S>
       ): { readonly ok: true } => {
-        if (!input.expectedHead || !input.nextHead) {
+        if (!input.expectedHead || !input.nextHead || !input.pages || input.pages.length === 0) {
           invalidRequest('suppress-commit-required', 'apply');
         }
         const activeSuppressions = readNotebookSuppressionsInTx(ctx.tx, scopeKind, {
@@ -3412,47 +3335,8 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
         const action = scopeKind === 'user' ? 'memory.forget' : 'knowledge.notebook.mask';
         const nowDate = new Date(ctx.now);
         const headAdvances = input.nextHead.notebookCommit !== input.expectedHead.notebookCommit;
-        if (!headAdvances && scopeKind === 'user') {
-          invalidRequest('forget-requires-head-advance', 'apply');
-        }
         if (headAdvances) {
           casUpdateHeadInTx(ctx.tx, input.expectedHead, input.nextHead);
-          const admission: KnowledgeNotebookAdmission = {
-            ownerScope,
-            requestId: input.requestId,
-            inputDigest: semanticInputDigest(input.semanticInput),
-            baseRevision: input.expectedHead.notebookCommit,
-            candidateRevision: input.nextHead.notebookCommit,
-            producer: input.actor,
-            authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
-            sourceReferences: [],
-          };
-          const admitResource = `knowledge-notebook:${input.nextHead.notebookCommit}`;
-          appendAuditEvent(
-            ctx.tx,
-            prepareAuditEvent({
-              auditEventId: notebookAuditEventId({
-                ownerScope,
-                action: 'knowledge.notebook.admit',
-                resource: admitResource,
-                actor: input.actor,
-                requestId: input.requestId,
-              }),
-              workspaceId,
-              requestId: input.requestId,
-              actor: input.actor,
-              category: 'knowledge',
-              action: 'knowledge.notebook.admit',
-              resource: admitResource,
-              outcome: 'succeeded',
-              notebookAdmission: admission,
-              summary:
-                kind === 'forget'
-                  ? 'Admitted notebook revision after forgetting pages.'
-                  : 'Admitted notebook revision after masking pages.',
-              now: nowDate,
-            })
-          );
         } else {
           const currentHead = requireNotebookHeadInTx(
             ctx.tx,
@@ -3463,6 +3347,42 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             conflictRefusal('head-cas-mismatch', 'apply');
           }
         }
+        const admission: KnowledgeNotebookAdmission = {
+          ownerScope,
+          requestId: input.requestId,
+          inputDigest: semanticInputDigest(input.semanticInput),
+          baseRevision: input.expectedHead.notebookCommit,
+          candidateRevision: input.nextHead.notebookCommit,
+          producer: input.actor,
+          authority: { kind: 'direct', instructionReference: `${action}:${input.requestId}` },
+          sourceReferences: [],
+        };
+        const admitResource = `knowledge-notebook:${input.nextHead.notebookCommit}`;
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            auditEventId: notebookAuditEventId({
+              ownerScope,
+              action: 'knowledge.notebook.admit',
+              resource: admitResource,
+              actor: input.actor,
+              requestId: input.requestId,
+            }),
+            workspaceId,
+            requestId: input.requestId,
+            actor: input.actor,
+            category: 'knowledge',
+            action: 'knowledge.notebook.admit',
+            resource: admitResource,
+            outcome: 'succeeded',
+            notebookAdmission: admission,
+            summary:
+              kind === 'forget'
+                ? 'Admitted notebook revision after forgetting pages.'
+                : 'Admitted notebook revision after masking pages.',
+            now: nowDate,
+          })
+        );
         for (const page of input.pages) {
           const suppressionId = notebookSuppressionId({
             ownerScope,

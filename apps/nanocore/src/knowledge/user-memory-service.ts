@@ -74,12 +74,14 @@ import {
 } from './notebook.js';
 import { withNotebookGate } from './notebook-gate.js';
 import {
-  computeSuppressionImpact,
+  type ActiveNotebookSuppressions,
+  decidingHumanActor,
+  expandSuppressionSourceRefs,
   indexActiveSuppressions,
   isNavigationFile,
   navigationLinksSuppressedPage,
   stripSuppressedNavigationLinks,
-  suppressionConfirmationRequiredError,
+  suppressNotebookPageAsync,
 } from './notebook-suppressions.js';
 import {
   attributedNotebookPageBytes,
@@ -425,9 +427,10 @@ async function validateMemoryCandidate(input: {
   readonly baseFiles: Readonly<Record<string, string>>;
   readonly candidateFiles: Readonly<Record<string, string>>;
   readonly pointers: ReadonlyMap<string, SourcePointer>;
+  readonly suppressedPageIds?: readonly string[] | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<FileWorkerNotebookValidation> {
-  const { userId, loaded, baseFiles, candidateFiles, pointers, signal } = input;
+  const { userId, loaded, baseFiles, candidateFiles, pointers, suppressedPageIds, signal } = input;
   const validation = await fileWorkerValidateMemoryCandidate(
     {
       userId,
@@ -436,6 +439,7 @@ async function validateMemoryCandidate(input: {
       candidateFiles,
       scopeSchemaText: loaded.scopeSchemaText,
       sourceDigests: digestsOf(pointers),
+      ...(suppressedPageIds?.length ? { suppressedPageIds } : {}),
     },
     signal
   );
@@ -456,6 +460,19 @@ async function validateMemoryCandidate(input: {
  * Whether one of these pages cites a Source version of something that the person forgot. The original
  * stays registered, so that it is registered does not say that a new page may come from it.
  */
+function citesForgottenSourceFromSuppressions(
+  suppressions: ActiveNotebookSuppressions,
+  pages: Readonly<Record<string, string>>,
+  pointers: ReadonlyMap<string, SourcePointer>
+): boolean {
+  return (
+    suppressions.suppressedSourceReferences.size > 0 &&
+    admitUserPageSources(pages, pointers).sourceFingerprints.some((source) =>
+      suppressions.suppressedSourceReferences.has(source)
+    )
+  );
+}
+
 async function citesForgottenSource(
   dataRoot: string,
   userId: string,
@@ -464,15 +481,11 @@ async function citesForgottenSource(
   pointers: ReadonlyMap<string, SourcePointer>,
   signal?: AbortSignal
 ): Promise<boolean> {
-  const forgotten = new Set(
-    (await readMemorySuppressionsAsync(dataRoot, userId, caller, signal)).flatMap(
-      ({ sourceReferences }) => sourceReferences
-    )
+  const suppressions = indexActiveSuppressions(
+    'user',
+    await readMemorySuppressionsAsync(dataRoot, userId, caller, signal)
   );
-  return (
-    forgotten.size > 0 &&
-    admitUserPageSources(pages, pointers).sourceFingerprints.some((source) => forgotten.has(source))
-  );
+  return citesForgottenSourceFromSuppressions(suppressions, pages, pointers);
 }
 
 /** The files of these paths that a candidate has. */
@@ -948,6 +961,7 @@ async function validateUserProposalCandidateAsync(input: {
   readonly candidateFiles: Readonly<Record<string, string>>;
   readonly changedPaths: readonly string[];
   readonly sourceReferences: readonly string[];
+  readonly extraSuppressedPageIds?: readonly string[] | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<void> {
   const {
@@ -960,6 +974,7 @@ async function validateUserProposalCandidateAsync(input: {
     candidateFiles,
     changedPaths,
     sourceReferences,
+    extraSuppressedPageIds,
     signal,
   } = input;
   if (changedPaths.length === 0 || changedPaths.length > 256) {
@@ -968,19 +983,18 @@ async function validateUserProposalCandidateAsync(input: {
   if (changedPaths.some((path) => path.startsWith('@sources/'))) {
     throw new NotebookError('invalid_request');
   }
-  await assertPagesNotSuppressedAsync(dataRoot, userId, caller, changedPaths, signal);
   const activeSuppressions = indexActiveSuppressions(
     'user',
     await readMemorySuppressionsAsync(dataRoot, userId, caller, signal)
   );
   for (const path of changedPaths) {
     const content = candidateFiles[path];
-    if (content === undefined) continue;
     if (
       activeSuppressions.suppressedPaths.has(path) ||
-      activeSuppressions.suppressedPageDigests.has(sha256Digest(content)) ||
-      (isNavigationFile(path) &&
-        navigationLinksSuppressedPage(path, content, activeSuppressions.suppressedPageIds))
+      (content !== undefined &&
+        (activeSuppressions.suppressedPageDigests.has(sha256Digest(content)) ||
+          (isNavigationFile(path) &&
+            navigationLinksSuppressedPage(path, content, activeSuppressions.suppressedPageIds))))
     ) {
       throw new MemoryPageUnavailableError();
     }
@@ -1018,7 +1032,7 @@ async function validateUserProposalCandidateAsync(input: {
     }
   }
   const changedPages = filesAt(candidateFiles, changedPaths);
-  if (await citesForgottenSource(dataRoot, userId, caller, changedPages, pointers, signal)) {
+  if (citesForgottenSourceFromSuppressions(activeSuppressions, changedPages, pointers)) {
     throw new NotebookError('invalid_request', undefined, ['source_not_available']);
   }
   for (const path of changedPaths) {
@@ -1027,7 +1041,18 @@ async function validateUserProposalCandidateAsync(input: {
       throw new MemoryPageUnavailableError();
     }
   }
-  await validateMemoryCandidate({ userId, loaded, baseFiles, candidateFiles, pointers, signal });
+  const suppressedPageIds = [
+    ...new Set([...activeSuppressions.suppressedPageIds, ...(extraSuppressedPageIds ?? [])]),
+  ];
+  await validateMemoryCandidate({
+    userId,
+    loaded,
+    baseFiles,
+    candidateFiles,
+    pointers,
+    suppressedPageIds,
+    signal,
+  });
 }
 
 function digestProposalChanges(
@@ -1168,6 +1193,7 @@ export async function draftUserMemoryProposalAsync(input: {
               previousContent: baseRev.files[path] ?? null,
             });
     }
+    let forgetRemovedIds: readonly string[] = [];
     if (proposalKind === 'forget') {
       const removedIds = new Set(
         Object.entries(attributedChanges)
@@ -1177,6 +1203,7 @@ export async function draftUserMemoryProposalAsync(input: {
       if (removedIds.size === 0) {
         throw new NotebookError('invalid_request');
       }
+      forgetRemovedIds = [...removedIds];
       const { changed: navChanges } = stripSuppressedNavigationLinks(baseRev.files, removedIds);
       for (const [navPath, navContent] of Object.entries(navChanges)) {
         if (!Object.hasOwn(attributedChanges, navPath)) {
@@ -1195,6 +1222,7 @@ export async function draftUserMemoryProposalAsync(input: {
       candidateFiles: diff.candidateFiles,
       changedPaths: diff.changedPaths,
       sourceReferences,
+      extraSuppressedPageIds: forgetRemovedIds,
       signal,
     });
 
@@ -1385,14 +1413,14 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
     });
 
     const changedPaths = Object.keys(rawChanges).sort();
+    const activeSuppressions = indexActiveSuppressions(
+      'user',
+      await readMemorySuppressionsAsync(dataRoot, userId, context.caller, context.signal)
+    );
     if (!input.allowSuppressedTarget) {
-      await assertPagesNotSuppressedAsync(
-        dataRoot,
-        userId,
-        context.caller,
-        changedPaths,
-        context.signal
-      );
+      if (changedPaths.some((path) => activeSuppressions.suppressedPaths.has(path))) {
+        throw new MemoryPageUnavailableError();
+      }
     }
 
     const normalizedChanges: Record<string, string | null> = Object.create(null);
@@ -1413,11 +1441,7 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
           : { actor: producer, previousContent: baseFiles[path] ?? null }
       );
       if (isNavigationFile(path)) {
-        const active = indexActiveSuppressions(
-          'user',
-          await readMemorySuppressionsAsync(dataRoot, userId, context.caller, context.signal)
-        );
-        if (navigationLinksSuppressedPage(path, normalized, active.suppressedPageIds)) {
+        if (activeSuppressions.blocksWrite(path, normalized)) {
           throw new MemoryPageUnavailableError();
         }
       } else if (!memoryPageFacts(path, normalized)) {
@@ -1431,17 +1455,10 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
     }
 
     const changedPages = filesAt(candidateFiles, changedPaths);
-    // A person may write anew what they once forgot. The Knowledge Manager may not.
+    // A person may write anew what they once forgot. Automated agents may not.
     if (
-      delegation &&
-      (await citesForgottenSource(
-        dataRoot,
-        userId,
-        context.caller,
-        changedPages,
-        pointers,
-        context.signal
-      ))
+      (delegation || producer.kind !== 'user') &&
+      citesForgottenSourceFromSuppressions(activeSuppressions, changedPages, pointers)
     ) {
       throw new NotebookError('invalid_request', undefined, ['source_not_available']);
     }
@@ -1451,6 +1468,7 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
       baseFiles,
       candidateFiles,
       pointers,
+      suppressedPageIds: [...activeSuppressions.suppressedPageIds],
       signal: context.signal,
     });
 
@@ -1629,11 +1647,13 @@ export function createUserMemoryOperationImplementations(dependencies: {
     paths: readonly string[],
     signal?: AbortSignal
   ): Promise<Readonly<Record<string, string>>> {
-    await assertPagesNotSuppressedAsync(dataRoot, userId, caller, paths, signal);
     const activeSuppressions = indexActiveSuppressions(
       'user',
       await readMemorySuppressionsAsync(dataRoot, userId, caller, signal)
     );
+    if (paths.some((path) => activeSuppressions.suppressedPaths.has(path))) {
+      throw new MemoryPageUnavailableError();
+    }
     const schema = await fileWorkerParseScopeSchema(loaded.scopeSchemaText, signal);
     if (!schema.ok) throw new NotebookError('recovery_required');
     if (paths.length === 0) return {};
@@ -1656,10 +1676,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
       const path = `${page.id}.md`;
       if (!page.document) throw new NotebookError('recovery_required');
       if (page.document.reserved) {
-        if (
-          isNavigationFile(path) &&
-          navigationLinksSuppressedPage(path, page.content, activeSuppressions.suppressedPageIds)
-        ) {
+        if (activeSuppressions.blocksWrite(path, page.content)) {
           throw new MemoryPageUnavailableError();
         }
         const sources = extractOkfSourceReferences(page.document);
@@ -1670,7 +1687,14 @@ export function createUserMemoryOperationImplementations(dependencies: {
           throw new MemoryPageUnavailableError();
         }
       } else {
-        if (activeSuppressions.hidesPage(page.id, page.content)) {
+        if (
+          activeSuppressions.hidesPage(
+            page.id,
+            page.content,
+            page.sourceReferences,
+            page.contentDigest
+          )
+        ) {
           throw new MemoryPageUnavailableError();
         }
         if (!memoryPageFactsFromParsed(path, page.content, page.document)) {
@@ -2706,6 +2730,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
     'memory.notebook.restore': async (input, context) => {
       try {
         const userId = requireSelfUserId(context);
+        decidingHumanActor(context);
         return await publishUserMemoryEdit(dataRoot, {
           userId,
           requestId: input.requestId,
@@ -2952,6 +2977,17 @@ export function createUserMemoryOperationImplementations(dependencies: {
               baseRevision: verified.version.baseRevision,
               candidateRevision: verified.version.proposedRevision,
             });
+            const forgetRemovedIds =
+              proposalState.kind === 'forget'
+                ? selected.paths
+                    .filter(
+                      (path) =>
+                        !isNavigationFile(path) &&
+                        selected.candidateFiles[path] === undefined &&
+                        selected.baseFiles[path] !== undefined
+                    )
+                    .map((path) => path.slice(0, -'.md'.length))
+                : [];
             await validateUserProposalCandidateAsync({
               dataRoot,
               loaded,
@@ -2962,6 +2998,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
               candidateFiles: selected.candidateFiles,
               changedPaths: selected.paths,
               sourceReferences: verified.metadata.sourceReferences,
+              extraSuppressedPageIds: forgetRemovedIds,
               signal: context.signal,
             });
             if (proposalState.kind === 'forget') {
@@ -3052,7 +3089,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
 }
 
 /**
- * Directly forgets one User Memory page for its signed-in person after
+ * Directly forgets one User Memory page (live or history-only) for its signed-in person after
  * `cascade_confirmation_required` confirmation (`A-KNW-30`), removing the page, stripping links
  * from `index.md` and `log.md`, and recording the permanent suppression in one SQL transaction.
  */
@@ -3068,12 +3105,12 @@ export async function forgetUserMemoryPageDirectAsync(
 ): Promise<z.infer<typeof MemoryPublicationSchema>> {
   try {
     const userId = requireSelfUserId(context);
+    const producer = decidingHumanActor(context);
     const ownerScope = { kind: 'user' as const, userId };
     const path = pathForPageId(input.pageId);
     if (isNavigationFile(path)) {
       throw new OperationError('invalid_request', 'Navigation pages cannot be forgotten.', 400);
     }
-    const producer = { kind: 'user' as const, id: userId };
     const semanticInput = {
       userId,
       pageId: input.pageId,
@@ -3083,41 +3120,6 @@ export async function forgetUserMemoryPageDirectAsync(
 
     return await withUserMemoryGate(dataRoot, userId, async () => {
       const target = userTarget(dataRoot, userId);
-      const replay = await getCoreStorageClient(dataRoot).findReplay(
-        target,
-        userNotebookStorageOperations.ops.suppressPages,
-        {
-          userId,
-          caller: context.caller,
-          requestId: input.requestId,
-          actor: producer,
-          pages: [
-            {
-              pageId: input.pageId,
-              lastRevision: input.baseRevision,
-              pageDigest: sha256Digest(''),
-              sourceReferences: [],
-            },
-          ],
-          semanticInput,
-        },
-        { signal: context.signal }
-      );
-      if (replay) {
-        return MemoryPublicationSchema.parse({
-          outcome: 'published',
-          ownerScope,
-          baseRevision: input.baseRevision,
-          notebookRevision: replay.value.notebookRevision,
-          changedPageIds: [input.pageId],
-          receiptRef: {
-            operation: 'memory.forget',
-            requestId: input.requestId,
-            ownerScope,
-          },
-        });
-      }
-
       const loaded = await loadExistingUserMemoryAsync(
         dataRoot,
         userId,
@@ -3127,128 +3129,111 @@ export async function forgetUserMemoryPageDirectAsync(
       if (!loaded) {
         throw new OperationError('not_found', 'Memory page not found.', 404);
       }
-      const existingSuppressions = indexActiveSuppressions(
-        'user',
-        await readMemorySuppressionsAsync(dataRoot, userId, context.caller, context.signal)
+      const existingSuppressions = await readMemorySuppressionsAsync(
+        dataRoot,
+        userId,
+        context.caller,
+        context.signal
       );
-      if (existingSuppressions.suppressedPageIds.has(input.pageId)) {
-        throw new MemoryPageUnavailableError();
-      }
-      await loaded.notebook.assertPublishedAncestryAsync(input.baseRevision);
-      const [baseFiles, headFiles] = await Promise.all([
-        loaded.notebook.readContentAsync(input.baseRevision),
-        loaded.notebook.readContentAsync(loaded.notebookRevision),
-      ]);
-      const baseBytes = baseFiles[path];
-      const headBytes = headFiles[path];
-      if (baseBytes === undefined || headBytes === undefined) {
-        throw new OperationError('not_found', 'Memory page not found.', 404);
-      }
-      if (baseBytes !== headBytes) {
-        throw new NotebookError('conflict', loaded.notebookRevision);
-      }
-
-      const pageDigest = sha256Digest(headBytes);
-      const impact = computeSuppressionImpact({
+      const result = await suppressNotebookPageAsync({
+        scopeKind: 'user',
         action: 'memory.forget',
         pageId: input.pageId,
-        lastRevision: loaded.notebookRevision,
-        pageDigest,
-        files: headFiles,
+        baseRevision: input.baseRevision,
+        requestId: input.requestId,
+        actor: producer,
+        confirmationDigest: input.confirmationDigest,
+        semanticInput,
+        head: {
+          knowledgeBaseId: loaded.knowledgeBaseId,
+          notebookCommit: loaded.notebookRevision,
+        },
+        notebook: loaded.notebook,
+        repoPath: userNotebookRepoPath(dataRoot, userId),
         pageScopeId: `page/user/${userId}/${loaded.knowledgeBaseId}`,
-      });
-      if (input.confirmationDigest !== impact.confirmationDigest) {
-        throw suppressionConfirmationRequiredError(impact);
-      }
-
-      const candidateFiles: Record<string, string> = {
-        ...headFiles,
-        ...impact.navigationChanges,
-      };
-      delete candidateFiles[path];
-      const rawSources = await loaded.notebook.readSourcePointersAsync(loaded.notebookRevision);
-      const pointers = await decodeUserSourcePointers({
-        userId,
-        knowledgeBaseId: loaded.knowledgeBaseId,
-        scopeSchemaText: loaded.scopeSchemaText,
-        rawSources,
-      });
-      await validateMemoryCandidate({
-        userId,
-        loaded,
-        baseFiles: headFiles,
-        candidateFiles,
-        pointers,
+        activeSuppressions: existingSuppressions,
+        commitSummary: 'Forget personal Memory; Git history retained',
+        notFoundMessage: 'Memory page not found.',
+        alreadySuppressedMessage: 'Memory page is already forgotten.',
         signal: context.signal,
-      });
-
-      const parsed = parseOkfDocument({ path, content: headBytes });
-      const sourceReferences = parsed.ok ? (extractOkfSourceReferences(parsed.document) ?? []) : [];
-      const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
-      const candidateRevision = await loaded.notebook.prepareAsync({
-        baseRevision: loaded.notebookRevision,
-        changes: { [path]: null, ...impact.navigationChanges },
-        metadata: {
-          summary: 'Forget personal Memory; Git history retained',
-          producer,
-          authority: {
-            kind: 'direct',
-            instructionReference: `memory.forget:${input.requestId}`,
-          },
-          changeRequest: {
-            requestId: input.requestId,
-            inputDigest,
-          },
-          sourceReferences: [],
-          externallyInfluenced: false,
-        },
-      });
-      await loaded.notebook.verifyCandidateForPublishAsync({
-        baseRevision: loaded.notebookRevision,
-        candidateRevision,
-      });
-      await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), context.signal);
-
-      const committed = await getCoreStorageClient(dataRoot).write(
-        target,
-        userNotebookStorageOperations.ops.suppressPages,
-        {
-          userId,
-          caller: context.caller,
-          requestId: input.requestId,
-          actor: producer,
-          responseId: candidateRevision,
-          pages: [
+        findReplay: () =>
+          getCoreStorageClient(dataRoot).findReplay(
+            target,
+            userNotebookStorageOperations.ops.suppressPages,
             {
-              pageId: input.pageId,
-              lastRevision: loaded.notebookRevision,
-              pageDigest,
-              sourceReferences,
+              userId,
+              caller: context.caller,
+              requestId: input.requestId,
+              actor: producer,
+              semanticInput,
             },
-          ],
-          expectedHead: {
+            { signal: context.signal }
+          ),
+        extractSourceReferences: async (targetPath, content, revision) => {
+          const parsed = parseOkfDocument({ path: targetPath, content });
+          const rawRefs = parsed.ok ? (extractOkfSourceReferences(parsed.document) ?? []) : [];
+          if (rawRefs.length === 0) return [];
+          const rawSources = await loaded.notebook.readSourcePointersAsync(revision);
+          const pointers = await decodeUserSourcePointers({
+            userId,
             knowledgeBaseId: loaded.knowledgeBaseId,
-            notebookCommit: loaded.notebookRevision,
-          },
-          nextHead: {
-            knowledgeBaseId: loaded.knowledgeBaseId,
-            notebookCommit: candidateRevision,
-          },
-          semanticInput,
+            scopeSchemaText: loaded.scopeSchemaText,
+            rawSources,
+          });
+          return expandSuppressionSourceRefs(rawRefs, pointers);
         },
-        { signal: context.signal }
-      );
-      if (!committed.replayed) {
-        await loaded.notebook
-          .syncPublishedRefAsync(committed.value.head.notebookCommit)
-          .catch(() => undefined);
-      }
+        validateCandidate: async ({ headFiles, candidateFiles }) => {
+          const rawSources = await loaded.notebook.readSourcePointersAsync(loaded.notebookRevision);
+          const pointers = await decodeUserSourcePointers({
+            userId,
+            knowledgeBaseId: loaded.knowledgeBaseId,
+            scopeSchemaText: loaded.scopeSchemaText,
+            rawSources,
+          });
+          const suppressedPageIds = [
+            ...new Set([
+              ...existingSuppressions
+                .filter((row) => row.liftedAt === null)
+                .map((row) => row.pageId),
+              input.pageId,
+            ]),
+          ];
+          await validateMemoryCandidate({
+            userId,
+            loaded,
+            baseFiles: headFiles,
+            candidateFiles,
+            pointers,
+            suppressedPageIds,
+            signal: context.signal,
+          });
+        },
+        commit: ({ expectedHead, nextHead, responseId, pages }) =>
+          getCoreStorageClient(dataRoot).write(
+            target,
+            userNotebookStorageOperations.ops.suppressPages,
+            {
+              userId,
+              caller: context.caller,
+              requestId: input.requestId,
+              actor: producer,
+              responseId,
+              pages,
+              expectedHead,
+              nextHead,
+              semanticInput,
+            },
+            { signal: context.signal }
+          ),
+        syncPublishedRef: (commit) => loaded.notebook.syncPublishedRefAsync(commit),
+      });
+
       return MemoryPublicationSchema.parse({
         outcome: 'published',
         ownerScope,
-        baseRevision: loaded.notebookRevision,
-        notebookRevision: committed.value.notebookRevision,
-        changedPageIds: [input.pageId],
+        baseRevision: input.baseRevision,
+        notebookRevision: result.notebookRevision,
+        changedPageIds: result.changedPageIds,
         receiptRef: {
           operation: 'memory.forget',
           requestId: input.requestId,

@@ -20,14 +20,14 @@ import {
 } from '../storage-operations/knowledge.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { NotebookError } from './notebook-error.js';
+import { extractOkfSourceReferences, parseOkfDocument, parseScopeKnowledgeSchema } from './okf.js';
+import { decodeSourcePointer, type SourcePointer } from './source-pointers.js';
 import {
   indexActiveSuppressions,
   isNavigationFile,
   RESTORE_UNREADABLE_MASK_REASON,
   stripSuppressedNavigationLinks,
-} from './notebook-suppressions.js';
-import { extractOkfSourceReferences, parseOkfDocument, parseScopeKnowledgeSchema } from './okf.js';
-import { decodeSourcePointer, type SourcePointer } from './source-pointers.js';
+} from './suppression-impact.js';
 
 type RawHeadRow = Parameters<typeof decodeNotebookHeadRow>[0];
 type RawProposalRow = Parameters<typeof decodeNotebookProposalVersionRow>[0];
@@ -155,11 +155,14 @@ function carryOverLiveMasks({ copy, replaced, now, restoredBy }: WorkspaceRestor
   for (const liveRow of liveActive) {
     // Validate every live row before copying it into the staged store.
     decodeNotebookSuppressionRow(liveRow, 'workspace');
-    const existingSameId = copy.tx.get<{ readonly suppression_id: string }>(
-      'SELECT suppression_id FROM notebook_suppressions WHERE suppression_id = ?',
+    const existingSameId = copy.tx.get<{
+      readonly suppression_id: string;
+      readonly lifted_at: string | null;
+    }>(
+      'SELECT suppression_id, lifted_at FROM notebook_suppressions WHERE suppression_id = ?',
       liveRow.suppression_id
     );
-    if (existingSameId) continue;
+    if (existingSameId && existingSameId.lifted_at === null) continue;
     // If the backup holds an older active mask for this page that was later lifted and re-masked
     // in live, lift the superseded backup row first so the lift-only trigger and active unique
     // index both hold cleanly.
@@ -185,7 +188,32 @@ function carryOverLiveMasks({ copy, replaced, now, restoredBy }: WorkspaceRestor
         liftedRequestId: liveLifted?.lifted_request_id ?? restoredBy.requestId,
       });
     }
-    insertNotebookSuppressionRowInTx(copy.tx, liveRow);
+    if (existingSameId) {
+      // The backup holds the same suppression_id as LIFTED (e.g. mask -> B1 -> unmask -> B2 ->
+      // restore B1 -> restore B2). A lifted row cannot be un-lifted, so insert a new active mask
+      // record preserving the live active mask (`A-KNW-28`).
+      const replacementId = deriveEntityId('ksup', [
+        'workspace',
+        copy.workspaceId,
+        liveRow.knowledge_base_id,
+        'mask-carryover',
+        liveRow.page_id,
+        liveRow.suppression_id,
+        restoredBy.userId,
+        restoredBy.requestId,
+      ]);
+      insertNotebookSuppressionRowInTx(copy.tx, {
+        ...liveRow,
+        suppression_id: replacementId,
+        request_id: restoredBy.requestId,
+        created_at: now,
+        lifted_at: null,
+        lifted_by: null,
+        lifted_request_id: null,
+      });
+    } else {
+      insertNotebookSuppressionRowInTx(copy.tx, liveRow);
+    }
   }
 }
 
@@ -198,7 +226,7 @@ function maskBackupPagesOnUnreadableLiveMasks(
     repositoryPath: stagedRepoPath,
     selectedRevision: stagedHead.notebookCommit,
   });
-  const backupHistoryPages = stagedNotebook.listAllHistoricalPagesSync(stagedHead.notebookCommit);
+  const backupHistoryRefs = stagedNotebook.listAllHistoricalPageRefsSync(stagedHead.notebookCommit);
 
   // When the live notebook is still readable, pages currently visible there stay visible.
   // Otherwise, every page ever held by the backup comes back masked.
@@ -235,7 +263,7 @@ function maskBackupPagesOnUnreadableLiveMasks(
       .map((row) => row.page_id)
   );
 
-  const pageIdsToMask = [...backupHistoryPages.keys()]
+  const pageIdsToMask = [...backupHistoryRefs.keys()]
     .filter(
       (pageId) =>
         !existingActiveIds.has(pageId) &&
@@ -243,9 +271,14 @@ function maskBackupPagesOnUnreadableLiveMasks(
     )
     .sort(compareCodeUnits);
 
+  const blobsToMask = stagedNotebook.readHistoricalBlobsSync(
+    pageIdsToMask.map((pageId) => backupHistoryRefs.get(pageId)!.blobOid)
+  );
+
   for (const pageId of pageIdsToMask) {
-    const entry = backupHistoryPages.get(pageId)!;
-    const parsedPage = parseOkfDocument({ path: `${pageId}.md`, content: entry.content });
+    const ref = backupHistoryRefs.get(pageId)!;
+    const content = blobsToMask.get(ref.blobOid)!;
+    const parsedPage = parseOkfDocument({ path: `${pageId}.md`, content });
     const sourceReferences = parsedPage.ok
       ? [...(extractOkfSourceReferences(parsedPage.document) ?? [])]
       : [];
@@ -263,8 +296,8 @@ function maskBackupPagesOnUnreadableLiveMasks(
       knowledge_base_id: stagedHead.knowledgeBaseId,
       page_id: pageId,
       kind: 'mask',
-      last_revision: entry.lastRevision,
-      page_digest: `sha256:${sha256Hex(entry.content)}`,
+      last_revision: ref.lastRevision,
+      page_digest: `sha256:${sha256Hex(content)}`,
       source_references_json: JSON.stringify(sourceReferences),
       actor_id: restoredBy.userId,
       request_id: restoredBy.requestId,
@@ -292,7 +325,7 @@ function maskBackupPagesOnUnreadableLiveMasks(
         ]),
         workspaceId: copy.workspaceId,
         action: 'knowledge.notebook.mask',
-        category: 'command',
+        category: 'knowledge',
         actor: { kind: 'user', id: restoredBy.userId },
         requestId: restoredBy.requestId,
         outcome: 'succeeded',
@@ -384,7 +417,7 @@ function pruneActiveMasksFromStagedHead(
       ]),
       workspaceId: copy.workspaceId,
       action: 'knowledge.notebook.admit',
-      category: 'command',
+      category: 'knowledge',
       actor: producer,
       requestId: restoredBy.requestId,
       outcome: 'succeeded',

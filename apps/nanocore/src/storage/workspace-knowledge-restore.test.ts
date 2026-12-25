@@ -585,20 +585,30 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     try {
       const rows = restoredDb
         .prepare(
-          `SELECT resource, resource_revision, summary FROM audit_events
+          `SELECT category, resource, resource_revision, summary FROM audit_events
            WHERE action = 'knowledge.notebook.mask' AND request_id = ?`
         )
         .all(restoreReqId) as Array<{
+        category: string;
         resource: string;
         resource_revision: number | null;
         summary: string;
       }>;
       expect(rows).toHaveLength(1);
+      expect(rows[0]!.category).toBe('knowledge');
       expect(rows[0]!.resource).toMatch(/^knowledge-notebook:kb_/);
       expect(rows[0]!.resource_revision).toBeNull();
       expect(rows[0]!.summary).toContain('2 restored Knowledge pages');
       expect(rows[0]!.summary).not.toContain('masked-after');
       expect(rows[0]!.summary).not.toContain('deleted-before');
+      const admitRows = restoredDb
+        .prepare(
+          `SELECT category FROM audit_events
+           WHERE action = 'knowledge.notebook.admit' AND request_id = ?`
+        )
+        .all(restoreReqId) as Array<{ category: string }>;
+      expect(admitRows).toHaveLength(1);
+      expect(admitRows[0]!.category).toBe('knowledge');
     } finally {
       restoredDb.close();
     }
@@ -895,5 +905,163 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     expect(replayed.capture?.knowledgeSchemaChange).toEqual(
       restored.capture?.knowledgeSchemaChange
     );
+  });
+
+  it('keeps an active live mask when restoring a backup where that same mask record was lifted (A-KNW-28)', async () => {
+    const fx = await openWorkspaceFixture();
+    const { dataRoot, workspaceId, ctx, knowledgeOps, maskWithConfirm } = fx;
+
+    const initial = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
+    const created = await knowledgeOps['knowledge.notebook.create'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        baseRevision: initial.notebookRevision,
+        path: 'secret.md',
+        content: makeWorkspacePage(workspaceId, 'Secret', 'Sensitive secret kappa'),
+        summary: 'Add secret',
+      },
+      ctx
+    );
+
+    // Mask p -> backup B1 (contains active mask M).
+    const masked = await maskWithConfirm('secret', created.notebookRevision, 'Mask before B1');
+    const b1 = await fx.backupNow();
+
+    // Unmask p and restore p -> backup B2 (contains the SAME suppression_id M as lifted, plus visible p).
+    const lifted = await unmaskWorkspaceNotebookPagesAsync(
+      dataRoot,
+      { workspaceId, pageIds: ['secret'], requestId: randomUUID() },
+      ctx
+    );
+    expect(lifted.lifted).toHaveLength(1);
+    await knowledgeOps['knowledge.notebook.restore'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        baseRevision: masked.notebookRevision,
+        fromRevision: lifted.lifted[0]!.lastRevision,
+        pageIds: ['secret'],
+        summary: 'Restore secret before B2',
+      },
+      ctx
+    );
+    const b2 = await fx.backupNow();
+
+    // Restore B1 so p is actively masked again under M.
+    await fx.archiveNow();
+    const restoredB1 = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: fx.caller,
+      workspaceId,
+      backupId: b1,
+      requestId: randomUUID(),
+      acknowledgeLostSafety: true,
+    });
+    expect(restoredB1.disposition).toBe('restored');
+    const masksAfterB1 = await listWorkspaceNotebookMasksAsync(dataRoot, { workspaceId }, ctx);
+    expect(masksAfterB1.masks.map((m) => m.pageId)).toEqual(['secret']);
+
+    // Now restore B2 where M is lifted: the live active mask MUST stay in force via a new active record.
+    await fx.archiveNow();
+    const restoreB2ReqId = randomUUID();
+    const restoredB2 = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: fx.caller,
+      workspaceId,
+      backupId: b2,
+      requestId: restoreB2ReqId,
+      acknowledgeLostSafety: true,
+    });
+    expect(restoredB2.disposition).toBe('restored');
+
+    const listed = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
+    expect(listed.pages.map((item) => item.path)).toEqual([]);
+    const masksAfterB2 = await listWorkspaceNotebookMasksAsync(dataRoot, { workspaceId }, ctx);
+    expect(masksAfterB2.masks.map((m) => m.pageId)).toEqual(['secret']);
+    expect(masksAfterB2.masks[0]!.suppressionId).not.toBe(masked.suppression.suppressionId);
+
+    const search = await fx.retrievalOps['knowledge.retrieval'](
+      {
+        workspaceId,
+        query: 'kappa',
+        sourceScope: 'workspace',
+        limit: 10,
+        pinnedReferences: [],
+        states: ['active'],
+      },
+      ctx
+    );
+    expect(search.selected).toEqual([]);
+
+    // Placed Git head has no secret.md, and restore Audit uses category='knowledge'.
+    const restoredNotebook = new KnowledgeNotebook({
+      repositoryPath: join(workspaceLiveDir(dataRoot, workspaceId), 'knowledge', 'notebook.git'),
+      selectedRevision: listed.notebookRevision,
+    });
+    expect(
+      restoredNotebook.readRevision(listed.notebookRevision).files['secret.md']
+    ).toBeUndefined();
+
+    await shutdownAllCoreStorageClients();
+    const gen3Db = new Database(fx.liveDbPath(3), { readonly: true });
+    try {
+      const admit = gen3Db
+        .prepare(
+          `SELECT category FROM audit_events WHERE action = 'knowledge.notebook.admit' AND request_id = ?`
+        )
+        .get(restoreB2ReqId) as { category: string } | undefined;
+      expect(admit?.category).toBe('knowledge');
+    } finally {
+      gen3Db.close();
+    }
+  });
+
+  it('fails closed with recovery_required when stored knowledgeSchemaChange is damaged', async () => {
+    const fx = await openWorkspaceFixture();
+    const { dataRoot, workspaceId, ctx, knowledgeOps } = fx;
+
+    await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
+    const backupId = await fx.backupNow();
+    await fx.archiveNow();
+    const requestId = randomUUID();
+    const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: fx.caller,
+      workspaceId,
+      backupId,
+      requestId,
+      acknowledgeLostSafety: true,
+    });
+    expect(restored.disposition).toBe('restored');
+    await shutdownAllCoreStorageClients();
+
+    // Corrupt knowledgeSchemaChange inside the recorded W1 restore commit in core.sqlite.
+    const core = openCoreDb(dataRoot);
+    try {
+      const row = core.sqlite
+        .prepare(
+          `SELECT original_key, intent_json FROM lifecycle_original_commits
+           WHERE object_name = 'Workspace' AND edge_id = 'W1' AND request_id = ?`
+        )
+        .get(requestId) as { original_key: string; intent_json: string };
+      const parsed = JSON.parse(row.intent_json) as Record<string, unknown>;
+      parsed.knowledgeSchemaChange = { status: 'corrupt-status' };
+      core.sqlite
+        .prepare(
+          `UPDATE lifecycle_original_commits SET intent_json = ?
+           WHERE original_key = ?`
+        )
+        .run(JSON.stringify(parsed), row.original_key);
+    } finally {
+      core.sqlite.close();
+    }
+
+    await expect(
+      restoreWorkspaceBackupOffMain(dataRoot, {
+        caller: fx.caller,
+        workspaceId,
+        backupId,
+        requestId,
+        acknowledgeLostSafety: true,
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required' });
   });
 });

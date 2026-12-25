@@ -9,8 +9,10 @@ import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import {
   assertValidMaskReason,
   computeSuppressionImpact,
+  decidingHumanActor,
   indexActiveSuppressions,
   navigationLinksSuppressedPage,
+  paginateNotebookMasks,
   SUPPRESSION_QUOTED_TEXT_NOTICE,
   stripSuppressedNavigationLinks,
 } from '../knowledge/notebook-suppressions.js';
@@ -144,6 +146,50 @@ function makeHumanContext(
   };
 }
 
+function openWorkspaceHarness() {
+  const ownerId = allocateEntityId('usr');
+  const fixture = createStorageFixture([ownerId]);
+  fixtures.push(fixture);
+  const ops = createKnowledgeOperationImplementations({
+    dataRoot: fixture.dataRoot,
+    reviewRequiredPageIds: () => [],
+  });
+  const ctx = makeHumanContext(ownerId, { kind: 'workspace', workspaceId: fixture.workspaceId });
+  const maskWithConfirm = async (
+    pageId: string,
+    baseRevision: string,
+    reason: string,
+    requestId = randomUUID()
+  ) => {
+    let confirmationDigest = '';
+    try {
+      await maskWorkspaceNotebookPageAsync(
+        fixture.dataRoot,
+        { workspaceId: fixture.workspaceId, requestId: randomUUID(), pageId, baseRevision, reason },
+        ctx
+      );
+      expect.unreachable('Expected cascade_confirmation_required');
+    } catch (error) {
+      expect(error).toMatchObject({ status: 409, code: 'cascade_confirmation_required' });
+      confirmationDigest = (error as OperationError).details?.confirmationDigest as string;
+    }
+    const masked = await maskWorkspaceNotebookPageAsync(
+      fixture.dataRoot,
+      {
+        workspaceId: fixture.workspaceId,
+        requestId,
+        pageId,
+        baseRevision,
+        reason,
+        confirmationDigest,
+      },
+      ctx
+    );
+    return { masked, confirmationDigest, requestId };
+  };
+  return { ownerId, fixture, ops, ctx, maskWithConfirm };
+}
+
 const fixtures: StorageFixture[] = [];
 
 afterEach(async () => {
@@ -223,15 +269,16 @@ describe('notebook-suppressions single gateway', () => {
     expect(impact.confirmationDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
   });
 
-  it('distinguishes Workspace/Server masks (page-only hiding + agent source review) from User Memory forgets (transitive source hiding)', () => {
+  it('distinguishes masks from forgets, honors precomputed contentDigest, and blocks navigation links in blocksWrite', () => {
     const sharedSource = `source:ks_${'1'.repeat(64)}@sha256:${'2'.repeat(64)}`;
+    const hiddenDigest = digestOf('hidden-bytes');
     const record = {
       suppressionId: allocateEntityId('ksup'),
       knowledgeBaseId: allocateEntityId('kb'),
       pageId: 'hidden',
       kind: 'mask' as const,
       lastRevision: 'a'.repeat(64),
-      pageDigest: digestOf('hidden-bytes'),
+      pageDigest: hiddenDigest,
       sourceReferences: [sharedSource],
       actorId: allocateEntityId('usr'),
       requestId: randomUUID(),
@@ -247,6 +294,8 @@ describe('notebook-suppressions single gateway', () => {
     expect(wsMask.hidesPage('sibling', undefined, [sharedSource])).toBe(false);
     expect(wsMask.blocksWrite('hidden.md', 'other')).toBe(true);
     expect(wsMask.blocksWrite('copy.md', 'hidden-bytes')).toBe(true);
+    expect(wsMask.blocksWrite('index.md', '# Notebook\n\n- [Hidden](hidden.md)\n')).toBe(true);
+    expect(wsMask.blocksWrite('index.md', '# Notebook\n\n- [Open](open.md)\n')).toBe(false);
     expect(wsMask.blocksWrite('sibling.md', 'fresh', [sharedSource])).toBe(false);
     expect(wsMask.requiresPersonForSourceRefs([sharedSource])).toBe(true);
 
@@ -255,27 +304,82 @@ describe('notebook-suppressions single gateway', () => {
     ]);
     expect(userForget.hidesPage('hidden')).toBe(true);
     expect(userForget.hidesPage('sibling', undefined, [sharedSource])).toBe(true);
+    expect(userForget.hidesPage('copy', undefined, [], hiddenDigest)).toBe(true);
     expect(userForget.blocksWrite('sibling.md', 'fresh', [sharedSource])).toBe(true);
+    expect(userForget.blocksWrite('index.md', '# Notebook\n\n- [Hidden](hidden.md)\n')).toBe(true);
     expect(userForget.requiresPersonForSourceRefs([sharedSource])).toBe(false);
   });
 
-  it('masks, hides across reads/history/diff/attention, rejects stale base, unmasks, and restores Workspace pages (live and history-only)', async () => {
-    const ownerId = allocateEntityId('usr');
-    const fixture = createStorageFixture([ownerId]);
-    fixtures.push(fixture);
-    const ops = createKnowledgeOperationImplementations({
-      dataRoot: fixture.dataRoot,
-      reviewRequiredPageIds: () => [],
-    });
-    const attention = createKnowledgeReviewAttentionSource(fixture.dataRoot);
-    const ctx = makeHumanContext(ownerId, { kind: 'workspace', workspaceId: fixture.workspaceId });
+  it('refuses non-user actorRef in decidingHumanActor even when caller is a user', () => {
+    const userId = allocateEntityId('usr');
+    const humanCtx = makeHumanContext(userId, { kind: 'server' }, true);
+    expect(decidingHumanActor(humanCtx)).toEqual({ kind: 'user', id: userId });
 
+    const tokenAgentCtx: AdmittedOperationContext = {
+      ...humanCtx,
+      actorRef: { kind: 'integration', id: 'tok_123', responsibleUserId: userId },
+    };
+    expect(() => decidingHumanActor(tokenAgentCtx)).toThrow(OperationError);
+  });
+
+  it('paginates masks with limit and cursor and refuses mismatched scope or includeLifted cursors', () => {
+    const kbId = allocateEntityId('kb');
+    const actorId = allocateEntityId('usr');
+    const rows = ['a', 'b', 'c'].map((pageId, index) => ({
+      suppressionId: `ksup_${String(index + 1)
+        .repeat(64)
+        .slice(0, 32)}`,
+      knowledgeBaseId: kbId,
+      pageId,
+      kind: 'mask' as const,
+      lastRevision: 'a'.repeat(64),
+      pageDigest: digestOf(pageId),
+      sourceReferences: [],
+      actorId,
+      requestId: randomUUID(),
+      reason: `Reason ${pageId}`,
+      createdAt: `2026-12-25T00:00:0${index}.000Z`,
+      liftedAt: null,
+      liftedBy: null,
+      liftedRequestId: null,
+    }));
+
+    const first = paginateNotebookMasks(rows, {
+      scopeKey: 'server-knowledge',
+      includeLifted: false,
+      limit: 2,
+    });
+    expect(first.masks.map((m) => m.pageId)).toEqual(['a', 'b']);
+    expect(first.nextCursor).toEqual(expect.any(String));
+
+    const second = paginateNotebookMasks(rows, {
+      scopeKey: 'server-knowledge',
+      includeLifted: false,
+      limit: 2,
+      cursor: first.nextCursor!,
+    });
+    expect(second.masks.map((m) => m.pageId)).toEqual(['c']);
+    expect(second.nextCursor).toBeNull();
+
+    expect(() =>
+      paginateNotebookMasks(rows, {
+        scopeKey: 'workspace:other',
+        includeLifted: false,
+        cursor: first.nextCursor!,
+      })
+    ).toThrow(OperationError);
+    expect(() =>
+      paginateNotebookMasks(rows, {
+        scopeKey: 'server-knowledge',
+        includeLifted: true,
+        cursor: first.nextCursor!,
+      })
+    ).toThrow(OperationError);
+  });
+
+  it('masks a Workspace page after confirmation, strips index.md, marks history unavailable, and records neutral Audit', async () => {
+    const { fixture, ops, ctx } = openWorkspaceHarness();
     const init = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
-    const secretText = makeWorkspacePage(
-      fixture.workspaceId,
-      'Secret Policy',
-      'Confidential policy details.'
-    );
     const createdSecret = await ops['knowledge.notebook.create'](
       {
         workspaceId: fixture.workspaceId,
@@ -283,7 +387,7 @@ describe('notebook-suppressions single gateway', () => {
         baseRevision: init.notebookRevision,
         path: 'secret.md',
         summary: 'Add secret',
-        content: secretText,
+        content: makeWorkspacePage(fixture.workspaceId, 'Secret Policy', 'Confidential policy.'),
       },
       ctx
     );
@@ -299,54 +403,14 @@ describe('notebook-suppressions single gateway', () => {
           },
           {
             path: 'guide.md',
-            content: makeWorkspacePage(
-              fixture.workspaceId,
-              'Guide',
-              'See [Secret Policy](secret.md) for context.'
-            ),
+            content: makeWorkspacePage(fixture.workspaceId, 'Guide', 'See [Secret](secret.md).'),
           },
         ],
-        summary: 'Link secret in index and guide',
+        summary: 'Link secret',
       },
       ctx
     );
 
-    // Draft a Proposal citing secret.md before masking it.
-    const listedBefore = await ops['knowledge.notebook.list'](
-      { workspaceId: fixture.workspaceId },
-      ctx
-    );
-    const secretListed = listedBefore.pages.find((p) => p.id === 'secret')!;
-    const secretUri = formatReferenceUri(
-      {
-        scopeId: `page/workspace/${fixture.workspaceId}/${init.knowledgeBaseId}`,
-        objectId: 'secret',
-      },
-      secretListed.contentDigest
-    );
-    const followupBytes = makeWorkspacePage(fixture.workspaceId, 'Followup', 'Built on secret.', [
-      secretUri,
-    ]);
-    const drafted = await ops['knowledge.proposal.draft'](
-      {
-        workspaceId: fixture.workspaceId,
-        requestId: randomUUID(),
-        baseRevision: withIndex.notebookRevision,
-        knowledgePageId: 'followup',
-        canonicalPageBytes: followupBytes,
-        contentDigest: digestOf(followupBytes),
-        sourceReferences: [secretUri],
-        rationale: 'Secret rationale that must not leak after masking.',
-        confidence: 0.8,
-      },
-      ctx
-    );
-    const previewBeforeMask = await ops['knowledge.proposal.read'](
-      { workspaceId: fixture.workspaceId, proposalId: drafted.proposal.id, offset: 0 },
-      ctx
-    );
-
-    // First mask call without confirmationDigest returns 409 cascade_confirmation_required + notice.
     let confirmationDigest = '';
     try {
       await maskWorkspaceNotebookPageAsync(
@@ -367,34 +431,13 @@ describe('notebook-suppressions single gateway', () => {
         code: 'cascade_confirmation_required',
         details: {
           action: 'knowledge.notebook.mask',
-          affected: {
-            citingPageIds: ['guide'],
-            overviewEntriesRemoved: 1,
-            logEntriesRemoved: 0,
-          },
+          affected: { citingPageIds: ['guide'], overviewEntriesRemoved: 1, logEntriesRemoved: 0 },
           notice: SUPPRESSION_QUOTED_TEXT_NOTICE,
         },
       });
       confirmationDigest = (error as OperationError).details?.confirmationDigest as string;
     }
 
-    // Stale baseRevision where secret.md did not exist yet is refused with 409 conflict.
-    await expect(
-      maskWorkspaceNotebookPageAsync(
-        fixture.dataRoot,
-        {
-          workspaceId: fixture.workspaceId,
-          requestId: randomUUID(),
-          pageId: 'secret',
-          baseRevision: init.notebookRevision,
-          reason: 'Stale base mask.',
-          confirmationDigest,
-        },
-        ctx
-      )
-    ).rejects.toMatchObject({ status: 409, code: 'conflict' });
-
-    // Confirmed mask succeeds, removes secret.md, strips index.md, and records ksup_ Audit without page name.
     const maskReqId = randomUUID();
     const masked = await maskWorkspaceNotebookPageAsync(
       fixture.dataRoot,
@@ -409,19 +452,12 @@ describe('notebook-suppressions single gateway', () => {
       ctx
     );
     expect(masked.suppression.suppressionId).toMatch(/^ksup_/);
-    expect(masked.suppression.pageId).toBe('secret');
-    expect(masked.suppression.kind).toBe('mask');
 
     const maskAudit = fixture.workspace
       .prepare(
         `SELECT action, resource, resource_revision, summary FROM audit_events WHERE request_id = ? AND action = 'knowledge.notebook.mask'`
       )
-      .get(maskReqId) as {
-      action: string;
-      resource: string;
-      resource_revision: number | null;
-      summary: string;
-    };
+      .get(maskReqId);
     expect(maskAudit).toEqual({
       action: 'knowledge.notebook.mask',
       resource: `knowledge-suppression:${masked.suppression.suppressionId}`,
@@ -429,12 +465,8 @@ describe('notebook-suppressions single gateway', () => {
       summary: 'A Workspace Knowledge page was masked.',
     });
 
-    // Masked page disappears from list, history marks affected revisions (including index.md link) unavailable, diff refuses it.
-    const listedAfter = await ops['knowledge.notebook.list'](
-      { workspaceId: fixture.workspaceId },
-      ctx
-    );
-    expect(listedAfter.pages.map((p) => p.id)).toEqual(['guide']);
+    const listed = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    expect(listed.pages.map((p) => p.id)).toEqual(['guide']);
     const history = await ops['knowledge.notebook.history'](
       { workspaceId: fixture.workspaceId },
       ctx
@@ -454,7 +486,7 @@ describe('notebook-suppressions single gateway', () => {
       )
     ).rejects.toMatchObject({ status: 403 });
 
-    // index.md is editable after masking.
+    // index.md stays editable after masking.
     const indexEdited = await ops['knowledge.notebook.update'](
       {
         workspaceId: fixture.workspaceId,
@@ -471,19 +503,95 @@ describe('notebook-suppressions single gateway', () => {
       ctx
     );
     expect(indexEdited.outcome).toBe('published');
+  });
 
-    // Open Proposal citing the masked page appears as safe reject-only row without title/rationale/reason,
-    // cannot be read or accepted, and CAN be rejected.
-    const attentionRows = await attention({
-      workspaceId: fixture.workspaceId,
-      context: ctx,
-    });
-    expect(attentionRows).toHaveLength(1);
-    expect(attentionRows[0]!.actions).toEqual([{ kind: 'reject_knowledge', label: 'Reject' }]);
-    const serializedRow = JSON.stringify(attentionRows[0]);
-    expect(serializedRow).not.toContain('Secret Policy');
-    expect(serializedRow).not.toContain('Secret rationale');
-    expect(serializedRow).not.toContain('retracted partner terms');
+  it('refuses masking when baseRevision disagrees with current head on the target page', async () => {
+    const { fixture, ops, ctx } = openWorkspaceHarness();
+    const init = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    const created = await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: init.notebookRevision,
+        path: 'secret.md',
+        summary: 'Add secret',
+        content: makeWorkspacePage(fixture.workspaceId, 'Secret', 'Original.'),
+      },
+      ctx
+    );
+    await expect(
+      maskWorkspaceNotebookPageAsync(
+        fixture.dataRoot,
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          pageId: 'secret',
+          baseRevision: init.notebookRevision,
+          reason: 'Stale base mask.',
+        },
+        ctx
+      )
+    ).rejects.toMatchObject({ status: 409, code: 'conflict' });
+    expect(created.notebookRevision).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('hides an open Proposal citing a masked page behind a reject-only attention row and refuses read or accept', async () => {
+    const { fixture, ops, ctx, maskWithConfirm } = openWorkspaceHarness();
+    const attention = createKnowledgeReviewAttentionSource(fixture.dataRoot);
+    const init = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    const created = await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: init.notebookRevision,
+        path: 'secret.md',
+        summary: 'Add secret',
+        content: makeWorkspacePage(fixture.workspaceId, 'Secret Policy', 'Private text.'),
+      },
+      ctx
+    );
+    const secretListed = (
+      await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx)
+    ).pages.find((p) => p.id === 'secret')!;
+    const secretUri = formatReferenceUri(
+      {
+        scopeId: `page/workspace/${fixture.workspaceId}/${init.knowledgeBaseId}`,
+        objectId: 'secret',
+      },
+      secretListed.contentDigest
+    );
+    const followupBytes = makeWorkspacePage(fixture.workspaceId, 'Followup', 'Built on secret.', [
+      secretUri,
+    ]);
+    const drafted = await ops['knowledge.proposal.draft'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: created.notebookRevision,
+        knowledgePageId: 'followup',
+        canonicalPageBytes: followupBytes,
+        contentDigest: digestOf(followupBytes),
+        sourceReferences: [secretUri],
+        rationale: 'Secret rationale that must not leak.',
+        confidence: 0.8,
+      },
+      ctx
+    );
+    const preview = await ops['knowledge.proposal.read'](
+      { workspaceId: fixture.workspaceId, proposalId: drafted.proposal.id, offset: 0 },
+      ctx
+    );
+
+    await maskWithConfirm('secret', created.notebookRevision, 'Retracted partner terms.');
+
+    const rows = await attention({ workspaceId: fixture.workspaceId, context: ctx });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.actions).toEqual([{ kind: 'reject_knowledge', label: 'Reject' }]);
+    const serialized = JSON.stringify(rows[0]);
+    expect(serialized).not.toContain('Secret Policy');
+    expect(serialized).not.toContain('Secret rationale');
+    expect(serialized).not.toContain('Retracted partner terms');
+
     await expect(
       ops['knowledge.proposal.read'](
         { workspaceId: fixture.workspaceId, proposalId: drafted.proposal.id, offset: 0 },
@@ -497,7 +605,7 @@ describe('notebook-suppressions single gateway', () => {
           proposalId: drafted.proposal.id,
           requestId: randomUUID(),
           decision: 'accepted',
-          candidateRevision: previewBeforeMask.candidateRevision,
+          candidateRevision: preview.candidateRevision,
         },
         ctx
       )
@@ -506,27 +614,133 @@ describe('notebook-suppressions single gateway', () => {
       code: 'conflict',
       details: { reason: 'suppressed_page_conflict' },
     });
+
     const rejected = await ops['knowledge.proposal.decide'](
       {
         workspaceId: fixture.workspaceId,
         proposalId: drafted.proposal.id,
         requestId: randomUUID(),
         decision: 'rejected',
-        candidateRevision: previewBeforeMask.candidateRevision,
+        candidateRevision: preview.candidateRevision,
       },
       ctx
     );
     expect(rejected.review.decision).toBe('rejected');
+  });
 
-    // Restoring masked page is refused while active mask holds.
+  it('masks a deleted Workspace page from history without advancing head and repeats identically after receipt expiry', async () => {
+    const { fixture, ops, ctx, maskWithConfirm } = openWorkspaceHarness();
+    const init = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    const created = await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: init.notebookRevision,
+        path: 'obsolete.md',
+        summary: 'Add obsolete',
+        content: makeWorkspacePage(fixture.workspaceId, 'Obsolete', 'Old note.'),
+      },
+      ctx
+    );
+    const obsolete = (
+      await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx)
+    ).pages.find((p) => p.id === 'obsolete')!;
+    const deleted = await ops['knowledge.notebook.delete'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: created.notebookRevision,
+        path: 'obsolete.md',
+        expectedContentDigest: obsolete.contentDigest,
+        confirmRemoval: true,
+        summary: 'Delete obsolete',
+      },
+      ctx
+    );
+
+    const { masked, confirmationDigest, requestId } = await maskWithConfirm(
+      'obsolete',
+      deleted.notebookRevision,
+      'Hide historical obsolete page.'
+    );
+    expect(masked.suppression.pageId).toBe('obsolete');
+    expect(masked.notebookRevision).toBe(deleted.notebookRevision);
+
+    // Advance HEAD after the history-only mask AND expire the idempotency receipt.
+    const later = await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: deleted.notebookRevision,
+        path: 'newer.md',
+        summary: 'Advance head after history mask',
+        content: makeWorkspacePage(fixture.workspaceId, 'Newer', 'Later page.'),
+      },
+      ctx
+    );
+    expect(later.notebookRevision).not.toBe(deleted.notebookRevision);
+    fixture.workspace
+      .prepare(
+        `UPDATE idempotency_requests
+         SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
+         WHERE request_id = ?`
+      )
+      .run(requestId);
+
+    // Repeating the same history-only mask after receipt expiry returns the original revision, not the newer head.
+    const replayed = await maskWorkspaceNotebookPageAsync(
+      fixture.dataRoot,
+      {
+        workspaceId: fixture.workspaceId,
+        requestId,
+        pageId: 'obsolete',
+        baseRevision: deleted.notebookRevision,
+        reason: 'Hide historical obsolete page.',
+        confirmationDigest,
+      },
+      ctx
+    );
+    expect(replayed.notebookRevision).toBe(deleted.notebookRevision);
+    expect(replayed.suppression.suppressionId).toBe(masked.suppression.suppressionId);
+  });
+
+  it('refuses restoring while masked, then bulk unmasks and restores the exact Workspace page text', async () => {
+    const { fixture, ops, ctx, maskWithConfirm } = openWorkspaceHarness();
+    const init = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    const c1 = await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: init.notebookRevision,
+        path: 'alpha.md',
+        summary: 'Add alpha',
+        content: makeWorkspacePage(fixture.workspaceId, 'Alpha', 'Exact alpha text.'),
+      },
+      ctx
+    );
+    const c2 = await ops['knowledge.notebook.create'](
+      {
+        workspaceId: fixture.workspaceId,
+        requestId: randomUUID(),
+        baseRevision: c1.notebookRevision,
+        path: 'beta.md',
+        summary: 'Add beta',
+        content: makeWorkspacePage(fixture.workspaceId, 'Beta', 'Exact beta text.'),
+      },
+      ctx
+    );
+
+    const m1 = await maskWithConfirm('alpha', c2.notebookRevision, 'Hide alpha');
+    const m2 = await maskWithConfirm('beta', m1.masked.notebookRevision, 'Hide beta');
+
     await expect(
       ops['knowledge.notebook.restore'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          baseRevision: indexEdited.notebookRevision,
-          fromRevision: createdSecret.notebookRevision,
-          pageIds: ['secret'],
+          baseRevision: m2.masked.notebookRevision,
+          fromRevision: m1.masked.suppression.lastRevision,
+          pageIds: ['alpha'],
           summary: 'Attempt restore while masked',
           confirmRemoval: true,
         },
@@ -535,112 +749,38 @@ describe('notebook-suppressions single gateway', () => {
     ).rejects.toMatchObject({
       status: 409,
       code: 'conflict',
-      details: { reason: 'suppressed_page_conflict' },
+      details: { reason: 'suppressed_page_conflict', pageIds: ['alpha'] },
     });
 
-    // History-only mask: create and delete obsolete.md first, then mask it from history without advancing head.
-    const createdObsolete = await ops['knowledge.notebook.create'](
-      {
-        workspaceId: fixture.workspaceId,
-        requestId: randomUUID(),
-        baseRevision: indexEdited.notebookRevision,
-        path: 'obsolete.md',
-        summary: 'Add obsolete page',
-        content: makeWorkspacePage(
-          fixture.workspaceId,
-          'Obsolete',
-          'Old note to delete then mask.'
-        ),
-      },
-      ctx
-    );
-    const obsoleteBeforeDelete = (
-      await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx)
-    ).pages.find((p) => p.id === 'obsolete')!;
-    const deletedObsolete = await ops['knowledge.notebook.delete'](
-      {
-        workspaceId: fixture.workspaceId,
-        requestId: randomUUID(),
-        baseRevision: createdObsolete.notebookRevision,
-        path: 'obsolete.md',
-        expectedContentDigest: obsoleteBeforeDelete.contentDigest,
-        confirmRemoval: true,
-        summary: 'Delete obsolete',
-      },
-      ctx
-    );
-    let obsoleteConfirm = '';
-    try {
-      await maskWorkspaceNotebookPageAsync(
-        fixture.dataRoot,
-        {
-          workspaceId: fixture.workspaceId,
-          requestId: randomUUID(),
-          pageId: 'obsolete',
-          baseRevision: deletedObsolete.notebookRevision,
-          reason: 'Hide historical obsolete page.',
-        },
-        ctx
-      );
-      expect.unreachable('Expected cascade_confirmation_required for history-only mask');
-    } catch (error) {
-      expect(error).toMatchObject({ status: 409, code: 'cascade_confirmation_required' });
-      obsoleteConfirm = (error as OperationError).details?.confirmationDigest as string;
-    }
-    const historyMasked = await maskWorkspaceNotebookPageAsync(
-      fixture.dataRoot,
-      {
-        workspaceId: fixture.workspaceId,
-        requestId: randomUUID(),
-        pageId: 'obsolete',
-        baseRevision: deletedObsolete.notebookRevision,
-        reason: 'Hide historical obsolete page.',
-        confirmationDigest: obsoleteConfirm,
-      },
-      ctx
-    );
-    expect(historyMasked.suppression.pageId).toBe('obsolete');
-    expect(historyMasked.notebookRevision).toBe(deletedObsolete.notebookRevision);
-
-    // Administrator lists active masks (both secret and obsolete) without page text, then bulk unmasks both.
-    const activeMasks = await listWorkspaceNotebookMasksAsync(
+    const active = await listWorkspaceNotebookMasksAsync(
       fixture.dataRoot,
       { workspaceId: fixture.workspaceId },
       ctx
     );
-    expect(activeMasks.masks.map((m) => m.pageId).sort()).toEqual(['obsolete', 'secret']);
+    expect(active.masks.map((m) => m.pageId).sort()).toEqual(['alpha', 'beta']);
+
     const unmasked = await unmaskWorkspaceNotebookPagesAsync(
       fixture.dataRoot,
-      {
-        workspaceId: fixture.workspaceId,
-        requestId: randomUUID(),
-        pageIds: ['secret', 'obsolete'],
-      },
+      { workspaceId: fixture.workspaceId, requestId: randomUUID(), pageIds: ['alpha', 'beta'] },
       ctx
     );
-    expect(unmasked.lifted.map((m) => m.pageId).sort()).toEqual(['obsolete', 'secret']);
+    expect(unmasked.lifted.map((m) => m.pageId).sort()).toEqual(['alpha', 'beta']);
 
-    // Restoring secret after unmasking brings back its exact text.
     const restored = await ops['knowledge.notebook.restore'](
       {
         workspaceId: fixture.workspaceId,
         requestId: randomUUID(),
-        baseRevision: historyMasked.notebookRevision,
-        fromRevision: masked.suppression.lastRevision,
-        pageIds: ['secret'],
-        summary: 'Restore secret after unmask',
+        baseRevision: m2.masked.notebookRevision,
+        fromRevision: m1.masked.suppression.lastRevision,
+        pageIds: ['alpha'],
+        summary: 'Restore alpha after unmask',
         confirmRemoval: true,
       },
       ctx
     );
-    expect(restored.changedPageIds).toEqual(['secret']);
-    const afterRestore = await ops['knowledge.notebook.list'](
-      { workspaceId: fixture.workspaceId },
-      ctx
-    );
-    expect(afterRestore.pages.find((p) => p.id === 'secret')?.content).toContain(
-      'Confidential policy details.'
-    );
+    expect(restored.changedPageIds).toEqual(['alpha']);
+    const listed = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    expect(listed.pages.find((p) => p.id === 'alpha')?.content).toContain('Exact alpha text.');
   });
 
   it('masks, unmasks, and restores Server Knowledge pages and creates nothing on unused mask list', async () => {
@@ -653,13 +793,12 @@ describe('notebook-suppressions single gateway', () => {
       actorRef: { kind: 'agent', id: 'knowledge-manager', responsibleUserId: adminId },
     };
 
-    // Unused Server Knowledge mask list returns empty and creates no files.
     expect(await listServerNotebookMasksAsync(fixture.dataRoot, {}, adminCtx)).toEqual({
       masks: [],
+      nextCursor: null,
     });
     expect(existsSync(join(fixture.dataRoot, 'server', 'knowledge'))).toBe(false);
 
-    // Seed Server Knowledge via Proposal + accept.
     const serverScope = {
       dataRoot: fixture.dataRoot,
       caller: adminCtx.caller,
@@ -670,9 +809,7 @@ describe('notebook-suppressions single gateway', () => {
       requestId: randomUUID(),
       baseRevision: baseRev,
       summary: 'Add runbook',
-      changes: {
-        'runbook.md': makeServerPage('Runbook', 'Restart the queue service.'),
-      },
+      changes: { 'runbook.md': makeServerPage('Runbook', 'Restart the queue service.') },
       context: agentCtx,
     });
     const preview = await readServerProposal(serverScope, {
@@ -691,7 +828,6 @@ describe('notebook-suppressions single gateway', () => {
     );
     const headRev = accepted.notebookRevision!;
 
-    // Pre-confirmation returns cascade_confirmation_required with notice.
     let confirmDigest = '';
     try {
       await maskServerNotebookPageAsync(
@@ -709,10 +845,7 @@ describe('notebook-suppressions single gateway', () => {
       expect(error).toMatchObject({
         status: 409,
         code: 'cascade_confirmation_required',
-        details: {
-          action: 'knowledge.server.mask',
-          notice: SUPPRESSION_QUOTED_TEXT_NOTICE,
-        },
+        details: { action: 'knowledge.server.mask', notice: SUPPRESSION_QUOTED_TEXT_NOTICE },
       });
       confirmDigest = (error as OperationError).details?.confirmationDigest as string;
     }
@@ -728,10 +861,8 @@ describe('notebook-suppressions single gateway', () => {
       },
       adminCtx
     );
-    const pagesAfterMask = await findServerNotebookPages(serverScope);
-    expect([...(pagesAfterMask?.pages.keys() ?? [])]).toEqual([]);
+    expect([...((await findServerNotebookPages(serverScope))?.pages.keys() ?? [])]).toEqual([]);
 
-    // Restore refused while masked.
     await expect(
       restoreServerNotebookPagesAsync(
         fixture.dataRoot,
@@ -751,7 +882,6 @@ describe('notebook-suppressions single gateway', () => {
       details: { reason: 'suppressed_page_conflict' },
     });
 
-    // Unmask and restore brings back the exact page bytes.
     const lifted = await unmaskServerNotebookPagesAsync(
       fixture.dataRoot,
       { requestId: randomUUID(), pageIds: ['runbook'] },
@@ -771,11 +901,12 @@ describe('notebook-suppressions single gateway', () => {
       adminCtx
     );
     expect(restored.changedPageIds).toEqual(['runbook']);
-    const pagesAfterRestore = await findServerNotebookPages(serverScope);
-    expect([...(pagesAfterRestore?.pages.keys() ?? [])]).toEqual(['runbook']);
+    expect([...((await findServerNotebookPages(serverScope))?.pages.keys() ?? [])]).toEqual([
+      'runbook',
+    ]);
   });
 
-  it('directly forgets a User Memory page with confirmation, unfreezes index.md, and accepts an agent forget Proposal atomically', async () => {
+  it('directly forgets a User Memory page with confirmation, unfreezes index.md, and marks old index revision unavailable', async () => {
     const aliceId = allocateEntityId('usr');
     const fixture = createStorageFixture([aliceId]);
     fixtures.push(fixture);
@@ -797,16 +928,6 @@ describe('notebook-suppressions single gateway', () => {
       },
       ctx
     );
-    const c2 = await ops['memory.create'](
-      {
-        requestId: randomUUID(),
-        baseRevision: c1.notebookRevision,
-        pageId: 'temp-note',
-        content: makeUserPage(aliceId, 'Temp', 'Agent will propose forgetting this.'),
-        summary: 'Create temp note',
-      },
-      ctx
-    );
     const agentCtx: AdmittedOperationContext = {
       ...ctx,
       actorRef: { kind: 'agent', id: 'knowledge-manager', responsibleUserId: aliceId },
@@ -824,27 +945,21 @@ describe('notebook-suppressions single gateway', () => {
       {
         userId: aliceId,
         requestId: randomUUID(),
-        baseRevision: c2.notebookRevision,
+        baseRevision: c1.notebookRevision,
         changes: {
-          'index.md':
-            '---\nokf_version: "0.3"\n---\n# Notebook\n\n- [Diary](diary.md)\n- [Temp](temp-note.md)\n',
+          'index.md': '---\nokf_version: "0.3"\n---\n# Notebook\n\n- [Diary](diary.md)\n',
         },
-        summary: 'Add diary and temp to overview',
+        summary: 'Add diary to overview',
         context: agentCtx,
       },
       delegation
     );
 
-    // Direct forget without confirmationDigest -> 409 cascade_confirmation_required + notice.
     let confirmDigest = '';
     try {
       await forgetUserMemoryPageDirectAsync(
         fixture.dataRoot,
-        {
-          requestId: randomUUID(),
-          pageId: 'diary',
-          baseRevision: withNav.notebookRevision,
-        },
+        { requestId: randomUUID(), pageId: 'diary', baseRevision: withNav.notebookRevision },
         ctx
       );
       expect.unreachable('Expected cascade_confirmation_required');
@@ -854,11 +969,7 @@ describe('notebook-suppressions single gateway', () => {
         code: 'cascade_confirmation_required',
         details: {
           action: 'memory.forget',
-          affected: {
-            citingPageIds: [],
-            overviewEntriesRemoved: 1,
-            logEntriesRemoved: 0,
-          },
+          affected: { citingPageIds: [], overviewEntriesRemoved: 1, logEntriesRemoved: 0 },
           notice: SUPPRESSION_QUOTED_TEXT_NOTICE,
         },
       });
@@ -878,35 +989,54 @@ describe('notebook-suppressions single gateway', () => {
     expect(forgotten.receiptRef.operation).toBe('memory.forget');
     expect((await ops['memory.read']({ pageId: 'diary' }, ctx)).page).toBeNull();
 
-    // Older index.md revision linking to diary.md is marked unavailable in history.
     const hist = await ops['memory.notebook.history']({}, ctx);
-    const navRev = hist.revisions.find((r) => r.revision === withNav.notebookRevision);
-    expect(navRev?.availability).toBe('unavailable');
+    expect(hist.revisions.find((r) => r.revision === withNav.notebookRevision)?.availability).toBe(
+      'unavailable'
+    );
 
-    // index.md is editable after forgetting (unfrozen).
     const indexUpdated = await publishMaintainedMemory(
       fixture.dataRoot,
       {
         userId: aliceId,
         requestId: randomUUID(),
         baseRevision: forgotten.notebookRevision,
-        changes: {
-          'index.md': '---\nokf_version: "0.3"\n---\n# Notebook\n\n- [Temp](temp-note.md)\n',
-        },
+        changes: { 'index.md': '---\nokf_version: "0.3"\n---\n# Notebook\n' },
         summary: 'Update overview after forget',
         context: agentCtx,
       },
       delegation
     );
     expect(indexUpdated.notebookRevision).toMatch(/^[a-f0-9]{64}$/);
+  });
 
-    // Agent drafts a kind='forget' Proposal; accepting it atomically records suppression + memory.forget Audit.
+  it('accepts an agent kind=forget Memory Proposal atomically with suppression and Audit', async () => {
+    const aliceId = allocateEntityId('usr');
+    const fixture = createStorageFixture([aliceId]);
+    fixtures.push(fixture);
+    addUserDatabase(fixture, aliceId);
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    const ops = createUserMemoryOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      runtimeConfig,
+    });
+    const ctx = makeHumanContext(aliceId, { kind: 'user' });
+
+    const c1 = await ops['memory.create'](
+      {
+        requestId: randomUUID(),
+        baseRevision: null,
+        pageId: 'temp-note',
+        content: makeUserPage(aliceId, 'Temp', 'Agent proposes forgetting this.'),
+        summary: 'Create temp note',
+      },
+      ctx
+    );
     const draftedForget = await draftUserMemoryProposalAsync({
       dataRoot: fixture.dataRoot,
       userId: aliceId,
       caller: ctx.caller,
       requestId: randomUUID(),
-      baseRevision: indexUpdated.notebookRevision,
+      baseRevision: c1.notebookRevision,
       changes: { 'temp-note.md': null },
       kind: 'forget',
       summary: 'Forget temp note on request',
@@ -929,11 +1059,8 @@ describe('notebook-suppressions single gateway', () => {
     try {
       const supRows = db
         .prepare(`SELECT page_id, kind FROM notebook_suppressions ORDER BY page_id`)
-        .all() as Array<{ page_id: string; kind: string }>;
-      expect(supRows).toEqual([
-        { page_id: 'diary', kind: 'forget' },
-        { page_id: 'temp-note', kind: 'forget' },
-      ]);
+        .all();
+      expect(supRows).toEqual([{ page_id: 'temp-note', kind: 'forget' }]);
       const forgetAudit = db
         .prepare(
           `SELECT action, resource FROM audit_events WHERE request_id = ? AND action = 'memory.forget'`

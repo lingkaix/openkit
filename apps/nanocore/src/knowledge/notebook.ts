@@ -1090,34 +1090,103 @@ export class KnowledgeNotebook {
   }
 
   /**
+   * Synchronously walks the entire history reachable from `headRevision` in ONE Git process and
+   * returns the newest `(lastRevision, blobOid)` for every non-navigation page that ever existed.
+   */
+  listAllHistoricalPageRefsSync(
+    headRevision: string
+  ): ReadonlyMap<string, { readonly lastRevision: string; readonly blobOid: string }> {
+    if (!HEX_64_PATTERN.test(headRevision)) throw new NotebookError('recovery_required');
+    this.assertPreparedRoot();
+    const out = this.git([
+      'log',
+      '--root',
+      '--format=COMMIT:%H',
+      '--raw',
+      '--no-abbrev',
+      '--no-renames',
+      '-z',
+      headRevision,
+      '--',
+      'pages/',
+    ]);
+    const tokens = out.split('\0');
+    const found = new Map<string, { readonly lastRevision: string; readonly blobOid: string }>();
+    let currentCommit: string | null = null;
+    for (let index = 0; index < tokens.length; index++) {
+      const token = tokens[index]!;
+      if (token.length === 0) continue;
+      // A commit marker may be prefixed by a newline after the previous commit's path list.
+      const commitIdx = token.lastIndexOf('COMMIT:');
+      if (commitIdx !== -1 && (commitIdx === 0 || token[commitIdx - 1] === '\n')) {
+        const rest = token.slice(commitIdx + 'COMMIT:'.length);
+        const nl = rest.indexOf('\n');
+        const hash = (nl === -1 ? rest : rest.slice(0, nl)).trim();
+        if (!HEX_64_PATTERN.test(hash)) throw new NotebookError('recovery_required');
+        currentCommit = hash;
+        // If a raw header immediately follows on the next line of the same token, parse it too.
+        const remainder = nl === -1 ? '' : rest.slice(nl + 1).trim();
+        if (!remainder.startsWith(':')) continue;
+        const parsed = /^:[0-7]+ [0-7]+ [a-f0-9]{64} ([a-f0-9]{64}) ([A-Z])\d*$/u.exec(remainder);
+        const relPath = tokens[++index];
+        if (!parsed || !relPath) throw new NotebookError('recovery_required');
+        this.recordHistoricalPageRef(found, currentCommit, parsed[1]!, parsed[2]!, relPath);
+        continue;
+      }
+      const trimmed = token.trim();
+      if (!trimmed.startsWith(':')) continue;
+      if (!currentCommit) throw new NotebookError('recovery_required');
+      const parsed = /^:[0-7]+ [0-7]+ [a-f0-9]{64} ([a-f0-9]{64}) ([A-Z])\d*$/u.exec(trimmed);
+      const relPath = tokens[++index];
+      if (!parsed || !relPath) throw new NotebookError('recovery_required');
+      this.recordHistoricalPageRef(found, currentCommit, parsed[1]!, parsed[2]!, relPath);
+    }
+    return found;
+  }
+
+  private recordHistoricalPageRef(
+    found: Map<string, { readonly lastRevision: string; readonly blobOid: string }>,
+    commit: string,
+    newOid: string,
+    status: string,
+    relPath: string
+  ): void {
+    if (status === 'D' || newOid === '0'.repeat(64)) return;
+    if (!relPath.startsWith('pages/') || !relPath.endsWith('.md')) return;
+    const bundlePath = relPath.slice('pages/'.length);
+    if (['index.md', 'log.md'].includes(basename(bundlePath))) return;
+    const pageId = bundlePath.slice(0, -'.md'.length);
+    if (!found.has(pageId)) {
+      found.set(pageId, { lastRevision: commit, blobOid: newOid });
+    }
+  }
+
+  /** Synchronously reads a batch of Git blob OIDs in ONE `cat-file --batch` process. */
+  readHistoricalBlobsSync(blobOids: readonly string[]): ReadonlyMap<string, string> {
+    this.assertPreparedRoot();
+    const unique = [...new Set(blobOids)];
+    if (unique.length === 0) return new Map();
+    const raw = this.readObjectsBatch(unique.map((id) => ({ id, type: 'blob' as const })));
+    const result = new Map<string, string>();
+    for (let index = 0; index < unique.length; index++) {
+      const id = unique[index]!;
+      result.set(id, this.decodeBlob(id, raw[index]!));
+    }
+    return result;
+  }
+
+  /**
    * Synchronously collects every non-navigation page that any revision reachable from
    * `headRevision` ever held, paired with the newest revision and bytes for each page ID.
-   * Used by Workspace restore when live mask records cannot be read (Case 24, `A-KNW-28`).
    */
   listAllHistoricalPagesSync(
     headRevision: string
   ): ReadonlyMap<string, { readonly lastRevision: string; readonly content: string }> {
-    if (!HEX_64_PATTERN.test(headRevision)) throw new NotebookError('recovery_required');
-    this.assertPreparedRoot();
-    const out = this.git(['rev-list', headRevision]);
-    const commits = out.split(/\r?\n/u).filter(Boolean);
+    const refs = this.listAllHistoricalPageRefsSync(headRevision);
+    const blobs = this.readHistoricalBlobsSync([...refs.values()].map((entry) => entry.blobOid));
     const found = new Map<string, { readonly lastRevision: string; readonly content: string }>();
-    for (const commit of commits) {
-      if (!HEX_64_PATTERN.test(commit)) throw new NotebookError('recovery_required');
-      const inspected = this.inspectRevision(commit);
-      const missingPaths = Object.keys(inspected.entries).filter(
-        (path) =>
-          !['index.md', 'log.md'].includes(basename(path)) &&
-          !found.has(path.slice(0, -'.md'.length))
-      );
-      if (missingPaths.length === 0) continue;
-      const read = this.readRevision(commit, missingPaths);
-      for (const path of missingPaths) {
-        const content = read.files[path];
-        if (content !== undefined) {
-          found.set(path.slice(0, -'.md'.length), { lastRevision: commit, content });
-        }
-      }
+    for (const [pageId, { lastRevision, blobOid }] of refs) {
+      found.set(pageId, { lastRevision, content: blobs.get(blobOid)! });
     }
     return found;
   }
