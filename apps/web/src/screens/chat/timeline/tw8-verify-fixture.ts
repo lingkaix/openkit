@@ -4,6 +4,7 @@ import {
   type TimelineItem,
   type TimelineRunEntry,
 } from '@openkit/app-api-schemas';
+import type { CoreClient } from '@openkit/core-client';
 import { ArtifactSchema, allocateEntityId, type Item, ItemSchema } from '@openkit/protocol';
 import { ArtifactReviewViewSchema } from '@openkit/protocol/retained';
 
@@ -269,4 +270,30 @@ export function tw8Fixture(
     page,
     workspaceList,
   };
+}
+
+/** A client that answers from one fixture. An override replaces one operation. */
+export function tw8Client(
+  f: ReturnType<typeof tw8Fixture>,
+  overrides: Record<string, unknown> = {}
+): CoreClient {
+  return {
+    core: { meta: async () => ({}) },
+    artifactFiles: { browserDownloadUrl: () => '/download-original' },
+    operations: {
+      'workspace.list': async () => f.workspaceList,
+      'conversation.navigation': async () => f.navigation(),
+      'attention.list': async () => ({ items: [] }),
+      'thread.list': async () => ({ items: [f.thread] }),
+      'artifact.list': async () => ({ items: [f.head] }),
+      'artifact.read': async () => f.head,
+      'artifact.version-list': async () => ({ items: [f.version(f.old), f.version(f.head)] }),
+      'artifact.version-read': async ({ artifactVersion }: { artifactVersion: number }) => {
+        const artifact = artifactVersion === 1 ? f.old : f.head;
+        return { artifact, version: f.version(artifact) };
+      },
+      'artifact.review-list': async () => ({ reviews: [f.oldReview, f.pendingReview] }),
+      ...overrides,
+    },
+  } as unknown as CoreClient;
 }

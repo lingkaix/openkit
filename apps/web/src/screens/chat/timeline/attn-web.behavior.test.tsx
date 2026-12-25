@@ -34,11 +34,12 @@ afterEach(() => {
   useWorkspaceStore.setState({ currentWorkspaceId: null, selectionUserKey: null });
 });
 
-function origin(viewerStartedRun: boolean | null, viewerCausedHandoff: boolean | null) {
+function origin(viewerWaitsOn: boolean | null, viewerCausedHandoff: boolean | null) {
   return {
     startedBy: { kind: 'user' as const, id: USER },
     startedAt: RUN_START,
-    viewerStartedRun,
+    viewerStartedRun: null,
+    viewerWaitsOn,
     viewerCausedHandoff,
   };
 }
@@ -175,7 +176,7 @@ async function primeToasts(rows: () => readonly unknown[]) {
 }
 
 describe('attention origin toasts', () => {
-  it('toasts a failure only when the viewer started that run', async () => {
+  it('toasts a failure when the viewer waits for that run', async () => {
     let items: ReturnType<typeof attentionRow>[] = [];
     const queryClient = await primeToasts(() => items);
     items = [attentionRow({ origin: origin(true, false) })];
@@ -185,8 +186,8 @@ describe('attention origin toasts', () => {
     expect((await screen.findAllByText(/The run failed · Launch notes/)).length).toBeGreaterThan(0);
   });
 
-  it('stays quiet when the viewer did not start the failed run', async () => {
-    for (const viewerStartedRun of [false, null] as const) {
+  it('stays quiet when the viewer does not wait for the failed run, also when they started it', async () => {
+    for (const viewerWaitsOn of [false, null] as const) {
       act(() => {
         resetToastPolicy();
         toastQueue.clear();
@@ -196,7 +197,7 @@ describe('attention origin toasts', () => {
       items = [
         attentionRow({
           title: 'Ada started this run',
-          origin: origin(viewerStartedRun, false),
+          origin: { ...origin(viewerWaitsOn, false), viewerStartedRun: true },
         }),
       ];
       const before = queryClient.getQueryState(['attention', WORKSPACE])?.dataUpdatedAt ?? 0;

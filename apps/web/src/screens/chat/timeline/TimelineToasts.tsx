@@ -37,7 +37,7 @@ import {
 
 /**
  * Toasts from successive attention reads and the Workspace Turn-outcome stream.
- * A failure toast requires origin.viewerWaitsOn === true (falling back to viewerStartedRun).
+ * A failure toast requires origin.viewerWaitsOn === true.
  * Null, false, and a missing origin stay in Needs you.
  * An attention row never becomes a handoff toast. That toast comes only from
  * the admitted confirm or selection response in this tab.
@@ -281,10 +281,7 @@ function policyRow(
       ? new Map([[threadId, { activity: source.activity, name: source.name }]])
       : undefined;
   const resolved = resolve(attentionRefFromRow(row), threads ? { threads } : {});
-  const viewerWaitsOn =
-    row.origin?.viewerWaitsOn !== undefined && row.origin.viewerWaitsOn !== null
-      ? row.origin.viewerWaitsOn === true
-      : row.origin?.viewerStartedRun === true;
+  const viewerWaitsOn = row.origin?.viewerWaitsOn === true;
   const viewerCaused = row.origin?.viewerCausedHandoff === true;
   const event = open ? classifyAttentionEvent(row, { viewerWaitsOn, viewerCaused }) : 'ignore';
   const rowTurnId =

@@ -1,0 +1,56 @@
+import { expect, test } from '@playwright/test';
+import { expectNoHorizontalOverflow, ownerOperations } from './_lib/person-operations.js';
+import {
+  type IsolatedWebStack,
+  signInStandInOwner,
+  startIsolatedWebStack,
+} from './_lib/servers.js';
+
+let stack: IsolatedWebStack | null = null;
+test.afterEach(async () => {
+  await stack?.stop();
+  stack = null;
+});
+
+test('a person sees what the cancel of a Goal affects before they confirm it, on a desktop and a phone', async ({
+  page,
+}) => {
+  test.setTimeout(240_000);
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true, withWorkers: true });
+  const { demo } = stack;
+  if (!demo) throw new Error('Expected Demo Workspace.');
+  const { workspaceId } = demo;
+  const operation = ownerOperations(stack);
+  await signInStandInOwner(stack, page);
+
+  const createdGoal = (await operation('goal.create', {
+    workspaceId,
+    intent: 'Write the release guide',
+  })) as { goal: { goalId: string; threadId: string } };
+  await operation('goal.card.create', {
+    workspaceId,
+    threadId: createdGoal.goal.threadId,
+    goalId: createdGoal.goal.goalId,
+    description: 'Check the guide on a phone',
+    priority: 1,
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${createdGoal.goal.threadId}`);
+  const reasonBox = page.getByRole('textbox', { name: 'Goal cancellation reason' });
+  await expect(reasonBox).toBeVisible({ timeout: 20_000 });
+  await reasonBox.fill('Replaced by next sprint');
+  await page.getByRole('button', { name: 'Cancel Goal' }).click();
+
+  const cancelDialog = page.getByRole('dialog', { name: 'Cancel Goal' });
+  await expect(cancelDialog).toBeVisible();
+  await expect(cancelDialog.getByText('What this will affect')).toBeVisible();
+  await expect(cancelDialog.getByText('Check the guide on a phone')).toBeVisible();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(cancelDialog).toBeVisible();
+  await expectNoHorizontalOverflow(page);
+
+  await cancelDialog.getByRole('button', { name: 'Confirm cancel' }).click();
+  await expect(cancelDialog).toBeHidden();
+});

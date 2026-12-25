@@ -180,21 +180,6 @@ function gateLabel(gate: ReturnType<typeof rowToGateRecord>): string {
   return gate.kind === 'approval' ? 'Approval request' : 'Question';
 }
 
-function emptyAffected(): CascadeAffectedSummary {
-  return {
-    goals: [],
-    cards: [],
-    tasks: [],
-    threads: [],
-    turns: [],
-    workers: [],
-    pendingRequests: [],
-    totalAffectedCount: 0,
-    runningCount: 0,
-    hasRunningDescendants: false,
-  };
-}
-
 /** Unfiltered result of running the real command effect planner for one cascading action (B6 + A5). */
 export interface UnfilteredCascadePlan {
   readonly action: CascadeAction;
@@ -662,7 +647,10 @@ export function projectCascadeForCaller(
   };
 }
 
-/** Verifies target existence/visibility for preview endpoints, then runs the single planner + projection. */
+/**
+ * Runs the planner of the command and shows the caller its part of the plan. A target that does not
+ * exist and one that the caller may not see give the same answer for each action: `not_found`.
+ */
 export function planAndProjectCascadeInTx(
   tx: StorageReadTx,
   input: CascadePreviewRequest,
@@ -673,20 +661,10 @@ export function planAndProjectCascadeInTx(
     if (!input.threadId || (input.action === 'goal.card.cancel' && !input.cardId)) {
       throw new StorageOperationRefusalError('not_found');
     }
-    const goalRow = visibleGoal(
-      tx,
-      { workspaceId: input.workspaceId, threadId: input.threadId, goalId: input.goalId },
-      caller
-    );
-    if (!goalRow) {
-      const empty = emptyAffected();
-      return {
-        workspaceId: input.workspaceId,
-        action: input.action,
-        affected: empty,
-        confirmationRequired: false,
-        confirmationDigest: computeCascadeConfirmationDigest(input.action, empty),
-      };
+    const { workspaceId, threadId, goalId } = input;
+    // A Thread without a Goal gives null when the request names no Goal.
+    if (!visibleGoal(tx, { workspaceId, threadId, goalId }, caller)) {
+      throw new StorageOperationRefusalError('not_found');
     }
   } else if (input.action === 'thread.archive') {
     if (!input.threadId) throw new StorageOperationRefusalError('not_found');

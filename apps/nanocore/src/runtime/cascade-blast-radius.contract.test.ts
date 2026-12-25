@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
 import { OPERATION_METADATA } from '@openkit/protocol/operations';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { permitsEntry } from '../auth/operation-authorizer.js';
@@ -32,7 +33,7 @@ import { goalOperations } from './goal-commands.js';
 import { goalWakeOperations } from './goal-wake-operations.js';
 import { previewCascadeImpact } from './work-lineage.js';
 
-describe('entryClasses cascade caller & confirmation rules (B4 + A3)', () => {
+describe('entryClasses cascade caller & confirmation rules', () => {
   it('admits cascade confirmation only for signed-in humans and blocks model callers from workspace archive/delete', () => {
     const digest = `sha256:${'a'.repeat(64)}`;
     for (const operationId of ['goal.cancel', 'goal.card.cancel', 'workspace.archive'] as const) {
@@ -424,7 +425,7 @@ describe('#978 Cascade blast-radius contract', () => {
     });
   }, 120_000);
 
-  it('refuses a User Token confirming with a matching digest over plain HTTP while accepting the same digest from a signed-in session (B4 + A3)', async () => {
+  it('refuses a User Token confirming with a matching digest over plain HTTP while accepting the same digest from a signed-in session', async () => {
     const { core, host } = await openWorkers(seed);
     const { workspaceId, owner, administrator } = seed.team;
 
@@ -611,7 +612,7 @@ describe('#978 Cascade blast-radius contract', () => {
     }
   }, 120_000);
 
-  it('allows a Goal Coordinator to cancel a card with a running Task on its own Goal without confirmation and refuses a remote MCP agent calling goal.cancel while work runs (N2-B2)', async () => {
+  it('allows a Goal Coordinator to cancel a card with a running Task on its own Goal without confirmation and refuses a remote MCP agent calling goal.cancel while work runs', async () => {
     let cancelCardNow = false;
     let coordinatorCancelResult: unknown = null;
     const goal = await openGoal(seed, provider, (view) => {
@@ -740,7 +741,7 @@ describe('#978 Cascade blast-radius contract', () => {
     }
   }, 120_000);
 
-  it('enforces stale-digest refusal in-tx for workspace.archive (A4) and goal.cancel (N3), and hides private running work while counting only visible items (A5)', async () => {
+  it('enforces stale-digest refusal in-tx for workspace.archive and goal.cancel, and hides private running work while counting only visible items', async () => {
     const { core, host } = await openWorkers(seed);
     const { workspaceId, owner, member } = seed.team;
 
@@ -1041,7 +1042,7 @@ describe('#978 Cascade blast-radius contract', () => {
     }
   }, 120_000);
 
-  it('hides a Goal Task Thread closed by a resource Policy while keeping goal.cancel confirmationRequired, full digest, visible-only counts, and hiddenWorkNotice (A5)', async () => {
+  it('hides a Goal Task Thread closed by a resource Policy while keeping goal.cancel confirmationRequired, full digest, visible-only counts, and hiddenWorkNotice', async () => {
     const goal = await openGoal(seed, provider, (view) => {
       const planning = planFirst(view);
       if (planning) return planning;
@@ -1113,7 +1114,50 @@ describe('#978 Cascade blast-radius contract', () => {
     await runningWorker.finish().catch(() => {});
   }, 120_000);
 
-  it('omits hiddenWorkNotice for an idle private Thread and keeps archive confirmationDigest valid when an idle Thread is created in between (N5-A1 + N5-B2)', async () => {
+  it('answers a preview of a hidden target like one of a target that does not exist', async () => {
+    const { core } = await openWorkers(seed);
+    const { workspaceId, owner, member } = seed.team;
+    const { goal } = ok(
+      await core.call('goal.create', { workspaceId, intent: 'Write one file' }, owner.session)
+    );
+    const { goalId, threadId } = goal;
+    const plain = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'No Goal here', visibility: 'workspace' },
+        owner.session
+      )
+    ).id;
+    const preview = async (input: Record<string, string>) => {
+      const { status, body } = await core.call(
+        'work.cascade-preview',
+        { workspaceId, ...input },
+        member.session
+      );
+      return { status, body };
+    };
+    const cancel = { action: 'goal.cancel', threadId, goalId };
+    // Positive control: the same request shows the Goal as long as this person may read its Thread.
+    expect((await preview(cancel)).body.affected.goals).toMatchObject([{ goalId }]);
+    await restrictThread(core, workspaceId, owner, { target: threadId, readers: [owner] });
+
+    const noThread = allocateEntityId('th');
+    const hidden = await preview(cancel);
+    expect(hidden).toMatchObject({ status: 404, body: { code: 'not_found' } });
+    for (const same of [
+      { action: 'goal.cancel', threadId: noThread, goalId: 'goal_that_is_not_there' },
+      { action: 'goal.cancel', threadId: plain, goalId: 'goal_that_is_not_there' },
+      { action: 'goal.cancel', threadId: plain, goalId },
+      { action: 'goal.cancel', threadId: plain },
+      { action: 'goal.card.cancel', threadId, goalId, cardId: 'card' },
+      { action: 'goal.card.cancel', threadId: plain, cardId: 'card' },
+      { action: 'thread.archive', threadId },
+      { action: 'thread.archive', threadId: noThread },
+    ])
+      expect(await preview(same), JSON.stringify(same)).toEqual(hidden);
+  }, 120_000);
+
+  it('omits hiddenWorkNotice for an idle private Thread and keeps archive confirmationDigest valid when an idle Thread is created in between', async () => {
     // Part 1 (N5-A1): Idle Workspace with an empty private Thread of another member -> NO hiddenWorkNotice
     // in either preview or the successful 200 archive response.
     const { core: idleCore } = await openWorkers(seed);
@@ -1228,7 +1272,7 @@ describe('#978 Cascade blast-radius contract', () => {
   }, 120_000);
 });
 
-describe('storage-level cascade authority and transaction affected projection (N5-B1, W4 modelRole, foreign-Goal Coordinator)', () => {
+describe('storage-level cascade authority and transaction affected projection', () => {
   it('refuses missing modelRole on W4 archive, goal.cancel, and goal.card.cancel; blocks a foreign-Goal Coordinator; and returns affected directly from Goal write transactions', async () => {
     const team = await seedTeam();
     const { dataRoot, workspaceId, owner } = team;

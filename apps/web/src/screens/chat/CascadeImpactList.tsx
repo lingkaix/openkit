@@ -56,7 +56,7 @@ function SectionList({
             <span className="min-w-0 break-words">{item.label}</span>
             <span className="flex shrink-0 items-center gap-1">
               {item.badge ? <Badge tone="neutral">{item.badge}</Badge> : null}
-              {item.running ? <Badge tone="negative">Running</Badge> : null}
+              {item.running ? <Badge tone="informative">Running</Badge> : null}
             </span>
           </li>
         ))}
@@ -112,11 +112,11 @@ export function CascadeImpactList({
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <p className="text-xs font-bold text-fg">What this will affect</p>
         {affected.runningCount > 0 ? (
-          <Badge tone="negative">
+          <Badge tone="informative">
             {affected.runningCount} running {affected.runningCount === 1 ? 'item' : 'items'}
           </Badge>
         ) : affected.hasRunningDescendants ? (
-          <Badge tone="negative">Running work</Badge>
+          <Badge tone="informative">Running work</Badge>
         ) : (
           <Badge tone="neutral">{affected.totalAffectedCount} affected</Badge>
         )}

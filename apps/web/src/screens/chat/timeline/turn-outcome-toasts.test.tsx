@@ -272,7 +272,7 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     });
   });
 
-  it('B-3 + N5: deduplicates one failed Turn across stream and attention.list in BOTH arrival orders and honors viewerWaitsOn', async () => {
+  it('deduplicates one failed Turn across stream and attention.list in BOTH arrival orders and honors viewerWaitsOn', async () => {
     const blockedRowFor = (
       turnId: string,
       opts: { viewerStartedRun: boolean; viewerWaitsOn: boolean }
@@ -414,7 +414,7 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     mountedB.unmount();
   });
 
-  it('N8-A2: shows exactly one toast on return when a failure arrives while unfocused or behind a dialog, in both arrival orders', async () => {
+  it('shows exactly one toast on return when a failure arrives while unfocused or behind a dialog, in both arrival orders', async () => {
     const blockedRowFor = (turnId: string): AttentionListRow => ({
       id: `blocked:${turnId}`,
       workspaceId: WORKSPACE_ID,
@@ -673,7 +673,7 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     expect(next.since).toBeUndefined();
   });
 
-  it('N8-A3: enforces one cross-tab claim per failed Turn across both attention and stream, claiming only when a tab can show it', async () => {
+  it('enforces one cross-tab claim per failed Turn across both attention and stream, claiming only when a tab can show it', async () => {
     const blockedRowFor = (turnId: string): AttentionListRow => ({
       id: `blocked:${turnId}`,
       workspaceId: WORKSPACE_ID,
@@ -791,7 +791,7 @@ describe('TimelineToasts Turn outcome stream (#644)', () => {
     mounted3.unmount();
   });
 
-  it('N8-B1: does not swallow a live failure present in the first attention read and does not toast pre-existing failures when a stream event arrives first', async () => {
+  it('does not swallow a live failure present in the first attention read and does not toast pre-existing failures when a stream event arrives first', async () => {
     const blockedRowFor = (turnId: string, title: string): AttentionListRow => ({
       id: `blocked:${turnId}`,
       workspaceId: WORKSPACE_ID,

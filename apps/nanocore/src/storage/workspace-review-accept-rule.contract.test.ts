@@ -596,7 +596,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
     );
   }
 
-  it('Standard 1 + 2 + 5: accepts while the Turn Sandbox is still open when no member owes files, waits while a second member in the open Sandbox owes files, and hides private blocking Turn IDs', async () => {
+  it('accepts while the Turn Sandbox is still open when no member owes files, waits while a second member in the open Sandbox owes files, and hides private blocking Turn IDs', async () => {
     const { core, workspaceId, owner, member } = await bootFreshCore();
     const { threadId, turnIds } = await createThreadAndTurns(
       core,
@@ -777,7 +777,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
     expect(accepted.review.status).toBe('accepted');
   }, 60_000);
 
-  it('Standard 2 + 3 + 5: Lost/Stopping Sandbox waits, Fenced Host waits ONLY while Core holds the Host answer, and succeeds once stored or when no answer is held', async () => {
+  it('Lost/Stopping Sandbox waits, Fenced Host waits ONLY while Core holds the Host answer, and succeeds once stored or when no answer is held', async () => {
     const { core, workspaceId, owner } = await bootFreshCore();
     const { threadId, turnIds } = await createThreadAndTurns(
       core,
@@ -1039,7 +1039,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
     expect(acceptedFencedNoAnswer.review.status).toBe('accepted');
   }, 60_000);
 
-  it('Standard 3: earlier Worker ended under an older release without a files record (stopped Sandbox, with and without participant row) and deleted/lost storage do NOT block accept', async () => {
+  it('earlier Worker ended under an older release without a files record (stopped Sandbox, with and without participant row) and deleted/lost storage do NOT block accept', async () => {
     const { core, workspaceId, owner } = await bootFreshCore();
     const targetId = 'tgt_clean_legacy';
     seedHost(core.dataRoot, { targetId, lifecycleState: 'Online' });
@@ -1204,7 +1204,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
     }
   }, 60_000);
 
-  it('Scoping + Standard 5: damaged rows elsewhere in the Workspace do NOT block P, unreadable state ON P refuses with recovery_required, and superseded / base_changed give actionable copy', async () => {
+  it('damaged rows elsewhere in the Workspace do NOT block P, unreadable state ON P refuses with recovery_required, and superseded / base_changed give actionable copy', async () => {
     const { core, workspaceId, owner } = await bootFreshCore();
     const { threadId, turnIds } = await createThreadAndTurns(
       core,
@@ -1614,7 +1614,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
     expect(accepted.review.status).toBe('accepted');
   }, 60_000);
 
-  it('AR2 (work slot scoping): an uncollected Worker on slot B of the same storage does NOT block accepting a review on slot A', async () => {
+  it('an uncollected Worker on slot B of the same storage does NOT block accepting a review on slot A', async () => {
     const { core, workspaceId, owner } = await bootFreshCore();
     const { threadId, turnIds } = await createThreadAndTurns(
       core,

@@ -119,7 +119,8 @@ export function attentionObjectId(row: {
 
 /**
  * Decision and failure toasts from an attention row. Anything else stays in Needs you.
- * Failure requires origin.viewerStartedRun. Null, false, and a missing origin stay off.
+ * A failure requires origin.viewerWaitsOn: the viewer waits for that run, also when somebody or
+ * something else started it. Null, false, and a missing origin stay off.
  * The caller does not infer that fact. An attention row never becomes a handoff toast.
  * That toast comes only from the admitted confirm or selection response in this tab.
  */
