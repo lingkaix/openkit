@@ -448,7 +448,7 @@
     "conversation.submit": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:870be0c26cc07af8fdd0e21c98026e32900cf9a9cf23f4b5ec36df0265ef5d7f"
+      "digest": "sha256:ec9d505df972ddb3e31ec9ea46a77b8635c2b6cfccfdd2f936971fc15a663c8b"
     },
     "conversation.targets": {
       "stability": "settled",
@@ -660,7 +660,7 @@
     "knowledge.maintain": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:77aaed95d63f67cba89531bcab32efeec58e46c8918faa1a3561995c1684f541"
+      "digest": "sha256:383cc3f15c798ec0f84f5072202f9fdcff679e1048919341f8aa7ed4ec5bb441"
     },
     "knowledge.notebook.create": {
       "stability": "settled",
@@ -687,10 +687,22 @@
       "state": "active",
       "digest": "sha256:64fc73ac74de10e3af3c03814d633509cbadacb5862674c640e1bff02a4ea7cd"
     },
+    "knowledge.notebook.mask": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "knowledge.notebook.masks": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "knowledge.notebook.restore": {
       "stability": "settled",
       "state": "active",
       "digest": "sha256:ae0369f762eba32408c9dc257e805bf6d6b8b07d8929943a56854b5a54a44065"
+    },
+    "knowledge.notebook.unmask": {
+      "stability": "release-coupled",
+      "state": "active"
     },
     "knowledge.notebook.update": {
       "stability": "settled",
@@ -708,17 +720,17 @@
     "knowledge.proposal.decide": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1fa7fc7d3a4995ffd7af85e53fb8d56f37dc92de180f46abae7b547cf4e6050c"
+      "digest": "sha256:fd2fc47db19aa29bf93be461919d411a9cb5378d516efbafea11a2492c5aef63"
     },
     "knowledge.proposal.draft": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:8ef0b958d8c9e315d1d188ec199f2fc22339fb1ecf7ad08410e33dbecbaf8dd0"
+      "digest": "sha256:962b199436c5e2358a4c89edb56edfa75cb5c76027ee909425b8a0a70e2ae9aa"
     },
     "knowledge.proposal.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:c230538a6424fabcaf28e5761d72bbce8ab5d936d06f2e7d72eb33f0262fc242"
+      "digest": "sha256:b6c418902f6c45cf912cfe71182c9dabc171486e74236785099165b9e86778b7"
     },
     "knowledge.proposal.reverse": {
       "stability": "release-coupled",
@@ -743,22 +755,38 @@
     "knowledge.server.maintain": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:9b8992a12debe444fc8cfaa148e77bdfe95fabde26153ab19be6ba91873d3407"
+      "digest": "sha256:fae1abfb242f8d4ba394bfd4dc3f53d4b11420040c53ab067cf1edd956d44c8c"
+    },
+    "knowledge.server.mask": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "knowledge.server.masks": {
+      "stability": "release-coupled",
+      "state": "active"
     },
     "knowledge.server.proposal.decide": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:fc1283f736c5410f904daf2ca3c202d33f36c1671d95de40568cba33621a35ed"
+      "digest": "sha256:e4b808cc70ec024249b31229e4a2ea2b1ca29c818eb3c0a56bd2e0295da4514c"
     },
     "knowledge.server.proposal.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:05f065452feccb3cf4f614883944093a9a2ed057b149063c15f9a1d54b89e02e"
+      "digest": "sha256:958602490bfdd10c23fb8857389fb639c8edba8350ead739673fc0a3a280dafd"
+    },
+    "knowledge.server.restore": {
+      "stability": "release-coupled",
+      "state": "active"
     },
     "knowledge.server.tell": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:a2a55254941af280ba190e410b7b3319bf82db4fd66dd40d307a7ac5d97cb468"
+      "digest": "sha256:9ddfbbf1977cd6bbb974496bd5659648567dc76cb3c7506e8662f264853cb110"
+    },
+    "knowledge.server.unmask": {
+      "stability": "release-coupled",
+      "state": "active"
     },
     "knowledge.source.list": {
       "stability": "release-coupled",
@@ -775,7 +803,7 @@
     "knowledge.tell": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:7fd9502a2149495c3c31220c22585145ea3af40bd1399d5af3320a3cb5ae6e1f"
+      "digest": "sha256:a9d90d0871c1e7aa0aa73ba9634d8f0ad00188cb993ac64c0aec0d67b00ac51c"
     },
     "local-ai.disable": {
       "stability": "release-coupled",
@@ -859,7 +887,7 @@
     },
     "memory.forget.prepare": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "memory.list": {
       "stability": "release-coupled",
@@ -896,7 +924,7 @@
     "memory.search": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:e6f5e8c132e1ab70201adcbbf4e57a9126685e8cd16c43e3f9c7715b24a82bf5"
+      "digest": "sha256:99f7b5e6931caf17cd08dfcce48b5a3249f67266247caf55649f73d8b2171c68"
     },
     "memory.source.list": {
       "stability": "settled",
@@ -1189,7 +1217,7 @@
     "task.start": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:57637ec6829dbc211b4871205350583c206c14a78e65ab0ee22f2249d452ae2d"
+      "digest": "sha256:0d4a052853c5e869fee800751d97b387a4530e30e1075e8732887156f1a19caf"
     },
     "task.steer": {
       "stability": "settled",
@@ -1197,10 +1225,6 @@
       "digest": "sha256:11f5945c9d2d7cfb38498bca15ff40e637b66c145beac37a5d4a46b5840ed979"
     },
     "thread.archive": {
-      "stability": "release-coupled",
-      "state": "active"
-    },
-    "work.cascade-preview": {
       "stability": "release-coupled",
       "state": "active"
     },
@@ -1212,7 +1236,7 @@
     "thread.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:78d4d1bb3d93b664072d78faa832d2c34a8a81aad4e220a4557dbac64107ea36"
+      "digest": "sha256:6a42532521d6dea8dc6070ba7c521a36b3cc18385a6843a797068fc8e444553f"
     },
     "thread.item-body": {
       "stability": "release-coupled",
@@ -1250,7 +1274,7 @@
     "thread.server.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:897523121fe3c175a3fb0eeb54bd2dd91974c5feac0712827e71ff4565efa1ac"
+      "digest": "sha256:a6f493000d1ec98f10d5088ebebb3e264344dc05d7fd851db1b623f8eed9b526"
     },
     "thread.timeline": {
       "stability": "release-coupled",
@@ -1297,7 +1321,7 @@
     "turn.interrupt": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:cb6c2bc1bb9b3ac25443818e34caefc6eb3b2f307730e8d9a0e0c74c3f5cfba0"
+      "digest": "sha256:02f932535a4b4a721daeafb15196664fab51a05b460d24583e72c92cdd80f631"
     },
     "turn.read": {
       "stability": "release-coupled",
@@ -1491,6 +1515,10 @@
       "state": "active"
     },
     "vault.use-list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "work.cascade-preview": {
       "stability": "release-coupled",
       "state": "active"
     },

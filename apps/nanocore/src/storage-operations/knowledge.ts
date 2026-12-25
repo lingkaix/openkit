@@ -1072,6 +1072,7 @@ export type NotebookProposalDraftInput<S extends NotebookStorageScopeKind> = Sco
   readonly caller: StorageCaller;
   readonly requestId: string;
   readonly actor: ActorRef;
+  readonly delegatedBy?: KernelAuditEvent['delegatedBy'];
   readonly proposalId: string;
   readonly versionNumber: number;
   readonly knowledgeBaseId?: string | undefined;
@@ -1094,6 +1095,7 @@ export type NotebookProposalDecideInput<S extends NotebookStorageScopeKind> = Sc
   readonly caller: StorageCaller;
   readonly requestId: string;
   readonly actor: Extract<ActorRef, { readonly kind: 'user' }>;
+  readonly delegatedBy?: KernelAuditEvent['delegatedBy'];
   readonly proposalId: string;
   readonly versionNumber: number;
   readonly baseRevision: string;
@@ -1120,6 +1122,7 @@ export type NotebookProposalReverseInput<S extends NotebookStorageScopeKind> = S
   readonly caller: StorageCaller;
   readonly requestId: string;
   readonly actor: Extract<ActorRef, { readonly kind: 'user' }>;
+  readonly delegatedBy?: KernelAuditEvent['delegatedBy'];
   readonly proposalId: string;
   readonly expectedHeadRevision?: string | undefined;
   readonly publishedRevision?: string | undefined;
@@ -1147,6 +1150,7 @@ export type NotebookSuppressPagesInput<S extends NotebookStorageScopeKind> = Sco
   readonly caller: StorageCaller;
   readonly requestId: string;
   readonly actor: Extract<ActorRef, { readonly kind: 'user' }>;
+  readonly delegatedBy?: KernelAuditEvent['delegatedBy'];
   readonly responseId?: string | undefined;
   readonly reason?: string | null | undefined;
   readonly pages?: readonly NotebookSuppressionPageInput[] | undefined;
@@ -1166,6 +1170,7 @@ export type NotebookLiftSuppressionsInput<S extends NotebookStorageScopeKind> = 
   readonly caller: StorageCaller;
   readonly requestId: string;
   readonly actor: Extract<ActorRef, { readonly kind: 'user' }>;
+  readonly delegatedBy?: KernelAuditEvent['delegatedBy'];
   readonly pageIds: readonly string[];
   readonly semanticInput: Readonly<Record<string, unknown>>;
 };
@@ -1844,6 +1849,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           .strictObject({
             requestId: RequestIdSchema,
             actor: ActorRefSchema,
+            delegatedBy: KernelAuditEventSchema.shape.delegatedBy,
             proposalId: ProposalIdSchema,
             versionNumber: z.number().int().min(1).default(1),
             knowledgeBaseId: KnowledgeBaseIdSchema.optional(),
@@ -1857,6 +1863,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           .safeParse({
             requestId: record.requestId,
             actor: record.actor,
+            ...(record.delegatedBy === undefined ? {} : { delegatedBy: record.delegatedBy }),
             proposalId: record.proposalId,
             versionNumber: record.versionNumber,
             knowledgeBaseId: record.knowledgeBaseId,
@@ -2115,6 +2122,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             workspaceId: config.auditWorkspaceIdOf(input),
             requestId: input.requestId,
             actor: input.actor,
+            ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
             category: 'knowledge',
             action: 'knowledge.proposal.draft',
             resource,
@@ -2140,6 +2148,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           .strictObject({
             requestId: RequestIdSchema,
             actor: HumanActorSchema,
+            delegatedBy: KernelAuditEventSchema.shape.delegatedBy,
             proposalId: ProposalIdSchema,
             versionNumber: z.number().int().min(1),
             baseRevision: KnowledgeNotebookRevisionSchema,
@@ -2166,6 +2175,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           .safeParse({
             requestId: record.requestId,
             actor: record.actor,
+            ...(record.delegatedBy === undefined ? {} : { delegatedBy: record.delegatedBy }),
             proposalId: record.proposalId,
             versionNumber: record.versionNumber,
             baseRevision: record.baseRevision,
@@ -2623,6 +2633,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
               workspaceId,
               requestId: input.requestId,
               actor: input.actor,
+              ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
               category: 'knowledge',
               action: 'knowledge.notebook.admit',
               resource: admitResource,
@@ -2685,6 +2696,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
                   workspaceId,
                   requestId: input.requestId,
                   actor: input.actor,
+                  ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
                   category: 'knowledge',
                   action: 'memory.forget',
                   resource: forgetResource,
@@ -2727,6 +2739,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             workspaceId,
             requestId: input.requestId,
             actor: input.actor,
+            ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
             category: 'knowledge',
             action: 'knowledge.proposal.decide',
             resource: decideResource,
@@ -2753,6 +2766,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           .strictObject({
             requestId: RequestIdSchema,
             actor: HumanActorSchema,
+            delegatedBy: KernelAuditEventSchema.shape.delegatedBy,
             proposalId: ProposalIdSchema,
             expectedHeadRevision: KnowledgeNotebookRevisionSchema.optional(),
             publishedRevision: KnowledgeNotebookRevisionSchema.optional(),
@@ -2762,6 +2776,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           .safeParse({
             requestId: record.requestId,
             actor: record.actor,
+            ...(record.delegatedBy === undefined ? {} : { delegatedBy: record.delegatedBy }),
             proposalId: record.proposalId,
             expectedHeadRevision: record.expectedHeadRevision,
             publishedRevision: record.publishedRevision,
@@ -3076,6 +3091,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
               workspaceId,
               requestId: input.requestId,
               actor: input.actor,
+              ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
               category: 'knowledge',
               action,
               resource,
@@ -3105,6 +3121,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           .strictObject({
             requestId: RequestIdSchema,
             actor: HumanActorSchema,
+            delegatedBy: KernelAuditEventSchema.shape.delegatedBy,
             responseId: KnowledgeNotebookRevisionSchema.optional(),
             reason: z.string().min(1).max(2048).nullable().optional(),
             pages: z.array(SuppressionPageInputSchema).min(1).max(256).optional(),
@@ -3115,6 +3132,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           .safeParse({
             requestId: record.requestId,
             actor: record.actor,
+            ...(record.delegatedBy === undefined ? {} : { delegatedBy: record.delegatedBy }),
             responseId: record.responseId,
             reason: record.reason,
             pages: record.pages,
@@ -3393,6 +3411,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
             workspaceId,
             requestId: input.requestId,
             actor: input.actor,
+            ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
             category: 'knowledge',
             action: 'knowledge.notebook.admit',
             resource: admitResource,
@@ -3445,6 +3464,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
               workspaceId,
               requestId: input.requestId,
               actor: input.actor,
+              ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
               category: 'knowledge',
               action,
               resource,
@@ -3475,12 +3495,14 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
           .strictObject({
             requestId: RequestIdSchema,
             actor: HumanActorSchema,
+            delegatedBy: KernelAuditEventSchema.shape.delegatedBy,
             pageIds: z.array(z.string().min(1)).min(1).max(256),
             semanticInput: z.record(z.string(), z.unknown()),
           })
           .safeParse({
             requestId: record.requestId,
             actor: record.actor,
+            ...(record.delegatedBy === undefined ? {} : { delegatedBy: record.delegatedBy }),
             pageIds: record.pageIds,
             semanticInput: record.semanticInput,
           });
@@ -3623,6 +3645,7 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
               workspaceId,
               requestId: input.requestId,
               actor: input.actor,
+              ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
               category: 'knowledge',
               action: 'knowledge.notebook.unmask',
               resource,

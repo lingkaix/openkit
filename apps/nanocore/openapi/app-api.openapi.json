@@ -170,6 +170,9 @@
     "knowledge.notebook.list": "settled",
     "knowledge.notebook.create": "settled",
     "knowledge.notebook.delete": "settled",
+    "knowledge.notebook.mask": "release-coupled",
+    "knowledge.notebook.unmask": "release-coupled",
+    "knowledge.notebook.masks": "release-coupled",
     "knowledge.package.export": "release-coupled",
     "knowledge.package.import": "release-coupled",
     "memory.ask": "release-coupled",
@@ -188,7 +191,6 @@
     "memory.notebook.history": "release-coupled",
     "memory.notebook.diff": "release-coupled",
     "memory.notebook.restore": "release-coupled",
-    "memory.forget.prepare": "release-coupled",
     "memory.forget": "release-coupled",
     "artifact.version-list": "settled",
     "artifact.version-read": "settled",
@@ -303,6 +305,10 @@
     "turn.server.interrupt": "settled",
     "knowledge.server.proposal.read": "settled",
     "knowledge.server.proposal.decide": "settled",
+    "knowledge.server.mask": "release-coupled",
+    "knowledge.server.unmask": "release-coupled",
+    "knowledge.server.masks": "release-coupled",
+    "knowledge.server.restore": "release-coupled",
     "catalog.light-app-list": "release-coupled",
     "catalog.light-app-read": "release-coupled",
     "catalog.light-app-import": "settled",
@@ -9105,6 +9111,178 @@
         }
       }
     },
+    "/api/app/operations/knowledge.notebook.mask": {
+      "post": {
+        "operationId": "knowledge.notebook.mask",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Mask one Workspace Knowledge page for administrators after confirming its references and quoted-text notice.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-openkit-request-id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/knowledge.notebook.mask.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Mask one Workspace Knowledge page for administrators after confirming its references and quoted-text notice.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/knowledge.notebook.mask.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/knowledge.notebook.unmask": {
+      "post": {
+        "operationId": "knowledge.notebook.unmask",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Lift one or more active Workspace Knowledge masks without rewriting notebook history.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-openkit-request-id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/knowledge.notebook.unmask.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Lift one or more active Workspace Knowledge masks without rewriting notebook history.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/knowledge.notebook.unmask.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/knowledge.notebook.masks": {
+      "post": {
+        "operationId": "knowledge.notebook.masks",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "List active or lifted Workspace Knowledge masks for administrators without disclosing page text.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/knowledge.notebook.masks.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "List active or lifted Workspace Knowledge masks for administrators without disclosing page text.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/knowledge.notebook.masks.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/app/operations/memory.ask": {
       "post": {
         "operationId": "memory.ask",
@@ -9982,67 +10160,6 @@
         }
       }
     },
-    "/api/app/operations/memory.forget.prepare": {
-      "post": {
-        "operationId": "memory.forget.prepare",
-        "x-openkit-stability": "release-coupled",
-        "tags": [
-          "memory"
-        ],
-        "summary": "Request exact human confirmation of Memory removal, suppression and retained evidence.",
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "sessionCookie": []
-          }
-        ],
-        "parameters": [
-          {
-            "name": "x-openkit-request-id",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/memory.forget.prepare.input"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Request exact human confirmation of Memory removal, suppression and retained evidence.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/memory.forget.prepare.output"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Protocol error envelope.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/app/operations/memory.forget": {
       "post": {
         "operationId": "memory.forget",
@@ -10050,7 +10167,7 @@
         "tags": [
           "memory"
         ],
-        "summary": "Consume an exact human Memory forget grant and retain its original outcome on replay.",
+        "summary": "Permanently forget one personal Memory page for its signed-in person after confirming its references and quoted-text notice.",
         "security": [
           {
             "bearerAuth": []
@@ -10082,7 +10199,7 @@
         },
         "responses": {
           "200": {
-            "description": "Consume an exact human Memory forget grant and retain its original outcome on replay.",
+            "description": "Permanently forget one personal Memory page for its signed-in person after confirming its references and quoted-text notice.",
             "content": {
               "application/json": {
                 "schema": {
@@ -16231,6 +16348,239 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/knowledge.server.proposal.decide.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/knowledge.server.mask": {
+      "post": {
+        "operationId": "knowledge.server.mask",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Mask one Server Knowledge page for administrators after confirming its references and quoted-text notice.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-openkit-request-id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/knowledge.server.mask.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Mask one Server Knowledge page for administrators after confirming its references and quoted-text notice.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/knowledge.server.mask.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/knowledge.server.unmask": {
+      "post": {
+        "operationId": "knowledge.server.unmask",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Lift one or more active Server Knowledge masks without rewriting notebook history.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-openkit-request-id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/knowledge.server.unmask.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Lift one or more active Server Knowledge masks without rewriting notebook history.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/knowledge.server.unmask.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/knowledge.server.masks": {
+      "post": {
+        "operationId": "knowledge.server.masks",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "List active or lifted Server Knowledge masks for administrators without disclosing page text.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/knowledge.server.masks.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "List active or lifted Server Knowledge masks for administrators without disclosing page text.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/knowledge.server.masks.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/knowledge.server.restore": {
+      "post": {
+        "operationId": "knowledge.server.restore",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "knowledge"
+        ],
+        "summary": "Restore selected historical Server Knowledge pages through a new fixed-base publication.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-openkit-request-id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/knowledge.server.restore.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Restore selected historical Server Knowledge pages through a new fixed-base publication.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/knowledge.server.restore.output"
                 }
               }
             }
@@ -59016,6 +59366,11 @@
                                             "type": "string",
                                             "minLength": 1
                                           },
+                                          "versionNumber": {
+                                            "type": "integer",
+                                            "minimum": 1,
+                                            "maximum": 9007199254740991
+                                          },
                                           "summary": {
                                             "type": "string",
                                             "minLength": 1
@@ -62370,6 +62725,11 @@
                                             "proposalId": {
                                               "type": "string",
                                               "minLength": 1
+                                            },
+                                            "versionNumber": {
+                                              "type": "integer",
+                                              "minimum": 1,
+                                              "maximum": 9007199254740991
                                             },
                                             "summary": {
                                               "type": "string",
@@ -66184,6 +66544,11 @@
                                       "type": "string",
                                       "minLength": 1
                                     },
+                                    "versionNumber": {
+                                      "type": "integer",
+                                      "minimum": 1,
+                                      "maximum": 9007199254740991
+                                    },
                                     "summary": {
                                       "type": "string",
                                       "minLength": 1
@@ -69572,6 +69937,11 @@
                                             "proposalId": {
                                               "type": "string",
                                               "minLength": 1
+                                            },
+                                            "versionNumber": {
+                                              "type": "integer",
+                                              "minimum": 1,
+                                              "maximum": 9007199254740991
                                             },
                                             "summary": {
                                               "type": "string",
@@ -73120,6 +73490,11 @@
                         "type": "string",
                         "minLength": 1
                       },
+                      "versionNumber": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
                       "summary": {
                         "type": "string",
                         "minLength": 1
@@ -76154,6 +76529,11 @@
                         "proposalId": {
                           "type": "string",
                           "minLength": 1
+                        },
+                        "versionNumber": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 9007199254740991
                         },
                         "summary": {
                           "type": "string",
@@ -79657,6 +80037,11 @@
                                         "type": "string",
                                         "minLength": 1
                                       },
+                                      "versionNumber": {
+                                        "type": "integer",
+                                        "minimum": 1,
+                                        "maximum": 9007199254740991
+                                      },
                                       "summary": {
                                         "type": "string",
                                         "minLength": 1
@@ -81119,9 +81504,10 @@
                               "type": "string",
                               "minLength": 1
                             },
-                            "proposalDigest": {
-                              "type": "string",
-                              "pattern": "^sha256:[a-f0-9]{64}$"
+                            "versionNumber": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 9007199254740991
                             },
                             "baseRevision": {
                               "type": "string",
@@ -81143,9 +81529,6 @@
                           "required": [
                             "type",
                             "knowledgeProposalId",
-                            "proposalDigest",
-                            "baseRevision",
-                            "candidateRevision",
                             "workspaceId",
                             "status"
                           ],
@@ -81223,7 +81606,6 @@
                     "title",
                     "summary",
                     "severity",
-                    "createdAt",
                     "source",
                     "actions"
                   ],
@@ -84237,6 +84619,11 @@
                               "proposalId": {
                                 "type": "string",
                                 "minLength": 1
+                              },
+                              "versionNumber": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 9007199254740991
                               },
                               "summary": {
                                 "type": "string",
@@ -88482,6 +88869,11 @@
                           "type": "string",
                           "minLength": 1
                         },
+                        "versionNumber": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 9007199254740991
+                        },
                         "summary": {
                           "type": "string",
                           "minLength": 1
@@ -92347,6 +92739,11 @@
                         "proposalId": {
                           "type": "string",
                           "minLength": 1
+                        },
+                        "versionNumber": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 9007199254740991
                         },
                         "summary": {
                           "type": "string",
@@ -96429,6 +96826,11 @@
                           "type": "string",
                           "minLength": 1
                         },
+                        "versionNumber": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 9007199254740991
+                        },
                         "summary": {
                           "type": "string",
                           "minLength": 1
@@ -98176,6 +98578,11 @@
             "type": "string",
             "minLength": 1
           },
+          "versionNumber": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
           "summary": {
             "type": "string",
             "minLength": 1
@@ -98202,6 +98609,10 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 65536
+          },
+          "proposalId": {
+            "type": "string",
+            "pattern": "^kp_[a-f0-9]{64}$"
           },
           "pageIds": {
             "minItems": 1,
@@ -98260,6 +98671,11 @@
           "proposalId": {
             "type": "string",
             "minLength": 1
+          },
+          "versionNumber": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
           },
           "summary": {
             "type": "string",
@@ -99517,7 +99933,10 @@
             "additionalProperties": false
           },
           "sourceScope": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "notebookRevision": {
             "anyOf": [
@@ -100583,6 +101002,10 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
+          "proposalId": {
+            "type": "string",
+            "pattern": "^kp_[a-f0-9]{64}$"
+          },
           "baseRevision": {
             "type": "string",
             "pattern": "^[a-f0-9]{64}$"
@@ -100663,6 +101086,11 @@
               "id": {
                 "type": "string",
                 "minLength": 1
+              },
+              "versionNumber": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
               },
               "workspaceId": {
                 "type": "string",
@@ -100883,6 +101311,7 @@
             },
             "required": [
               "id",
+              "versionNumber",
               "workspaceId",
               "operation",
               "ownerScope",
@@ -101237,9 +101666,17 @@
             "type": "string",
             "minLength": 1
           },
-          "proposalDigest": {
+          "versionNumber": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "kind": {
             "type": "string",
-            "pattern": "^sha256:[a-f0-9]{64}$"
+            "enum": [
+              "edit",
+              "forget"
+            ]
           },
           "baseRevision": {
             "type": "string",
@@ -101248,6 +101685,30 @@
           "candidateRevision": {
             "type": "string",
             "pattern": "^[a-f0-9]{64}$"
+          },
+          "previousVersion": {
+            "type": "object",
+            "properties": {
+              "versionNumber": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "baseRevision": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "candidateRevision": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            },
+            "required": [
+              "versionNumber",
+              "baseRevision",
+              "candidateRevision"
+            ],
+            "additionalProperties": false
           },
           "paths": {
             "minItems": 1,
@@ -101279,6 +101740,17 @@
                 "type": "string",
                 "maxLength": 243,
                 "pattern": "^@sources\\/[^/]+\\.md$"
+              }
+            ]
+          },
+          "previousBase": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4096
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -101319,7 +101791,8 @@
         },
         "required": [
           "proposalId",
-          "proposalDigest",
+          "versionNumber",
+          "kind",
           "baseRevision",
           "candidateRevision",
           "paths"
@@ -101338,14 +101811,6 @@
               "deferred"
             ]
           },
-          "proposalDigest": {
-            "type": "string",
-            "pattern": "^sha256:[a-f0-9]{64}$"
-          },
-          "baseRevision": {
-            "type": "string",
-            "pattern": "^[a-f0-9]{64}$"
-          },
           "candidateRevision": {
             "type": "string",
             "pattern": "^[a-f0-9]{64}$"
@@ -101361,8 +101826,6 @@
         },
         "required": [
           "decision",
-          "proposalDigest",
-          "baseRevision",
           "candidateRevision",
           "workspaceId",
           "proposalId"
@@ -101379,6 +101842,11 @@
               "proposalId": {
                 "type": "string",
                 "minLength": 1
+              },
+              "versionNumber": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
               },
               "workspaceId": {
                 "type": "string",
@@ -101548,10 +102016,6 @@
                   }
                 ]
               },
-              "proposalDigest": {
-                "type": "string",
-                "pattern": "^sha256:[a-f0-9]{64}$"
-              },
               "knowledgePageId": {
                 "type": "string",
                 "maxLength": 240,
@@ -101583,6 +102047,7 @@
             },
             "required": [
               "proposalId",
+              "versionNumber",
               "workspaceId",
               "ownerScope",
               "baseRevision",
@@ -101591,7 +102056,6 @@
               "requestId",
               "decision",
               "actor",
-              "proposalDigest",
               "contentDigest",
               "targetAbsentAtDecision",
               "decidedAt"
@@ -101625,6 +102089,10 @@
                     "type": "boolean"
                   },
                   "notebookRevision": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  },
+                  "decidedRevision": {
                     "type": "string",
                     "pattern": "^[a-f0-9]{64}$"
                   }
@@ -101729,6 +102197,10 @@
                 "type": "boolean"
               },
               "notebookRevision": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "decidedRevision": {
                 "type": "string",
                 "pattern": "^[a-f0-9]{64}$"
               }
@@ -103210,6 +103682,419 @@
         ],
         "additionalProperties": false
       },
+      "knowledge.notebook.mask.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "pageId": {
+            "type": "string",
+            "maxLength": 240,
+            "pattern": "^(?!(?:.*\\/)?(?:index|log)$)[a-z0-9][a-z0-9._-]{0,63}(?:\\/[a-z0-9][a-z0-9._-]{0,63})*$"
+          },
+          "baseRevision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "confirmationDigest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          }
+        },
+        "required": [
+          "pageId",
+          "baseRevision",
+          "reason",
+          "workspaceId"
+        ],
+        "additionalProperties": false
+      },
+      "knowledge.notebook.mask.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "notebookRevision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "mask": {
+            "type": "object",
+            "properties": {
+              "suppressionId": {
+                "type": "string",
+                "pattern": "^ksup_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "knowledgeBaseId": {
+                "type": "string",
+                "pattern": "^kb_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "pageId": {
+                "type": "string",
+                "maxLength": 240,
+                "pattern": "^(?!(?:.*\\/)?(?:index|log)$)[a-z0-9][a-z0-9._-]{0,63}(?:\\/[a-z0-9][a-z0-9._-]{0,63})*$"
+              },
+              "lastRevision": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              },
+              "actorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "createdAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "liftedAt": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "liftedBy": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "liftedRequestId": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "suppressionId",
+              "knowledgeBaseId",
+              "pageId",
+              "lastRevision",
+              "reason",
+              "actorId",
+              "requestId",
+              "createdAt",
+              "liftedAt",
+              "liftedBy",
+              "liftedRequestId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "workspaceId",
+          "notebookRevision",
+          "mask"
+        ],
+        "additionalProperties": false
+      },
+      "knowledge.notebook.unmask.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "pageIds": {
+            "minItems": 1,
+            "maxItems": 256,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 240,
+              "pattern": "^(?!(?:.*\\/)?(?:index|log)$)[a-z0-9][a-z0-9._-]{0,63}(?:\\/[a-z0-9][a-z0-9._-]{0,63})*$"
+            }
+          },
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          }
+        },
+        "required": [
+          "pageIds",
+          "workspaceId"
+        ],
+        "additionalProperties": false
+      },
+      "knowledge.notebook.unmask.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "lifted": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "suppressionId": {
+                  "type": "string",
+                  "pattern": "^ksup_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "knowledgeBaseId": {
+                  "type": "string",
+                  "pattern": "^kb_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "pageId": {
+                  "type": "string",
+                  "maxLength": 240,
+                  "pattern": "^(?!(?:.*\\/)?(?:index|log)$)[a-z0-9][a-z0-9._-]{0,63}(?:\\/[a-z0-9][a-z0-9._-]{0,63})*$"
+                },
+                "lastRevision": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048
+                },
+                "actorId": {
+                  "type": "string",
+                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "requestId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "createdAt": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "liftedAt": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "liftedBy": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "liftedRequestId": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "suppressionId",
+                "knowledgeBaseId",
+                "pageId",
+                "lastRevision",
+                "reason",
+                "actorId",
+                "requestId",
+                "createdAt",
+                "liftedAt",
+                "liftedBy",
+                "liftedRequestId"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "workspaceId",
+          "lifted"
+        ],
+        "additionalProperties": false
+      },
+      "knowledge.notebook.masks.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "includeLifted": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 200
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1
+          },
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          }
+        },
+        "required": [
+          "workspaceId"
+        ],
+        "additionalProperties": false
+      },
+      "knowledge.notebook.masks.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
+          "masks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "suppressionId": {
+                  "type": "string",
+                  "pattern": "^ksup_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "knowledgeBaseId": {
+                  "type": "string",
+                  "pattern": "^kb_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "pageId": {
+                  "type": "string",
+                  "maxLength": 240,
+                  "pattern": "^(?!(?:.*\\/)?(?:index|log)$)[a-z0-9][a-z0-9._-]{0,63}(?:\\/[a-z0-9][a-z0-9._-]{0,63})*$"
+                },
+                "lastRevision": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048
+                },
+                "actorId": {
+                  "type": "string",
+                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "requestId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "createdAt": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "liftedAt": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "liftedBy": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "liftedRequestId": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "suppressionId",
+                "knowledgeBaseId",
+                "pageId",
+                "lastRevision",
+                "reason",
+                "actorId",
+                "requestId",
+                "createdAt",
+                "liftedAt",
+                "liftedBy",
+                "liftedRequestId"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "workspaceId",
+          "masks",
+          "nextCursor"
+        ],
+        "additionalProperties": false
+      },
       "memory.ask.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -103364,6 +104249,11 @@
             "type": "string",
             "minLength": 1
           },
+          "versionNumber": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
           "summary": {
             "type": "string",
             "minLength": 1
@@ -103390,6 +104280,10 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 65536
+          },
+          "proposalId": {
+            "type": "string",
+            "pattern": "^kp_[a-f0-9]{64}$"
           },
           "pageIds": {
             "minItems": 1,
@@ -103449,6 +104343,11 @@
             "type": "string",
             "minLength": 1
           },
+          "versionNumber": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
           "summary": {
             "type": "string",
             "minLength": 1
@@ -103506,9 +104405,17 @@
             "type": "string",
             "minLength": 1
           },
-          "proposalDigest": {
+          "versionNumber": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "kind": {
             "type": "string",
-            "pattern": "^sha256:[a-f0-9]{64}$"
+            "enum": [
+              "edit",
+              "forget"
+            ]
           },
           "baseRevision": {
             "type": "string",
@@ -103517,6 +104424,30 @@
           "candidateRevision": {
             "type": "string",
             "pattern": "^[a-f0-9]{64}$"
+          },
+          "previousVersion": {
+            "type": "object",
+            "properties": {
+              "versionNumber": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "baseRevision": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "candidateRevision": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            },
+            "required": [
+              "versionNumber",
+              "baseRevision",
+              "candidateRevision"
+            ],
+            "additionalProperties": false
           },
           "paths": {
             "minItems": 1,
@@ -103548,6 +104479,17 @@
                 "type": "string",
                 "maxLength": 243,
                 "pattern": "^@sources\\/[^/]+\\.md$"
+              }
+            ]
+          },
+          "previousBase": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4096
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -103588,7 +104530,8 @@
         },
         "required": [
           "proposalId",
-          "proposalDigest",
+          "versionNumber",
+          "kind",
           "baseRevision",
           "candidateRevision",
           "paths"
@@ -103607,14 +104550,6 @@
               "deferred"
             ]
           },
-          "proposalDigest": {
-            "type": "string",
-            "pattern": "^sha256:[a-f0-9]{64}$"
-          },
-          "baseRevision": {
-            "type": "string",
-            "pattern": "^[a-f0-9]{64}$"
-          },
           "candidateRevision": {
             "type": "string",
             "pattern": "^[a-f0-9]{64}$"
@@ -103626,8 +104561,6 @@
         },
         "required": [
           "decision",
-          "proposalDigest",
-          "baseRevision",
           "candidateRevision",
           "proposalId"
         ],
@@ -103655,6 +104588,11 @@
               "proposalId": {
                 "type": "string",
                 "minLength": 1
+              },
+              "versionNumber": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
               },
               "ownerScope": {
                 "type": "object",
@@ -103785,10 +104723,6 @@
                   }
                 ]
               },
-              "proposalDigest": {
-                "type": "string",
-                "pattern": "^sha256:[a-f0-9]{64}$"
-              },
               "knowledgePageId": {
                 "type": "string",
                 "maxLength": 240,
@@ -103820,6 +104754,7 @@
             },
             "required": [
               "proposalId",
+              "versionNumber",
               "ownerScope",
               "baseRevision",
               "candidateRevision",
@@ -103827,7 +104762,6 @@
               "requestId",
               "decision",
               "actor",
-              "proposalDigest",
               "contentDigest",
               "targetAbsentAtDecision",
               "decidedAt"
@@ -103861,6 +104795,10 @@
                     "type": "boolean"
                   },
                   "notebookRevision": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  },
+                  "decidedRevision": {
                     "type": "string",
                     "pattern": "^[a-f0-9]{64}$"
                   }
@@ -104095,7 +105033,10 @@
             "additionalProperties": false
           },
           "sourceScope": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "notebookRevision": {
             "anyOf": [
@@ -105309,7 +106250,8 @@
                   "knowledge.notebook.create",
                   "knowledge.notebook.update",
                   "knowledge.notebook.restore",
-                  "knowledge.notebook.delete"
+                  "knowledge.notebook.delete",
+                  "memory.forget"
                 ]
               },
               "requestId": {
@@ -105437,7 +106379,8 @@
                   "knowledge.notebook.create",
                   "knowledge.notebook.update",
                   "knowledge.notebook.restore",
-                  "knowledge.notebook.delete"
+                  "knowledge.notebook.delete",
+                  "memory.forget"
                 ]
               },
               "requestId": {
@@ -105891,7 +106834,8 @@
                   "knowledge.notebook.create",
                   "knowledge.notebook.update",
                   "knowledge.notebook.restore",
-                  "knowledge.notebook.delete"
+                  "knowledge.notebook.delete",
+                  "memory.forget"
                 ]
               },
               "requestId": {
@@ -105936,124 +106880,27 @@
         ],
         "additionalProperties": false
       },
-      "memory.forget.prepare.input": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "workspaceId": {
-            "type": "string",
-            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-          },
-          "pageId": {
-            "type": "string"
-          },
-          "notebookRevision": {
-            "type": "string",
-            "pattern": "^[a-f0-9]{64}$"
-          },
-          "digest": {
-            "type": "string",
-            "pattern": "^sha256:[a-f0-9]{64}$"
-          }
-        },
-        "required": [
-          "workspaceId",
-          "pageId",
-          "notebookRevision",
-          "digest"
-        ],
-        "additionalProperties": false
-      },
-      "memory.forget.prepare.output": {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "pendingRequestId": {
-            "type": "string",
-            "format": "uuid",
-            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-          },
-          "workspaceId": {
-            "type": "string",
-            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-          },
-          "threadId": {
-            "type": "string",
-            "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-          },
-          "turnId": {
-            "type": "string",
-            "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-          },
-          "itemId": {
-            "type": "string",
-            "minLength": 1
-          },
-          "ownerScope": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "type": "string",
-                "const": "user"
-              },
-              "userId": {
-                "type": "string",
-                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-              }
-            },
-            "required": [
-              "kind",
-              "userId"
-            ],
-            "additionalProperties": false
-          },
-          "pageId": {
-            "type": "string"
-          },
-          "notebookRevision": {
-            "type": "string",
-            "pattern": "^[a-f0-9]{64}$"
-          },
-          "digest": {
-            "type": "string",
-            "pattern": "^sha256:[a-f0-9]{64}$"
-          }
-        },
-        "required": [
-          "pendingRequestId",
-          "workspaceId",
-          "threadId",
-          "turnId",
-          "itemId",
-          "ownerScope",
-          "pageId",
-          "notebookRevision",
-          "digest"
-        ],
-        "additionalProperties": false
-      },
       "memory.forget.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
-          "pendingRequestId": {
+          "pageId": {
             "type": "string",
-            "format": "uuid",
-            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            "maxLength": 240,
+            "pattern": "^(?!(?:.*\\/)?(?:index|log)$)[a-z0-9][a-z0-9._-]{0,63}(?:\\/[a-z0-9][a-z0-9._-]{0,63})*$"
           },
-          "workspaceId": {
+          "baseRevision": {
             "type": "string",
-            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+            "pattern": "^[a-f0-9]{64}$"
           },
-          "threadId": {
+          "confirmationDigest": {
             "type": "string",
-            "pattern": "^th_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+            "pattern": "^sha256:[0-9a-f]{64}$"
           }
         },
         "required": [
-          "pendingRequestId",
-          "workspaceId",
-          "threadId"
+          "pageId",
+          "baseRevision"
         ],
         "additionalProperties": false
       },
@@ -106114,7 +106961,8 @@
                   "knowledge.notebook.create",
                   "knowledge.notebook.update",
                   "knowledge.notebook.restore",
-                  "knowledge.notebook.delete"
+                  "knowledge.notebook.delete",
+                  "memory.forget"
                 ]
               },
               "requestId": {
@@ -116257,6 +117105,7 @@
                         "audit.read",
                         "deployment.recover",
                         "invitation.respond",
+                        "knowledge.mask",
                         "knowledge.propose",
                         "knowledge.read",
                         "knowledge.write",
@@ -128873,6 +129722,11 @@
                               "type": "string",
                               "minLength": 1
                             },
+                            "versionNumber": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 9007199254740991
+                            },
                             "summary": {
                               "type": "string",
                               "minLength": 1
@@ -132480,6 +133334,11 @@
                         "type": "string",
                         "minLength": 1
                       },
+                      "versionNumber": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
                       "summary": {
                         "type": "string",
                         "minLength": 1
@@ -135990,6 +136849,11 @@
                               "type": "string",
                               "minLength": 1
                             },
+                            "versionNumber": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 9007199254740991
+                            },
                             "summary": {
                               "type": "string",
                               "minLength": 1
@@ -138007,9 +138871,10 @@
                           "type": "string",
                           "minLength": 1
                         },
-                        "proposalDigest": {
-                          "type": "string",
-                          "pattern": "^sha256:[a-f0-9]{64}$"
+                        "versionNumber": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 9007199254740991
                         },
                         "baseRevision": {
                           "type": "string",
@@ -138031,9 +138896,6 @@
                       "required": [
                         "type",
                         "knowledgeProposalId",
-                        "proposalDigest",
-                        "baseRevision",
-                        "candidateRevision",
                         "workspaceId",
                         "status"
                       ],
@@ -138111,7 +138973,6 @@
                 "title",
                 "summary",
                 "severity",
-                "createdAt",
                 "source",
                 "actions"
               ],
@@ -147980,6 +148841,10 @@
             "minLength": 1,
             "maxLength": 65536
           },
+          "proposalId": {
+            "type": "string",
+            "pattern": "^kp_[a-f0-9]{64}$"
+          },
           "pageIds": {
             "minItems": 1,
             "maxItems": 256,
@@ -148036,6 +148901,11 @@
           "proposalId": {
             "type": "string",
             "minLength": 1
+          },
+          "versionNumber": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
           },
           "summary": {
             "type": "string",
@@ -148109,6 +148979,11 @@
           "proposalId": {
             "type": "string",
             "minLength": 1
+          },
+          "versionNumber": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
           },
           "summary": {
             "type": "string",
@@ -151090,6 +151965,11 @@
                                 "type": "string",
                                 "minLength": 1
                               },
+                              "versionNumber": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 9007199254740991
+                              },
                               "summary": {
                                 "type": "string",
                                 "minLength": 1
@@ -152256,9 +153136,17 @@
             "type": "string",
             "minLength": 1
           },
-          "proposalDigest": {
+          "versionNumber": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "kind": {
             "type": "string",
-            "pattern": "^sha256:[a-f0-9]{64}$"
+            "enum": [
+              "edit",
+              "forget"
+            ]
           },
           "baseRevision": {
             "type": "string",
@@ -152267,6 +153155,30 @@
           "candidateRevision": {
             "type": "string",
             "pattern": "^[a-f0-9]{64}$"
+          },
+          "previousVersion": {
+            "type": "object",
+            "properties": {
+              "versionNumber": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "baseRevision": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "candidateRevision": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            },
+            "required": [
+              "versionNumber",
+              "baseRevision",
+              "candidateRevision"
+            ],
+            "additionalProperties": false
           },
           "paths": {
             "minItems": 1,
@@ -152298,6 +153210,17 @@
                 "type": "string",
                 "maxLength": 243,
                 "pattern": "^@sources\\/[^/]+\\.md$"
+              }
+            ]
+          },
+          "previousBase": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 4096
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -152338,7 +153261,8 @@
         },
         "required": [
           "proposalId",
-          "proposalDigest",
+          "versionNumber",
+          "kind",
           "baseRevision",
           "candidateRevision",
           "paths"
@@ -152352,14 +153276,6 @@
           "proposalId": {
             "type": "string",
             "pattern": "^kp_[a-f0-9]{64}$"
-          },
-          "proposalDigest": {
-            "type": "string",
-            "pattern": "^sha256:[a-f0-9]{64}$"
-          },
-          "baseRevision": {
-            "type": "string",
-            "pattern": "^[a-f0-9]{64}$"
           },
           "candidateRevision": {
             "type": "string",
@@ -152376,8 +153292,6 @@
         },
         "required": [
           "proposalId",
-          "proposalDigest",
-          "baseRevision",
           "candidateRevision",
           "decision"
         ],
@@ -152393,6 +153307,11 @@
               "proposalId": {
                 "type": "string",
                 "minLength": 1
+              },
+              "versionNumber": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
               },
               "ownerScope": {
                 "type": "object",
@@ -152518,10 +153437,6 @@
                   }
                 ]
               },
-              "proposalDigest": {
-                "type": "string",
-                "pattern": "^sha256:[a-f0-9]{64}$"
-              },
               "knowledgePageId": {
                 "type": "string",
                 "maxLength": 240,
@@ -152553,6 +153468,7 @@
             },
             "required": [
               "proposalId",
+              "versionNumber",
               "ownerScope",
               "baseRevision",
               "candidateRevision",
@@ -152560,7 +153476,6 @@
               "requestId",
               "decision",
               "actor",
-              "proposalDigest",
               "contentDigest",
               "targetAbsentAtDecision",
               "decidedAt"
@@ -152582,6 +153497,503 @@
         "required": [
           "review",
           "notebookRevision"
+        ],
+        "additionalProperties": false
+      },
+      "knowledge.server.mask.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "pageId": {
+            "type": "string",
+            "maxLength": 240,
+            "pattern": "^(?!(?:.*\\/)?(?:index|log)$)[a-z0-9][a-z0-9._-]{0,63}(?:\\/[a-z0-9][a-z0-9._-]{0,63})*$"
+          },
+          "baseRevision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "confirmationDigest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          }
+        },
+        "required": [
+          "pageId",
+          "baseRevision",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "knowledge.server.mask.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "notebookRevision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "mask": {
+            "type": "object",
+            "properties": {
+              "suppressionId": {
+                "type": "string",
+                "pattern": "^ksup_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "knowledgeBaseId": {
+                "type": "string",
+                "pattern": "^kb_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "pageId": {
+                "type": "string",
+                "maxLength": 240,
+                "pattern": "^(?!(?:.*\\/)?(?:index|log)$)[a-z0-9][a-z0-9._-]{0,63}(?:\\/[a-z0-9][a-z0-9._-]{0,63})*$"
+              },
+              "lastRevision": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048
+              },
+              "actorId": {
+                "type": "string",
+                "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "createdAt": {
+                "type": "string",
+                "minLength": 1
+              },
+              "liftedAt": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "liftedBy": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "liftedRequestId": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "suppressionId",
+              "knowledgeBaseId",
+              "pageId",
+              "lastRevision",
+              "reason",
+              "actorId",
+              "requestId",
+              "createdAt",
+              "liftedAt",
+              "liftedBy",
+              "liftedRequestId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "notebookRevision",
+          "mask"
+        ],
+        "additionalProperties": false
+      },
+      "knowledge.server.unmask.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "pageIds": {
+            "minItems": 1,
+            "maxItems": 256,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 240,
+              "pattern": "^(?!(?:.*\\/)?(?:index|log)$)[a-z0-9][a-z0-9._-]{0,63}(?:\\/[a-z0-9][a-z0-9._-]{0,63})*$"
+            }
+          }
+        },
+        "required": [
+          "pageIds"
+        ],
+        "additionalProperties": false
+      },
+      "knowledge.server.unmask.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "lifted": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "suppressionId": {
+                  "type": "string",
+                  "pattern": "^ksup_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "knowledgeBaseId": {
+                  "type": "string",
+                  "pattern": "^kb_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "pageId": {
+                  "type": "string",
+                  "maxLength": 240,
+                  "pattern": "^(?!(?:.*\\/)?(?:index|log)$)[a-z0-9][a-z0-9._-]{0,63}(?:\\/[a-z0-9][a-z0-9._-]{0,63})*$"
+                },
+                "lastRevision": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048
+                },
+                "actorId": {
+                  "type": "string",
+                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "requestId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "createdAt": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "liftedAt": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "liftedBy": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "liftedRequestId": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "suppressionId",
+                "knowledgeBaseId",
+                "pageId",
+                "lastRevision",
+                "reason",
+                "actorId",
+                "requestId",
+                "createdAt",
+                "liftedAt",
+                "liftedBy",
+                "liftedRequestId"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "lifted"
+        ],
+        "additionalProperties": false
+      },
+      "knowledge.server.masks.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "includeLifted": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 200
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "knowledge.server.masks.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "masks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "suppressionId": {
+                  "type": "string",
+                  "pattern": "^ksup_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "knowledgeBaseId": {
+                  "type": "string",
+                  "pattern": "^kb_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "pageId": {
+                  "type": "string",
+                  "maxLength": 240,
+                  "pattern": "^(?!(?:.*\\/)?(?:index|log)$)[a-z0-9][a-z0-9._-]{0,63}(?:\\/[a-z0-9][a-z0-9._-]{0,63})*$"
+                },
+                "lastRevision": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048
+                },
+                "actorId": {
+                  "type": "string",
+                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "requestId": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "createdAt": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "liftedAt": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "liftedBy": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "liftedRequestId": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "suppressionId",
+                "knowledgeBaseId",
+                "pageId",
+                "lastRevision",
+                "reason",
+                "actorId",
+                "requestId",
+                "createdAt",
+                "liftedAt",
+                "liftedBy",
+                "liftedRequestId"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "masks",
+          "nextCursor"
+        ],
+        "additionalProperties": false
+      },
+      "knowledge.server.restore.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "baseRevision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "fromRevision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "pageIds": {
+            "minItems": 1,
+            "maxItems": 256,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "summary": {
+            "type": "string"
+          },
+          "confirmRemoval": {
+            "type": "boolean",
+            "const": true
+          }
+        },
+        "required": [
+          "baseRevision",
+          "fromRevision",
+          "pageIds",
+          "summary"
+        ],
+        "additionalProperties": false
+      },
+      "knowledge.server.restore.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "const": "published"
+          },
+          "ownerScope": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "server"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "additionalProperties": false
+          },
+          "baseRevision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "notebookRevision": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "changedPageIds": {
+            "maxItems": 256,
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "receiptRef": {
+            "type": "object",
+            "properties": {
+              "operation": {
+                "type": "string",
+                "const": "knowledge.notebook.restore"
+              },
+              "requestId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              "ownerScope": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "server"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "operation",
+              "requestId",
+              "ownerScope"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "outcome",
+          "ownerScope",
+          "baseRevision",
+          "notebookRevision",
+          "changedPageIds",
+          "receiptRef"
         ],
         "additionalProperties": false
       },
@@ -175149,6 +176561,11 @@
                               "type": "string",
                               "minLength": 1
                             },
+                            "versionNumber": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 9007199254740991
+                            },
                             "summary": {
                               "type": "string",
                               "minLength": 1
@@ -178755,6 +180172,11 @@
                       "proposalId": {
                         "type": "string",
                         "minLength": 1
+                      },
+                      "versionNumber": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
                       },
                       "summary": {
                         "type": "string",
@@ -187929,6 +189351,71 @@
                   "type": "string",
                   "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                 }
+              },
+              "knowledgeSchemaChange": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "unchanged",
+                      "changed",
+                      "live_unreadable"
+                    ]
+                  },
+                  "restoredSchemaVersion": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "restoredSchemaDigest": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "replacedSchemaVersion": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "replacedSchemaDigest": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "status",
+                  "restoredSchemaVersion",
+                  "restoredSchemaDigest",
+                  "replacedSchemaVersion",
+                  "replacedSchemaDigest"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -188395,6 +189882,71 @@
                   "type": "string",
                   "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                 }
+              },
+              "knowledgeSchemaChange": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "unchanged",
+                      "changed",
+                      "live_unreadable"
+                    ]
+                  },
+                  "restoredSchemaVersion": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "restoredSchemaDigest": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "replacedSchemaVersion": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "replacedSchemaDigest": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "status",
+                  "restoredSchemaVersion",
+                  "restoredSchemaDigest",
+                  "replacedSchemaVersion",
+                  "replacedSchemaDigest"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -188870,6 +190422,71 @@
                   "type": "string",
                   "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                 }
+              },
+              "knowledgeSchemaChange": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "unchanged",
+                      "changed",
+                      "live_unreadable"
+                    ]
+                  },
+                  "restoredSchemaVersion": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "restoredSchemaDigest": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "replacedSchemaVersion": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "replacedSchemaDigest": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "status",
+                  "restoredSchemaVersion",
+                  "restoredSchemaDigest",
+                  "replacedSchemaVersion",
+                  "replacedSchemaDigest"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -189426,6 +191043,71 @@
                   "type": "string",
                   "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                 }
+              },
+              "knowledgeSchemaChange": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "unchanged",
+                      "changed",
+                      "live_unreadable"
+                    ]
+                  },
+                  "restoredSchemaVersion": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "restoredSchemaDigest": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "replacedSchemaVersion": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "replacedSchemaDigest": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "status",
+                  "restoredSchemaVersion",
+                  "restoredSchemaDigest",
+                  "replacedSchemaVersion",
+                  "replacedSchemaDigest"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -189997,6 +191679,71 @@
                   "type": "string",
                   "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                 }
+              },
+              "knowledgeSchemaChange": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "unchanged",
+                      "changed",
+                      "live_unreadable"
+                    ]
+                  },
+                  "restoredSchemaVersion": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "restoredSchemaDigest": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "replacedSchemaVersion": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "replacedSchemaDigest": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "status",
+                  "restoredSchemaVersion",
+                  "restoredSchemaDigest",
+                  "replacedSchemaVersion",
+                  "replacedSchemaDigest"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -190505,6 +192252,71 @@
                   "type": "string",
                   "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                 }
+              },
+              "knowledgeSchemaChange": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "unchanged",
+                      "changed",
+                      "live_unreadable"
+                    ]
+                  },
+                  "restoredSchemaVersion": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "restoredSchemaDigest": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "replacedSchemaVersion": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "replacedSchemaDigest": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "status",
+                  "restoredSchemaVersion",
+                  "restoredSchemaDigest",
+                  "replacedSchemaVersion",
+                  "replacedSchemaDigest"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -195010,5 +196822,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:045722df260fcd8be6c0bec413ce8a28a08b397408ccec63e0cd4294a278c2a7"
+  "x-openkit-source-digest": "sha256:4bc82f258845c32011655f75573cf17c827f3ae0bfbf8f634b4cfdbb9e0115ab"
 }
