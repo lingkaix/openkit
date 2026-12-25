@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -46,7 +47,9 @@ use crate::durable_store::{
     ImageBackendImportOutcome, ResolvedImport, oci_manifest_digest, read_bounded_tar_member,
     resolve_import_archive, test_oci_archive, verify_raw_import_names,
 };
-use crate::durable_store::{ImageStore, StoreError, StoreLineage};
+use crate::durable_store::{
+    ImageStore, StoreError, StoreLineage, WritebackPacer, evict_read_cache,
+};
 use crate::exec_core::ExecutorOutcome;
 use crate::exec_core::{AttemptGrant, AttemptLoans, AttemptResidue, AttemptReturns};
 use crate::exec_core::{AttemptHandle, AttemptWorkResult, BlockingError};
@@ -120,6 +123,13 @@ fn acquisition_error_for_store(error: StoreError) -> AcquisitionError {
     match error {
         StoreError::Io(error) => AcquisitionError::Io(error.at_stage(ImageIoStage::StoreAdmit)),
         _ => AcquisitionError::InvalidOciResult,
+    }
+}
+
+fn store_error_for_acquisition(error: AcquisitionError) -> StoreError {
+    match error {
+        AcquisitionError::Io(error) => StoreError::Io(error),
+        _ => StoreError::DigestMismatch,
     }
 }
 
@@ -372,27 +382,38 @@ impl RegistryAcquisition {
             .await
             .map_err(|_| AcquisitionError::Backend)
             .and_then(|result| result);
+        let admit_result = match staged {
+            Ok(StagedArchive::Retained(digest)) => Ok(digest),
+            Ok(StagedArchive::Fresh {
+                digest,
+                descriptor_sizes,
+            }) => (|| {
+                deadline.check().map_err(|_| AcquisitionError::Backend)?;
+                let expected_size =
+                    registry_layout_archive_size(staging_root, &digest, &descriptor_sizes)
+                        .map_err(|error| error.at_io_stage(ImageIoStage::Archive))?;
+                store
+                    .admit_staged_oci_archive(
+                        &digest,
+                        expected_size,
+                        StoreLineage::Registry(self.reference.whole()),
+                        acquired_at,
+                        |writer| {
+                            write_registry_layout(staging_root, &digest, &descriptor_sizes, writer)
+                                .map_err(store_error_for_acquisition)
+                        },
+                    )
+                    .map_err(acquisition_error_for_store)?;
+                Ok(digest)
+            })(),
+            Err(error) => Err(error),
+        };
         let cleanup_result = match fs::remove_dir_all(staging_root) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(AcquisitionError::io_at(ImageIoStage::Cleanup, error)),
         };
-        let staged = staged?;
-        deadline.check().map_err(|_| AcquisitionError::Backend)?;
-        let digest = match staged {
-            StagedArchive::Retained(digest) => digest,
-            StagedArchive::Fresh { digest, archive } => {
-                store
-                    .admit_oci_file(
-                        &digest,
-                        archive,
-                        StoreLineage::Registry(self.reference.whole()),
-                        acquired_at,
-                    )
-                    .map_err(acquisition_error_for_store)?;
-                digest
-            }
-        };
+        let digest = admit_result?;
         cleanup_result?;
         Ok(digest)
     }
@@ -484,12 +505,12 @@ impl RegistryAcquisition {
     ) -> Result<StagedArchive, AcquisitionError> {
         let raw_manifest = self.fetch_verified_manifest(deadline, bearer_token).await?;
         if pulled_document_kind(&raw_manifest)? == DocumentKind::Image {
-            let archive = self
-                .retrieve_registry_archive(deadline, staging_root, &raw_manifest, client)
+            let descriptor_sizes = self
+                .retrieve_registry_layout(deadline, staging_root, &raw_manifest, client)
                 .await?;
             return Ok(StagedArchive::Fresh {
                 digest: self.digest.clone(),
-                archive,
+                descriptor_sizes,
             });
         }
         let (os, architecture) = OciArchive::host_oci_platform()?;
@@ -531,12 +552,12 @@ impl RegistryAcquisition {
         if pulled_document_kind(&child_manifest)? != DocumentKind::Image {
             return Err(AcquisitionError::InvalidOciResult);
         }
-        let archive = child
-            .retrieve_registry_archive(deadline, staging_root, &child_manifest, client)
+        let descriptor_sizes = child
+            .retrieve_registry_layout(deadline, staging_root, &child_manifest, client)
             .await?;
         Ok(StagedArchive::Fresh {
             digest: selected.digest,
-            archive,
+            descriptor_sizes,
         })
     }
 
@@ -573,14 +594,14 @@ impl RegistryAcquisition {
         Ok(raw_manifest)
     }
 
-    /// Retrieves and stages the exact graph without touching the store or backend.
-    async fn retrieve_registry_archive(
+    /// Retrieves and stages verified blobs without writing an intermediate `result.oci.tar` copy.
+    async fn retrieve_registry_layout(
         &self,
         deadline: &ExecDeadline,
         staging_root: &Path,
         raw_manifest: &[u8],
         client: Option<&Client>,
-    ) -> Result<File, AcquisitionError> {
+    ) -> Result<BTreeMap<String, u64>, AcquisitionError> {
         deadline.check().map_err(|_| AcquisitionError::Backend)?;
         self.verify_content(raw_manifest)?;
         let manifest = OciArchive::parse_image_manifest(raw_manifest)?;
@@ -606,19 +627,23 @@ impl RegistryAcquisition {
                 .mode(0o600)
                 .open(&partial_path)
                 .map_err(|error| AcquisitionError::io_at(ImageIoStage::BlobOpen, error))?;
-            let mut writer = BoundedBlobWriter::new(tokio::fs::File::from_std(file), declared_size);
+            let pace_file = Arc::new(
+                file.try_clone()
+                    .map_err(|error| AcquisitionError::io_at(ImageIoStage::BlobOpen, error))?,
+            );
+            let mut writer =
+                BoundedBlobWriter::new(tokio::fs::File::from_std(file), pace_file, declared_size);
             self.pull_registry_blob(deadline, client, descriptor, &mut writer)
                 .await?;
-            writer.sync_all().await?;
-            if writer.written() != declared_size {
+            let (written, actual_digest) = writer.finish_and_digest().await?;
+            if written != declared_size || actual_digest != descriptor.digest {
                 return Err(AcquisitionError::InvalidOciResult);
             }
             fs::rename(partial_path, final_path)
                 .map_err(|error| AcquisitionError::io_at(ImageIoStage::BlobRename, error))?;
         }
         deadline.check().map_err(|_| AcquisitionError::Backend)?;
-        archive_registry_layout(staging_root, &self.digest, &descriptor_sizes)
-            .map_err(|error| error.at_io_stage(ImageIoStage::Archive))
+        Ok(descriptor_sizes)
     }
 
     /// Transfers one size-bounded blob and preserves local writer failures.
@@ -833,8 +858,11 @@ enum DocumentKind {
 enum StagedArchive {
     /// The selected manifest digest is already in the store.
     Retained(String),
-    /// A new single-manifest archive to admit under `digest`.
-    Fresh { digest: String, archive: File },
+    /// A new single-manifest layout staged in `staging_root`, ready to stream directly into the store.
+    Fresh {
+        digest: String,
+        descriptor_sizes: BTreeMap<String, u64>,
+    },
 }
 
 /// Returns the host OCI platform for a supported NanoHost target.
@@ -928,9 +956,15 @@ fn write_new_private_file(path: &Path, contents: &[u8]) -> Result<(), Acquisitio
     Ok(())
 }
 
-/// Async file writer that rejects a registry response beyond its descriptor size.
+/// Async file writer that rejects a registry response beyond its descriptor size,
+/// computes the SHA-256 digest while streaming, and paces writeback in 4 MiB windows
+/// off the async executor so scratch downloads do not stall SQLite fsyncs.
 struct BoundedBlobWriter {
     file: tokio::fs::File,
+    pace_file: Arc<File>,
+    pacer: WritebackPacer,
+    pace_task: Option<tokio::task::JoinHandle<()>>,
+    hasher: Sha256,
     written: u64,
     limit: u64,
     limit_exceeded: bool,
@@ -938,26 +972,33 @@ struct BoundedBlobWriter {
 
 impl BoundedBlobWriter {
     /// Wraps one fresh partial blob file with its exact descriptor ceiling.
-    fn new(file: tokio::fs::File, limit: u64) -> Self {
+    fn new(file: tokio::fs::File, pace_file: Arc<File>, limit: u64) -> Self {
         Self {
             file,
+            pace_file,
+            pacer: WritebackPacer::default(),
+            pace_task: None,
+            hasher: Sha256::new(),
             written: 0,
             limit,
             limit_exceeded: false,
         }
     }
 
-    /// Returns the successfully written byte count.
-    fn written(&self) -> u64 {
-        self.written
-    }
-
-    /// Flushes blob bytes and metadata to stable storage.
-    async fn sync_all(&self) -> Result<(), AcquisitionError> {
-        self.file
-            .sync_all()
+    /// Flushes buffered writes, finishes advisory page-cache eviction (without an ephemeral
+    /// scratch `fsync`), and returns `(written_bytes, sha256_digest)`.
+    async fn finish_and_digest(mut self) -> Result<(u64, String), AcquisitionError> {
+        if let Some(handle) = self.pace_task.take() {
+            let _ = handle.await;
+        }
+        tokio::io::AsyncWriteExt::flush(&mut self.file)
             .await
-            .map_err(|error| AcquisitionError::io_at(ImageIoStage::BlobSync, error))
+            .map_err(|error| AcquisitionError::io_at(ImageIoStage::BlobWrite, error))?;
+        let pace_file = self.pace_file;
+        let mut pacer = self.pacer;
+        let _ = tokio::task::spawn_blocking(move || pacer.finish_fd(pace_file.as_raw_fd())).await;
+        let digest = format!("sha256:{:x}", self.hasher.finalize());
+        Ok((self.written, digest))
     }
 }
 
@@ -968,6 +1009,14 @@ impl AsyncWrite for BoundedBlobWriter {
         context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if let Some(handle) = self.pace_task.as_mut() {
+            match Pin::new(handle).poll(context) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(_) => {
+                    self.pace_task = None;
+                }
+            }
+        }
         let remaining = self.limit.saturating_sub(self.written);
         if remaining == 0 && !buffer.is_empty() {
             self.limit_exceeded = true;
@@ -982,6 +1031,13 @@ impl AsyncWrite for BoundedBlobWriter {
         match Pin::new(&mut self.file).poll_write(context, &buffer[..chunk]) {
             Poll::Ready(Ok(written)) => {
                 self.written += written as u64;
+                self.hasher.update(&buffer[..written]);
+                if let Some(step) = self.pacer.record_written(written as u64) {
+                    let pace_file = Arc::clone(&self.pace_file);
+                    self.pace_task = Some(tokio::task::spawn_blocking(move || {
+                        WritebackPacer::execute_step(pace_file.as_raw_fd(), step);
+                    }));
+                }
                 Poll::Ready(Ok(written))
             }
             result => result,
@@ -990,11 +1046,27 @@ impl AsyncWrite for BoundedBlobWriter {
 
     /// Flushes the underlying partial blob file.
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(handle) = self.pace_task.as_mut() {
+            match Pin::new(handle).poll(context) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(_) => {
+                    self.pace_task = None;
+                }
+            }
+        }
         Pin::new(&mut self.file).poll_flush(context)
     }
 
     /// Shuts down the underlying partial blob file.
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(handle) = self.pace_task.as_mut() {
+            match Pin::new(handle).poll(context) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(_) => {
+                    self.pace_task = None;
+                }
+            }
+        }
         Pin::new(&mut self.file).poll_shutdown(context)
     }
 }
@@ -3461,12 +3533,11 @@ pub async fn run_image_attempt(
     }
 }
 
-/// Archives one verified minimal layout in the fixed uncompressed OCI tar shape.
-fn archive_registry_layout(
-    staging_root: &Path,
+/// Returns the ordered deterministic OCI archive member paths for a staged layout.
+fn registry_layout_members(
     manifest_digest: &str,
     descriptor_sizes: &BTreeMap<String, u64>,
-) -> Result<File, AcquisitionError> {
+) -> Result<Vec<String>, AcquisitionError> {
     let mut members = vec!["oci-layout".to_string(), "index.json".to_string()];
     members.push(format!(
         "blobs/sha256/{}",
@@ -3478,18 +3549,55 @@ fn archive_registry_layout(
             .map(|digest| OciArchive::digest_hex(digest).map(|stem| format!("blobs/sha256/{stem}")))
             .collect::<Result<Vec<_>, _>>()?,
     );
-    let archive_path = staging_root.join("result.oci.tar");
-    let mut archive = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&archive_path)?;
+    Ok(members)
+}
+
+/// Computes the exact deterministic ustar archive size for a staged registry layout before writing.
+fn registry_layout_archive_size(
+    staging_root: &Path,
+    manifest_digest: &str,
+    descriptor_sizes: &BTreeMap<String, u64>,
+) -> Result<u64, AcquisitionError> {
     let mut archive_size = 0_u64;
-    for member in members {
+    for member in registry_layout_members(manifest_digest, descriptor_sizes)? {
+        if !member.is_ascii() || member.len() > 100 {
+            return Err(AcquisitionError::InvalidOciResult);
+        }
+        let metadata = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(staging_root.join(&member))?
+            .metadata()?;
+        if !metadata.is_file() {
+            return Err(AcquisitionError::InvalidOciResult);
+        }
+        let contents_len = metadata.len();
+        let required = 512_u64
+            .checked_add(contents_len)
+            .and_then(|size| size.checked_add((512 - contents_len % 512) % 512))
+            .ok_or(AcquisitionError::InvalidOciResult)?;
+        archive_size = archive_size
+            .checked_add(required)
+            .filter(|size| *size <= crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES)
+            .ok_or(AcquisitionError::InvalidOciResult)?;
+    }
+    archive_size
+        .checked_add(1024)
+        .filter(|size| *size <= crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES)
+        .ok_or(AcquisitionError::InvalidOciResult)
+}
+
+/// Streams one verified minimal layout directly into `archive` in the fixed uncompressed OCI tar shape.
+fn write_registry_layout<W: Write>(
+    staging_root: &Path,
+    manifest_digest: &str,
+    descriptor_sizes: &BTreeMap<String, u64>,
+    archive: &mut W,
+) -> Result<u64, AcquisitionError> {
+    let mut archive_size = 0_u64;
+    for member in registry_layout_members(manifest_digest, descriptor_sizes)? {
         append_tar_file(
-            &mut archive,
+            archive,
             &staging_root.join(&member),
             &member,
             &mut archive_size,
@@ -3500,11 +3608,7 @@ fn archive_registry_layout(
         .filter(|size| *size <= crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES)
         .ok_or(AcquisitionError::InvalidOciResult)?;
     archive.write_all(&[0_u8; 1024])?;
-    archive.sync_all()?;
-    sync_dir(staging_root)?;
-    archive.seek(SeekFrom::Start(0))?;
-    debug_assert_eq!(archive.metadata()?.len(), archive_size);
-    Ok(archive)
+    Ok(archive_size)
 }
 
 #[cfg(test)]
@@ -3513,14 +3617,17 @@ fn archived_layout_digest(
     manifest_digest: &str,
     descriptor_sizes: &BTreeMap<String, u64>,
 ) -> Result<String, AcquisitionError> {
-    let mut archive = archive_registry_layout(staging_root, manifest_digest, descriptor_sizes)?;
-    fs::remove_file(staging_root.join("result.oci.tar"))?;
-    OciArchive::verify_oci_archive(&mut archive, None).map(|verified| verified.digest)
+    let mut bytes = Vec::new();
+    let written =
+        write_registry_layout(staging_root, manifest_digest, descriptor_sizes, &mut bytes)?;
+    debug_assert_eq!(bytes.len() as u64, written);
+    OciArchive::verify_oci_archive(&mut std::io::Cursor::new(bytes), None)
+        .map(|verified| verified.digest)
 }
 
 /// Appends one regular file to a deterministic ustar archive in bounded chunks.
-fn append_tar_file(
-    archive: &mut File,
+fn append_tar_file<W: Write>(
+    archive: &mut W,
     source_path: &Path,
     name: &str,
     archive_size: &mut u64,
@@ -3548,6 +3655,7 @@ fn append_tar_file(
     let header = regular_tar_header(name, contents_len)?;
     archive.write_all(&header)?;
     let copied = OciArchive::copy_reader(&mut source, archive, contents_len)?;
+    evict_read_cache(&source);
     if copied != contents_len {
         return Err(AcquisitionError::InvalidOciResult);
     }
@@ -6899,5 +7007,105 @@ mod tests {
             } if cause == "cancelled"
         ));
         assert_eq!(notice_inspect.residue(), AttemptResidue::None);
+    }
+
+    #[tokio::test]
+    async fn registry_acquisition_streams_without_scratch_tar_and_rejects_corrupt_blob() {
+        let root = test_root("registry-direct-stream");
+        let store = open_store(&root);
+        let config = br#"{"architecture":"arm64","os":"linux","config":{"User":"1000:1000","WorkingDir":"/workspace","Labels":{"org.openkit.worker-runtime.family":"openkit-worker","org.openkit.worker-runtime.version":"1"}}}"#.to_vec();
+        // > 5 MiB layer crosses the 4 MiB BoundedBlobWriter + PacedFileWriter sliding window.
+        let layer = vec![0x3c_u8; 5 * 1024 * 1024 + 4096];
+        let config_digest = digest(&config);
+        let layer_digest = digest(&layer);
+        let raw_manifest = raw_image_manifest(
+            "application/vnd.oci.image.manifest.v1+json",
+            &config_digest,
+            config.len(),
+            &layer_digest,
+            layer.len(),
+        );
+        let manifest_digest = digest(&raw_manifest);
+
+        let bad_layer = vec![0x99_u8; 4096];
+        let fake_digest = digest(b"expected-different-bytes");
+        let bad_manifest = raw_image_manifest(
+            "application/vnd.oci.image.manifest.v1+json",
+            &config_digest,
+            config.len(),
+            &fake_digest,
+            bad_layer.len(),
+        );
+        let bad_manifest_digest = digest(&bad_manifest);
+
+        super::install_registry_fixture(
+            BTreeMap::from([
+                (manifest_digest.clone(), raw_manifest.clone()),
+                (bad_manifest_digest.clone(), bad_manifest.clone()),
+            ]),
+            BTreeMap::from([
+                (config_digest.clone(), config),
+                (layer_digest.clone(), layer),
+                (fake_digest.clone(), bad_layer),
+            ]),
+        );
+
+        let registries = BTreeSet::from(["ghcr.io".to_string()]);
+        let acquisition = RegistryAcquisition::validate(
+            super::AcquisitionTrigger::AuthorizedAttempt,
+            &format!("ghcr.io/example/worker-direct@{manifest_digest}"),
+            &registries,
+        )
+        .expect("pinned reference");
+
+        // 1. retrieve_registry_layout stages blobs without creating an intermediate result.oci.tar.
+        let staging_only = root.join("staging-only");
+        let deadline =
+            super::ExecDeadline::from_std_deadline(Instant::now() + Duration::from_secs(30));
+        let descriptor_sizes = acquisition
+            .retrieve_registry_layout(&deadline, &staging_only, &raw_manifest, None)
+            .await
+            .expect("staged layout");
+        assert!(
+            !staging_only.join("result.oci.tar").exists(),
+            "registry staging must not write an intermediate result.oci.tar copy"
+        );
+        assert_eq!(descriptor_sizes.len(), 2);
+        fs::remove_dir_all(&staging_only).expect("clean staging-only");
+
+        // 2. Full acquisition streams directly into ImageStore and passes full verification.
+        let staging_full = root.join("staging-full");
+        let admitted = acquisition
+            .acquire_with_deadline(&deadline, &staging_full, &store, 77)
+            .await
+            .expect("direct acquisition succeeds");
+        assert_eq!(admitted, manifest_digest);
+        assert!(
+            !staging_full.exists(),
+            "staging root must be cleaned after direct admission"
+        );
+        let mut verified = store
+            .read_verified(&manifest_digest)
+            .expect("verified image in store");
+        assert!(verified.metadata().expect("metadata").len() > 5 * 1024 * 1024);
+        let _ = verified.seek(SeekFrom::Start(0));
+
+        // 3. Corrupted blob fails immediately during retrieve_registry_layout before touching store.
+        let bad_acquisition = RegistryAcquisition::validate(
+            super::AcquisitionTrigger::AuthorizedAttempt,
+            &format!("ghcr.io/example/worker-corrupt@{bad_manifest_digest}"),
+            &registries,
+        )
+        .expect("pinned bad reference");
+        let staging_bad = root.join("staging-bad");
+        assert_eq!(
+            bad_acquisition
+                .retrieve_registry_layout(&deadline, &staging_bad, &bad_manifest, None)
+                .await,
+            Err(AcquisitionError::InvalidOciResult)
+        );
+        super::clear_registry_fixture();
+        let _ = fs::remove_dir_all(&staging_bad);
+        let _ = fs::remove_dir_all(&root);
     }
 }

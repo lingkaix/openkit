@@ -6,7 +6,6 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path};
 use std::time::{Duration, Instant};
@@ -143,7 +142,6 @@ pub enum ImageIoStage {
     Staging,
     BlobOpen,
     BlobWrite,
-    BlobSync,
     BlobRename,
     Archive,
     Cleanup,
@@ -158,7 +156,6 @@ impl ImageIoStage {
             Self::Staging => "staging",
             Self::BlobOpen => "blob_open",
             Self::BlobWrite => "blob_write",
-            Self::BlobSync => "blob_sync",
             Self::BlobRename => "blob_rename",
             Self::Archive => "archive",
             Self::Cleanup => "cleanup",
@@ -1379,9 +1376,9 @@ pub fn import_projection_size(
 /// Streams one selected archive directly into the store's already attributed staging file.
 ///
 /// Rechecks referenced bytes while copying so a changed source cannot be published.
-pub fn write_import_projection<R: Read + Seek>(
+pub fn write_import_projection<R: Read + Seek, W: Write>(
     source: &mut R,
-    output: &mut File,
+    output: &mut W,
     digest: &str,
     manifest: &[u8],
     descriptor_sizes: &BTreeMap<String, u64>,

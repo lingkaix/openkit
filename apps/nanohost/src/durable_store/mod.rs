@@ -23,7 +23,8 @@ pub(crate) use image_backend::{
 };
 
 pub(crate) use image_store::{
-    ImageStore, LocalArchiveError, StoreEntryStatus, StoreError, StoreLineage,
+    ImageStore, LocalArchiveError, StoreEntryStatus, StoreError, StoreLineage, WritebackPacer,
+    evict_read_cache,
 };
 
 #[cfg(test)]

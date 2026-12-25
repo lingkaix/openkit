@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
@@ -25,6 +26,179 @@ const CREDENTIAL_ROOT: &str = "/var/lib/openkit/nanohost-credentials";
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const INDEX_MAX_BYTES: u64 = 512 * 1024;
 const INDEX_FORMAT_VERSION: &str = "1";
+
+/// Sliding writeback window (4 MiB) used to pace bulk image writes so dirty page cache stays
+/// bounded and does not stall Core's small SQLite fsyncs on shared filesystems.
+pub(crate) const WRITEBACK_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+
+/// One completed writeback pacing window: kick async writeback on `[kick_offset, kick_offset + kick_len)`
+/// and wait+evict on the preceding window if one exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WritebackStep {
+    pub(crate) kick_offset: u64,
+    pub(crate) kick_len: u64,
+    pub(crate) wait_range: Option<(u64, u64)>,
+}
+
+/// Sliding-window incremental writeback and page-cache eviction state for bulk image writes.
+#[derive(Debug, Default)]
+pub(crate) struct WritebackPacer {
+    written: u64,
+    last_flushed: u64,
+    prev_window_start: Option<u64>,
+}
+
+impl WritebackPacer {
+    /// Records `bytes` written sequentially and returns a pacing step when a 4 MiB window closes.
+    pub(crate) fn record_written(&mut self, bytes: u64) -> Option<WritebackStep> {
+        self.written = self.written.saturating_add(bytes);
+        if self.written.saturating_sub(self.last_flushed) < WRITEBACK_WINDOW_BYTES {
+            return None;
+        }
+        let kick_offset = self.last_flushed;
+        let kick_len = self.written - self.last_flushed;
+        let wait_range = self
+            .prev_window_start
+            .map(|start| (start, kick_offset - start));
+        self.prev_window_start = Some(kick_offset);
+        self.last_flushed = self.written;
+        Some(WritebackStep {
+            kick_offset,
+            kick_len,
+            wait_range,
+        })
+    }
+
+    /// Executes one pacing step against `fd`. Non-fatal advisory calls; final durability stays in `sync_all`.
+    pub(crate) fn execute_step(fd: RawFd, step: WritebackStep) {
+        #[cfg(target_os = "linux")]
+        {
+            if let (Ok(offset), Ok(len)) = (
+                libc::off64_t::try_from(step.kick_offset),
+                libc::off64_t::try_from(step.kick_len),
+            ) {
+                unsafe {
+                    let _ = libc::sync_file_range(fd, offset, len, libc::SYNC_FILE_RANGE_WRITE);
+                }
+            }
+            if let Some((wait_start, wait_len)) = step.wait_range
+                && let (Ok(offset), Ok(len)) = (
+                    libc::off64_t::try_from(wait_start),
+                    libc::off64_t::try_from(wait_len),
+                )
+            {
+                unsafe {
+                    let _ = libc::sync_file_range(
+                        fd,
+                        offset,
+                        len,
+                        libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                            | libc::SYNC_FILE_RANGE_WRITE
+                            | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+                    );
+                }
+                if let (Ok(adv_off), Ok(adv_len)) = (
+                    libc::off_t::try_from(wait_start),
+                    libc::off_t::try_from(wait_len),
+                ) {
+                    unsafe {
+                        let _ =
+                            libc::posix_fadvise(fd, adv_off, adv_len, libc::POSIX_FADV_DONTNEED);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (fd, step);
+        }
+    }
+
+    /// Waits for any remaining in-flight window and drops written pages from the page cache.
+    pub(crate) fn finish_fd(&mut self, fd: RawFd) {
+        #[cfg(target_os = "linux")]
+        {
+            let tail_start = self.prev_window_start.unwrap_or(self.last_flushed);
+            if self.written > tail_start
+                && let (Ok(offset), Ok(len)) = (
+                    libc::off64_t::try_from(tail_start),
+                    libc::off64_t::try_from(self.written - tail_start),
+                )
+            {
+                unsafe {
+                    let _ = libc::sync_file_range(
+                        fd,
+                        offset,
+                        len,
+                        libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                            | libc::SYNC_FILE_RANGE_WRITE
+                            | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+                    );
+                }
+            }
+            if self.written > 0
+                && let Ok(adv_len) = libc::off_t::try_from(self.written)
+            {
+                unsafe {
+                    let _ = libc::posix_fadvise(fd, 0, adv_len, libc::POSIX_FADV_DONTNEED);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = fd;
+        }
+        self.prev_window_start = None;
+        self.last_flushed = self.written;
+    }
+}
+
+/// Drops sequential read-ahead pages for a finished source file from the Linux page cache.
+pub(crate) fn evict_read_cache(file: &File) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+    }
+}
+
+/// Sequential `Write` adapter that paces writes to one `File` with `WritebackPacer`.
+pub(crate) struct PacedFileWriter<'a> {
+    file: &'a mut File,
+    pacer: WritebackPacer,
+}
+
+impl<'a> PacedFileWriter<'a> {
+    /// Wraps one destination file with 4 MiB sliding-window writeback pacing.
+    pub(crate) fn new(file: &'a mut File) -> Self {
+        Self {
+            file,
+            pacer: WritebackPacer::default(),
+        }
+    }
+
+    /// Drains any remaining writeback window and evicts written pages from page cache.
+    pub(crate) fn finish(mut self) {
+        self.pacer.finish_fd(self.file.as_raw_fd());
+    }
+}
+
+impl Write for PacedFileWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(buf)?;
+        if let Some(step) = self.pacer.record_written(written as u64) {
+            WritebackPacer::execute_step(self.file.as_raw_fd(), step);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
 
 /// Local, non-authoritative acquisition lineage retained with one entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,15 +514,84 @@ impl ImageStore {
         let staged_path = self.content_root.join(format!("{stem}.content.tmp"));
         let mut staged = open_new_private(&staged_path)?;
         source.seek(SeekFrom::Start(0))?;
-        let copied = match copy_bounded(&mut source, &mut staged, source_metadata.len()) {
-            Ok(copied) => copied,
-            Err(error) => {
-                let _ = fs::remove_file(&staged_path);
-                let _ = sync_dir(&self.content_root);
-                return Err(error);
+        let copied = {
+            let mut paced = PacedFileWriter::new(&mut staged);
+            let result = copy_bounded(&mut source, &mut paced, source_metadata.len());
+            if result.is_ok() {
+                paced.finish();
+            }
+            evict_read_cache(&source);
+            match result {
+                Ok(copied) => copied,
+                Err(error) => {
+                    let _ = fs::remove_file(&staged_path);
+                    let _ = sync_dir(&self.content_root);
+                    return Err(error);
+                }
             }
         };
         if copied != source_metadata.len() {
+            let _ = fs::remove_file(&staged_path);
+            let _ = sync_dir(&self.content_root);
+            return Err(StoreError::DigestMismatch);
+        }
+        self.publish_staged_locked(digest, &mut staged, lineage, acquired_at)
+    }
+
+    /// Streams one verified OCI archive directly into the staged store file under the root lock,
+    /// avoiding an intermediate archive copy while preserving full capacity, digest, and durability
+    /// checks.
+    pub(crate) fn admit_staged_oci_archive<F>(
+        &self,
+        digest: &str,
+        expected_size: u64,
+        lineage: StoreLineage,
+        acquired_at: u64,
+        write_archive: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnOnce(&mut PacedFileWriter<'_>) -> Result<u64, StoreError>,
+    {
+        validate_digest(digest)?;
+        if expected_size == 0 || expected_size > crate::contract::Contract::IMAGE_ARCHIVE_MAX_BYTES
+        {
+            return Err(StoreError::DigestMismatch);
+        }
+        let _lock = self.try_lock()?;
+        match self.open_verified_locked(digest, None) {
+            Ok(_) => return Ok(()),
+            Err(StoreError::Missing | StoreError::Corrupt | StoreError::InvalidMetadata) => {}
+            Err(error) => return Err(error),
+        }
+        if self.recover_retained_locked(digest, lineage.clone(), acquired_at)? {
+            return Ok(());
+        }
+        let capacity = self.capacity_locked()?;
+        let used = self.physical_usage_locked()?;
+        let projected = used
+            .checked_add(expected_size)
+            .ok_or(StoreError::Capacity)?;
+        if projected > capacity {
+            return Err(StoreError::Capacity);
+        }
+        let stem = digest_stem(digest)?;
+        let staged_path = self.content_root.join(format!("{stem}.content.tmp"));
+        let mut staged = open_new_private(&staged_path)?;
+        let written = {
+            let mut paced = PacedFileWriter::new(&mut staged);
+            match write_archive(&mut paced) {
+                Ok(written) => {
+                    paced.finish();
+                    written
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&staged_path);
+                    let _ = sync_dir(&self.content_root);
+                    return Err(error);
+                }
+            }
+        };
+        if written != expected_size || staged.metadata()?.len() != expected_size {
             let _ = fs::remove_file(&staged_path);
             let _ = sync_dir(&self.content_root);
             return Err(StoreError::DigestMismatch);
@@ -419,16 +662,24 @@ impl ImageStore {
             .content_root
             .join(format!("{}.content.tmp", digest_stem(&digest)?));
         let mut staged = open_new_private(&staged_path)?;
-        if let Err(error) = write_import_projection(
-            &mut source,
-            &mut staged,
-            &digest,
-            &manifest,
-            &descriptor_sizes,
-        ) {
-            let _ = fs::remove_file(&staged_path);
-            let _ = sync_dir(&self.content_root);
-            return Err(error.into());
+        {
+            let mut paced = PacedFileWriter::new(&mut staged);
+            let projection = write_import_projection(
+                &mut source,
+                &mut paced,
+                &digest,
+                &manifest,
+                &descriptor_sizes,
+            );
+            if projection.is_ok() {
+                paced.finish();
+            }
+            evict_read_cache(&source);
+            if let Err(error) = projection {
+                let _ = fs::remove_file(&staged_path);
+                let _ = sync_dir(&self.content_root);
+                return Err(error.into());
+            }
         }
         if staged.metadata().map_err(StoreError::from)?.len() != size {
             let _ = fs::remove_file(&staged_path);
@@ -1167,7 +1418,7 @@ mod tests {
 
     use super::{
         IMAGE_STORE_DEFAULT_CAPACITY_BYTES, ImageStore, StoreEntry, StoreEntryStatus, StoreError,
-        StoreLineage,
+        StoreLineage, WRITEBACK_WINDOW_BYTES, WritebackPacer, WritebackStep,
     };
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -1753,5 +2004,85 @@ mod tests {
                 "network surface {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn writeback_pacer_steps_every_4mib_and_admit_staged_oci_archive_publishes_and_cleans_failures()
+    {
+        // Prove sliding-window boundaries across > 9 MiB: first step kicks [0, 4 MiB) without
+        // waiting; second step kicks [4 MiB, 8 MiB) and waits+evicts [0, 4 MiB).
+        let mut pacer = WritebackPacer::default();
+        assert_eq!(pacer.record_written(WRITEBACK_WINDOW_BYTES - 1), None);
+        assert_eq!(
+            pacer.record_written(1),
+            Some(WritebackStep {
+                kick_offset: 0,
+                kick_len: WRITEBACK_WINDOW_BYTES,
+                wait_range: None,
+            })
+        );
+        assert_eq!(
+            pacer.record_written(WRITEBACK_WINDOW_BYTES + 128),
+            Some(WritebackStep {
+                kick_offset: WRITEBACK_WINDOW_BYTES,
+                kick_len: WRITEBACK_WINDOW_BYTES + 128,
+                wait_range: Some((0, WRITEBACK_WINDOW_BYTES)),
+            })
+        );
+        assert_eq!(pacer.record_written(1024), None);
+
+        // Prove admit_staged_oci_archive publishes a real > 5 MiB archive crossing the 4 MiB window.
+        let root = fixture_root();
+        let store = open_store(&root);
+        let large_layer = vec![0x5a_u8; (WRITEBACK_WINDOW_BYTES as usize) + 1_048_576];
+        let archive = super::test_oci_archive(&large_layer);
+        let digest = super::oci_manifest_digest(&archive).expect("large fixture digest");
+        store
+            .admit_staged_oci_archive(
+                &digest,
+                archive.len() as u64,
+                StoreLineage::Registry(format!("ghcr.io/example/worker@{digest}")),
+                42,
+                |writer| {
+                    writer.write_all(&archive)?;
+                    Ok(archive.len() as u64)
+                },
+            )
+            .expect("staged archive admission succeeds");
+        let mut verified = store.read_verified(&digest).expect("read verified");
+        let mut bytes = Vec::new();
+        verified.read_to_end(&mut bytes).expect("read bytes");
+        assert_eq!(bytes, archive);
+
+        // Prove a size mismatch removes the .content.tmp residue and refuses admission.
+        let bad_archive = super::test_oci_archive(b"short-layer");
+        let bad_digest = super::oci_manifest_digest(&bad_archive).expect("bad fixture digest");
+        assert_eq!(
+            store.admit_staged_oci_archive(
+                &bad_digest,
+                (bad_archive.len() as u64) + 512,
+                StoreLineage::Registry(format!("ghcr.io/example/worker@{bad_digest}")),
+                43,
+                |writer| {
+                    writer.write_all(&bad_archive)?;
+                    Ok(bad_archive.len() as u64)
+                },
+            ),
+            Err(StoreError::DigestMismatch)
+        );
+        assert!(matches!(
+            store.read_verified(&bad_digest),
+            Err(StoreError::Missing)
+        ));
+        assert!(
+            !store
+                .content_root
+                .join(format!(
+                    "{}.content.tmp",
+                    bad_digest.strip_prefix("sha256:").expect("digest prefix")
+                ))
+                .exists(),
+            "failed staged admission must leave no .content.tmp file"
+        );
     }
 }
