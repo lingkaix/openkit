@@ -63,6 +63,15 @@ const fileScope: object = {};
 const caseOf = new WeakMap<Core, object>();
 const startedWith = new WeakMap<Core, CoreStart>();
 
+/** What one process wrote, and how much of it the cases have looked at for an answer 500. */
+interface Written {
+  output: string;
+  errors: string;
+  seen: { output: number; errors: number };
+  isComplete: boolean;
+}
+const written = new Set<Written>();
+
 interface CaseHelper {
   readonly label: string;
   readonly scope: object;
@@ -133,8 +142,8 @@ async function processEnded(core: Core): Promise<boolean> {
 
 /**
  * The helper that started these Cores ends them here.
- * A case stays green when its Core was still up: this stop is the whole rule.
- * The case fails only when the process is still up after that stop.
+ * A case stays green when its Core was still up, and fails when the process is still up after that stop.
+ * It also fails when Core answered a request with 500, see `unknownErrors`.
  */
 async function endStartedBy(scope: object): Promise<void> {
   const cores = coresOf(scope);
@@ -156,8 +165,7 @@ async function endStartedBy(scope: object): Promise<void> {
   );
   const survived = stopped.filter((ended) => !ended).length;
   const stuck = await releaseHelpers(scope);
-  if (survived === 0 && stuck.length === 0) return;
-  const lines: string[] = [];
+  const lines = unknownErrors();
   if (survived > 0) {
     const count = survived > 1 ? ` (${survived})` : '';
     lines.push(
@@ -172,7 +180,30 @@ async function endStartedBy(scope: object): Promise<void> {
         ? `A ${label} started outside a case did not end after it was stopped.`
         : `A ${label} started by "${caseLabel(scope)}" did not end after it was stopped.`
     );
-  throw new Error(lines.join('\n'));
+  if (lines.length > 0) throw new Error(lines.join('\n'));
+}
+
+/**
+ * Tells of each request that Core answered with 500 since the last look, and what Core wrote about it.
+ *
+ * Core answers 500 only for an error that it does not know. So it is a fault also when a case asked
+ * again and went on, and that case fails. The request log of Core names it, whoever sent the request.
+ */
+function unknownErrors(): string[] {
+  const found: string[] = [];
+  for (const process of written) {
+    const { output, errors, seen, isComplete } = process;
+    const lines = output.slice(seen.output, output.lastIndexOf('\n') + 1);
+    const routes = [...lines.matchAll(/ route=(\S+) status=500 /g)].map(([, route]) => route);
+    if (routes.length > 0) {
+      let told = errors.slice(seen.errors);
+      for (const [value, what] of internal) told = told.replaceAll(value, `[${what}]`);
+      found.push(`Core answered 500 to ${routes.join(', ')}. It wrote:\n${told.slice(-6000)}`);
+    }
+    process.seen = { output: seen.output + lines.length, errors: errors.length };
+    if (isComplete) written.delete(process);
+  }
+  return found;
 }
 
 // Registered while the file is collected, so the file's own hooks run first and this one sees what they left.
@@ -413,16 +444,23 @@ export async function startCore(options: CoreStart) {
     env: coreProcessEnv(options, port, report),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  let output = '';
+  const wrote: Written = {
+    output: '',
+    errors: '',
+    seen: { output: 0, errors: 0 },
+    isComplete: false,
+  };
+  written.add(wrote);
   for (const stream of [child.stdout, child.stderr])
     stream.on('data', (chunk) => {
-      output += String(chunk);
+      wrote.output += String(chunk);
+      if (stream === child.stderr) wrote.errors += String(chunk);
     });
   try {
     vitest?.onTestFailed(() => {
       // Only the causes whose text `logRedactedErrorCause` chose, and how each Turn of a Worker ended.
       // A case can look for secrets in the rest.
-      const records = output.match(/^[a-z][a-z0-9_]* \{(?: .*\}|\n[\s\S]*?\n\})$/gm) ?? [];
+      const records = wrote.output.match(/^[a-z][a-z0-9_]* \{(?: .*\}|\n[\s\S]*?\n\})$/gm) ?? [];
       const causes = records
         .filter((record) => /^worker_turn_ended |\bcauses: /.test(record))
         .slice(-10);
@@ -435,12 +473,13 @@ export async function startCore(options: CoreStart) {
   const exited = new Promise<number | null>((resolve) => {
     child.once('close', (code, signal) => {
       ended = true;
+      wrote.isComplete = true;
       if (report?.state === 'runs') report.state = signal === null ? 'ended' : 'cut';
       resolve(code);
     });
     child.once('error', (error) => {
       ended = true;
-      output += error.message;
+      wrote.output += error.message;
       resolve(null);
     });
   });
@@ -481,7 +520,7 @@ export async function startCore(options: CoreStart) {
     dataRoot: options.dataRoot,
     exited,
     /** Everything that the process wrote to its standard output and error so far. */
-    output: () => output,
+    output: () => wrote.output,
     /** Sends one raw request; the caller reads the response. */
     send,
     /** Sends one raw request and reads the complete reply. */
@@ -520,19 +559,19 @@ export async function startCore(options: CoreStart) {
     // Another case can have taken the port meanwhile. Its Core answers too, and knows nobody of this one.
     const healthy =
       !ended &&
-      output.includes(`://127.0.0.1:${port}`) &&
+      wrote.output.includes(`://127.0.0.1:${port}`) &&
       (await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(2000) }).then(
         (response) => response.ok,
         () => false
       ));
     if (healthy) return core;
-    if (ended && output.includes(`EADDRINUSE: address already in use 127.0.0.1:${port}`)) {
+    if (ended && wrote.output.includes(`EADDRINUSE: address already in use 127.0.0.1:${port}`)) {
       running.delete(core);
       return startCore(options);
     }
     if (ended || Date.now() > deadline) {
       await core.kill();
-      throw new Error(`Core did not become healthy. ${output.slice(-4000)}`);
+      throw new Error(`Core did not become healthy. ${wrote.output.slice(-4000)}`);
     }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }

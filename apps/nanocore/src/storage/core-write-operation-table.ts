@@ -1742,6 +1742,18 @@ function sanitizeDiagnostic(
   };
 }
 
+/** One step in a stack: the name of the function, if it has one, and its place in the code of Core. */
+const CODE_LOCATION =
+  /^ {4}at (?:([\w$.<> ]+) \()?.*\/nanocore\/(?:dist|src)\/([\w./-]+:\d+):\d+\)?$/gm;
+
+/** The nearest steps in the code of Core that led to an error. Names, files and lines hold no data. */
+function codeLocations(error: unknown): readonly string[] {
+  const stack = error instanceof Error && typeof error.stack === 'string' ? error.stack : '';
+  return Array.from(stack.matchAll(CODE_LOCATION), ([, name, place]) =>
+    name ? `${name} ${place}` : String(place)
+  ).slice(0, 5);
+}
+
 function isApprovedRefusalCode(code: unknown): code is ApprovedStorageRefusalCode {
   return typeof code === 'string' && Object.hasOwn(APPROVED_STORAGE_REFUSALS, code);
 }
@@ -1750,7 +1762,8 @@ function isApprovedRefusalCode(code: unknown): code is ApprovedStorageRefusalCod
  * Encodes a worker-side error into a structured-clone-safe payload containing ONLY fixed approved
  * refusal codes/messages and closed `(owner, check, stage)` diagnostics — NEVER arbitrary
  * `error.message` text, raw SQL, file paths, native handles, stack traces, or untrusted input
- * (CR-STORAGE-INV-1222 #2, A3).
+ * (CR-STORAGE-INV-1222 #2, A3). An error that is no refusal is a fault, and says where in the code of
+ * Core it came from, because nothing else would tell its cause.
  */
 export function serializeStorageError(
   error: unknown,
@@ -1758,6 +1771,10 @@ export function serializeStorageError(
   diagnostic?: StorageErrorDiagnostic
 ): SerializedStorageError {
   const safeDiag = sanitizeDiagnostic(diagnostic);
+  const fault = (found = safeDiag): StorageErrorDiagnostic => ({
+    ...found,
+    at: codeLocations(error),
+  });
 
   if (error instanceof StorageOperationRefusalError) {
     const entry = APPROVED_STORAGE_REFUSALS[error.code];
@@ -1804,7 +1821,7 @@ export function serializeStorageError(
       code,
       commit: 'not-committed',
       message: 'Control database writer operation failed.',
-      diagnostic: safeDiag ?? { check: 'disk-admission', stage: 'open' },
+      diagnostic: fault(safeDiag ?? { check: 'disk-admission', stage: 'open' }),
     };
   }
   if (error instanceof ControlStoreWorkerError) {
@@ -1828,7 +1845,7 @@ export function serializeStorageError(
       code: error.code,
       commit: error.commit,
       message: 'Control database writer operation failed.',
-      ...(safeDiag ? { diagnostic: safeDiag } : {}),
+      diagnostic: fault(),
     };
   }
   // Map SQLite lifecycle-barrier aborts and raw driver/unexpected errors strictly to closed worker codes.
@@ -1842,7 +1859,7 @@ export function serializeStorageError(
       code: 'constraint',
       commit: 'not-committed',
       message: 'Control database writer operation failed.',
-      diagnostic: safeDiag ?? { check: 'lifecycle-barrier', stage: 'apply' },
+      diagnostic: fault(safeDiag ?? { check: 'lifecycle-barrier', stage: 'apply' }),
     };
   }
   const driverCode = controlStoreDriverFailure(error);
@@ -1870,7 +1887,7 @@ export function serializeStorageError(
     code: mappedCode,
     commit: 'not-committed',
     message: 'Control database writer operation failed.',
-    ...(safeDiag ? { diagnostic: safeDiag } : {}),
+    diagnostic: fault(),
   };
 }
 
@@ -1905,6 +1922,8 @@ export function deserializeStorageError(
     case 'ControlStoreNoSpaceError':
       return new ControlStoreNoSpaceError(undefined);
     case 'ControlStoreWorkerError':
-      return new ControlStoreWorkerError(wire.code, wire.commit);
+      return new ControlStoreWorkerError(wire.code, wire.commit, undefined, undefined, undefined, {
+        diagnostic: wire.diagnostic,
+      });
   }
 }

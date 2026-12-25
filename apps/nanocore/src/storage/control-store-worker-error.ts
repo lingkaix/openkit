@@ -4,11 +4,14 @@ import {
 } from '@openkit/protocol/operator-cause-log';
 import type { CommandFinalAck, CoreWriteClassifiedOutcome } from './core-write-outcomes.js';
 import type { ControlWorkerDomainRefusal, ControlWorkerFailureCode } from './core-write-types.js';
+import type { StorageErrorDiagnostic } from './storage-operation-refusal.js';
 
 /** A refusal or uncertain result, never a substitute for the original SQL command receipt. */
 export class ControlStoreWorkerError extends Error {
   /** Stable code of the wrapped cause when present; public message and HTTP serialization stay unchanged. */
   readonly causeCode?: string | undefined;
+  /** Where the storage thread failed. The stack of this error only shows where its answer came in. */
+  readonly diagnostic?: StorageErrorDiagnostic | undefined;
 
   /** Creates a redacted failure; unknown results require original-request inspection. */
   constructor(
@@ -17,10 +20,11 @@ export class ControlStoreWorkerError extends Error {
     readonly domain?: ControlWorkerDomainRefusal,
     readonly classified?: CoreWriteClassifiedOutcome,
     readonly ack?: CommandFinalAck | null,
-    options?: ErrorOptions
+    options?: ErrorOptions & { readonly diagnostic?: StorageErrorDiagnostic | undefined }
   ) {
     super('Control database writer operation failed.', options);
     this.name = 'ControlStoreWorkerError';
+    if (options?.diagnostic) this.diagnostic = options.diagnostic;
     const cause = options?.cause;
     if (cause !== null && typeof cause === 'object') {
       const desc = Object.getOwnPropertyDescriptor(cause, 'code');

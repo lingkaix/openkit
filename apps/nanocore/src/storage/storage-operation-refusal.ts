@@ -7,6 +7,8 @@ export interface StorageErrorDiagnostic {
   readonly owner?: CoreOwnerModuleId | undefined;
   readonly check?: string | undefined;
   readonly stage?: string | undefined;
+  /** The nearest steps in the code of Core that led to the error: function, file and line, no text. */
+  readonly at?: readonly string[] | undefined;
 }
 
 /**
