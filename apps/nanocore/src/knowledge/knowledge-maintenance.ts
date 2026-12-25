@@ -1,4 +1,4 @@
-import { KnowledgeNotebookPathSchema } from '@openkit/app-api-schemas';
+import { KnowledgeNotebookPathSchema, operationToolName } from '@openkit/app-api-schemas';
 import type { KnowledgeMaintenance } from '@openkit/config-schema';
 import { compareCodeUnits, type KnowledgeOwnerScope } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -592,8 +592,7 @@ export function createNotebookMaintenance(
         assertCurrent: () => (copy.isDone() ? asker.assertCurrent() : reading.assertUnchanged()),
         handedIn: {
           isDone: copy.isDone,
-          reminder:
-            'Nothing was handed in. Finish your edits, then call knowledge.notebook.update with a summary. Plain text is no result.',
+          reminder: `Nothing was handed in. Finish your edits, then call ${operationToolName('knowledge.notebook.update')} with a summary. Plain text is no result.`,
         },
         readAnswer: () => copy.outcome()?.summary ?? copy.failure()?.explanation ?? '',
         refusalOf: (error) => (error instanceof OperationError ? refusalOf(home, error) : null),

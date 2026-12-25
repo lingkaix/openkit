@@ -1,3 +1,4 @@
+import { operationToolName } from '@openkit/app-api-schemas';
 import { formatReferenceUri } from '@openkit/protocol';
 import { RetrieveKnowledgeRequestSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
@@ -165,7 +166,7 @@ export function openReading(asker: KnowledgeAsker, notebook: NotebookPages, maxP
         const page = offered.get(pageId);
         if (!page)
           return guidance(
-            'This pageId was not offered. Copy the exact pageId that was given to you or that a selected knowledge.retrieval result has, including openkit:. An excluded page cannot be read.'
+            `This pageId was not offered. Copy the exact pageId that was given to you or that a selected ${operationToolName('knowledge.retrieval')} result has, including openkit:. An excluded page cannot be read.`
           );
         if (from >= page.content.length) return guidance(PAST_THE_END);
         const { contentDigest, sourceReferences } = page;

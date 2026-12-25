@@ -1,3 +1,4 @@
+import { operationToolName } from '@openkit/app-api-schemas';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import { NotebookError } from './notebook.js';
 import { parseScopeKnowledgeSchema, REQUIRED_SCOPED_KNOWLEDGE_FEATURES } from './okf.js';
@@ -22,7 +23,7 @@ export function notebookAuthoringGuidance(
     'created_at and updated_at are ISO 8601 timestamps with an explicit offset. source_refs is an array of actual admitted references, including exact source:<id>@sha256:<digest> pins; invent no Source or approval.',
     'Claim requires confidence: a finite number from zero through one. Rule, Effect and Objective require applies_to as a nonempty array of exact tool or work-step identifiers. Effect also requires a nonempty descriptive basis and last_checked_at as an actual supplied check timestamp with an explicit offset; do not invent a check.',
     'Portable status may be omitted only for active pages (default stable). Otherwise write status matching openkit_status: draft -> draft; archived/superseded/invalid/deleted -> deprecated. Reusable procedures belong in Skills.',
-    'Edit your copy with knowledge.notebook.edit, then hand it in with knowledge.notebook.update. Full current-schema validation, fixed-base conflict checks and required human Review remain mandatory.',
+    `Edit your copy with ${operationToolName('knowledge.notebook.edit')}, then hand it in with ${operationToolName('knowledge.notebook.update')}. Full current-schema validation, fixed-base conflict checks and required human Review remain mandatory.`,
     'Page Markdown links resolve relative to the containing Page against the complete resulting tree; a leading / resolves at the bundle root. Cite a Source by its exact source:<id>@sha256:<digest> pin in source_refs, never by a file path.',
     'Complete active scope schema (read-only):',
     scopeSchemaText,

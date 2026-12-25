@@ -5,16 +5,10 @@ import { type ModelRequest, toolNames } from './model-provider-stub.js';
 /* Operation-like dotted text that a prompt uses as Policy vocabulary, not as a Tool call. */
 const NOT_A_TOOL = new Set(['tool.use']);
 
-/** Reads the fixed instructions exactly as the Provider received them. */
-export function systemPromptOf({ body }: ModelRequest): string {
-  if (typeof body?.instructions === 'string') return body.instructions;
-  const message = body?.messages?.find(
-    ({ role }: { role?: string }) => role === 'system' || role === 'developer'
-  );
-  if (!message) throw new Error('The provider request carries no system prompt.');
-  if (typeof message.content === 'string') return message.content;
-  if (Array.isArray(message.content)) {
-    return message.content
+function textContentOf(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
       .map((part: unknown) => {
         if (typeof part === 'string') return part;
         if (typeof part === 'object' && part !== null && 'text' in part)
@@ -23,7 +17,60 @@ export function systemPromptOf({ body }: ModelRequest): string {
       })
       .join('');
   }
+  return '';
+}
+
+/** Reads the text of the newest message with `role` as the Provider received it. */
+export function lastMessageTextOf({ body }: ModelRequest, role: 'user' | 'tool'): string {
+  const messages = body?.messages as readonly { role?: string; content?: unknown }[] | undefined;
+  const found = messages ? [...messages].reverse().find((message) => message.role === role) : null;
+  if (!found) throw new Error(`The provider request carries no ${role} message.`);
+  return textContentOf(found.content);
+}
+
+/** Reads the fixed instructions exactly as the Provider received them. */
+export function systemPromptOf({ body }: ModelRequest): string {
+  if (typeof body?.instructions === 'string') return body.instructions;
+  const message = body?.messages?.find(
+    ({ role }: { role?: string }) => role === 'system' || role === 'developer'
+  );
+  if (!message) throw new Error('The provider request carries no system prompt.');
+  const text = textContentOf(message.content);
+  if (typeof message.content === 'string' || Array.isArray(message.content)) return text;
   throw new Error('The provider request carries no readable system prompt.');
+}
+
+/**
+ * Proves that every Tool name in server-authored texts delivered to the model on `request` uses
+ * the exact wire spelling of a Tool that this request actually offers.
+ */
+export function expectMessageToolsOffered(
+  request: ModelRequest,
+  serverTexts: readonly string[]
+): readonly string[] {
+  const offered = new Set(toolNames(request));
+  const offeredFamilies = new Set([...offered].map((name) => name.split('_')[0]!));
+  const mentionedWireTools: string[] = [];
+  for (const text of serverTexts) {
+    const dotted = [...text.matchAll(/\b([a-z][a-z0-9-]*)(?:\.[a-z0-9-]+)+\b/g)]
+      .filter(([name, family]) => {
+        if (NOT_A_TOOL.has(name)) return false;
+        return offered.has(operationToolName(name)) || offeredFamilies.has(family!);
+      })
+      .map(([name]) => name);
+    expect(dotted, `server text teaches dotted Tool name instead of wire name: ${text}`).toEqual(
+      []
+    );
+    for (const [name, family] of text.matchAll(/\b([a-z][a-z0-9-]*)(?:_[a-z0-9-]+)+\b/g)) {
+      if (!offeredFamilies.has(family!)) continue;
+      expect(
+        offered.has(name),
+        `server text names ${name}, which is not in offered wire tools [${[...offered].join(', ')}]`
+      ).toBe(true);
+      mentionedWireTools.push(name);
+    }
+  }
+  return mentionedWireTools;
 }
 
 /** Proves that the Tool names a prompt teaches are the names on the Provider wire. */

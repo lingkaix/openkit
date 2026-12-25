@@ -1,6 +1,7 @@
-import type {
-  KnowledgeAgentCitationSchema,
-  KnowledgeAskResponseSchema,
+import {
+  type KnowledgeAgentCitationSchema,
+  type KnowledgeAskResponseSchema,
+  operationToolName,
 } from '@openkit/app-api-schemas';
 import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
 import { z } from 'zod';
@@ -105,7 +106,7 @@ function openQuestion(
       const { citationIds, uncertainty } = given;
       if (citationIds.length === 0 && !reading.hasSearched())
         return guidance(
-          'The overview does not list everything. Complete knowledge.retrieval for the question and read the relevant pages before you report that evidence is missing.'
+          `The overview does not list everything. Complete ${operationToolName('knowledge.retrieval')} for the question and read the relevant pages before you report that evidence is missing.`
         );
       if (citationIds.length === 0 && !uncertainty)
         return guidance('An answer without a citation must state its uncertainty.');
@@ -261,8 +262,7 @@ export function createKnowledgeQuestionOperations(
         assertCurrent: reading.assertUnchanged,
         handedIn: {
           isDone: () => reading.result() !== null,
-          reminder:
-            'No answer was handed in. Read what is missing, then call knowledge.result with its required fields. Plain text is no answer.',
+          reminder: `No answer was handed in. Read what is missing, then call ${operationToolName('knowledge.result')} with its required fields. Plain text is no answer.`,
         },
         readAnswer: () => reading.result()?.answer ?? '',
         refusalOf: (error) =>
