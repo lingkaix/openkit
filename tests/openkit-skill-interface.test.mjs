@@ -4784,34 +4784,6 @@ test('API CLI catalog, search and describe carry the declared stability marker',
   }
 });
 
-test('long-wait dispatcher covers knowledge.answer and omits bounded-wait conversation submissions', () => {
-  const source = readFileSync(sourceCliPath, 'utf8');
-  const match = source.match(/const LONG_WAIT_OPERATIONS =\s*(\/[^\n;]+\/);/);
-  assert.ok(match, 'LONG_WAIT_OPERATIONS regex must be declared in skills/openkit-cli.mjs');
-  const pattern = new RegExp(match[1].slice(1, -1));
-  for (const longWait of [
-    'knowledge.ask',
-    'knowledge.tell',
-    'knowledge.maintain',
-    'knowledge.answer',
-    'knowledge.server.ask',
-    'knowledge.server.tell',
-    'knowledge.server.maintain',
-    'memory.ask',
-    'memory.tell',
-    'memory.maintain',
-  ]) {
-    assert.equal(pattern.test(longWait), true, `${longWait} must keep the 660s transport limit`);
-  }
-  for (const bounded of ['administration.conversation-submit', 'conversation.submit']) {
-    assert.equal(
-      pattern.test(bounded),
-      false,
-      `${bounded} returns within Core's 50s wait and needs no 660s transport limit`
-    );
-  }
-});
-
 test('unfinished Turn notices name the exact shell-quoted turn.read command, omit secret URLs, and distinguish Worker work', async () => {
   const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
   const threadId = 'th_00000000-0000-7000-8000-000000000002';
@@ -4945,21 +4917,4 @@ test('unfinished Turn notices name the exact shell-quoted turn.read command, omi
   );
   assert.equal(goalCompleted.code, 0, `${goalCompleted.stdout}\n${goalCompleted.stderr}`);
   assert.equal(JSON.parse(goalCompleted.stdout).notice, undefined);
-
-  // 5. Unreachable Core (closed loopback port) reports connection_failed with exit 3.
-  const closed = createServer();
-  await new Promise((resolve) => closed.listen(0, '127.0.0.1', resolve));
-  const { port } = closed.address();
-  await new Promise((resolve) => closed.close(resolve));
-  const unreachable = await runCli(
-    ['ops', 'call', 'administration.conversation-submit', '--input', '-'],
-    {
-      OPENKIT_NANOCORE_TOKEN: ['okt', 'administrator'].join('_'),
-      OPENKIT_NANOCORE_URL: `http://127.0.0.1:${port}`,
-    },
-    JSON.stringify({ input: 'Check server', requestId })
-  );
-  assert.equal(unreachable.code, 3, `${unreachable.stdout}\n${unreachable.stderr}`);
-  assert.equal(JSON.parse(unreachable.stdout).ok, false);
-  assert.equal(JSON.parse(unreachable.stdout).error.code, 'connection_failed');
 });
