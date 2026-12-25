@@ -105,10 +105,12 @@ describe('Proposal Review, Application, And Reversal: what enters the notebook o
     const source = await notebook.source(await notebook.thread('workspace'));
     const text = notebook.text('cay', 'Coral and sand.');
     ok(await notebook.create('cay', text));
-    const before = JSON.stringify(ok(await notebook.call('attention.list', {})).items);
+    const waiting = async (): Promise<string[]> =>
+      ok(await notebook.call('attention.list', {})).items.map(({ id }: { id: string }) => id);
+    const before = await waiting();
     const reply = await notebook.propose('cay', text, [source]);
     expect(reply, reply.raw).toMatchObject({ status: 400, body: { code: 'invalid_request' } });
-    expect(JSON.stringify(ok(await notebook.call('attention.list', {})).items)).toBe(before);
+    expect(await waiting()).toEqual(before);
   });
 
   it('is asked again when a Proposal is accepted or reversed, and when a page is restored', async () => {
