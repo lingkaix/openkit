@@ -648,8 +648,9 @@ export function projectCascadeForCaller(
 }
 
 /**
- * Runs the planner of the command and shows the caller its part of the plan. A target that does not
- * exist and one that the caller may not see give the same answer for each action: `not_found`.
+ * Runs the planner of the command and shows the caller its part of the plan. A Goal, card or Thread that
+ * does not exist and one that the caller may not see give the same answer: `not_found`. A Workspace that
+ * does not exist or that is closed to the caller is refused earlier, with `workspace_access_denied`.
  */
 export function planAndProjectCascadeInTx(
   tx: StorageReadTx,

@@ -1,7 +1,8 @@
 import { ListHumanAttentionResponseSchema } from '@openkit/app-api-schemas';
 import type { CoreClient } from '@openkit/core-client';
+import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
@@ -20,6 +21,7 @@ import { resetToastPolicy } from './toast-policy';
 
 const WORKSPACE = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
 const THREAD = 'th_00000000-0000-70a0-9cde-4561f64881c6';
+const OTHER_THREAD = 'th_00000000-0000-70a0-9cde-4561f64881c8';
 const TURN = 'tu_00000000-0000-7da3-a7fc-80982f9b215e';
 const ITEM = 'it_00000000-0000-700c-9754-b8c00fd380a8';
 const USER = 'usr_00000000-0000-7000-8000-000000000001';
@@ -126,7 +128,10 @@ function toastClient(rows: () => readonly unknown[]) {
       }),
       'attention.list': async () => ({ items: rows() }),
       'conversation.navigation': async () => ({
-        items: [{ activity: 'chat', thread: { id: THREAD, name: 'Launch notes' } }],
+        items: [
+          { activity: 'chat', thread: { id: THREAD, name: 'Launch notes' } },
+          { activity: 'chat', thread: { id: OTHER_THREAD, name: 'Other notes' } },
+        ],
       }),
     },
   } as unknown as CoreClient;
@@ -175,6 +180,33 @@ async function primeToasts(rows: () => readonly unknown[]) {
   return queryClient;
 }
 
+/**
+ * Shows a row beside the failure of a run in another Thread that the viewer waits for, and returns when
+ * the notice of that other run is visible. Only then does a missing notice of the row mean something:
+ * the names of the Threads are loaded, and the rows are decided. Each row has a run of its own, because
+ * the notice of a run appears only once in a browser.
+ */
+async function showBesideAnExpectedNotice(overrides: Record<string, unknown>) {
+  let items: ReturnType<typeof attentionRow>[] = [];
+  const queryClient = await primeToasts(() => items);
+  items = [
+    attentionRow({ turnId: allocateEntityId('tu'), ...overrides }),
+    attentionRow({
+      id: 'blocked:other-run',
+      threadId: OTHER_THREAD,
+      turnId: allocateEntityId('tu'),
+      title: 'The other run failed',
+      origin: origin(true, false),
+    }),
+  ];
+  await act(async () => {
+    await queryClient.invalidateQueries({ queryKey: ['attention', WORKSPACE] });
+  });
+  expect((await screen.findAllByText(/The other run failed · Other notes/)).length).toBeGreaterThan(
+    0
+  );
+}
+
 describe('attention origin toasts', () => {
   it('toasts a failure when the viewer waits for that run', async () => {
     let items: ReturnType<typeof attentionRow>[] = [];
@@ -186,55 +218,23 @@ describe('attention origin toasts', () => {
     expect((await screen.findAllByText(/The run failed · Launch notes/)).length).toBeGreaterThan(0);
   });
 
-  it('stays quiet when the viewer does not wait for the failed run, also when they started it', async () => {
-    for (const viewerWaitsOn of [false, null] as const) {
-      act(() => {
-        resetToastPolicy();
-        toastQueue.clear();
-      });
-      let items: ReturnType<typeof attentionRow>[] = [];
-      const queryClient = await primeToasts(() => items);
-      items = [
-        attentionRow({
-          title: 'Ada started this run',
-          origin: { ...origin(viewerWaitsOn, false), viewerStartedRun: true },
-        }),
-      ];
-      const before = queryClient.getQueryState(['attention', WORKSPACE])?.dataUpdatedAt ?? 0;
-      await act(async () => {
-        await queryClient.invalidateQueries({ queryKey: ['attention', WORKSPACE] });
-      });
-      await waitFor(() => {
-        expect(
-          queryClient.getQueryState(['attention', WORKSPACE])?.dataUpdatedAt ?? 0
-        ).toBeGreaterThan(before);
+  it.each([false, null])(
+    'stays quiet when the viewer does not wait for the failed run, also when they started it (viewerWaitsOn: %s)',
+    async (viewerWaitsOn) => {
+      await showBesideAnExpectedNotice({
+        title: 'Ada started this run',
+        origin: { ...origin(viewerWaitsOn, false), viewerStartedRun: true },
       });
       expect(screen.queryByText(/Ada started this run/)).not.toBeInTheDocument();
-      cleanup();
     }
-  });
+  );
 
-  it('stays quiet when a failed run has no origin', async () => {
-    for (const originField of [null, undefined] as const) {
-      act(() => {
-        resetToastPolicy();
-        toastQueue.clear();
-      });
-      let items: ReturnType<typeof attentionRow>[] = [];
-      const queryClient = await primeToasts(() => items);
-      items = [attentionRow(originField === undefined ? {} : { origin: null })];
-      const before = queryClient.getQueryState(['attention', WORKSPACE])?.dataUpdatedAt ?? 0;
-      await act(async () => {
-        await queryClient.invalidateQueries({ queryKey: ['attention', WORKSPACE] });
-      });
-      await waitFor(() => {
-        expect(
-          queryClient.getQueryState(['attention', WORKSPACE])?.dataUpdatedAt ?? 0
-        ).toBeGreaterThan(before);
-      });
-      expect(screen.queryByText(/The run failed/)).not.toBeInTheDocument();
-      cleanup();
-    }
+  it.each([
+    ['null', { origin: null }],
+    ['absent', {}],
+  ])('stays quiet when a failed run has no origin (%s)', async (_form, originField) => {
+    await showBesideAnExpectedNotice(originField);
+    expect(screen.queryByText(/The run failed/)).not.toBeInTheDocument();
   });
 
   it('toasts a handoff from the admitted send response in this tab', async () => {
@@ -256,45 +256,28 @@ describe('attention origin toasts', () => {
     expect(submit).toHaveBeenCalledTimes(1);
   });
 
-  it('stays quiet when the viewer did not cause the handoff', async () => {
-    for (const viewerCausedHandoff of [false, null] as const) {
-      act(() => {
-        resetToastPolicy();
-        toastQueue.clear();
-      });
-      let items: ReturnType<typeof attentionRow>[] = [];
-      const queryClient = await primeToasts(() => items);
-      items = [
-        attentionRow({
-          id: 'handoff:quiet',
-          kind: 'agent_readiness',
-          title: 'Handed off the task',
-          summary: 'Another worker continues this task.',
-          severity: 'info',
-          source: {
-            type: 'protocol_item',
-            itemType: 'agent-handoff',
-            workspaceId: WORKSPACE,
-            threadId: THREAD,
-            turnId: TURN,
-            itemId: ITEM,
-          },
-          origin: origin(false, viewerCausedHandoff),
-        }),
-      ];
-      const before = queryClient.getQueryState(['attention', WORKSPACE])?.dataUpdatedAt ?? 0;
-      await act(async () => {
-        await queryClient.invalidateQueries({ queryKey: ['attention', WORKSPACE] });
-      });
-      await waitFor(() => {
-        expect(
-          queryClient.getQueryState(['attention', WORKSPACE])?.dataUpdatedAt ?? 0
-        ).toBeGreaterThan(before);
+  it.each([false, null])(
+    'stays quiet when the viewer did not cause the handoff (viewerCausedHandoff: %s)',
+    async (viewerCausedHandoff) => {
+      await showBesideAnExpectedNotice({
+        id: 'handoff:quiet',
+        kind: 'agent_readiness',
+        title: 'Handed off the task',
+        summary: 'Another worker continues this task.',
+        severity: 'info',
+        source: {
+          type: 'protocol_item',
+          itemType: 'agent-handoff',
+          workspaceId: WORKSPACE,
+          threadId: THREAD,
+          turnId: TURN,
+          itemId: ITEM,
+        },
+        origin: origin(false, viewerCausedHandoff),
       });
       expect(screen.queryByText(/Handed off the task/)).not.toBeInTheDocument();
-      cleanup();
     }
-  });
+  );
 });
 
 describe('unloaded attention question summary', () => {
