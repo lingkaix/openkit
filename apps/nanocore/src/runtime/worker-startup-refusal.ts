@@ -39,7 +39,9 @@ const CONFIGURATION_PROBLEMS: Record<HarnessNativeConfigurationRefusal['problem'
 function configurationSentence({ entry, problem }: HarnessNativeConfigurationRefusal): string {
   const [subject, object] = entry
     ? [`the MCP entry "${entry}" of your Codex configuration`, 'this entry']
-    : ['your Codex configuration', 'the configuration'];
+    : problem === 'required_not_connected'
+      ? ['an MCP entry of your Codex configuration', 'this entry']
+      : ['your Codex configuration', 'the configuration'];
   return `The Worker could not start, because ${subject} ${CONFIGURATION_PROBLEMS[problem]}. Correct ${object}, and then send the request again.`;
 }
 

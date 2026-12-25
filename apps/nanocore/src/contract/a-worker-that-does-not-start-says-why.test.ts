@@ -102,30 +102,36 @@ describe('a Worker that cannot use the Codex configuration of the person', () =>
     [
       'session.open',
       'harness_session_open_failed',
-      'command_and_url',
-      'has both a command and a url',
+      { entry: 'mine', problem: 'command_and_url' },
+      'the MCP entry "mine" of your Codex configuration has both a command and a url',
     ],
     [
       'turn.start',
       'harness_turn_start_failed',
-      'required_not_connected',
-      'is required, but it did not connect',
+      { entry: 'mine', problem: 'required_not_connected' },
+      'the MCP entry "mine" of your Codex configuration is required, but it did not connect',
+    ],
+    [
+      'turn.start',
+      'harness_turn_start_failed',
+      { entry: null, problem: 'required_not_connected' },
+      'an MCP entry of your Codex configuration is required, but it did not connect',
     ],
   ])(
-    'names the entry and the problem when %s is refused, in a new and in an earlier conversation',
-    async (operation, code, problem, words) => {
+    'says what to correct when %s is refused (%s, %j), in a new and in an earlier conversation',
+    async (operation, code, nativeConfiguration, words) => {
       const { workspaceId, owner } = seed.team;
       const { core, host } = await openWorkers(seed);
       const expected = {
         code,
-        message: `The Worker could not start, because the MCP entry "mine" of your Codex configuration ${words}. Correct this entry, and then send the request again.`,
+        message: `The Worker could not start, because ${words}. Correct this entry, and then send the request again.`,
       };
       const refuse: typeof host.answer = (command) =>
         command.operation === operation
           ? {
               body: {
                 reasonCode: 'dependency_failed',
-                nativeConfiguration: { entry: 'mine', problem },
+                nativeConfiguration,
               },
               disposition: 'refused',
             }
