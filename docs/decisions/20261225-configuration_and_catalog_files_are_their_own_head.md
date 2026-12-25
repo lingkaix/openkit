@@ -25,17 +25,17 @@ Engineering Doctrine D-P5 and D-P6: one home for each fact and no durable record
 
 ## Choice
 
-For authored configuration and the resource catalog, a request that changes or deletes the file names the revision from which it started and is refused when the file has another one, and a change replaces the file in one atomic step. Everything else in A-STO-43 stays, also its tier. Content with a database head, for example an Artifact version or a Knowledge notebook, keeps the old rule.
+For authored configuration and the resource catalog, the file itself is the head. A write that changes or deletes it starts from a known revision, leaves the file as it is when the file has another revision by then, and reports that. A change replaces the file in one atomic step. Everything else in A-STO-43 stays, also its tier. All other content, for example an Artifact version or a Knowledge notebook, still needs a database head.
 
 ## Premises
 
 1. The revision of a configuration file is the SHA-256 digest of its content. The revision of the resource catalog is a number in the file that each save raises by one. Core text says "revision" for both, because the kind of revision is a detail of the code.
-2. A person can still edit a configuration file by hand. The promise is about requests to Core.
+2. A person can still edit a configuration file by hand. The promise is about what Core writes. The caller names the revision, or Core reads it at the start of the change, as in the rename of a Workspace.
 3. Core compares the resource catalog with the Audit records of its publications before it uses or changes a published entry. These records prove the file; they do not select another revision. This change does not touch that check.
 
 ## Effects
 
-- `docs/core/storage.md`: A-STO-43 names the two kinds of head and the check on a save. Its list of enforcers gets the case about a delete that meets a newer save of a configuration file.
+- `docs/core/storage.md`: A-STO-43 names the two files as the exception to the database head, and the check on a write. Its list of enforcers gets the case about a delete that meets a newer save of a configuration file.
 
 ## Reasoning
 
