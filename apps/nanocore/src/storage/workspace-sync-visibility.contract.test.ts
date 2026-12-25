@@ -2241,7 +2241,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
         .run(workspaceId);
       expect(updated.changes).toBeGreaterThan(0);
     } finally {
-      coreDb.close();
+      coreDb.sqlite.close();
     }
 
     const restarted = await startCore({ dataRoot, mode: 'server', identified: true });

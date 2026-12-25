@@ -777,9 +777,11 @@ describe('a directory whose accepted files the Host no longer has', () => {
     nanohost.pragma('foreign_keys = OFF');
 
     try {
+      const launchByGen = new Map<number, string>();
       const addAttachedWorker = (gen: number, rootsJson: string | 'omit_admission'): void => {
         const queueEntryId = `qe_src_${gen}`;
         const identity = identityOf(`src_${gen}`, { attachmentGeneration: gen });
+        launchByGen.set(gen, identity.launchId);
         if (rootsJson !== 'omit_admission') {
           fixture.core
             .prepare(
@@ -851,13 +853,13 @@ describe('a directory whose accepted files the Host no longer has', () => {
         storageRef: place.storageRef,
         workSlot: place.workSlot,
       });
-      expect(state.attachedWorkers?.map((w) => [w.attemptId, w.gitSourceState])).toEqual([
-        ['att_src_6', 'git'],
-        ['att_src_5', 'unknown'],
-        ['att_src_4', 'unknown'],
-        ['att_src_3', 'unknown'],
-        ['att_src_2', 'unknown'],
-        ['att_src_1', 'none'],
+      expect(state.attachedWorkers?.map((w) => [w.launchId, w.gitSourceState])).toEqual([
+        [launchByGen.get(6), 'git'],
+        [launchByGen.get(5), 'unknown'],
+        [launchByGen.get(4), 'unknown'],
+        [launchByGen.get(3), 'unknown'],
+        [launchByGen.get(2), 'unknown'],
+        [launchByGen.get(1), 'none'],
       ]);
     } finally {
       if (nanohost.open) nanohost.close();
