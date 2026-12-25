@@ -117,7 +117,7 @@ function makeState(options: {
   return {
     cursor: { acceptedBase: EMPTY_PAIR, head: EMPTY_PAIR, acceptedCommit: null },
     workspaceLifecycleState,
-    acceptedGeneration: null,
+    acceptedGeneration: 1,
     uncollected: [],
     capture: {
       collectionId: 'col_11111111-1111-7111-8111-111111111111',
