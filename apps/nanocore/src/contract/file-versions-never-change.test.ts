@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
@@ -9,8 +9,10 @@ import {
   fixtureRoot,
   ok,
   type Reply,
+  readLiveFile,
   runningCore,
   startCore,
+  walkLiveTree,
 } from '../test-support/core-process.js';
 import { contentDigest, downloadFile, importFile } from '../test-support/workspace-content.js';
 
@@ -107,11 +109,10 @@ describe('a version of a stored file', () => {
     // A-FLT-58, A-STO-43
     const artifactId = await importBytes('Original plan 8812');
     let changed = 0;
-    for (const entry of await readdir(core.dataRoot, { recursive: true, withFileTypes: true })) {
-      if (!entry.isFile()) continue;
-      const path = join(entry.parentPath, entry.name);
-      if ((await readFile(path, 'latin1')) !== 'Original plan 8812') continue;
-      await writeFile(path, 'Tampered plan 8812');
+    for (const entry of await walkLiveTree(core.dataRoot)) {
+      if (entry.kind !== 'file') continue;
+      if ((await readLiveFile(entry.path, 'latin1')) !== 'Original plan 8812') continue;
+      await writeFile(entry.path, 'Tampered plan 8812');
       changed += 1;
     }
     expect(changed).toBeGreaterThan(0);

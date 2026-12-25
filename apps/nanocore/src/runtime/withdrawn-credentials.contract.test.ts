@@ -1,8 +1,13 @@
 // openkit-test-platform: posix
-import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, type Reply } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  type Reply,
+  readLiveFile,
+  walkLiveTree,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   completeTurn,
@@ -57,10 +62,8 @@ const workerAtWork = () => workerWithSecretAtWork(seed, secret);
 
 /** Whether Core stores these bytes anywhere under its Data Root. */
 async function isStored(core: Core, bytes: Buffer): Promise<boolean> {
-  const entries = await readdir(core.dataRoot, { recursive: true, withFileTypes: true });
-  for (const entry of entries)
-    if (entry.isFile() && (await readFile(join(entry.parentPath, entry.name))).includes(bytes))
-      return true;
+  for (const entry of await walkLiveTree(core.dataRoot))
+    if (entry.kind === 'file' && (await readLiveFile(entry.path))?.includes(bytes)) return true;
   return false;
 }
 
