@@ -122163,7 +122163,21 @@
             "type": "string",
             "enum": [
               "since_last_accepted",
-              "since_work_start"
+              "since_work_start",
+              "accepted_before_restore",
+              "accepted_unknown"
+            ]
+          },
+          "unchangedAcceptedCount": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "previouslyRefused": {
@@ -122268,13 +122282,30 @@
                 "type": "string",
                 "enum": [
                   "since_last_accepted",
-                  "since_work_start"
+                  "since_work_start",
+                  "accepted_before_restore",
+                  "accepted_unknown"
                 ]
               },
               {
                 "type": "null"
               }
             ]
+          },
+          "unchangedAcceptedCount": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "isDirectoryEmpty": {
+            "type": "boolean"
           },
           "turnAttribution": {
             "anyOf": [
@@ -122629,6 +122660,7 @@
           "status",
           "sourceKind",
           "comparisonScope",
+          "unchangedAcceptedCount",
           "turnAttribution",
           "unavailableCause",
           "collectionId",
@@ -194075,5 +194107,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:44d6991ba2aeeb7d10d878eefc240fb80c3b119b525ba2301eb27895794d7041"
+  "x-openkit-source-digest": "sha256:8ce14314b8f3637ba1e729ba7f9664bf54298206185f77bc49fbe74dd14b1b90"
 }
