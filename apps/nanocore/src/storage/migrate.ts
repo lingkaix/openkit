@@ -767,8 +767,8 @@ function finishWorkspaceGeneration(
 
 /** Error thrown by a candidate verification callback when required records are proven absent or invalid. */
 export class IncompleteWorkspaceGenerationError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = 'IncompleteWorkspaceGenerationError';
   }
 }

@@ -5268,9 +5268,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         let decodedJson: unknown;
         try {
           decodedJson = JSON.parse(wsRow.record_json);
-        } catch {
+        } catch (error) {
           throw new IncompleteWorkspaceGenerationError(
-            'Staged Workspace control_workspaces record_json is invalid JSON.'
+            'Staged Workspace control_workspaces record_json is invalid JSON.',
+            { cause: error }
           );
         }
         const parsedWsResult = readRetainedV1(wsRow, () =>
