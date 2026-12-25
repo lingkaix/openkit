@@ -191,3 +191,33 @@ it('refuses a 40-level doubling nested graph quickly without expanding it and ke
   ).toBe(true);
   expect(cycle.error?.issues.some((i) => i.message.includes('256'))).toBe(false);
 });
+
+it('refuses a doubling nested graph whose leaf logical model has routes: [] with its name and limit', () => {
+  const emptyLeafDoubling = Array.from({ length: 21 }, (_, i) =>
+    model(
+      `e${i}`,
+      i === 20
+        ? []
+        : [
+            { id: 'a', logicalModelId: `e${i + 1}` },
+            { id: 'b', logicalModelId: `e${i + 1}` },
+          ]
+    )
+  );
+  const startedAt = performance.now();
+  const parsed = GatewayConfigSchema.safeParse({
+    schemaVersion: 1,
+    enabled: true,
+    requiredFeatures: [feature],
+    defaultLogicalModelId: 'e0',
+    logicalModels: emptyLeafDoubling,
+  });
+  const elapsedMs = performance.now() - startedAt;
+  expect(parsed.success).toBe(false);
+  expect(elapsedMs).toBeLessThan(200);
+  expect(
+    parsed.error?.issues.some(
+      (issue) => issue.message.includes('e0') && issue.message.includes('256')
+    )
+  ).toBe(true);
+});

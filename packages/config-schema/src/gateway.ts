@@ -346,7 +346,8 @@ function addLogicalRouteGraphIssues(
           active.delete(id);
           return null;
         }
-        total = Math.min(overLimit, total + childCount);
+        // Count empty referenced models as 1 so doubling chains ending in routes: [] stay bounded.
+        total = Math.min(overLimit, total + Math.max(1, childCount));
       } else {
         total = Math.min(overLimit, total + 1);
       }

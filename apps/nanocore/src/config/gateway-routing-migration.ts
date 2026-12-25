@@ -171,9 +171,10 @@ export function prepareGatewayConfigForStartup(
       removedPaths = rewritten.removedPaths;
       validatedRaw = parseJsoncObject(migratedText, 'config/gateway.jsonc');
     } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : String(cause);
       throw new Error(
         formatMigrationFailureMessage(
-          'Startup migration could not rewrite config/gateway.jsonc cleanly.',
+          `Startup migration could not rewrite config/gateway.jsonc cleanly: ${detail}`,
           manualEdits
         ),
         { cause }
@@ -184,7 +185,7 @@ export function prepareGatewayConfigForStartup(
     if (!validated.success) {
       throw new Error(
         formatMigrationFailureMessage(
-          `Migrated config/gateway.jsonc failed ${GATEWAY_ROUTING_FEATURE} validation.`,
+          `Migrated config/gateway.jsonc failed ${GATEWAY_ROUTING_FEATURE} validation: ${z.prettifyError(validated.error)}`,
           manualEdits
         ),
         { cause: validated.error }

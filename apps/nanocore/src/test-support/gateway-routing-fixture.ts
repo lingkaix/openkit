@@ -136,13 +136,60 @@ export async function subscriptions(now = () => new Date().toISOString()) {
       refresh: `synthetic-refresh-${version}`,
       expires: Date.parse(now()) + 86_400_000,
     });
+    let refreshCount = 0;
+    let replaceCount = 0;
     if (subscriptionProviderId === 'xai')
       await manager.importXaiLogin(accountSlotId, credential('initial'));
     else await handle.credentials.modify(subscriptionProviderId, async () => credential('initial'));
     return {
       pair,
-      replace: () =>
-        handle.credentials.modify(subscriptionProviderId, async () => credential('replacement')),
+      handle,
+      refresh: () =>
+        handle.credentials.modify(subscriptionProviderId, async (current) => ({
+          ...(current ?? credential('refresh')),
+          access: `synthetic-${accountSlotId}-refreshed-${++refreshCount}`,
+          expires: Date.parse(now()) + 86_400_000,
+        })),
+      replace: async () => {
+        await manager.logout(pair);
+        const next = credential(`replacement-${++replaceCount}`);
+        if (subscriptionProviderId === 'xai') {
+          await manager.importXaiLogin(accountSlotId, next);
+        } else {
+          await handle.credentials.modify(subscriptionProviderId, async () => next);
+        }
+      },
+      reloginInPlace: async () => {
+        const provider = handle.models.getProvider(subscriptionProviderId)!;
+        const oauth = provider.auth.oauth!;
+        const savedLogin = oauth.login;
+        const next = credential(`relogin-${++replaceCount}`);
+        let loginDone!: () => void;
+        const finished = new Promise<void>((resolve) => {
+          loginDone = resolve;
+        });
+        oauth.login = async (interaction) => {
+          interaction.notify({
+            type: 'device_code',
+            userCode: 'TEST-CODE',
+            verificationUri: 'https://auth.example.invalid/device',
+            expiresInSeconds: 600,
+          });
+          queueMicrotask(loginDone);
+          return next;
+        };
+        try {
+          await manager.startLogin(pair);
+          await finished;
+          for (let i = 0; i < 50; i += 1) {
+            const status = await manager.getStatus(pair);
+            if (status.status !== 'pending') break;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+        } finally {
+          oauth.login = savedLogin;
+        }
+      },
     };
   }
   return {

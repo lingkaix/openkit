@@ -1052,3 +1052,112 @@ it('caps Provider Retry-After cooldown duration at Core maximum so a Provider ca
   vi.setSystemTime(Date.now() + GATEWAY_ROUTE_COOLDOWN_MAX_MS + 1_000);
   expect(await runWeekly(false)).toBe('first');
 });
+
+it('ordinary OAuth token refresh keeps a warm Thread route across calls while a new sign-in drops it', async () => {
+  const sub = await smart('refresh-keeps-warm');
+  const routes = supply(
+    gateway(
+      model(
+        'refresh-warm-rotate',
+        [leaf('first', 'a', 'gpt-5.4'), leaf('second', 'b', 'gpt-5.4')],
+        'rotate'
+      )
+    ),
+    [subscription('first'), subscription('second')],
+    sub.routes.accounts
+  );
+  const run = await conversations(routes);
+  const t = await run.turn();
+
+  // First call warms one account AND simulates an ordinary OAuth access-token refresh during the call.
+  const firstWinner = await t.ask(async (id) => {
+    await (id === 'first' ? sub.a : sub.b).refresh();
+  });
+  const winningAccount = firstWinner === 'first' ? sub.a : sub.b;
+  // Next call on the same warm Thread MUST stay on the same account after the refresh (no rotate advance).
+  expect(await t.ask()).toBe(firstWinner);
+  // A second refresh between calls ALSO keeps the warm route.
+  await winningAccount.refresh();
+  expect(await t.ask()).toBe(firstWinner);
+
+  // In-place startLogin (new sign-in on the same slot without logout) drops the warm route immediately so rotate advances.
+  await winningAccount.reloginInPlace();
+  const afterRelogin = await t.ask();
+  expect(afterRelogin).not.toBe(firstWinner);
+  expect(run.contact).toEqual([firstWinner, firstWinner, firstWinner, afterRelogin]);
+});
+
+it('ordinary OAuth token refresh keeps an active route cooldown while a new sign-in ends it at once', async () => {
+  const sub = await smart('refresh-keeps-cooldown');
+  const routes = supply(
+    gateway(
+      model(
+        'refresh-cooldown-order',
+        [leaf('first', 'a', 'gpt-5.4'), leaf('second', 'b', 'gpt-5.4')],
+        'order'
+      )
+    ),
+    [subscription('first'), subscription('second')],
+    sub.routes.accounts
+  );
+  const contacted: string[] = [];
+  const call = (failFirst: boolean, refreshDuringFailure = false) =>
+    dispatchLogicalModel({
+      logicalModel: routes.resolve().logicalModel,
+      resolveGatewayProvider: routes.provider,
+      providerSubscriptionAccountManager: sub.routes.accounts,
+      signal: new AbortController().signal,
+      attempt: async ({ provider }) => {
+        contacted.push(provider.id);
+        if (failFirst && provider.id === 'first') {
+          if (refreshDuringFailure) await sub.a.refresh();
+          throw new GatewayAttemptFailure({
+            kind: 'rate_limited',
+            settled: true,
+            status: 429,
+            retryAfter: '600',
+          });
+        }
+        return provider.id;
+      },
+    });
+
+  // Cool first during a call that also refreshed its token -> fails over to second.
+  expect(await call(true, true)).toBe('second');
+  // Next call MUST still see first as cooling down after the refresh.
+  expect(await call(false)).toBe('second');
+  // Another refresh between calls MUST STILL keep first in cooldown.
+  await sub.a.refresh();
+  expect(await call(false)).toBe('second');
+  expect(contacted).toEqual(['first', 'second', 'second', 'second']);
+
+  // An in-place new sign-in (startLogin on live slot, same Vault referenceId) ends cooldown immediately.
+  await sub.a.reloginInPlace();
+  expect(await call(false)).toBe('first');
+
+  // Cool first again, then a sign-in whose credential is stored still clears cooldown even if a later projection step fails.
+  expect(await call(true, false)).toBe('second');
+  expect(await call(false)).toBe('second');
+  const writeProjectionSpy = vi
+    .spyOn(
+      sub.routes.accounts as unknown as { writeLoggedInProjection: () => Promise<void> },
+      'writeLoggedInProjection'
+    )
+    .mockRejectedValueOnce(new Error('projection_write_failed'));
+  await sub.a.reloginInPlace();
+  writeProjectionSpy.mockRestore();
+  expect(await call(false)).toBe('first');
+
+  // Standard (a): handle invalidation and recreation on the same referenceId never returns to an earlier identity.
+  const idBeforeInvalidate = await sub.a.handle.getBindingIdentity();
+  expect(idBeforeInvalidate).toBeDefined();
+  (
+    sub.routes.accounts as unknown as {
+      invalidateHandle: (pair: typeof sub.a.pair) => void;
+    }
+  ).invalidateHandle(sub.a.pair);
+  const recreatedHandle = await sub.routes.accounts!.getPairHandle(sub.a.pair);
+  const idAfterInvalidate = await recreatedHandle.getBindingIdentity();
+  expect(idAfterInvalidate).toBeDefined();
+  expect(idAfterInvalidate).not.toBe(idBeforeInvalidate);
+});

@@ -3094,7 +3094,7 @@ export async function dispatchLogicalModel<T>(input: {
   const resolveBindingFingerprint = async (
     provider: ResolvedLLMProviderConfig
   ): Promise<string> => {
-    let credentialVersion: string | null = null;
+    let bindingIdentity: string | null = null;
     if (
       provider.subscriptionProviderId &&
       provider.accountSlotId &&
@@ -3105,9 +3105,9 @@ export async function dispatchLogicalModel<T>(input: {
           subscriptionProviderId: provider.subscriptionProviderId,
           accountSlotId: provider.accountSlotId,
         });
-        credentialVersion = (await handle.getCredentialVersion()) ?? null;
+        bindingIdentity = (await handle.getBindingIdentity()) ?? null;
       } catch {
-        credentialVersion = null;
+        bindingIdentity = null;
       }
     }
     const apiKeyDigest = provider.apiKey
@@ -3118,7 +3118,7 @@ export async function dispatchLogicalModel<T>(input: {
       provider.baseUrl ?? null,
       provider.subscriptionProviderId ?? null,
       provider.accountSlotId ?? null,
-      credentialVersion,
+      bindingIdentity,
       apiKeyDigest,
     ]);
   };
@@ -3378,16 +3378,8 @@ export async function dispatchLogicalModel<T>(input: {
           `${selection.route.providerProfileId}\0${selection.route.providerModel}`
         );
       if (!provider) return;
-      const bindingFingerprint =
-        bindingFingerprints.get(pKey) ??
-        JSON.stringify([
-          provider.adapterId,
-          provider.baseUrl ?? null,
-          provider.subscriptionProviderId ?? null,
-          provider.accountSlotId ?? null,
-          null,
-          provider.apiKey ? createHash('sha256').update(provider.apiKey).digest('hex') : null,
-        ]);
+      const bindingFingerprint = bindingFingerprints.get(pKey);
+      if (!bindingFingerprint) return;
       recordGatewayStickySuccess({
         key: stickyContext.key,
         turnId: stickyContext.turnId,

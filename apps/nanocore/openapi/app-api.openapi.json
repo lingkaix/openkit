@@ -59613,8 +59613,7 @@
                                 "type": "string",
                                 "enum": [
                                   "allowed",
-                                  "denied",
-                                  "waiting-approval"
+                                  "denied"
                                 ]
                               },
                               "permissionDecisionId": {
@@ -59624,24 +59623,12 @@
                               "capabilityCallId": {
                                 "type": "string",
                                 "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                              },
-                              "connectionRef": {
-                                "anyOf": [
-                                  {
-                                    "type": "string",
-                                    "maxLength": 512
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ]
                               }
                             },
                             "required": [
                               "outcome",
                               "permissionDecisionId",
-                              "capabilityCallId",
-                              "connectionRef"
+                              "capabilityCallId"
                             ],
                             "additionalProperties": false
                           },
@@ -62981,8 +62968,7 @@
                                   "type": "string",
                                   "enum": [
                                     "allowed",
-                                    "denied",
-                                    "waiting-approval"
+                                    "denied"
                                   ]
                                 },
                                 "permissionDecisionId": {
@@ -62992,24 +62978,12 @@
                                 "capabilityCallId": {
                                   "type": "string",
                                   "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                                },
-                                "connectionRef": {
-                                  "anyOf": [
-                                    {
-                                      "type": "string",
-                                      "maxLength": 512
-                                    },
-                                    {
-                                      "type": "null"
-                                    }
-                                  ]
                                 }
                               },
                               "required": [
                                 "outcome",
                                 "permissionDecisionId",
-                                "capabilityCallId",
-                                "connectionRef"
+                                "capabilityCallId"
                               ],
                               "additionalProperties": false
                             },
@@ -66807,8 +66781,7 @@
                           "type": "string",
                           "enum": [
                             "allowed",
-                            "denied",
-                            "waiting-approval"
+                            "denied"
                           ]
                         },
                         "permissionDecisionId": {
@@ -66818,24 +66791,12 @@
                         "capabilityCallId": {
                           "type": "string",
                           "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                        },
-                        "connectionRef": {
-                          "anyOf": [
-                            {
-                              "type": "string",
-                              "maxLength": 512
-                            },
-                            {
-                              "type": "null"
-                            }
-                          ]
                         }
                       },
                       "required": [
                         "outcome",
                         "permissionDecisionId",
-                        "capabilityCallId",
-                        "connectionRef"
+                        "capabilityCallId"
                       ],
                       "additionalProperties": false
                     },
@@ -70209,8 +70170,7 @@
                                   "type": "string",
                                   "enum": [
                                     "allowed",
-                                    "denied",
-                                    "waiting-approval"
+                                    "denied"
                                   ]
                                 },
                                 "permissionDecisionId": {
@@ -70220,24 +70180,12 @@
                                 "capabilityCallId": {
                                   "type": "string",
                                   "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                                },
-                                "connectionRef": {
-                                  "anyOf": [
-                                    {
-                                      "type": "string",
-                                      "maxLength": 512
-                                    },
-                                    {
-                                      "type": "null"
-                                    }
-                                  ]
                                 }
                               },
                               "required": [
                                 "outcome",
                                 "permissionDecisionId",
-                                "capabilityCallId",
-                                "connectionRef"
+                                "capabilityCallId"
                               ],
                               "additionalProperties": false
                             },
@@ -80283,8 +80231,7 @@
                             "type": "string",
                             "enum": [
                               "allowed",
-                              "denied",
-                              "waiting-approval"
+                              "denied"
                             ]
                           },
                           "permissionDecisionId": {
@@ -80294,24 +80241,12 @@
                           "capabilityCallId": {
                             "type": "string",
                             "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                          },
-                          "connectionRef": {
-                            "anyOf": [
-                              {
-                                "type": "string",
-                                "maxLength": 512
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
                           }
                         },
                         "required": [
                           "outcome",
                           "permissionDecisionId",
-                          "capabilityCallId",
-                          "connectionRef"
+                          "capabilityCallId"
                         ],
                         "additionalProperties": false
                       },
@@ -115846,7 +115781,9 @@
                         "turn.run",
                         "vault.admin",
                         "vault.delegate-refresh",
+                        "vault.read",
                         "vault.use",
+                        "vault.withdraw",
                         "workspace.configure",
                         "workspace.export",
                         "workspace.leave",
@@ -193992,5 +193929,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:79b21b6ed8212ff7413d19916f0a8efb5a8bc47bd994b626022d5aba2445196a"
+  "x-openkit-source-digest": "sha256:3b78a7b24ea05d941e3313825969559e337f351040e02c8ffd01a7d8d65c8f9d"
 }

@@ -62,6 +62,8 @@ import { proveXaiBearerCurrent, readXaiQuota, type XaiQuotaObservation } from '.
 const credentialVersion = Symbol('subscription-credential-version');
 /** Private attribution on stock-derived auth; no additional process-local cache or durable state. */
 const presentedInferenceAuth = Symbol('subscription-presented-auth');
+/** Process-local strictly monotonic login generation counter; never resets or reuses an earlier value. */
+let nextProcessLoginGeneration = 0;
 
 /**
  * Carries the version returned by this exact fenced read or write into stock OAuth derivation.
@@ -244,6 +246,8 @@ export interface ProviderSubscriptionPairHandle {
   ): Promise<void>;
   /** Reads the current exact material identity without resolving credential bytes. */
   getCredentialVersion(): Promise<string | undefined>;
+  /** Reads the current sign-in session identity without resolving credential bytes; stable across token refreshes. */
+  getBindingIdentity(): Promise<string | undefined>;
   /** Returns only current sanitized observations, discarding replaced material. */
   getObservation(): Promise<SubscriptionInferenceObservation | undefined>;
   /** Clears access on accepted quota reads and quota on available reads of this exact version. */
@@ -372,6 +376,8 @@ interface PairHandleState {
   quotaResetGeneration: number;
   /** Public pair-scoped handle. */
   handle: ProviderSubscriptionPairHandle;
+  /** Internal sign-in credential writer that advances process-local login generation. */
+  writeLoginCredential: CredentialStore['modify'];
   /** Exact active or settling process-local login. */
   login: PairLoginState | null;
   /** Fixed process-local terminal login failure. */
@@ -533,6 +539,9 @@ export class ProviderSubscriptionAccountManager {
   private readonly fences = new Map<string, Promise<void>>();
 
   private readonly handles = new Map<string, PairHandleState>();
+
+  /** Process-local login generation per pair; never cleared on handle invalidation so identities never repeat. */
+  private readonly loginGenerations = new Map<string, number>();
 
   /** A read projection only: replacing material invalidates the cached observation. */
   private readonly codexQuotas = new Map<string, CodexAccountQuota>();
@@ -1237,7 +1246,7 @@ export class ProviderSubscriptionAccountManager {
   public async importXaiLogin(accountSlotId: string, credential: OAuthCredential): Promise<void> {
     const pair = this.requirePair({ subscriptionProviderId: 'xai', accountSlotId });
     const state = await this.withPairFence(pair, () => this.pairHandleInsideFence(pair));
-    await state.handle.credentials.modify('xai', async (current) => {
+    await state.writeLoginCredential('xai', async (current) => {
       if (current) throw accountExistsError();
       if (state.login) throw loginActiveError();
       state.loginError = null;
@@ -1334,7 +1343,7 @@ export class ProviderSubscriptionAccountManager {
             await this.clearPreAcceptLogin(exactPair, state, login);
             return;
           }
-          await state.handle.credentials.modify(exactPair.subscriptionProviderId, async () =>
+          await state.writeLoginCredential(exactPair.subscriptionProviderId, async () =>
             state.active && state.login === login && !login.settling ? credential : undefined
           );
           await this.withPairFence(exactPair, async () => {
@@ -1600,6 +1609,117 @@ export class ProviderSubscriptionAccountManager {
       removalPending: 0,
       quotaResetGeneration: 0,
     } as PairHandleState;
+    const modifyCredential = (
+      providerId: Parameters<CredentialStore['modify']>[0],
+      update: Parameters<CredentialStore['modify']>[1],
+      isLogin: boolean
+    ): ReturnType<CredentialStore['modify']> => {
+      this.requireHandleProvider(state, pair, providerId);
+      const blockedByRemoval = state.removalPending > 0;
+      return this.withPairFence(pair, async () => {
+        this.requireActiveHandle(state);
+        if (blockedByRemoval) {
+          throw persistenceError();
+        }
+
+        const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(pair));
+        const current =
+          inspection.kind === 'live'
+            ? versionedCredential(
+                await this.resolveCredential(inspection.coreReference),
+                inspection.coreReference
+              )
+            : undefined;
+        let replacement: Awaited<ReturnType<typeof update>>;
+        try {
+          replacement = await update(current);
+        } catch (error) {
+          await this.recordRefreshFailure(pair, inspection, state, classifyRefreshFailure(error));
+          throw new CredentialUpdaterFailure(error);
+        }
+        if (replacement === undefined) {
+          return current;
+        }
+        const credential = requireOAuthCredential(replacement);
+
+        if (inspection.kind === 'live') {
+          const { coreReference } = inspection;
+          try {
+            const reference = await this.withLifecycleAudit(
+              'provider_subscription.credential.rotate',
+              pair,
+              () =>
+                this.currentBackend().rotate(
+                  { reference: coreReference, material: serializeOAuthCredential(credential) },
+                  (currentVersion) =>
+                    advanceActiveVaultReferenceVersion(this.coreDb, {
+                      currentVersion,
+                      expectedWriterGeneration: vaultCredentialWriterOf(coreReference).generation,
+                      now: this.now,
+                      referenceId: coreReference.referenceId,
+                    })
+                )
+            );
+            state.observation = undefined;
+            await this.writeLoggedInProjection(inspection.record);
+            return versionedCredential(credential, reference);
+          } finally {
+            if (isLogin) this.advanceLoginGeneration(pair);
+          }
+        }
+
+        return this.withLifecycleAudit('provider_subscription.credential.store', pair, async () => {
+          const referenceId = this.createReferenceId();
+          if (!isEntityId('vault', referenceId))
+            throw new Error('Provider subscription requires a canonical Vault reference identity.');
+          if (!VAULT_REFERENCE_ID_PATTERN.test(referenceId)) {
+            throw persistenceError();
+          }
+
+          // The account names a credential that is stored, also when its files could not follow.
+          let unpublished: VaultChangeUnpublishedError | undefined;
+          try {
+            const stored = this.currentBackend().store(
+              {
+                material: serializeOAuthCredential(credential),
+                metadata: { ownerScope: 'server', providerSubscriptionAccount: pair },
+                referenceId,
+              },
+              async () => {
+                const created = await createVaultReferenceWithInsertEvidence(this.coreDb, {
+                  backendKind: 'encrypted-file',
+                  backendLocator: `encrypted-file://server/vault/${referenceId}`,
+                  displayName: VAULT_REFERENCE_DISPLAY_NAME,
+                  now: this.now,
+                  ownerScope: 'server',
+                  referenceId,
+                  secretKind: VAULT_REFERENCE_SECRET_KIND,
+                });
+                if (!created.inserted || !isExactCoreReference(created.reference, referenceId))
+                  throw persistenceError();
+                return created.reference;
+              }
+            );
+            const reference = await stored.catch((error: unknown) => {
+              if (!(error instanceof VaultChangeUnpublishedError)) throw error;
+              unpublished = error;
+              return error.reference;
+            });
+            await this.writeLoggedInProjection({
+              ...inspection.record,
+              vaultReferenceId: referenceId,
+            });
+            if (unpublished) throw unpublished;
+            return versionedCredential(credential, reference);
+          } finally {
+            if (isLogin) this.advanceLoginGeneration(pair);
+          }
+        });
+      }).catch((error) => {
+        throw normalizeCredentialOperationError(error);
+      });
+    };
+    state.writeLoginCredential = (providerId, update) => modifyCredential(providerId, update, true);
     const credentials: CredentialStore = {
       delete: (providerId) => {
         this.requireHandleProvider(state, pair, providerId);
@@ -1658,110 +1778,7 @@ export class ProviderSubscriptionAccountManager {
           throw normalizeCredentialOperationError(error);
         }
       },
-      modify: (providerId, update) => {
-        this.requireHandleProvider(state, pair, providerId);
-        const blockedByRemoval = state.removalPending > 0;
-        return this.withPairFence(pair, async () => {
-          this.requireActiveHandle(state);
-          if (blockedByRemoval) {
-            throw persistenceError();
-          }
-
-          const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(pair));
-          const current =
-            inspection.kind === 'live'
-              ? versionedCredential(
-                  await this.resolveCredential(inspection.coreReference),
-                  inspection.coreReference
-                )
-              : undefined;
-          let replacement: Awaited<ReturnType<typeof update>>;
-          try {
-            replacement = await update(current);
-          } catch (error) {
-            await this.recordRefreshFailure(pair, inspection, state, classifyRefreshFailure(error));
-            throw new CredentialUpdaterFailure(error);
-          }
-          if (replacement === undefined) {
-            return current;
-          }
-          const credential = requireOAuthCredential(replacement);
-
-          if (inspection.kind === 'live') {
-            const { coreReference } = inspection;
-            const reference = await this.withLifecycleAudit(
-              'provider_subscription.credential.rotate',
-              pair,
-              () =>
-                this.currentBackend().rotate(
-                  { reference: coreReference, material: serializeOAuthCredential(credential) },
-                  (currentVersion) =>
-                    advanceActiveVaultReferenceVersion(this.coreDb, {
-                      currentVersion,
-                      expectedWriterGeneration: vaultCredentialWriterOf(coreReference).generation,
-                      now: this.now,
-                      referenceId: coreReference.referenceId,
-                    })
-                )
-            );
-            state.observation = undefined;
-            await this.writeLoggedInProjection(inspection.record);
-            return versionedCredential(credential, reference);
-          }
-
-          return this.withLifecycleAudit(
-            'provider_subscription.credential.store',
-            pair,
-            async () => {
-              const referenceId = this.createReferenceId();
-              if (!isEntityId('vault', referenceId))
-                throw new Error(
-                  'Provider subscription requires a canonical Vault reference identity.'
-                );
-              if (!VAULT_REFERENCE_ID_PATTERN.test(referenceId)) {
-                throw persistenceError();
-              }
-
-              // The account names a credential that is stored, also when its files could not follow.
-              let unpublished: VaultChangeUnpublishedError | undefined;
-              const stored = this.currentBackend().store(
-                {
-                  material: serializeOAuthCredential(credential),
-                  metadata: { ownerScope: 'server', providerSubscriptionAccount: pair },
-                  referenceId,
-                },
-                async () => {
-                  const created = await createVaultReferenceWithInsertEvidence(this.coreDb, {
-                    backendKind: 'encrypted-file',
-                    backendLocator: `encrypted-file://server/vault/${referenceId}`,
-                    displayName: VAULT_REFERENCE_DISPLAY_NAME,
-                    now: this.now,
-                    ownerScope: 'server',
-                    referenceId,
-                    secretKind: VAULT_REFERENCE_SECRET_KIND,
-                  });
-                  if (!created.inserted || !isExactCoreReference(created.reference, referenceId))
-                    throw persistenceError();
-                  return created.reference;
-                }
-              );
-              const reference = await stored.catch((error: unknown) => {
-                if (!(error instanceof VaultChangeUnpublishedError)) throw error;
-                unpublished = error;
-                return error.reference;
-              });
-              await this.writeLoggedInProjection({
-                ...inspection.record,
-                vaultReferenceId: referenceId,
-              });
-              if (unpublished) throw unpublished;
-              return versionedCredential(credential, reference);
-            }
-          );
-        }).catch((error) => {
-          throw normalizeCredentialOperationError(error);
-        });
-      },
+      modify: (providerId, update) => modifyCredential(providerId, update, false),
       read: (providerId) => {
         this.requireHandleProvider(state, pair, providerId);
         return this.withPairFence(pair, async () => {
@@ -1841,6 +1858,19 @@ export class ProviderSubscriptionAccountManager {
       getCredentialVersion: async () => {
         try {
           return await this.withPairFence(pair, async () => currentVersion());
+        } catch {
+          return undefined;
+        }
+      },
+      getBindingIdentity: async () => {
+        try {
+          return await this.withPairFence(pair, async () => {
+            this.requireActiveHandle(state);
+            const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(pair));
+            return inspection.kind === 'live'
+              ? `${inspection.coreReference.referenceId}:${this.currentLoginGeneration(pair)}`
+              : undefined;
+          });
         } catch {
           return undefined;
         }
@@ -2565,6 +2595,21 @@ export class ProviderSubscriptionAccountManager {
     }
   }
 
+  private currentLoginGeneration(pair: ProviderSubscriptionAccountPair): number {
+    const key = pairKey(pair);
+    const existing = this.loginGenerations.get(key);
+    if (existing !== undefined) return existing;
+    const initial = ++nextProcessLoginGeneration;
+    this.loginGenerations.set(key, initial);
+    return initial;
+  }
+
+  private advanceLoginGeneration(pair: ProviderSubscriptionAccountPair): number {
+    const next = ++nextProcessLoginGeneration;
+    this.loginGenerations.set(pairKey(pair), next);
+    return next;
+  }
+
   /**
    * Invalidates and removes one cached pair handle after account deletion.
    *
@@ -2578,6 +2623,7 @@ export class ProviderSubscriptionAccountManager {
       state.active = false;
       this.handles.delete(key);
     }
+    this.advanceLoginGeneration(pair);
     this.codexQuotas.delete(key);
     this.xaiQuotas.delete(key);
   }
