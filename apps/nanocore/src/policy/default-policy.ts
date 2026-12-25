@@ -2,6 +2,7 @@ import { PRODUCT_OPERATION_ACCESS_RIGHTS, type ProductOperation } from '@openkit
 import type { AuditEvent, PolicyDocumentV1 } from '@openkit/protocol';
 import type {
   ApiOperationId,
+  OPERATION_METADATA,
   OperationPolicy,
   OperationTarget,
 } from '@openkit/protocol/operations';
@@ -164,15 +165,25 @@ type CallerClass =
   | 'non-model'
   | 'session-or-admin-bearer';
 
-interface EntryClassRule {
-  readonly className: string;
-  readonly operations: ReadonlySet<ApiOperationId>;
-  readonly allows: readonly CallerClass[];
+/** Every catalog API operation whose metadata marks it as mutating. */
+export type MutatingApiOperationId = {
+  [K in ApiOperationId]: (typeof OPERATION_METADATA)[K]['mutating'] extends true ? K : never;
+}[ApiOperationId];
+
+function entryClassRule<const Ops extends readonly ApiOperationId[]>(
+  className: string,
+  operationIds: Ops,
+  allows: readonly CallerClass[]
+) {
+  return {
+    className,
+    operationIds,
+    operations: new Set<ApiOperationId>(operationIds),
+    allows,
+  } as const;
 }
 
-const ops = (...ids: ApiOperationId[]): ReadonlySet<ApiOperationId> => new Set(ids);
-
-const SUPPLY_OPERATIONS = ops(
+const SUPPLY_OPERATION_IDS = [
   'vault.provider-api-key-set',
   'administration.connector-stage',
   'administration.connector-select',
@@ -199,10 +210,12 @@ const SUPPLY_OPERATIONS = ops(
   'catalog.light-app-import',
   'catalog.light-app-history-import',
   'catalog.light-app-select',
-  'catalog.light-app-pin'
-);
+  'catalog.light-app-pin',
+] as const satisfies readonly ApiOperationId[];
 
-const IDENTITY_ENTRY_OPERATIONS = ops(
+const SUPPLY_OPERATIONS: ReadonlySet<ApiOperationId> = new Set(SUPPLY_OPERATION_IDS);
+
+const IDENTITY_ENTRY_OPERATION_IDS = [
   'channel.discord.pair',
   'user.disable',
   'credential.revoke',
@@ -235,29 +248,29 @@ const IDENTITY_ENTRY_OPERATIONS = ops(
   'vault.bootstrap-codex-auth',
   'vault.grant-issue',
   'vault.grant-withdraw',
-  'vault.reference-rebind'
+  'vault.reference-rebind',
+] as const satisfies readonly ApiOperationId[];
+
+const IDENTITY_ENTRY_OPERATIONS: ReadonlySet<ApiOperationId> = new Set(
+  IDENTITY_ENTRY_OPERATION_IDS
 );
 
 /**
  * Shipped entry-class ceilings on original operations, including non-HTTP projections.
  * A request for approval is deliberately separate from a response to it.
  */
-const ENTRY_CLASS_RULES: readonly EntryClassRule[] = [
+const ENTRY_CLASS_RULES = [
   // Core delivers an existing Turn grant under the exact Worker package's vault.use authority.
-  {
-    className: 'delivery',
-    operations: ops('vault.binding-deliver'),
-    allows: ['human', 'worker'],
-  },
+  entryClassRule('delivery', ['vault.binding-deliver'], ['human', 'worker']),
   // The Goal owner distinguishes a Coordinator proposal or grant consumption from a human answer.
-  {
-    className: 'decision',
-    operations: ops('goal.plan.approve', 'goal.completion.accept'),
-    allows: ['human', 'coordinator'],
-  },
-  {
-    className: 'decision',
-    operations: ops(
+  entryClassRule(
+    'decision',
+    ['goal.plan.approve', 'goal.completion.accept'],
+    ['human', 'coordinator']
+  ),
+  entryClassRule(
+    'decision',
+    [
       'approval.respond',
       'question.answer',
       'pending-request.withdraw',
@@ -278,33 +291,33 @@ const ENTRY_CLASS_RULES: readonly EntryClassRule[] = [
       'sync.recovery-decide',
       'catalog.skill-candidate-decide',
       'workspace.resource-access-apply',
-      'administration.configuration-apply'
-    ),
-    allows: ['human'],
-  },
-  {
-    className: 'workspace-lifecycle-model',
-    operations: ops('workspace.archive', 'workspace.delete'),
-    allows: ['non-model'],
-  },
+      'administration.configuration-apply',
+    ],
+    ['human']
+  ),
+  entryClassRule(
+    'workspace-lifecycle-model',
+    ['workspace.archive', 'workspace.delete'],
+    ['non-model']
+  ),
   // The invitation owner independently verifies the exact invitee or one-time link for User credentials.
-  {
-    className: 'invitation',
-    operations: ops(
+  entryClassRule(
+    'invitation',
+    [
       'workspace.my-invitation-accept',
       'workspace.invitation-preview',
-      'workspace.invitation-redeem'
-    ),
-    allows: ['human', 'delegated-admin', 'user-token'],
-  },
-  {
-    className: 'delegation',
-    operations: ops('workspace.invitation-create', 'workspace.invitation-revoke'),
-    allows: ['human', 'delegated-admin', 'non-admin-token'],
-  },
-  {
-    className: 'delegation',
-    operations: ops(
+      'workspace.invitation-redeem',
+    ],
+    ['human', 'delegated-admin', 'user-token']
+  ),
+  entryClassRule(
+    'delegation',
+    ['workspace.invitation-create', 'workspace.invitation-revoke'],
+    ['human', 'delegated-admin', 'non-admin-token']
+  ),
+  entryClassRule(
+    'delegation',
+    [
       'user.registration-invite',
       'vault.server-mcp-secret-create',
       'vault.server-mcp-secret-rotate',
@@ -317,16 +330,167 @@ const ENTRY_CLASS_RULES: readonly EntryClassRule[] = [
       'vault.secret-revoke',
       'vault.grant-create',
       'vault.grant-narrow',
-      'vault.grant-revoke'
-    ),
-    allows: ['human', 'delegated-admin'],
-  },
-  {
-    className: 'owner-entry',
-    operations: ops('token.set-delegation'),
-    allows: ['session-or-admin-bearer'],
-  },
-];
+      'vault.grant-revoke',
+    ],
+    ['human', 'delegated-admin']
+  ),
+  entryClassRule('owner-entry', ['token.set-delegation'], ['session-or-admin-bearer']),
+] as const;
+
+/** Operations whose entry-class rules depend on input fields inside `entryClasses`. */
+const CONDITIONAL_ENTRY_CLASS_OPERATION_IDS = [
+  'runtime.file-create',
+  'runtime.file-update',
+  'runtime.file-delete',
+  'goal.cancel',
+  'goal.card.cancel',
+  'token.create',
+] as const satisfies readonly ApiOperationId[];
+
+/**
+ * Mutating catalog operations that carry no entry-class limit on purpose; ordinary Policy rights
+ * and credential ceilings still govern them. Every mutating operation must be either in an entry
+ * class above or listed here, enforced at typecheck time.
+ */
+const UNRESTRICTED_MUTATING_OPERATION_IDS = [
+  'action.call',
+  'administration.attempt-abandon',
+  'administration.conversation-submit',
+  'agent.health-refresh',
+  'agent.start',
+  'app-update.prepare',
+  'app-update.start',
+  'artifact.folder-extract',
+  'artifact.import',
+  'artifact.import-inline',
+  'artifact.introduce',
+  'artifact.version-commit',
+  'artifact.version-file-commit',
+  'automation.create',
+  'automation.delete',
+  'automation.event-admit',
+  'automation.update',
+  'backup.create',
+  'bootstrap.consume',
+  'catalog.skill-candidate-submit',
+  'catalog.skill-candidate-withdraw',
+  'composer.transcribe',
+  'conversation.submit',
+  'evaluation.candidate-set-create',
+  'generative-ui.action',
+  'generative-ui.publish',
+  'goal.card.create',
+  'goal.card.edit',
+  'goal.create',
+  'goal.plan.propose',
+  'kernel.apps.create',
+  'kernel.apps.instantiate',
+  'kernel.apps.retire',
+  'kernel.format.upgrade',
+  'kernel.records.batch',
+  'kernel.records.create',
+  'kernel.records.update',
+  'kernel.schema.activate',
+  'kernel.schema.update',
+  'kernel.snapshots.rollback',
+  'knowledge.context.prepare',
+  'knowledge.maintain',
+  'knowledge.notebook.create',
+  'knowledge.notebook.restore',
+  'knowledge.notebook.update',
+  'knowledge.package.import',
+  'knowledge.proposal.draft',
+  'knowledge.retrieval',
+  'knowledge.server.maintain',
+  'knowledge.server.tell',
+  'knowledge.source.register',
+  'knowledge.tell',
+  'local-ai.disable',
+  'local-ai.enable',
+  'material.bind',
+  'material.create',
+  'material.exclude',
+  'material.range-correct',
+  'material.restore',
+  'material.revision-save',
+  'material.unbind',
+  'memory.create',
+  'memory.forget',
+  'memory.forget.prepare',
+  'memory.maintain',
+  'memory.notebook.restore',
+  'memory.source.register',
+  'memory.tell',
+  'memory.update',
+  'notification.send',
+  'provider-subscription.account-use-reset',
+  'provider-subscription.codex-settings',
+  'recovery.checkpoint-retry',
+  'runtime.agent-environment-update',
+  'runtime.reload',
+  'scheduler.cancel',
+  'task.start',
+  'task.steer',
+  'thread.archive',
+  'thread.create',
+  'thread.mark-read',
+  'thread.message-append',
+  'thread.update',
+  'turn.feedback',
+  'turn.interrupt',
+  'turn.server.interrupt',
+  'turn.start',
+  'vault.grant-request',
+  'worker-environment.prepare',
+  'worker-environment.recover',
+  'workspace.backup-capture',
+  'workspace.backup-remove',
+  'workspace.backup-restore',
+  'workspace.create',
+  'workspace.export',
+  'workspace.recovery-abandon',
+  'workspace.recovery-finish',
+  'workspace.repository-supply',
+  'workspace.resource-access-request',
+  'workspace.retire-quarantined',
+  'workspace.unarchive',
+  'workspace.update',
+] as const satisfies readonly MutatingApiOperationId[];
+
+type EntryClassGovernedOperationId =
+  | (typeof SUPPLY_OPERATION_IDS)[number]
+  | (typeof IDENTITY_ENTRY_OPERATION_IDS)[number]
+  | (typeof ENTRY_CLASS_RULES)[number]['operationIds'][number]
+  | (typeof CONDITIONAL_ENTRY_CLASS_OPERATION_IDS)[number];
+
+type MissingMutatingEntryClassId = Exclude<
+  MutatingApiOperationId,
+  EntryClassGovernedOperationId | (typeof UNRESTRICTED_MUTATING_OPERATION_IDS)[number]
+>;
+
+type OverlappingUnrestrictedEntryClassId = Extract<
+  (typeof UNRESTRICTED_MUTATING_OPERATION_IDS)[number],
+  EntryClassGovernedOperationId
+>;
+
+const _everyMutatingOperationClassified: [MissingMutatingEntryClassId] extends [never]
+  ? [OverlappingUnrestrictedEntryClassId] extends [never]
+    ? true
+    : { readonly duplicateInEntryClassAndUnrestricted: OverlappingUnrestrictedEntryClassId }
+  : { readonly missingEntryClassDecision: MissingMutatingEntryClassId } = true;
+void _everyMutatingOperationClassified;
+
+/** Runtime sets exported for completeness verification against the operation catalog. */
+export const ENTRY_CLASS_GOVERNED_OPERATIONS: ReadonlySet<ApiOperationId> = new Set([
+  ...SUPPLY_OPERATION_IDS,
+  ...IDENTITY_ENTRY_OPERATION_IDS,
+  ...ENTRY_CLASS_RULES.flatMap((rule) => rule.operationIds),
+  ...CONDITIONAL_ENTRY_CLASS_OPERATION_IDS,
+]);
+
+export const UNRESTRICTED_MUTATING_OPERATIONS: ReadonlySet<MutatingApiOperationId> = new Set(
+  UNRESTRICTED_MUTATING_OPERATION_IDS
+);
 
 /** Independent associations for client, role, and credential ceilings. Resource authority is still required. */
 export function entryClasses({

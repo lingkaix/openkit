@@ -1,7 +1,13 @@
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
 import * as policyKernel from '@openkit/policy-kernel';
+import type { ApiOperationId } from '@openkit/protocol/operations';
 import { describe, expect, it, vi } from 'vitest';
+import {
+  ENTRY_CLASS_GOVERNED_OPERATIONS,
+  entryClasses,
+  UNRESTRICTED_MUTATING_OPERATIONS,
+} from './default-policy.js';
 import { evaluatePolicyKernel } from './workspace-access.js';
 
 const EXPECTED_PRODUCT_OPERATION_ACCESS_RIGHTS = {
@@ -409,6 +415,52 @@ function registerServerAccessTests() {
           facts: { ...current, credential: { ...current.credential, kind: 'token' } },
         }).effect
       ).toBe('deny');
+    });
+    it('classifies every mutating catalog operation into an entry class or the explicit unrestricted list', () => {
+      const mutatingIds = (
+        Object.entries(OPERATION_DEFINITIONS) as [
+          ApiOperationId,
+          (typeof OPERATION_DEFINITIONS)[ApiOperationId],
+        ][]
+      )
+        .filter(([, definition]) => definition.mutating)
+        .map(([id]) => id);
+
+      const missing = mutatingIds.filter(
+        (id) =>
+          !ENTRY_CLASS_GOVERNED_OPERATIONS.has(id) &&
+          !UNRESTRICTED_MUTATING_OPERATIONS.has(id as never)
+      );
+      expect(missing, 'mutating operations missing an explicit entry-class decision').toEqual([]);
+
+      const overlapping = [...UNRESTRICTED_MUTATING_OPERATIONS].filter((id) =>
+        ENTRY_CLASS_GOVERNED_OPERATIONS.has(id)
+      );
+      expect(overlapping, 'operations cannot be both entry-limited and unrestricted').toEqual([]);
+
+      const nonMutatingUnrestricted = [...UNRESTRICTED_MUTATING_OPERATIONS].filter(
+        (id) => !OPERATION_DEFINITIONS[id].mutating
+      );
+      expect(
+        nonMutatingUnrestricted,
+        'reading operations stay out of the unrestricted list'
+      ).toEqual([]);
+
+      for (const operationId of UNRESTRICTED_MUTATING_OPERATIONS) {
+        const definition = OPERATION_DEFINITIONS[operationId];
+        expect(
+          entryClasses({
+            operationId,
+            policyOperation: definition.policyOperation,
+            input: {},
+            modelRole: null,
+            delegated: false,
+            actor: { kind: 'session' },
+            principal: 'user:test',
+          }),
+          `${operationId} is marked unrestricted but produced an entry class`
+        ).toEqual([]);
+      }
     });
   });
 }
