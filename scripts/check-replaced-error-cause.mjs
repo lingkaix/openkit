@@ -177,7 +177,6 @@ native-listener-tls.ts 23a3f3cdcc48cb2e | Invalid TLS pairs use a fixed refusal 
 operation-admission.ts d3cd70f28cb711a0 ccf9a3507de617ef | Public operation classification can replace an unusable credential denial.
 pending-request-operations.ts 5a82aea39cf6521e 1e41b44e10b470bd 3657f8e0cf3801e6 | The pending request owner assigns the public command failure code.
 runtime/filesystem-workspace-sync.ts 3f6362ea11935c2a 438c66c58846ac72 324622c9f04dd6e2 | Cleanup retains multiple failures in the aggregate. The primary failure can differ from the innermost caught error.
-runtime/nanohost-object-exchange.ts dac5e5c4a3f7b68e 1240b333a97bfd69 | The exchange delegates pre-enqueue failure construction to its transport owner.
 runtime/scheduler-admission-operations.ts 9028baf0ba1b4419 | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
 runtime/worker-mcp-gateway.ts 53f56af58c0ada8d fbb50e034db84164 | MCP normalization retains upstream delivery and cancellation state.
 runtime/worker-mcp-gateway.ts 5e43e77fd251b7b5 48d1380e0f981742 bd5e8e6fa8d07fe0 d05af2ef2ef4e711 | MCP cleanup attaches upstream effect state to its recovery error.

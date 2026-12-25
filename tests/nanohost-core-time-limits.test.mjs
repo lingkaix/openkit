@@ -64,9 +64,23 @@ function readSharedReadinessBudgetMs() {
   );
 }
 
+function parseRustDockerfileMaxBytes(relativePath) {
+  const source = readRepoFile(relativePath);
+  const match = /\*dockerfile_byte_length\s*>\s*([0-9_]+)/u.exec(source);
+  assert.ok(match, `missing dockerfile_byte_length upper bound in ${relativePath}`);
+  return parseInteger(match[1], `${relativePath}:dockerfile_byte_length`);
+}
+
 function readActualLimits() {
   const contract = JSON.parse(readRepoFile('docs/core/nanohost-object-contract.json'));
   return {
+    protocolDockerfileBlobMaxBytes: parseTsMsConstant(
+      'packages/protocol/src/common/host-limits.ts',
+      'HOST_OBJECT_BLOB_MAX_BYTES'
+    ),
+    hostDockerfileBlobMaxBytes: parseRustDockerfileMaxBytes(
+      'apps/nanohost/src/contract/object_contract.rs'
+    ),
     hostLeaseTtlMs: parseTsMsConstant(
       'apps/nanocore/src/runtime/nanohost-transport-readiness.ts',
       'DEFAULT_HOST_LEASE_TTL_MS'
@@ -219,6 +233,13 @@ function checkNanoHostCoreTimeLimits(limits) {
       `class-deadline-drift(${operation}): Host compiled deadline (${hostMs} ms) must equal docs/core/nanohost-object-contract.json (${contractMs} ms); otherwise Core and the Host disagree on when a stalled ${operation} times out, leaving a person's Turn stuck or ended early.`
     );
   }
+
+  // 8. Core/App-API build-input Dockerfile ceiling matches NanoHost object_contract.rs (dockerfile-limit-1225).
+  assert.equal(
+    limits.protocolDockerfileBlobMaxBytes,
+    limits.hostDockerfileBlobMaxBytes,
+    `dockerfile-blob-limit-drift: @openkit/protocol HOST_OBJECT_BLOB_MAX_BYTES (${limits.protocolDockerfileBlobMaxBytes}) must equal apps/nanohost/src/contract/object_contract.rs dockerfile_byte_length ceiling (${limits.hostDockerfileBlobMaxBytes}); otherwise worker-environment.prepare accepts inline Dockerfiles that Core storage or NanoHost refuses later.`
+  );
 }
 
 test('NanoHost and NanoCore time limits fit each other across the two trees', () => {
@@ -302,5 +323,13 @@ test('NanoHost/NanoCore time-limit check goes red for every perturbed relation a
         hostDeadlinesMs: { ...baseline.hostDeadlinesMs, 'sandbox.release': 999_000 },
       }),
     /class-deadline-drift\(sandbox\.release\)/u
+  );
+  assert.throws(
+    () =>
+      checkNanoHostCoreTimeLimits({
+        ...baseline,
+        protocolDockerfileBlobMaxBytes: baseline.hostDockerfileBlobMaxBytes + 1,
+      }),
+    /dockerfile-blob-limit-drift/u
   );
 });

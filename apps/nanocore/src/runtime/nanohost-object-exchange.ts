@@ -1,6 +1,6 @@
 import { addAbortListener } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
-import { canonicalJsonText, isEntityId } from '@openkit/protocol';
+import { canonicalJsonText, HOST_OBJECT_BLOB_MAX_BYTES, isEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
   type HostDesiredObject,
@@ -58,6 +58,7 @@ import {
   freezePlainEntryValue,
   type HostTenureBinding,
 } from '../storage/nanohost-transport-utils.js';
+import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
 
 /** Minimal Core data-root handle required by off-Main desired-object operations. */
 type CoreDataRoot = { readonly dataRoot: string };
@@ -1106,6 +1107,19 @@ export function createNanoHostObjectExchange(
         throw error;
       }
     }
+  }
+
+  function isProvedNotCommittedStorageError(error: unknown): boolean {
+    if (!(error instanceof NanoHostObjectExchangeError) || error.status !== 503) return false;
+    const cause = error.cause;
+    if (cause instanceof ControlStoreWorkerError) return cause.commit === 'not-committed';
+    if (cause instanceof ControlStoreBusyError || cause instanceof ControlStoreNoSpaceError) {
+      return true;
+    }
+    if (cause instanceof NanoHostClassifiedWriteError) {
+      return cause.outcome.outcomeClass === 'temporary';
+    }
+    return false;
   }
 
   function translateRefusal(error: unknown): never {
@@ -2516,6 +2530,13 @@ export function createNanoHostObjectExchange(
           'Image build Dockerfile bytes do not match declared byteLength.'
         );
       }
+      if (body.byteLength > HOST_OBJECT_BLOB_MAX_BYTES) {
+        throw new NanoHostObjectExchangeError(
+          400,
+          'nanohost_build_input_invalid',
+          `Dockerfile input is ${body.byteLength} UTF-8 bytes, exceeding the ${HOST_OBJECT_BLOB_MAX_BYTES}-byte limit.`
+        );
+      }
       const computedDigest = `sha256:${sha256Hex(body)}`;
       if (computedDigest !== request.spec.dockerfileDigest) {
         throw new NanoHostObjectExchangeError(
@@ -2567,49 +2588,50 @@ export function createNanoHostObjectExchange(
             ...(journal ? { originalExecutionRef: journal.originalExecutionRef } : {}),
           }
         : null;
-    try {
-      // Production `admitCoreImageJournal` commits both `control_execution_steps` and
-      // `host_desired_objects` atomically in one `core.sqlite` transaction; never perform a
-      // second repair upsert if the committed desired row is missing (W1-U2 A3).
-      if (journal?.desiredCommitted) {
-        let committed: StoredNanoHostDesiredObject | null;
-        try {
-          committed = await readDesiredObject(targetId, request.objectId, entry.signal);
-        } catch (readError) {
-          if (entry.signal?.aborted) {
-            await journal.abandon(false);
-            throw new NanoHostObjectExchangeError(
-              409,
-              'recovery_required',
-              'NanoHost image admission was cancelled after intent commit; outcome is unknown.',
-              { cause: readError }
-            );
-          }
-          throw readError;
-        }
+    // Production `admitCoreImageJournal` commits both `control_execution_steps` and
+    // `host_desired_objects` atomically in one `core.sqlite` transaction; never perform a
+    // second repair upsert if the committed desired row is missing (W1-U2 A3).
+    if (journal?.desiredCommitted) {
+      let committed: StoredNanoHostDesiredObject | null;
+      try {
+        committed = await readDesiredObject(targetId, request.objectId, entry.signal);
+      } catch (readError) {
         if (entry.signal?.aborted) {
           await journal.abandon(false);
           throw new NanoHostObjectExchangeError(
             409,
             'recovery_required',
-            'NanoHost image admission was cancelled after intent commit; outcome is unknown.'
+            'NanoHost image admission was cancelled after intent commit; outcome is unknown.',
+            { cause: readError }
           );
         }
-        if (!committed) {
-          throw new NanoHostObjectExchangeError(
-            500,
-            'nanohost_object_store_unavailable',
-            `Core image intent ${request.objectId} committed without its durable desired object.`
-          );
-        }
-        return {
-          targetId,
-          objectId: request.objectId,
-          revision: committed.desiredRevision,
-          status: committedStatusOf(committed),
-        };
+        throw readError;
       }
-      const revision = await upsertDesiredObject(
+      if (entry.signal?.aborted) {
+        await journal.abandon(false);
+        throw new NanoHostObjectExchangeError(
+          409,
+          'recovery_required',
+          'NanoHost image admission was cancelled after intent commit; outcome is unknown.'
+        );
+      }
+      if (!committed) {
+        throw new NanoHostObjectExchangeError(
+          500,
+          'nanohost_object_store_unavailable',
+          `Core image intent ${request.objectId} committed without its durable desired object.`
+        );
+      }
+      return {
+        targetId,
+        objectId: request.objectId,
+        revision: committed.desiredRevision,
+        status: committedStatusOf(committed),
+      };
+    }
+    let revision: number;
+    try {
+      revision = await upsertDesiredObject(
         targetId,
         {
           id: request.objectId,
@@ -2627,19 +2649,24 @@ export function createNanoHostObjectExchange(
           signal: entry.signal,
         }
       );
-      const record = await readDesiredObject(targetId, request.objectId, entry.signal);
-      return {
-        targetId,
-        objectId: request.objectId,
-        revision,
-        status: committedStatusOf(record),
-      };
     } catch (error) {
-      if (error instanceof NanoHostObjectExchangeError && error.status === 503) {
-        throw deps.createNotEnqueuedError(request.operation, request.objectId, error.message);
+      if (isProvedNotCommittedStorageError(error)) {
+        throw new NanoHostEffectNotEnqueuedError(
+          request.operation,
+          request.objectId,
+          (error as NanoHostObjectExchangeError).message,
+          { cause: error }
+        );
       }
       throw error;
     }
+    const record = await readDesiredObject(targetId, request.objectId, entry.signal);
+    return {
+      targetId,
+      objectId: request.objectId,
+      revision,
+      status: committedStatusOf(record),
+    };
   }
 
   async function readImageObjectStatus(
@@ -2868,12 +2895,17 @@ export function createNanoHostObjectExchange(
       };
     } catch (error) {
       if (
-        error instanceof NanoHostObjectExchangeError &&
-        (error.status === 503 ||
-          error.code === 'sandbox_allocation_authority_closed' ||
-          error.message.includes('Sandbox allocation authority'))
+        isProvedNotCommittedStorageError(error) ||
+        (error instanceof NanoHostObjectExchangeError &&
+          (error.code === 'sandbox_allocation_authority_closed' ||
+            error.message.includes('Sandbox allocation authority')))
       ) {
-        throw deps.createNotEnqueuedError('sandbox.create', spec.createRequestId, error.message);
+        throw new NanoHostEffectNotEnqueuedError(
+          'sandbox.create',
+          spec.createRequestId,
+          (error as NanoHostObjectExchangeError).message,
+          { cause: error }
+        );
       }
       throw error;
     }

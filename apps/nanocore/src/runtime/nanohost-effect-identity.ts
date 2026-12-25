@@ -11,9 +11,10 @@ export class NanoHostEffectNotEnqueuedError extends Error {
   public constructor(
     public readonly operation: string,
     public readonly requestId: string,
-    message = `NanoHost effect ${operation} was not admitted.`
+    message = `NanoHost effect ${operation} was not admitted.`,
+    options?: ErrorOptions
   ) {
-    super(message);
+    super(message, options);
   }
 }
 

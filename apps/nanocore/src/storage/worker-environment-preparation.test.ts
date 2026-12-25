@@ -1,9 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   type PrepareWorkerEnvironmentRequest,
   type WorkerEnvironmentAuthoredCandidateArtifact,
+  WorkerEnvironmentAuthoredCandidateArtifactSchema,
   workerEnvironmentActivationConfirmation,
 } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
@@ -16,6 +17,8 @@ import {
 } from '../config/runtime-config-files.js';
 import type { OperationAdmissionOwner } from '../operation-admission.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import { NanoHostEffectNotEnqueuedError } from '../runtime/nanohost-effect-identity.js';
+import { NanoHostObjectExchangeError } from '../runtime/nanohost-object-exchange.js';
 import { getTurn, listThreadTurns, workspaceHistory } from '../runtime/work-history.js';
 import { createTurn, endTurn } from '../runtime/work-history-writes.js';
 import type { PreparedWorkerEnvironmentImage } from '../runtime/worker-environment-runtime-effects.js';
@@ -27,6 +30,7 @@ import {
   readWorkerEnvironmentTargetManifest,
 } from '../worker-environments/worker-environment-preparation.js';
 import {
+  acceptWorkerEnvironmentPrepareOffMain,
   checkWorkerEnvironmentPrepareOffMain,
   listPendingWorkerEnvironmentPreparationsOffMain,
   readWorkerEnvironmentPreparationOffMain,
@@ -119,9 +123,11 @@ describe('The preparation of a Worker environment', () => {
       })
     );
 
+    const shutdown = new AbortController();
     const preparation = createWorkerEnvironmentPreparation({
       dataRoot: fixture.dataRoot,
       imageObjects,
+      shutdown: shutdown.signal,
       requireCurrentAdministrator: async () => {},
       resumeActor: async (_ws, _uid, originalAuth) =>
         originalAuth.kind === 'session' && originalAuth.id === env.sessionId
@@ -881,5 +887,270 @@ describe('The preparation of a Worker environment', () => {
       workThreadId
     );
     expect(turns.some((turn) => turn.agentId === 'agent_codex_host')).toBe(true);
+  });
+
+  it('ends a background preparation as failed with its real reason on a lasting admission refusal, while transient refusal stays pending (dockerfile-limit-1225)', async () => {
+    const env = await setupAdminFixture();
+    const { fixture, actor, caller, adminThreadId } = env;
+    const expectedRevision = `sha256:${'2'.repeat(64)}`;
+    const readFileMock = vi.fn(async () => ({
+      file: {
+        id: 'agents/codex.agent.jsonc',
+        kind: 'agent' as const,
+        path: 'config/agents/codex.agent.jsonc',
+        exists: true,
+        revision: expectedRevision,
+        updatedAt: null,
+      },
+      content: sampleAgentManifestJson(),
+    }));
+
+    let mode: 'lasting' | 'transient' = 'lasting';
+    const lastingReason =
+      'Dockerfile input is 300000 UTF-8 bytes, exceeding the 262144-byte limit.';
+    const imageObjects = {
+      waitForReady: vi.fn(async () => {}),
+      describe: vi.fn((_op: 'image.acquire' | 'image.build') => ({
+        spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:latest' },
+      })),
+      read: vi.fn(async () => null),
+      admit: vi.fn(async () => {
+        if (mode === 'lasting') {
+          throw new NanoHostObjectExchangeError(400, 'nanohost_build_input_invalid', lastingReason);
+        }
+        throw new NanoHostEffectNotEnqueuedError('image.acquire', 'obj-transient', 'Host offline');
+      }),
+      result: vi.fn(async () => ({ digest: IMAGE_DIGEST })),
+    };
+
+    const shutdown = new AbortController();
+    const preparation = createWorkerEnvironmentPreparation({
+      dataRoot: fixture.dataRoot,
+      imageObjects,
+      shutdown: shutdown.signal,
+      requireCurrentAdministrator: async () => {},
+      resumeActor: async (_ws, _uid, originalAuth) =>
+        originalAuth.kind === 'session' && originalAuth.id === env.sessionId
+          ? { actor, caller }
+          : null,
+      resolvePersonalWorkspaceId: async () => fixture.workspaceId,
+      deriveAffectedStorage: async () => [],
+      configFilesForUser: () => ({ readFile: readFileMock }),
+      runtimeEffects: {
+        prepareImage: vi.fn(),
+        inspectImage: vi.fn(),
+        recoverImageEffect: vi.fn(),
+        inspectStorage: vi.fn(),
+        purgeStorage: vi.fn(),
+      },
+    });
+
+    const lastingAccepted = await preparation.accept(
+      { actor, caller },
+      {
+        mode: 'prepare',
+        administrationThreadId: adminThreadId,
+        configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision },
+        declaration: {
+          kind: 'reference',
+          pullPolicy: 'if-not-present',
+          ref: 'openkit/codex:latest',
+        },
+        replaceNow: null,
+        requestId: randomUUID(),
+        target: { kind: 'agent', agentId: 'agent_codex_host' },
+      }
+    );
+
+    let lastingObserved: Awaited<ReturnType<typeof preparation.observe>>;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      lastingObserved = await preparation.observe(
+        { actor, caller },
+        {
+          workspaceId: lastingAccepted.workspaceId,
+          threadId: adminThreadId,
+          turnId: lastingAccepted.turnId,
+        }
+      );
+      if (lastingObserved && lastingObserved.preparation.state !== 'pending') break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(lastingObserved?.preparation).toEqual({ state: 'failed' });
+    expect(lastingObserved?.turn.status).toBe('failed');
+    expect(lastingObserved?.turn.error).toEqual({
+      code: 'effect_failed',
+      message: lastingReason,
+    });
+
+    // Control: a transient NanoHostEffectNotEnqueuedError still stays pending for retry.
+    mode = 'transient';
+    const transientAccepted = await preparation.accept(
+      { actor, caller },
+      {
+        mode: 'prepare',
+        administrationThreadId: adminThreadId,
+        configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision },
+        declaration: {
+          kind: 'reference',
+          pullPolicy: 'if-not-present',
+          ref: 'openkit/codex:latest',
+        },
+        replaceNow: null,
+        requestId: randomUUID(),
+        target: { kind: 'agent', agentId: 'agent_codex_host' },
+      }
+    );
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const transientObserved = await preparation.observe(
+      { actor, caller },
+      {
+        workspaceId: transientAccepted.workspaceId,
+        threadId: adminThreadId,
+        turnId: transientAccepted.turnId,
+      }
+    );
+    expect(transientObserved?.preparation).toEqual({ state: 'pending' });
+    expect(transientObserved?.turn.status).toBe('running');
+    shutdown.abort();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+
+  it('reads a retained >262,144-byte authored candidate on resume and fails it with size and limit (DA-1, DA-2, dockerfile-limit-1225)', async () => {
+    const env = await setupAdminFixture();
+    const { fixture, actor, caller, adminThreadId } = env;
+    const expectedRevision = `sha256:${'3'.repeat(64)}`;
+    const readFileMock = vi.fn(async () => ({
+      file: {
+        id: 'agents/codex.agent.jsonc',
+        kind: 'agent' as const,
+        path: 'config/agents/codex.agent.jsonc',
+        exists: true,
+        revision: expectedRevision,
+        updatedAt: null,
+      },
+      content: sampleAgentManifestJson(),
+    }));
+
+    const prefix = 'FROM node:24\n# ';
+    const oversized = prefix + 'a'.repeat(300_000 - Buffer.byteLength(prefix, 'utf8'));
+    const oversizedDigest = `sha256:${createHash('sha256').update(oversized, 'utf8').digest('hex')}`;
+    const retainedAuthored = WorkerEnvironmentAuthoredCandidateArtifactSchema.parse({
+      affectedStorage: [],
+      configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision },
+      declaration: {
+        arguments: {},
+        contextDigest: 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+        contextRef: 'build-context://empty/v1',
+        egress: [{ host: 'registry.npmjs.org', port: 443 }],
+        input: { content: oversized, digest: oversizedDigest, kind: 'dockerfile' },
+        kind: 'build',
+        layerLimit: 16,
+        outputLimitBytes: 1_073_741_824,
+        timeLimitSeconds: 600,
+      },
+      kind: 'worker-environment-authored-candidate',
+      replaceNow: null,
+      schemaVersion: 1,
+      target: { agentId: 'agent_codex_host', kind: 'agent' },
+    });
+
+    // Persist an already-accepted candidate from before the 262,144-byte public input cap.
+    const requestId = randomUUID();
+    const retainedSemanticInput = {
+      administrationThreadId: adminThreadId,
+      configuration: retainedAuthored.configuration,
+      declaration: retainedAuthored.declaration,
+      mode: 'prepare',
+      replaceNow: null,
+      requestId,
+      target: retainedAuthored.target,
+    };
+    const accepted = await acceptWorkerEnvironmentPrepareOffMain(fixture.dataRoot, {
+      workspaceId: fixture.workspaceId,
+      caller,
+      threadId: adminThreadId,
+      requestId,
+      authoredBody: retainedAuthored,
+      credentialRef: { kind: 'session', id: env.sessionId },
+      semanticInput: retainedSemanticInput,
+    });
+
+    const shutdown = new AbortController();
+    const preparation = createWorkerEnvironmentPreparation({
+      dataRoot: fixture.dataRoot,
+      shutdown: shutdown.signal,
+      imageObjects: {
+        waitForReady: vi.fn(async () => {}),
+        describe: vi.fn((_op: 'image.acquire' | 'image.build', image) => {
+          if (image.kind !== 'build') throw new Error('expected build');
+          const body = Buffer.from(image.input.content, 'utf8');
+          return {
+            dockerfileBody: body,
+            spec: {
+              operation: 'build' as const,
+              contextRef: image.contextRef,
+              contextDigest: image.contextDigest,
+              dockerfileDigest: image.input.digest,
+              dockerfileByteLength: body.byteLength,
+              arguments: image.arguments,
+              argumentsDigest: image.argumentsDigest,
+              egress: image.egress,
+              layerLimit: image.layerLimit,
+              outputLimitBytes: image.outputLimitBytes,
+              timeLimitSeconds: image.timeLimitSeconds,
+            },
+          };
+        }),
+        read: vi.fn(async () => null),
+        admit: vi.fn(async (binding) => {
+          const byteLength = binding.dockerfileBody?.byteLength ?? 0;
+          if (byteLength > 262_144) {
+            throw new NanoHostObjectExchangeError(
+              400,
+              'nanohost_build_input_invalid',
+              `Dockerfile input is ${byteLength} UTF-8 bytes, exceeding the 262144-byte limit.`
+            );
+          }
+        }),
+        result: vi.fn(async () => ({ digest: IMAGE_DIGEST })),
+      },
+      requireCurrentAdministrator: async () => {},
+      resumeActor: async (_ws, _uid, originalAuth) =>
+        originalAuth.kind === 'session' && originalAuth.id === env.sessionId
+          ? { actor, caller }
+          : null,
+      resolvePersonalWorkspaceId: async () => fixture.workspaceId,
+      deriveAffectedStorage: async () => [],
+      configFilesForUser: () => ({ readFile: readFileMock }),
+      runtimeEffects: {
+        prepareImage: vi.fn(),
+        inspectImage: vi.fn(),
+        recoverImageEffect: vi.fn(),
+        inspectStorage: vi.fn(),
+        purgeStorage: vi.fn(),
+      },
+    });
+
+    await preparation.resumePendingInWorkspaces([fixture.workspaceId]);
+
+    let observed: Awaited<ReturnType<typeof preparation.observe>>;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      observed = await preparation.observe(
+        { actor, caller },
+        {
+          workspaceId: accepted.workspaceId,
+          threadId: adminThreadId,
+          turnId: accepted.turnId,
+        }
+      );
+      if (observed && observed.preparation.state !== 'pending') break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(observed?.preparation).toEqual({ state: 'failed' });
+    expect(observed?.turn.status).toBe('failed');
+    expect(observed?.turn.error?.message).toContain('300000');
+    expect(observed?.turn.error?.message).toContain('262144');
+    shutdown.abort();
+    await new Promise((resolve) => setTimeout(resolve, 50));
   });
 });

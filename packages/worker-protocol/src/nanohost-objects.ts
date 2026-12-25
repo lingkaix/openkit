@@ -1,3 +1,4 @@
+import { HOST_OBJECT_BLOB_MAX_BYTES } from '@openkit/protocol';
 import { z } from 'zod';
 
 /** Maximum serialized UTF-8 byte length for one bounded Host desired-set or inventory snapshot (R2). */
@@ -86,7 +87,7 @@ export const HostImageBuildSpecSchema = z
     contextRef: NonEmptyBoundedStringSchema,
     contextDigest: Sha256DigestSchema,
     dockerfileDigest: Sha256DigestSchema,
-    dockerfileByteLength: z.number().int().min(1),
+    dockerfileByteLength: z.number().int().min(1).max(HOST_OBJECT_BLOB_MAX_BYTES),
     arguments: z.record(z.string(), z.string()),
     argumentsDigest: Sha256DigestSchema,
     egress: z.array(HostImageBuildEgressSchema),

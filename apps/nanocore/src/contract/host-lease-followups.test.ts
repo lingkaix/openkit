@@ -1,7 +1,5 @@
 // openkit-test-platform: posix
-import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { coreDbPath } from '../storage/fs-layout.js';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -28,29 +26,33 @@ afterAll(async () => {
 describe('hostloss-lease-followups-1216', () => {
   it('Q2: stopping a real Core with SIGTERM while a Host is connected exits 0 without shutdown.failed', async () => {
     // A-FLT-39, Q2 clean shutdown with connected Host
+    const { administrator } = seed.team;
     const { core, host } = await openWorkers(seed);
     // Keep Host connected while sending SIGTERM to Core.
     const exitCode = await core.stop();
     await host.disconnect();
 
-    const db = new Database(coreDbPath(core.dataRoot), { readonly: true });
-    let shutdownEvent: { outcome: string; kernel_evidence_json: string | null } | undefined;
-    try {
-      shutdownEvent = db
-        .prepare(
-          "SELECT outcome, kernel_evidence_json FROM audit_events WHERE action = 'boot.shutdown' ORDER BY rowid DESC LIMIT 1"
-        )
-        .get() as { outcome: string; kernel_evidence_json: string | null } | undefined;
-    } finally {
-      db.close();
-    }
-    const evidence = shutdownEvent?.kernel_evidence_json
-      ? JSON.parse(shutdownEvent.kernel_evidence_json)
-      : null;
     expect(exitCode).toBe(0);
-    expect(evidence?.stepsCompleted ?? []).toContain('Hosts.stop');
-    expect(evidence?.stepsCompleted ?? []).not.toContain('shutdown.failed');
     expect(core.output()).not.toContain('Shutdown step Hosts.stop failed');
+
+    const restarted = await startCore({
+      dataRoot: core.dataRoot,
+      mode: 'server',
+      identified: true,
+    });
+    const { auditEvents } = ok(
+      await restarted.call('audit.server-list', { limit: 100 }, administrator.session)
+    );
+    const shutdownEvent = (
+      auditEvents as ReadonlyArray<{
+        readonly action: string;
+        readonly outcome: string;
+        readonly summary: string;
+      }>
+    ).find((event) => event.action === 'boot.shutdown');
+    expect(shutdownEvent).toBeDefined();
+    expect(shutdownEvent?.outcome).toBe('succeeded');
+    expect(shutdownEvent?.summary).not.toContain('shutdown.failed');
   }, 120_000);
 
   it('N2: resumed image preparation whose origin Epoch was replaced by a Ready successor settles recovery-required', async () => {

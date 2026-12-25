@@ -26,17 +26,22 @@ import { compareCodeUnits, type Turn } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { HostImageObjectSpec, HostObjectStatus } from '@openkit/worker-protocol';
 import { type ParseError, parse } from 'jsonc-parser';
+import { ZodError } from 'zod';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
+import { NanoHostEffectNotEnqueuedError } from '../runtime/nanohost-effect-identity.js';
+import { NanoHostObjectExchangeError } from '../runtime/nanohost-object-exchange.js';
 import { WorkerReleaseIncompatibleError } from '../runtime/worker-contract-check.js';
 import type {
   PreparedWorkerEnvironmentImage,
   WorkerEnvironmentRuntimeEffects,
 } from '../runtime/worker-environment-runtime-effects.js';
 import { commandInputHash } from '../storage/control-store-input.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
+import { boundErrorText, formatToolInputError } from '../tool-input.js';
 import { WorkerEnvironmentOperationError } from './worker-environment-operations.js';
 import {
   acceptWorkerEnvironmentPrepareOffMain,
@@ -456,7 +461,13 @@ export function createWorkerEnvironmentPreparation(
         cause = error;
       }
       admitted = await readBoundImage(binding);
-      if (!admitted) throw new ImageAdmissionPending('Image admission unconfirmed.', { cause });
+      if (!admitted) {
+        if (cause instanceof WorkerReleaseIncompatibleError) throw cause;
+        if (isLastingAdmissionRefusal(cause)) {
+          throw new ImageFailed(lastingFailureMessage(cause), { cause });
+        }
+        throw new ImageAdmissionPending('Image admission unconfirmed.', { cause });
+      }
     }
     let result: unknown;
     try {
@@ -464,7 +475,7 @@ export function createWorkerEnvironmentPreparation(
     } catch (error) {
       const current = await readBoundImage(binding);
       if (current?.lastStatus?.phase === 'failed' && current.settledAt) {
-        throw new ImageFailed('Image object failed.', { cause: error });
+        throw new ImageFailed(hostImageFailureMessage(current.lastStatus.cause), { cause: error });
       }
       throw error;
     }
@@ -647,7 +658,7 @@ export function createWorkerEnvironmentPreparation(
             }
           : error instanceof WorkerReleaseIncompatibleError
             ? { code: 'worker_release_incompatible', message: error.message }
-            : { code: 'effect_failed', message: 'Worker environment preparation failed.' },
+            : { code: 'effect_failed', message: definiteFailureMessage(error) },
         signal: shutdown,
       }).catch((failure) =>
         notContinued(failure, { workspaceId: pending.workspaceId, turnId: pending.turnId })
@@ -974,4 +985,59 @@ function recoveryRequired(
   options?: ErrorOptions
 ): WorkerEnvironmentOperationError {
   return new WorkerEnvironmentOperationError('recovery_required', message, options);
+}
+
+const NON_LASTING_EXCHANGE_409_CODES = new Set([
+  'recovery_required',
+  'nanohost_object_session_mismatch',
+  'nanohost_object_reply_not_retained',
+]);
+
+/** True only when admission failed for a permanent contract/input reason that retrying cannot cure. */
+function isLastingAdmissionRefusal(error: unknown): boolean {
+  if (error instanceof NanoHostEffectNotEnqueuedError) return false;
+  if (error instanceof WorkerReleaseIncompatibleError) return true;
+  if (error instanceof ZodError) return true;
+  if (error instanceof WorkerEnvironmentOperationError) {
+    return !['recovery_required', 'unavailable'].includes(error.code);
+  }
+  if (error instanceof NanoHostObjectExchangeError) {
+    if (error.status === 409 && NON_LASTING_EXCHANGE_409_CODES.has(error.code)) return false;
+    return (
+      error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429
+    );
+  }
+  if (error instanceof OperationError || error instanceof StorageOperationRefusalError) {
+    if (error.code === 'recovery_required') return false;
+    return (
+      error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429
+    );
+  }
+  return false;
+}
+
+function lastingFailureMessage(error: unknown): string {
+  if (error instanceof ZodError) return boundErrorText(formatToolInputError(error));
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return boundErrorText(error.message.trim());
+  }
+  return 'Worker environment preparation failed.';
+}
+
+function hostImageFailureMessage(cause: string): string {
+  const trimmed = cause.trim();
+  return trimmed.length > 0
+    ? boundErrorText(`Worker environment preparation failed: ${trimmed}`)
+    : 'Worker environment preparation failed.';
+}
+
+function definiteFailureMessage(error: unknown): string {
+  if (
+    (error instanceof ImageFailed || error instanceof WorkerEnvironmentOperationError) &&
+    error.message.trim().length > 0 &&
+    error.message.trim() !== 'Image object failed.'
+  ) {
+    return boundErrorText(error.message.trim());
+  }
+  return 'Worker environment preparation failed.';
 }

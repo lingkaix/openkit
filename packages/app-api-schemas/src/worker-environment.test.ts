@@ -1,3 +1,4 @@
+import { HOST_OBJECT_BLOB_MAX_BYTES } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import { StartTaskModeRequestSchema } from './task-mode.js';
 import {
@@ -9,8 +10,10 @@ import {
   PrepareWorkerEnvironmentResponseSchema,
   PurgeWorkerEnvironmentRequestSchema,
   SelectWorkerEnvironmentRequestSchema,
+  WorkerEnvironmentAuthoredCandidateArtifactSchema,
   WorkerEnvironmentImageDeclarationSchema,
   WorkerEnvironmentImageInspectionSchema,
+  WorkerEnvironmentPrepareInputSchema,
   WorkerEnvironmentResolvedCandidateArtifactSchema,
   WorkerEnvironmentStorageChoiceSchema,
   WorkerEnvironmentSummarySchema,
@@ -528,5 +531,73 @@ describe('Worker environment App API schemas', () => {
       PurgeWorkerEnvironmentRequestSchema.safeParse({ ...request, hostPath: '/var/lib/private' })
         .success
     ).toBe(false);
+  });
+
+  it('caps worker-environment.prepare Dockerfiles at 262,144 UTF-8 bytes while keeping stored candidates readable (dockerfile-limit-1225)', () => {
+    const baseDeclaration = (content: string) => ({
+      arguments: {},
+      contextDigest: 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      contextRef: 'build-context://empty/v1',
+      egress: [{ host: 'registry.npmjs.org', port: 443 }],
+      input: { content, digest: DIGEST, kind: 'dockerfile' as const },
+      kind: 'build' as const,
+      layerLimit: 16,
+      outputLimitBytes: 1_073_741_824,
+      timeLimitSeconds: 600,
+    });
+    const basePrepare = (content: string) => ({
+      administrationThreadId: 'th_00000000-0000-79b7-9009-e76cfeceddee',
+      configuration: {
+        expectedRevision: CONFIG_REVISION,
+        fileId: 'agents/codex.agent.jsonc',
+      },
+      declaration: baseDeclaration(content),
+      requestId: REQUEST_ID,
+      target: { agentId: 'codex', kind: 'agent' as const },
+    });
+
+    expect(
+      WorkerEnvironmentPrepareInputSchema.safeParse(
+        basePrepare('a'.repeat(HOST_OBJECT_BLOB_MAX_BYTES))
+      ).success
+    ).toBe(true);
+
+    const asciiOver = WorkerEnvironmentPrepareInputSchema.safeParse(
+      basePrepare('a'.repeat(HOST_OBJECT_BLOB_MAX_BYTES + 1))
+    );
+    expect(asciiOver.success).toBe(false);
+    if (!asciiOver.success) {
+      expect(asciiOver.error.issues).toHaveLength(1);
+      expect(asciiOver.error.issues[0]?.code).toBe('too_big');
+      expect(asciiOver.error.issues[0]?.message).toContain(String(HOST_OBJECT_BLOB_MAX_BYTES + 1));
+      expect(asciiOver.error.issues[0]?.message).toContain(String(HOST_OBJECT_BLOB_MAX_BYTES));
+    }
+
+    const multiByteOver = WorkerEnvironmentPrepareInputSchema.safeParse(
+      basePrepare('é'.repeat(150_000))
+    );
+    expect(multiByteOver.success).toBe(false);
+    if (!multiByteOver.success) {
+      expect(multiByteOver.error.issues).toHaveLength(1);
+      expect(multiByteOver.error.issues[0]?.code).toBe('too_big');
+      expect(multiByteOver.error.issues[0]?.message).toContain('300000');
+      expect(multiByteOver.error.issues[0]?.message).toContain(String(HOST_OBJECT_BLOB_MAX_BYTES));
+    }
+
+    // DA-1 / DA-2: Already-stored authored candidates larger than 262,144 bytes remain readable.
+    expect(
+      WorkerEnvironmentAuthoredCandidateArtifactSchema.safeParse({
+        affectedStorage: [],
+        configuration: {
+          expectedRevision: CONFIG_REVISION,
+          fileId: 'agents/codex.agent.jsonc',
+        },
+        declaration: baseDeclaration('a'.repeat(300_000)),
+        kind: 'worker-environment-authored-candidate',
+        replaceNow: null,
+        schemaVersion: 1,
+        target: { agentId: 'codex', kind: 'agent' as const },
+      }).success
+    ).toBe(true);
   });
 });

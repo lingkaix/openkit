@@ -1,6 +1,7 @@
 import {
   ArtifactIdSchema,
   compareCodeUnits,
+  HOST_OBJECT_BLOB_MAX_BYTES,
   RequestIdSchema,
   ThreadIdSchema,
   TimestampSchema,
@@ -15,7 +16,8 @@ const Sha256DigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const EmptyBuildContextDigest =
   'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 const EmptyBuildContextRef = 'build-context://empty/v1';
-const DockerfileInputMaxBytes = 268_435_456;
+/** Retained ceiling for already-stored authored candidate Artifacts (DA-1, DA-2). */
+const RetainedDockerfileInputMaxBytes = 268_435_456;
 const BuildArgumentNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SecretShapedBuildArgumentPattern =
   /(api.?key|authorization|client.?secret|credential|password|secret|token)/i;
@@ -238,70 +240,111 @@ export const WorkerEnvironmentCandidateRefSchema = z
   })
   .strict();
 
-/** Browser-safe authored image shape revalidated by the Server Agent configuration owner. */
-export const WorkerEnvironmentImageDeclarationSchema = z
-  .discriminatedUnion('kind', [
-    z
-      .object({
-        kind: z.literal('reference'),
-        pullPolicy: z.enum(['always', 'if-not-present', 'never']),
-        ref: z.string().min(1),
-      })
-      .strict(),
-    z
-      .object({
-        arguments: z.record(z.string().regex(BuildArgumentNamePattern), z.string()).default({}),
-        contextDigest: z.literal(EmptyBuildContextDigest),
-        contextRef: z.literal(EmptyBuildContextRef),
-        egress: z
-          .array(
-            z
-              .object({
-                host: z.union([z.hostname(), z.ipv4(), z.ipv6()]),
-                port: z.number().int().min(1).max(65_535),
-              })
-              .strict()
-          )
-          .min(1),
-        input: z
-          .object({
-            content: z.string(),
-            digest: Sha256DigestSchema,
-            kind: z.literal('dockerfile'),
-          })
-          .strict()
-          .superRefine((value, context) => {
-            const byteLength = utf8ByteLength(value.content);
-            if (byteLength === null || byteLength < 1 || byteLength > DockerfileInputMaxBytes) {
-              context.addIssue({
-                code: 'custom',
-                message: `Dockerfile input must contain 1 through ${DockerfileInputMaxBytes} UTF-8 bytes.`,
-                path: ['content'],
-              });
-            }
-          }),
-        kind: z.literal('build'),
-        layerLimit: z.number().int().min(1).max(128),
-        outputLimitBytes: z.number().int().min(1).max(21_474_836_480),
-        timeLimitSeconds: z.number().int().min(1).max(1800),
-      })
-      .strict(),
-  ])
-  .superRefine((value, context) => {
-    if (value.kind !== 'build') return;
-    for (const [name, argument] of Object.entries(value.arguments)) {
-      if (
-        SecretShapedBuildArgumentPattern.test(name) ||
-        SecretShapedBuildArgumentPattern.test(argument)
-      ) {
-        context.addIssue({
-          code: 'custom',
-          message: 'Build arguments must not contain secret-shaped names or values.',
-          path: ['arguments', name],
-        });
-      }
+function dockerfileTooLargeMessage(input: unknown, maxBytes: number): string {
+  if (typeof input === 'string') {
+    const byteLength = utf8ByteLength(input);
+    if (byteLength !== null && byteLength > maxBytes) {
+      return `Dockerfile input is ${byteLength} UTF-8 bytes, exceeding the ${maxBytes}-byte limit.`;
     }
-  });
+  }
+  return `Dockerfile input must contain 1 through ${maxBytes} UTF-8 bytes.`;
+}
+
+function createWorkerEnvironmentImageDeclarationSchema(
+  maxDockerfileBytes: number,
+  publishMaxLength: boolean
+) {
+  const contentSchema = publishMaxLength
+    ? z.string().max(maxDockerfileBytes, {
+        error: (issue) => dockerfileTooLargeMessage(issue.input, maxDockerfileBytes),
+      })
+    : z.string();
+
+  return z
+    .discriminatedUnion('kind', [
+      z
+        .object({
+          kind: z.literal('reference'),
+          pullPolicy: z.enum(['always', 'if-not-present', 'never']),
+          ref: z.string().min(1),
+        })
+        .strict(),
+      z
+        .object({
+          arguments: z.record(z.string().regex(BuildArgumentNamePattern), z.string()).default({}),
+          contextDigest: z.literal(EmptyBuildContextDigest),
+          contextRef: z.literal(EmptyBuildContextRef),
+          egress: z
+            .array(
+              z
+                .object({
+                  host: z.union([z.hostname(), z.ipv4(), z.ipv6()]),
+                  port: z.number().int().min(1).max(65_535),
+                })
+                .strict()
+            )
+            .min(1),
+          input: z
+            .object({
+              content: contentSchema,
+              digest: Sha256DigestSchema,
+              kind: z.literal('dockerfile'),
+            })
+            .strict()
+            .superRefine((value, context) => {
+              const byteLength = utf8ByteLength(value.content);
+              if (byteLength === null || byteLength < 1) {
+                context.addIssue({
+                  code: 'custom',
+                  message: `Dockerfile input must contain 1 through ${maxDockerfileBytes} UTF-8 bytes.`,
+                  path: ['content'],
+                });
+                return;
+              }
+              if (byteLength > maxDockerfileBytes) {
+                // When publishMaxLength is true and content.length > maxDockerfileBytes, `.max()` already emitted this exact too_big issue.
+                if (publishMaxLength && value.content.length > maxDockerfileBytes) return;
+                context.addIssue({
+                  code: 'too_big',
+                  inclusive: true,
+                  maximum: maxDockerfileBytes,
+                  message: `Dockerfile input is ${byteLength} UTF-8 bytes, exceeding the ${maxDockerfileBytes}-byte limit.`,
+                  origin: 'string',
+                  path: ['content'],
+                });
+              }
+            }),
+          kind: z.literal('build'),
+          layerLimit: z.number().int().min(1).max(128),
+          outputLimitBytes: z.number().int().min(1).max(21_474_836_480),
+          timeLimitSeconds: z.number().int().min(1).max(1800),
+        })
+        .strict(),
+    ])
+    .superRefine((value, context) => {
+      if (value.kind !== 'build') return;
+      for (const [name, argument] of Object.entries(value.arguments)) {
+        if (
+          SecretShapedBuildArgumentPattern.test(name) ||
+          SecretShapedBuildArgumentPattern.test(argument)
+        ) {
+          context.addIssue({
+            code: 'custom',
+            message: 'Build arguments must not contain secret-shaped names or values.',
+            path: ['arguments', name],
+          });
+        }
+      }
+    });
+}
+
+/** Browser-safe authored image shape for already-stored authored candidate Artifacts (DA-1, DA-2). */
+export const WorkerEnvironmentImageDeclarationSchema =
+  createWorkerEnvironmentImageDeclarationSchema(RetainedDockerfileInputMaxBytes, false);
+
+/** Public preparation input image declaration bounded by the Host build-input blob ceiling. */
+const PrepareWorkerEnvironmentImageDeclarationSchema =
+  createWorkerEnvironmentImageDeclarationSchema(HOST_OBJECT_BLOB_MAX_BYTES, true);
 
 /** Exact Server Agent manifest whose runtime image is being prepared. */
 export const WorkerEnvironmentTargetSchema = z
@@ -381,7 +424,7 @@ export const PrepareWorkerEnvironmentRequestSchema = z.discriminatedUnion('mode'
     .object({
       administrationThreadId: ThreadIdSchema,
       configuration: WorkerEnvironmentConfigurationSchema,
-      declaration: WorkerEnvironmentImageDeclarationSchema,
+      declaration: PrepareWorkerEnvironmentImageDeclarationSchema,
       mode: z.literal('prepare'),
       replaceNow: WorkerEnvironmentReplaceNowSchema.nullable().default(null),
       requestId: RequestIdSchema,

@@ -1,5 +1,6 @@
 import {
   ArtifactIdSchema,
+  HOST_OBJECT_BLOB_MAX_BYTES,
   isEntityId,
   SandboxPhysicalStopResultSchema,
   SandboxStoppedWriterObservationSchema,
@@ -24,8 +25,7 @@ import type {
   hostObjectBlobs,
 } from './nanohost-desired-objects-schema.js';
 
-/** Maximum durable build-input blob length persisted in `host_object_blobs` (FORMAT-03). */
-export const HOST_OBJECT_BLOB_MAX_BYTES = 262_144;
+export { HOST_OBJECT_BLOB_MAX_BYTES };
 
 const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const HEX_REQUEST_ID_RE = /^[0-9a-f]{64}$/;
