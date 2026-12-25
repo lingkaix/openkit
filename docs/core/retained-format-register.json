@@ -168,7 +168,7 @@
       "predecessorLocation": "`server/db/core.sqlite`",
       "predecessorOwner": "pre-reset audit usage and evidence owner",
       "class": "retained evidence",
-      "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in J(core) single `0000_baseline` (including nullable `supply_publication_json` with version 1); boot and Vault Audit retain their separate marker boundaries",
+      "versionMarkerOrIdentity": "Ordinary Audit requires schema_version 1 in J(core) single `0000_baseline` (including nullable `supply_publication_json` with version 1 and nullable `delegated_by_json`); boot and Vault Audit retain their separate marker boundaries",
       "readerBoundary": "C/policy/retained-records-v1.ts checks ordinary Audit before decoding; notebook, mediated, and Supply publication v1 semantics stay closed. Containment Audit records use system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}` and action `security.containment`",
       "fixtureSources": "C/bootstrap/audit.test.ts; C/knowledge/notebook-audit.test.ts; C/storage/supply-storage.contract.test.ts",
       "gapOrLimit": "Ordinary Audit markers do not qualify the separate boot/Vault Audit families or a release pair."
@@ -398,7 +398,7 @@
       "predecessorLocation": "`users/<userId>/db/user.sqlite`",
       "predecessorOwner": "pre-reset audit usage and evidence owner; L",
       "class": "retained attributable evidence",
-      "versionMarkerOrIdentity": "J(user) through 0002_audit_delegated_by (nullable delegated_by_json); required schema_version 1",
+      "versionMarkerOrIdentity": "J(user) single `0000_baseline` (including nullable `delegated_by_json`); required schema_version 1",
       "readerBoundary": "C/audit-events.ts and C/policy/retained-records-v1.ts check the frozen Audit marker before decoding, then User scope, optional delegatedBy (read by column name; damaged values fail closed; absent never backfilled), and notebook semantics",
       "fixtureSources": "C/knowledge/notebook-audit.test.ts",
       "gapOrLimit": "Actual User-store reopen checks do not qualify a release pair."
@@ -418,7 +418,7 @@
       "predecessorLocation": "`W/db/workspace.sqlite`",
       "predecessorOwner": "docs/core/policy.md; docs/core/evidence.md; pre-reset audit usage and evidence owner; docs/core/vault.md",
       "class": "canonical decisions and evidence",
-      "versionMarkerOrIdentity": "J(workspace) through 0004_audit_delegated_by (nullable supply_publication_json with version 1; nullable delegated_by_json); Audit and PermissionDecision require schema_version 1 (including atomic artifact.publish events with category artifact, resource artifact:<artifactId>, and resourceRevision equal to accepted_version_id written in acceptArtifactVersion); Vault use retains its own boundary",
+      "versionMarkerOrIdentity": "J(workspace) single `0000_baseline` (including nullable `supply_publication_json` with version 1 and nullable `delegated_by_json`); Audit and PermissionDecision require schema_version 1 (including atomic artifact.publish events with category artifact, resource artifact:<artifactId>, and resourceRevision equal to accepted_version_id written in acceptArtifactVersion); Vault use retains its own boundary",
       "readerBoundary": "C/policy/retained-records-v1.ts checks frozen Audit/decision records before decoding (reading delegated_by_json by column name and failing closed on damaged values without backfilling); C/audit-events.ts omits delegated_by_json when absent; C/storage/artifacts/artifact-version-records.ts writes artifact.publish in the same transaction as artifact_version_heads; C/storage/vault-native-codecs.ts retains its own validator",
       "fixtureSources": "C/knowledge/notebook-audit.test.ts; C/storage/supply-storage.contract.test.ts; C/storage/artifact-publish-audit.contract.test.ts; C/storage/delegation-chain-pre-update.contract.test.ts",
       "gapOrLimit": "Same-format scope and coherence checks have no qualified historical reader pair. Artifact versions accepted before artifact.publish landed have no back-filled event and remain readable without one. Workspace Sync Review backing records in staged_workspace_reviews emit workspace.review.stage rather than artifact.publish (A-EVD-6)."
@@ -735,10 +735,10 @@
   "auditDelegationChain": [
     {
       "family": "Audit and Turn hand-over delegation chain",
-      "predecessorLocation": "Core/User/Workspace/App SQLite: `audit_events.delegated_by_json` (core `0006_audit_delegated_by`, user `0002_audit_delegated_by`, workspace `0004_audit_delegated_by`, app `0001_audit_delegated_by`); Core/Workspace SQLite: `control_turns.record_json` (`delegatedBy`); Workspace files `W/runtime/launches/<launchId>/aep-snapshots/<snapshotId>.json` (`scope.delegatedBy`); portable export `records/tables/audit_events.jsonl`, `records/light-app-audit-events.jsonl`, and `records/turns.jsonl`",
+      "predecessorLocation": "Core/User/Workspace/ServerKnowledge/App SQLite: `audit_events.delegated_by_json` (core/user/workspace/services/server-knowledge `0000_baseline`, app `0001_audit_delegated_by`); Core/Workspace SQLite: `control_turns.record_json` (`delegatedBy`); Workspace files `W/runtime/launches/<launchId>/aep-snapshots/<snapshotId>.json` (`scope.delegatedBy`); portable export `records/tables/audit_events.jsonl`, `records/light-app-audit-events.jsonl`, and `records/turns.jsonl`",
       "predecessorOwner": "docs/core/evidence.md; docs/core/identity.md",
       "class": "additive retained hand-over evidence; grants no authority",
-      "versionMarkerOrIdentity": "J(core) `0006_audit_delegated_by`, J(user) `0002_audit_delegated_by`, J(workspace) `0004_audit_delegated_by`, J(app) `0001_audit_delegated_by`; optional `delegatedBy` (1 to 8 ordered `ActorRef` entries, nearest first, ending in one User matching any non-null `responsibleUserId`) on `AuditEvent`, `Turn`, and `AgentEnvironmentPackage.scope`",
+      "versionMarkerOrIdentity": "J(core) `0000_baseline`, J(user) `0000_baseline`, J(workspace) `0000_baseline`, J(services/server-knowledge) `0000_baseline`, J(app) `0001_audit_delegated_by`; optional `delegatedBy` (1 to 8 ordered `ActorRef` entries, nearest first, ending in one User matching any non-null `responsibleUserId`) on `AuditEvent`, `Turn`, and `AgentEnvironmentPackage.scope`",
       "readerBoundary": "C/auth/audit-attribution.ts builds `delegatedBy` from verified admission and hand-over facts; C/audit-events.ts omits `delegated_by_json` when absent; C/policy/retained-records-v1.ts (`readAuditEventRowV1`) reads `delegated_by_json` by column name and fails closed on damaged values without backfilling; C/storage/retained-work-metadata-v1.ts validates optional `Turn.delegatedBy`; portable exports carry both members unchanged",
       "fixtureSources": "C/contract/delegation-chain.test.ts; C/storage/delegation-chain-pre-update.contract.test.ts",
       "gapOrLimit": "Pre-update Audit events, Turns, and AEP snapshots omit `delegatedBy`; a missing link leaves `delegatedBy` absent and never backfills or stops work. Stored meaning changes without rewriting older rows, and the format reset before the next release refuses older Data Roots: (a) a Worker call now records the Agent as `actor` (previously the Turn's `triggerActor`, mostly the User); (b) a Coordinator-dispatched Goal Task Turn now records `goal-coordinator` as `triggerActor` (previously the responsible User), so `attention.list` keeps `viewerStartedRun: null` and `viewerCausedHandoff: null` while `viewerWaitsOn` remains `true` for the responsible person."

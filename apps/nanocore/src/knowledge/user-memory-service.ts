@@ -1128,6 +1128,7 @@ export async function draftUserMemoryProposalAsync(input: {
   readonly changes: Readonly<Record<string, string | null>>;
   readonly summary: string;
   readonly producer: ActorRef;
+  readonly delegatedBy?: AdmittedOperationContext['delegatedBy'];
   readonly sourceReferences?: readonly string[] | undefined;
   readonly kind?: 'edit' | 'forget' | undefined;
   readonly createdAt?: string | undefined;
@@ -1319,6 +1320,7 @@ export async function draftUserMemoryProposalAsync(input: {
         caller,
         requestId,
         actor: producer,
+        ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
         proposalId,
         versionNumber,
         knowledgeBaseId: loaded.knowledgeBaseId,
@@ -1589,6 +1591,7 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
         workspaceId: null,
         requestId,
         actor: producer,
+        ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
         category: 'knowledge',
         action,
         resource,
@@ -1695,6 +1698,7 @@ export async function proposeMaintainedMemory(
     dataRoot,
     caller,
     producer,
+    ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
     signal,
     changes,
     sourceReferences: [...new Set(sourceReferences)].sort(compareCodeUnits),
@@ -2312,6 +2316,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
                 workspaceId: null,
                 requestId: input.requestId,
                 actor: producer,
+                ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
                 category: 'knowledge',
                 action,
                 resource,
@@ -2619,6 +2624,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
                 workspaceId: null,
                 requestId: input.requestId,
                 actor: producer,
+                ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
                 category: 'knowledge',
                 action,
                 resource,
@@ -3041,6 +3047,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
             caller: context.caller,
             requestId: input.requestId,
             actor,
+            ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
             proposalId: input.proposalId,
             versionNumber,
             baseRevision: inspectedVersion?.baseRevision ?? input.candidateRevision,
@@ -3465,6 +3472,7 @@ export async function forgetUserMemoryPageDirectAsync(
               caller: context.caller,
               requestId: input.requestId,
               actor: producer,
+              ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
               responseId,
               pages,
               expectedHead,
