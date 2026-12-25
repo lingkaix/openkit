@@ -1,4 +1,4 @@
-import { createRequestId } from '@openkit/core-client';
+import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { KnowledgeBrowser } from '@openkit/knowledge-ui';
 import { type QueryClient, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
@@ -452,6 +452,9 @@ export function KnowledgeScreen() {
   );
 
   const pages = knowledge.data?.pages ?? [];
+  const livePageIds = new Set(pages.map((page) => page.id));
+  const masksForbidden =
+    masks.isError && masks.error instanceof ApiCallError && masks.error.status === 403;
   const knowledgeProposals = attention.data?.filter((row) => row.source.type === 'knowledge') ?? [];
 
   const [recorded, setRecorded] = useState<KnowledgeProposalDecisionInput | null>(null);
@@ -621,7 +624,7 @@ export function KnowledgeScreen() {
                       <p className="mt-1 text-xs text-fg-muted">
                         State: {display.state ?? 'unstated'}
                       </p>
-                      <div className="flex shrink-0 gap-2">
+                      <div className="flex flex-wrap gap-2">
                         <ActionButton
                           ref={(node) => {
                             if (node) editButtonRefs.current.set(page.id, node);
@@ -781,17 +784,28 @@ export function KnowledgeScreen() {
           </p>
         ) : null}
 
+        {masks.isError && !masksForbidden ? (
+          <fieldset disabled={connectionBlocked || masks.isFetching} className="contents">
+            <InlineAlert
+              message="Couldn't load masked pages."
+              onRetry={() => void masks.refetch()}
+            />
+          </fieldset>
+        ) : null}
+
         {masks.isSuccess && workspaceId ? (
           <KnowledgeMasksPanel
             key={workspaceId}
             workspaceId={workspaceId}
             notebookRevision={knowledge.data?.notebookRevision ?? null}
             masks={masks.data.masks}
+            livePageIds={livePageIds}
             blocked={entryWriteBlocked}
           />
         ) : null}
 
         <MaskKnowledgePageModal
+          key={`${workspaceId ?? ''}:${maskingPageId ?? ''}`}
           workspaceId={workspaceId}
           page={pages.find((candidate) => candidate.id === maskingPageId) ?? null}
           pageTitle={(() => {

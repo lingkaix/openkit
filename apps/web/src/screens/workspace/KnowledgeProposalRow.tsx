@@ -270,11 +270,6 @@ export function KnowledgeProposalRow({
           ) : null}
           {displayed ? (
             <div className="flex flex-col gap-1">
-              {displayed.kind === 'forget' ? (
-                <p className="text-xs font-medium text-fg-strong">
-                  Accepting this proposal permanently forgets the removed pages.
-                </p>
-              ) : null}
               {displayed.previousVersion ? (
                 <p className="text-xs text-fg-muted">
                   Updated to version {displayed.versionNumber} from version{' '}

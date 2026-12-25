@@ -178,7 +178,7 @@ it.each([
   }
 );
 
-it('shows version 2 base-change diff (A -> B) alongside the proposed edit (B -> proposed) and forget notice', async () => {
+it('shows version 2 base-change diff (A -> B) alongside the proposed edit (B -> proposed)', async () => {
   const user = userEvent.setup();
   const source = {
     type: 'knowledge' as const,
@@ -192,7 +192,7 @@ it('shows version 2 base-change diff (A -> B) alongside the proposed edit (B -> 
   const identity = {
     proposalId: source.knowledgeProposalId,
     versionNumber: 2,
-    kind: 'forget' as const,
+    kind: 'edit' as const,
     baseRevision: source.baseRevision,
     candidateRevision: source.candidateRevision,
     previousVersion: {
@@ -209,7 +209,7 @@ it('shows version 2 base-change diff (A -> B) alongside the proposed edit (B -> 
           path: 'notes.md',
           previousBase: 'version 1 base text',
           before: 'updated base text B',
-          after: null,
+          after: 'revised proposed text C',
           nextOffset: null,
         }
       : identity
@@ -218,7 +218,7 @@ it('shows version 2 base-change diff (A -> B) alongside the proposed edit (B -> 
     id: 'proposal-v2',
     kind: 'knowledge_review',
     workspaceId,
-    title: 'Forget stale page',
+    title: 'Revise stale page',
     summary: 'Updated after base changed.',
     severity: 'needs_input',
     createdAt: '2026-10-17T00:00:00.000Z',
@@ -237,11 +237,9 @@ it('shows version 2 base-change diff (A -> B) alongside the proposed edit (B -> 
 
   expect(screen.getByText('Version 2')).toBeVisible();
   await user.click(screen.getByRole('button', { name: 'Inspect changes' }));
+  expect(screen.queryByText(/permanently forgets/i)).toBeNull();
   expect(
-    await screen.findByText('Accepting this proposal permanently forgets the removed pages.')
-  ).toBeVisible();
-  expect(
-    screen.getByText('Updated to version 2 from version 1 after the base notebook changed.')
+    await screen.findByText('Updated to version 2 from version 1 after the base notebook changed.')
   ).toBeVisible();
   await user.click(screen.getByRole('button', { name: 'Read notes.md' }));
   expect(
@@ -253,9 +251,94 @@ it('shows version 2 base-change diff (A -> B) alongside the proposed edit (B -> 
   expect(screen.getByRole('region', { name: 'notes.md before, part 1' }).textContent).toBe(
     'updated base text B'
   );
-  expect(screen.getByRole('region', { name: 'notes.md after, part 1 (removed)' }).textContent).toBe(
-    ''
+  expect(screen.getByRole('region', { name: 'notes.md after, part 1' }).textContent).toBe(
+    'revised proposed text C'
   );
+});
+
+it('treats 409 recovery_required on acceptance as uncertain and offers Check status', async () => {
+  const user = userEvent.setup();
+  expect(
+    knowledgeProposalDecisionErrorMessage(
+      new ApiCallError(409, 'Outcome could not be confirmed.', {
+        code: 'recovery_required',
+      }),
+      'accepted'
+    )
+  ).toEqual({
+    message: "We couldn't confirm the change. Check the proposal before deciding again.",
+    uncertain: true,
+  });
+
+  const source = {
+    type: 'knowledge' as const,
+    workspaceId,
+    knowledgeProposalId: 'kp_00000000-0000-7000-8000-000000000004',
+    versionNumber: 1,
+    baseRevision: 'a'.repeat(64),
+    candidateRevision: 'b'.repeat(64),
+    status: 'pending' as const,
+  };
+  const row = {
+    id: 'proposal-recovery',
+    kind: 'knowledge_review',
+    workspaceId,
+    title: 'Publish uncertain update',
+    summary: 'Core returned recovery_required.',
+    severity: 'needs_input',
+    createdAt: '2026-10-17T00:00:00.000Z',
+    source,
+    actions: [{ kind: 'accept_knowledge', label: 'Accept', method: 'POST' }],
+  } as AttentionRow;
+  const client = {
+    operations: {
+      'knowledge.proposal.read': vi.fn(async (input: { path?: string }) =>
+        input.path
+          ? {
+              proposalId: source.knowledgeProposalId,
+              versionNumber: 1,
+              kind: 'edit' as const,
+              baseRevision: source.baseRevision,
+              candidateRevision: source.candidateRevision,
+              paths: ['notes.md'],
+              path: 'notes.md',
+              before: 'old',
+              after: 'new',
+              nextOffset: null,
+            }
+          : {
+              proposalId: source.knowledgeProposalId,
+              versionNumber: 1,
+              kind: 'edit' as const,
+              baseRevision: source.baseRevision,
+              candidateRevision: source.candidateRevision,
+              paths: ['notes.md'],
+            }
+      ),
+      'knowledge.proposal.decide': vi.fn(async () => {
+        throw new ApiCallError(409, 'Outcome could not be confirmed.', {
+          code: 'recovery_required',
+        });
+      }),
+    },
+  } as unknown as CoreClient;
+
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <CoreClientProvider client={client}>
+        <ProposalReviewHarness row={row} />
+      </CoreClientProvider>
+    </QueryClientProvider>
+  );
+
+  await user.click(screen.getByRole('button', { name: 'Inspect changes' }));
+  await user.click(await screen.findByRole('button', { name: 'Read notes.md' }));
+  await user.click(await screen.findByRole('button', { name: 'Mark notes.md inspected' }));
+  await user.click(screen.getByRole('button', { name: 'Accept' }));
+  const alert = await screen.findByRole('alert');
+  expect(alert).toHaveTextContent(/couldn't confirm the change/i);
+  expect(screen.getByRole('button', { name: 'Check status' })).toBeVisible();
 });
 
 function ProposalReviewHarness({ row }: { readonly row: AttentionRow }) {

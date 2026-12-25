@@ -580,48 +580,55 @@ export function parseSuppressionConfirmation(
 
 /**
  * Maps a Knowledge Proposal decision failure to plain copy and whether Core's write outcome is
- * uncertain (network or 5xx on acceptance) versus a definitive pre-commit refusal (4xx).
+ * uncertain (network, 5xx, or 409 recovery_required on acceptance) versus a definitive pre-commit
+ * refusal (4xx conflict or validation/auth refusal).
  */
 export function knowledgeProposalDecisionErrorMessage(
   error: unknown,
   decision: KnowledgeProposalDecision
 ): { readonly message: string; readonly uncertain: boolean } {
-  if (decision === 'accepted' && error instanceof ApiCallError && error.status < 500) {
-    if (error.status === 409) {
-      const reason =
-        error.details && typeof error.details === 'object' && 'reason' in error.details
-          ? (error.details as { readonly reason?: unknown }).reason
-          : undefined;
-      if (reason === 'changed_page_conflict') {
+  if (decision === 'accepted') {
+    if (error instanceof ApiCallError && error.status === 409) {
+      if (error.code === 'conflict') {
+        const reason =
+          error.details && typeof error.details === 'object' && 'reason' in error.details
+            ? (error.details as { readonly reason?: unknown }).reason
+            : undefined;
+        if (reason === 'changed_page_conflict') {
+          return {
+            message:
+              'Another change updated this page before your decision. Refresh to inspect the latest version.',
+            uncertain: false,
+          };
+        }
+        if (reason === 'suppressed_page_conflict') {
+          return {
+            message: 'A page in this proposal is masked and cannot be accepted.',
+            uncertain: false,
+          };
+        }
+        if (reason === 'head_check_failed') {
+          return {
+            message: 'This proposal could not be published on the current notebook revision.',
+            uncertain: false,
+          };
+        }
         return {
-          message:
-            'Another change updated this page before your decision. Refresh to inspect the latest version.',
-          uncertain: false,
-        };
-      }
-      if (reason === 'suppressed_page_conflict') {
-        return {
-          message: 'A page in this proposal is masked and cannot be accepted.',
-          uncertain: false,
-        };
-      }
-      if (reason === 'head_check_failed') {
-        return {
-          message: 'This proposal could not be published on the current notebook revision.',
+          message: 'This proposal could not be accepted on the current notebook revision.',
           uncertain: false,
         };
       }
       return {
-        message: 'This proposal could not be accepted on the current notebook revision.',
+        message: "We couldn't confirm the change. Check the proposal before deciding again.",
+        uncertain: true,
+      };
+    }
+    if (error instanceof ApiCallError && error.status < 500 && error.code !== 'recovery_required') {
+      return {
+        message: knowledgeActionErrorMessage(error, "Couldn't submit that proposal decision."),
         uncertain: false,
       };
     }
-    return {
-      message: knowledgeActionErrorMessage(error, "Couldn't submit that proposal decision."),
-      uncertain: false,
-    };
-  }
-  if (decision === 'accepted') {
     return {
       message: "We couldn't confirm the change. Check the proposal before deciding again.",
       uncertain: true,
@@ -630,7 +637,7 @@ export function knowledgeProposalDecisionErrorMessage(
   return { message: "Couldn't submit that proposal decision.", uncertain: false };
 }
 
-/** List active Workspace Knowledge masks when the caller holds administrator mask access. */
+/** List Workspace Knowledge masks (active and lifted) when the caller holds mask access. */
 export function useWorkspaceNotebookMasks(workspaceId: string | null) {
   const client = useCoreClient();
   const operation = client.operations['knowledge.notebook.masks'];
@@ -639,7 +646,7 @@ export function useWorkspaceNotebookMasks(workspaceId: string | null) {
     queryFn: () =>
       operation({
         workspaceId: workspaceId as string,
-        includeLifted: false,
+        includeLifted: true,
         limit: 200,
       }),
     enabled: Boolean(workspaceId && typeof operation === 'function'),
@@ -859,6 +866,7 @@ export function useUnmaskKnowledgePages() {
 /** @returns Mutation that restores selected historical Workspace Knowledge pages. */
 export function useRestoreKnowledgeNotebook() {
   const client = useCoreClient();
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (command: RestoreKnowledgeNotebookCommand) =>
       client.operations['knowledge.notebook.restore']({
@@ -866,6 +874,18 @@ export function useRestoreKnowledgeNotebook() {
         ...command.input,
       }),
     retry: false,
+    onSuccess: async (_result, command) => {
+      await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: workspaceKeys.knowledge(command.workspaceId) }),
+        queryClient.invalidateQueries({
+          queryKey: workspaceKeys.knowledgeMasks(command.workspaceId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: workspaceKeys.knowledgeIndexes(command.workspaceId),
+        }),
+        queryClient.invalidateQueries({ queryKey: workspaceKeys.attention(command.workspaceId) }),
+      ]);
+    },
   });
 }
 

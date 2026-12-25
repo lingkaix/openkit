@@ -1,8 +1,9 @@
 import type { SuppressionConfirmationDetails } from '@openkit/app-api-schemas';
-import { createRequestId } from '@openkit/core-client';
+import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { type QueryClient, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Checkbox, CheckboxGroup } from 'react-aria-components';
+import { useCoreClient } from '../../app/core-client';
 import {
   ActionButton,
   Button,
@@ -45,9 +46,19 @@ async function refreshWorkspaceKnowledgeAfterSuppression(
   );
 }
 
+/** Formats one mask timestamp to match other Workspace rows while retaining the ISO timestamp in `dateTime`. */
+function MaskTimestamp({ value }: { readonly value: string }) {
+  return (
+    <time dateTime={value} title={value}>
+      {new Date(value).toLocaleString(undefined, { timeZoneName: 'short' })}
+    </time>
+  );
+}
+
 /**
  * Two-step administrator mask dialog: requests Core's `cascade_confirmation_required` impact
  * preview (`affected` links and `A-KNW-30` quoted-text notice) before sending the confirmed mask.
+ * Callers key this component by target page so opening another page starts from a clean state.
  */
 export function MaskKnowledgePageModal({
   workspaceId,
@@ -75,19 +86,6 @@ export function MaskKnowledgePageModal({
   const [confirmCommand, setConfirmCommand] = useState<MaskKnowledgePageCommand | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [refetchFailed, setRefetchFailed] = useState(false);
-
-  const scopeKey = `${workspaceId ?? ''}:${page?.id ?? ''}:${isOpen ? '1' : '0'}`;
-  const [lastScopeKey, setLastScopeKey] = useState(scopeKey);
-  useEffect(() => {
-    if (lastScopeKey === scopeKey) return;
-    setLastScopeKey(scopeKey);
-    setReason('');
-    setConfirmation(null);
-    setConfirmCommand(null);
-    setErrorMessage(null);
-    setRefetchFailed(false);
-    mask.reset();
-  }, [lastScopeKey, mask, scopeKey]);
 
   const trimmedReason = reason.trim();
   const busy = blocked || mask.isPending;
@@ -271,37 +269,83 @@ export function MaskKnowledgePageModal({
   );
 }
 
+interface RestoreGroup {
+  readonly fromRevision: string;
+  readonly pageIds: readonly string[];
+}
+
 interface PendingRestoreBatch {
   readonly workspaceId: string;
-  readonly baseRevision: string;
-  readonly groups: readonly {
-    readonly fromRevision: string;
-    readonly pageIds: readonly string[];
-  }[];
-  readonly totalPages: number;
+  readonly activeCommand: RestoreKnowledgeNotebookCommand;
+  readonly remainingGroups: readonly RestoreGroup[];
+  readonly successMessage: string;
+  readonly failureMessage: string;
+}
+
+interface PendingUnmaskCommand {
+  readonly mode: 'only' | 'and-restore';
+  readonly command: UnmaskKnowledgePagesCommand;
+}
+
+function buildRestoreCommand(
+  workspaceId: string,
+  baseRevision: string,
+  group: RestoreGroup
+): RestoreKnowledgeNotebookCommand {
+  return {
+    workspaceId,
+    input: {
+      requestId: createRequestId(),
+      baseRevision,
+      fromRevision: group.fromRevision,
+      pageIds: [...group.pageIds],
+      summary:
+        group.pageIds.length === 1
+          ? `Restore unmasked page ${group.pageIds[0]}`
+          : `Restore ${group.pageIds.length} unmasked pages`,
+    },
+  };
+}
+
+function groupMasksByLastRevision(masks: readonly WorkspaceNotebookMask[]): RestoreGroup[] {
+  const groupsByRevision = new Map<string, string[]>();
+  for (const entry of masks) {
+    const list = groupsByRevision.get(entry.lastRevision) ?? [];
+    list.push(entry.pageId);
+    groupsByRevision.set(entry.lastRevision, list);
+  }
+  return [...groupsByRevision.entries()].map(([fromRevision, pageIds]) => ({
+    fromRevision,
+    pageIds,
+  }));
 }
 
 /**
  * Administrator list of active Workspace Knowledge masks with metadata only (no page text or
- * titles), bulk unmasking, and one-button unmask-and-restore from each mask's `lastRevision`.
+ * titles), bulk unmasking, one-button unmask-and-restore from each mask's `lastRevision`, and
+ * direct restore for recently unmasked pages not yet back in the notebook.
  */
 export function KnowledgeMasksPanel({
   workspaceId,
   notebookRevision,
   masks,
+  livePageIds,
   blocked,
 }: {
   workspaceId: string;
   notebookRevision: string | null;
   masks: readonly WorkspaceNotebookMask[];
+  livePageIds: ReadonlySet<string>;
   blocked: boolean;
 }) {
+  const client = useCoreClient();
   const queryClient = useQueryClient();
   const unmask = useUnmaskKnowledgePages();
   const restore = useRestoreKnowledgeNotebook();
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [pendingUnmask, setPendingUnmask] = useState<PendingUnmaskCommand | null>(null);
   const [pendingRestore, setPendingRestore] = useState<PendingRestoreBatch | null>(null);
 
   const activeMasks = masks.filter((entry) => entry.liftedAt === null);
@@ -309,131 +353,208 @@ export function KnowledgeMasksPanel({
   const chosenIds = selectedIds.filter((id) => activeIdSet.has(id));
   const chosenMasks = activeMasks.filter((entry) => chosenIds.includes(entry.pageId));
 
+  // Keep the most recent lifted record for each absent page so administrators always have a way back.
+  const restorableByPageId = new Map<string, WorkspaceNotebookMask>();
+  for (const entry of masks) {
+    if (entry.liftedAt === null || activeIdSet.has(entry.pageId) || livePageIds.has(entry.pageId)) {
+      continue;
+    }
+    const existing = restorableByPageId.get(entry.pageId);
+    if (!existing || (existing.liftedAt ?? '') < entry.liftedAt) {
+      restorableByPageId.set(entry.pageId, entry);
+    }
+  }
+  const restorableLiftedMasks = [...restorableByPageId.values()];
+
   const busy = blocked || unmask.isPending || restore.isPending;
 
-  async function runRestoreGroups(batch: PendingRestoreBatch) {
-    let currentRevision = batch.baseRevision;
-    for (let index = 0; index < batch.groups.length; index++) {
-      const group = batch.groups[index]!;
-      const command: RestoreKnowledgeNotebookCommand = {
-        workspaceId: batch.workspaceId,
-        input: {
-          requestId: createRequestId(),
-          baseRevision: currentRevision,
-          fromRevision: group.fromRevision,
-          pageIds: [...group.pageIds],
-          summary:
-            group.pageIds.length === 1
-              ? `Restore unmasked page ${group.pageIds[0]}`
-              : `Restore ${group.pageIds.length} unmasked pages`,
-        },
-      };
+  function updateSelection(next: string[]) {
+    setSelectedIds(next);
+    setPendingUnmask(null);
+  }
+
+  /**
+   * Executes a sequence of restore commands, preserving the exact `activeCommand` (same
+   * `requestId` and `baseRevision`) across unknown failures so idempotent replay recovers lost
+   * answers, and inspecting live notebook state on `409 conflict` so pages already restored count
+   * as done while remaining pages continue from the current revision.
+   */
+  async function runRestoreBatch(initialBatch: PendingRestoreBatch) {
+    let command: RestoreKnowledgeNotebookCommand = initialBatch.activeCommand;
+    const remaining = [...initialBatch.remainingGroups];
+    let rebasedCurrentGroup = false;
+
+    while (true) {
       try {
         const result = await restore.mutateAsync(command);
-        currentRevision = result.notebookRevision;
+        const nextGroup = remaining.shift();
+        if (!nextGroup) {
+          setPendingRestore(null);
+          setSelectedIds([]);
+          await refreshWorkspaceKnowledgeAfterSuppression(queryClient, initialBatch.workspaceId);
+          setStatusMessage(initialBatch.successMessage);
+          return;
+        }
+        command = buildRestoreCommand(initialBatch.workspaceId, result.notebookRevision, nextGroup);
+        rebasedCurrentGroup = false;
       } catch (error) {
+        if (error instanceof ApiCallError && error.status === 409 && error.code === 'conflict') {
+          try {
+            const live = await client.operations['knowledge.notebook.list']({
+              workspaceId: initialBatch.workspaceId,
+            });
+            const presentIds = new Set(live.pages.map((page) => page.id));
+            const stillMissing = command.input.pageIds.filter((id) => !presentIds.has(id));
+            if (stillMissing.length === 0) {
+              const nextGroup = remaining.shift();
+              if (!nextGroup) {
+                setPendingRestore(null);
+                setSelectedIds([]);
+                await refreshWorkspaceKnowledgeAfterSuppression(
+                  queryClient,
+                  initialBatch.workspaceId
+                );
+                setStatusMessage(initialBatch.successMessage);
+                return;
+              }
+              command = buildRestoreCommand(
+                initialBatch.workspaceId,
+                live.notebookRevision,
+                nextGroup
+              );
+              rebasedCurrentGroup = false;
+              continue;
+            }
+            if (!rebasedCurrentGroup && live.notebookRevision !== command.input.baseRevision) {
+              command = buildRestoreCommand(initialBatch.workspaceId, live.notebookRevision, {
+                fromRevision: command.input.fromRevision,
+                pageIds: stillMissing,
+              });
+              rebasedCurrentGroup = true;
+              continue;
+            }
+            command = buildRestoreCommand(initialBatch.workspaceId, live.notebookRevision, {
+              fromRevision: command.input.fromRevision,
+              pageIds: stillMissing,
+            });
+          } catch {
+            // Live inspection failed; keep the exact command for explicit retry.
+          }
+        }
         setPendingRestore({
-          workspaceId: batch.workspaceId,
-          baseRevision: currentRevision,
-          groups: batch.groups.slice(index),
-          totalPages: batch.totalPages,
+          workspaceId: initialBatch.workspaceId,
+          activeCommand: command,
+          remainingGroups: remaining,
+          successMessage: initialBatch.successMessage,
+          failureMessage: initialBatch.failureMessage,
         });
-        setErrorMessage(
-          knowledgeActionErrorMessage(
-            error,
-            'Masks were lifted, but restoring the pages failed. Try restoring again.'
-          )
-        );
-        await refreshWorkspaceKnowledgeAfterSuppression(queryClient, batch.workspaceId);
+        setErrorMessage(knowledgeActionErrorMessage(error, initialBatch.failureMessage));
+        await refreshWorkspaceKnowledgeAfterSuppression(queryClient, initialBatch.workspaceId);
         return;
       }
     }
+  }
+
+  async function executeUnmask(pending: PendingUnmaskCommand) {
+    if (busy) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
     setPendingRestore(null);
-    setSelectedIds([]);
-    await refreshWorkspaceKnowledgeAfterSuppression(queryClient, batch.workspaceId);
-    setStatusMessage(
-      batch.totalPages === 1
-        ? 'Unmasked and restored 1 page.'
-        : `Unmasked and restored ${batch.totalPages} pages.`
-    );
+    let lifted: readonly WorkspaceNotebookMask[];
+    try {
+      const response = await unmask.mutateAsync(pending.command);
+      lifted = response.lifted;
+    } catch (error) {
+      setPendingUnmask(pending);
+      setErrorMessage(knowledgeActionErrorMessage(error, "Couldn't lift the selected masks."));
+      return;
+    }
+    setPendingUnmask(null);
+    if (pending.mode === 'only') {
+      setSelectedIds([]);
+      await refreshWorkspaceKnowledgeAfterSuppression(queryClient, workspaceId);
+      setStatusMessage(
+        lifted.length === 1
+          ? 'Unmasked 1 page. Restore it below or from Notebook history to return it to the notebook.'
+          : `Unmasked ${lifted.length} pages. Restore them below or from Notebook history to return them to the notebook.`
+      );
+      return;
+    }
+    const groups = groupMasksByLastRevision(lifted);
+    if (groups.length === 0 || !notebookRevision) {
+      setSelectedIds([]);
+      await refreshWorkspaceKnowledgeAfterSuppression(queryClient, workspaceId);
+      setStatusMessage(
+        lifted.length === 1 ? 'Unmasked 1 page.' : `Unmasked ${lifted.length} pages.`
+      );
+      return;
+    }
+    const [firstGroup, ...remainingGroups] = groups;
+    await runRestoreBatch({
+      workspaceId,
+      activeCommand: buildRestoreCommand(workspaceId, notebookRevision, firstGroup!),
+      remainingGroups,
+      successMessage:
+        lifted.length === 1
+          ? 'Unmasked and restored 1 page.'
+          : `Unmasked and restored ${lifted.length} pages.`,
+      failureMessage: 'Masks were lifted, but restoring the pages failed. Try restoring again.',
+    });
   }
 
   async function handleUnmaskOnly() {
     if (busy || chosenMasks.length === 0) return;
-    setErrorMessage(null);
-    setStatusMessage(null);
-    setPendingRestore(null);
-    const command: UnmaskKnowledgePagesCommand = {
-      workspaceId,
-      input: {
-        requestId: createRequestId(),
-        pageIds: chosenMasks.map((entry) => entry.pageId),
+    await executeUnmask({
+      mode: 'only',
+      command: {
+        workspaceId,
+        input: {
+          requestId: createRequestId(),
+          pageIds: chosenMasks.map((entry) => entry.pageId),
+        },
       },
-    };
-    try {
-      const result = await unmask.mutateAsync(command);
-      setSelectedIds([]);
-      await refreshWorkspaceKnowledgeAfterSuppression(queryClient, workspaceId);
-      setStatusMessage(
-        result.lifted.length === 1 ? 'Unmasked 1 page.' : `Unmasked ${result.lifted.length} pages.`
-      );
-    } catch (error) {
-      setErrorMessage(knowledgeActionErrorMessage(error, "Couldn't lift the selected masks."));
-    }
+    });
   }
 
   async function handleUnmaskAndRestore() {
     if (busy || chosenMasks.length === 0 || !notebookRevision) return;
-    setErrorMessage(null);
-    setStatusMessage(null);
-    setPendingRestore(null);
-    const orderedMasks = [...chosenMasks];
-    const groupsByRevision = new Map<string, string[]>();
-    for (const entry of orderedMasks) {
-      const list = groupsByRevision.get(entry.lastRevision) ?? [];
-      list.push(entry.pageId);
-      groupsByRevision.set(entry.lastRevision, list);
-    }
-    const groups = [...groupsByRevision.entries()].map(([fromRevision, pageIds]) => ({
-      fromRevision,
-      pageIds,
-    }));
-    const command: UnmaskKnowledgePagesCommand = {
-      workspaceId,
-      input: {
-        requestId: createRequestId(),
-        pageIds: orderedMasks.map((entry) => entry.pageId),
+    await executeUnmask({
+      mode: 'and-restore',
+      command: {
+        workspaceId,
+        input: {
+          requestId: createRequestId(),
+          pageIds: chosenMasks.map((entry) => entry.pageId),
+        },
       },
-    };
-    let lifted: readonly WorkspaceNotebookMask[];
-    try {
-      const response = await unmask.mutateAsync(command);
-      lifted = response.lifted;
-    } catch (error) {
-      setErrorMessage(knowledgeActionErrorMessage(error, "Couldn't lift the selected masks."));
-      return;
-    }
-    const liftedGroupsByRevision = new Map<string, string[]>();
-    for (const entry of lifted.length > 0 ? lifted : orderedMasks) {
-      const list = liftedGroupsByRevision.get(entry.lastRevision) ?? [];
-      list.push(entry.pageId);
-      liftedGroupsByRevision.set(entry.lastRevision, list);
-    }
-    const groupsToRestore = [...liftedGroupsByRevision.entries()].map(
-      ([fromRevision, pageIds]) => ({
-        fromRevision,
-        pageIds,
-      })
-    );
-    await runRestoreGroups({
-      workspaceId,
-      baseRevision: notebookRevision,
-      groups: groupsToRestore.length > 0 ? groupsToRestore : groups,
-      totalPages: lifted.length > 0 ? lifted.length : orderedMasks.length,
     });
   }
 
-  if (activeMasks.length === 0 && !statusMessage && !errorMessage && !pendingRestore) {
+  async function handleRestoreLifted(entry: WorkspaceNotebookMask) {
+    if (busy || !notebookRevision) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setPendingUnmask(null);
+    await runRestoreBatch({
+      workspaceId,
+      activeCommand: buildRestoreCommand(workspaceId, notebookRevision, {
+        fromRevision: entry.lastRevision,
+        pageIds: [entry.pageId],
+      }),
+      remainingGroups: [],
+      successMessage: `Restored ${entry.pageId}.`,
+      failureMessage: `Couldn't restore ${entry.pageId}. Try restoring again.`,
+    });
+  }
+
+  if (
+    activeMasks.length === 0 &&
+    restorableLiftedMasks.length === 0 &&
+    !statusMessage &&
+    !errorMessage &&
+    !pendingUnmask &&
+    !pendingRestore
+  ) {
     return null;
   }
 
@@ -453,9 +574,17 @@ export function KnowledgeMasksPanel({
               <ActionButton
                 size="sm"
                 isDisabled={busy}
-                onPress={() => void runRestoreGroups(pendingRestore)}
+                onPress={() => void runRestoreBatch(pendingRestore)}
               >
                 Retry restore
+              </ActionButton>
+            ) : pendingUnmask ? (
+              <ActionButton
+                size="sm"
+                isDisabled={busy}
+                onPress={() => void executeUnmask(pendingUnmask)}
+              >
+                Retry unmask
               </ActionButton>
             ) : undefined
           }
@@ -472,7 +601,7 @@ export function KnowledgeMasksPanel({
                 size="sm"
                 isQuiet
                 isDisabled={busy || chosenIds.length === activeMasks.length}
-                onPress={() => setSelectedIds(activeMasks.map((entry) => entry.pageId))}
+                onPress={() => updateSelection(activeMasks.map((entry) => entry.pageId))}
               >
                 Select all
               </ActionButton>
@@ -480,7 +609,7 @@ export function KnowledgeMasksPanel({
                 size="sm"
                 isQuiet
                 isDisabled={busy || chosenIds.length === 0}
-                onPress={() => setSelectedIds([])}
+                onPress={() => updateSelection([])}
               >
                 Clear selection
               </ActionButton>
@@ -489,7 +618,7 @@ export function KnowledgeMasksPanel({
           <CheckboxGroup
             aria-label="Masked notebook pages"
             value={chosenIds}
-            onChange={setSelectedIds}
+            onChange={updateSelection}
             isDisabled={busy}
             className="flex flex-col gap-2"
           >
@@ -503,12 +632,16 @@ export function KnowledgeMasksPanel({
                   <span className="text-sm font-semibold text-fg-strong">{entry.pageId}</span>
                   {entry.reason ? <span className="text-xs text-fg">{entry.reason}</span> : null}
                   <span className="text-xs text-fg-muted">
-                    Masked {entry.createdAt} · Revision {entry.lastRevision.slice(0, 12)}
+                    Masked by {entry.actorId} · <MaskTimestamp value={entry.createdAt} /> · Revision{' '}
+                    {entry.lastRevision.slice(0, 12)}
                   </span>
                 </div>
               </Checkbox>
             ))}
           </CheckboxGroup>
+          <p className="text-xs text-fg-muted">
+            Unmask selected lifts the mask without putting the page back in the notebook.
+          </p>
           <div className="flex flex-wrap gap-2">
             <Button
               size="sm"
@@ -527,6 +660,37 @@ export function KnowledgeMasksPanel({
               Unmask and restore
             </Button>
           </div>
+        </Card>
+      ) : null}
+      {restorableLiftedMasks.length > 0 ? (
+        <Card className="flex flex-col gap-2">
+          <p className="text-xs font-medium text-fg-muted">Recently unmasked (not in notebook)</p>
+          <ul className="flex flex-col gap-2">
+            {restorableLiftedMasks.map((entry) => (
+              <li
+                key={entry.suppressionId}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-separator p-2"
+              >
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <span className="text-sm font-semibold text-fg-strong">{entry.pageId}</span>
+                  <span className="text-xs text-fg-muted">
+                    Unmasked by {entry.liftedBy ?? entry.actorId} ·{' '}
+                    <MaskTimestamp value={entry.liftedAt ?? entry.createdAt} /> · Revision{' '}
+                    {entry.lastRevision.slice(0, 12)}
+                  </span>
+                </div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  aria-label={`Restore ${entry.pageId}`}
+                  isDisabled={busy || !notebookRevision}
+                  onPress={() => void handleRestoreLifted(entry)}
+                >
+                  Restore
+                </Button>
+              </li>
+            ))}
+          </ul>
         </Card>
       ) : null}
     </section>

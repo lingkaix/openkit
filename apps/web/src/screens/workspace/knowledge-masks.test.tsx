@@ -46,8 +46,10 @@ afterEach(() => {
 
 function renderScreen(options: {
   readonly isAdmin: boolean;
+  readonly masksErrorStatus?: number;
   readonly initialMasks?: MaskState[];
-  readonly failFirstRestore?: boolean;
+  readonly failFirstRestore?: 'conflict' | 'lost-after-commit' | 'conflict-already-present';
+  readonly failFirstUnmask?: boolean;
 }) {
   const user = userEvent.setup();
   let notebookRevision = REV_1;
@@ -62,10 +64,16 @@ function renderScreen(options: {
     }),
   ];
   let masks: MaskState[] = [...(options.initialMasks ?? [])];
-  const maskCalls: unknown[] = [];
-  const unmaskCalls: unknown[] = [];
-  const restoreCalls: unknown[] = [];
+  let masksRequests = 0;
+  const maskCalls: Array<Record<string, unknown>> = [];
+  const unmaskCalls: Array<Record<string, unknown>> = [];
+  const restoreCalls: Array<Record<string, unknown>> = [];
+  const appliedRestoreReceipts = new Map<
+    string,
+    { readonly baseRevision: string; readonly notebookRevision: string; readonly pageIds: string[] }
+  >();
   let restoreAttempts = 0;
+  let unmaskAttempts = 0;
 
   const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
     const path = new URL(String(input)).pathname;
@@ -122,6 +130,17 @@ function renderScreen(options: {
       case operationHttpPath('attention.list'):
         return Response.json({ items: [] });
       case operationHttpPath('knowledge.notebook.masks'):
+        masksRequests++;
+        if (options.masksErrorStatus && masksRequests === 1) {
+          return Response.json(
+            {
+              protocolVersion: PROTOCOL_VERSION,
+              code: 'internal_error',
+              message: 'Temporary storage failure.',
+            },
+            { status: options.masksErrorStatus }
+          );
+        }
         if (!options.isAdmin) {
           return Response.json(
             {
@@ -134,7 +153,7 @@ function renderScreen(options: {
         }
         return Response.json({
           workspaceId: WORKSPACE_ID,
-          masks: masks.filter((entry) => entry.liftedAt === null),
+          masks: body.includeLifted ? masks : masks.filter((entry) => entry.liftedAt === null),
           nextCursor: null,
         });
       case operationHttpPath('knowledge.notebook.mask'):
@@ -185,16 +204,21 @@ function renderScreen(options: {
           });
         }
       case operationHttpPath('knowledge.notebook.unmask'):
+        unmaskAttempts++;
         unmaskCalls.push({ ...body, requestId });
+        if (options.failFirstUnmask && unmaskAttempts === 1) {
+          throw new TypeError('Network answer lost.');
+        }
         {
           const liftedRecords: MaskState[] = [];
           masks = masks.map((entry) => {
             if (!(body.pageIds as string[]).includes(entry.pageId)) return entry;
             const updated: MaskState = {
               ...entry,
-              liftedAt: TIMESTAMP,
-              liftedBy: ADMIN_USER_ID,
-              liftedRequestId: requestId ?? '00000000-0000-4000-8000-000000000002',
+              liftedAt: entry.liftedAt ?? TIMESTAMP,
+              liftedBy: entry.liftedBy ?? ADMIN_USER_ID,
+              liftedRequestId:
+                entry.liftedRequestId ?? requestId ?? '00000000-0000-4000-8000-000000000002',
             };
             liftedRecords.push(updated);
             return updated;
@@ -207,13 +231,112 @@ function renderScreen(options: {
       case operationHttpPath('knowledge.notebook.restore'):
         restoreAttempts++;
         restoreCalls.push({ ...body, requestId });
-        if (options.failFirstRestore && restoreAttempts === 1) {
+        if (requestId && appliedRestoreReceipts.has(requestId)) {
+          const receipt = appliedRestoreReceipts.get(requestId)!;
+          return Response.json({
+            outcome: 'published',
+            ownerScope: { kind: 'workspace', workspaceId: WORKSPACE_ID },
+            baseRevision: receipt.baseRevision,
+            notebookRevision: receipt.notebookRevision,
+            changedPageIds: receipt.pageIds,
+            receiptRef: {
+              operation: 'knowledge.notebook.restore',
+              requestId,
+              ownerScope: { kind: 'workspace', workspaceId: WORKSPACE_ID },
+            },
+          });
+        }
+        if (options.failFirstRestore === 'lost-after-commit' && restoreAttempts === 1) {
+          notebookRevision = REV_3;
+          for (const pageId of body.pageIds as string[]) {
+            if (!pages.some((entry) => entry.id === pageId)) {
+              pages = [
+                ...pages,
+                knowledgeNotebookPageFixture({
+                  id: pageId,
+                  title: `Restored ${pageId}`,
+                  body: `Restored body for ${pageId}`,
+                  workspaceId: WORKSPACE_ID,
+                  timestamp: TIMESTAMP,
+                  contentDigest: `sha256:${'c'.repeat(64)}`,
+                }),
+              ];
+            }
+          }
+          if (requestId) {
+            appliedRestoreReceipts.set(requestId, {
+              baseRevision: body.baseRevision,
+              notebookRevision,
+              pageIds: body.pageIds,
+            });
+          }
+          throw new TypeError('Response lost after commit.');
+        }
+        if (options.failFirstRestore === 'conflict-already-present' && restoreAttempts === 1) {
+          notebookRevision = REV_3;
+          for (const pageId of body.pageIds as string[]) {
+            if (!pages.some((entry) => entry.id === pageId)) {
+              pages = [
+                ...pages,
+                knowledgeNotebookPageFixture({
+                  id: pageId,
+                  title: `Restored ${pageId}`,
+                  body: `Already back ${pageId}`,
+                  workspaceId: WORKSPACE_ID,
+                  timestamp: TIMESTAMP,
+                  contentDigest: `sha256:${'d'.repeat(64)}`,
+                }),
+              ];
+            }
+          }
+          return Response.json(
+            {
+              protocolVersion: PROTOCOL_VERSION,
+              code: 'conflict',
+              message: 'Page already changed.',
+            },
+            { status: 409 }
+          );
+        }
+        if (body.baseRevision !== notebookRevision) {
+          return Response.json(
+            {
+              protocolVersion: PROTOCOL_VERSION,
+              code: 'conflict',
+              message: 'Notebook base revision is out of date.',
+            },
+            { status: 409 }
+          );
+        }
+        if (options.failFirstRestore === 'conflict' && restoreAttempts === 1) {
           return Response.json(
             { protocolVersion: PROTOCOL_VERSION, code: 'conflict', message: 'Restore failed.' },
             { status: 409 }
           );
         }
         notebookRevision = notebookRevision === REV_1 ? REV_3 : REV_4;
+        for (const pageId of body.pageIds as string[]) {
+          if (!pages.some((entry) => entry.id === pageId)) {
+            pages = [
+              ...pages,
+              knowledgeNotebookPageFixture({
+                id: pageId,
+                title: `Restored ${pageId}`,
+                body: `Restored body for ${pageId}`,
+                workspaceId: WORKSPACE_ID,
+                timestamp: TIMESTAMP,
+                contentDigest: `sha256:${'e'.repeat(64)}`,
+              }),
+            ];
+          }
+        }
+        if (requestId) {
+          appliedRestoreReceipts.set(requestId, {
+            baseRevision: body.baseRevision,
+            notebookRevision,
+            pageIds: body.pageIds,
+          });
+        }
         return Response.json({
           outcome: 'published',
           ownerScope: { kind: 'workspace', workspaceId: WORKSPACE_ID },
@@ -302,10 +425,26 @@ describe('Knowledge masking and unmask-and-restore Web UI', () => {
     const panel = await screen.findByRole('region', { name: 'Masked pages' });
     expect(within(panel).getByText('lessons/secret-note')).toBeVisible();
     expect(within(panel).getByText('Accidental customer export')).toBeVisible();
+    expect(within(panel).getByText(new RegExp(ADMIN_USER_ID))).toBeVisible();
+    const maskTime = panel.querySelector('time');
+    expect(maskTime).not.toBeNull();
+    expect(maskTime).toHaveAttribute('dateTime', TIMESTAMP);
+    expect(maskTime?.textContent).not.toBe(TIMESTAMP);
     expect(within(panel).queryByText(/Contains restricted text/)).toBeNull();
   });
 
-  it('supports bulk unmasking and one-button unmask-and-restore across distinct revisions with retry on restore failure', async () => {
+  it('shows a retryable alert instead of hiding mask controls when loading masks fails with 500', async () => {
+    const { user } = renderScreen({ isAdmin: true, masksErrorStatus: 500 });
+    expect(await screen.findByText('Secret note')).toBeVisible();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/Couldn't load masked pages/i);
+    expect(screen.queryByRole('button', { name: 'Mask Secret note' })).toBeNull();
+
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('button', { name: 'Mask Secret note' })).toBeVisible();
+  });
+
+  it('replays the identical restore requestId after a lost response when Core already committed', async () => {
     const initialMasks: MaskState[] = [
       {
         suppressionId: allocateEntityId('ksup'),
@@ -337,7 +476,7 @@ describe('Knowledge masking and unmask-and-restore Web UI', () => {
     const { user, unmaskCalls, restoreCalls } = renderScreen({
       isAdmin: true,
       initialMasks,
-      failFirstRestore: true,
+      failFirstRestore: 'lost-after-commit',
     });
 
     const panel = await screen.findByRole('region', { name: 'Masked pages' });
@@ -347,20 +486,17 @@ describe('Knowledge masking and unmask-and-restore Web UI', () => {
     const alert = await within(panel).findByRole('alert');
     expect(alert).toHaveTextContent(/Masks were lifted, but restoring the pages failed/i);
     expect(unmaskCalls).toHaveLength(1);
-    expect(unmaskCalls[0]).toMatchObject({
-      workspaceId: WORKSPACE_ID,
-      pageIds: ['lessons/alpha', 'lessons/beta'],
-    });
     expect(restoreCalls).toHaveLength(1);
 
     await user.click(within(panel).getByRole('button', { name: 'Retry restore' }));
 
     expect(await within(panel).findByText('Unmasked and restored 2 pages.')).toBeVisible();
-    // Unmask was NOT called a second time; restore retried group 1 then chained baseRevision into group 2.
+    // Unmask was NOT called a second time; retry replayed the exact same restore requestId and baseRevision.
     expect(unmaskCalls).toHaveLength(1);
     expect(restoreCalls).toHaveLength(3);
     expect(restoreCalls[1]).toMatchObject({
       workspaceId: WORKSPACE_ID,
+      requestId: restoreCalls[0]!.requestId,
       baseRevision: REV_1,
       fromRevision: REV_1,
       pageIds: ['lessons/alpha'],
@@ -373,7 +509,89 @@ describe('Knowledge masking and unmask-and-restore Web UI', () => {
     });
   });
 
-  it('unmasks selected pages without restoring when Unmask selected is chosen', async () => {
+  it('reads present notebook state on 409 conflict during restore and treats already-present pages as done', async () => {
+    const initialMasks: MaskState[] = [
+      {
+        suppressionId: allocateEntityId('ksup'),
+        knowledgeBaseId: KNOWLEDGE_BASE_ID,
+        pageId: 'lessons/alpha',
+        lastRevision: REV_1,
+        actorId: ADMIN_USER_ID,
+        requestId: '00000000-0000-4000-8000-000000000014',
+        reason: 'Masked at restore',
+        createdAt: TIMESTAMP,
+        liftedAt: null,
+        liftedBy: null,
+        liftedRequestId: null,
+      },
+      {
+        suppressionId: allocateEntityId('ksup'),
+        knowledgeBaseId: KNOWLEDGE_BASE_ID,
+        pageId: 'lessons/beta',
+        lastRevision: REV_2,
+        actorId: ADMIN_USER_ID,
+        requestId: '00000000-0000-4000-8000-000000000015',
+        reason: 'Masked at restore',
+        createdAt: TIMESTAMP,
+        liftedAt: null,
+        liftedBy: null,
+        liftedRequestId: null,
+      },
+    ];
+    const { user, restoreCalls } = renderScreen({
+      isAdmin: true,
+      initialMasks,
+      failFirstRestore: 'conflict-already-present',
+    });
+
+    const panel = await screen.findByRole('region', { name: 'Masked pages' });
+    await user.click(within(panel).getByRole('button', { name: 'Select all' }));
+    await user.click(within(panel).getByRole('button', { name: 'Unmask and restore' }));
+
+    expect(await within(panel).findByText('Unmasked and restored 2 pages.')).toBeVisible();
+    expect(restoreCalls).toHaveLength(2);
+    expect(restoreCalls[0]).toMatchObject({ pageIds: ['lessons/alpha'], baseRevision: REV_1 });
+    expect(restoreCalls[1]).toMatchObject({ pageIds: ['lessons/beta'], baseRevision: REV_3 });
+  });
+
+  it('replays the identical unmask requestId after a lost unmask response', async () => {
+    const initialMasks: MaskState[] = [
+      {
+        suppressionId: allocateEntityId('ksup'),
+        knowledgeBaseId: KNOWLEDGE_BASE_ID,
+        pageId: 'lessons/delta',
+        lastRevision: REV_1,
+        actorId: ADMIN_USER_ID,
+        requestId: '00000000-0000-4000-8000-000000000016',
+        reason: 'Policy check',
+        createdAt: TIMESTAMP,
+        liftedAt: null,
+        liftedBy: null,
+        liftedRequestId: null,
+      },
+    ];
+    const { user, unmaskCalls } = renderScreen({
+      isAdmin: true,
+      initialMasks,
+      failFirstUnmask: true,
+    });
+
+    const panel = await screen.findByRole('region', { name: 'Masked pages' });
+    await user.click(within(panel).getByRole('button', { name: 'Select all' }));
+    await user.click(within(panel).getByRole('button', { name: 'Unmask selected' }));
+
+    const alert = await within(panel).findByRole('alert');
+    expect(unmaskCalls).toHaveLength(1);
+    await user.click(within(alert).getByRole('button', { name: 'Retry unmask' }));
+
+    expect(
+      await within(panel).findByText(/Unmasked 1 page\. Restore it below or from Notebook history/i)
+    ).toBeVisible();
+    expect(unmaskCalls).toHaveLength(2);
+    expect(unmaskCalls[1]!.requestId).toBe(unmaskCalls[0]!.requestId);
+  });
+
+  it('explains unmask-without-restore before and after clicking, and keeps lifted absent pages restorable', async () => {
     const initialMasks: MaskState[] = [
       {
         suppressionId: allocateEntityId('ksup'),
@@ -391,11 +609,32 @@ describe('Knowledge masking and unmask-and-restore Web UI', () => {
     ];
     const { user, unmaskCalls, restoreCalls } = renderScreen({ isAdmin: true, initialMasks });
     const panel = await screen.findByRole('region', { name: 'Masked pages' });
+    expect(
+      within(panel).getByText(
+        /Unmask selected lifts the mask without putting the page back in the notebook/i
+      )
+    ).toBeVisible();
     await user.click(within(panel).getByRole('button', { name: 'Select all' }));
     await user.click(within(panel).getByRole('button', { name: 'Unmask selected' }));
 
-    expect(await within(panel).findByText('Unmasked 1 page.')).toBeVisible();
+    expect(
+      await within(panel).findByText(/Unmasked 1 page\. Restore it below or from Notebook history/i)
+    ).toBeVisible();
     expect(unmaskCalls).toHaveLength(1);
     expect(restoreCalls).toHaveLength(0);
+
+    // Lifted page not yet in the notebook stays available to restore directly.
+    const restoreButton = await within(panel).findByRole('button', {
+      name: 'Restore lessons/gamma',
+    });
+    await user.click(restoreButton);
+    expect(await within(panel).findByText('Restored lessons/gamma.')).toBeVisible();
+    expect(restoreCalls).toHaveLength(1);
+    expect(restoreCalls[0]).toMatchObject({
+      workspaceId: WORKSPACE_ID,
+      baseRevision: REV_1,
+      fromRevision: REV_1,
+      pageIds: ['lessons/gamma'],
+    });
   });
 });
