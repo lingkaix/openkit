@@ -76,10 +76,20 @@ interface ModelsDevProvider {
 const loadModelsDevCatalogJson = createRequire(import.meta.url);
 let cachedCatalog: Readonly<Record<string, ModelsDevProvider>> | undefined;
 
+/** The present catalog, and the last known facts of the models that it does not list any more. */
 function getModelsDevCatalog(): Readonly<Record<string, ModelsDevProvider>> {
-  cachedCatalog ??= loadModelsDevCatalogJson(
-    '@openkit/models-dev-catalog/snapshots/2026-10-01/api.json'
-  ) as Readonly<Record<string, ModelsDevProvider>>;
+  if (cachedCatalog) return cachedCatalog;
+  const [current, retired] = [
+    '@openkit/models-dev-catalog/snapshots/2026-12-25/api.json',
+    '@openkit/models-dev-catalog/snapshots/2026-12-25/retired.json',
+  ].map((path) => loadModelsDevCatalogJson(path) as Record<string, ModelsDevProvider>);
+  const catalog = { ...current };
+  for (const [providerId, { models }] of Object.entries(retired!))
+    catalog[providerId] = {
+      ...catalog[providerId],
+      models: { ...models, ...catalog[providerId]?.models },
+    };
+  cachedCatalog = catalog;
   return cachedCatalog;
 }
 

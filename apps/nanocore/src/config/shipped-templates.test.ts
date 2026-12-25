@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { AgentEnvironmentLlmModelParametersSchema } from '@openkit/config-schema';
+import { parse } from 'jsonc-parser';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
@@ -52,14 +53,14 @@ describe('shipped tier templates', () => {
     expect(catalog.every((model) => model.reasoningEffortLevels === undefined)).toBe(true);
     expect(catalog.map((model) => model.id)).toEqual(['free', 'flash', 'smart', 'pro']);
     expect(catalog.map((model) => model.routes.map((route) => route.providerModel))).toEqual([
-      ['poolside/laguna-s-2.1:free', 'poolside/laguna-xs-2.1:free', 'cohere/north-mini-code:free'],
+      ['z-ai/glm-5.3:free', 'nvidia/nemotron-3-ultra-550b-a55b:free', 'google/gemma-4-31b-it:free'],
       ['gpt-6-luna', 'gemini-3.8-flash'],
       ['gpt-6.1-sol', 'claude-sonnet-5-5', 'grok-4.7'],
       ['gpt-6-astra', 'claude-opus-5-5'],
     ]);
     const contracts = [
       {
-        contextWindow: 256_000,
+        contextWindow: 262_144,
         maxOutputTokens: 32_768,
         inputModalities: ['text'],
         reasoning: true,
@@ -171,6 +172,33 @@ describe('shipped tier templates', () => {
         'flash',
         'pro',
       ]);
+    }
+  });
+
+  it('keeps the models of an earlier release usable when the present catalog does not list them', () => {
+    // DA-1: these names stand in the configuration of installations, some from an earlier template.
+    const root = freshDataRoot();
+    const kept: Readonly<Record<string, readonly string[]>> = {
+      'openrouter-default': ['poolside/laguna-s-2.1:free', 'cohere/north-mini-code:free'],
+      'anthropic-worker-direct': ['claude-sonnet-4-5'],
+      'openai-default': ['gpt-5-mini', 'o3'],
+    };
+    for (const [file, models] of Object.entries(kept)) {
+      const path = join(root, 'config', 'providers', `${file}.provider.jsonc`);
+      const authored = parse(readFileSync(path, 'utf8'));
+      const { defaultModel: _default, ...profile } = authored;
+      writeFileSync(path, JSON.stringify({ ...profile, models }));
+    }
+    const { diagnostics, providerRegistry } = loadRuntimeConfig(root);
+    expect(diagnostics.filter(({ code }) => code === 'provider.unknown_model_context')).toEqual([]);
+    for (const [id, model] of [
+      ['openrouter', 'poolside/laguna-s-2.1:free'],
+      ['anthropic', 'claude-sonnet-4-5'],
+      ['openai', 'o3'],
+    ] as const) {
+      const metadata = resolveEffectiveModelMetadata(providerRegistry.get(id)!, model);
+      expect(metadata.limit?.context, model).toBeGreaterThan(0);
+      expect(metadata.tool_call, model).toBe(true);
     }
   });
 

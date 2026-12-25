@@ -1,0 +1,102 @@
+{
+  "sourceUrl": "https://models.dev/api.json",
+  "sourceProject": "https://github.com/anomalyco/models.dev",
+  "version": "2026-12-25",
+  "refreshedAt": "2026-12-25",
+  "fetchedAt": "2026-12-25T14:12:14Z",
+  "responseEtag": "49216c21cded04b4983d6a5cb41f655a",
+  "rawChecksumSha256": "49216c21cded04b4983d6a5cb41f655a9ad86315b08e936042a81bf163bf01dd",
+  "observedSourceRevision": "ae2ff9170898bd66022363ffad8eb9ffb286c2ff",
+  "observedSourceRevisionAt": "2026-12-25T12:32:13Z",
+  "checksumSha256": "a29616e7d8cb85186cd62087ae7755a51ed7c9de3a6f9865d119955e9f9a0655",
+  "maintenanceNote": "Vendored for OpenKit provider-template traceability. The observed source revision records repository state at fetch time and is not claimed as deployment provenance for the rolling API response.",
+  "piAiReconciliation": {
+    "piAiVersion": "1.11.0",
+    "priceToleranceRatio": 0.05,
+    "acceptedPriceDifferences": [
+      {
+        "modelsDevProviderId": "openai",
+        "piAiProviderId": "openai-codex",
+        "modelId": "gpt-5.6-sol",
+        "field": "input",
+        "modelsDev": 5,
+        "piAi": 4
+      },
+      {
+        "modelsDevProviderId": "openai",
+        "piAiProviderId": "openai-codex",
+        "modelId": "gpt-5.6-sol",
+        "field": "output",
+        "modelsDev": 30,
+        "piAi": 20
+      },
+      {
+        "modelsDevProviderId": "openai",
+        "piAiProviderId": "openai-codex",
+        "modelId": "gpt-5.6-sol",
+        "field": "cacheRead",
+        "modelsDev": 0.5,
+        "piAi": 0.4
+      },
+      {
+        "modelsDevProviderId": "openai",
+        "piAiProviderId": "openai-codex",
+        "modelId": "gpt-5.6-sol",
+        "field": "cacheWrite",
+        "modelsDev": 6.25,
+        "piAi": 5
+      }
+    ],
+    "providers": [
+      {
+        "modelsDevProviderId": "anthropic",
+        "piAiProviderId": "anthropic"
+      },
+      {
+        "modelsDevProviderId": "google",
+        "piAiProviderId": "google",
+        "modelIds": ["gemini-2.5-pro"]
+      },
+      {
+        "modelsDevProviderId": "openai",
+        "piAiProviderId": "openai-codex"
+      },
+      {
+        "modelsDevProviderId": "openrouter",
+        "piAiProviderId": "openrouter",
+        "modelIds": ["openai/gpt-5.1"]
+      },
+      {
+        "modelsDevProviderId": "xai",
+        "piAiProviderId": "xai"
+      }
+    ]
+  },
+  "providerMappings": {
+    "openai": {
+      "templateFile": "apps/nanocore/data-templates/config/providers/openai-default.provider.jsonc",
+      "templateProviderId": "openai",
+      "modelsDevProviderId": "openai"
+    },
+    "openrouter": {
+      "templateFile": "apps/nanocore/data-templates/config/providers/openrouter-default.provider.jsonc",
+      "templateProviderId": "openrouter",
+      "modelsDevProviderId": "openrouter"
+    },
+    "xai": {
+      "templateFile": "apps/nanocore/data-templates/config/providers/xai-grok-default.provider.jsonc",
+      "templateProviderId": "xai",
+      "modelsDevProviderId": "xai"
+    },
+    "google": {
+      "templateFile": "apps/nanocore/data-templates/config/providers/google-gemini-default.provider.jsonc",
+      "templateProviderId": "google",
+      "modelsDevProviderId": "google"
+    },
+    "openai-compatible-custom": {
+      "templateFile": "apps/nanocore/data-templates/config/providers/openai-compatible-custom.provider.jsonc",
+      "templateProviderId": "openai-compatible-custom",
+      "modelsDevProviderId": null
+    }
+  }
+}

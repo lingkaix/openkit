@@ -1678,9 +1678,9 @@ describe('runtime config loading and reload planning', () => {
       'claude-opus-5-5',
     ]);
     expect(snapshot.providerRegistry.get('openrouter')?.models).toEqual([
-      'poolside/laguna-s-2.1:free',
-      'poolside/laguna-xs-2.1:free',
-      'cohere/north-mini-code:free',
+      'z-ai/glm-5.3:free',
+      'nvidia/nemotron-3-ultra-550b-a55b:free',
+      'google/gemma-4-31b-it:free',
     ]);
     expect(snapshot.providerRegistry.get('xai')?.models).toEqual(['grok-4.7']);
     expect(snapshot.providerRegistry.get('google')?.models).toEqual(['gemini-3.8-flash']);

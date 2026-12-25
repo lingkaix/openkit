@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'jsonc-parser';
 
 const packageRoot = fileURLToPath(new URL('../', import.meta.url));
 const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
-const snapshotVersion = '2026-10-01';
+const snapshotVersion = '2026-12-25';
 const snapshotRoot = join(packageRoot, 'snapshots', snapshotVersion);
 
 /**
@@ -73,6 +73,31 @@ function readModelsDevModels(provider, providerId) {
   }
 
   return models;
+}
+
+/**
+ * Collects the models that an earlier snapshot has and the current one does not, with their last facts.
+ * A team can have such a model in its configuration, and it has to work on after an update.
+ *
+ * @param {Record<string, unknown>} api Current models.dev snapshot.
+ * @returns {Record<string, {models: Record<string, unknown>}>} Dropped models keyed by provider.
+ */
+function collectRetiredModels(api) {
+  const retired = {};
+  const earlier = readdirSync(join(packageRoot, 'snapshots'))
+    .filter((version) => version < snapshotVersion)
+    .sort();
+  for (const version of earlier) {
+    const older = readJsonObject(join(packageRoot, 'snapshots', version, 'api.json'));
+    for (const [providerId, provider] of Object.entries(older)) {
+      for (const [modelId, model] of Object.entries(readModelsDevModels(provider, providerId))) {
+        if (Object.hasOwn(api[providerId]?.models ?? {}, modelId)) continue;
+        retired[providerId] ??= { models: {} };
+        retired[providerId].models[modelId] = model;
+      }
+    }
+  }
+  return retired;
 }
 
 /**
@@ -155,6 +180,13 @@ async function validateSnapshot() {
         throw new Error(`Template ${templateFile} model ${model} is not present in models.dev`);
       }
     }
+  }
+
+  const retiredPath = join(snapshotRoot, 'retired.json');
+  const retired = `${JSON.stringify(collectRetiredModels(api), null, 2)}\n`;
+  if (process.argv.includes('--write-retired')) writeFileSync(retiredPath, retired);
+  else if (readFileSync(retiredPath, 'utf8') !== retired) {
+    throw new Error('retired.json is not the list of the models that the current snapshot dropped');
   }
 
   await validatePiAiReconciliation(api, metadata);

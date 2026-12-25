@@ -1092,15 +1092,14 @@ it('does not advertise a control when an available member lacks reasoning', () =
 });
 
 it('ignores pinned token-budget options without inventing effort levels', () => {
-  const providers = new ProviderRegistry([
-    profile({ id: 'anthropic', models: ['claude-haiku-4-5'] }),
-  ]);
+  const providers = new ProviderRegistry([profile({ id: 'google', models: ['gemini-2.5-pro'] })]);
   const config = gateway({
-    routes: [{ id: 'test', providerProfileId: 'anthropic', providerModel: 'claude-haiku-4-5' }],
+    routes: [{ id: 'test', providerProfileId: 'google', providerModel: 'gemini-2.5-pro' }],
   });
-  expect(
-    resolveEffectiveModelMetadata(providers.get('anthropic')!, 'claude-haiku-4-5')
-  ).toHaveProperty('reasoning_options', []);
+  expect(resolveEffectiveModelMetadata(providers.get('google')!, 'gemini-2.5-pro')).toHaveProperty(
+    'reasoning_options',
+    []
+  );
   expect(resolveLogicalModelCatalog(config, providers)[0]).toHaveProperty(
     'reasoningEffortLevels',
     []

@@ -14,19 +14,19 @@
       ],
       "routes": [
         {
-          "id": "free-laguna-primary",
+          "id": "free-glm-primary",
           "providerProfileId": "openrouter",
-          "providerModel": "poolside/laguna-s-2.1:free"
+          "providerModel": "z-ai/glm-5.3:free"
         },
         {
-          "id": "free-laguna-xs-backup",
+          "id": "free-nemotron-backup",
           "providerProfileId": "openrouter",
-          "providerModel": "poolside/laguna-xs-2.1:free"
+          "providerModel": "nvidia/nemotron-3-ultra-550b-a55b:free"
         },
         {
-          "id": "free-north-backup",
+          "id": "free-gemma-backup",
           "providerProfileId": "openrouter",
-          "providerModel": "cohere/north-mini-code:free"
+          "providerModel": "google/gemma-4-31b-it:free"
         }
       ]
     },
