@@ -269,12 +269,8 @@ export function verifyCoreRestoreCopy(
 const RESTORE_GUIDANCE =
   'Keep the deployment stopped and restore its latest deployment backup, as "Backup And Restore" in skills/openkit-ops/references/nanocore-operations.en.md describes. Install OpenKit again only when there is no backup.';
 
-function lostCoreDatabase(state: 'empty in' | 'missing from', cause?: unknown): BootConfigError {
-  return new BootConfigError(
-    'migration_unsupported_core',
-    `Core database is ${state} an existing deployment, and Core created no new one. ${RESTORE_GUIDANCE}`,
-    { cause }
-  );
+function lostCoreDatabaseMessage(state: 'empty in' | 'missing from'): string {
+  return `Core database is ${state} an existing deployment, and Core created no new one. ${RESTORE_GUIDANCE}`;
 }
 
 /** Whether SQLite itself proved that the file is not an intact database. */
@@ -295,14 +291,22 @@ export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void
     if (!(error instanceof ServerOwnerAdmissionError)) throw error;
     // The inspection answers `corrupt` for an empty file and `recovery-required` for a journal without its database.
     if (error.reason === 'corrupt' || error.reason === 'recovery-required')
-      throw lostCoreDatabase(error.reason === 'corrupt' ? 'empty in' : 'missing from', error);
+      throw new BootConfigError(
+        'migration_unsupported_core',
+        lostCoreDatabaseMessage(error.reason === 'corrupt' ? 'empty in' : 'missing from'),
+        { cause: error }
+      );
     throw new BootConfigError(
       'migration_unsupported_core',
       'Unsupported Core database. A fresh v0.2.0 installation is required.',
       { cause: error }
     );
   }
-  if (!present) throw lostCoreDatabase('missing from');
+  if (!present)
+    throw new BootConfigError(
+      'migration_unsupported_core',
+      lostCoreDatabaseMessage('missing from')
+    );
 
   const [root, scratch] = await Promise.all([realpath(dataRoot), realpath(tmpdir())]);
   const relativeScratch = relative(root, scratch);
