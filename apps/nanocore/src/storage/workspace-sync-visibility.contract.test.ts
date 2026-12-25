@@ -259,7 +259,6 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const privateMatId = 'wmr_private_rec_01';
     const privateSnapId = 'wis_private_rec_01';
     const privateChangeSetId = 'wcs_private_rec_01';
-    const backendHandleId = 'bwh_private_rec_01';
     const quarantineId = 'wqr_orphan_unknown_01';
 
     const wsDb = openWorkspaceDbBesideCore(core.dataRoot, workspaceId);
@@ -389,35 +388,6 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
           now,
           now
         );
-      wsDb.sqlite
-        .prepare(
-          `INSERT INTO backend_workspace_handles (
-             backend_workspace_handle_id, workspace_id, materialization_record_id,
-             backend_kind, package_snapshot_id, worker_session_id, payload_json,
-             created_at, updated_at, schema_version
-           ) VALUES (?, ?, ?, 'openshell', 'pkg_private_01', 'sbx_private_01', ?, ?, ?, 1)`
-        )
-        .run(
-          backendHandleId,
-          workspaceId,
-          privateMatId,
-          JSON.stringify({
-            id: backendHandleId,
-            workspaceId,
-            materializationRecordId: privateMatId,
-            backendKind: 'openshell',
-            packageSnapshotId: 'pkg_private_01',
-            workerSessionId: 'sbx_private_01',
-            transportRefs: [],
-            cleanupStatus: 'retained',
-            retention: 'retain-for-debug',
-            createdAt: now,
-            updatedAt: now,
-          }),
-          now,
-          now
-        );
-
       // 4. Orphan quarantine record with no determinable Thread (must fail closed for everyone).
       wsDb.sqlite
         .prepare(
@@ -516,12 +486,10 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     );
     expect(ownerOrphanDecide.status).toBe(404);
 
-    // Administrator sees the private Thread's backend handle and reconciliation (and NOT the orphan).
+    // Administrator sees the private Thread's reconciliation (and NOT the orphan); backend handles table is retired.
     expect(
-      ok(
-        await core.call('sync.backend-handle-list', { workspaceId }, administrator.session)
-      ).items.map((h: { id: string }) => h.id)
-    ).toEqual([backendHandleId]);
+      ok(await core.call('sync.backend-handle-list', { workspaceId }, administrator.session)).items
+    ).toEqual([]);
     expect(
       ok(
         await core.call('sync.reconciliation-list', { workspaceId }, administrator.session)

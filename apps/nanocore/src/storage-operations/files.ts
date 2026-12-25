@@ -100,7 +100,6 @@ import {
   ControlWorkspaceCaptureSchema,
 } from '../storage/workspace-capture-codecs.js';
 import {
-  listBackendWorkspaceHandles,
   listWorkerOutputManifests,
   listWorkspaceInputSnapshots,
   listWorkspaceMaterializationRecords,
@@ -1219,9 +1218,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
               visibility.canReadMaterialization(record.id, record.readinessEvidence)
             );
           case 'backend-handles':
-            return listBackendWorkspaceHandles(ctx.tx, input.workspaceId).filter((handle) =>
-              visibility.canReadBackendHandle(handle)
-            );
+            return [];
           case 'output-manifests':
             return listWorkerOutputManifests(ctx.tx, input.workspaceId).filter((manifest) =>
               visibility.canReadOutputManifest(manifest)
