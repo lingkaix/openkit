@@ -2,7 +2,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { OperationError } from '../operation-error-core.js';
 import { ControlStoreBusyError, ControlStoreNoSpaceError } from './control-store-config.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import { type AbsoluteMonotonicDeadline, remainingTimeMs } from './core-write-time.js';
+import {
+  type AbsoluteMonotonicDeadline,
+  type MonotonicMs,
+  nowMonotonicMs,
+  remainingTimeMs,
+} from './core-write-time.js';
 import type { ControlWorkerFailureCode } from './core-write-types.js';
 
 const FIRST_WAIT_MS = 100;
@@ -48,16 +53,30 @@ export function refusalOf(error: unknown): StorageRefusal | null {
 export async function untilStored<T>(
   write: (timeLeft: () => number | undefined) => Promise<T>,
   mayRepeat: (error: unknown) => boolean,
-  { signal, deadline }: { signal: AbortSignal; deadline?: AbsoluteMonotonicDeadline | undefined }
+  {
+    signal,
+    deadline,
+    now = nowMonotonicMs,
+    sleep = (ms, ended) =>
+      delay(ms, undefined, { signal: ended }).then(
+        () => undefined,
+        () => undefined
+      ),
+  }: {
+    signal: AbortSignal;
+    deadline?: AbsoluteMonotonicDeadline | undefined;
+    now?: (() => MonotonicMs) | undefined;
+    sleep?: ((ms: number, signal: AbortSignal) => Promise<void>) | undefined;
+  }
 ): Promise<T> {
-  const timeLeft = () => deadline && remainingTimeMs(deadline);
+  const timeLeft = () => deadline && remainingTimeMs(deadline, now());
   const isOver = () => signal.aborted || timeLeft() === 0;
   for (let waitMs = FIRST_WAIT_MS; ; waitMs = Math.min(waitMs * 2, LONGEST_WAIT_MS)) {
     try {
       return await write(timeLeft);
     } catch (error) {
       if (!mayRepeat(error) || isOver()) throw error;
-      await delay(Math.min(waitMs, timeLeft() ?? waitMs), undefined, { signal }).catch(() => {});
+      await sleep(Math.min(waitMs, timeLeft() ?? waitMs), signal);
       if (isOver()) throw error;
     }
   }

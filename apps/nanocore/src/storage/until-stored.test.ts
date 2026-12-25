@@ -1,30 +1,37 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import { describe, expect, it } from 'vitest';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import { deadlineFromTimeoutMs } from './core-write-time.js';
+import type { AbsoluteMonotonicDeadline, MonotonicMs } from './core-write-time.js';
 import { untilStored } from './until-stored.js';
 
 const busy = () => new ControlStoreWorkerError('busy', 'not-committed');
 
 describe('untilStored', () => {
   it('gives each attempt only the time that is left, and begins none after the deadline', async () => {
+    let now = 0;
     const left: (number | undefined)[] = [];
-    const begin = performance.now();
+    const deadline = { deadlineMs: 500, originBudgetMs: 500 } as AbsoluteMonotonicDeadline;
     await expect(
       untilStored(
         async (timeLeft) => {
-          left.push(timeLeft());
-          await delay(120);
+          const remaining = timeLeft();
+          left.push(remaining);
+          if (remaining === 0) throw new Error('untilStored began an attempt after its deadline');
+          now += 120;
           throw busy();
         },
         () => true,
-        { signal: new AbortController().signal, deadline: deadlineFromTimeoutMs(500) }
+        {
+          signal: new AbortController().signal,
+          deadline,
+          now: () => now as MonotonicMs,
+          sleep: async (ms) => {
+            now += ms;
+          },
+        }
       )
     ).rejects.toMatchObject({ code: 'busy' });
-    expect(left.length).toBeGreaterThan(1);
-    expect(left.every((ms) => ms !== undefined && ms > 0 && ms <= 500)).toBe(true);
-    expect(left).toEqual([...left].sort((a, b) => b! - a!));
-    expect(performance.now() - begin).toBeLessThan(2_000);
+    expect(left).toEqual([500, 280]);
+    expect(now).toBe(500);
   });
 
   it('begins no attempt after its signal ended the wait', async () => {
