@@ -797,7 +797,7 @@ function RouteChainEditor({
             </p>
             {isNested ? (
               <TextField
-                label={`Nested logical model, ${place}`}
+                label={`Nested model, ${place}`}
                 value={typeof route.logicalModelId === 'string' ? route.logicalModelId : ''}
                 onChange={(value) => update('logicalModelId', value)}
                 isDisabled={disabled}
@@ -1407,7 +1407,7 @@ function LogicalModelCard({
                             {slot ? ` · ${slot}` : ''}
                           </>
                         ) : (
-                          <>Logical model · {route.logicalModelId}</>
+                          <>Nested model · {route.logicalModelId}</>
                         )}
                       </p>
                       <p className="text-sm text-fg">{routeAvailabilityText(route)}</p>
