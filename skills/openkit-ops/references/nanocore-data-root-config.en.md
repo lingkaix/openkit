@@ -356,7 +356,7 @@ User configuration stores personal preferences and never modifies shared Workspa
   "schemaVersion": 1,
   "workspaces": [
     {
-      "workspaceId": "ws_product",
+      "workspaceId": "ws_123e4567-e89b-57d3-a456-426614174000",
       "agentId": "codex",
       "profileId": "default",
       "logicalModelId": "general",
