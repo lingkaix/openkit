@@ -378,6 +378,10 @@ pub(super) enum KernelAction {
         id: String,
         kind: HostObjectKind,
     },
+    /// The Stop of this Sandbox still waits after its bound. Nothing may be started in it any more.
+    CloseSandboxIngress {
+        incarnation_id: String,
+    },
     StopObject {
         id: String,
         kind: HostObjectKind,
@@ -460,9 +464,11 @@ enum ReleasingState {
         unjoined: bool,
     },
     /// S8 (T15/T17/T19): Sandbox Stop queued in Stop-first FIFO waiting for slots + 2 capacity.
+    /// `is_overdue` after release_deadline_ms: the Stop still runs when it gets its turn.
     StopQueued {
         order: u64,
         release_deadline_ms: u64,
+        is_overdue: bool,
     },
     /// S9: Sandbox Stop dispatched to ObjectExecutorRuntime with a registered cancel handle.
     StopRunning {
@@ -902,7 +908,10 @@ impl HostKernel {
                     ..
                 } => Some(cancelling_grace_ms.unwrap_or(*deadline_ms)),
                 ObjectPhaseState::Releasing { state, .. } => match state {
-                    ReleasingState::ReleaseCleanupPending { unjoined: true, .. } => None,
+                    ReleasingState::StopQueued {
+                        is_overdue: true, ..
+                    }
+                    | ReleasingState::ReleaseCleanupPending { unjoined: true, .. } => None,
                     other => Some(other.active_deadline_ms()),
                 },
                 _ => None,
@@ -2243,17 +2252,6 @@ impl HostKernel {
         }
     }
 
-    /// T22 from S8: the bound of a Stop passed before the Stop got its turn. The result is the same as
-    /// for a Stop without proof: this Sandbox keeps its slot and its volume, and nothing else ends.
-    fn stop_never_started(attempt: u64) -> ObjectPhaseState {
-        ObjectPhaseState::UnknownReleaseFailed {
-            attempt,
-            what: "sandbox_stop_pending_deadline".to_owned(),
-            inspection: "epoch_replacement_required".to_owned(),
-            detail: None,
-        }
-    }
-
     fn enqueue_sandbox_stop(
         &mut self,
         id: &str,
@@ -2276,25 +2274,23 @@ impl HostKernel {
             let release_deadline_ms = *obj.release_deadline_ms.get_or_insert_with(|| {
                 now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS)
             });
-            if now_ms >= release_deadline_ms {
-                obj.phase = Self::stop_never_started(attempt);
-            } else {
-                obj.phase = ObjectPhaseState::Releasing {
-                    attempt,
-                    step: step.to_string(),
-                    started_at_ms: now_ms,
-                    state: ReleasingState::StopQueued {
-                        order,
-                        release_deadline_ms,
-                    },
-                };
-                sandbox_io = obj
-                    .spec
-                    .get("incarnationId")
-                    .and_then(Value::as_str)
-                    .filter(|incarnation_id| !incarnation_id.is_empty())
-                    .map(|incarnation_id| format!("sandbox-io:{incarnation_id}"));
-            }
+            // A Stop that comes after its bound runs all the same. `check_deadlines` marks it.
+            obj.phase = ObjectPhaseState::Releasing {
+                attempt,
+                step: step.to_string(),
+                started_at_ms: now_ms,
+                state: ReleasingState::StopQueued {
+                    order,
+                    release_deadline_ms,
+                    is_overdue: false,
+                },
+            };
+            sandbox_io = obj
+                .spec
+                .get("incarnationId")
+                .and_then(Value::as_str)
+                .filter(|incarnation_id| !incarnation_id.is_empty())
+                .map(|incarnation_id| format!("sandbox-io:{incarnation_id}"));
             self.dirty = true;
         }
         if let Some(sandbox_io) = sandbox_io {
@@ -2303,9 +2299,8 @@ impl HostKernel {
     }
 
     /// Ends the running transfer of a Sandbox that has to stop. The stop waits for it, and a transfer may
-    /// take longer than a stop: a stop that never starts leaves no proof, so its Sandbox stays held with
-    /// its slot and its volume (A-FLT-49, A-FLT-53). Core does not ask for a stop while it still needs
-    /// the transfer.
+    /// take longer than a stop: until the stop runs, its Sandbox stays held with its slot and its volume
+    /// (A-FLT-49, A-FLT-53). Core does not ask for a stop while it still needs the transfer.
     fn cancel_transfers_of_stopping_sandbox(
         &mut self,
         sandbox_io: &str,
@@ -2791,13 +2786,13 @@ impl HostKernel {
                     state:
                         ReleasingState::StopQueued {
                             release_deadline_ms,
+                            is_overdue: false,
                             ..
                         },
-                    attempt,
                     ..
                 } if now_ms >= *release_deadline_ms => {
-                    // T22 (S8 -> S6b): a queued Stop has no worker to cancel.
-                    queued_stop_deadlines.push((id.clone(), *attempt));
+                    // T22 (S8): a queued Stop has no worker to cancel.
+                    queued_stop_deadlines.push(id.clone());
                 }
                 ObjectPhaseState::Releasing {
                     state:
@@ -2873,11 +2868,25 @@ impl HostKernel {
             }
         }
 
-        // T22 (queued Stop with no worker): hold this Sandbox with its standing claims.
-        for (id, attempt) in queued_stop_deadlines {
-            if let Some(obj) = self.objects.get_mut(&id) {
-                obj.phase = Self::stop_never_started(attempt);
+        // T22 (queued Stop with no worker): the Stop keeps its place in the queue. It may not run beside
+        // what it waits for, because a transfer can still write to the volume.
+        for id in queued_stop_deadlines {
+            if let Some(obj) = self.objects.get_mut(&id)
+                && let ObjectPhaseState::Releasing {
+                    step,
+                    state: ReleasingState::StopQueued { is_overdue, .. },
+                    ..
+                } = &mut obj.phase
+            {
+                *is_overdue = true;
+                *step = "release_deadline_exceeded".to_string();
                 self.dirty = true;
+                if let Some(incarnation_id) = obj.spec.get("incarnationId").and_then(Value::as_str)
+                {
+                    actions.push(KernelAction::CloseSandboxIngress {
+                        incarnation_id: incarnation_id.to_owned(),
+                    });
+                }
             }
         }
 
@@ -2950,15 +2959,9 @@ impl HostKernel {
             .values()
             .filter_map(|obj| match &obj.phase {
                 ObjectPhaseState::Releasing {
-                    state:
-                        ReleasingState::StopQueued {
-                            order,
-                            release_deadline_ms,
-                        },
+                    state: ReleasingState::StopQueued { order, .. },
                     ..
-                } if obj.kind == HostObjectKind::Sandbox && now_ms < *release_deadline_ms => {
-                    Some((*order, obj.id.clone()))
-                }
+                } if obj.kind == HostObjectKind::Sandbox => Some((*order, obj.id.clone())),
                 _ => None,
             })
             .collect();
@@ -3085,6 +3088,11 @@ impl HostKernel {
                         },
                     ..
                 }) if now_ms < *release_deadline_ms => *release_deadline_ms,
+                // The bound passed while the Stop waited. The work itself gets one allowance.
+                Some(ObjectPhaseState::Releasing {
+                    state: ReleasingState::StopQueued { .. },
+                    ..
+                }) => now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS),
                 _ => continue,
             };
             let Some(obj) = self.objects.get(&id) else {

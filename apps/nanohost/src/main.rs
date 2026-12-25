@@ -1025,6 +1025,7 @@ impl SessionControlLoop {
                     }
                 }
                 action @ (ControlAction::RetireStandingCustody { .. }
+                | ControlAction::CloseSandboxIngress { .. }
                 | ControlAction::ScrubProviderMaterial { .. }
                 | ControlAction::CompleteReleaseCleanup { .. }) => {
                     self.spawn_cleanup_action(action);
@@ -1090,6 +1091,19 @@ impl SessionControlLoop {
                     let _ = vault
                         .retire_and_join_custody_ids(&custody_ids, deadline)
                         .await;
+                });
+            }
+            ControlAction::CloseSandboxIngress { sandbox_name } => {
+                let Some(ingress) = self.sandbox_deps.docker_ingress.clone() else {
+                    return;
+                };
+                // A dead listener lets nothing in either. The Stop finds that later and ends the Epoch.
+                self.cleanup_tasks.spawn(async move {
+                    let _ = crate::exec_core::AttemptRuntime::spawn_epoch_blocking(
+                        "sandbox-stop-close-ingress",
+                        move || ingress.close(&sandbox_name).map(drop),
+                    )
+                    .await;
                 });
             }
             ControlAction::ScrubProviderMaterial { buffers } => {
@@ -1162,6 +1176,7 @@ impl SessionControlLoop {
                     }
                 }
                 action @ (ControlAction::RetireStandingCustody { .. }
+                | ControlAction::CloseSandboxIngress { .. }
                 | ControlAction::ScrubProviderMaterial { .. }
                 | ControlAction::CompleteReleaseCleanup { .. }) => {
                     self.spawn_cleanup_action(action);

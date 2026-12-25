@@ -1132,6 +1132,10 @@ pub enum ControlAction {
     EpochInvalidated {
         reason: String,
     },
+    /// Nothing may be started in this Sandbox any more, although its Stop has not run yet.
+    CloseSandboxIngress {
+        sandbox_name: String,
+    },
     /// Retired heavy standing resources to discard off-loop in `epoch_runtime::StandingResourceVault` (U10 R4).
     RetireStandingCustody {
         custody_ids: Vec<StandingCustodyId>,
@@ -1921,6 +1925,13 @@ impl HostControl {
                         now,
                         out,
                     );
+                }
+                KernelAction::CloseSandboxIngress { incarnation_id } => {
+                    if let Ok(sandbox_name) =
+                        crate::contract::Contract::sandbox_name(&incarnation_id)
+                    {
+                        out.push(ControlAction::CloseSandboxIngress { sandbox_name });
+                    }
                 }
                 KernelAction::VerifySettledStop {
                     id,

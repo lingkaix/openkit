@@ -16,7 +16,10 @@ use super::test_support::session_fixture::{
 };
 use crate::contract::{HostDesiredObject, HostObjectKind, HostObjectWant};
 use crate::epoch_runtime::EpochCoordinator;
-use crate::exec_core::{Clock, ControlAction, ControlEvent, ExecutorOutcome};
+use crate::exec_core::{
+    AttemptExitNotice, AttemptResidue, AttemptReturns, Clock, ControlAction, ControlEvent,
+    ExecutorOutcome,
+};
 
 /// When Core withdraws the Sandbox whose Create stays open.
 #[derive(Clone, Copy)]
@@ -183,55 +186,104 @@ fn a_create_that_takes_too_long_keeps_the_epoch_and_the_next_connection() {
     });
 }
 
-/// A file transfer of the Sandbox does not end, so the stop of the Sandbox never gets its turn.
-#[tokio::test]
-async fn a_stop_that_never_gets_its_turn_holds_its_sandbox_only() {
-    let root = FixtureRoot::new("waiting-stop");
-    let (coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
-    let mut session = open_session(&root.0, &root.0.join("receipts"), &coordinator);
-    let stopping = EpochCoordinator::COLLECTION_FIXTURE_ID;
-    let working = "sbxi_00000000-0000-7000-8000-000000000002";
-    for id in [stopping, working] {
-        let (grant, _) = admit(&mut session, sandbox(id, HostObjectWant::Run));
-        join_fixture_create(&mut session, grant.key, json!({"state": "created"}), None);
-    }
-    let transfer = HostDesiredObject {
-        id: "ab".repeat(32),
-        kind: HostObjectKind::Transfer,
-        want: HostObjectWant::Run,
-        spec: json!({
-            "operation": "export", "incarnationId": stopping, "sandboxId": stopping,
-            "slot": "session", "relativePath": "events.jsonl", "presence": "required",
-            "purpose": "terminal", "maxByteLength": 65536
-        }),
-    };
-    let _running = admit(&mut session, transfer);
+/// A file transfer of the Sandbox does not end, so the stop of the Sandbox waits past its bound. The
+/// Host closes the way into the Sandbox, and stops it when the transfer ends after all.
+#[test]
+fn a_stop_that_waits_past_its_bound_still_ends_its_sandbox_and_no_other() {
+    on_a_wide_stack(|| async {
+        let root = FixtureRoot::new("waiting-stop");
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&root.0);
+        coordinator.fixture_empty_stop_daemon(&root.0);
+        coordinator.fixture_image_probe("/usr/bin/true".into());
+        let (_, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
+        let (stopping, name) = second_sandbox(&mut coordinator, &root.0);
+        gateway.leave_create_open(&name, CreateFault::AnswerLost);
+        let stopping: HostDesiredObject = serde_json::from_value(stopping).unwrap();
+        let mut session = open_session(&root.0, &root.0.join("receipts"), &coordinator);
 
-    let now = session.clock.now();
-    desired(&mut session, sandbox(stopping, HostObjectWant::Absent), now);
-    let bound = Duration::from_millis(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS);
-    for after_the_bound in [Duration::ZERO, Duration::from_secs(60)] {
-        session
-            .control
-            .step(ControlEvent::Tick, now + bound + after_the_bound);
-        assert!(
-            session.control.is_epoch_healthy(),
-            "one stop ended the Epoch"
+        let mut working = sandbox(
+            "sbxi_00000000-0000-7000-8000-000000000002",
+            HostObjectWant::Run,
         );
-        let inventory = session
-            .control
-            .snapshot_inventory(session.clock.now_ms())
-            .unwrap();
-        let phase = |id: &str| {
-            let objects = json!(inventory.objects);
-            let entry = objects
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|entry| entry["id"] == id);
-            entry.unwrap()["phase"].clone()
+        working.spec["storage"]["storageRef"] = json!("storage-of-the-other-one");
+        let working_id = working.id.clone();
+        let (grant, _) = admit(&mut session, working);
+        join_fixture_create(&mut session, grant.key, json!({"state": "created"}), None);
+        let (grant, loans) = admit(&mut session, stopping.clone());
+        let spawn = ControlAction::SpawnAttempt { grant, loans };
+        let applied = session.apply_control_actions(vec![spawn], None, None);
+        assert!(applied.is_ok());
+        let exit = next_exit(&mut session).await;
+        assert!(session.handle_attempt_exit(exit, None, None).is_ok());
+
+        let transfer = HostDesiredObject {
+            id: "ab".repeat(32),
+            kind: HostObjectKind::Transfer,
+            want: HostObjectWant::Run,
+            spec: json!({
+                "operation": "export", "incarnationId": stopping.id, "sandboxId": stopping.id,
+                "slot": "session", "relativePath": "events.jsonl", "presence": "required",
+                "purpose": "terminal", "maxByteLength": 65536
+            }),
         };
-        assert_eq!(phase(stopping), "unknown");
-        assert_eq!(phase(working), "running");
-    }
+        let (transfer, _) = admit(&mut session, transfer);
+
+        let now = session.clock.now();
+        let absent = HostDesiredObject {
+            want: HostObjectWant::Absent,
+            ..stopping.clone()
+        };
+        desired(&mut session, absent, now);
+        let phase = |session: &mut crate::SessionControlLoop, id: &str| {
+            assert!(
+                session.control.is_epoch_healthy(),
+                "one stop ended the Epoch"
+            );
+            let now_ms = session.clock.now_ms();
+            let inventory = json!(session.control.snapshot_inventory(now_ms).unwrap());
+            let objects = inventory["objects"].as_array().unwrap();
+            let entry = objects.iter().find(|entry| entry["id"] == id).unwrap();
+            entry["phase"].as_str().unwrap().to_owned()
+        };
+        let ingress = coordinator.docker_ingress_handle().unwrap();
+        assert!(ingress.closed_mutations(&name).is_err());
+        let bound = Duration::from_millis(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS);
+        let mut late = now + bound;
+        for _ in 0..2 {
+            let actions = session.control.step(ControlEvent::Tick, late);
+            assert!(session.apply_control_actions(actions, None, None).is_ok());
+            assert_eq!(phase(&mut session, &stopping.id), "releasing");
+            assert_eq!(phase(&mut session, &working_id), "running");
+            late += Duration::from_secs(60);
+        }
+        let closed = async {
+            while ingress.closed_mutations(&name).is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let closed = tokio::time::timeout(Duration::from_secs(5), closed).await;
+        assert!(closed.is_ok(), "the way into the Sandbox is still open");
+
+        let ended = AttemptExitNotice::for_unit_test(
+            transfer.key,
+            ExecutorOutcome::Unknown {
+                what: "transfer".into(),
+                inspection: "required".into(),
+                detail: None,
+            },
+            AttemptReturns::default(),
+            AttemptResidue::Unknown,
+            None,
+        );
+        let actions = session
+            .control
+            .step(ControlEvent::AttemptExited(ended), late);
+        assert!(session.apply_control_actions(actions, None, None).is_ok());
+        let stopped = tokio::time::timeout(Duration::from_secs(10), next_exit(&mut session)).await;
+        let stopped = stopped.expect("the stop must run after the transfer");
+        assert!(matches!(stopped.outcome(), ExecutorOutcome::Absent { .. }));
+        assert!(session.handle_attempt_exit(stopped, None, None).is_ok());
+        assert_eq!(phase(&mut session, &stopping.id), "absent");
+        assert_eq!(phase(&mut session, &working_id), "running");
+    });
 }
