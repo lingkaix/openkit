@@ -94,6 +94,7 @@ export function createArtifactOperations(
           return await importArtifact(scopeOf({ workspaceId }, context), {
             ...file,
             actor: context.actorRef,
+            authentication: context.authentication,
             payloadPath,
           });
         }
@@ -123,6 +124,7 @@ export function createArtifactOperations(
       const record = await commitArtifactVersion(scopeOf({ workspaceId }, context), {
         ...input,
         actor: context.actorRef,
+        authentication: context.authentication,
       });
       return { artifact: record.artifact, version: projectArtifactVersion(record) };
     },

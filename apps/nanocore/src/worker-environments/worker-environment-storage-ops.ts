@@ -1386,6 +1386,10 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
             requestId: input.requestId,
           },
           producer: actor,
+          authentication: {
+            credentialKind: input.credentialRef.kind,
+            credentialId: input.credentialRef.kind === 'local' ? null : input.credentialRef.id,
+          },
         },
         ctx.now
       );
@@ -1560,6 +1564,11 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
               requestId: input.requestId,
             },
             producer: { kind: 'user', id: input.userId },
+            authentication: {
+              credentialKind: acceptance.originalAuth.kind,
+              credentialId:
+                acceptance.originalAuth.kind === 'local' ? null : acceptance.originalAuth.id,
+            },
           },
           ctx.now
         );
@@ -2228,6 +2237,7 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
               requestId: input.requestId,
             },
             producer: actor,
+            authentication: input.authentication,
           },
           ctx.now
         );
@@ -2621,6 +2631,7 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
             requestId: input.requestId,
           },
           producer: { kind: 'user', id: caller.userId },
+          authentication: input.authentication,
         },
         ctx.now
       );

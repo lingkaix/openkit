@@ -373,6 +373,9 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
           producer: turn.triggerActor,
           payloadPath: input.payloadPath,
           inputHash: input.meaning,
+          agentId: input.agentId,
+          launchId: input.launchId,
+          capabilityCallId: input.capabilityCallId,
         },
         ctx.now
       );

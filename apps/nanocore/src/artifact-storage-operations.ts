@@ -6,6 +6,8 @@ import {
   ArtifactMediaTypeSchema,
   type ArtifactVersion,
   type ArtifactVersionRecord,
+  AuditAuthenticationSchema,
+  type AuditEvent,
   deriveEntityId,
   type Item,
   RequestIdSchema,
@@ -93,6 +95,7 @@ const commandShape = {
 };
 const ImportInput = z.strictObject({
   ...commandShape,
+  authentication: AuditAuthenticationSchema.optional(),
   title: z.string().min(1),
   mediaType: ArtifactMediaTypeSchema,
   byteLength: z.number().int().nonnegative(),
@@ -101,6 +104,7 @@ const ImportInput = z.strictObject({
 });
 const CommitInput = z.strictObject({
   ...commandShape,
+  authentication: AuditAuthenticationSchema.optional(),
   /** Directory of the Workspace's large History bodies. */
   contentRoot: directory,
   threadId: ThreadIdSchema,
@@ -121,6 +125,7 @@ const IntroduceInput = z.strictObject({
 });
 const ConfigurationOutcomeInput = z.strictObject({
   ...commandShape,
+  authentication: AuditAuthenticationSchema.optional(),
   contentRoot: directory,
   /** The administration Thread that prepared the change. It shows the outcome. */
   threadId: ThreadIdSchema,
@@ -129,6 +134,7 @@ const ConfigurationOutcomeInput = z.strictObject({
 });
 const OutputInput = z.strictObject({
   ...artifactRequestShape,
+  authentication: AuditAuthenticationSchema.optional(),
   contentRoot: directory,
   turnId: TurnIdSchema,
   requestId: RequestIdSchema,
@@ -434,6 +440,10 @@ export interface FirstArtifactVersion {
   readonly payloadPath?: string | undefined;
   /** What the producing request asked for, when a repeat of it has to be recognized. */
   readonly inputHash?: string | undefined;
+  readonly authentication?: AuditEvent['authentication'];
+  readonly agentId?: string | null | undefined;
+  readonly launchId?: string | null | undefined;
+  readonly capabilityCallId?: string | null | undefined;
 }
 
 /**
@@ -476,6 +486,10 @@ export function createArtifact(
       sha256CanonicalJson({ artifactId: artifact.id, contentDigest: input.contentDigest }),
     referenceId: lineage.turnId ? artifactReferenceItemId(artifact.id, lineage.turnId) : null,
     payloadPath: input.payloadPath,
+    authentication: input.authentication,
+    agentId: input.agentId,
+    launchId: input.launchId,
+    capabilityCallId: input.capabilityCallId,
   });
   return artifact;
 }
@@ -598,6 +612,7 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
           },
           producer: actor,
           payloadPath: input.payloadPath,
+          authentication: input.authentication,
         },
         ctx.now
       );
@@ -646,6 +661,8 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
           contentDigest: contentDigestOf(content.body),
           origin: { kind: 'turn-output', threadId, turnId, requestId },
           producer: turn.triggerActor,
+          authentication: input.authentication,
+          agentId: turn.agentId,
         },
         ctx.now
       );
@@ -749,6 +766,7 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
         inputHash: sha256CanonicalJson(committedMeaning(input)),
         referenceId: artifactReferenceItemId(artifact.id, turnId),
         payloadPath: input.payloadPath,
+        authentication: input.authentication,
       });
       presentInThread(ctx, input, turnId, artifact);
     },
@@ -897,6 +915,7 @@ export const artifactStorageOperations = defineOwnerStorageOperations('History',
                 recordedAt: ctx.now,
               },
           producer: actor,
+          authentication: input.authentication,
         },
         ctx.now
       );

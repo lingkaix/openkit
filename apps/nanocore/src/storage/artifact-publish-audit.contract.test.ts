@@ -240,6 +240,9 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
     }).root;
     const forbiddenStrings: string[] = [];
 
+    const sessionAuth = { credentialKind: 'session' as const, credentialId: sessionId };
+    const tokenAuth = { credentialKind: 'token' as const, credentialId: tokenId };
+
     // Path 1: history.artifact.import
     const importTitle = 'Confidential Import Title 901';
     const importBody = 'secret-import-payload-alpha-901';
@@ -247,6 +250,7 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
     const imported = await upload(fixture, importBody, (payloadPath) =>
       importArtifact(adminScope, {
         actor,
+        authentication: sessionAuth,
         requestId: randomUUID(),
         title: importTitle,
         mediaType: 'text/plain',
@@ -284,6 +288,7 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
       kind: 'report',
       title: outputTitle,
       content: { format: 'json', body: outputBody },
+      authentication: sessionAuth,
     });
     await endTurn(coreScope, assistantTurnId, { outcome: 'completed' });
 
@@ -297,6 +302,7 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
     );
     await commitArtifactVersion(adminScope, {
       actor,
+      authentication: tokenAuth,
       requestId: randomUUID(),
       threadId: sharedThreadId,
       artifactId: imported.artifactId,
@@ -312,6 +318,7 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
     forbiddenStrings.push(commitOutputTitle, commitOutputBody, contentDigestOf(commitOutputBody));
     await commitArtifactVersion(adminScope, {
       actor,
+      authentication: sessionAuth,
       requestId: randomUUID(),
       threadId: adminThreadId,
       artifactId: output.id,
@@ -327,6 +334,7 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
     forbiddenStrings.push(configTitle, configBody, contentDigestOf(configBody));
     const configOutcome = await keepConfigurationOutcome(adminScope, {
       actor,
+      authentication: tokenAuth,
       requestId: randomUUID(),
       threadId: adminThreadId,
       title: configTitle,
@@ -716,10 +724,85 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
       expect(event.occurredAt).toBe(record.artifact.updatedAt);
     }
 
-    // Worker tool non-UUID requestId normalizes to null on Path 5.
-    const workerEvent = byKey.get(`artifact:${workerArtifactId}:1`)![0]!;
-    expect(workerEvent.requestId).toBeNull();
+    // C2 + C3: verify Agent/Worker lineage columns and authentication across all 9 paths.
+    const eventFor = (artifactId: string, version: number) =>
+      byKey.get(`artifact:${artifactId}:${version}`)![0]!;
+
+    // Path 1: direct import -> session auth, no Agent/Worker lineage.
+    expect(eventFor(imported.artifactId, 1)).toMatchObject({
+      authentication: sessionAuth,
+      agentId: null,
+      launchId: null,
+      capabilityCallId: null,
+    });
+    // Path 2: Assistant Turn output -> agentId populated (C2), session auth (C3).
+    expect(eventFor(output.id, 1)).toMatchObject({
+      authentication: sessionAuth,
+      agentId: 'administration',
+      launchId: null,
+      capabilityCallId: null,
+    });
+    // Path 3a & 3b: human commits -> credential attributed, no Agent/Worker lineage.
+    expect(eventFor(imported.artifactId, 2)).toMatchObject({
+      authentication: tokenAuth,
+      agentId: null,
+      launchId: null,
+      capabilityCallId: null,
+    });
+    expect(eventFor(output.id, 2)).toMatchObject({
+      authentication: sessionAuth,
+      agentId: null,
+      launchId: null,
+      capabilityCallId: null,
+    });
+    // Path 4: configuration outcome -> token auth, no Agent/Worker lineage.
+    expect(eventFor(configOutcome.artifactId, 1)).toMatchObject({
+      authentication: tokenAuth,
+      agentId: null,
+      launchId: null,
+      capabilityCallId: null,
+    });
+    // Path 5: Worker tool submission -> agentId + launchId + capabilityCallId populated (C2),
+    // non-UUID requestId normalized to null, authentication omitted (C3).
+    const workerEvent = eventFor(workerArtifactId, 1);
+    expect(workerEvent).toMatchObject({
+      agentId: workerAgentId,
+      launchId: workerLaunchId,
+      capabilityCallId: workerCallId,
+      requestId: null,
+    });
     expect(workerEvent.authentication).toBeUndefined();
+    // Paths 6, 7, 8, 9: Worker environment preparation, completion, recovery, activation -> C3 auth.
+    expect(eventFor(accepted1.authoredArtifactId, 1)).toMatchObject({
+      authentication: sessionAuth,
+      agentId: null,
+      launchId: null,
+      capabilityCallId: null,
+    });
+    expect(eventFor(completed1.resolvedCandidate.artifactId, 1)).toMatchObject({
+      authentication: sessionAuth,
+      agentId: null,
+      launchId: null,
+      capabilityCallId: null,
+    });
+    expect(eventFor(accepted2.authoredArtifactId, 1)).toMatchObject({
+      authentication: tokenAuth,
+      agentId: null,
+      launchId: null,
+      capabilityCallId: null,
+    });
+    expect(eventFor(recovered2.resolvedCandidate.artifactId, 1)).toMatchObject({
+      authentication: sessionAuth,
+      agentId: null,
+      launchId: null,
+      capabilityCallId: null,
+    });
+    expect(eventFor(activated.artifactId, 1)).toMatchObject({
+      authentication: tokenAuth,
+      agentId: null,
+      launchId: null,
+      capabilityCallId: null,
+    });
 
     // Exclusions: staged_workspace_reviews emitted workspace.review.stage and zero artifact.publish.
     expect(byKey.get(`artifact:${reviewArtifactId}:1`)).toBeUndefined();
@@ -847,6 +930,7 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
         administrator.session
       )
     );
+    const ownerTokenId = issued.record.tokenId as string;
     const ownerToken = { Authorization: `Bearer ${issued.token as string}` };
     const thread = ok(
       await core.call('thread.create', { workspaceId, name: 'Credential Replay' }, owner.session)
@@ -902,6 +986,10 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
       resourceRevision: 1,
       outcome: 'succeeded',
       summary: 'Published file artifact.',
+      authentication: {
+        credentialKind: 'session',
+        credentialId: expect.stringMatching(/^auth_/),
+      },
     });
 
     // 2. artifact.version-commit: access token first, then same requestId replayed with session.
@@ -937,6 +1025,10 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
       threadId: thread.id,
       outcome: 'succeeded',
       summary: 'Published file artifact.',
+      authentication: {
+        credentialKind: 'token',
+        credentialId: ownerTokenId,
+      },
     });
 
     // 3. File HTTP routes: artifact.import and artifact.version-file-commit via access token.
@@ -971,5 +1063,11 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
       (event) => event.resource === `artifact:${routeImported.artifactId}`
     );
     expect(routeEvents.map((event) => event.resourceRevision).sort()).toEqual([1, 2]);
+    for (const event of routeEvents) {
+      expect(event.authentication).toEqual({
+        credentialKind: 'token',
+        credentialId: ownerTokenId,
+      });
+    }
   }, 120_000);
 });

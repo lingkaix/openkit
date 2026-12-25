@@ -172,6 +172,7 @@ export function createAdministrationConversation(
               kind: 'report',
               title: 'Configuration candidate and outcome',
               content: { format: 'json', body },
+              authentication: message.authentication ?? undefined,
             }
           );
           return { artifactId: id, artifactVersion: 1, contentDigest };

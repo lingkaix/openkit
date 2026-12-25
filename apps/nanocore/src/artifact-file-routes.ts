@@ -85,6 +85,7 @@ export function registerArtifactFileRoutes(input: {
           return importArtifact(scopeOf(workspaceId, context, c), {
             ...command,
             actor: context.actorRef,
+            authentication: context.authentication,
             payloadPath,
           });
         })
@@ -125,6 +126,7 @@ export function registerArtifactFileRoutes(input: {
             ...command,
             content: { format: 'file', mediaType, byteLength },
             actor: context.actorRef,
+            authentication: context.authentication,
             payloadPath,
           });
         })

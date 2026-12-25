@@ -503,6 +503,7 @@ async function applyCandidate(
 
         const { artifactId: outcomeArtifactId } = await keepConfigurationOutcome(settling, {
           actor: actorRef,
+          authentication,
           requestId: request.requestId,
           threadId,
           title: 'Configuration candidate and outcome',
