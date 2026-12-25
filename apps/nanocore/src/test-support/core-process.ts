@@ -115,21 +115,37 @@ function coresOf(scope: object): Core[] {
   return [...running].filter((core) => caseOf.get(core) === scope);
 }
 
+const HELPER_STOP_LIMIT_MS = 5_000;
+
+async function stopHelper(helper: CaseHelper): Promise<boolean> {
+  if (!helper.alive()) return false;
+  const timer = new AbortController();
+  let timedOut = false;
+  try {
+    const stop = Promise.resolve().then(() => helper.stop());
+    void stop.catch(() => {});
+    await Promise.race([
+      stop,
+      delay(HELPER_STOP_LIMIT_MS, undefined, { signal: timer.signal }).then(() => {
+        timedOut = true;
+      }),
+    ]);
+  } catch {
+    // A second close can reject. The next check reports a helper that stayed up.
+  } finally {
+    timer.abort();
+  }
+  return timedOut || helper.alive();
+}
+
 async function releaseHelpers(scope: object): Promise<string[]> {
   const owned = helpers.filter((helper) => helper.scope === scope);
   for (let index = helpers.length - 1; index >= 0; index -= 1)
     if (helpers[index]?.scope === scope) helpers.splice(index, 1);
-  const stuck: string[] = [];
-  for (const helper of owned) {
-    if (!helper.alive()) continue;
-    try {
-      await helper.stop();
-    } catch {
-      // A second close can reject. The next check reports a helper that stayed up.
-    }
-    if (helper.alive()) stuck.push(helper.label);
-  }
-  return stuck;
+  const results = await Promise.all(
+    owned.map(async (helper) => ((await stopHelper(helper)) ? helper.label : null))
+  );
+  return results.filter((label): label is string => label !== null);
 }
 
 /**
@@ -138,9 +154,13 @@ async function releaseHelpers(scope: object): Promise<string[]> {
  * It also fails when Core answered a request with 500, see `unknownErrors`.
  */
 async function endStartedBy(scope: object): Promise<void> {
-  const stuck = await releaseHelpers(scope);
   const cores = coresOf(scope);
-  await Promise.all(cores.map((core) => core.stop()));
+  let stuck: string[] = [];
+  try {
+    stuck = await releaseHelpers(scope);
+  } finally {
+    await Promise.all(cores.map((core) => core.stop()));
+  }
   const overdue = [...hung].filter((core) => caseOf.get(core) === scope);
   for (const core of overdue) hung.delete(core);
   const survived = overdue.length;

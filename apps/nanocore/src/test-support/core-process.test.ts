@@ -287,6 +287,73 @@ it('disconnected the host once at case end and cleared its breakable relay', asy
         child.once('close', (exitCode) => resolve(exitCode));
       });
       expect(code, output).toBe(0);
+
+      const stuckFile = join(dir, 'stuck-helper.test.ts');
+      const stuckConfig = join(dir, 'stuck-helper.config.mjs');
+      await writeFile(
+        stuckConfig,
+        `export default {
+  root: ${JSON.stringify(dir)},
+  test: {
+    include: ['stuck-helper.test.ts'],
+    globalSetup: [],
+    testTimeout: 120_000,
+    hookTimeout: 60_000,
+    maxWorkers: 1,
+  },
+};\n`
+      );
+      await writeFile(
+        stuckFile,
+        `import { join } from 'node:path';
+import { afterAll, expect, it } from 'vitest';
+import { type Core, disposeCores, endsWhenItsCaseEnds, fixtureRoot, startCore } from ${JSON.stringify(CORE_PROCESS_URL)};
+
+let caseCore: Core;
+afterAll(disposeCores);
+
+it('leaves a helper whose stop never resolves', async () => {
+  caseCore = await startCore({ dataRoot: join(await fixtureRoot(), 'stuck-helper') });
+  endsWhenItsCaseEnds(
+    'stalled stand-in host',
+    () => true,
+    () => new Promise<void>(() => {})
+  );
+});
+
+it('still stopped the Core of the earlier case', async () => {
+  let ended = false;
+  void caseCore.exited.then(() => {
+    ended = true;
+  });
+  await Promise.resolve();
+  expect(ended).toBe(true);
+});
+`
+      );
+
+      const stuckChild = spawn(
+        process.execPath,
+        [VITEST_BIN, 'run', '--config', stuckConfig, '--reporter=tap-flat'],
+        { cwd: APP_ROOT, env: nestedEnv, stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      let stuckOutput = '';
+      for (const stream of [stuckChild.stdout, stuckChild.stderr]) {
+        stream.on('data', (chunk) => {
+          stuckOutput += String(chunk);
+        });
+      }
+      const stuckCode = await new Promise<number | null>((resolve, reject) => {
+        stuckChild.once('error', reject);
+        stuckChild.once('close', (exitCode) => resolve(exitCode));
+      });
+      expect(stuckCode, stuckOutput).not.toBe(0);
+      expect(stuckOutput).toMatch(
+        /A stalled stand-in host started by \\?"leaves a helper whose stop never resolves\\?" did not end after it was stopped\./
+      );
+      expect(stuckOutput).toContain(
+        'ok 2 - stuck-helper.test.ts > still stopped the Core of the earlier case'
+      );
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
