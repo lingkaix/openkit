@@ -952,7 +952,7 @@ describe('the key of a provider', () => {
         const { gateway } = await ask!['diagnostics.app']!({}, context);
         const route = gateway.models
           .flatMap(({ routes }) => routes ?? [])
-          .find(({ providerProfileId }) => providerProfileId === 'openai')!;
+          .find((route) => 'providerProfileId' in route && route.providerProfileId === 'openai')!;
         return route.available ? 'available' : route.unavailableReason;
       },
       /** What an administrator reads about the configuration that is on the disk now. */
