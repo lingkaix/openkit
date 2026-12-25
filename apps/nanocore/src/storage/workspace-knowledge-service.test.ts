@@ -2025,6 +2025,98 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
   });
 
+  it('answers a repeated decision about a Proposal after its receipt expired, refuses another decision with the same request id, and asks for recovery when the receipt is lost before its time', async () => {
+    const ownerId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId]);
+    fixtures.push(fixture);
+    const { workspaceId } = fixture;
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
+    const ctx = makeContext(workspaceId, ownerId);
+    const create = async (path: string, title: string) => {
+      const { notebookRevision } = await ops['knowledge.notebook.list']({ workspaceId }, ctx);
+      const content = makePage(title, 'Body', workspaceId);
+      return ops['knowledge.notebook.create'](
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          baseRevision: notebookRevision,
+          path,
+          summary: `Create ${title}`,
+          content,
+        },
+        ctx
+      );
+    };
+    await create('doc.md', 'Doc');
+    const { knowledgeBaseId, notebookRevision, pages } = await ops['knowledge.notebook.list'](
+      { workspaceId },
+      ctx
+    );
+    const source = formatReferenceUri(
+      { scopeId: `page/workspace/${workspaceId}/${knowledgeBaseId}`, objectId: 'doc' },
+      pages.find(({ id }) => id === 'doc')!.contentDigest
+    );
+    const content = makePage('Agreed', 'Body', workspaceId, 'accepted').replace(
+      'sources: []',
+      `sources: ${JSON.stringify([{ resource: source }])}`
+    );
+    const { proposal } = await ops['knowledge.proposal.draft'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        baseRevision: notebookRevision,
+        knowledgePageId: 'agreed',
+        canonicalPageBytes: content,
+        contentDigest: digestOf(content),
+        sourceReferences: [source],
+        rationale: 'A page to decide about.',
+        confidence: 0.9,
+      },
+      ctx
+    );
+    const read = await ops['knowledge.proposal.read'](
+      { workspaceId, proposalId: proposal.id, offset: 0 },
+      ctx
+    );
+    const accept = {
+      workspaceId,
+      proposalId: proposal.id,
+      requestId: randomUUID(),
+      decision: 'accepted' as const,
+      proposalDigest: read.proposalDigest,
+      baseRevision: read.baseRevision,
+      candidateRevision: read.candidateRevision,
+    };
+    const accepted = await ops['knowledge.proposal.decide'](accept, ctx);
+    const later = await create('later.md', 'Later');
+
+    fixture.workspace
+      .prepare(
+        `UPDATE idempotency_requests
+         SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
+         WHERE request_id = ?`
+      )
+      .run(accept.requestId);
+    expect(await ops['knowledge.proposal.decide'](accept, ctx)).toEqual(accepted);
+    await expect(
+      ops['knowledge.proposal.decide']({ ...accept, decision: 'rejected' }, ctx)
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+
+    // The Audit of the decision is from today, so its receipt cannot have expired.
+    fixture.workspace
+      .prepare('DELETE FROM idempotency_requests WHERE request_id = ?')
+      .run(accept.requestId);
+    await expect(ops['knowledge.proposal.decide'](accept, ctx)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    expect((await ops['knowledge.notebook.list']({ workspaceId }, ctx)).notebookRevision).toBe(
+      later.notebookRevision
+    );
+  });
+
   it('R2-A4: refuses replay with recovery_required when completion Audit notebookAdmission disagrees with admission Audit', async () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
