@@ -4918,3 +4918,35 @@ test('unfinished Turn notices name the exact shell-quoted turn.read command, omi
   assert.equal(goalCompleted.code, 0, `${goalCompleted.stdout}\n${goalCompleted.stderr}`);
   assert.equal(JSON.parse(goalCompleted.stdout).notice, undefined);
 });
+
+test('Web OPERATION_DISPOSITIONS never labels an unwired NanoCore operation as live or workflow (catches CL1)', async () => {
+  const { INTENTIONALLY_UNWIRED_OPERATIONS } = await import(
+    '../apps/nanocore/dist/operation-invocation.js'
+  );
+  const unwired = new Set(Object.keys(INTENTIONALLY_UNWIRED_OPERATIONS));
+  assert.ok(unwired.size > 0, 'expected at least one intentionally unwired JSON operation');
+
+  const dispositionsSource = readFileSync(
+    join(repoRoot, 'apps/web/src/app/operation-dispositions.ts'),
+    'utf8'
+  );
+  const entries = [
+    ...dispositionsSource.matchAll(/key:\s*'([^']+)'\s*,\s*disposition:\s*\{\s*kind:\s*'([^']+)'/g),
+  ].map(([, key, kind]) => ({ key, kind }));
+  assert.ok(entries.length > 0, 'expected parsed Web operation dispositions');
+
+  const findUnwiredLive = (rows) =>
+    rows
+      .filter(({ key, kind }) => (kind === 'live' || kind === 'workflow') && unwired.has(key))
+      .map(({ key, kind }) => `${key} (${kind})`);
+
+  assert.deepEqual(findUnwiredLive(entries), []);
+  // Negative control: labeling an unwired operation live or workflow must fail closed.
+  const [sampleUnwired] = unwired;
+  assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'live' }]), [
+    `${sampleUnwired} (live)`,
+  ]);
+  assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'workflow' }]), [
+    `${sampleUnwired} (workflow)`,
+  ]);
+});

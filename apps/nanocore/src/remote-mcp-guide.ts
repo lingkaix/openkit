@@ -40,7 +40,7 @@ Do not start a Task for work that you did yourself. Leave a record of it that an
 
 ## Talk in a Chat
 
-Use a Chat for a short question to an assistant of OpenKit. Read conversation.targets for the Workspace and the Thread, choose a targetRef from its answer, and send your text with conversation.submit through openkit_call. The outcome tells what happened: "answered" and "clarification-needed" come with the text, "accepted" means that the answer is still to come, and "task-handoff" or "goal-handoff" means that the work goes on in the Thread named by receivingThreadId. Read that Thread with thread_read. What you write is marked as written by an outside agent.
+Use a Chat for a short question to an assistant of OpenKit. Read conversation.targets for the Workspace and the Thread, choose a targetRef from its answer, and send your text with conversation.submit through openkit_call. The outcome tells what happened: "answered" comes with the reply, "clarification-needed" means the Assistant proposed work that waits for a person to confirm in OpenKit, and "accepted" means that the work continues. Whenever receivingThreadId names another Thread, read that Thread with thread_read. What you write is marked as written by an outside agent.
 
 ## Hand work to a Worker
 

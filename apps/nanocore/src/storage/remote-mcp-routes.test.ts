@@ -224,6 +224,19 @@ describe('an outside agent of a person', () => {
       );
       expect(reply.status, `route ${route} named in openkit_guide must be served`).toBe(200);
     }
+    // Fault caught: MG2 — Talk in a Chat previously taught dead "task-handoff" / "goal-handoff"
+    // outcomes that conversation.submit never emits in NanoCore.
+    const chatSection = guide.match(/## Talk in a Chat\s+([\s\S]*?)(?=\n## |$)/)?.[1] ?? '';
+    expect(chatSection.length).toBeGreaterThan(0);
+    const liveChatOutcomes = new Set(['answered', 'clarification-needed', 'accepted']);
+    const namedOutcomes = [...chatSection.matchAll(/"([a-z-]+)"/g)].map(([, value]) => value);
+    expect(namedOutcomes.length).toBeGreaterThan(0);
+    for (const outcome of namedOutcomes) {
+      expect(
+        liveChatOutcomes.has(outcome),
+        `openkit_guide Talk in a Chat names non-emitted outcome "${outcome}"`
+      ).toBe(true);
+    }
   });
 
   it('works on a Goal as the guide says, and leaves its decisions to the person', async () => {

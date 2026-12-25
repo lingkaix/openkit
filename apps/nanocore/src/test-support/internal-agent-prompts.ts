@@ -1,9 +1,29 @@
-import { operationToolName } from '@openkit/app-api-schemas';
+import { OPERATION_DEFINITIONS, operationToolName } from '@openkit/app-api-schemas';
 import { expect } from 'vitest';
 import { type ModelRequest, toolNames } from './model-provider-stub.js';
 
 /* Operation-like dotted text that a prompt uses as Policy vocabulary, not as a Tool call. */
 const NOT_A_TOOL = new Set(['tool.use']);
+
+/* Non-API canonical Tool names owned by NanoCore internal roles. */
+const INTERNAL_ONLY_TOOLS = [
+  'administration.configuration.read',
+  'administration.schema.read',
+  'administration.configuration.propose',
+  'administration.configuration.dispatch',
+  'goal.task.dispatch',
+  'policy.gate-result',
+  'skill.read',
+  'thread.history.read',
+] as const;
+
+const KNOWN_DOTTED_TOOLS = new Set<string>([
+  ...Object.keys(OPERATION_DEFINITIONS),
+  ...INTERNAL_ONLY_TOOLS,
+]);
+const KNOWN_WIRE_TOOLS = new Set<string>(
+  [...KNOWN_DOTTED_TOOLS].map((name) => operationToolName(name))
+);
 
 function textContentOf(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -46,23 +66,30 @@ export function systemPromptOf({ body }: ModelRequest): string {
  */
 export function expectMessageToolsOffered(
   request: ModelRequest,
-  serverTexts: readonly string[]
+  serverTexts: readonly string[],
+  options?: { readonly conditionalTools?: ReadonlySet<string> }
 ): readonly string[] {
   const offered = new Set(toolNames(request));
+  const conditional = options?.conditionalTools ?? new Set<string>();
   const offeredFamilies = new Set([...offered].map((name) => name.split('_')[0]!));
   const mentionedWireTools: string[] = [];
   for (const text of serverTexts) {
     const dotted = [...text.matchAll(/\b([a-z][a-z0-9-]*)(?:\.[a-z0-9-]+)+\b/g)]
       .filter(([name, family]) => {
         if (NOT_A_TOOL.has(name)) return false;
-        return offered.has(operationToolName(name)) || offeredFamilies.has(family!);
+        return (
+          KNOWN_DOTTED_TOOLS.has(name) ||
+          offered.has(operationToolName(name)) ||
+          offeredFamilies.has(family!)
+        );
       })
       .map(([name]) => name);
     expect(dotted, `server text teaches dotted Tool name instead of wire name: ${text}`).toEqual(
       []
     );
     for (const [name, family] of text.matchAll(/\b([a-z][a-z0-9-]*)(?:_[a-z0-9-]+)+\b/g)) {
-      if (!offeredFamilies.has(family!)) continue;
+      if (!offeredFamilies.has(family!) && !KNOWN_WIRE_TOOLS.has(name)) continue;
+      if (conditional.has(name)) continue;
       expect(
         offered.has(name),
         `server text names ${name}, which is not in offered wire tools [${[...offered].join(', ')}]`

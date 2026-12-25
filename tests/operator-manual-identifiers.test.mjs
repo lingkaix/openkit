@@ -4,6 +4,8 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { INTENTIONALLY_UNWIRED_OPERATIONS } from '../apps/nanocore/dist/operation-invocation.js';
+import * as appSchemas from '../packages/app-api-schemas/dist/index.js';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const manuals = join('skills', 'openkit-ops', 'references');
@@ -16,19 +18,29 @@ const nestedConfigurationFields = new Set([
   'runtime.image',
   'runtime.binaries',
   'replacement.statements',
+  'server.jsonc.policy.mediation',
+  'server.jsonc.providers',
+  'workspace.policy.mediation',
 ]);
+
+// File extensions and hostnames are not operation identifiers.
+const nonOperationSuffix =
+  /\.(?:json|jsonc|md|ts|tsx|js|mjs|cjs|rs|toml|yaml|yml|txt|sh|py|png|jpg|jpeg|pdf|tar|gz|tgz|zst|sqlite|db|lock|service|socket|timer|conf|env|key|pem|crt|log|html|css|svg|wasm|node|zip|bak|old|tmp|example|local|internal|com|org|io|dev|net|app|localhost|invalid)$/i;
 
 /**
  * Backticked identifiers of a manual that an operator can look for in a response, a log or the
- * operation catalog: error and event codes (`goal_domain_invalid`) and operation IDs (`task.start`).
+ * operation catalog: error and event codes (`goal_domain_invalid`) and two- or multi-segment
+ * operation IDs (`task.start`, `knowledge.notebook.update`).
  */
 function identifiers(text) {
   const code = new RegExp(`^${words}(?:_[a-z0-9]+)+$`);
-  const operation = new RegExp(`^${words}(?:-[a-z0-9]+)*\\.${words}(?:-[a-z0-9]+)*$`);
+  const operation = new RegExp(`^${words}(?:-[a-z0-9]+)*(?:\\.${words}(?:-[a-z0-9]+)*)+$`);
   return [...text.matchAll(/`([^`\s]+)`/g)]
     .map(([, token]) => token)
     .filter((token) => !nestedConfigurationFields.has(token))
-    .filter((token) => code.test(token) || operation.test(token));
+    .filter(
+      (token) => code.test(token) || (operation.test(token) && !nonOperationSuffix.test(token))
+    );
 }
 
 /** True when source contains the complete identifier, not only a prefix inside a longer one. */
@@ -65,27 +77,71 @@ const unspelled = new Set([
   'context-preset.workspace-members',
   'dist.tarball',
   'dokploy.application',
+  'dokploy.application.id',
   'dokploy.environment',
+  'dokploy.environment.id',
+  'dokploy.organization.id',
   'dokploy.project',
+  'dokploy.project.id',
 ]);
 
-test('the operator manuals name only error codes and operations that the product has', () => {
+/** Routes mentioned in manuals that are served or explicitly documented as rejected by NanoCore. */
+function validateManualApiRoutes(text) {
+  const errors = [];
+  const definitions = appSchemas.OPERATION_DEFINITIONS;
+  const knownNonOperationRoutes = new Set([
+    '/api',
+    '/api/health',
+    '/api/meta',
+    '/api/openapi.json',
+    '/api/channels/discord/interactions',
+    '/api/worker-capabilities/*',
+  ]);
+  for (const [, route] of text.matchAll(/(?<![A-Za-z0-9_.-])(\/api(?:\/[A-Za-z0-9_.:{}*-]+)*)/g)) {
+    const clean = route.replace(/\.$/, '');
+    if (clean.startsWith('/api/app/operations/')) {
+      const id = clean.slice('/api/app/operations/'.length);
+      if (!Object.hasOwn(definitions, id)) {
+        errors.push(`unknown operation route ${clean}`);
+      } else if (Object.hasOwn(INTENTIONALLY_UNWIRED_OPERATIONS, id)) {
+        errors.push(`unwired operation route ${clean}`);
+      }
+    } else if (!knownNonOperationRoutes.has(clean)) {
+      errors.push(`unknown API route ${clean}`);
+    }
+  }
+  return errors;
+}
+
+test('the operator manuals name only error codes, multi-segment operations, and API routes that the product has (catches DR1)', () => {
   const source = productSource();
-  const missing = readdirSync(join(repoRoot, manuals))
-    .filter((file) => file.endsWith('.md'))
-    .flatMap((file) =>
-      identifiers(readFileSync(join(repoRoot, manuals, file), 'utf8'))
-        .filter((token) => !unspelled.has(token) && !sourceHasIdentifier(source, token))
-        .map((token) => `${file}: ${token}`)
-    );
+  const files = readdirSync(join(repoRoot, manuals)).filter((file) => file.endsWith('.md'));
+  const missing = files.flatMap((file) =>
+    identifiers(readFileSync(join(repoRoot, manuals, file), 'utf8'))
+      .filter((token) => !unspelled.has(token) && !sourceHasIdentifier(source, token))
+      .map((token) => `${file}: ${token}`)
+  );
   assert.deepEqual(missing, []);
+
+  const badRoutes = files.flatMap((file) =>
+    validateManualApiRoutes(readFileSync(join(repoRoot, manuals, file), 'utf8')).map(
+      (error) => `${file}: ${error}`
+    )
+  );
+  assert.deepEqual(badRoutes, []);
 });
 
-test('whole identifier matching rejects a truncated operation spelling', () => {
+test('whole identifier matching rejects a truncated operation spelling and unknown API routes', () => {
   assert.equal(sourceHasIdentifier('call("artifact.import-inline")', 'artifact.import'), false);
   assert.equal(
     sourceHasIdentifier('call("artifact.import-inline")', 'artifact.import-inline'),
     true
   );
   assert.equal(sourceHasIdentifier('call("artifact.import")', 'artifact.import'), true);
+  assert.deepEqual(validateManualApiRoutes('POST /api/app/operations/action.read'), [
+    'unwired operation route /api/app/operations/action.read',
+  ]);
+  assert.deepEqual(validateManualApiRoutes('GET /api/nonexistent'), [
+    'unknown API route /api/nonexistent',
+  ]);
 });

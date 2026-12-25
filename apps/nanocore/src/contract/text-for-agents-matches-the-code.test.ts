@@ -6,12 +6,20 @@ import {
   INLINE_ARTIFACT_MAX_BYTES,
   type JsonOperationId,
   OPERATION_DEFINITIONS,
+  operationToolName,
 } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { ADMINISTRATION_TOOL_NAMES } from '../administration/administration-tools.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { composeCore } from '../composition/compose.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { readReleaseIdentity } from '../diagnostics/release-identity.js';
+import {
+  assembleBuiltInSystemPrompt,
+  BUILT_IN_SYSTEM_PROMPTS,
+} from '../internal-agents/builtin-prompts.js';
+import { internalContextSummaryMessage } from '../internal-agents/rolling-context.js';
+import { INTENTIONALLY_UNWIRED_OPERATIONS } from '../operation-invocation.js';
 import { FileStorageAdmission } from '../storage/artifacts/file-admission.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
@@ -39,7 +47,8 @@ import { downloadFile, importFile, page } from '../test-support/workspace-conten
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 
 /*
- * Machine-facing texts that Core sends to agents match the real Tools and surfaces Core offers
+ * A-MED-25 (docs/core/mediation.md, Internal Role Tool Identity And Admission): machine-facing
+ * texts that Core sends to agents match the real Tools and surfaces Core offers
  * (machine-text-truth-1224). Each case names the historical fault class it would have caught.
  */
 
@@ -123,11 +132,11 @@ it('Knowledge Manager server messages and Tool guidance name only Tools offered 
   const authoringTools = expectMessageToolsOffered(maintenanceRequests[0]!, [
     maintenancePayload.authoring,
   ]);
-  expect(authoringTools.length).toBeGreaterThan(0);
+  expect(authoringTools).toEqual(['knowledge_notebook_edit', 'knowledge_notebook_update']);
 
   const maintenanceReminder = lastMessageTextOf(maintenanceRequests[1]!, 'user');
   const reminderTools = expectMessageToolsOffered(maintenanceRequests[1]!, [maintenanceReminder]);
-  expect(reminderTools.length).toBeGreaterThan(0);
+  expect(reminderTools).toEqual(['knowledge_notebook_update']);
 
   // 2. Question run: checks hand-in reminder (turn 2), search-before-empty guidance (turn 3),
   //    and unoffered-page guidance (turn 4) — never inspecting user questions or page prose.
@@ -159,19 +168,144 @@ it('Knowledge Manager server messages and Tool guidance name only Tools offered 
   expect(questionRequests).toHaveLength(4);
 
   const questionReminder = lastMessageTextOf(questionRequests[1]!, 'user');
-  expect(
-    expectMessageToolsOffered(questionRequests[1]!, [questionReminder]).length
-  ).toBeGreaterThan(0);
+  expect(expectMessageToolsOffered(questionRequests[1]!, [questionReminder])).toEqual([
+    'knowledge_result',
+  ]);
 
   const searchFirstGuidance = lastMessageTextOf(questionRequests[2]!, 'tool');
-  expect(
-    expectMessageToolsOffered(questionRequests[2]!, [searchFirstGuidance]).length
-  ).toBeGreaterThan(0);
+  expect(expectMessageToolsOffered(questionRequests[2]!, [searchFirstGuidance])).toEqual([
+    'knowledge_retrieval',
+  ]);
 
   const unofferedPageGuidance = lastMessageTextOf(questionRequests[3]!, 'tool');
+  expect(expectMessageToolsOffered(questionRequests[3]!, [unofferedPageGuidance])).toEqual([
+    'knowledge_retrieval',
+  ]);
+
+  // Cross-family unoffered Tools from OPERATION_DEFINITIONS must fail closed too.
+  expect(() =>
+    expectMessageToolsOffered(questionRequests[0]!, ['Call memory.tell or memory_tell instead.'])
+  ).toThrow();
+});
+
+it('rolling context summaries and built-in role prompts name only wire Tools offered to each role (catches IA2, IA3)', () => {
+  // Faults caught:
+  // IA2 — internalContextSummaryMessage previously taught dotted "thread.history.read" instead of
+  // wire "thread_history_read" and emitted that instruction even for roles without the Tool.
+  // IA3 — quick-chat prompt unconditionally taught memory_ask / memory_tell without qualifying
+  // private conversations, and policy-agent-gate carried internal milestone code "I16".
+  const requestWithTools = (canonicalTools: readonly string[]): ModelRequest => ({
+    path: '/v1/responses',
+    headers: {},
+    raw: '',
+    body: {
+      tools: canonicalTools.map((name) => ({
+        type: 'function',
+        function: { name: operationToolName(name) },
+      })),
+    },
+  });
+
+  const digest = `sha256:${'a'.repeat(64)}`;
+  const summary = {
+    id: 'it_019957ff-2000-7000-8000-000000000001',
+    owner: { kind: 'workspace' as const, workspaceId: team.workspaceId },
+    threadId: 'th_019957ff-2000-7000-8000-000000000001',
+    turnId: 'tu_019957ff-2000-7000-8000-000000000001',
+    type: 'context-summary' as const,
+    ingress: 'provider' as const,
+    strategy: 'rolling' as const,
+    logicalModelId: 'general',
+    status: 'completed' as const,
+    text: 'Earlier summary.',
+    environmentDigest: digest,
+    sourceRange: {
+      firstItemId: 'it_019957ff-2000-7000-8000-000000000002',
+      lastItemId: 'it_019957ff-2000-7000-8000-000000000003',
+      itemCount: 2,
+      sourceDigest: digest,
+      evidenceDigest: digest,
+    },
+    createdAt: '2026-12-25T00:00:00.000Z',
+    completedAt: '2026-12-25T00:00:00.000Z',
+  };
+
+  const withHistory = internalContextSummaryMessage(summary, true);
+  const withHistoryText =
+    withHistory.content[0]?.type === 'text' ? withHistory.content[0].text : '';
   expect(
-    expectMessageToolsOffered(questionRequests[3]!, [unofferedPageGuidance]).length
-  ).toBeGreaterThan(0);
+    expectMessageToolsOffered(requestWithTools(['thread.history.read']), [withHistoryText])
+  ).toEqual(['thread_history_read']);
+
+  const withoutHistory = internalContextSummaryMessage(summary, false);
+  const withoutHistoryText =
+    withoutHistory.content[0]?.type === 'text' ? withoutHistory.content[0].text : '';
+  expect(
+    expectMessageToolsOffered(requestWithTools(ADMINISTRATION_TOOL_NAMES), [withoutHistoryText])
+  ).toEqual([]);
+  expect(withoutHistoryText).not.toContain('thread_history_read');
+  expect(withoutHistoryText).not.toContain('thread.history.read');
+
+  // Built-in prompts match each role's offered wire Tool set.
+  const adminPrompt = assembleBuiltInSystemPrompt('administration', {
+    workspaceId: team.workspaceId,
+    threadId: summary.threadId,
+    workspaceKind: 'personal',
+  });
+  expect(
+    expectMessageToolsOffered(requestWithTools(ADMINISTRATION_TOOL_NAMES), [adminPrompt])
+  ).toEqual(['administration_configuration_dispatch', 'nanohost_runtime-target']);
+
+  const goalTools = [
+    'goal.read',
+    'goal.card.create',
+    'goal.card.edit',
+    'goal.card.cancel',
+    'goal.plan.propose',
+    'goal.completion.accept',
+    'knowledge.ask',
+    'knowledge.tell',
+    'goal.task.dispatch',
+    'agent.list',
+    'thread.items',
+    'turn.read',
+    'artifact.read',
+  ] as const;
+  expect(
+    expectMessageToolsOffered(requestWithTools(goalTools), [
+      BUILT_IN_SYSTEM_PROMPTS['goal-orchestrator'],
+    ])
+  ).toEqual([
+    'goal_plan_propose',
+    'goal_task_dispatch',
+    'knowledge_ask',
+    'knowledge_tell',
+    'goal_completion_accept',
+  ]);
+
+  const quickChatBase = ['workspace.dashboard', 'thread.history.read', 'knowledge.ask'] as const;
+  const quickChatPrompt = BUILT_IN_SYSTEM_PROMPTS['quick-chat'];
+  expect(
+    expectMessageToolsOffered(
+      requestWithTools([...quickChatBase, 'memory.ask', 'memory.tell']),
+      [quickChatPrompt],
+      { conditionalTools: new Set(['knowledge_tell']) }
+    )
+  ).toEqual(['memory_ask', 'memory_tell', 'knowledge_ask']);
+  expect(
+    expectMessageToolsOffered(
+      requestWithTools([...quickChatBase, 'knowledge.tell']),
+      [quickChatPrompt],
+      { conditionalTools: new Set(['memory_ask', 'memory_tell']) }
+    )
+  ).toEqual(['knowledge_ask', 'knowledge_tell']);
+  expect(quickChatPrompt).toMatch(/private conversation.*memory_ask.*memory_tell/i);
+
+  const policyGatePrompt = BUILT_IN_SYSTEM_PROMPTS['policy-agent-gate'];
+  expect(
+    expectMessageToolsOffered(requestWithTools(['policy.gate-result']), [policyGatePrompt])
+  ).toEqual(['policy_gate-result']);
+  expect(policyGatePrompt).not.toMatch(/\bI16\b/);
 });
 
 function composeUnavailableOperations(): readonly JsonOperationId[] {
@@ -198,6 +332,7 @@ function composeUnavailableOperations(): readonly JsonOperationId[] {
     );
     return composed.unavailable;
   } finally {
+    stopping.abort();
     vault.lock();
     rmSync(dataRoot, { recursive: true, force: true });
   }
@@ -207,6 +342,7 @@ it('unwired JSON operations mark themselves unavailable in OPERATION_DEFINITIONS
   // Fault caught: OD1 — action.read had no implementation yet its published description claimed
   // "Run one pinned read without side effects."
   const unavailable = composeUnavailableOperations();
+  expect([...unavailable].sort()).toEqual(Object.keys(INTENTIONALLY_UNWIRED_OPERATIONS).sort());
   expect(unavailable.length).toBeGreaterThan(0);
   for (const id of unavailable) {
     const description = OPERATION_DEFINITIONS[id].description;

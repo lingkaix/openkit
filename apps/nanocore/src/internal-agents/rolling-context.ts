@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { operationToolName } from '@openkit/app-api-schemas';
 import type { Item, Thread, Turn } from '@openkit/protocol';
 import { compareCodeUnits, deriveEntityId } from '@openkit/protocol';
 import type { PageChange, TurnKnowledge } from '../knowledge/knowledge-given.js';
@@ -30,6 +31,8 @@ type Summary = Extract<Item, { type: 'context-summary' }>;
 
 /** The largest summary that a model may write. */
 const SUMMARY_LIMIT_BYTES = 65_536;
+const HISTORY_READ_TOOL = 'thread.history.read';
+const HISTORY_READ_WIRE_TOOL = operationToolName(HISTORY_READ_TOOL);
 
 /** What one run needs to build the messages that its model sees. */
 export interface InternalAgentContextInput {
@@ -348,13 +351,14 @@ export async function prepareInternalAgentContext(
     );
   };
 
+  const hasHistoryTool = tools.some((tool) => tool.name === HISTORY_READ_TOOL);
   let summary: Summary | undefined;
   let boundary = 0;
   let usedModelTurns = 0;
   const prefix = input.prefixMessages ?? [];
   const required = [...evidenceMessages(byId, evidence), ...input.requiredMessages];
   const covered = (end?: number) => [
-    ...(summary ? [internalContextSummaryMessage(summary)] : []),
+    ...(summary ? [internalContextSummaryMessage(summary, hasHistoryTool)] : []),
     ...contextMessages(byId, items.slice(boundary, end)),
   ];
   const assemble = () => [...prefix, ...covered(), ...required];
@@ -457,7 +461,10 @@ export async function prepareInternalAgentContext(
       createdAt: now,
       completedAt: now,
     };
-    if (Buffer.byteLength(JSON.stringify([internalContextSummaryMessage(next)])) >= beforeBytes)
+    if (
+      Buffer.byteLength(JSON.stringify([internalContextSummaryMessage(next, hasHistoryTool)])) >=
+      beforeBytes
+    )
       throw invalidSummary();
     await assertCurrent();
     await recordTurn(core, turn.id, { items: [next] });
@@ -496,7 +503,10 @@ function summaryText(message: Extract<AgentMessage, { role: 'assistant' }>): str
 }
 
 /** Range annotation remains model-visible untrusted context and gives exact history retrieval endpoints. */
-export function internalContextSummaryMessage(summary: Summary): AgentMessage {
+export function internalContextSummaryMessage(
+  summary: Summary,
+  hasHistoryTool = true
+): AgentMessage {
   return {
     role: 'assistant',
     truncated: false,
@@ -511,8 +521,11 @@ export function internalContextSummaryMessage(summary: Summary): AgentMessage {
           logicalModelId: summary.logicalModelId,
           sourceRange: summary.sourceRange,
           text: summary.text,
-          exactHistory:
-            'Use thread.history.read with this source range to retrieve original Items.',
+          ...(hasHistoryTool
+            ? {
+                exactHistory: `Use ${HISTORY_READ_WIRE_TOOL} with this source range to retrieve original Items.`,
+              }
+            : {}),
         })}</context_summary>`,
       },
     ],
