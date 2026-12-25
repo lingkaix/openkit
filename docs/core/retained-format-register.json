@@ -115,13 +115,13 @@
     },
     {
       "family": "Workspace Knowledge published heads, Proposals and ordered Reviews",
-      "predecessorLocation": "`W/db/workspace.sqlite`: `knowledge_notebook_heads`, `knowledge_notebook_proposals`; referenced Git/schema bytes",
+      "predecessorLocation": "`W/db/workspace.sqlite`: `knowledge_notebook_heads`, `knowledge_notebook_proposals`; the notebook `W/knowledge/notebook.git` and the schema bytes that a head names",
       "predecessorOwner": "G; X; pre-reset knowledge notebook editing owner",
       "class": "canonical publication selection and exact candidate/review history",
-      "versionMarkerOrIdentity": "record_json schemaVersion 1; Review entry schemaVersion 1; J(workspace) current baseline",
-      "readerBoundary": "C/knowledge/knowledge-records.ts and C/storage-operations/knowledge.ts check markers and exact publication/candidate identity; ordered Reviews preserve their original bytes.",
+      "versionMarkerOrIdentity": "record_json schemaVersion 1; Review entry schemaVersion 1; J(workspace) current baseline. Notebook: bare Git repository with SHA-256 objects and the reftable ref format; a revision is 64 lowercase hexadecimal digits; its tree holds `index.md`, `pages/`, `sources/` and `schema/scope-schema.yaml`; a page is OKF 0.3 with `x-openkit-schema-version` `openkit-scope-knowledge-schema-v2`",
+      "readerBoundary": "C/knowledge/knowledge-records.ts and C/storage-operations/knowledge.ts check markers and exact publication/candidate identity; ordered Reviews preserve their original bytes. C/knowledge/notebook.ts reads the tree of the named revision; the schema in that tree decides, and `W/knowledge/schema/scope-schema.yaml` is a copy. An unknown page key that starts with `x-openkit-` is kept.",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
-      "gapOrLimit": "Proposal remains distinct from a published Page; its `kp_` id hashes the canonical `{ownerScope,requestId}` tuple with the complete scope object. Candidate Git refs and exact schema bytes remain evidence. Files and Git refs alone never select publication or provide fallback authority."
+      "gapOrLimit": "Proposal remains distinct from a published Page; its `kp_` id hashes the canonical `{ownerScope,requestId}` tuple with the complete scope object. Candidate Git refs and exact schema bytes remain evidence. Files and Git refs alone never select publication or provide fallback authority. A notebook with SHA-1 objects, which only builds before v0.2.0 made, is not converted here: its operations answer `recovery_required`, its bytes stay, and every other scope opens."
     },
     {
       "family": "Workspace capture protection",
@@ -701,25 +701,25 @@
   "userMemoryProposalControl": [
     {
       "family": "User Memory published head, immutable Proposals and ordered Reviews",
-      "predecessorLocation": "`users/<userId>/db/user.sqlite`: `user_memory_heads`, `user_memory_proposals` (`0001_user_memory_control`); referenced Git notebook commits and Proposal Markdown",
+      "predecessorLocation": "`users/<userId>/db/user.sqlite`: `user_memory_heads`, `user_memory_proposals` (`0001_user_memory_control`); the notebook `users/<userId>/memory/notebook.git` and Proposal Markdown",
       "predecessorOwner": "docs/core/knowledge.md; docs/core/storage.md",
       "class": "additive canonical User Memory publication pointer and append-only Proposal/Review control state",
-      "versionMarkerOrIdentity": "J(user) `0001_user_memory_control`; `schema_version = 1`; `record_json` schemaVersion 1 and ordered `reviews_json` schemaVersion 1 entries matching existing `MemoryNotebookReview`",
-      "readerBoundary": "C/knowledge/knowledge-records.ts and C/storage-operations/knowledge.ts verify owner scope, immutable Proposal identity, append-only Review sequence, exact ctx.now timestamp parity with Audit and receipt, and Git ancestry; post-commit Review files and refs/heads/published are rebuildable projections only.",
+      "versionMarkerOrIdentity": "J(user) `0001_user_memory_control`; `schema_version = 1`; `record_json` schemaVersion 1 and ordered `reviews_json` schemaVersion 1 entries matching existing `MemoryNotebookReview`. Notebook: the format of the family \"Workspace Knowledge published heads, Proposals and ordered Reviews\"",
+      "readerBoundary": "C/knowledge/knowledge-records.ts and C/storage-operations/knowledge.ts verify owner scope, immutable Proposal identity, append-only Review sequence, exact ctx.now timestamp parity with Audit and receipt, and Git ancestry; post-commit Review files and refs/heads/published are rebuildable projections only. The schema in the tree of the named revision decides.",
       "fixtureSources": "C/storage/user-memory-service.test.ts; C/storage/user-memory-decision.contract.test.ts",
-      "gapOrLimit": "Unregistered pre-migration Proposal or isolated Review files without matching user_memory_proposals and Audit rows refuse with recovery_required instead of inferring state."
+      "gapOrLimit": "Unregistered pre-migration Proposal or isolated Review files without matching user_memory_proposals and Audit rows refuse with recovery_required instead of inferring state. A notebook with SHA-1 objects is treated as in the Workspace Knowledge family."
     }
   ],
   "serverKnowledgeControl": [
     {
       "family": "Server Knowledge published head, immutable Proposals and ordered Reviews",
-      "predecessorLocation": "Core SQLite: `server_knowledge_heads`, `server_knowledge_proposals` (`0003_server_knowledge`); files `server/knowledge/notebook.git`, `server/knowledge/schema/scope-schema.yaml` and `server/knowledge/raw/sources/<sourceId>/original`; `defaultKnowledgeBaseId` in `config/server.jsonc` names the Knowledge Base of a notebook that an earlier release made",
+      "predecessorLocation": "Core SQLite: `server_knowledge_heads`, `server_knowledge_proposals` (`0003_server_knowledge`); files `server/knowledge/notebook.git`, the copy `server/knowledge/schema/scope-schema.yaml` and `server/knowledge/raw/sources/<sourceId>/original`; `defaultKnowledgeBaseId` in `config/server.jsonc` names the Knowledge Base of a notebook that an earlier release made",
       "predecessorOwner": "docs/core/knowledge.md; docs/core/storage.md",
       "class": "additive canonical Server Knowledge publication pointer and append-only Proposal/Review control state",
-      "versionMarkerOrIdentity": "J(core) `0003_server_knowledge`; `schema_version = 1`; `record_json` schemaVersion 1 with `requiredFeatures`; `proposal_digest` is the SHA-256 of the stored `record_json` text; ordered `reviews_json` entries that name that digest",
-      "readerBoundary": "C/storage-operations/server-knowledge.ts reads the head and the Proposals, compares each stored digest and refuses an unknown required feature; the head moves only in the transaction that keeps its admission Audit. C/knowledge/server-knowledge-service.ts reads the exact commit of the head and compares the digest of the schema file. `refs/heads/published` is a projection.",
+      "versionMarkerOrIdentity": "J(core) `0003_server_knowledge`; `schema_version = 1`; `record_json` schemaVersion 1 with `requiredFeatures`; `proposal_digest` is the SHA-256 of the stored `record_json` text; ordered `reviews_json` entries that name that digest. Notebook: the format of the family \"Workspace Knowledge published heads, Proposals and ordered Reviews\"",
+      "readerBoundary": "C/storage-operations/server-knowledge.ts reads the head and the Proposals, compares each stored digest and refuses an unknown required feature; the head moves only in the transaction that keeps its admission Audit. C/knowledge/server-knowledge-service.ts reads the exact commit of the head and compares the digest of the schema in its tree. `refs/heads/published` is a projection.",
       "fixtureSources": "C/storage/server-knowledge.contract.test.ts",
-      "gapOrLimit": "A notebook that an earlier release published gets its head from the published ref, and only when an admission Audit names that revision as candidate and none names it as base; otherwise `recovery_required`. Proposals of an earlier release that no person had decided have no row here and are asked for again."
+      "gapOrLimit": "A notebook that an earlier release published gets its head from the published ref, and only when an admission Audit names that revision as candidate and none names it as base; otherwise `recovery_required`. A notebook with SHA-1 objects is treated as in the Workspace Knowledge family. Proposals of an earlier release that no person had decided have no row here and are asked for again."
     }
   ]
 }
