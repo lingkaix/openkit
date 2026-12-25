@@ -1,9 +1,9 @@
 # Copy only the existing Playwright version's browser bytes from a digest-bound supplier.
 # This avoids unverified browser downloads while keeping the runtime on the Worker Node pin.
-FROM mcr.microsoft.com/playwright:v1.65.0-noble@sha256:9beb546099e11f52d62e505537914870e01a67e0e6b00ae41da4775324e73dbe AS browser-supply
+FROM mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199 AS browser-supply
 RUN rm -rf /ms-playwright/firefox-* /ms-playwright/webkit-*
 
-FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5
+FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
 
 LABEL org.openkit.image="test-env"
 LABEL org.openkit.smoke="/usr/local/bin/openkit-test-env-smoke"
@@ -20,7 +20,7 @@ ENV OPENKIT_BIND_HOST="127.0.0.1"
 # this unquoted ENV is the parseable image mirror, and rustup below consumes
 # ${RUST_VERSION} rather than a second hard-coded literal. Containers pin their
 # own versions and do not install mise (docs/toolchain.md).
-ENV RUST_VERSION=1.100.0
+ENV RUST_VERSION=1.100.1
 ARG TARGETARCH
 ENV RUSTUP_HOME="/usr/local/rustup"
 ENV CARGO_HOME="/usr/local/cargo"
@@ -65,7 +65,7 @@ RUN node --input-type=module -e 'import fs from "node:fs"; import {createHash} f
   && npm install -g --offline --ignore-scripts --no-audit --no-fund /tmp/corepack.tgz \
   && rm /tmp/corepack.tgz \
   && corepack enable \
-  && corepack prepare pnpm@10.34.9+sha512.f49b5a8ea0fdedb44bb3c0c1d6575092a53c2950d95b7ad15df11f17974877a2de3a01c07e934e9b28ce716e51c09a94962c7306d09be2e1e4b18a8c8762fd32 --activate \
+  && corepack prepare pnpm@10.34.10+sha512.d3f54fd81d194586d220d5aeb3989e627aa3cd0ad8a26162bae2a4a6e0a4178d5e99056d8d33f63034b0633da942c7f59f843baba3716a9837a826c9aaa01e4a --activate \
   && pnpm --version
 
 # Minimal rustup profile at the exact RUST_VERSION mirror. clippy and rustfmt

@@ -3,10 +3,10 @@
   "version": "0.0.0",
   "private": true,
   "license": "Apache-2.0",
-  "packageManager": "pnpm@10.34.9",
+  "packageManager": "pnpm@10.34.10",
   "description": "OpenKit monorepo root package; ordinary turbo build, test, lint, and format tasks include @openkit/nanohost Cargo scripts",
   "engines": {
-    "node": "26.13.1",
+    "node": "26.15.1",
     "pnpm": ">=10"
   },
   "scripts": {

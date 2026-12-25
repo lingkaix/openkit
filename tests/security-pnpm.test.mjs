@@ -35,7 +35,7 @@ function resolvePnpm() {
       join(cwd, 'package.json'),
       JSON.stringify({
         private: true,
-        packageManager: 'pnpm@10.34.9',
+        packageManager: 'pnpm@10.34.10',
         scripts: { entry: 'node -p process.env.npm_execpath' },
       })
     );
@@ -119,7 +119,7 @@ function run(args, cwd, env) {
 }
 
 test('native pnpm enforces release age and explicit build review', async () => {
-  assert.equal(process.version, 'v26.13.1', 'Pinned Node required');
+  assert.equal(process.version, 'v26.15.1', 'Pinned Node required');
   assert.ok(pnpm, 'Pinned package manager required');
   const base = mkdtempSync(join(tmpdir(), 'security-pnpm-'));
   const tarballs = Object.fromEntries(['1.0.0', '1.0.1'].map((v) => [v, archive(base, v)]));
@@ -186,7 +186,7 @@ test('native pnpm enforces release age and explicit build review', async () => {
       };
       const identity = await run(['--version'], cwd, env);
       assert.ok(
-        identity.code === 0 && identity.output.trim() === '10.34.9',
+        identity.code === 0 && identity.output.trim() === '10.34.10',
         'Pinned pnpm required'
       );
       writeFileSync(

@@ -2,7 +2,7 @@
 
 FROM ghcr.io/astral-sh/uv:0.11.30@sha256:93b61e21202b1dab861092748e46bbd6e0e41dd84f59b9174efd2353186e1b47 AS uv
 
-FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS worker-shim-builder
+FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS worker-shim-builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -23,7 +23,7 @@ RUN node --input-type=module -e 'import fs from "node:fs"; import {createHash} f
   && npm install -g --offline --ignore-scripts --no-audit --no-fund /tmp/corepack.tgz \
   && rm /tmp/corepack.tgz \
   && corepack enable \
-  && corepack prepare pnpm@10.34.9+sha512.f49b5a8ea0fdedb44bb3c0c1d6575092a53c2950d95b7ad15df11f17974877a2de3a01c07e934e9b28ce716e51c09a94962c7306d09be2e1e4b18a8c8762fd32 --activate \
+  && corepack prepare pnpm@10.34.10+sha512.d3f54fd81d194586d220d5aeb3989e627aa3cd0ad8a26162bae2a4a6e0a4178d5e99056d8d33f63034b0633da942c7f59f843baba3716a9837a826c9aaa01e4a --activate \
   && pnpm --version
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
@@ -58,7 +58,7 @@ RUN pnpm --filter @openkit/protocol build \
   && pnpm --filter @openkit/worker-shim deploy --prod --legacy /deploy/worker-shim \
   && pnpm --filter @openkit/pi-runtime-host deploy --prod --legacy /deploy/pi-runtime-host
 
-FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS worker-common
+FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS worker-common
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -131,7 +131,7 @@ RUN node --input-type=module -e 'import fs from "node:fs"; import {createHash} f
   && rm -rf /tmp/corepack-npm-cache \
   && rm /tmp/corepack.tgz \
   && corepack enable \
-  && COREPACK_HOME=/opt/corepack corepack prepare pnpm@10.34.9+sha512.f49b5a8ea0fdedb44bb3c0c1d6575092a53c2950d95b7ad15df11f17974877a2de3a01c07e934e9b28ce716e51c09a94962c7306d09be2e1e4b18a8c8762fd32 --activate \
+  && COREPACK_HOME=/opt/corepack corepack prepare pnpm@10.34.10+sha512.d3f54fd81d194586d220d5aeb3989e627aa3cd0ad8a26162bae2a4a6e0a4178d5e99056d8d33f63034b0633da942c7f59f843baba3716a9837a826c9aaa01e4a --activate \
   && for command in corepack pnpm pnpx; do \
     rm "/usr/local/bin/${command}"; \
     printf '#!/bin/sh\nexport COREPACK_HOME="${COREPACK_HOME:-/opt/corepack}"\nexec node /usr/local/lib/node_modules/corepack/dist/%s.js "$@"\n' "${command}" > "/usr/local/bin/${command}"; \

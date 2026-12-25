@@ -54,7 +54,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up pinned Node
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node
@@ -66,7 +66,7 @@ jobs:
 
       - name: Set up pinned NanoHost compiler
         if: env.IMAGES == 'build'
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           working_directory: apps/nanohost
@@ -91,7 +91,7 @@ jobs:
 
       - name: Set up pinned package manager for the existing packager
         if: env.IMAGES == 'build'
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: npm:pnpm

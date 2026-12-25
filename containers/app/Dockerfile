@@ -1,7 +1,7 @@
-FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS retrieval-builder
+FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS retrieval-builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-ENV RUST_VERSION=1.100.0
+ENV RUST_VERSION=1.100.1
 ENV CARGO_HOME="/usr/local/cargo"
 ENV CARGO_BUILD_JOBS="1"
 ENV RUSTUP_HOME="/usr/local/rustup"
@@ -38,7 +38,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=openkit-retrieval-reg
   && cp target/release/retrieval-kernel /out/retrieval-kernel \
   && python3 scripts/retrieval-notices.py --output /out/licenses/crates
 
-FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS builder
+FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -63,7 +63,7 @@ RUN node --input-type=module -e 'import fs from "node:fs"; import {createHash} f
   && npm install -g --offline --ignore-scripts --no-audit --no-fund /tmp/corepack.tgz \
   && rm /tmp/corepack.tgz \
   && corepack enable \
-  && corepack prepare pnpm@10.34.9+sha512.f49b5a8ea0fdedb44bb3c0c1d6575092a53c2950d95b7ad15df11f17974877a2de3a01c07e934e9b28ce716e51c09a94962c7306d09be2e1e4b18a8c8762fd32 --activate \
+  && corepack prepare pnpm@10.34.10+sha512.d3f54fd81d194586d220d5aeb3989e627aa3cd0ad8a26162bae2a4a6e0a4178d5e99056d8d33f63034b0633da942c7f59f843baba3716a9837a826c9aaa01e4a --activate \
   && pnpm --version
 
 COPY . .
@@ -76,7 +76,7 @@ RUN pnpm --filter @openkit/nanocore... --filter @openkit/web... build
 # Pin Zod exactly across the workspace because legacy deploy re-resolves schema-package ranges independently of NanoCore's locked converter; remove the pin once App deploy uses the shared lockfile.
 RUN pnpm --filter @openkit/nanocore deploy --prod --legacy /deploy/nanocore
 
-FROM node:26.13.1-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5 AS runtime-base
+FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS runtime-base
 
 ARG TARGETARCH
 
@@ -124,7 +124,7 @@ RUN node --input-type=module -e 'import fs from "node:fs"; import {createHash} f
   && npm install -g --offline --ignore-scripts --no-audit --no-fund /tmp/corepack.tgz \
   && rm /tmp/corepack.tgz \
   && corepack enable \
-  && corepack prepare pnpm@10.34.9+sha512.f49b5a8ea0fdedb44bb3c0c1d6575092a53c2950d95b7ad15df11f17974877a2de3a01c07e934e9b28ce716e51c09a94962c7306d09be2e1e4b18a8c8762fd32 --activate \
+  && corepack prepare pnpm@10.34.10+sha512.d3f54fd81d194586d220d5aeb3989e627aa3cd0ad8a26162bae2a4a6e0a4178d5e99056d8d33f63034b0633da942c7f59f843baba3716a9837a826c9aaa01e4a --activate \
   && pnpm --version
 
 COPY scripts/install-security-tools.mjs scripts/install-document-reader.mjs scripts/document-reader-tools.json /tmp/openkit-document-reader/

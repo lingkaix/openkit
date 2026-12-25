@@ -6,8 +6,8 @@ edition = "2024"
 [dependencies]
 fs2 = "0.4"
 grep-matcher = "0.1"
-grep-regex = "0.1.14"
-grep-searcher = "0.1.17"
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
 libc = "0.2"
 lindera = { version = "=5.0.1", features = ["embed-ipadic"] }
 regex-syntax = "0.8"

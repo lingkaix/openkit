@@ -7,6 +7,6 @@
 #
 # Scope, maintenance procedure, and the mirrored-declaration rule: `docs/toolchain.md`.
 [tools]
-node = "26.13.1"
-"npm:pnpm" = "10.34.9"
+node = "26.15.1"
+"npm:pnpm" = "10.34.10"
 biome = "2.6.6"

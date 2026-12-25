@@ -42,7 +42,7 @@
   "devDependencies": {
     "@adobe/spectrum-tokens": "15.9.1",
     "@iconify-json/ri": "^1.2.10",
-    "@playwright/test": "1.65.0",
+    "@playwright/test": "1.66.1",
     "@svgr/core": "^8.1.0",
     "@svgr/plugin-jsx": "^8.1.0",
     "@tailwindcss/vite": "^4.3.5",

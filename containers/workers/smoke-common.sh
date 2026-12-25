@@ -38,10 +38,10 @@ command -v uv >/dev/null
 command -v uvx >/dev/null
 command -v vim >/dev/null
 
-test "$(node --version)" = "v26.13.1"
-test "$(pnpm --version)" = "10.34.9"
+test "$(node --version)" = "v26.15.1"
+test "$(pnpm --version)" = "10.34.10"
 # Native worker processes can start with only PATH and their retained HOME.
-test "$(env -i PATH="${PATH}" HOME="${HOME}" pnpm --version)" = "10.34.9"
+test "$(env -i PATH="${PATH}" HOME="${HOME}" pnpm --version)" = "10.34.10"
 test "$(python --version)" = "Python 3.14.6"
 test "$(python3 --version)" = "Python 3.14.6"
 uv --version | grep -Eq '^uv 0[.]11[.]30([[:space:]]|$)'

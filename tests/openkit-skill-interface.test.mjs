@@ -3552,7 +3552,7 @@ test('doctor reports protocol compatibility, authorized update configuration and
     process: {
       observedAt,
       uptimeSeconds: 1,
-      nodeVersion: 'v26.13.1',
+      nodeVersion: 'v26.15.1',
       memory: { rssBytes: 1, heapUsedBytes: 1, heapTotalBytes: 1 },
       telemetry: { enabled: false, exportConfigured: false },
     },

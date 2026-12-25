@@ -344,7 +344,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Set up pinned release tools
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node npm:pnpm
@@ -986,7 +986,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up the pinned root Node toolchain
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node
@@ -1017,14 +1017,14 @@ jobs:
           persist-credentials: false
 
       - name: Set up the pinned NanoHost toolchain
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           working_directory: apps/nanohost
           install_args: rust
 
       - name: Set up pinned Node for verified tool supply
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node
@@ -1066,14 +1066,14 @@ jobs:
           persist-credentials: false
 
       - name: Set up the pinned NanoHost toolchain
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           working_directory: apps/nanohost
           install_args: rust
 
       - name: Set up pinned Node for verified tool supply
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node
@@ -1560,7 +1560,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=release-candidate-${{ matrix.id }}-${{ matrix.architecture }}
           outputs: type=image,name=${{ steps.image.outputs.image }},push-by-digest=true,name-canonical=true,push=true
       - name: Set up the pinned NanoHost seed-check toolchain
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         if: matrix.kind == 'worker'
         with:
           cache: false
@@ -1686,7 +1686,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Set up pinned tools
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node npm:pnpm
@@ -1771,7 +1771,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=worker-smoke-${{ matrix.id }}-${{ runner.arch }}
 
       - name: Set up the pinned NanoHost seed-check toolchain
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           working_directory: apps/nanohost
@@ -2036,7 +2036,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up pinned Node
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node
@@ -2105,7 +2105,7 @@ jobs:
           persist-credentials: false
       - name: Set up pinned Node
         if: env.DIRECT == 'false'
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node
@@ -2220,7 +2220,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Set up pinned Node
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node
@@ -2827,7 +2827,7 @@ jobs:
           merge-multiple: true
 
       - name: Set up pinned release verification tools
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node npm:pnpm
@@ -2981,7 +2981,7 @@ jobs:
           merge-multiple: true
 
       - name: Set up pinned integrity verifier runtime
-        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node npm:pnpm
