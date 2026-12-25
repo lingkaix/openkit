@@ -1726,6 +1726,99 @@ describe('knowledge package off-Main export and import', () => {
         selectedRevision: personBody.notebookRevision,
       }).readScopeSchemaAsync(personBody.notebookRevision);
       expect(personSchema).toContain('"Runbook"');
+
+      // 4. Package containing a page with a carried-over active mask is refused with 409 conflict.
+      const maskedWorkspace = ok(
+        await core.call(
+          'workspace.create',
+          { name: `masked-import-${randomUUID()}` },
+          team.owner.session
+        )
+      ).id;
+      const backupB0 = `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
+      ok(
+        await core.call(
+          'workspace.backup-capture',
+          { workspaceId: maskedWorkspace, backupId: backupB0, purpose: 'backup' },
+          team.administrator.session
+        )
+      );
+      const maskedList0 = ok(
+        await core.call(
+          'knowledge.notebook.list',
+          { workspaceId: maskedWorkspace },
+          team.owner.session
+        )
+      );
+      ok(
+        await core.call(
+          'knowledge.notebook.create',
+          {
+            workspaceId: maskedWorkspace,
+            baseRevision: maskedList0.notebookRevision,
+            path: 'guide.md',
+            summary: 'Add guide before masking',
+            content: knowledgePage(maskedWorkspace, 'Guide', 'Sensitive guide content to mask.'),
+          },
+          team.owner.session
+        )
+      );
+      const maskedList1 = ok(
+        await core.call(
+          'knowledge.notebook.list',
+          { workspaceId: maskedWorkspace },
+          team.owner.session
+        )
+      );
+      const maskPreview = await core.call(
+        'knowledge.notebook.mask',
+        {
+          workspaceId: maskedWorkspace,
+          pageId: 'guide',
+          baseRevision: maskedList1.notebookRevision,
+          reason: 'Masked before pre-notebook restore.',
+        },
+        team.administrator.session
+      );
+      expect(maskPreview.status).toBe(409);
+      ok(
+        await core.call(
+          'knowledge.notebook.mask',
+          {
+            workspaceId: maskedWorkspace,
+            pageId: 'guide',
+            baseRevision: maskedList1.notebookRevision,
+            reason: 'Masked before pre-notebook restore.',
+            confirmationDigest: maskPreview.body.details.confirmationDigest,
+          },
+          team.administrator.session
+        )
+      );
+      const archived = async () =>
+        (await core.call('workspace.archive', { workspaceId: maskedWorkspace }, team.owner.session))
+          .body?.state;
+      await expect.poll(archived, { timeout: 30_000 }).toBe('archived');
+      ok(
+        await core.call(
+          'workspace.backup-restore',
+          { workspaceId: maskedWorkspace, backupId: backupB0, acknowledgeLostSafety: true },
+          team.administrator.session
+        )
+      );
+      const blockedImport = await core.send(
+        `${routeDef.path}?workspaceId=${encodeURIComponent(maskedWorkspace)}`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+            'x-openkit-request-id': randomUUID(),
+          },
+          body: defaultTar,
+        },
+        team.owner.session
+      );
+      expect(blockedImport.status).toBe(409);
+      expect(await blockedImport.text()).toContain('suppressed_page_conflict');
     } finally {
       await core.stop();
       await disposeCores();

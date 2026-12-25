@@ -42,6 +42,7 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
 import { workspaceHistory } from '../runtime/work-history.js';
+import { readTakenContext } from '../runtime/worker-context-record.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
@@ -882,6 +883,47 @@ interface PreparedNotebookEdit extends CheckedNotebookEdit {
 }
 
 /** Tells which of the Turns and Items that pages cite the caller may read. */
+/**
+ * Proves whether at least one referenced Turn or Item belongs to a completed non-imported Worker
+ * Turn with an accepted local Worker delivery trace (`A-KNW-8`).
+ */
+async function hasCompletedWorkerDeliveryProofAsync(
+  dataRoot: string,
+  workspaceId: string,
+  caller: StorageCaller,
+  references: readonly string[],
+  signal?: AbortSignal
+): Promise<boolean> {
+  const turnIds = [
+    ...new Set(references.filter((ref) => ref.startsWith('turn:')).map((ref) => ref.slice(5))),
+  ];
+  const itemIds = [
+    ...new Set(references.filter((ref) => ref.startsWith('item:')).map((ref) => ref.slice(5))),
+  ];
+  if (turnIds.length === 0 && itemIds.length === 0) return false;
+  const checked = await readHeadOffMain(dataRoot, workspaceId, caller, {
+    checkTurnIds: turnIds,
+    checkItemIds: itemIds,
+    signal,
+  });
+  const candidateTurns = new Map<string, string>();
+  for (const [turnId, info] of Object.entries(checked.turns)) {
+    if (info.isCompletedWorkerTurn && info.threadId) candidateTurns.set(turnId, info.threadId);
+  }
+  for (const info of Object.values(checked.items)) {
+    if (info.isCompletedWorkerTurn && info.turnId && info.threadId) {
+      candidateTurns.set(info.turnId, info.threadId);
+    }
+  }
+  if (candidateTurns.size === 0) return false;
+  const history = { ...workspaceHistory(dataRoot, workspaceId, caller), signal };
+  for (const [turnId, threadId] of candidateTurns) {
+    const taken = await readTakenContext(history, { threadId, turnId }).catch(() => null);
+    if (taken !== null) return true;
+  }
+  return false;
+}
+
 const workReadableIn =
   (
     dataRoot: string,
@@ -2607,11 +2649,12 @@ export function createKnowledgeOperationImplementations(dependencies: {
               },
               validation: {
                 conformance: 'scope-schema-valid',
-                generatedFromCompletedWorkHistory: inspected.metadata.sourceReferences.some(
-                  (ref) =>
-                    ref.startsWith('turn:') ||
-                    ref.startsWith('item:') ||
-                    ref.startsWith('context-package:')
+                generatedFromCompletedWorkHistory: await hasCompletedWorkerDeliveryProofAsync(
+                  dataRoot,
+                  workspaceId,
+                  context.caller,
+                  inspected.metadata.sourceReferences,
+                  context.signal
                 ),
               },
             });
@@ -2813,7 +2856,13 @@ export function createKnowledgeOperationImplementations(dependencies: {
             proposal: { ...proposalRecord, status: 'pending' },
             validation: {
               conformance: 'scope-schema-valid',
-              generatedFromCompletedWorkHistory: refCheck.hasWorkHistoryRefs,
+              generatedFromCompletedWorkHistory: await hasCompletedWorkerDeliveryProofAsync(
+                dataRoot,
+                workspaceId,
+                context.caller,
+                input.sourceReferences,
+                context.signal
+              ),
             },
           });
         });

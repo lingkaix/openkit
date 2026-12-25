@@ -93,6 +93,7 @@ export interface KnowledgeTurnVisibility {
   readonly exists: boolean;
   readonly threadId: string | null;
   readonly readable: boolean;
+  readonly isCompletedWorkerTurn?: boolean | undefined;
 }
 
 /** Item lineage & visibility check returned by Workspace `read`. */
@@ -101,6 +102,7 @@ export interface KnowledgeItemVisibility {
   readonly threadId: string | null;
   readonly turnId: string | null;
   readonly readable: boolean;
+  readonly isCompletedWorkerTurn?: boolean | undefined;
 }
 
 /** What one maintenance request has left. Each member is null when there is no such thing. */
@@ -1368,11 +1370,22 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
               input.caller
             );
           }
+          const isCompletedWorkerTurnRow = (status: string, recordJson: string): boolean => {
+            if (status !== 'Completed') return false;
+            try {
+              const parsed = JSON.parse(recordJson) as { readonly internalExecution?: unknown };
+              return parsed.internalExecution === undefined;
+            } catch {
+              return false;
+            }
+          };
           for (const turnId of input.checkTurnIds ?? []) {
-            const turnRow = ctx.tx.get<{ readonly id: string; readonly thread_id: string }>(
-              'SELECT id, thread_id FROM control_turns WHERE id = ?',
-              turnId
-            );
+            const turnRow = ctx.tx.get<{
+              readonly id: string;
+              readonly thread_id: string;
+              readonly status: string;
+              readonly record_json: string;
+            }>('SELECT id, thread_id, status, record_json FROM control_turns WHERE id = ?', turnId);
             if (!turnRow) {
               turns[turnId] = { exists: false, threadId: null, readable: false };
             } else {
@@ -1382,10 +1395,13 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
                 turnRow.thread_id,
                 input.caller
               );
+              const readable = vis.exists && vis.readable;
               turns[turnId] = {
                 exists: true,
                 threadId: turnRow.thread_id,
-                readable: vis.exists && vis.readable,
+                readable,
+                isCompletedWorkerTurn:
+                  readable && isCompletedWorkerTurnRow(turnRow.status, turnRow.record_json),
               };
             }
           }
@@ -1394,8 +1410,10 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
               readonly id: string;
               readonly turn_id: string;
               readonly thread_id: string;
+              readonly status: string;
+              readonly record_json: string;
             }>(
-              `SELECT e.id, e.turn_id, t.thread_id
+              `SELECT e.id, e.turn_id, t.thread_id, t.status, t.record_json
                FROM control_product_entries e JOIN control_turns t ON t.id = e.turn_id
                WHERE e.kind = 'item' AND e.is_current = 1 AND e.id = ?`,
               itemId
@@ -1409,11 +1427,14 @@ function createNotebookStorageOps<S extends NotebookStorageScopeKind>(config: Sc
                 itemRow.thread_id,
                 input.caller
               );
+              const readable = vis.exists && vis.readable;
               items[itemId] = {
                 exists: true,
                 threadId: itemRow.thread_id,
                 turnId: itemRow.turn_id,
-                readable: vis.exists && vis.readable,
+                readable,
+                isCompletedWorkerTurn:
+                  readable && isCompletedWorkerTurnRow(itemRow.status, itemRow.record_json),
               };
             }
           }
