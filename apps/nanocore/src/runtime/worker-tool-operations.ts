@@ -124,6 +124,8 @@ const ApprovalInput = z.strictObject({
   toolName: z.string().min(1),
   canonicalArgumentsJson: z.string().min(2),
   argumentsDigest: z.string().min(1),
+  /** What the person reads. Without it, the request names the Tool. */
+  words: z.strictObject({ title: z.string().min(1), description: z.string().min(1) }).nullable(),
 });
 const ReviewInput = z.strictObject({
   ...workerTurnShape,
@@ -458,8 +460,10 @@ export const workerToolOperations = defineOwnerStorageOperations('History', {
         launchId: input.launchId,
         approval: {
           kind: 'permission',
-          title: `Allow one use of ${what}`,
-          description: `The Agent asks to use the Tool ${what} once, with exactly the arguments of this request.`,
+          ...(input.words ?? {
+            title: `Allow one use of ${what}`,
+            description: `The Agent asks to use the Tool ${what} once, with exactly the arguments of this request.`,
+          }),
         },
         call: {
           serverId,

@@ -48,7 +48,8 @@ export class BirdApp {
     core: Core,
     workspaceId: string,
     person: Person,
-    action: object = {}
+    action: object = {},
+    title = DEFINITION.title
   ): Promise<BirdApp> {
     const collection = (name: string, fields: readonly object[]) => ({
       name,
@@ -63,6 +64,7 @@ export class BirdApp {
         {
           workspaceId,
           ...DEFINITION,
+          title,
           exports: [{ ...COUNT_BIRDS, ...action }],
           collections: [
             collection('birds', [

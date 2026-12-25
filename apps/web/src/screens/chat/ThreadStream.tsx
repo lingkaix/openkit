@@ -27,7 +27,7 @@ import {
 } from '../../primitives';
 import { useAepSnapshotDetail, useAepSnapshots } from '../settings/data';
 import { openHrefForRow } from '../workspace/data';
-import { availableApprovalEffect } from './approval-effect';
+import { approvedCallEnd, availableApprovalEffect } from './approval-effect';
 import {
   decisionRequestId,
   type ThreadItem,
@@ -2101,6 +2101,13 @@ export function ThreadStream({
                   candidate.approvalRequestId === item.approvalRequestId
               )
             : undefined
+        }
+        approvedCallEnd={
+          item.type === 'approval-request'
+            ? approvedCallEnd(feedItems, item.id)
+            : item.type === 'approval-decision' && item.causationId
+              ? approvedCallEnd(feedItems, item.causationId)
+              : undefined
         }
         approvalRequestTitle={
           item.type === 'approval-decision'

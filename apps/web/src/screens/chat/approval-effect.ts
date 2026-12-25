@@ -1,4 +1,8 @@
-import type { ApprovalEffectPreview } from '@openkit/app-api-schemas';
+import type {
+  ApprovalEffectPreview,
+  ListThreadItemsResponse,
+  ThreadDashboardResponse,
+} from '@openkit/app-api-schemas';
 import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
 
 /** Plain-text exact effect used by inline, overview, and phone approval decisions. */
@@ -8,6 +12,38 @@ export type PlainApprovalEffect = {
   /** Bounded summary followed by `detailText`. */
   text: string;
 };
+
+type Disposition = NonNullable<
+  NonNullable<ThreadDashboardResponse['pendingRequests']>[number]['disposition']
+>;
+
+/** The end of an approved call in the words that Core later writes into its Item. */
+const CALL_END: Readonly<Record<Disposition, string>> = {
+  'approved-executed': 'The approved call ran.',
+  'denied-not-executed': 'The call did not run.',
+  'execution-error': 'The approved call failed.',
+  'outcome-unknown': 'It is not known whether the approved call took effect.',
+};
+
+/** What a settled request came to, as far as Core has recorded it. */
+export function settledRequestText(
+  resolution: 'granted' | 'denied' | 'answered' | null,
+  disposition: Disposition | null
+): string | null {
+  if (!disposition || (resolution !== 'granted' && resolution !== 'denied')) return null;
+  return `${resolution === 'granted' ? 'Approved' : 'Denied'}. ${CALL_END[disposition]}`;
+}
+
+/** What Core wrote about the end of the call of one request. It stands on a later run than the request. */
+export function approvedCallEnd(
+  items: ListThreadItemsResponse['items'],
+  requestItemId: string
+): string | undefined {
+  for (const item of items)
+    if (item.type === 'tool-call' && item.causationId === requestItemId)
+      return item.result ?? item.error ?? undefined;
+  return undefined;
+}
 
 const KEY_ORDER = [
   'operation',

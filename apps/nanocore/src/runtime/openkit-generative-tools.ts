@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto';
 import {
   OPERATION_DEFINITIONS,
   type OperationDefinition,
+  type OperationInput,
   type PublishGenerativePresentationResponse,
   PublishGenerativePresentationResponseSchema,
 } from '@openkit/app-api-schemas';
 import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import { actionApprovalWords, actionNotFound } from '../action-calls.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { presentationResource } from '../generative-ui/commands.js';
 import { parseOperationInput } from '../operation-admission.js';
@@ -19,6 +21,7 @@ import {
 } from './openkit-generative-supply.js';
 import { availableOperations, requestOfCall, workerEntry } from './worker-operation-entry.js';
 import {
+  type ApprovalWords,
   resultTooLong,
   type ToolResult,
   type ToolServer,
@@ -92,6 +95,28 @@ export function createOpenkitGenerativeTools(
         if (!tool) return null;
         const id = operationOf(tool);
         const definition: OperationDefinition = OPERATION_DEFINITIONS[id];
+        /** The name of the App and what it says about its Action, which the values name only by ids. */
+        const wordsOf = async (input: OperationInput<'action.call'>): Promise<ApprovalWords> => {
+          const { workspaceId, key, version, bindingRevision } = input;
+          const read = <Id extends 'action.describe' | 'kernel.apps.get'>(
+            operation: Id,
+            about: OperationInput<Id>
+          ) =>
+            services.invoke(
+              operation,
+              about,
+              workerEntry(environment, OPERATION_DEFINITIONS[operation], randomUUID(), use)
+            );
+          const { purpose } = await read('action.describe', {
+            workspaceId,
+            key,
+            version,
+            bindingRevision,
+          });
+          if (key.origin !== 'app') throw actionNotFound();
+          const { title } = await read('kernel.apps.get', { workspaceId, appId: key.appId });
+          return actionApprovalWords(title, key.actionId, purpose);
+        };
         const run = async (callId: string, input: unknown): Promise<ToolResult> => {
           const requestId = requestOfCall(callId);
           try {
@@ -115,13 +140,16 @@ export function createOpenkitGenerativeTools(
           check: (_worker, input) => {
             // Nobody may be asked to approve a call that its operation would refuse. The request of the
             // call has no name yet, and the model cannot know one.
-            parseOperationInput(
+            const parsed = parseOperationInput(
               definition,
               input,
               workerEntry(environment, definition, randomUUID(), use)
             );
             return {
               run: (callId) => run(callId, input),
+              ...(id === 'action.call'
+                ? { approvalWords: () => wordsOf(parsed as OperationInput<'action.call'>) }
+                : {}),
               ...(definition.mutating ? {} : { tooLong: resultTooLong }),
             };
           },

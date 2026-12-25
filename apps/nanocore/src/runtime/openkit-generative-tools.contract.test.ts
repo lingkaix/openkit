@@ -6,6 +6,8 @@ import { copyRoot, disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
+  endOfTask,
+  eventually,
   seedWorkers,
   type WorkerSeed,
   type WorkerTurn,
@@ -155,6 +157,63 @@ it('runs an Action of an App once for each call of the Worker', async () => {
   expect(items).toEqual([
     expect.objectContaining({ id: structuredContent.result.id, data: { note: 'teal' } }),
   ]);
+});
+
+it('keeps the feedback of a member once, after the member approved the call of the Worker', async () => {
+  const { core, host, worker, owner, task, workspaceId, read } = await runWorker(
+    await restrictTool(seed, 'action_call', 'require_approval', SERVER)
+  );
+  const { named, where } = await exportedNotes(worker);
+  const feedback = { ...named, arguments: { note: 'The search is slow.' } };
+  const held = await call(worker, 'action_call', feedback, 'feedback');
+  expect(held.structuredContent).toMatchObject({ status: 'pending-approval' });
+  expect((await read('kernel.records.list', where)).items).toEqual([]);
+  const { threadId, turnId } = task;
+  const shown = await read('thread.dashboard', { threadId });
+  expect(shown.pendingRequests[0].approvalEffect.summary).toMatch(
+    /^Run the Action add_note of the App "Notes"\n.*"Keep one note\."$/
+  );
+  const requestId = randomUUID();
+  const answer = {
+    ...{ workspaceId, threadId, turnId, requestId, decision: 'granted' },
+    approvalRequestId: held.structuredContent.requestId,
+  };
+  ok(await core.call('approval.respond', answer, owner.session, requestId));
+  // The answer got lost, so the member sends it again, and the Worker repeats its call.
+  await core.call('approval.respond', answer, owner.session, requestId);
+  await call(worker, 'action_call', feedback, 'feedback');
+  expect((await read('kernel.records.list', where)).items).toEqual([
+    expect.objectContaining({ data: { note: 'The search is slow.' } }),
+  ]);
+  // The next run says what became of the call right after the decision, and not only among its steps.
+  accepted(await worker.finish());
+  await endOfTask(core, host, task, owner);
+  const told = await eventually(
+    'the run with the outcome',
+    async () => {
+      const { runs } = await read('thread.timeline', { threadId });
+      return runs.find(({ id }: { id: string }) => id !== turnId);
+    },
+    host
+  );
+  expect(told.narrative.slice(0, 2)).toMatchObject([
+    { type: 'approval-decision', detail: { value: { decision: 'granted' } } },
+    { type: 'tool-call', detail: { value: { result: 'The approved call ran.' } } },
+  ]);
+});
+
+it('asks nobody to approve a call of an Action that its App no longer exports like this', async () => {
+  const { worker, task, read } = await runWorker(
+    await restrictTool(seed, 'action_call', 'require_approval', SERVER)
+  );
+  const { named } = await exportedNotes(worker);
+  const stale = { ...named, bindingRevision: 9, arguments: { note: 'teal' } };
+  expect(await call(worker, 'action_call', stale)).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'not_found' },
+  });
+  const { threadId } = task;
+  expect((await read('thread.dashboard', { threadId })).pendingRequests).toEqual([]);
 });
 
 it('hides an Action that only the person can ask for from the Worker, and does not run it', async () => {

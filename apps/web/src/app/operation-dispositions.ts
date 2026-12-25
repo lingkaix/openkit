@@ -15,10 +15,11 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
     key: 'GET /api/workspaces/:workspaceId/turn-outcomes',
     disposition: { kind: 'workflow', surface: 'thread' },
   },
-  { key: 'action.call', disposition: { kind: 'roadmap', issue: 1094 } },
-  { key: 'action.describe', disposition: { kind: 'roadmap', issue: 1094 } },
-  { key: 'action.read', disposition: { kind: 'roadmap', issue: 1094 } },
-  { key: 'action.search', disposition: { kind: 'roadmap', issue: 1094 } },
+  { key: 'action.call', disposition: { kind: 'workflow', surface: 'thread' } },
+  { key: 'action.describe', disposition: { kind: 'workflow', surface: 'thread' } },
+  // An App exports only Actions that change something, so there is no Action to read with yet.
+  { key: 'action.read', disposition: { kind: 'roadmap', issue: 1132 } },
+  { key: 'action.search', disposition: { kind: 'workflow', surface: 'thread' } },
   { key: 'administration.attempt-abandon', disposition: { kind: 'roadmap', issue: 954 } },
   {
     key: 'administration.configuration-apply',

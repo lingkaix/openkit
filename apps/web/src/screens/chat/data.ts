@@ -41,7 +41,7 @@ import { accountGeneration } from '../account/generation';
 import { admitWorkspaceReads } from '../account/leave-scope';
 import { reuseAdmissionList } from '../account/session';
 import { useWorkspaceStore } from '../workspace-store';
-import { availableApprovalEffect } from './approval-effect';
+import { availableApprovalEffect, settledRequestText } from './approval-effect';
 import { submitConversationDraft } from './file-drafts';
 import { watchPageVisibility } from './stream-visibility';
 import { publishDashboardClockSample } from './timeline/clock-offset';
@@ -1856,7 +1856,8 @@ export function usePendingRequestDecision(
       if (state.state !== 'pending')
         return state.state === 'inspect-only'
           ? 'This request requires inspection.'
-          : `This request is ${state.state}.`;
+          : (settledRequestText(state.resolution, state.disposition) ??
+              `This request is ${state.state}.`);
       if (refused)
         return action === 'withdraw'
           ? 'Withdrawal was refused.'

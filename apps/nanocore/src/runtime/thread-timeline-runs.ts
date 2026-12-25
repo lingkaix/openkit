@@ -9,6 +9,7 @@ import {
   projectTurnErrorPresentation,
   turnErrorInspectAction,
 } from '../turn-error-presentation.js';
+import { gateItemId } from './gate-records.js';
 import type { TurnRow } from './history-records.js';
 import { encodeCursor } from './thread-timeline-cursor.js';
 import { jsonBytes, presentItem } from './thread-timeline-items.js';
@@ -18,6 +19,7 @@ import {
   END,
   type ItemPlace,
   itemsAround,
+  readItemPlace,
   readItemPlaces,
   readPlacedItem,
   readPlanRevisions,
@@ -113,7 +115,11 @@ export function presentRun(reader: TimelineReader, row: TurnRow, budget: number)
   if (plan) entry.plan = present(plan);
   const isChosen = new Set(chosen.map(({ itemId }) => itemId));
   for (const place of recent.toReversed()) {
-    if (story.size < NARRATIVE_ITEMS && !isChosen.has(place.itemId)) add(place);
+    if (story.size >= NARRATIVE_ITEMS || isChosen.has(place.itemId)) continue;
+    add(place);
+    // What a person approved is only half told without what became of it, which counts as a step.
+    const end = story.has(place) ? endOfApprovedCall(reader, place) : undefined;
+    if (end && story.size < NARRATIVE_ITEMS) add(end);
   }
 
   const shown = [...story.keys()].sort((left, right) => left.sequence - right.sequence);
@@ -134,6 +140,15 @@ export function presentRun(reader: TimelineReader, row: TurnRow, budget: number)
           limit: 50,
         });
   return entry;
+}
+
+/** Where the run says what became of the call that this decision approved. */
+function endOfApprovedCall(reader: TimelineReader, place: ItemPlace): ItemPlace | undefined {
+  if (place.type !== 'approval-decision') return undefined;
+  const decision = readPlacedItem(reader, place.itemId);
+  if (decision.type !== 'approval-decision') return undefined;
+  const end = readItemPlace(reader, gateItemId(decision.approvalRequestId, 'disposition'));
+  return end?.type === 'tool-call' && end.turnId === place.turnId ? end : undefined;
 }
 
 function clamp(value: number, least: number, most: number): number {

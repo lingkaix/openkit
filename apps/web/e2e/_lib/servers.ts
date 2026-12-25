@@ -104,8 +104,8 @@ export interface IsolatedWebStack {
   webUrl: string;
   /** Positive process id recorded when this fixture spawned the Web server launcher. */
   webPid: number;
-  /** Restarts only NanoCore on the stack's existing port and data root. */
-  restartCore(): Promise<void>;
+  /** Restarts only NanoCore on the stack's existing port and data root. `whileStopped` can change the data root. */
+  restartCore(whileStopped?: () => Promise<void>): Promise<void>;
   /** Stops all spawned processes and removes every stack-owned temporary root. */
   stop(): Promise<void>;
   /** Recent redacted Core HTTP status lines and warn or error lines. */
@@ -330,9 +330,10 @@ export async function startIsolatedWebStack(
   const useWebProcessGroup = process.platform !== 'win32';
 
   /** Stops and replaces only NanoCore while preserving the stack's port and data-root owners. */
-  const restartCore = async (): Promise<void> => {
+  const restartCore = async (whileStopped?: () => Promise<void>): Promise<void> => {
     if (workers) await workers.host.disconnect();
     await stopProcess(core);
+    await whileStopped?.();
     core = spawnCore();
     await waitForHttp(`${coreUrl}/api/health`, core, coreInstanceOwnsPort, () => coreFailureCode);
     if (workers) await reconnectStandInHost(workers);

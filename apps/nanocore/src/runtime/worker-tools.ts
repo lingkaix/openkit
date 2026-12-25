@@ -87,6 +87,7 @@ import {
 } from './worker-tool-discovery.js';
 import { workerToolOperations } from './worker-tool-operations.js';
 import {
+  type ApprovalWords,
   type CallingWorker,
   type CheckedCall,
   type ToolDescription,
@@ -481,6 +482,7 @@ export function createWorkerTools(
     server: ToolServer,
     schemaSnapshotId: string | null,
     call: ToolCall,
+    words: ApprovalWords | null,
     signal: AbortSignal
   ): Promise<ToolResult> {
     const { client, target, request } = await connectWorker(dataRoot, worker, signal);
@@ -502,6 +504,7 @@ export function createWorkerTools(
         toolName: call.toolName,
         canonicalArgumentsJson: canonicalJsonText(call.input),
         argumentsDigest: sha256CanonicalJson(call.input),
+        words,
       },
       { signal }
     );
@@ -923,6 +926,7 @@ export function createWorkerTools(
             server,
             schemaSnapshotId,
             { id, toolName, input },
+            (await call.approvalWords?.()) ?? null,
             signal
           );
           return { status: 'denied', code: 'approval_required', result };

@@ -1981,6 +1981,93 @@ describe('chat thread (boards 02/03)', () => {
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
   });
 
+  const approvedThread =
+    '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6';
+
+  it.each([
+    ['ran', 'completed', 'The approved call ran.'],
+    ['failed', 'failed', 'The approved call failed.'],
+    ['is not known', 'failed', 'It is not known whether the approved call took effect.'],
+  ])(
+    'tells beside the request and beside the decision that the end of an approved call %s',
+    async (_name, status, end) => {
+      // Core writes both Items on a later run, after the call ended.
+      const later = {
+        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' },
+        threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
+        turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215f',
+        causationId: 'it_00000000-0000-7570-9913-dd37f2bda2fe',
+        createdAt: '2026-07-21T00:00:03.000Z',
+        completedAt: '2026-07-21T00:00:03.000Z',
+      };
+      const decision = ItemSchema.parse({
+        ...later,
+        id: 'it_00000000-0000-7858-8a3b-5f4791bf9c4a',
+        type: 'approval-decision',
+        status: 'completed',
+        actor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
+        approvalRequestId: 'ap1',
+        decision: 'granted',
+        decidedAt: '2026-07-21T00:00:03.000Z',
+      });
+      const call = ItemSchema.parse({
+        ...later,
+        id: 'it_00000000-0000-7858-8a3b-5f4791bf9c4b',
+        type: 'tool-call',
+        status,
+        tool: 'action_call',
+        server: 'openkit-generative',
+        arguments: null,
+        result: status === 'completed' ? end : null,
+        error: status === 'completed' ? null : end,
+        durationMs: null,
+      });
+      renderApp(
+        approvedThread,
+        makeClient({
+          'thread.items': vi
+            .fn()
+            .mockResolvedValue({ items: [...ITEMS, decision, call], nextCursor: null }),
+        })
+      );
+      expect(await screen.findByText(`Approved. ${end}`)).toBeInTheDocument();
+      expect(screen.getByText(`Result: ${end}`)).toBeInTheDocument();
+    }
+  );
+
+  it.each([
+    ['approved-executed', 'Approved. The approved call ran.'],
+    ['execution-error', 'Approved. The approved call failed.'],
+    ['outcome-unknown', 'Approved. It is not known whether the approved call took effect.'],
+    [null, 'This request is resolved.'],
+  ])(
+    'tells the end %s of an approved call while its run still goes on',
+    async (disposition, words) => {
+      renderApp(
+        approvedThread,
+        makeClient(
+          { 'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }) },
+          {
+            'thread.dashboard': vi.fn().mockResolvedValue({
+              turns: [APPROVAL_TURN],
+              pendingRequests: [
+                {
+                  requestId: 'ap1',
+                  canRespond: false,
+                  state: 'resolved',
+                  resolution: 'granted',
+                  ending: null,
+                  disposition,
+                },
+              ],
+            }),
+          }
+        )
+      );
+      expect(await screen.findByText(words)).toBeInTheDocument();
+    }
+  );
+
   it('keeps an unanswered approval actionable after its raising Turn ends', async () => {
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',

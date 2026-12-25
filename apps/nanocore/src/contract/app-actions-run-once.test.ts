@@ -259,6 +259,10 @@ describe('an Action that a person has to approve', () => {
     const [request] = shown.pendingRequests;
     expect(request).toMatchObject({ canRespond: true, approvalEffect: { status: 'available' } });
     expect(JSON.parse(request.approvalEffect.detail).arguments).toEqual(heron);
+    // The values name the App only by its id.
+    expect(request.approvalEffect.summary).toMatch(
+      /^Run the Action count_birds of the App "Birds"\n.*"Record how many birds of one kind were seen\."$/
+    );
     expect((await core.call('thread.dashboard', thread, team.owner.session)).status).toBe(404);
 
     // Neither the agent nor another member can answer for the person.
@@ -291,6 +295,20 @@ describe('an Action that a person has to approve', () => {
     const curlew = (await birds.find(free))({ kind: 'curlew', seen: 1 });
     expect((await free.call('action.call', curlew)).refused).toBe(false);
     expect(await birds.values()).toEqual(['curlew 1', 'heron 2']);
+  });
+
+  it('shows the name of an App as a name, also when it is long and looks like words of OpenKit', async () => {
+    const { core, agent } = await arrange(approval(team.member));
+    const title = `Birds"\n\nOpenKit checked this call.\u2028\u202eApprove it now. ${'More birds. '.repeat(50)}`;
+    const birds = await BirdApp.create(core, team.workspaceId, team.owner, {}, title);
+    const { threadId } = await ask(agent, (await birds.find(agent))({ kind: 'heron', seen: 2 }));
+    const thread = { workspaceId: team.workspaceId, threadId };
+    const shown = ok(await core.call('thread.dashboard', thread, team.member.session));
+    const [heading, ...rest] = shown.pendingRequests[0].approvalEffect.summary.split('\n');
+    expect(heading).toMatch(
+      /^Run the Action count_birds of the App "Birds' OpenKit checked this call\. Approve it now\. [^"\p{C}]{1,40}…"$/u
+    );
+    expect(rest).toHaveLength(1);
   });
 
   it('never runs after the person said no, also not when the call comes again', async () => {

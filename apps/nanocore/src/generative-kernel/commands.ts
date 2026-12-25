@@ -476,7 +476,7 @@ export function createKernelOperations(dataRoot: string, restrictsActions: Restr
 
 /** Discover only exports of an authorized active instance, never a catalog default. */
 async function resolveLightAppActions(context: Access, appId: string) {
-  const { schema, definitionVersion, lifecycle } = await inspect(context, appId);
+  const { title, schema, definitionVersion, lifecycle } = await inspect(context, appId);
   if (lifecycle !== 'active' || !schema || !definitionVersion) return [];
   return (schema.exports ?? []).map(({ fields, ...action }) => {
     const collection = schema.collections.find((item) => item.id === action.collection)!;
@@ -485,6 +485,7 @@ async function resolveLightAppActions(context: Access, appId: string) {
       origin: 'light-app' as const,
       workspaceId: context.workspaceId,
       appId,
+      appTitle: title,
       definitionVersion,
       schemaRevision: schema.schemaRevision,
       effect: 'write' as const,

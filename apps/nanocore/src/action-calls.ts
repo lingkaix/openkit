@@ -73,6 +73,25 @@ export function asUnknownAction(error: unknown): never {
   throw error instanceof OperationError && error.code === 'not_found' ? actionNotFound() : error;
 }
 
+/**
+ * Words of an App inside a sentence of OpenKit: in quotation marks that they cannot close, on one line,
+ * and not longer than a person reads. An Agent can have written them to look like words of OpenKit.
+ */
+function quoted(words: string, longest: number): string {
+  const line = words
+    .replace(/[\s\p{C}]+/gu, ' ')
+    .replace(/["\u201c-\u201f\u00ab\u00bb]/gu, "'")
+    .trim();
+  const characters = [...line];
+  return `"${characters.length > longest ? `${characters.slice(0, longest).join('')}…` : line}"`;
+}
+
+/** What a person reads before they decide about one call of an Action, whoever asks for it. */
+export const actionApprovalWords = (appTitle: string, actionId: string, purpose: string) => ({
+  title: `Run the Action ${actionId} of the App ${quoted(appTitle, 80)}`,
+  description: `An agent asks to run this Action once, with exactly the values of this request. The App describes it as ${quoted(purpose, 512)}`,
+});
+
 /** The same call for the storage of its App. Only Apps have Actions. */
 function appCall(input: CallInput): ActionCall {
   const { key, workspaceId, requestId, version, bindingRevision } = input;
@@ -88,12 +107,12 @@ function appCall(input: CallInput): ActionCall {
   };
 }
 
-/** Describes the Action that a caller names, exactly as its App exports it now. */
-export async function describeNamedAction(
+/** Finds the Action that a caller names, exactly as its App exports it now. */
+async function findNamedAction(
   dataRoot: string,
   { workspaceId, key, version, bindingRevision }: OperationInput<'action.describe'>,
   context: AdmittedOperationContext
-): Promise<ActionDescription> {
+): Promise<{ readonly appTitle: string; readonly description: ActionDescription }> {
   if (key.origin !== 'app') throw actionNotFound();
   const access = lightAppAccess(dataRoot, workspaceId, context);
   for await (const actions of currentLightAppActions(access, key.appId))
@@ -104,10 +123,17 @@ export async function describeNamedAction(
         action.schemaRevision === bindingRevision
       ) {
         const description = describeAction(action);
-        if (description) return description;
+        if (description) return { appTitle: action.appTitle, description };
       }
   throw actionNotFound();
 }
+
+/** Describes the Action that a caller names, exactly as its App exports it now. */
+export const describeNamedAction = async (
+  dataRoot: string,
+  input: OperationInput<'action.describe'>,
+  context: AdmittedOperationContext
+): Promise<ActionDescription> => (await findNamedAction(dataRoot, input, context)).description;
 
 /** Repeats each later check of a call with the conditions that it started or was approved with. */
 function underRequirement(
@@ -218,7 +244,7 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
   /** Asks the person of the caller to approve this call. Equal calls share one approval. */
   async function ask(
     input: CallInput,
-    purpose: string,
+    words: ReturnType<typeof actionApprovalWords>,
     context: AdmittedOperationContext,
     requirement: ApprovalRequirement
   ): Promise<GateRecord> {
@@ -231,7 +257,7 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
     // The approval can outlive a browser session. The membership of the person decides then.
     const { sessionId: _session, selfMemoryAccess: _memory, ...credential } = context.actor;
     const call = appCall(input);
-    const { workspaceId, appId, requestId, actionId } = call;
+    const { workspaceId, appId, requestId } = call;
     const target = await workspaceTarget(dataRoot, workspaceId, {
       access: 'write',
       signal: context.signal,
@@ -251,8 +277,7 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
         ingress: context.ingress,
         userId: credential.userId,
         appId,
-        title: `Run the Action ${actionId}`,
-        description: `An agent asks to run this Action of an App once, with exactly the values of this request. The App describes it so: ${purpose}`,
+        ...words,
         serverId: ACTION_SERVER,
         canonicalArgumentsJson: canonicalJsonText(input),
         argumentsDigest: sha256CanonicalJson(input),
@@ -294,11 +319,12 @@ export function createActionCalls(owner: OperationAdmissionOwner) {
     if (asked) return await resultOf(asked, input, context);
     const requirement = context.approvalRequirement;
     const current = underRequirement(context, requirement);
-    const { purpose } = await describeNamedAction(dataRoot, input, current);
+    const { appTitle, description } = await findNamedAction(dataRoot, input, current);
     if (!requirement)
       return { result: await callLightAppAction(accessOf(named, current), current, named) };
     await checkLightAppAction(accessOf(named, current), named);
-    return await resultOf(await ask(input, purpose, current, requirement), input, context);
+    const words = actionApprovalWords(appTitle, named.actionId, description.purpose);
+    return await resultOf(await ask(input, words, current, requirement), input, context);
   }
 
   /**

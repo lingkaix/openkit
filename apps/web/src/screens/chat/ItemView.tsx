@@ -41,6 +41,8 @@ export interface ItemViewProps {
   approvalRequestTitle?: string;
   /** Matching authoritative outcome closes an approval request. */
   resolvedApproval?: Extract<ThreadItem, { type: 'approval-decision' }>;
+  /** What Core recorded about the end of the approved call, once it has an end. */
+  approvedCallEnd?: string;
   /** Explanation for unavailable approval controls. */
   approvalUnavailableReason?: string;
   /** Complete authorized read-model detail; absence never enables grant. */
@@ -167,10 +169,12 @@ function ApprovalDecisionView({
   item,
   authorName,
   requestTitle,
+  callEnd,
 }: {
   item: Extract<ThreadItem, { type: 'approval-decision' }>;
   authorName?: string;
   requestTitle?: string;
+  callEnd?: string;
 }) {
   const system = item.actor.kind === 'system';
   const timestamp = item.completedAt ?? item.createdAt;
@@ -185,6 +189,7 @@ function ApprovalDecisionView({
     >
       <div className="flex flex-col gap-2">
         <p>Request: {requestTitle ?? item.approvalRequestId}</p>
+        {callEnd ? <p>Result: {callEnd}</p> : null}
         <p>{reason}</p>
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
           <dt className="text-fg-muted">Decision time</dt>
@@ -226,6 +231,7 @@ export function ItemView({
   canDeny = true,
   approvalRequestTitle,
   resolvedApproval,
+  approvedCallEnd,
   approvalUnavailableReason,
   approvalEffect,
   onWithdrawApproval,
@@ -430,8 +436,8 @@ export function ItemView({
           >
             {resolvedApproval ? (
               <p>
-                {resolvedApproval.decision === 'granted' ? 'Approved' : 'Denied'}. This approval is
-                closed.
+                {resolvedApproval.decision === 'granted' ? 'Approved' : 'Denied'}.{' '}
+                {approvedCallEnd ?? 'This approval is closed.'}
               </p>
             ) : approvalUnavailableReason || readOnly ? (
               <p>{approvalUnavailableReason ?? 'Approval actions are unavailable in this view.'}</p>
@@ -489,6 +495,7 @@ export function ItemView({
           item={item}
           authorName={authorName}
           requestTitle={approvalRequestTitle}
+          callEnd={approvedCallEnd}
         />
       );
 

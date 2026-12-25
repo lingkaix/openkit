@@ -53,6 +53,16 @@ export interface CheckedCall {
    * nothing. The Worker of any other call learns that it took effect, or it would make the change again.
    */
   readonly tooLong?: () => OperationError;
+  /**
+   * What a person reads when they have to approve the call. Set only where the name of the Tool does not
+   * tell what it does. It fails when the call could not run, so nobody is asked about it.
+   */
+  readonly approvalWords?: () => Promise<ApprovalWords>;
+}
+
+export interface ApprovalWords {
+  readonly title: string;
+  readonly description: string;
 }
 
 export const resultTooLong = () =>
