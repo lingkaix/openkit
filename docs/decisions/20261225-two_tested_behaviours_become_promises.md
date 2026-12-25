@@ -30,7 +30,7 @@ A-VLT-29 states who may ask for a stored secret, who decides, and what an approv
 
 A-STO-121 states the daily backup. It has tier 2, because it protects against a damaged file on the disk. The durability of accepted content in the running deployment is a separate promise of tier 1 (A-STO-61). The number seven is part of the promise, because it says how far a person can go back.
 
-A-PRT-115 and A-PRT-116 keep what identifies a preparation of a Worker environment, what is checked again, that Core must ask again for a missing image, and what the reference to the credential is for. The formula of the object ID, the shape of the receipt field and its expiry step belong to the code. Their tiers stay.
+A-PRT-115 and A-PRT-116 keep what identifies a preparation of a Worker environment, what is checked again, that Core must ask again for a missing image while the preparation is unfinished, and what the reference to the credential is for. The formula of the object ID, the shape of the receipt field and its expiry step belong to the code. Their tiers stay.
 
 ## Premises
 
