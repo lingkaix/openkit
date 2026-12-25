@@ -101,6 +101,13 @@ export async function acceptFirstFiles(
   const first = WorkspaceSnapshotPairSchema.safeParse(head);
   if (outcome !== 'baseline' || !first.success) {
     const reason = WorkspaceCollectionRecoveryCauseSchema.safeParse(cause);
+    if (reason.success && reason.data === 'candidate_too_large') {
+      throw new OperationError(
+        'workspace_collection_failed',
+        'The directory of the Worker exceeds the 256 MiB limit, so the Worker did not start. Make the files smaller, or add the large ones to .gitignore.',
+        409
+      );
+    }
     throw new OperationError(
       'workspace_collection_failed',
       `The Host could not read the directory of the Worker, so the Worker did not start.${reason.success ? ` Its reason is ${reason.data}.` : ''}`,

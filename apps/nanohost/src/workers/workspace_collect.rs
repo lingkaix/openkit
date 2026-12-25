@@ -834,6 +834,7 @@ enum ScanFault {
     MetadataUnavailable,
     AcceptedBaseUnknown,
     SnapshotUnavailable,
+    CandidateTooLarge,
     /// Internal: the named object is not in the private store. Callers map it.
     Missing,
     CleanupFailed,
@@ -862,6 +863,7 @@ struct CollectLimits {
     metadata_bytes: usize,
     store_bytes: u64,
     source_bytes: u64,
+    candidate_bytes: u64,
     deadline: Duration,
 }
 
@@ -874,6 +876,7 @@ impl CollectLimits {
             metadata_bytes: MAX_METADATA_BYTES,
             store_bytes: MAX_STORE_BYTES,
             source_bytes: MAX_SOURCE_BYTES,
+            candidate_bytes: crate::contract::Contract::COLLECT_CANDIDATE_MAX_BYTES,
             deadline: COLLECT_DEADLINE,
         }
     }
@@ -1249,9 +1252,9 @@ impl WorkspaceCollector {
         // A pending pair that this command does not name is an answer that Core gave up: Core asks again
         // only when it cannot record that answer any more. The new pair takes its place in one ref update.
         let body = self.candidate_body(&command.accepted_base, &second.pair)?;
-        if body.2 > crate::contract::Contract::COLLECT_CANDIDATE_MAX_BYTES {
+        if body.2 > self.limits.candidate_bytes {
             let _ = fs::remove_file(&body.1);
-            return Err(ScanFault::Failed);
+            return Err(ScanFault::CandidateTooLarge);
         }
         let body_path = body.1.clone();
         let publish_step = (|| -> Result<(), ScanFault> {
@@ -1738,7 +1741,8 @@ impl WorkspaceCollector {
         base: &SnapshotPair,
         head: &SnapshotPair,
     ) -> Result<(File, PathBuf, u64, String), ScanFault> {
-        self.check_capacity(crate::contract::Contract::COLLECT_CANDIDATE_MAX_BYTES, 1)?;
+        let candidate_limit = self.limits.candidate_bytes;
+        self.check_capacity(candidate_limit, 1)?;
         static NEXT_CANDIDATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.store.join(format!(
             "candidate-{}-{}",
@@ -1754,6 +1758,7 @@ impl WorkspaceCollector {
         let file = &mut staged_file;
         let mut digest = Sha256::new();
         let mut length = 0u64;
+        let mut exceeded = false;
         let mut command = self.git.command(self.attempt);
         command.args([
             "diff",
@@ -1772,17 +1777,28 @@ impl WorkspaceCollector {
             &mut command,
             StdinSource::None,
             true,
-            crate::contract::Contract::COLLECT_CANDIDATE_MAX_BYTES as usize,
+            usize::try_from(candidate_limit)
+                .unwrap_or(usize::MAX)
+                .saturating_add(65_536),
             0,
             self.deadline_at(),
             self.git.ctx.as_ref(),
             Some(&mut |chunk| {
+                let next = length.saturating_add(chunk.len() as u64);
+                if next > candidate_limit {
+                    exceeded = true;
+                    return Ok(false);
+                }
                 file.write_all(chunk)?;
                 digest.update(chunk);
-                length += chunk.len() as u64;
+                length = next;
                 Ok(true)
             }),
         );
+        if exceeded {
+            let _ = fs::remove_file(&path);
+            return Err(ScanFault::CandidateTooLarge);
+        }
         if let Err(fault) = outcome {
             let _ = fs::remove_file(&path);
             return Err(fault);
@@ -1797,11 +1813,9 @@ impl WorkspaceCollector {
             &decode_manifest(&self.read_blob(&base.manifest)?)?,
             &decode_manifest(&self.read_blob(&head.manifest)?)?,
         )?;
-        if length.saturating_add(modes.len() as u64)
-            > crate::contract::Contract::COLLECT_CANDIDATE_MAX_BYTES
-        {
+        if length.saturating_add(modes.len() as u64) > candidate_limit {
             let _ = fs::remove_file(&path);
-            return Err(ScanFault::Failed);
+            return Err(ScanFault::CandidateTooLarge);
         }
         for chunk in modes.chunks(65536) {
             file.write_all(chunk)?;
@@ -2310,14 +2324,20 @@ impl WorkspaceCollector {
     }
 
     fn charge(&mut self, bytes: u64) -> Result<(), ScanFault> {
-        if bytes > MAX_STORE_BYTES {
-            return Err(ScanFault::Failed);
-        }
         if !self.attempt {
+            if bytes > self.limits.source_bytes {
+                return Err(ScanFault::CandidateTooLarge);
+            }
+            if bytes > MAX_STORE_BYTES {
+                return Err(ScanFault::Failed);
+            }
             return Ok(());
         }
         let next = self.attempt_bytes.saturating_add(bytes);
         if next > self.limits.source_bytes {
+            return Err(ScanFault::CandidateTooLarge);
+        }
+        if bytes > MAX_STORE_BYTES {
             return Err(ScanFault::Failed);
         }
         self.attempt_bytes = next;
@@ -3798,6 +3818,7 @@ fn map_fault(request_id: &str, fault: ScanFault) -> WorkspaceCollectDelivery {
         ScanFault::MetadataUnavailable => "metadata_unavailable",
         ScanFault::AcceptedBaseUnknown => "accepted_base_unknown",
         ScanFault::SnapshotUnavailable => "snapshot_unavailable",
+        ScanFault::CandidateTooLarge => "candidate_too_large",
         ScanFault::Missing => {
             return effect_failed(request_id, "an object of the store is missing");
         }
@@ -7717,5 +7738,90 @@ mod tests {
         collector.limits.entries = 902;
         assert!(rendered(&collector.collect(&command_for(&base, &base))).contains("no_new_head"));
         collector.verify_pair(&base).unwrap();
+    }
+
+    #[test]
+    fn h1_r8_source_bytes_limit_reports_candidate_too_large() {
+        let fixture = Fixture::new();
+        write_file(&fixture.worktree().join("base.txt"), b"ok\n", 0o644);
+        let mut collector = fixture.open();
+        let base = collector.retain_worktree_as_base();
+
+        write_file(&fixture.worktree().join("huge.bin"), &[b'a'; 128], 0o644);
+        collector.limits.source_bytes = 64;
+        let too_large = collector.collect(&command_for(&base, &base));
+        assert_outcome(&too_large, &recovery("candidate_too_large"));
+        assert_eq!(collector.state.as_ref().unwrap().head, base);
+        collector.verify_pair(&base).unwrap();
+
+        // Adding the large file to .gitignore lets collection succeed under the same limit.
+        write_file(&fixture.worktree().join(".gitignore"), b"huge.bin\n", 0o644);
+        let recovered = collector.collect(&command_for(&base, &base));
+        assert!(!candidate(&recovered).body.is_empty());
+
+        // A full store stays effect_failed, never candidate_too_large.
+        collector.limits.source_bytes = MAX_SOURCE_BYTES;
+        collector.limits.store_bytes = 10;
+        write_file(&fixture.worktree().join("more.txt"), b"extra data", 0o644);
+        let full = collector.collect(&command_for(&base, &base));
+        assert_outcome(&full, &failed_json());
+        assert!(!rendered(&full).contains("candidate_too_large"));
+    }
+
+    #[test]
+    fn h1_r8_candidate_bytes_limit_reports_candidate_too_large() {
+        let fixture = Fixture::new();
+        write_file(&fixture.worktree().join("base.txt"), b"ok\n", 0o644);
+        let mut collector = fixture.open();
+        let base = collector.retain_worktree_as_base();
+
+        write_file(
+            &fixture.worktree().join("diff-heavy.txt"),
+            &[b'b'; 256],
+            0o600,
+        );
+        // Source scan passes (source_bytes is production 256 MiB), while candidate archive exceeds 128 bytes.
+        collector.limits.candidate_bytes = 128;
+        let too_large = collector.collect(&command_for(&base, &base));
+        assert_outcome(&too_large, &recovery("candidate_too_large"));
+        assert_eq!(collector.state.as_ref().unwrap().head, base);
+        collector.verify_pair(&base).unwrap();
+        let leftover_candidates: Vec<_> = fs::read_dir(&collector.store)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("candidate-"))
+            })
+            .collect();
+        assert!(leftover_candidates.is_empty());
+
+        // Mode-record append boundary: allow the git diff bytes to fit, then fail when modes push total over the limit.
+        let measure_fixture = Fixture::new();
+        write_file(&measure_fixture.worktree().join("base.txt"), b"ok\n", 0o644);
+        let mut measure = measure_fixture.open();
+        let measure_base = measure.retain_worktree_as_base();
+        write_file(
+            &measure_fixture.worktree().join("secret.txt"),
+            b"x\n",
+            0o600,
+        );
+        let full_len = candidate(&measure.collect(&command_for(&measure_base, &measure_base)))
+            .body
+            .len();
+        assert!(full_len > 1);
+
+        let mode_fixture = Fixture::new();
+        write_file(&mode_fixture.worktree().join("base.txt"), b"ok\n", 0o644);
+        let mut mode_collector = mode_fixture.open();
+        let mode_base = mode_collector.retain_worktree_as_base();
+        write_file(&mode_fixture.worktree().join("secret.txt"), b"x\n", 0o600);
+        mode_collector.limits.candidate_bytes = full_len - 1;
+        let mode_too_large = mode_collector.collect(&command_for(&mode_base, &mode_base));
+        assert_outcome(&mode_too_large, &recovery("candidate_too_large"));
+        assert_eq!(mode_collector.state.as_ref().unwrap().head, mode_base);
+        mode_collector.verify_pair(&mode_base).unwrap();
     }
 }

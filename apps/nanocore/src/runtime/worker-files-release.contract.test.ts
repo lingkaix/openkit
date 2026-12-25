@@ -344,3 +344,40 @@ it('asks the Host for the files only once more when Core starts again after the 
   expect(requests).toBe(1);
   expect(await fileRecords(again)).toEqual([notTaken(task)]);
 }, 120_000);
+
+it('stops after one request when the Host reports candidate_too_large and keeps the truthful 256 MiB reason after restart', async () => {
+  const { core, host, task, begin } = await taskWithFiles();
+  let requests = 0;
+  host.collected = (mode) => {
+    if (mode !== 'capture') return undefined;
+    requests += 1;
+    return { outcome: 'recovery_required', cause: 'candidate_too_large' };
+  };
+  begin();
+  const ended = await endOfTask(core, host, task, seed.team.owner);
+  expect(ended).toMatchObject({
+    status: 'failed',
+    error: {
+      code: 'workspace_collection_failed',
+      message: expect.stringMatching(/256 MiB.*smaller.*\.gitignore/i),
+    },
+  });
+  expect(ended.error?.message).not.toMatch(/next Task/i);
+  expect(ended.error?.message).not.toContain('candidate_too_large');
+  await released(core);
+  expect(requests).toBe(1);
+  expect(await fileRecords(core)).toEqual([notTaken(task)]);
+
+  // The truthful reason stays persisted on the Turn across a Core restart without changing the stored collection cause enum.
+  await core.kill();
+  await host.disconnect();
+  const again = await restart(core);
+  const reread = await readTask(again, task, seed.team.owner);
+  expect(reread).toMatchObject({
+    status: 'failed',
+    error: {
+      code: 'workspace_collection_failed',
+      message: ended.error?.message,
+    },
+  });
+}, 120_000);

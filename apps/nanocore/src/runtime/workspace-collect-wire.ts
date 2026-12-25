@@ -30,6 +30,7 @@ export const WorkspaceCollectionRecoveryCauseSchema = z.enum([
   'tree_manifest_disagreement',
   'check_values_unavailable',
   'command_too_large',
+  'candidate_too_large',
   'baseline_unstable',
   'baseline_mismatch',
   'baseline_source_unavailable',
