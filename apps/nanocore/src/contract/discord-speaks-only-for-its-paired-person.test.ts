@@ -8,6 +8,7 @@ import {
   openSession,
   type Person,
   type Reply,
+  removeMember,
   runningCore,
   seedTeam,
   startCore,
@@ -185,7 +186,12 @@ describe('a Discord command', () => {
     // A-POL-65
     const account = await pairNew(member);
     const raised = await raiseRestriction(core, workspaceId, member);
-    ok(await discord.deliver(core, discord.command(account, 'approve', selectors(raised))));
+    const approve = discord.command(account, 'approve', selectors(raised));
+    const reply = ok(await discord.deliver(core, approve)).data.content;
+    // The person decides in OpenKit, so Discord leads to exactly this request.
+    expect(reply).toContain(
+      `/tasks/${workspaceId}/${raised.desk}?requestId=${raised.approvalRequestId}`
+    );
     expect(await waits(member, raised)).toBe(true);
     expect(await applies(raised)).toBe(false);
   });
@@ -209,6 +215,34 @@ describe('a Discord command', () => {
     const late = discord.command(account, 'deny', { ...selectors(raised), disclosure });
     ok(await discord.deliver(core, late));
     expect(await waits(member, raised)).toBe(true);
+  });
+
+  it('serves a member who left and joined again, for each request that waits now', async () => {
+    // A-IDN-10, A-IDN-28, A-PRT-61
+    const account = await pairNew(member);
+    const before = await raiseRestriction(core, workspaceId, member);
+    await removeMember(core, workspaceId, owner, member);
+    await joinWorkspace(core, workspaceId, owner, member);
+    const first = await raiseRestriction(core, workspaceId, member);
+    const second = await raiseRestriction(core, workspaceId, member);
+    /** Which of these requests the member is told about, read one at a time. */
+    async function told(): Promise<Raised[]> {
+      let read = '';
+      let cursor: string | null = null;
+      do {
+        const input = { limit: 1, ...(cursor ? { cursor } : {}) };
+        const page = ok(await core.call('notification.list', input, member.session));
+        read += JSON.stringify(page.items);
+        cursor = page.nextCursor;
+      } while (cursor);
+      return [before, first, second].filter((raised) => read.includes(raised.approvalRequestId));
+    }
+    expect(await told()).toEqual([first, second]);
+    const disclosure = await disclosed(account, second);
+    const deny = discord.command(account, 'deny', { ...selectors(second), disclosure });
+    expect(ok(await discord.deliver(core, deny)).data.content).toBe('Response recorded.');
+    // The newest notification is over now. It does not hide the older one that still waits.
+    expect(await told()).toEqual([first]);
   });
 
   it('has only the access that its paired person has now', async () => {

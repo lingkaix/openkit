@@ -23,17 +23,17 @@ import { workspaceTarget } from './workspace-target.js';
 afterAll(disposeCores);
 
 it('A-IDN-13: Discord discloses a non-secret question only to its responsible user and answers the exact request once', async () => {
-  const { dataRoot, workspaceId, owner } = await seedTeam();
+  const { dataRoot, workspaceId, owner, member } = await seedTeam();
   const discord = new DiscordSender();
   await discord.configure(dataRoot);
   const userId = owner.userId;
-  const actor = { kind: 'user' as const, id: userId };
-  const history = workspaceHistory(dataRoot, workspaceId, {
-    kind: 'user',
-    userId,
-    isDeploymentAdministrator: false,
-  });
-  async function ask(isSecret: boolean) {
+  async function ask(isSecret: boolean, userId = owner.userId) {
+    const actor = { kind: 'user' as const, id: userId };
+    const history = workspaceHistory(dataRoot, workspaceId, {
+      kind: 'user',
+      userId,
+      isDeploymentAdministrator: false,
+    });
     const { id: threadId } = await openThread(history, {
       actor,
       authentication: null,
@@ -95,6 +95,7 @@ it('A-IDN-13: Discord discloses a non-secret question only to its responsible us
   }
   const question = await ask(false);
   const secret = await ask(true);
+  const ofMember = await ask(false, member.userId);
   await shutdownAllCoreStorageClients();
   const core = await startCore({ dataRoot, mode: 'server' });
   const { session } = await openSession(core, 'owner');
@@ -146,6 +147,22 @@ it('A-IDN-13: Discord discloses a non-secret question only to its responsible us
   expect((await list()).items).toHaveLength(1);
   const repeat = 'This response was already recorded. Check the request in OpenKit.';
   expect.soft(ok(await discord.deliver(core, answer)).data.content).toBe(repeat);
+  // A member who owns nothing answers their own question the same way, and nobody else reads it.
+  expect((await deliver('inspect', ofMember)).raw).not.toContain('Proceed with the report?');
+  const memberSession = (await openSession(core, 'member')).session;
+  const memberPairing = ok(await core.call('channel.discord.pair', {}, memberSession));
+  const byMember = async (name: string, fields: Record<string, string>) =>
+    ok(await discord.deliver(core, discord.command('4802', name, fields))).data.content;
+  await byMember('pair', { challenge: memberPairing.challenge });
+  const shown = await byMember('inspect', ofMember);
+  expect(shown).toContain('Proceed with the report?');
+  const memberAnswer = {
+    ...ofMember,
+    disclosure: /Disclosure: (\S+)/.exec(shown)![1]!,
+    answers,
+  };
+  expect(await byMember('answer', memberAnswer)).toBe('Response recorded.');
+  expect(await byMember('inspect', ofMember)).not.toContain('Proceed with the report?');
   await core.kill();
   const restarted = await startCore({ dataRoot, mode: 'server' });
   expect.soft(ok(await discord.deliver(restarted, answer)).data.content).toBe(repeat);
