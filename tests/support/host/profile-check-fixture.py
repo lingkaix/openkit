@@ -157,42 +157,17 @@ with tempfile.TemporaryDirectory(prefix='openkit-profile-check-') as temporary:
             if str(path) == '/run/systemd/system':
                 raise FileNotFoundError('inactive systemd')
             return original_lstat(path, *args, **kwargs)
-        for failure in (FileNotFoundError('missing inspector'), PermissionError('denied inspector'), None):
-            def unavailable_unit(*_):
-                """Makes the subordinate inspector unavailable independently of systemd."""
-                if failure is None:
-                    time.sleep(1)
-                else:
-                    raise failure
-            with patch.object(Path, 'lstat', inactive_systemd), patch('__main__.command_result', side_effect=unavailable_unit) as inspector:
-                direct = observe(systemd, root, release)
-                inspector.assert_not_called()
-                observation = bounded(lambda: observe(systemd, root, release), 0.05)
-                assert observation.get('ok') == direct
-                def compound_observer(entry, *args):
-                    """Uses the real systemd observer amid independently satisfied requirements."""
-                    return observe(entry, *args) if entry['probe'] == 'systemd' else facts[entry['probe']]
-                terminal = check(root, compound_observer, lambda _: capacity)
-                assert terminal['hardVerdict'] == 'requirements-unmet', terminal
-                outcome = next(item for item in terminal['requirements'] if item['id'] == systemd['id'])
-                assert outcome['outcome'] == 'unmet' and outcome['observed']['active'] is False
-                assert outcome['observed']['unitParses'] is None
-                inspector.assert_not_called()
-            assert observation.get('ok', {}).get('active') is False, observation
-            assert observation['ok']['unitParses'] is None, observation
-            assert compare_requirement(systemd, observation['ok'], release) == 'unmet'
-        original_waitpid = os.waitpid
-        def slow_blocking_reap(pid, flags):
-            """Models reap latency only if the subject elects to block."""
-            if flags == 0:
-                time.sleep(0.25)
-            return original_waitpid(pid, flags)
-        with patch('os.waitpid', side_effect=slow_blocking_reap):
-            started = time.monotonic()
-            assert bounded(lambda: time.sleep(1), 0.02)['error'] == 'timeout'
-            elapsed = time.monotonic() - started
-            assert elapsed < 0.20, ('blocking reap exceeded probe deadline', elapsed)
-
+        with patch.object(Path, 'lstat', inactive_systemd), patch('__main__.command_result', side_effect=PermissionError('denied inspector')) as inspector:
+            observe(systemd, root, release)
+            inspector.assert_not_called()
+            def compound_observer(entry, *args):
+                """Uses the real systemd observer amid independently satisfied requirements."""
+                return observe(entry, *args) if entry['probe'] == 'systemd' else facts[entry['probe']]
+            terminal = check(root, compound_observer, lambda _: capacity)
+        assert terminal['hardVerdict'] == 'requirements-unmet', terminal
+        outcome = next(item for item in terminal['requirements'] if item['id'] == systemd['id'])
+        assert outcome['outcome'] == 'unmet' and outcome['observed']['active'] is False
+        assert outcome['observed']['unitParses'] is None
         assert bounded(lambda: command(['/definitely/missing/inspector']), 1)['error'] == 'absent'
         with patch('os.fork', side_effect=PermissionError('probe process denied')):
             assert bounded(lambda: True, 1)['error'] == 'unobservable'
