@@ -74,6 +74,11 @@ import {
 } from './notebook.js';
 import { withNotebookGate } from './notebook-gate.js';
 import {
+  assertTouchedPathsUnchanged,
+  headCheckFailedError,
+  resolveEditBaseAsync,
+} from './notebook-rebase.js';
+import {
   type ActiveNotebookSuppressions,
   decidingHumanActor,
   expandSuppressionSourceRefs,
@@ -252,7 +257,18 @@ export function mapMemoryError(error: unknown): never {
   if (error instanceof NotebookError) {
     const status =
       error.code === 'invalid_request' ? 400 : error.code === 'recovery_required' ? 503 : 409;
-    throw new OperationError(error.code, error.message, status, { cause: error });
+    const details =
+      error.code === 'invalid_request' && error.diagnostics
+        ? { diagnostics: error.diagnostics }
+        : error.code === 'conflict' && error.currentRevision
+          ? { currentRevision: error.currentRevision }
+          : undefined;
+    throw new OperationError(
+      error.code,
+      error.message,
+      status,
+      details ? { cause: error, details } : { cause: error }
+    );
   }
   if (error instanceof StorageOperationRefusalError) {
     const status =
@@ -859,11 +875,13 @@ async function verifyProposalVersionInGitAsync(input: {
     changes.length === 1 ? base.files[changes[0]!.path] === undefined : null;
 
   const accepted = proposalState.decisions.find((entry) => entry.decision === 'accepted');
-  if (accepted?.publishedRevision) {
+  if (accepted?.publishedRevision && accepted.versionNumber === version.versionNumber) {
     await assertRevisionInHeadAncestryAsync(pinnedNotebook, accepted.publishedRevision);
     await verifyPublishedGitRevisionAsync(pinnedNotebook, accepted.publishedRevision, {
       proposalId: version.proposalId,
-      baseRevision: version.baseRevision,
+      ...(accepted.publishedRevision === version.proposedRevision
+        ? { baseRevision: version.baseRevision }
+        : { decidedRevision: version.proposedRevision }),
       producer: version.actor,
       sourceReferences: candidate.metadata.sourceReferences,
     });
@@ -1081,6 +1099,9 @@ function projectUserProposalDecisionResponse(
             contentDigest: verified.contentDigest,
             present: verified.changes.some(({ content }) => content !== null),
             notebookRevision: decision.publishedRevision,
+            ...(decision.publishedRevision !== verified.version.proposedRevision
+              ? { decidedRevision: verified.version.proposedRevision }
+              : {}),
           }
         : null,
   });
@@ -1316,6 +1337,7 @@ interface UserMemoryEdit {
     readonly knowledgeBaseId: string;
     readonly scopeSchemaText: string;
     readonly baseFiles: Readonly<Record<string, string>>;
+    readonly headFiles: Readonly<Record<string, string>>;
     readonly pointers: ReadonlyMap<string, SourcePointer>;
   }) => Promise<Readonly<Record<string, string | null>>>;
 }
@@ -1393,12 +1415,12 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
         changedPageIds: changedPaths.map((path) => path.slice(0, -3)),
       };
     }
-    if (loaded.notebookRevision !== baseRevision) {
-      throw new NotebookError('conflict', loaded.notebookRevision);
-    }
-
-    const baseFiles = (await loaded.notebook.readRevisionAsync(baseRevision)).files;
-    const rawSources = await loaded.notebook.readSourcePointersAsync(baseRevision);
+    const {
+      seenFiles: baseFiles,
+      headFiles,
+      headRevision,
+    } = await resolveEditBaseAsync(loaded.notebook, baseRevision, loaded.notebookRevision);
+    const rawSources = await loaded.notebook.readSourcePointersAsync(headRevision);
     const pointers = await decodeUserSourcePointers({
       userId,
       knowledgeBaseId: loaded.knowledgeBaseId,
@@ -1412,10 +1434,12 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
       knowledgeBaseId: loaded.knowledgeBaseId,
       scopeSchemaText: loaded.scopeSchemaText,
       baseFiles,
+      headFiles,
       pointers,
     });
 
     const changedPaths = Object.keys(rawChanges).sort();
+    assertTouchedPathsUnchanged(baseFiles, headFiles, changedPaths);
     const activeSuppressions = indexActiveSuppressions(
       'user',
       await readMemorySuppressionsAsync(dataRoot, userId, context.caller, context.signal)
@@ -1427,7 +1451,7 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
     }
 
     const normalizedChanges: Record<string, string | null> = Object.create(null);
-    const candidateFiles: Record<string, string> = { ...baseFiles };
+    const candidateFiles: Record<string, string> = { ...headFiles };
     for (const [path, content] of Object.entries(rawChanges)) {
       if (content === null) {
         normalizedChanges[path] = null;
@@ -1441,7 +1465,7 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
         delegation ? 'delegated' : 'user-authored',
         input.operation === 'knowledge.notebook.restore'
           ? undefined
-          : { actor: producer, previousContent: baseFiles[path] ?? null }
+          : { actor: producer, previousContent: headFiles[path] ?? null }
       );
       if (isNavigationFile(path)) {
         if (activeSuppressions.blocksWrite(path, normalized)) {
@@ -1468,7 +1492,7 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
     const validation = await validateMemoryCandidate({
       userId,
       loaded,
-      baseFiles,
+      baseFiles: headFiles,
       candidateFiles,
       pointers,
       suppressedPageIds: [...activeSuppressions.suppressedPageIds],
@@ -1486,17 +1510,18 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
       sourceReferences,
       externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
         loaded.notebook,
-        baseRevision,
-        { actorRef: producer, ingress: context.ingress }
+        headRevision,
+        { actorRef: producer, ingress: context.ingress },
+        headRevision === baseRevision ? [] : [baseRevision]
       ),
     };
     const candidateRevision = await loaded.notebook.prepareAsync({
-      baseRevision,
+      baseRevision: headRevision,
       changes: normalizedChanges,
       metadata,
     });
     await loaded.notebook.verifyCandidateForPublishAsync({
-      baseRevision,
+      baseRevision: headRevision,
       candidateRevision,
     });
     await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), context.signal);
@@ -1508,7 +1533,7 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
       ownerScope,
       requestId,
       inputDigest,
-      baseRevision,
+      baseRevision: headRevision,
       candidateRevision,
       producer,
       authority,
@@ -1548,7 +1573,7 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
         responseId: candidateRevision,
         committedRevision: candidateRevision,
         authority,
-        expectedHead: { knowledgeBaseId: loaded.knowledgeBaseId, notebookCommit: baseRevision },
+        expectedHead: { knowledgeBaseId: loaded.knowledgeBaseId, notebookCommit: headRevision },
         nextHead: { knowledgeBaseId: loaded.knowledgeBaseId, notebookCommit: candidateRevision },
         semanticInput,
         audits,
@@ -1561,9 +1586,9 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
         .catch(() => undefined);
     }
 
-    const committedChangedPaths = diffNotebookContentPaths(baseFiles, candidateFiles);
+    const committedChangedPaths = diffNotebookContentPaths(headFiles, candidateFiles);
     return {
-      baseRevision: committed.value.baseRevision ?? baseRevision,
+      baseRevision: committed.value.baseRevision ?? headRevision,
       notebookRevision: committed.value.notebookRevision,
       changedPageIds: committedChangedPaths.map((path) => path.slice(0, -3)),
     };
@@ -2748,6 +2773,13 @@ export function createUserMemoryOperationImplementations(dependencies: {
           },
           context,
           computeChanges: async (loadedInner) => {
+            if (input.pageIds?.length) {
+              assertTouchedPathsUnchanged(
+                loadedInner.baseFiles,
+                loadedInner.headFiles,
+                input.pageIds.map((id) => pathForPageId(id))
+              );
+            }
             const loaded = await loadExistingUserMemoryAsync(
               dataRoot,
               userId,
@@ -2972,69 +3004,133 @@ export function createUserMemoryOperationImplementations(dependencies: {
                 readonly sourceReferences: readonly string[];
               }[]
             | undefined;
+          let expectedHeadRevision = verified.version.baseRevision;
+          let publishedRevision = verified.version.proposedRevision;
+          let decidedRevision: string | undefined;
           if (input.decision === 'accepted') {
-            if (loaded.notebookRevision !== verified.version.baseRevision) {
-              throw new NotebookError('conflict');
+            const headRevision = loaded.notebookRevision;
+            expectedHeadRevision = headRevision;
+            const headMoved = headRevision !== verified.version.baseRevision;
+            const headFiles = headMoved
+              ? await loaded.notebook.readContentAsync(headRevision)
+              : selected.baseFiles;
+            if (headMoved) {
+              assertTouchedPathsUnchanged(selected.baseFiles, headFiles, selected.paths);
+            } else {
+              await loaded.notebook.verifyCandidateForPublishAsync({
+                baseRevision: verified.version.baseRevision,
+                candidateRevision: verified.version.proposedRevision,
+              });
             }
-            await loaded.notebook.verifyCandidateForPublishAsync({
-              baseRevision: verified.version.baseRevision,
-              candidateRevision: verified.version.proposedRevision,
-            });
+            const targetFiles: Record<string, string> = headMoved
+              ? { ...headFiles }
+              : { ...selected.candidateFiles };
+            const rebasedChanges: Record<string, string | null> = Object.create(null);
+            if (headMoved) {
+              for (const change of verified.changes) {
+                rebasedChanges[change.path] = change.content;
+                if (change.content === null) {
+                  delete targetFiles[change.path];
+                } else {
+                  targetFiles[change.path] = change.content;
+                }
+              }
+            }
             const forgetRemovedIds =
               proposalState.kind === 'forget'
                 ? selected.paths
                     .filter(
                       (path) =>
                         !isNavigationFile(path) &&
-                        selected.candidateFiles[path] === undefined &&
-                        selected.baseFiles[path] !== undefined
+                        targetFiles[path] === undefined &&
+                        headFiles[path] !== undefined
                     )
                     .map((path) => path.slice(0, -'.md'.length))
                 : [];
-            await validateUserProposalCandidateAsync({
-              dataRoot,
-              loaded,
-              userId,
-              caller: context.caller,
-              baseRevision: verified.version.baseRevision,
-              baseFiles: selected.baseFiles,
-              candidateFiles: selected.candidateFiles,
-              changedPaths: selected.paths,
-              sourceReferences: verified.metadata.sourceReferences,
-              extraSuppressedPageIds: forgetRemovedIds,
-              signal: context.signal,
-            });
+            try {
+              await validateUserProposalCandidateAsync({
+                dataRoot,
+                loaded,
+                userId,
+                caller: context.caller,
+                baseRevision: headRevision,
+                baseFiles: headFiles,
+                candidateFiles: targetFiles,
+                changedPaths: selected.paths,
+                sourceReferences: verified.metadata.sourceReferences,
+                extraSuppressedPageIds: forgetRemovedIds,
+                signal: context.signal,
+              });
+            } catch (error) {
+              if (error instanceof NotebookError && error.code === 'invalid_request') {
+                const detail = error.diagnostics?.length
+                  ? ` (${error.diagnostics.join(', ')})`
+                  : '';
+                throw headCheckFailedError(
+                  `Proposal cannot be published on the current notebook revision${detail}.`,
+                  verified.changedPageIds
+                );
+              }
+              throw error;
+            }
             if (proposalState.kind === 'forget') {
               const removedPaths = selected.paths.filter(
                 (path) =>
                   !isNavigationFile(path) &&
-                  selected.candidateFiles[path] === undefined &&
-                  selected.baseFiles[path] !== undefined
+                  targetFiles[path] === undefined &&
+                  headFiles[path] !== undefined
               );
               if (removedPaths.length === 0) {
                 throw new NotebookError('invalid_request');
               }
               const removedIds = new Set(removedPaths.map((path) => path.slice(0, -'.md'.length)));
-              for (const [path, content] of Object.entries(selected.candidateFiles)) {
+              for (const [path, content] of Object.entries(targetFiles)) {
                 if (
                   isNavigationFile(path) &&
                   navigationLinksSuppressedPage(path, content, removedIds)
                 ) {
-                  throw new NotebookError('invalid_request');
+                  throw headCheckFailedError(
+                    'Proposal cannot be published because navigation still links to a forgotten page.',
+                    verified.changedPageIds
+                  );
                 }
               }
               forgetSuppressPages = removedPaths.map((path) => {
-                const baseText = selected.baseFiles[path]!;
+                const baseText = headFiles[path]!;
                 const parsed = parseOkfDocument({ path, content: baseText });
                 return {
                   pageId: path.slice(0, -'.md'.length),
-                  lastRevision: verified.version.baseRevision,
+                  lastRevision: headRevision,
                   pageDigest: sha256Digest(baseText),
                   sourceReferences: parsed.ok
                     ? (extractOkfSourceReferences(parsed.document) ?? [])
                     : [],
                 };
               });
+            }
+            if (headMoved) {
+              const headInspected = await loaded.notebook.inspectRevisionAsync(headRevision);
+              const rebasedMetadata: NotebookCommitMetadata = {
+                summary: verified.metadata.summary,
+                producer: verified.metadata.producer,
+                authority: verified.metadata.authority,
+                changeRequest: verified.metadata.changeRequest,
+                sourceReferences: [...verified.metadata.sourceReferences],
+                decidedRevision: verified.version.proposedRevision,
+                externallyInfluenced:
+                  verified.metadata.externallyInfluenced !== false ||
+                  headInspected.metadata.externallyInfluenced !== false,
+              };
+              publishedRevision = await loaded.notebook.prepareAsync({
+                baseRevision: headRevision,
+                changes: rebasedChanges,
+                metadata: rebasedMetadata,
+              });
+              await loaded.notebook.verifyCandidateForPublishAsync({
+                baseRevision: headRevision,
+                candidateRevision: publishedRevision,
+              });
+              decidedRevision = verified.version.proposedRevision;
             }
             await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), context.signal);
           }
@@ -3048,8 +3144,9 @@ export function createUserMemoryOperationImplementations(dependencies: {
                   ...baseCommand,
                   ...(input.decision === 'accepted'
                     ? {
-                        expectedHeadRevision: verified.version.baseRevision,
-                        publishedRevision: verified.version.proposedRevision,
+                        expectedHeadRevision,
+                        publishedRevision,
+                        ...(decidedRevision === undefined ? {} : { decidedRevision }),
                         sourceReferences: [...verified.metadata.sourceReferences],
                         ...(forgetSuppressPages ? { suppressPages: forgetSuppressPages } : {}),
                       }

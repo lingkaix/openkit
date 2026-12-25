@@ -184,17 +184,28 @@ async function reportOnSchema(
     { workspaceId, caller, includeProposals: true },
     { signal }
   );
-  const current = proposals
+  const openProposals = proposals
     .filter(({ status }) => status === 'pending' || status === 'deferred')
-    .map(({ latestVersion }) => latestVersion)
-    // A Proposal for an earlier revision can never be accepted, so no schema matters to it.
-    .filter(({ baseRevision }) => baseRevision === revision);
-  const inspected = await Promise.all(
-    current.map(async (version) => {
+    .map(({ latestVersion }) => latestVersion);
+  const headEntries = openProposals.some(({ baseRevision }) => baseRevision !== revision)
+    ? (await notebook.notebook.inspectRevisionAsync(revision)).entries
+    : null;
+  const inspectedAll = await Promise.all(
+    openProposals.map(async (version) => {
       const [meta, changedPaths] = await Promise.all([
         notebook.notebook.inspectRevisionAsync(version.proposedRevision),
         notebook.notebook.changedPagePathsAsync(version.baseRevision, version.proposedRevision),
       ]);
+      if (changedPaths.some((path) => notebook.suppressions.suppressedPaths.has(path))) {
+        return null;
+      }
+      if (version.baseRevision !== revision) {
+        const baseEntries = (await notebook.notebook.inspectRevisionAsync(version.baseRevision))
+          .entries;
+        if (changedPaths.some((path) => baseEntries[path] !== headEntries?.[path])) {
+          return null;
+        }
+      }
       return {
         version,
         changedPaths,
@@ -209,6 +220,8 @@ async function reportOnSchema(
       };
     })
   );
+  const inspected = inspectedAll.filter((entry) => entry !== null);
+  const current = inspected;
   const { knowledgeBaseId, ownerScope } = notebook;
   const seen = await compareForReader(
     {

@@ -41,9 +41,20 @@ import {
   NotebookError,
   validateNotebookFiles,
 } from './notebook.js';
-import { checkNotebookEdit, extractPageSourceRefs, pageScopeOf } from './notebook-edit.js';
+import {
+  checkNotebookEdit,
+  extractPageSourceRefs,
+  pageScopeOf,
+  resolveReferenceChecks,
+  validateNotebookOffMain,
+} from './notebook-edit.js';
 import { withNotebookGate } from './notebook-gate.js';
 import { type NotebookPages, openNotebook, readStoredNotebook } from './notebook-pages.js';
+import {
+  assertTouchedPathsUnchanged,
+  headCheckFailedError,
+  resolveEditBaseAsync,
+} from './notebook-rebase.js';
 import {
   assertValidMaskReason,
   decidingHumanActor,
@@ -594,24 +605,28 @@ async function prepareEdit(
   loaded: LoadedNotebook,
   edit: NotebookCopy,
   authority: NotebookCommitMetadata['authority'],
-  suppressionsInput: readonly NotebookSuppressionRecord[]
+  suppressionsInput: readonly NotebookSuppressionRecord[],
+  options?: { readonly allowRebase?: boolean }
 ) {
   const { head, notebook, scopeSchemaText } = loaded;
   const { baseRevision, context, requestId, summary } = edit;
   const producer = context.actorRef;
-  if (head.notebookCommit !== baseRevision)
-    throw new NotebookError('conflict', head.notebookCommit);
+  const headCommit = head.notebookCommit;
+  if (!options?.allowRebase && headCommit !== baseRevision)
+    throw new NotebookError('conflict', headCommit);
+  const { seenFiles, headFiles } = await resolveEditBaseAsync(notebook, baseRevision, headCommit);
+  assertTouchedPathsUnchanged(seenFiles, headFiles, Object.keys(edit.changes));
   const suppressions = indexActiveSuppressions('server-knowledge', suppressionsInput);
   const blocked = Object.entries(edit.changes)
     .filter(([path, content]) => suppressions.blocksWrite(path, content))
     .map(([path]) => path.slice(0, -'.md'.length));
   if (blocked.length > 0) throw suppressedPageConflictError(blocked);
-  const sources = decodeSources(loaded, await notebook.readSourcePointersAsync(baseRevision));
+  const sources = decodeSources(loaded, await notebook.readSourcePointersAsync(headCommit));
   const { changes, sourceReferences } = await checkNotebookEdit({
     ownerScope: SERVER_SCOPE,
     knowledgeBaseId: head.knowledgeBaseId,
     scopeSchemaText,
-    baseFiles: await notebook.readContentAsync(baseRevision),
+    baseFiles: headFiles,
     changes: edit.changes,
     sources,
     reviewState: 'delegated',
@@ -628,7 +643,7 @@ async function prepareEdit(
   const semanticInput = { baseRevision, summary, changes: edit.changes, authority };
   const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
   const candidateRevision = await notebook.prepareAsync({
-    baseRevision,
+    baseRevision: headCommit,
     changes,
     metadata: {
       summary,
@@ -636,12 +651,16 @@ async function prepareEdit(
       producer,
       authority,
       sourceReferences: [...sourceReferences],
-      externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(notebook, baseRevision, {
-        actorRef: producer,
-      }),
+      externallyInfluenced: await resolveInheritedNotebookInfluenceAsync(
+        notebook,
+        headCommit,
+        { actorRef: producer },
+        headCommit !== baseRevision ? [baseRevision] : []
+      ),
     },
   });
   return {
+    commitBaseRevision: headCommit,
     changes,
     sourceReferences: [...sourceReferences],
     semanticInput,
@@ -680,18 +699,14 @@ export async function publishMaintainedServerNotebook(
       return { notebookRevision: earlier.value.notebookRevision };
     }
     const currentSuppressions = (await readRow(scope)).suppressions;
-    const { candidateRevision, inputDigest, sourceReferences } = await prepareEdit(
-      loaded,
-      edit,
-      authority,
-      currentSuppressions
-    );
+    const { commitBaseRevision, candidateRevision, inputDigest, sourceReferences } =
+      await prepareEdit(loaded, edit, authority, currentSuppressions, { allowRebase: true });
     assertCurrent();
     const admission = {
       ownerScope: SERVER_SCOPE,
       requestId,
       inputDigest,
-      baseRevision,
+      baseRevision: commitBaseRevision,
       candidateRevision,
       producer: context.actorRef,
       authority,
@@ -1068,8 +1083,8 @@ export async function decideServerProposal(
     }
 
     const inspected = await readProposedVersionPages(loaded, targetVersion);
+    const suppressions = indexActiveSuppressions('server-knowledge', existingRow.suppressions);
     if (decision.decision !== 'rejected') {
-      const suppressions = indexActiveSuppressions('server-knowledge', existingRow.suppressions);
       const blockedIds = findProposalSuppressedPageIds({
         suppressions,
         pageScopeId: pageScopeOf(SERVER_SCOPE, loaded.head.knowledgeBaseId),
@@ -1079,11 +1094,108 @@ export async function decideServerProposal(
       });
       if (blockedIds.length > 0) throw suppressedPageConflictError(blockedIds);
     }
+    let expectedHeadRevision = targetVersion.baseRevision;
+    let publishedRevision = targetVersion.proposedRevision;
+    let decidedRevision: string | undefined;
     if (decision.decision === 'accepted') {
-      await loaded.notebook.verifyCandidateForPublishAsync({
-        baseRevision: targetVersion.baseRevision,
-        candidateRevision: targetVersion.proposedRevision,
-      });
+      const headCommit = loaded.head.notebookCommit;
+      const versionBase = targetVersion.baseRevision;
+      const versionCandidate = targetVersion.proposedRevision;
+      expectedHeadRevision = headCommit;
+      if (headCommit === versionBase) {
+        await loaded.notebook.verifyCandidateForPublishAsync({
+          baseRevision: versionBase,
+          candidateRevision: versionCandidate,
+        });
+        publishedRevision = versionCandidate;
+      } else {
+        const headFiles = await loaded.notebook.readContentAsync(headCommit);
+        assertTouchedPathsUnchanged(inspected.before, headFiles, inspected.paths);
+        const patch: Record<string, string | null> = Object.create(null);
+        const rebasedFiles: Record<string, string> = { ...headFiles };
+        for (const path of inspected.paths) {
+          if (Object.hasOwn(inspected.after, path)) {
+            patch[path] = inspected.after[path]!;
+            rebasedFiles[path] = inspected.after[path]!;
+          } else {
+            patch[path] = null;
+            delete rebasedFiles[path];
+          }
+        }
+        const rawSources = await loaded.notebook.readSourcePointersAsync(headCommit);
+        const sources = decodeSources(loaded, rawSources);
+        const registeredSources = new Map(
+          [...sources].map(([id, { source }]) => [id, source.contentDigest])
+        );
+        const pageScopeId = pageScopeOf(SERVER_SCOPE, loaded.head.knowledgeBaseId);
+        const referencesByPage = new Map<string, readonly string[]>();
+        for (const path of inspected.paths) {
+          const text = rebasedFiles[path];
+          if (text !== undefined) {
+            referencesByPage.set(path.slice(0, -'.md'.length), extractPageSourceRefs(path, text));
+          }
+        }
+        const refCheck = await resolveReferenceChecks({
+          ownerScope: SERVER_SCOPE,
+          pageScopeId,
+          filesForPins: rebasedFiles,
+          readableSources: registeredSources,
+          referencesByPage,
+          readableWork: null,
+        });
+        if (refCheck.invalidReferences.length > 0) {
+          throw headCheckFailedError(
+            'Proposal cannot be published on the current notebook revision because a referenced source is no longer available.'
+          );
+        }
+        const validation = await validateNotebookOffMain(
+          {
+            ownerScope: SERVER_SCOPE,
+            pageScopeId,
+            baseFiles: headFiles,
+            candidateFiles: rebasedFiles,
+            scopeSchemaText: loaded.scopeSchemaText,
+            registeredSources,
+            resolvedReferences: refCheck.resolvedReferences,
+            suppressedPageIds: [...suppressions.suppressedPageIds],
+          },
+          signal
+        );
+        if (validation.errors.length > 0) {
+          const codes = [...new Set(validation.errors.map(({ code }) => code))];
+          throw headCheckFailedError(
+            `Proposal cannot be published on the current notebook revision: ${codes.join(', ')}.`
+          );
+        }
+        const versionMeta = (await loaded.notebook.inspectRevisionAsync(versionCandidate)).metadata;
+        const externallyInfluenced = await resolveInheritedNotebookInfluenceAsync(
+          loaded.notebook,
+          headCommit,
+          { actorRef: targetVersion.actor },
+          [versionCandidate]
+        );
+        publishedRevision = await loaded.notebook.prepareAsync({
+          baseRevision: headCommit,
+          changes: patch,
+          metadata: {
+            summary: versionMeta.summary,
+            changeRequest: {
+              requestId: decision.requestId,
+              inputDigest: `sha256:${sha256CanonicalJson(semanticInput)}`,
+            },
+            producer: targetVersion.actor,
+            authority: { kind: 'proposal', proposalId: decision.proposalId },
+            decidedRevision: versionCandidate,
+            sourceReferences: [...inspected.sourceReferences],
+            externallyInfluenced,
+          },
+        });
+        await loaded.notebook.verifyCandidateForPublishAsync({
+          baseRevision: headCommit,
+          candidateRevision: publishedRevision,
+        });
+        decidedRevision = versionCandidate;
+      }
       await fileWorkerSyncTree(repositoryOf(dataRoot), signal);
     }
 
@@ -1094,8 +1206,9 @@ export async function decideServerProposal(
         ...baseCommand,
         ...(decision.decision === 'accepted'
           ? {
-              expectedHeadRevision: targetVersion.baseRevision,
-              publishedRevision: targetVersion.proposedRevision,
+              expectedHeadRevision,
+              publishedRevision,
+              ...(decidedRevision ? { decidedRevision } : {}),
               sourceReferences: [...inspected.sourceReferences],
             }
           : {}),
@@ -1404,16 +1517,22 @@ export async function restoreServerNotebookPagesAsync(
       };
     }
 
-    if (loaded.head.notebookCommit !== input.baseRevision) {
-      throw new NotebookError('conflict', loaded.head.notebookCommit);
-    }
-    await loaded.notebook.assertPublishedAncestryAsync(input.baseRevision);
+    const headCommit = loaded.head.notebookCommit;
+    const { seenFiles: baseFiles, headFiles } = await resolveEditBaseAsync(
+      loaded.notebook,
+      input.baseRevision,
+      headCommit
+    );
     await loaded.notebook.assertPublishedAncestryAsync(input.fromRevision);
+    assertTouchedPathsUnchanged(
+      baseFiles,
+      headFiles,
+      input.pageIds.map((id) => `${id}.md`)
+    );
 
-    const [baseFiles, fromFiles, rawSources] = await Promise.all([
-      loaded.notebook.readContentAsync(input.baseRevision),
+    const [fromFiles, rawSources] = await Promise.all([
       loaded.notebook.readContentAsync(input.fromRevision),
-      loaded.notebook.readSourcePointersAsync(input.baseRevision),
+      loaded.notebook.readSourcePointersAsync(headCommit),
     ]);
     const suppressions = indexActiveSuppressions('server-knowledge', existingRow.suppressions);
     const blockedIds = input.pageIds.filter((id) => {
@@ -1457,7 +1576,7 @@ export async function restoreServerNotebookPagesAsync(
       ownerScope: SERVER_SCOPE,
       knowledgeBaseId: loaded.head.knowledgeBaseId,
       scopeSchemaText: loaded.scopeSchemaText,
-      baseFiles,
+      baseFiles: headFiles,
       changes,
       sources,
       reviewState: 'user-authored',
@@ -1466,7 +1585,7 @@ export async function restoreServerNotebookPagesAsync(
     });
     const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
     const candidateRevision = await loaded.notebook.prepareAsync({
-      baseRevision: loaded.head.notebookCommit,
+      baseRevision: headCommit,
       changes: checked.changes,
       metadata: {
         summary: input.summary,
@@ -1478,7 +1597,7 @@ export async function restoreServerNotebookPagesAsync(
       },
     });
     await loaded.notebook.verifyCandidateForPublishAsync({
-      baseRevision: loaded.head.notebookCommit,
+      baseRevision: headCommit,
       candidateRevision,
     });
     await fileWorkerSyncTree(repositoryOf(dataRoot), scope.signal);
@@ -1488,7 +1607,7 @@ export async function restoreServerNotebookPagesAsync(
       ownerScope: SERVER_SCOPE,
       requestId: input.requestId,
       inputDigest,
-      baseRevision: loaded.head.notebookCommit,
+      baseRevision: headCommit,
       candidateRevision,
       producer: actor,
       authority,
@@ -1541,14 +1660,14 @@ export async function restoreServerNotebookPagesAsync(
       await followHead(dataRoot, committed.value.head.notebookCommit);
     }
     const after = await loaded.notebook.readContentAsync(committed.value.notebookRevision);
-    const changedPageIds = [...new Set([...Object.keys(baseFiles), ...Object.keys(after)])]
-      .filter((path) => !path.startsWith('@sources/') && baseFiles[path] !== after[path])
+    const changedPageIds = [...new Set([...Object.keys(headFiles), ...Object.keys(after)])]
+      .filter((path) => !path.startsWith('@sources/') && headFiles[path] !== after[path])
       .map((path) => path.slice(0, -'.md'.length))
       .sort(compareCodeUnits);
     return {
       outcome: 'published',
       ownerScope: SERVER_SCOPE,
-      baseRevision: committed.value.baseRevision ?? input.baseRevision,
+      baseRevision: committed.value.baseRevision ?? headCommit,
       notebookRevision: committed.value.notebookRevision,
       changedPageIds,
       receiptRef: {

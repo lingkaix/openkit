@@ -23,6 +23,7 @@ import type {
 import { pageBytesContainCredentialPattern } from './credential-review.js';
 import type { NotebookHeadRecord, NotebookSuppressionRecord } from './knowledge-records.js';
 import { type KnowledgeNotebook, NotebookError } from './notebook.js';
+import { changedPageConflictError } from './notebook-rebase.js';
 import {
   extractOkfSourceReferences,
   parseKnowledgePageSourceReference,
@@ -377,7 +378,7 @@ export async function suppressNotebookPageAsync(input: {
   const baseBytes = seenAtBase[pagePath];
   const headBytes = headFiles[pagePath];
   if (baseBytes !== headBytes) {
-    throw new NotebookError('conflict', input.head.notebookCommit);
+    throw changedPageConflictError([pagePath]);
   }
 
   let lastRevision: string;

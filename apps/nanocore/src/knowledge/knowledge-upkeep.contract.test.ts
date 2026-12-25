@@ -311,7 +311,8 @@ it('knowledge.schema.preview: checks pages, Sources, indexes and pending Proposa
       })
     ).proposal.id;
   };
-  await propose('stale', 'Observation');
+  const moved = await propose('harbour', 'Observation');
+  const earlierOpen = await propose('beacon', 'Observation');
   await write('harbour', text('Harbour', 'It opens at six.'));
   const pending = await propose('tide', 'Observation');
   const current = await schema();
@@ -326,10 +327,13 @@ it('knowledge.schema.preview: checks pages, Sources, indexes and pending Proposa
       diagnostics: [],
     }))
   );
-  // Nobody can accept a Proposal for an earlier revision, so only the other one counts.
+  // Under A-KNW-26, a Proposal whose page moved cannot be accepted, while an earlier Proposal on an
+  // untouched page can still be accepted and must be checked against the candidate schema.
+  const expectedOpenIds = [earlierOpen, pending];
+  expect(moved).toMatch(/^kp_[a-f0-9]{64}$/);
   expect(family(same, 'proposals')).toMatchObject({
     complete: true,
-    records: [{ id: pending, status: 'valid' }],
+    records: expectedOpenIds.map((id) => ({ id, status: 'valid' })),
   });
   // Work selected the page before. That record is history, also when the schema would refuse the page.
   const { id: threadId } = ok(await call('thread.create', { name: 'Trip' }));
@@ -368,7 +372,7 @@ it('knowledge.schema.preview: checks pages, Sources, indexes and pending Proposa
   const refused = [{ code: 'scope_schema.type_not_allowed', field: 'type' }];
   const narrower = await preview(withoutType(current, 'Observation'));
   expect(family(narrower, 'proposals')).toMatchObject({
-    records: [{ id: pending, status: 'needs-review', diagnostics: refused }],
+    records: expectedOpenIds.map((id) => ({ id, status: 'needs-review', diagnostics: refused })),
   });
   const fewer = await preview(withoutType(current, 'KnowledgePage'));
   expect(fewer.records[1]).toEqual({
