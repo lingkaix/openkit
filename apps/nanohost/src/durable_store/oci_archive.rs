@@ -222,6 +222,8 @@ pub enum AcquisitionError {
     Backend,
     /// An OCI result is malformed, oversized, over-layered, or unverifiable.
     InvalidOciResult,
+    /// A tar archive contains a PAX, GNU, or other unsupported extended header.
+    UnsupportedArchiveHeader,
     /// A private filesystem operation failed.
     Io(ImageIoFailure),
     /// The manifest content type is outside the closed image and index set.
@@ -246,6 +248,7 @@ impl AcquisitionError {
             }
             Self::DigestMismatch => "image.acquire digest mismatch",
             Self::InvalidOciResult => "image.acquire invalid OCI result",
+            Self::UnsupportedArchiveHeader => "unsupported archive header",
             Self::UnsupportedManifest => "unsupported manifest media type",
             Self::NoHostPlatform => "image index has no host platform",
             Self::AmbiguousHostPlatform => "image index host platform is ambiguous",
@@ -875,6 +878,9 @@ pub fn next_tar_header<R: Read>(archive: &mut R) -> Result<Option<TarHeader>, Ac
     let actual_checksum: u64 = checksum_header.iter().map(|byte| u64::from(*byte)).sum();
     if stored_checksum != actual_checksum {
         return Err(AcquisitionError::InvalidOciResult);
+    }
+    if matches!(header[156], b'x' | b'g' | b'L' | b'K' | b'S' | b'V' | b'X') {
+        return Err(AcquisitionError::UnsupportedArchiveHeader);
     }
     let name = tar_text(&header[0..100])?;
     let prefix = tar_text(&header[345..500])?;

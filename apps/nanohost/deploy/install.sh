@@ -385,10 +385,14 @@ def load_bundle(root):
     return profile, release
 
 
+def archive_filename(release):
+    return f"openkit-nanohost-{release['tag']}-linux-{release['architecture']}.tar.gz"
+
+
 def archive_identity(root, release):
     """Binds extracted bytes to the complete adjacent archive without extracting or writing it."""
     prefix = f"openkit-nanohost-{release['tag']}-linux-{release['architecture']}"
-    archive = root.parent / (prefix + '.tar.gz')
+    archive = root.parent / archive_filename(release)
     fd = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
@@ -410,12 +414,15 @@ def archive_identity(root, release):
                 matched.add(name)
                 actual = archive_stream.extractfile(member)
                 expected = root / name
-                with expected.open('rb') as source:
-                    while block := actual.read(65536):
-                        if source.read(len(block)) != block:
+                try:
+                    with expected.open('rb') as source:
+                        while block := actual.read(65536):
+                            if source.read(len(block)) != block:
+                                raise ValueError('archive bytes mismatch')
+                        if source.read(1):
                             raise ValueError('archive bytes mismatch')
-                    if source.read(1):
-                        raise ValueError('archive bytes mismatch')
+                except FileNotFoundError:
+                    raise ValueError('bundle file vanished during archive check')
             if matched != set(release['files']):
                 raise ValueError('archive file set mismatch')
         return digest.hexdigest()
@@ -663,8 +670,13 @@ def machine_identity():
     return sha(data)
 
 
+_last_archive_reason = None
+
+
 def check(root, observer=observe, resource_observer=resources):
     """Returns one terminal requirement object; a mismatch wins over incomplete observations."""
+    global _last_archive_reason
+    _last_archive_reason = None
     result = dict(schemaVersion=2, profileId=None, profileDigest=None, productCommit=None, archiveSha256=None, machineIdentityDigest=None, machineObservationDigest=sha(b'[]'), checkedAt=datetime.datetime.now(datetime.timezone.utc).isoformat().replace('+00:00', 'Z'), hardVerdict='cannot-check', recommendationObservation='cannot-check', requirements=[])
     loaded = bounded(lambda: load_bundle(root), 30)
     if 'ok' not in loaded:
@@ -672,6 +684,9 @@ def check(root, observer=observe, resource_observer=resources):
     profile, release = loaded['ok']
     result.update(profileId=profile['profileId'], profileDigest=release['profileDigest'], productCommit=release['productCommit'])
     archive = bounded(lambda: archive_identity(root, release), 30)
+    if archive.get('error') == 'absent':
+        archive_name = archive_filename(release)
+        _last_archive_reason = f'archive-missing={archive_name}: keep {archive_name} beside the extracted directory'
     identity = bounded(machine_identity, 5)
     result['archiveSha256'] = archive.get('ok')
     result['machineIdentityDigest'] = identity.get('ok')
@@ -710,6 +725,8 @@ if __name__ == '__main__':
         sys.exit(1)
     result = check(root)
     print('HOST_CHECK_RESULT:' + compact(result))
+    if _last_archive_reason is not None:
+        print('HOST_CHECK_REASON:' + _last_archive_reason)
     sys.exit(0 if result['hardVerdict'] == 'requirements-met' else 1)
 HOST_CHECK_PY
   }
@@ -723,20 +740,37 @@ HOST_CHECK_PY
     [ "$host_status" = 0 ] && [ "$host_output" = HOST_CHECK_VERIFIED ]
     return $?
   fi
+  host_reason=
   # Accept only a completed internal frame, never startup diagnostics or partial output.
   case "$host_status:$host_output" in
     0:HOST_CHECK_RESULT:*|1:HOST_CHECK_RESULT:*)
       host_output=${host_output#HOST_CHECK_RESULT:}
       case "$host_output" in
         *'
-'*|'') host_output= ;;
+HOST_CHECK_REASON:'*)
+          host_reason=${host_output#*'
+HOST_CHECK_REASON:'}
+          host_output=${host_output%%'
+HOST_CHECK_REASON:'*} ;;
+      esac
+      case "$host_output" in
+        *'
+'*|'') host_output=; host_reason= ;;
         '{"schemaVersion":2,'*'}') ;;
-        *) host_output= ;;
-      esac ;;
+        *) host_output=; host_reason= ;;
+      esac
+      case "$host_reason" in
+        *'
+'*) host_output=; host_reason= ;;
+      esac
+      if [ "$host_status" = 0 ] && [ -n "$host_reason" ]; then
+        host_output=; host_reason=
+      fi ;;
     *) host_output= ;;
   esac
   if [ -z "$host_output" ]; then
     host_status=1
+    host_reason=
     host_output='{"schemaVersion":2,"profileId":null,"profileDigest":null,"productCommit":null,"archiveSha256":null,"machineIdentityDigest":null,"machineObservationDigest":"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945","checkedAt":null,"hardVerdict":"cannot-check","recommendationObservation":"cannot-check","requirements":[]}'
   fi
   if [ "${1-}" = --installation-check ]; then
@@ -745,6 +779,7 @@ HOST_CHECK_PY
       *)
         printf '%s\n' 'package=pass'
         if [ "$host_status" -ne 0 ]; then
+          if [ -n "$host_reason" ]; then printf '%s\n' "$host_reason" >&2; fi
           case "$host_output" in
             *'"hardVerdict":"requirements-unmet",'*) printf '%s\n' 'host-prerequisites=requirements-unmet' >&2 ;;
             *) printf '%s\n' 'host-prerequisites=cannot-check' >&2 ;;
@@ -752,6 +787,7 @@ HOST_CHECK_PY
         fi ;;
     esac
   else
+    if [ -n "$host_reason" ]; then printf '%s\n' "$host_reason" >&2; fi
     printf '%s\n' "$host_output"
   fi
   return "$host_status"

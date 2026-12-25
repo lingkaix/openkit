@@ -371,6 +371,8 @@ NanoCore cannot stop a machine that runs after all. Its Workers could still use 
 
 Published OpenKit image digests in release notes name multi-platform Open Container Initiative (OCI) image indexes. NanoHost accepts an index digest for registry preparation and for `image import`, verifies the index, and stores the one image manifest for the host platform; it fails when the index has no single manifest for that platform.
 
+`nanohost image import` accepts only an uncompressed plain `ustar` OCI image layout `.tar` archive containing regular files and directories with relative paths (`oci-layout`, `index.json`, and `blobs/sha256/...`, without a leading `./`). Compressed archives (such as `.tar.gz`), Docker-save tarballs without OCI layout files, symlinks, and archives containing PAX (`x`/`g`) or GNU (`L`/`K`) extended headers are refused with their reason on stderr. If a packaging tool emits PAX or extended headers, repack the extracted OCI layout directory as plain `ustar` (for example `tar --format=ustar -cf /absolute/path/worker.oci.tar -C /path/to/oci-layout oci-layout index.json blobs`).
+
 Use these commands on the selected NanoHost only with authorized host administrator access. They operate on `/var/lib/openkit/nanohost-images` and do not read transport credentials, connect to NanoCore or start the service:
 
 ```bash

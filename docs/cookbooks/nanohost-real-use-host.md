@@ -20,7 +20,7 @@ Never write tokens, cookies, private keys, or raw credential material into the r
 
 For a persistent installed, enrolled host taking a later release, use the [operator Skill replacement procedure](../../skills/openkit-ops/references/nanocore-operations.en.md#replace-an-installed-nanohost-release). Have an external Agent with authorized host tools preserve identity, enrollment and retained data. Do not run this fixture's bring-up or teardown on that persistent target. The fixture teardown contract below remains unchanged.
 
-From the repository root, provision the only allowed host correction and then assert every admitted fact:
+From the repository root, provision the only allowed host correction and then assert every admitted fact. Keep the original `openkit-nanohost-<tag>-linux-<arch>.tar.gz` archive beside the extracted candidate directory, or `./install.sh --check-host` returns `cannot-check` and reports `archive-missing` on stderr:
 
 ```bash
 pnpm host:provision a1

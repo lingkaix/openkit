@@ -658,3 +658,148 @@ test('packaging and the bundled checker derive identical libc needs from both ta
     rmSync(root, { force: true, recursive: true });
   }
 });
+
+test('host check names a missing adjacent archive on stderr without changing its JSON contract', () => {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-missing-archive-reason-'));
+  try {
+    writeHostProfileFixture(root, readFileSync('apps/nanohost/deploy/host-manifest.json'));
+    const bundle = join(root, 'bundle');
+    const installer = join(bundle, 'install.sh');
+    const archiveName = 'openkit-nanohost-v0.1.0-rc.1-linux-arm64.tar.gz';
+    const archivePath = join(root, archiveName);
+    const fakeBin = join(root, 'fake-bin');
+    mkdirSync(fakeBin);
+    const timer = join(fakeBin, 'timeout');
+    writeFileSync(
+      timer,
+      '#!/bin/sh\n[ "$1:$2:$3" = "-s:KILL:240" ] || exit 96\nshift 3\nexec "$@"\n'
+    );
+    chmodSync(timer, 0o755);
+
+    // Supply deterministic passing host facts so only the adjacent archive decides the verdict.
+    const passingFacts = JSON.stringify({
+      platform: { os: 'Linux', architecture: 'aarch64' },
+      systemd: { active: true, unitParses: true, slice: 'openkit-nanohost.slice' },
+      'service-principal': { user: 'root', capabilities: ['CAP_SYS_ADMIN', 'CAP_NET_ADMIN'] },
+      'cgroup-v2': { filesystem: 'cgroup2fs' },
+      namespaces: { names: ['mnt', 'net'] },
+      seccomp: { supported: true },
+      executable: { regularNonSymlink: true, executable: true },
+      'docker-version': { version: 'Docker version 28.0.4, build abcdef1' },
+      'git-version': { version: 'git version 2.55.0' },
+      resolver: { regularNonSymlink: true, usableNameserver: true, nameservers: ['1.1.1.1'] },
+      libc: { requiredSymbols: [], loaders: [], compatible: true },
+      ancestors: { ancestors: [{ path: '/', directory: true, uid: 0, mode: 493 }] },
+    });
+    const passingCapacity = JSON.stringify({
+      availableLogicalCpus: 4,
+      availableMemoryBytes: 16 * 1024 ** 3,
+      availableStorageBytes: 60 * 1024 ** 3,
+    });
+    const source = readFileSync(installer, 'utf8');
+    const instrumented = source
+      .replace('/usr/bin/timeout', process.platform === 'linux' ? '/usr/bin/timeout' : timer)
+      .replace(
+        "    data = read_regular(Path('/etc/machine-id'), 4096)",
+        "    data = b'0123456789abcdef0123456789abcdef\\n'"
+      )
+      .replace(
+        '    result = check(root)',
+        `    result = check(root, lambda entry, *_: json.loads(${JSON.stringify(passingFacts)})[entry['probe']], lambda _: json.loads(${JSON.stringify(passingCapacity)}))`
+      );
+    assert.notEqual(instrumented, source, 'fixture must instrument install.sh');
+    writeFileSync(installer, instrumented);
+
+    const release = JSON.parse(readFileSync(join(bundle, 'MANIFEST.json')));
+    writeFileSync(
+      join(bundle, 'SHA256SUMS'),
+      release.files
+        .filter((name) => name !== 'SHA256SUMS')
+        .map(
+          (name) =>
+            `${createHash('sha256')
+              .update(readFileSync(join(bundle, name)))
+              .digest('hex')}  ${name}\n`
+        )
+        .join('')
+    );
+    const buildArchive = spawnSync(
+      'python3',
+      [
+        '-I',
+        '-B',
+        '-c',
+        'import pathlib,sys,tarfile,json; root=pathlib.Path(sys.argv[1]); files=json.loads((root/"MANIFEST.json").read_text())["files"]; archive=tarfile.open(root.parent/"openkit-nanohost-v0.1.0-rc.1-linux-arm64.tar.gz","w:gz"); [archive.add(root/name,arcname="openkit-nanohost-v0.1.0-rc.1-linux-arm64/"+name) for name in files]; archive.close()',
+        bundle,
+      ],
+      { encoding: 'utf8', timeout: hangLimitMs }
+    );
+    assert.equal(buildArchive.status, 0, buildArchive.stderr);
+
+    // 1. With the adjacent archive present, --check-host passes with clean stderr.
+    const present = spawnSync('/bin/sh', [installer, '--check-host'], {
+      encoding: 'utf8',
+      timeout: hangLimitMs,
+    });
+    assert.equal(present.status, 0, present.stdout + present.stderr);
+    assert.equal(present.stderr, '');
+    const presentJson = JSON.parse(present.stdout);
+    assert.equal(present.stdout, `${JSON.stringify(presentJson)}\n`);
+    assert.equal(presentJson.hardVerdict, 'requirements-met');
+
+    // 2. Without the adjacent archive, --check-host keeps its 11-key JSON and explains why on stderr.
+    rmSync(archivePath);
+    const missing = spawnSync('/bin/sh', [installer, '--check-host'], {
+      encoding: 'utf8',
+      timeout: hangLimitMs,
+    });
+    assert.equal(missing.status, 1, missing.stdout + missing.stderr);
+    const missingJson = JSON.parse(missing.stdout);
+    assert.equal(missing.stdout, `${JSON.stringify(missingJson)}\n`);
+    assert.deepEqual(Object.keys(missingJson), [
+      'schemaVersion',
+      'profileId',
+      'profileDigest',
+      'productCommit',
+      'archiveSha256',
+      'machineIdentityDigest',
+      'machineObservationDigest',
+      'checkedAt',
+      'hardVerdict',
+      'recommendationObservation',
+      'requirements',
+    ]);
+    assert.equal(missingJson.hardVerdict, 'cannot-check');
+    assert.equal(missingJson.archiveSha256, null);
+    assert.ok(
+      missingJson.requirements.every((item) => item.outcome === 'met'),
+      'all host requirements must remain met when only the archive is missing'
+    );
+    assert.match(missing.stderr, /archive-missing=/);
+    assert.match(missing.stderr, new RegExp(archiveName.replaceAll('.', '\\.')));
+    assert.match(missing.stderr, /beside the extracted directory/);
+
+    // 3. Installation check (--check) also prints the missing-archive reason on stderr.
+    const installCheck = spawnSync('/bin/sh', [installer, '--check'], {
+      encoding: 'utf8',
+      timeout: hangLimitMs,
+    });
+    assert.equal(installCheck.status, 1, installCheck.stdout + installCheck.stderr);
+    assert.equal(installCheck.stdout, 'package=pass\n');
+    assert.match(installCheck.stderr, /archive-missing=/);
+    assert.match(installCheck.stderr, new RegExp(archiveName.replaceAll('.', '\\.')));
+    assert.match(installCheck.stderr, /host-prerequisites=cannot-check/);
+
+    // 4. A present but corrupted archive must not be mislabeled as missing.
+    writeFileSync(archivePath, 'not a gzip archive\n');
+    const corrupt = spawnSync('/bin/sh', [installer, '--check-host'], {
+      encoding: 'utf8',
+      timeout: hangLimitMs,
+    });
+    assert.equal(corrupt.status, 1, corrupt.stdout + corrupt.stderr);
+    assert.equal(JSON.parse(corrupt.stdout).hardVerdict, 'cannot-check');
+    assert.doesNotMatch(corrupt.stderr, /archive-missing=/);
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
