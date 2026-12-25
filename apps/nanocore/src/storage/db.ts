@@ -265,6 +265,18 @@ export function verifyCoreRestoreCopy(
   }
 }
 
+/** A new installation would give up the data, so a deployment that lost its database restores a backup first. */
+const RESTORE_GUIDANCE =
+  'Keep the deployment stopped and restore its latest deployment backup, as "Backup And Restore" in skills/openkit-ops/references/nanocore-operations.en.md describes. Install OpenKit again only when there is no backup.';
+
+/** Whether SQLite itself proved that the file is not an intact database. */
+function isDamagedDatabase(error: unknown): boolean {
+  const code = (error as { readonly code?: unknown } | null)?.code;
+  return (
+    typeof code === 'string' && (code === 'SQLITE_NOTADB' || code.startsWith('SQLITE_CORRUPT'))
+  );
+}
+
 /** Inspects Core and its committed WAL without touching canonical SQLite sidecars. */
 export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void> {
   const path = serverStoragePath(dataRoot, 'control-kernel');
@@ -279,10 +291,11 @@ export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void
       { cause: error }
     );
   }
-  if (!present)
+  // SQLite reads an empty file as a new database, but an existing deployment always had content here.
+  if (!present || present.size === 0)
     throw new BootConfigError(
       'migration_unsupported_core',
-      'Core database is missing from an existing deployment. A fresh v0.2.0 installation is required.'
+      `Core database is ${present ? 'empty in' : 'missing from'} an existing deployment, and Core created no new one. ${RESTORE_GUIDANCE}`
     );
 
   const [root, scratch] = await Promise.all([realpath(dataRoot), realpath(tmpdir())]);
@@ -319,6 +332,13 @@ export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void
     } finally {
       sqlite.close();
     }
+  } catch (error) {
+    if (!isDamagedDatabase(error)) throw error;
+    throw new BootConfigError(
+      'migration_unsupported_core',
+      `Core database is damaged, and Core did not change it. ${RESTORE_GUIDANCE}`,
+      { cause: error }
+    );
   } finally {
     await removePrivateTree(inspectionRoot);
   }

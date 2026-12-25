@@ -40,7 +40,7 @@ it.each(['absent', 'empty'] as const)(
         return unexpectedlyStarted;
       })
     ).rejects.toThrow(
-      /NanoCore exited before health check passed: [1-9][\s\S]*NanoCore boot failed during critical phase "data-root-admission": [^\n]*Follow the v0\.2\.0 Storage Reinstall procedure in docs\/cookbooks\/persistent-live-acceptance\.md#v020-storage-reinstall\./
+      /NanoCore exited before health check passed: [1-9][\s\S]*NanoCore boot failed during critical phase "data-root-admission": Core database is (missing from|empty in) an existing deployment, and Core created no new one\. [^\n]*restore its latest deployment backup/
     );
     if (fault === 'absent') await expect(lstat(database)).rejects.toMatchObject({ code: 'ENOENT' });
     else expect(await readFile(database)).toEqual(Buffer.alloc(0));
