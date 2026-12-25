@@ -104,10 +104,11 @@ test('NanoCore build orders the kernel executable before its runtime consumer', 
   assert.ok(nanocore?.dependencies.includes(kernel.taskId), 'kernel must precede NanoCore build');
 });
 
-test('CI candidate-index verifies App image license notices before uploading the candidate record', () => {
+test('CI candidate-app-index verifies App image license notices before uploading the candidate record', () => {
   const { parse } = createRequire(join(root, 'package.json'))('yaml');
   const ci = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'));
-  const steps = ci.jobs['candidate-index']?.steps ?? [];
+  const steps = ci.jobs['candidate-app-index']?.steps;
+  assert.ok(Array.isArray(steps) && steps.length > 0, 'candidate-app-index must define steps');
   const rustSetupIndex = steps.findIndex(
     (step) =>
       step.uses?.startsWith('jdx/mise-action@') &&
@@ -121,8 +122,12 @@ test('CI candidate-index verifies App image license notices before uploading the
       step.uses?.startsWith('actions/upload-artifact@') &&
       step.with?.path === 'temp/candidate-platforms/${{ matrix.id }}.json'
   );
-  assert.ok(rustSetupIndex >= 0, 'candidate-index must set up pinned Rust for notice verification');
+  assert.ok(
+    rustSetupIndex >= 0,
+    'candidate-app-index must set up pinned Rust for notice verification'
+  );
   assert.equal(steps[rustSetupIndex].if, "matrix.id == 'app'");
+  assert.ok(verifyIndex >= 0, 'candidate-app-index must verify App image license notices');
   assert.ok(verifyIndex > rustSetupIndex, 'notice verification must run after Rust setup');
   assert.equal(steps[verifyIndex].if, "matrix.id == 'app'");
   assert.ok(uploadIndex > verifyIndex, 'notice verification must precede candidate record upload');
