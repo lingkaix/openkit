@@ -8,4 +8,3 @@ Run these through the package commands in the [NanoCore guide](../README.md).
 - `restore-data-root.ts` restores a backup of the whole Data Root while the server is stopped.
 - `measure-streamed-tool-arguments.ts` is a measurement for development.
 
-`clean-cancelled-admission-task-checkpoints.ts` does not start now: the module that it imports was removed.
