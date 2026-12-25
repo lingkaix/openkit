@@ -85,7 +85,7 @@ function restoreWorkspaceKnowledge(restore: WorkspaceRestore): void {
   // 2. Carry over live masks when readable, or conservatively mask backup history when damaged.
   const masksReadable = replaced !== null && replaced.isReadable(KNOWLEDGE_MASKS_FAMILY);
   if (masksReadable) {
-    carryOverLiveMasks(restore);
+    carryOverLiveMasks(restore, stagedHead, stagedRepoPath);
   } else if (stagedHead !== null) {
     maskBackupPagesOnUnreadableLiveMasks(restore, stagedHead, stagedRepoPath);
   }
@@ -145,17 +145,122 @@ function computeKnowledgeSchemaChange(
   }
 }
 
-function carryOverLiveMasks({ copy, replaced, now, restoredBy }: WorkspaceRestore): void {
+function carryOverLiveMasks(
+  { copy, replaced, now, restoredBy }: WorkspaceRestore,
+  stagedHead: { readonly knowledgeBaseId: string; readonly notebookCommit: string } | null,
+  stagedRepoPath: string
+): void {
   if (replaced === null) return;
-  const liveActive = replaced.tx.all<RawSuppressionRow>(
+  const liveActiveRaw = replaced.tx.all<RawSuppressionRow>(
     `SELECT * FROM notebook_suppressions
      WHERE lifted_at IS NULL
      ORDER BY knowledge_base_id, page_id`
   );
-  const createdCountByKb = new Map<string, number>();
-  for (const liveRow of liveActive) {
-    // Validate every live row before copying it into the staged store.
+  // Deduplicate live active masks by page_id, preferring a row already matching the restored KB.
+  const liveByPageId = new Map<string, RawSuppressionRow>();
+  for (const liveRow of liveActiveRaw) {
     decodeNotebookSuppressionRow(liveRow, 'workspace');
+    const existing = liveByPageId.get(liveRow.page_id);
+    if (
+      !existing ||
+      (stagedHead !== null && liveRow.knowledge_base_id === stagedHead.knowledgeBaseId)
+    ) {
+      liveByPageId.set(liveRow.page_id, liveRow);
+    }
+  }
+
+  let stagedHistory: {
+    readonly notebook: KnowledgeNotebook;
+    readonly refs: ReadonlyMap<string, { readonly lastRevision: string; readonly blobOid: string }>;
+  } | null = null;
+  const lookupStagedHistoryRef = (pageId: string) => {
+    if (stagedHead === null) return null;
+    if (stagedHistory === null) {
+      const notebook = new KnowledgeNotebook({
+        repositoryPath: stagedRepoPath,
+        selectedRevision: stagedHead.notebookCommit,
+      });
+      stagedHistory = {
+        notebook,
+        refs: notebook.listAllHistoricalPageRefsSync(stagedHead.notebookCommit),
+      };
+    }
+    const ref = stagedHistory.refs.get(pageId);
+    return ref ? { notebook: stagedHistory.notebook, ref } : null;
+  };
+
+  const createdCountByKb = new Map<string, number>();
+  for (const pageId of [...liveByPageId.keys()].sort(compareCodeUnits)) {
+    const liveRow = liveByPageId.get(pageId)!;
+    const decodedLive = decodeNotebookSuppressionRow(liveRow, 'workspace');
+    // When the restored Workspace has a notebook, every active mask belongs to that notebook.
+    // A backup without a notebook keeps the live notebook ID.
+    const targetKbId = stagedHead ? stagedHead.knowledgeBaseId : liveRow.knowledge_base_id;
+    const crossNotebook = liveRow.knowledge_base_id !== targetKbId;
+
+    if (crossNotebook) {
+      const existingActive = copy.tx.get<{ readonly suppression_id: string }>(
+        `SELECT suppression_id FROM notebook_suppressions
+         WHERE knowledge_base_id = ? AND page_id = ? AND lifted_at IS NULL`,
+        targetKbId,
+        liveRow.page_id
+      );
+      if (existingActive) {
+        // The restored notebook already holds an active mask for this page.
+        continue;
+      }
+      const historyMatch = lookupStagedHistoryRef(liveRow.page_id);
+      let lastRevision = stagedHead!.notebookCommit;
+      let pageDigest = liveRow.page_digest;
+      let sourceReferencesJson = liveRow.source_references_json;
+      if (historyMatch) {
+        lastRevision = historyMatch.ref.lastRevision;
+        const blobContent = historyMatch.notebook
+          .readHistoricalBlobsSync([historyMatch.ref.blobOid])
+          .get(historyMatch.ref.blobOid);
+        if (blobContent !== undefined) {
+          pageDigest = `sha256:${sha256Hex(blobContent)}`;
+          const parsedPage = parseOkfDocument({
+            path: `${liveRow.page_id}.md`,
+            content: blobContent,
+          });
+          const stagedRefs = parsedPage.ok
+            ? (extractOkfSourceReferences(parsedPage.document) ?? [])
+            : [];
+          const mergedRefs = [...new Set([...decodedLive.sourceReferences, ...stagedRefs])].sort(
+            compareCodeUnits
+          );
+          sourceReferencesJson = JSON.stringify(mergedRefs);
+        }
+      }
+      const replacementId = deriveEntityId('ksup', [
+        'workspace',
+        copy.workspaceId,
+        targetKbId,
+        'mask-carryover',
+        liveRow.page_id,
+        liveRow.suppression_id,
+        restoredBy.userId,
+        restoredBy.requestId,
+      ]);
+      insertNotebookSuppressionRowInTx(copy.tx, {
+        ...liveRow,
+        suppression_id: replacementId,
+        knowledge_base_id: targetKbId,
+        last_revision: lastRevision,
+        page_digest: pageDigest,
+        source_references_json: sourceReferencesJson,
+        actor_id: restoredBy.userId,
+        request_id: restoredBy.requestId,
+        created_at: now,
+        lifted_at: null,
+        lifted_by: null,
+        lifted_request_id: null,
+      });
+      createdCountByKb.set(targetKbId, (createdCountByKb.get(targetKbId) ?? 0) + 1);
+      continue;
+    }
+
     const existingSameId = copy.tx.get<{
       readonly suppression_id: string;
       readonly lifted_at: string | null;
@@ -169,8 +274,7 @@ function carryOverLiveMasks({ copy, replaced, now, restoredBy }: WorkspaceRestor
     // index both hold cleanly.
     const existingActive = copy.tx.get<{ readonly suppression_id: string }>(
       `SELECT suppression_id FROM notebook_suppressions
-       WHERE knowledge_base_id = ? AND page_id = ? AND lifted_at IS NULL`,
-      liveRow.knowledge_base_id,
+       WHERE page_id = ? AND lifted_at IS NULL`,
       liveRow.page_id
     );
     if (existingActive) {
@@ -196,7 +300,7 @@ function carryOverLiveMasks({ copy, replaced, now, restoredBy }: WorkspaceRestor
       const replacementId = deriveEntityId('ksup', [
         'workspace',
         copy.workspaceId,
-        liveRow.knowledge_base_id,
+        targetKbId,
         'mask-carryover',
         liveRow.page_id,
         liveRow.suppression_id,
@@ -206,6 +310,7 @@ function carryOverLiveMasks({ copy, replaced, now, restoredBy }: WorkspaceRestor
       insertNotebookSuppressionRowInTx(copy.tx, {
         ...liveRow,
         suppression_id: replacementId,
+        knowledge_base_id: targetKbId,
         actor_id: restoredBy.userId,
         request_id: restoredBy.requestId,
         created_at: now,
@@ -213,10 +318,7 @@ function carryOverLiveMasks({ copy, replaced, now, restoredBy }: WorkspaceRestor
         lifted_by: null,
         lifted_request_id: null,
       });
-      createdCountByKb.set(
-        liveRow.knowledge_base_id,
-        (createdCountByKb.get(liveRow.knowledge_base_id) ?? 0) + 1
-      );
+      createdCountByKb.set(targetKbId, (createdCountByKb.get(targetKbId) ?? 0) + 1);
     } else {
       insertNotebookSuppressionRowInTx(copy.tx, liveRow);
     }

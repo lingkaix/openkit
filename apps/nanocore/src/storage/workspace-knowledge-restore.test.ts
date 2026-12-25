@@ -1072,6 +1072,196 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     }
   });
 
+  it('binds carried-over active masks to the restored notebook ID, prunes its Git head, and keeps unmask/restore/re-mask working when live and backup notebooks have different IDs (A-KNW-28)', async () => {
+    const fx = await openWorkspaceFixture();
+    const { dataRoot, workspaceId, ctx, knowledgeOps, maskWithConfirm } = fx;
+
+    // 1. Backup B0 before the first notebook exists.
+    const b0 = await fx.backupNow();
+
+    // 2. Create page secret in notebook K1 -> backup B1.
+    const initK1 = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
+    const k1Id = initK1.knowledgeBaseId;
+    await knowledgeOps['knowledge.notebook.create'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        baseRevision: initK1.notebookRevision,
+        path: 'secret.md',
+        content: makeWorkspacePage(workspaceId, 'Secret K1', 'Original K1 secret body lambda'),
+        summary: 'Add secret in K1',
+      },
+      ctx
+    );
+    const b1 = await fx.backupNow();
+
+    // 3. Archive and restore B0 (no notebook).
+    await fx.archiveNow();
+    expect(
+      (
+        await restoreWorkspaceBackupOffMain(dataRoot, {
+          caller: fx.caller,
+          workspaceId,
+          backupId: b0,
+          requestId: randomUUID(),
+          acknowledgeLostSafety: true,
+        })
+      ).disposition
+    ).toBe('restored');
+
+    // 4. Create secret again (allocates new notebook K2 != K1) and mask it.
+    const initK2 = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
+    const k2Id = initK2.knowledgeBaseId;
+    expect(k2Id).not.toBe(k1Id);
+    const createdK2 = await knowledgeOps['knowledge.notebook.create'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        baseRevision: initK2.notebookRevision,
+        path: 'secret.md',
+        content: makeWorkspacePage(workspaceId, 'Secret K2', 'Recreated K2 secret body mu'),
+        summary: 'Add secret in K2',
+      },
+      ctx
+    );
+    await maskWithConfirm('secret', createdK2.notebookRevision, 'Masked under K2');
+
+    // 5. Archive and restore B1 as a second administrator.
+    const restoringAdminId = allocateEntityId('usr');
+    await shutdownAllCoreStorageClients();
+    const coreDb = openCoreDb(dataRoot);
+    try {
+      coreDb.sqlite
+        .prepare(
+          `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
+           VALUES (?, 'Admin Restore', 'admin-restore@example.test', 1, 'human', 'active', 1734825600000, 1734825600000)`
+        )
+        .run(restoringAdminId);
+    } finally {
+      coreDb.sqlite.close();
+    }
+    const restoringCaller = {
+      kind: 'user' as const,
+      userId: restoringAdminId,
+      isDeploymentAdministrator: true,
+    };
+
+    await fx.archiveNow();
+    const restoreB1ReqId = randomUUID();
+    const restoredB1 = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: restoringCaller,
+      workspaceId,
+      backupId: b1,
+      requestId: restoreB1ReqId,
+      acknowledgeLostSafety: true,
+    });
+    expect(restoredB1.disposition).toBe('restored');
+
+    // Every active mask belongs to K1, and K1's published Git head holds no secret.md.
+    const listed = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
+    expect(listed.knowledgeBaseId).toBe(k1Id);
+    expect(listed.pages).toEqual([]);
+    const restoredNotebook = new KnowledgeNotebook({
+      repositoryPath: join(workspaceLiveDir(dataRoot, workspaceId), 'knowledge', 'notebook.git'),
+      selectedRevision: listed.notebookRevision,
+    });
+    const headFiles = restoredNotebook.readRevision(listed.notebookRevision).files;
+    expect(headFiles['secret.md']).toBeUndefined();
+
+    const activeMasks = await listWorkspaceNotebookMasksAsync(dataRoot, { workspaceId }, ctx);
+    expect(activeMasks.masks).toHaveLength(1);
+    expect(activeMasks.masks[0]).toMatchObject({
+      knowledgeBaseId: k1Id,
+      pageId: 'secret',
+      actorId: restoringAdminId,
+      requestId: restoreB1ReqId,
+      reason: 'Masked under K2',
+      liftedAt: null,
+    });
+
+    // Audit resource names K1 and attributes the renewed mask record to the restoring admin.
+    await shutdownAllCoreStorageClients();
+    const gen3Db = new Database(fx.liveDbPath(3), { readonly: true });
+    try {
+      const maskAudits = gen3Db
+        .prepare(
+          `SELECT category, resource, resource_revision, actor_json, summary
+           FROM audit_events WHERE action = 'knowledge.notebook.mask' AND request_id = ?`
+        )
+        .all(restoreB1ReqId) as Array<{
+        category: string;
+        resource: string;
+        resource_revision: number | null;
+        actor_json: string;
+        summary: string;
+      }>;
+      expect(maskAudits).toHaveLength(1);
+      expect(maskAudits[0]!.category).toBe('knowledge');
+      expect(maskAudits[0]!.resource).toBe(`knowledge-notebook:${k1Id}`);
+      expect(maskAudits[0]!.resource_revision).toBeNull();
+      expect(JSON.parse(maskAudits[0]!.actor_json)).toEqual({
+        kind: 'user',
+        id: restoringAdminId,
+      });
+    } finally {
+      gen3Db.close();
+    }
+
+    // Lift the mask -> restore brings K1's secret back -> re-mask -> repeat with same requestId.
+    const unmasked = await unmaskWorkspaceNotebookPagesAsync(
+      dataRoot,
+      { workspaceId, pageIds: ['secret'], requestId: randomUUID() },
+      ctx
+    );
+    expect(unmasked.lifted).toHaveLength(1);
+    const restoredPage = await knowledgeOps['knowledge.notebook.restore'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        baseRevision: listed.notebookRevision,
+        fromRevision: unmasked.lifted[0]!.lastRevision,
+        pageIds: ['secret'],
+        summary: 'Restore secret after cross-KB restore',
+      },
+      ctx
+    );
+    const afterRestore = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
+    expect(afterRestore.pages.find((p) => p.id === 'secret')?.content).toContain(
+      'Original K1 secret body lambda'
+    );
+
+    let confirmDigest = '';
+    try {
+      await maskWorkspaceNotebookPageAsync(
+        dataRoot,
+        {
+          workspaceId,
+          pageId: 'secret',
+          baseRevision: restoredPage.notebookRevision,
+          reason: 'Re-masked on K1',
+          requestId: randomUUID(),
+        },
+        ctx
+      );
+      throw new Error('Expected confirmation refusal.');
+    } catch (error) {
+      confirmDigest = ((error as OperationError).details as { confirmationDigest: string })
+        .confirmationDigest;
+    }
+    const remaskReqId = randomUUID();
+    const remaskInput = {
+      workspaceId,
+      pageId: 'secret',
+      baseRevision: restoredPage.notebookRevision,
+      reason: 'Re-masked on K1',
+      confirmationDigest: confirmDigest,
+      requestId: remaskReqId,
+    };
+    const remasked = await maskWorkspaceNotebookPageAsync(dataRoot, remaskInput, ctx);
+    const replayed = await maskWorkspaceNotebookPageAsync(dataRoot, remaskInput, ctx);
+    expect(replayed).toEqual(remasked);
+  });
+
   it('fails closed with recovery_required when stored knowledgeSchemaChange is damaged', async () => {
     const fx = await openWorkspaceFixture();
     const { dataRoot, workspaceId, ctx, knowledgeOps } = fx;
