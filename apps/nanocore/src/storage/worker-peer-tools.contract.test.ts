@@ -6,7 +6,7 @@
  *   product Turns and Items with pagination.
  * - Private Threads of another user and Threads closed to the calling Agent by Workspace Policy are
  *   completely omitted from `work.peer.list` (no handle, id, runtime, title, or count) and return
- *   `not_found` (404) from `work.peer.read` so existence cannot be probed.
+ *   `peer_not_found` (404) from `work.peer.read` so existence cannot be probed.
  * - Mid-Turn Policy revocation immediately hides the peer on the very next call.
  *
  * Anchors:
@@ -817,16 +817,16 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
     expect(readPage2.items.map((i) => i.text)).toEqual(['Older peer answer', 'Older peer prompt']);
     expect(readPage2.nextCursor).toBeNull();
 
-    // 3. Probing a nonexistent handle OR attempting to read the private peer fails with identical 404 not_found!
+    // 3. Probing a nonexistent handle OR attempting to read the private peer fails with identical 404 peer_not_found!
     await expect(
       peerTools.read(callingA, { handle: 'peer_nonexistent_handle' }, useA).run('call_read_bad')
     ).rejects.toSatisfy(
       (err: unknown) =>
-        err instanceof OperationError && err.code === 'not_found' && err.status === 404
+        err instanceof OperationError && err.code === 'peer_not_found' && err.status === 404
     );
 
     // 4. Mid-Turn Workspace Policy closes Thread B to agent_codex_host ONLY (person userA still owns Workspace!).
-    // On the very next call, work.peer.list omits Thread B completely and work.peer.read returns 404 not_found!
+    // On the very next call, work.peer.list omits Thread B completely and work.peer.read returns 404 peer_not_found!
     currentWorkspacePolicy = {
       schemaVersion: 1,
       statements: [
@@ -899,7 +899,7 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
       peerTools.read(callingA, { handle: peerHandleB }, useA).run('call_read_after_revoke')
     ).rejects.toSatisfy(
       (err: unknown) =>
-        err instanceof OperationError && err.code === 'not_found' && err.status === 404
+        err instanceof OperationError && err.code === 'peer_not_found' && err.status === 404
     );
   });
 });

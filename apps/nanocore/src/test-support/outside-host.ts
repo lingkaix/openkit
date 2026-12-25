@@ -465,6 +465,10 @@ export class OutsideHost {
   ) => HarnessAnswer | undefined | Promise<HarnessAnswer | undefined> = () => undefined;
   /** What the Host finds when it looks at the Worker image. */
   image: Json = { digest: IMAGE_DIGEST, ...INSPECTED };
+  /** Additional per-digest image inspect answers, when a case prepares an updated image. */
+  readonly images = new Map<string, Json>();
+  /** Digest returned by `image.acquire` (defaults to `IMAGE_DIGEST`). */
+  acquireDigest: string = IMAGE_DIGEST;
   /** Whether the Host answers what Core asks about an image. */
   answersImages = true;
   /** The image questions that this Host left without an answer. */
@@ -884,7 +888,22 @@ export class OutsideHost {
       if (inspects && !this.#hasImage)
         return this.#fail(object, 'private Docker inspection failed');
       this.#hasImage = true;
-      await done(inspects ? this.image : { digest: IMAGE_DIGEST });
+      const requestedDigest =
+        inspects && typeof object.spec.imageDigest === 'string'
+          ? object.spec.imageDigest
+          : undefined;
+      const acquiredDigest =
+        !inspects &&
+        object.spec.operation === 'acquire' &&
+        typeof object.spec.imageReference === 'string' &&
+        /^sha256:[0-9a-f]{64}$/.test(object.spec.imageReference)
+          ? object.spec.imageReference
+          : this.acquireDigest;
+      await done(
+        inspects
+          ? ((requestedDigest ? this.images.get(requestedDigest) : undefined) ?? this.image)
+          : { digest: acquiredDigest }
+      );
     } else if (object.kind === 'sandbox') {
       if (object.want === 'absent') await this.#remove(object.id, object.spec);
       else await this.#open(object.id, object.spec);
@@ -1840,7 +1859,8 @@ export async function dailyBackupIsMade(
 export async function preparationOfTheImage(
   core: Core,
   { session }: Person,
-  agentFile = AGENT_FILE
+  agentFile = AGENT_FILE,
+  declarationOverride?: Json
 ) {
   const { receivingThreadId: administrationThreadId } = ok(
     await core.call(
@@ -1854,7 +1874,7 @@ export async function preparationOfTheImage(
   return {
     administrationThreadId,
     configuration: { expectedRevision: sha256(content), fileId: agentFile },
-    declaration: agent.runtime.image,
+    declaration: declarationOverride ?? agent.runtime.image,
     replaceNow: null,
     target: { agentId: agent.id, kind: 'agent' },
   };
@@ -1865,10 +1885,11 @@ export async function prepareImage(
   core: Core,
   host: OutsideHost,
   administrator: Person,
-  agentFile = AGENT_FILE
+  agentFile = AGENT_FILE,
+  declarationOverride?: Json
 ) {
   const { session } = administrator;
-  const input = await preparationOfTheImage(core, administrator, agentFile);
+  const input = await preparationOfTheImage(core, administrator, agentFile, declarationOverride);
   const { workspaceId, turnId } = ok(await core.call('worker-environment.prepare', input, session));
   const turn = { workspaceId, threadId: input.administrationThreadId, turnId };
   return eventually(

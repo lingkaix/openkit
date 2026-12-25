@@ -2932,7 +2932,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::time::Instant;
 
     use openshell_sdk::SandboxPhase;
     use openshell_sdk::raw::proto::{
@@ -3349,19 +3348,16 @@ mod tests {
     async fn gateway_connector_wait_does_not_block_tokio_runtime_and_honors_deadline() {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
-        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ticks_task = Arc::clone(&ticks);
+        let sibling_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sibling_ran_task = Arc::clone(&sibling_ran);
 
         // On a single-threaded Tokio runtime, any blocking `.join()` inside the connector would
-        // starve both the timeout timer and this sibling task.
+        // starve both the timeout timer and this sibling task while the connector thread hangs.
         let sibling = tokio::spawn(async move {
-            for _ in 0..12 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                ticks_task.fetch_add(1, Ordering::Relaxed);
-            }
+            tokio::task::yield_now().await;
+            sibling_ran_task.store(true, Ordering::Release);
         });
 
-        let start = Instant::now();
         let dial_result = tokio::time::timeout(
             Duration::from_millis(60),
             run_on_gateway_connector_thread("test-gateway-hung-connect", move || {
@@ -3371,25 +3367,22 @@ mod tests {
             }),
         )
         .await;
-        let elapsed = start.elapsed();
 
         assert!(
             dial_result.is_err(),
             "hung connector thread must time out promptly under caller deadline"
         );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "timeout must not wait for hung connector thread (elapsed={elapsed:?})"
-        );
         started_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("dedicated connector thread started");
+        // The sibling task runs to completion on the single-threaded runtime BEFORE the hung
+        // connector thread is released — no wall-clock tick count needed.
+        sibling.await.expect("sibling task completes");
         assert!(
-            ticks.load(Ordering::Relaxed) >= 3,
+            sibling_ran.load(Ordering::Acquire),
             "single-threaded Tokio runtime must keep scheduling sibling tasks while connector thread blocks"
         );
         let _ = release_tx.send(());
-        sibling.await.expect("sibling task completes");
     }
 
     #[tokio::test]

@@ -914,4 +914,202 @@ describe('Sprint S8 shared-Sandbox runtime end-to-end contract', () => {
       await rm(dirname(backupCopy), { recursive: true, force: true });
     }
   }, 240_000);
+
+  it('keeps startWait truthful when a Turn can join an open shared Sandbox on a 1-slot Host (6fea68ab)', async () => {
+    // A-SBX-50, startWait truthfulness for joinable Turns
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 1);
+    const ctrl = makeControlledWorker(host);
+
+    const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+    const turnA = await workerTurn(host, taskA);
+
+    // 1/1 Host Sandbox place is now occupied by Sandbox 1, yet compatible Worker B may join it.
+    // Worker B must NOT wait for a Host place and must NEVER report `host_places_in_use`.
+    const taskB = await startAgentTask(core, workspaceId, owner.session, PI_AGENT);
+    const seenReasons = new Set<string>();
+    let joinFinished = false;
+    const observeWait = (async () => {
+      while (!joinFinished) {
+        const read = await readTask(core, taskB, owner);
+        const reason = (read as { readonly startWait?: { readonly reason?: string } }).startWait
+          ?.reason;
+        if (reason) seenReasons.add(reason);
+        if (read.status === 'running' || read.completedAt) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    })();
+
+    const turnB = await workerTurn(host, taskB);
+    joinFinished = true;
+    await observeWait;
+
+    expect(seenReasons.has('host_places_in_use')).toBe(false);
+    expect(turnB.place.spec.sandboxId).toBe(turnA.place.spec.sandboxId);
+    expect((await readTask(core, taskA, owner)).status).toBe('running');
+    expect((await readTask(core, taskB, owner)).status).toBe('running');
+
+    ctrl.finish(taskA.turnId);
+    ctrl.finish(taskB.turnId);
+    expect((await endOfTask(core, host, taskA, owner)).status).toBe('completed');
+    expect((await endOfTask(core, host, taskB, owner)).status).toBe('completed');
+    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    expect(host.failure).toBeUndefined();
+  }, 180_000);
+
+  it('places an Agent whose Worker image digest changed into a new Sandbox while the old Sandbox finishes (6fea68ab)', async () => {
+    // A-SBX-18, same imageDigest required for joining
+    const { workspaceId, administrator, owner } = seed.team;
+    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+    const ctrl = makeControlledWorker(host);
+
+    // Start Worker A on the original image digest D1 in Sandbox 1.
+    const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+    const turnA = await workerTurn(host, taskA);
+    const originalDigest = String(turnA.place.spec.imageDigest);
+    const updatedDigest = `sha256:${'9'.repeat(64)}`;
+    expect(updatedDigest).not.toBe(originalDigest);
+
+    // Prepare and activate a newer image digest D2 for `agent_pi` while Sandbox 1 (D1) is active.
+    host.images.set(originalDigest, { ...host.image, digest: originalDigest });
+    host.images.set(updatedDigest, { ...host.image, digest: updatedDigest });
+    host.acquireDigest = updatedDigest;
+    const updatedPrep = await prepareImage(core, host, administrator, 'agents/pi.agent.jsonc', {
+      kind: 'reference',
+      ref: 'ghcr.io/openkit/worker-runtimes:s8-updated-v2',
+      pullPolicy: 'if-not-present',
+    });
+    expect(updatedPrep.state).toBe('resolved');
+    if (updatedPrep.state !== 'resolved') {
+      throw new Error(`Expected resolved updated image, got ${JSON.stringify(updatedPrep)}`);
+    }
+    ok(await activateImage(core, administrator, updatedPrep.result));
+
+    // On a 2-slot Host, Worker B (updated digest D2) must NOT join Sandbox 1 (D1): it gets a
+    // brand-new Sandbox 2 on D2 while Worker A (D1) finishes undisturbed.
+    const taskB = await startAgentTask(core, workspaceId, owner.session, PI_AGENT);
+    const turnB = await workerTurn(host, taskB);
+    expect(turnB.place.spec.sandboxId).not.toBe(turnA.place.spec.sandboxId);
+    expect(String(turnB.place.spec.imageDigest)).toBe(updatedDigest);
+    expect((await readTask(core, taskA, owner)).status).toBe('running');
+
+    ctrl.finish(taskA.turnId);
+    ctrl.finish(taskB.turnId);
+    expect((await endOfTask(core, host, taskA, owner)).status).toBe('completed');
+    expect((await endOfTask(core, host, taskB, owner)).status).toBe('completed');
+    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+
+    // On a 1-slot Host, a Turn on updated digest D2 cannot join an active Sandbox on D1 and must
+    // truthfully report `startWait.reason = host_places_in_use` until Sandbox 1 finishes.
+    await host.disconnect();
+    host.capacity = 1;
+    await host.connect();
+
+    const taskA2 = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+    const turnA2 = await workerTurn(host, taskA2);
+    expect(String(turnA2.place.spec.imageDigest)).toBe(originalDigest);
+
+    const taskB2 = await startAgentTask(core, workspaceId, owner.session, PI_AGENT);
+    await expect
+      .poll(async () => {
+        const read = await readTask(core, taskB2, owner);
+        return (read as { readonly startWait?: { readonly reason?: string } }).startWait?.reason;
+      }, PATIENCE)
+      .toBe('host_places_in_use');
+
+    ctrl.finish(taskA2.turnId);
+    expect((await endOfTask(core, host, taskA2, owner)).status).toBe('completed');
+
+    const turnB2 = await workerTurn(host, taskB2);
+    expect(turnB2.place.spec.sandboxId).not.toBe(turnA2.place.spec.sandboxId);
+    expect(String(turnB2.place.spec.imageDigest)).toBe(updatedDigest);
+    ctrl.finish(taskB2.turnId);
+    expect((await endOfTask(core, host, taskB2, owner)).status).toBe('completed');
+    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    expect(host.failure).toBeUndefined();
+  }, 240_000);
+
+  it('reports earlier_worker_ending during storageRelease and never host_places_in_use for a queued sibling (6fea68ab)', async () => {
+    // storageRelease waitsForCapacity split: Turn waiting for Thread storage release must report
+    // `earlier_worker_ending`, and a queued Turn behind it on a 2-slot Host must NEVER say
+    // `host_places_in_use`.
+    const { workspaceId, administrator, owner } = seed.team;
+    const { core: lost, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+    host.worker = (turn) => turn.start();
+    host.stops = false;
+
+    const first = await startAgentTask(lost, workspaceId, owner.session, WORKER_AGENT);
+    await workerTurn(host, first);
+    await lost.kill();
+    await host.disconnect();
+
+    const core = await startCore({ dataRoot: lost.dataRoot, mode: 'server', identified: true });
+    await expect
+      .poll(async () => (await readTask(core, first, owner)).status, PATIENCE)
+      .toBe('interrupted');
+    await host.connect();
+
+    const cleanup = ok(await core.call('administration.cleanup-read', {}, administrator.session));
+    const attempt = cleanup.items.find(
+      (item: { readonly source: string; readonly target?: { readonly turnId?: string } }) =>
+        item.source === 'execution-attempt' && item.target?.turnId === first.turnId
+    );
+    expect(attempt?.abandonment).toBeDefined();
+    ok(
+      await core.call(
+        'administration.attempt-abandon',
+        {
+          attemptId: attempt.target.attemptId,
+          expectedRevision: attempt.abandonment.expectedRevision,
+          scopes: attempt.abandonment.scopes,
+        },
+        administrator.session,
+        randomUUID()
+      )
+    );
+
+    host.worker = completeTurn;
+    // Start Turn 2 on the SAME Thread A -> enters storageRelease waiting for Thread A's storage
+    // while Host slot 2 is free.
+    const task2 = await startAgentTask(
+      core,
+      workspaceId,
+      owner.session,
+      WORKER_AGENT,
+      'Continue Thread A.',
+      first.threadId
+    );
+    await expect
+      .poll(async () => {
+        const read = await readTask(core, task2, owner);
+        return (read as { readonly startWait?: { readonly reason?: string } }).startWait?.reason;
+      }, PATIENCE)
+      .toBe('earlier_worker_ending');
+
+    // While Turn 2 is waiting in storageRelease with Host slot 2 free, enqueue Turn 3 on Thread B:
+    // Turn 2 must stay `earlier_worker_ending`, and queued Turn 3 must NOT say `host_places_in_use`!
+    const task3 = await startAgentTask(
+      core,
+      workspaceId,
+      owner.session,
+      PI_AGENT,
+      'Fresh Thread B.'
+    );
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const read2 = (await readTask(core, task2, owner)) as {
+      readonly startWait?: { readonly reason?: string };
+    };
+    const read3 = (await readTask(core, task3, owner)) as {
+      readonly startWait?: { readonly reason?: string };
+    };
+    expect(read2.startWait?.reason).toBe('earlier_worker_ending');
+    expect(read3.startWait?.reason).not.toBe('host_places_in_use');
+
+    // Release Sandbox 1 stop -> both Turn 2 and Turn 3 run and finish cleanly.
+    host.stops = true;
+    expect((await endOfTask(core, host, task2, owner)).status).toBe('completed');
+    expect((await endOfTask(core, host, task3, owner)).status).toBe('completed');
+    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    expect(host.failure).toBeUndefined();
+  }, 240_000);
 });

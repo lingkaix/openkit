@@ -670,6 +670,8 @@ export function createWorkerTurnRunner(deps: {
   }
   /** Whether the job that left the queue last still waits for capacity on the Host. */
   let waitsForCapacity = false;
+  /** Whether the job being placed waits for an earlier Turn's Thread storage to finish releasing. */
+  let waitsForStorageRelease = false;
   /** How many Turns wait until the one before them in their Thread gave everything back. */
   let turnsBeforeClaim = 0;
   /** Whether a Turn left the queue and has no place yet. */
@@ -737,7 +739,11 @@ export function createWorkerTurnRunner(deps: {
   }
   /** Whether a Sandbox has to end without more attempts to collect the files of its Worker. */
   const mustEndNow = (isCredentialEnded: boolean) =>
-    waitsForCapacity || queue.length > 0 || turnsBeforeClaim > 0 || isCredentialEnded;
+    waitsForCapacity ||
+    waitsForStorageRelease ||
+    queue.length > 0 ||
+    turnsBeforeClaim > 0 ||
+    isCredentialEnded;
   const activeRuns = new Map<string, ActiveWorkerRun>();
   const interruptRequested = new Set<string>();
   /** The Turns that are over while the storage does not take their ending: since when, and the attempts. */
@@ -1866,6 +1872,7 @@ export function createWorkerTurnRunner(deps: {
     shareCheck?: {
       readonly workspaceId: string;
       readonly threadId: string;
+      readonly imageDigest: string;
       readonly allowSharing: boolean;
     }
   ): Promise<{
@@ -1913,6 +1920,7 @@ export function createWorkerTurnRunner(deps: {
             (live) =>
               live.runtimeTargetId === readiness.targetId &&
               live.workspaceId === shareCheck.workspaceId &&
+              live.imageDigest === shareCheck.imageDigest &&
               !live.draining &&
               !live.fenced &&
               !live.wholeStopping &&
@@ -1971,12 +1979,12 @@ export function createWorkerTurnRunner(deps: {
     return async () => {
       if (remainingTimeMs(deadline) <= 0) return false;
       noteStartWait(turnId, 'earlier_worker_ending');
-      waitsForCapacity = true;
+      waitsForStorageRelease = true;
       try {
         void triggerReconcileUnreleasedSandboxes();
         await delay(SLOT_POLL_INTERVAL_MS, signal);
       } finally {
-        waitsForCapacity = false;
+        waitsForStorageRelease = false;
       }
       return true;
     };
@@ -2325,6 +2333,7 @@ export function createWorkerTurnRunner(deps: {
       slot = await waitForAvailableHostSlot(turnId, untilStopped, {
         workspaceId,
         threadId,
+        imageDigest,
         allowSharing: allowSharingCandidate,
       });
     } catch (error) {
@@ -2426,6 +2435,7 @@ export function createWorkerTurnRunner(deps: {
         live &&
           live.runtimeTargetId === slot.targetId &&
           live.workspaceId === workspaceId &&
+          live.imageDigest === imageDigest &&
           live.storageRef === storageRef &&
           !live.draining &&
           !live.fenced &&
@@ -2807,6 +2817,7 @@ export function createWorkerTurnRunner(deps: {
           candidate.wholeStopping ||
           candidate.runtimeTargetId !== slot.targetId ||
           candidate.workspaceId !== workspaceId ||
+          candidate.imageDigest !== imageDigest ||
           candidate.activeTurnIds.size >= candidate.maxActiveTurns
         ) {
           continue;

@@ -42,7 +42,7 @@ import {
  * (person Workspace authority less every Thread closed to this Agent by Workspace Policy and every
  * private Thread of another person). Any co-resident peer whose Thread the calling Worker may not
  * read is omitted completely from `work.peer.list` (no handle, id, name, or count) and returns
- * `not_found` from `work.peer.read` so existence cannot be probed.
+ * `peer_not_found` from `work.peer.read` so existence cannot be probed.
  */
 
 type Tool = (worker: CallingWorker, value: unknown, use: ToolUse) => CheckedCall;
@@ -73,7 +73,7 @@ function peerHandleFor(
   return `peer_${digest}`;
 }
 
-const peerNotFound = () => new OperationError('not_found', 'Peer not found.', 404);
+const peerNotFound = () => new OperationError('peer_not_found', 'Peer not found.', 404);
 
 /** Opens `work.peer.list` and `work.peer.read` for the built-in `openkit-work` server. */
 export function createWorkPeerTools(services: CoreServices) {
