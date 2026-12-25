@@ -11,9 +11,8 @@ import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import {
   type AssistantTurns,
-  assistantMessageItem,
+  acceptedTurnResponse,
   isTurnRunning,
-  TURN_CONTINUES_EXPLANATION,
 } from '../internal-agents/assistant-turn.js';
 import {
   type AdmittedOperationContext,
@@ -219,21 +218,7 @@ function requireTarget(
  * asks the person to confirm work, which has not started then.
  */
 function answered(turn: Turn, workspaceId: string, targetRef: string): SubmitConversationResponse {
-  if (isTurnRunning(turn)) {
-    return {
-      outcome: 'accepted',
-      explanation: TURN_CONTINUES_EXPLANATION,
-      turn,
-      item: assistantMessageItem(turn),
-      handoff: null,
-      originatingWorkspaceId: workspaceId,
-      originatingThreadId: turn.threadId,
-      receivingWorkspaceId: workspaceId,
-      receivingThreadId: turn.threadId,
-      targetRef,
-      logicalModelId: turn.internalExecution?.logicalModelId ?? null,
-    };
-  }
+  if (isTurnRunning(turn)) return acceptedTurnResponse(turn, workspaceId, targetRef);
   const item = requireResult(turn);
   return {
     ...(item.type === 'user-input-request'

@@ -1,3 +1,4 @@
+import type { SubmitConversationResponse } from '@openkit/app-api-schemas';
 import { deriveEntityId, type Item, type Turn } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { recoverWorkspaces } from '../bootstrap/workspace-recovery-walk.js';
@@ -97,6 +98,27 @@ export const BOUNDED_TURN_WAIT_MS = 50_000;
 /** Text Core returns on a 202 Accepted response while a Core-answered Turn continues to run. */
 export const TURN_CONTINUES_EXPLANATION =
   'The work continues. The answer, or the reason why there is none, will appear in this conversation.';
+
+/** Builds the 202 Accepted response for a Core-answered Turn that is still running. */
+export function acceptedTurnResponse(
+  turn: Turn,
+  workspaceId: string,
+  targetRef: string
+): SubmitConversationResponse {
+  return {
+    outcome: 'accepted',
+    explanation: TURN_CONTINUES_EXPLANATION,
+    turn,
+    item: assistantMessageItem(turn),
+    handoff: null,
+    originatingWorkspaceId: workspaceId,
+    originatingThreadId: turn.threadId,
+    receivingWorkspaceId: workspaceId,
+    receivingThreadId: turn.threadId,
+    targetRef,
+    logicalModelId: turn.internalExecution?.logicalModelId ?? null,
+  };
+}
 
 /** Whether a Turn has not yet reached a terminal state. */
 export function isTurnRunning({ status }: TurnMetadata): boolean {
@@ -249,7 +271,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
         items: [refusal],
       });
     } catch (error) {
-      if (isEnded(await getTurnMetadata(history, turn.id))) return;
+      if (!isTurnRunning(await getTurnMetadata(history, turn.id))) return;
       throw error;
     }
   }
@@ -436,8 +458,4 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
       await Promise.allSettled([...runs.values()].map(({ ended }) => ended));
     },
   };
-}
-
-function isEnded(turn: TurnMetadata): boolean {
-  return !isTurnRunning(turn);
 }

@@ -8,10 +8,9 @@ import {
   type AssistantOutcome,
   type AssistantRun,
   type AssistantTurns,
-  assistantMessageItem,
+  acceptedTurnResponse,
   assistantResultItem,
   isTurnRunning,
-  TURN_CONTINUES_EXPLANATION,
 } from '../internal-agents/assistant-turn.js';
 import { OperationError, projectOperationError } from '../operation-error.js';
 import type { ConversationPlace } from '../runtime/conversation-turn-operations.js';
@@ -150,21 +149,8 @@ export function createRoleMessages(services: CoreServices, turns: AssistantTurns
         },
         required,
         async (turn) => {
-          if (isTurnRunning(turn)) {
-            return {
-              outcome: 'accepted',
-              explanation: TURN_CONTINUES_EXPLANATION,
-              turn,
-              item: assistantMessageItem(turn),
-              handoff: null,
-              originatingWorkspaceId: workspaceId,
-              originatingThreadId: thread.id,
-              receivingWorkspaceId: workspaceId,
-              receivingThreadId: thread.id,
-              targetRef: request.targetRef,
-              logicalModelId: turn.internalExecution?.logicalModelId ?? null,
-            };
-          }
+          if (isTurnRunning(turn))
+            return acceptedTurnResponse(turn, workspaceId, request.targetRef);
           const line = requireResult(turn);
           const answer =
             line.type === 'status' && line.causationId
@@ -247,22 +233,23 @@ export function createRoleMessages(services: CoreServices, turns: AssistantTurns
           },
         },
         required,
-        async (turn) => ({
-          outcome: 'accepted',
-          // A repeat says the same, also when the Goal has another intent by then or is closed.
-          explanation: isTurnRunning(turn)
-            ? TURN_CONTINUES_EXPLANATION
-            : 'The Goal took this message as its intent.',
-          turn,
-          item: isTurnRunning(turn) ? assistantMessageItem(turn) : requireResult(turn),
-          handoff: null,
-          originatingWorkspaceId: workspaceId,
-          originatingThreadId: thread.id,
-          receivingWorkspaceId: workspaceId,
-          receivingThreadId: thread.id,
-          targetRef: request.targetRef,
-          logicalModelId: null,
-        })
+        async (turn) =>
+          isTurnRunning(turn)
+            ? acceptedTurnResponse(turn, workspaceId, request.targetRef)
+            : {
+                outcome: 'accepted',
+                // A repeat says the same, also when the Goal has another intent by then or is closed.
+                explanation: 'The Goal took this message as its intent.',
+                turn,
+                item: requireResult(turn),
+                handoff: null,
+                originatingWorkspaceId: workspaceId,
+                originatingThreadId: thread.id,
+                receivingWorkspaceId: workspaceId,
+                receivingThreadId: thread.id,
+                targetRef: request.targetRef,
+                logicalModelId: null,
+              }
       );
     },
   };
