@@ -195,8 +195,7 @@ it('rolling context summaries and built-in role prompts name only wire Tools off
   // IA3 — quick-chat prompt unconditionally taught memory_ask / memory_tell without qualifying
   // private conversations, and policy-agent-gate carried internal milestone code "I16".
   const requestWithTools = (canonicalTools: readonly string[]): ModelRequest => ({
-    path: '/v1/responses',
-    headers: {},
+    authorization: undefined,
     raw: '',
     body: {
       tools: canonicalTools.map((name) => ({
