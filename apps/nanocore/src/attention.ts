@@ -7,7 +7,6 @@ import type {
 import { compareCodeUnits } from '@openkit/protocol';
 import { boundedJsonText } from './bounded-read-text.js';
 import type { AdmittedOperationContext, FamilyImplementations } from './operation-contract.js';
-import { GOAL_COORDINATOR_AGENT_ID } from './runtime/core-run-turns.js';
 import type { TurnStart } from './runtime/history-operations.js';
 import { readTurnStarts, workspaceHistory } from './runtime/work-history.js';
 
@@ -122,14 +121,7 @@ function originOf(
   includeViewerWaitsOn: boolean
 ): AttentionListRow['origin'] {
   const { triggerActor, triggerSource } = start;
-  const viewerStartedRun =
-    triggerActor.kind === 'user'
-      ? triggerActor.id === viewerId
-      : triggerActor.kind === 'agent' &&
-          triggerActor.id === GOAL_COORDINATOR_AGENT_ID &&
-          triggerActor.responsibleUserId !== null
-        ? triggerActor.responsibleUserId === viewerId
-        : null;
+  const viewerStartedRun = triggerActor.kind === 'user' ? triggerActor.id === viewerId : null;
   return {
     startedBy: triggerActor,
     startedAt: start.startedAt,

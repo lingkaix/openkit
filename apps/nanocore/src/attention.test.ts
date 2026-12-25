@@ -245,7 +245,7 @@ it('joins the rows of every owner by age and leaves out a Thread that the caller
   expect((await list(MEMBER, { other })).map(({ id }) => id)).toEqual(['older']);
 });
 
-it('attributes Coordinator-dispatched Goal Task handoffs to the responsible person while leaving other agent handoffs null', async () => {
+it('keeps viewerStartedRun and viewerCausedHandoff null for Coordinator-dispatched Goal Task handoffs and other agent handoffs', async () => {
   const { dataRoot, workspaceId } = fixture;
   const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
   const owner = { kind: 'workspace' as const, workspaceId };
@@ -306,8 +306,8 @@ it('attributes Coordinator-dispatched Goal Task handoffs to the responsible pers
     ownerRows.find((row) => row.id === `approval:${coordinatorGate.requestId}`)?.origin
   ).toMatchObject({
     startedBy: { kind: 'agent', id: 'goal-coordinator', responsibleUserId: OWNER },
-    viewerStartedRun: true,
-    viewerCausedHandoff: true,
+    viewerStartedRun: null,
+    viewerCausedHandoff: null,
   });
   expect(
     ownerRows.find((row) => row.id === `approval:${otherAgentGate.requestId}`)?.origin
@@ -321,8 +321,8 @@ it('attributes Coordinator-dispatched Goal Task handoffs to the responsible pers
   expect(
     adminRows.find((row) => row.id === `approval:${coordinatorGate.requestId}`)?.origin
   ).toMatchObject({
-    viewerStartedRun: false,
-    viewerCausedHandoff: false,
+    viewerStartedRun: null,
+    viewerCausedHandoff: null,
   });
   expect(
     adminRows.find((row) => row.id === `approval:${otherAgentGate.requestId}`)?.origin

@@ -3,9 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createKernelOperations } from '../generative-kernel/commands.js';
-import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { knowledgeWorkOperations } from '../runtime/knowledge-work-operations.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createThread, createTurn, endTurn } from '../runtime/work-history-writes.js';
 import {
   type Core,
   copyRoot,
@@ -29,6 +30,7 @@ import {
 import { contentMount } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { shutdownFileWorker } from './file-worker-client.js';
+import { CORE_CALLER } from './storage-caller.js';
 import {
   corruptAuditDelegatedBy,
   expireLightAppReceiptsForTest,
@@ -240,7 +242,6 @@ describe('audit delegation chain pre-update and damaged storage fixtures (dg02-a
       { kind: 'agent', id: WORKER_AGENT, responsibleUserId: ownerId },
       [{ kind: 'user', id: ownerId }]
     );
-    const otherMemberCtx = makeCtx(memberId, { kind: 'user', id: memberId });
 
     try {
       // 1. Light App write: pre-update user actor -> post-update Worker Agent actor (live and expired receipt).
@@ -306,98 +307,128 @@ describe('audit delegation chain pre-update and damaged storage fixtures (dg02-a
       );
       expect(listedRecords.items.map((item) => item.id)).toEqual([createdRecord.id]);
 
-      // 2. Workspace Knowledge source registration: pre-update user actor -> post-update Worker Agent actor.
-      const knowledgeOps = createKnowledgeOperationImplementations({
-        dataRoot: fixture.dataRoot,
-        reviewRequiredPageIds: () => [],
-      });
-      const sourceRequestId = randomUUID();
-      const firstSource = await knowledgeOps['knowledge.source.register'](
-        {
-          workspaceId: fixture.workspaceId,
-          requestId: sourceRequestId,
-          kind: 'document',
-          title: 'Pre-update source',
-          content: 'Captured once before update.',
-        },
-        preUpdateUserCtx
-      );
-
-      await expect(
-        knowledgeOps['knowledge.source.register'](
-          {
-            workspaceId: fixture.workspaceId,
-            requestId: sourceRequestId,
-            kind: 'document',
-            title: 'Pre-update source',
-            content: 'Captured once before update.',
+      // 2. Knowledge maintenance (knowledge.tell): cross-update Worker repeat matches ONLY the
+      // same Turn of the same Worker with the same requestId; neither a direct write of the person
+      // nor another Worker's Turn with the same requestId is confused with it.
+      const ownerScope = { kind: 'workspace' as const, workspaceId: fixture.workspaceId };
+      const history = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
+      const nowIso = '2026-12-25T12:00:00.000Z';
+      const startWorkerTurnFixture = async (agentId: string) => {
+        const threadId = allocateEntityId('th');
+        const turnId = allocateEntityId('tu');
+        await createThread(history, {
+          id: threadId,
+          owner: ownerScope,
+          name: `Worker ${agentId}`,
+          preview: `Worker ${agentId}`,
+          status: 'active',
+          entryPath: 'conversation',
+          visibility: 'workspace',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        } as never);
+        await createTurn(history, {
+          turn: {
+            id: turnId,
+            owner: ownerScope,
+            threadId,
+            triggerActor: { kind: 'user', id: ownerId },
+            agentId,
+            error: null,
+            configVersion: null,
+            startedAt: null,
+            completedAt: null,
+            durationMs: null,
           },
-          postUpdateWorkerCtx
-        )
-      ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+          preview: 'Worker task',
+          start: true,
+        });
+        return { threadId, turnId };
+      };
 
-      const sourcesAfterConflict = await knowledgeOps['knowledge.source.list'](
-        { workspaceId: fixture.workspaceId },
-        preUpdateUserCtx
-      );
-      expect(sourcesAfterConflict.items.map((source) => source.id)).toEqual([
-        firstSource.source.id,
-      ]);
-
-      // A fresh requestId from another member still succeeds normally.
-      const otherSource = await knowledgeOps['knowledge.source.register'](
-        {
-          workspaceId: fixture.workspaceId,
-          requestId: randomUUID(),
-          kind: 'document',
-          title: 'Member source',
-          content: 'Independent request from another member.',
-        },
-        otherMemberCtx
-      );
-      expect(otherSource.source.id).not.toBe(firstSource.source.id);
-
-      // 3. Knowledge maintenance request: pre-update user actor -> post-update Worker Agent actor.
-      const notebookState = await knowledgeOps['knowledge.notebook.list'](
-        { workspaceId: fixture.workspaceId },
-        preUpdateUserCtx
-      );
+      const workerTurn1 = await startWorkerTurnFixture(WORKER_AGENT);
+      const otherWorkerTurn = await startWorkerTurnFixture('other-worker');
       const target = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
         access: 'write',
       });
-      const maintainRequestId = randomUUID();
       const baseMaintain = {
-        owner: { kind: 'workspace' as const, workspaceId: fixture.workspaceId },
+        owner: ownerScope,
         caller: preUpdateUserCtx.caller,
-        contentRoot: contentMount(fixture.dataRoot, {
-          kind: 'workspace',
-          workspaceId: fixture.workspaceId,
-        }).root,
+        contentRoot: contentMount(fixture.dataRoot, ownerScope).root,
         name: 'Knowledge maintenance',
         request: 'Record maintenance once',
-        asking: null,
         captureCoverage: { scope: 'workspace' as const, value: 'off' as const },
         command: 'knowledge.tell' as const,
-        requestId: maintainRequestId,
         conditions: { note: 'Run once' },
-        notebookRevision: notebookState.notebookRevision,
+        notebookRevision: 'a'.repeat(64),
         trigger: 'request' as const,
       };
-      await getCoreStorageClient(fixture.dataRoot).write(
+
+      // (a) Same Turn of the same Worker repeating same requestId across update -> 409 conflict.
+      const workerRequestId = randomUUID();
+      const firstMaintenance = await getCoreStorageClient(fixture.dataRoot).write(
         target,
         knowledgeWorkOperations.ops.maintain,
         {
           ...baseMaintain,
+          requestId: workerRequestId,
+          asking: workerTurn1,
           actor: { kind: 'user', id: ownerId },
         }
       );
       await expect(
         getCoreStorageClient(fixture.dataRoot).write(target, knowledgeWorkOperations.ops.maintain, {
           ...baseMaintain,
+          requestId: workerRequestId,
+          asking: workerTurn1,
           actor: { kind: 'agent', id: WORKER_AGENT, responsibleUserId: ownerId },
           delegatedBy: [{ kind: 'user', id: ownerId }],
         })
       ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+      await endTurn(history, firstMaintenance.value.id, { outcome: 'completed' });
+
+      // (b) Another Worker using the same requestId is NOT confused with workerTurn1's write.
+      const otherWorkerMaintenance = await getCoreStorageClient(fixture.dataRoot).write(
+        target,
+        knowledgeWorkOperations.ops.maintain,
+        {
+          ...baseMaintain,
+          requestId: workerRequestId,
+          asking: otherWorkerTurn,
+          actor: { kind: 'agent', id: 'other-worker', responsibleUserId: ownerId },
+          delegatedBy: [{ kind: 'user', id: ownerId }],
+        }
+      );
+      expect(otherWorkerMaintenance.value.id).not.toBe(firstMaintenance.value.id);
+      await endTurn(history, otherWorkerMaintenance.value.id, { outcome: 'completed' });
+
+      // (c) A person's own direct write with a requestId is NOT confused with a Worker's write under that requestId.
+      const personRequestId = randomUUID();
+      const personMaintenance = await getCoreStorageClient(fixture.dataRoot).write(
+        target,
+        knowledgeWorkOperations.ops.maintain,
+        {
+          ...baseMaintain,
+          requestId: personRequestId,
+          asking: null,
+          actor: { kind: 'user', id: ownerId },
+        }
+      );
+      await endTurn(history, personMaintenance.value.id, { outcome: 'completed' });
+
+      const workerAfterPerson = await getCoreStorageClient(fixture.dataRoot).write(
+        target,
+        knowledgeWorkOperations.ops.maintain,
+        {
+          ...baseMaintain,
+          requestId: personRequestId,
+          asking: workerTurn1,
+          actor: { kind: 'agent', id: WORKER_AGENT, responsibleUserId: ownerId },
+          delegatedBy: [{ kind: 'user', id: ownerId }],
+        }
+      );
+      expect(workerAfterPerson.value.id).not.toBe(personMaintenance.value.id);
     } finally {
       await shutdownFileWorker();
       await fixture.close();

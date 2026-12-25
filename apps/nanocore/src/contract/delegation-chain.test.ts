@@ -443,9 +443,10 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
     goal.host.exported = (path, turn) =>
       path.endsWith('report.md') ? Buffer.from('Delegated guide.') : turn.transcript(path);
     expect(await useTool(worker, SUBMIT, reportOf(worker))).not.toHaveProperty('code');
+    await askQuestion(worker, randomUUID());
     worker.say('Guide handed in.');
     accepted(await worker.finish());
-    const { owner, workspaceId } = seed.team;
+    const { owner, administrator, workspaceId } = seed.team;
     const goalCore = goal.core();
     await endOfTask(
       goalCore,
@@ -469,6 +470,48 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
       id: WORKER_AGENT,
       responsibleUserId: owner.userId,
     };
+
+    const ownerAttention = ok(
+      await goalCore.call('attention.list', { workspaceId }, owner.session)
+    );
+    const goalTaskAttention = (
+      ownerAttention.items as {
+        readonly turnId?: string;
+        readonly origin?: {
+          readonly startedBy?: unknown;
+          readonly viewerStartedRun?: boolean | null;
+          readonly viewerCausedHandoff?: boolean | null;
+          readonly viewerWaitsOn?: boolean;
+        };
+      }[]
+    ).find((item) => item.turnId === worker.lineage.turnId);
+    expect(goalTaskAttention?.origin).toMatchObject({
+      startedBy: expectedCoordinator,
+      viewerStartedRun: null,
+      viewerCausedHandoff: null,
+      viewerWaitsOn: true,
+    });
+
+    const adminAttention = ok(
+      await goalCore.call('attention.list', { workspaceId }, administrator.session)
+    );
+    const adminGoalTaskAttention = (
+      adminAttention.items as {
+        readonly turnId?: string;
+        readonly origin?: {
+          readonly startedBy?: unknown;
+          readonly viewerStartedRun?: boolean | null;
+          readonly viewerCausedHandoff?: boolean | null;
+          readonly viewerWaitsOn?: boolean;
+        };
+      }[]
+    ).find((item) => item.turnId === worker.lineage.turnId);
+    expect(adminGoalTaskAttention?.origin).toMatchObject({
+      startedBy: expectedCoordinator,
+      viewerStartedRun: null,
+      viewerCausedHandoff: null,
+      viewerWaitsOn: false,
+    });
 
     const taskTurn = ok(
       await goalCore.call(

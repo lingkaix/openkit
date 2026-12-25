@@ -28,6 +28,7 @@ import { StoredCaptureCoverageV1Schema } from '../storage/retained-work-metadata
 import { isOpenToEveryMember } from '../storage/storage-caller.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../storage/thread-segmentation.js';
 import { KNOWLEDGE_MANAGER_AGENT_ID, knowledgeWorkItemId } from './core-run-turns.js';
+import { readBody } from './history-events.js';
 import { putItems } from './history-items.js';
 import {
   authorizeHistoryCaller,
@@ -35,7 +36,14 @@ import {
   historyDbKey,
   parseHistoryRequest,
 } from './history-operations.js';
-import { readThreadRow, readTurnRow, type TurnMetadata, type TurnRow } from './history-records.js';
+import {
+  decodeItemBody,
+  readItemEntry,
+  readThreadRow,
+  readTurnRow,
+  type TurnMetadata,
+  type TurnRow,
+} from './history-records.js';
 import { createThread, createTurn, startTurn } from './history-turns.js';
 import { refuse, visibleThread } from './thread-command-operations.js';
 
@@ -416,24 +424,37 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
         // The Turn shows the request, not each page and Source that it named.
         if (readTurnRow(tx, input.owner, maintenanceTurnId(input)))
           return expired ? 'key-used' : 'unknown';
-        // Pre-update Worker requests derived the Turn ID from the Turn's triggerActor instead of the Agent.
-        if (!expired && input.actor.kind === 'agent') {
-          const priorActors: ActorRef[] = [];
-          const directDelegator = input.delegatedBy?.[0];
-          if (directDelegator) priorActors.push(directDelegator);
-          const responsibleUserId = responsibleUserIdForActor(input.actor);
+        // Pre-update Worker calls derived the maintenance Turn ID from the asking Turn's
+        // triggerActor instead of the Worker Agent. Match only the exact same Turn of the
+        // same Worker with the same requestId so a person's own write or another Worker's
+        // write under that requestId is never confused with it.
+        if (!expired && input.actor.kind === 'agent' && input.asking?.turnId) {
+          const askingTurn = readTurnRow(tx, input.owner, input.asking.turnId)?.turn;
           if (
-            responsibleUserId &&
-            !priorActors.some((actor) => actor.kind === 'user' && actor.id === responsibleUserId)
+            askingTurn &&
+            askingTurn.threadId === input.asking.threadId &&
+            askingTurn.agentId === input.actor.id
           ) {
-            priorActors.push({ kind: 'user', id: responsibleUserId });
-          }
-          if (
-            priorActors.some((priorActor) =>
-              readTurnRow(tx, input.owner, maintenanceTurnId({ ...input, actor: priorActor }))
-            )
-          ) {
-            return 'key-used';
+            const priorTurnId = maintenanceTurnId({ ...input, actor: askingTurn.triggerActor });
+            const priorTurn = readTurnRow(tx, input.owner, priorTurnId);
+            const priorEntry = priorTurn
+              ? readItemEntry(tx, input.owner, knowledgeWorkItemId(priorTurnId))
+              : null;
+            const priorItem = priorEntry
+              ? 'value' in priorEntry.entry
+                ? priorEntry.entry.value
+                : decodeItemBody(
+                    input.owner,
+                    readBody(
+                      { tx, owner: input.owner, contentRoot: input.contentRoot },
+                      priorEntry.entry.file.content
+                    ),
+                    priorEntry.entry.file
+                  )
+              : null;
+            if (priorItem?.causationId === input.asking.turnId) {
+              return 'key-used';
+            }
           }
         }
         return onlyReceiptTells(expired);
