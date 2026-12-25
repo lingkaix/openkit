@@ -452,8 +452,10 @@ export function wireStorageWorker(
         openDbs.delete(dbKey);
       }
     }
+    // Without the Core database or its record of the Workspace, nothing shows that the selection changed.
+    const isKnown = selection !== undefined && selection.state !== 'missing';
     throw new ControlStoreWorkerError('precondition', 'not-committed', undefined, undefined, null, {
-      diagnostic: { check: WORKSPACE_SELECTION_CHANGED },
+      diagnostic: isKnown ? { check: WORKSPACE_SELECTION_CHANGED } : undefined,
     });
   };
 

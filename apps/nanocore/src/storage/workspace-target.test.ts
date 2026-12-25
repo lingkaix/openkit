@@ -13,6 +13,7 @@ import {
   recordServerAuditEvent,
   recordWorkspaceAuditEvent,
 } from '../audit-events.js';
+import { projectOperationError } from '../operation-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
@@ -102,16 +103,22 @@ it('keeps an archived Workspace readable and refuses writes on it', async () => 
   const activeTarget = await workspaceTarget(dataRoot, wsId);
 
   core.prepare("UPDATE workspace_registry SET lifecycle_state = 'archived'").run();
-  core.close();
   const events = await listWorkspaceAuditEvents(dataRoot, wsId, CORE_CALLER);
   expect(events.map(({ id }) => id)).toEqual([recorded.id]);
   // Even a target resolved before the archive cannot write afterwards.
-  await expect(
-    getCoreStorageClient(dataRoot).write(activeTarget, auditStorageOperations.ops.record, {
-      dbKey: activeTarget.dbKey,
-      event: prepareAuditEvent({ ...event, workspaceId: wsId }),
-    })
-  ).rejects.toMatchObject({ code: 'precondition', commit: 'not-committed' });
+  const refusal = () =>
+    getCoreStorageClient(dataRoot)
+      .write(activeTarget, auditStorageOperations.ops.record, {
+        dbKey: activeTarget.dbKey,
+        event: prepareAuditEvent({ ...event, workspaceId: wsId }),
+      })
+      .then(
+        () => null,
+        (error: unknown) => error
+      );
+  const archived = await refusal();
+  expect(archived).toMatchObject({ code: 'precondition', commit: 'not-committed' });
+  expect(projectOperationError(archived)).toMatchObject({ code: 'workspace_frozen', status: 409 });
   await expect(
     listWorkspaceAuditEvents(dataRoot, wsId, {
       kind: 'user',
@@ -119,6 +126,13 @@ it('keeps an archived Workspace readable and refuses writes on it', async () => 
       isDeploymentAdministrator: false,
     })
   ).rejects.toMatchObject({ code: 'workspace_access_denied' });
+
+  // Core lost its record of the Workspace. That is damage, and no answer calls it an archive.
+  core.prepare('DELETE FROM workspace_registry').run();
+  core.close();
+  const lost = await refusal();
+  expect(lost).toMatchObject({ code: 'precondition', commit: 'not-committed' });
+  expect(projectOperationError(lost)).toBeUndefined();
 });
 
 it('shows server audit events only to Core and administrators', async () => {

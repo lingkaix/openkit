@@ -35,8 +35,8 @@ export function projectOperationError(error: unknown) {
   // A refusal from the storage worker carries only a code, message and status from a fixed catalog.
   if (error instanceof StorageOperationRefusalError)
     return { code: error.code, message: error.message, status: error.status };
-  // The Workspace was archived, restored or deleted after this request had been admitted. The next request
-  // gets the same answer from admission, or works with what the Workspace is now.
+  // The Workspace was archived, restored or deleted after this request had been admitted, and nothing was
+  // written. Admission gives the next request the answer that fits what the Workspace is now.
   if (
     error instanceof ControlStoreWorkerError &&
     error.commit === 'not-committed' &&
