@@ -375,51 +375,53 @@ function verifyEpochReplacementFenceInNanoHost(
   ) {
     return false;
   }
-  const stop = ownerTx.get<{
-    readonly ownerModule: string;
-    readonly objectName: string;
-    readonly edgeId: string | null;
-    readonly requestId: string | null;
-    readonly committedState: string;
-    readonly intentJson: string;
+  const coverage = ownerTx.get<{
+    readonly recordJson: string;
+    readonly schemaVersion: unknown;
   }>(
-    `SELECT
-       owner_module AS ownerModule,
-       object_name AS objectName,
-       edge_id AS edgeId,
-       request_id AS requestId,
-       committed_state AS committedState,
-       intent_json AS intentJson
-     FROM lifecycle_original_commits
-     WHERE original_key = ?`,
-    `sandbox-stop:${input.incarnationId}`
+    `SELECT record_json AS recordJson, schema_version AS schemaVersion
+     FROM worker_retirement_coverage
+     WHERE retirement_ref = ? AND member_key = 'original' AND physical_key = ?`,
+    `sbx-release:${input.incarnationId}`,
+    input.incarnationId
   );
-  if (
-    !stop ||
-    stop.ownerModule !== 'Execution' ||
-    stop.objectName !== 'Sandbox' ||
-    stop.committedState !== 'Stopped' ||
-    stop.requestId !== null ||
-    (stop.edgeId !== 'S12' && stop.edgeId !== 'S13')
-  ) {
-    return false;
-  }
-  let intent: Record<string, unknown> | null = null;
+  if (!coverage) return false;
+  let parsed: Record<string, unknown> | null = null;
   try {
-    const parsed = JSON.parse(stop.intentJson) as unknown;
-    intent =
-      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
+    const raw = readRetainedV1(coverage, () => JSON.parse(coverage.recordJson) as unknown);
+    parsed =
+      raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>)
         : null;
   } catch {
     return false;
   }
-  return (
-    intent?.sandboxRuntimeId === input.incarnationId &&
-    intent.sandboxBindingRef === input.sandboxBindingRef &&
-    intent.originPhysicalEpoch === input.originPhysicalEpoch &&
-    intent.proofKind === 'host_fence_or_watermark'
+  if (
+    parsed?.sandboxRuntimeId !== input.incarnationId ||
+    parsed.sandboxBindingRef !== input.sandboxBindingRef ||
+    parsed.originPhysicalEpoch !== input.originPhysicalEpoch ||
+    typeof parsed.observingPhysicalEpoch !== 'string' ||
+    parsed.observingPhysicalEpoch.length === 0 ||
+    (parsed.stopProofKind !== 'epoch-replacement' &&
+      parsed.stopProofKind !== 'host-fenced' &&
+      parsed.stopProofKind !== 'exact-stop' &&
+      parsed.stopProofKind !== 'never-admitted')
+  ) {
+    return false;
+  }
+  const stop = ownerTx.get<{ readonly present: number }>(
+    `SELECT 1 AS present
+     FROM lifecycle_original_commits
+     WHERE owner_module = 'Execution'
+       AND object_name = 'Sandbox'
+       AND committed_state = 'Stopped'
+       AND edge_id IN ('S12', 'S13')
+       AND original_key IN (?, ?)
+     LIMIT 1`,
+    `sbx-s13:${input.incarnationId}:${parsed.observingPhysicalEpoch}`,
+    `sbx-s12:${input.incarnationId}:${parsed.observingPhysicalEpoch}`
   );
+  return stop?.present === 1;
 }
 
 function verifyNativeHandoffReceiptInNanoHost(

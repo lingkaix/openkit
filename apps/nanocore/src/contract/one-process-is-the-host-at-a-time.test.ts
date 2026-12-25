@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores } from '../test-support/core-process.js';
+import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -182,4 +182,78 @@ describe('a second process with the credential of the Host', () => {
     expect(await readTask(core, lost, owner)).toEqual(end);
     expect(first.turns).toHaveLength(1);
   }, 240_000);
+
+  it('stops naming the old Sandbox to the successor so the next Turn on the same files runs, also after Core restarts', async () => {
+    // A-FLT-22, T26
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const { task: lost } = await workingTask(core, host);
+    const priorSandboxId = host.turns[0]!.place.spec.incarnationId as string;
+
+    host.holdsPriorEpochClaims = true;
+    await host.restart();
+    const end = await endOfTask(core, host, lost, owner);
+    expect(end).toMatchObject({
+      status: 'interrupted',
+      error: { code: 'worker_outcome_unknown' },
+    });
+
+    // Core must stop naming the old Sandbox once S13 settles so the successor frees its place and files.
+    await expect
+      .poll(() => host.desiredObjects.some(({ id }) => id === priorSandboxId), {
+        timeout: 15_000,
+        interval: 200,
+      })
+      .toBe(false);
+    const next = await startTask(core, workspaceId, owner, lost.threadId);
+    expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+
+    // After a restart of Core, the old Sandbox stays omitted and another Turn on the same files runs.
+    await core.stop();
+    await host.disconnect();
+    const restarted = await startCore({
+      dataRoot: core.dataRoot,
+      mode: 'server',
+      identified: true,
+    });
+    await host.connect();
+    expect(host.desiredObjects.some(({ id }) => id === priorSandboxId)).toBe(false);
+    const afterCoreRestart = await startTask(restarted, workspaceId, owner, lost.threadId);
+    expect((await endOfTask(restarted, host, afterCoreRestart, owner)).status).toBe('completed');
+    expect(host.failure).toBeUndefined();
+  }, 180_000);
+
+  it('refuses a replaced Host process even after its successor loses its lease and becomes unreachable', async () => {
+    // A-FLT-22, A-FLT-24
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host: first } = await openWorkers(seed);
+    const { task: lost } = await workingTask(core, first);
+    await first.disconnect();
+
+    const second = first.another();
+    await second.connect();
+    expect((await endOfTask(core, second, lost, owner)).status).toBe('interrupted');
+    const secondTask = await startTask(core, workspaceId, owner, lost.threadId);
+    expect((await endOfTask(core, second, secondTask, owner)).status).toBe('completed');
+
+    // Now the successor disappears until its 60 s lease expires and the Host becomes Unreachable.
+    await second.disconnect();
+    await expect
+      .poll(
+        async () =>
+          ok(await core.call('nanohost.runtime-target', {}, administrator.session)).physicalEpoch,
+        { timeout: 75_000, interval: 500 }
+      )
+      .toBeNull();
+
+    // The replaced first process must still be refused when it returns on a fresh connection.
+    await expect(first.connect()).rejects.toThrow(refused);
+
+    // A third fresh process succeeds on the same Thread.
+    const third = second.another();
+    await third.connect();
+    const thirdTask = await startTask(core, workspaceId, owner, lost.threadId);
+    expect((await endOfTask(core, third, thirdTask, owner)).status).toBe('completed');
+    expect(third.failure).toBeUndefined();
+  }, 180_000);
 });

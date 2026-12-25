@@ -474,6 +474,10 @@ export class OutsideHost {
   reportsReady = true;
   /** Whether the next connection can lose its network without a word to Core. */
   canLoseNetwork = false;
+  /** Whether a prior-Epoch Sandbox that Core still names keeps the Host's place and storage claimed until Core omits it (T26). */
+  holdsPriorEpochClaims = false;
+  /** The first want that Core sent for each prior-Epoch Sandbox seen by this Host process. */
+  readonly priorEpochFirstWants = new Map<string, HostDesiredObject['want']>();
   /** The first thing that Core refused, or the loss of the connection; both end the work of the Host. */
   failure: unknown;
 
@@ -482,6 +486,7 @@ export class OutsideHost {
   readonly #receiptStoreId: string;
   /** What this Host reported so far, for the message of a case that waits in vain. */
   readonly reported: string[] = [];
+  #named: readonly HostDesiredObject[] = [];
   readonly #inventory = new Map<string, HostObjectStatus>();
   readonly #sandboxes = new Map<string, Sandbox>();
   readonly #volumes = new Map<string, Volume>();
@@ -657,11 +662,30 @@ export class OutsideHost {
     this.#epoch = allocateEntityId('hepoch');
     this.#hasImage = false;
     this.#applied = 0;
+    this.#named = [];
+    this.priorEpochFirstWants.clear();
     this.#sandboxes.clear();
     for (const volume of this.#volumes.values()) if (volume.attached) volume.attached.by = null;
     this.#inventory.clear();
     this.#answered.clear();
     this.#waiting.clear();
+  }
+
+  /** Every desired object that Core named in its latest exchange with this Host. */
+  get desiredObjects(): readonly HostDesiredObject[] {
+    return this.#named;
+  }
+
+  /** Seeds a prior-Epoch Sandbox as still present in this Host's inventory (as on an rc.6/rc.7 Host before upgrade). */
+  rememberPriorEpochSandbox(id: string): void {
+    this.#inventory.set(id, {
+      id,
+      kind: 'sandbox',
+      phase: 'unknown',
+      attempt: 1,
+      what: 'prior_epoch_absence_unproved',
+      inspection: 'epoch_replacement_required',
+    } as HostObjectStatus);
   }
 
   async #work(): Promise<void> {
@@ -755,12 +779,20 @@ export class OutsideHost {
     if (status !== 200) throw new Error(`Core refused the inventory: ${status} ${text}`);
     const wanted = HostDesiredSetSchema.parse(JSON.parse(text));
     this.#applied = wanted.revision;
+    this.#named = wanted.objects;
     const named = new Set(
       wanted.objects.filter(({ want }) => want !== 'forget').map(({ id }) => id)
     );
     for (const id of [...this.#inventory.keys()]) if (!named.has(id)) this.#inventory.delete(id);
     for (const object of wanted.objects) {
-      const { id, kind, want } = object;
+      const { id, kind, want, spec } = object;
+      if (
+        kind === 'sandbox' &&
+        spec.originPhysicalEpoch !== this.#epoch &&
+        !this.priorEpochFirstWants.has(id)
+      ) {
+        this.priorEpochFirstWants.set(id, want);
+      }
       if (want === 'forget' || this.#inventory.has(id)) continue;
       const known = this.#statusWithoutWork(object);
       if (known) this.#inventory.set(id, known);
@@ -809,7 +841,19 @@ export class OutsideHost {
 
   /** Handles a Sandbox for which there is no room, and says whether this was all that there is to do. */
   async #waits({ id, want }: HostDesiredObject): Promise<boolean> {
-    if (want === 'run' && !this.#sandboxes.has(id) && this.room !== 'free') {
+    const blockedByPriorEpoch =
+      this.holdsPriorEpochClaims &&
+      this.#named.some(
+        (entry) =>
+          entry.kind === 'sandbox' &&
+          entry.want !== 'forget' &&
+          entry.spec.originPhysicalEpoch !== this.#epoch
+      );
+    if (
+      want === 'run' &&
+      !this.#sandboxes.has(id) &&
+      (this.room !== 'free' || blockedByPriorEpoch)
+    ) {
       this.#waiting.add(id);
       if (this.room === 'full for too long' && this.#inventory.get(id)?.phase !== 'failed')
         await this.#fail({ id, kind: 'sandbox' }, 'deadline_exceeded_before_start');

@@ -1316,4 +1316,159 @@ describe('Hosts shared off-Main storage contract', () => {
     const desiredSetAfter = await readNanoHostDesiredSetOffMain(dataRoot, targetId);
     expect(desiredSetAfter.objects.find((obj) => obj.id === objectId)?.want).toBe('forget');
   });
+
+  it('fences replaced Epochs immutably on ready and self-heals unfenced rc.6/rc.7 rows on lease-expired', async () => {
+    // A-FLT-22
+    const { dataRoot } = createHostsFixture();
+    const deploymentId = 'dep_fence_heal';
+    const nhPath = serverStoragePath(dataRoot, 'nanohost');
+    const receiptStoreId = 'c'.repeat(64);
+    const epoch1 = 'hepoch_01972a00-0000-7000-8000-000000000011';
+    const epoch2 = 'hepoch_01972a00-0000-7000-8000-000000000022';
+    const epoch3 = 'hepoch_01972a00-0000-7000-8000-000000000033';
+
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_fence_heal',
+      identityId: 'nh_fence_heal',
+      deploymentId,
+      observedAt: '2026-12-25T06:00:00.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_fence_heal',
+      identityId: 'nh_fence_heal',
+      deploymentId,
+      connectionGeneration: 1,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch1,
+      receiptStoreId,
+      hostSequence: 1,
+      observedAt: '2026-12-25T06:00:01.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'close',
+      targetId: 'nh_fence_heal',
+      closedGeneration: 1,
+      authoritativeGeneration: null,
+      observedAt: '2026-12-25T06:00:02.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_fence_heal',
+      identityId: 'nh_fence_heal',
+      deploymentId,
+      observedAt: '2026-12-25T06:00:03.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_fence_heal',
+      identityId: 'nh_fence_heal',
+      deploymentId,
+      connectionGeneration: 2,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch2,
+      receiptStoreId,
+      hostSequence: 1,
+      observedAt: '2026-12-25T06:00:04.000Z',
+    });
+
+    // Clear E1's fence to simulate a pre-fix rc.6/rc.7 DB where E2 replaced E1 without writing fenced_by_epoch.
+    await shutdownAllCoreStorageClients();
+    const nhEdit = new Database(nhPath);
+    try {
+      nhEdit
+        .prepare(
+          'UPDATE nanohost_physical_epochs SET fenced_by_epoch = NULL, fence_proof_ref = NULL WHERE runtime_target_id = ? AND physical_epoch = ?'
+        )
+        .run('nh_fence_heal', epoch1);
+    } finally {
+      nhEdit.close();
+    }
+
+    // Even if E2 expires before ever reconnecting to upgraded Core, lease-expired heals E1's fence.
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'lease-expired',
+      targetId: 'nh_fence_heal',
+      expectedPhysicalEpoch: epoch2,
+      observedAt: '2026-12-25T06:01:05.000Z',
+    });
+    const alloc3 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_fence_heal',
+      identityId: 'nh_fence_heal',
+      deploymentId,
+      observedAt: '2026-12-25T06:01:06.000Z',
+    });
+
+    expect(alloc3).not.toBeNull();
+    const gen3 = alloc3!.connectionGeneration;
+
+    // Old E1 is refused even when reporting freshEmpty: true.
+    await expect(
+      mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        kind: 'ready',
+        targetId: 'nh_fence_heal',
+        identityId: 'nh_fence_heal',
+        deploymentId,
+        connectionGeneration: gen3,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        physicalEpoch: epoch1,
+        receiptStoreId,
+        hostSequence: 2,
+        observedAt: '2026-12-25T06:01:07.000Z',
+      })
+    ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
+
+    // A fresh E3 succeeds, fences E2, and keeps E1's original fence by E2 immutable.
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId: 'nh_fence_heal',
+      identityId: 'nh_fence_heal',
+      deploymentId,
+      connectionGeneration: gen3,
+      predecessorFenced: true,
+      ready: true,
+      freshEmpty: true,
+      physicalEpoch: epoch3,
+      receiptStoreId,
+      hostSequence: 1,
+      observedAt: '2026-12-25T06:01:08.000Z',
+    });
+    const nhRead = new Database(nhPath, { readonly: true });
+    try {
+      const rows = nhRead
+        .prepare(
+          `SELECT physical_epoch AS physicalEpoch, fenced_by_epoch AS fencedByEpoch, fence_proof_ref AS fenceProofRef
+           FROM nanohost_physical_epochs
+           WHERE runtime_target_id = ? AND physical_epoch IN (?, ?)
+           ORDER BY physical_epoch ASC`
+        )
+        .all('nh_fence_heal', epoch1, epoch2) as {
+        readonly physicalEpoch: string;
+        readonly fencedByEpoch: string | null;
+        readonly fenceProofRef: string | null;
+      }[];
+      expect(rows).toEqual([
+        {
+          physicalEpoch: epoch1,
+          fencedByEpoch: epoch2,
+          fenceProofRef: `host-readiness-seq:nh_fence_heal:${receiptStoreId}:${epoch2}:1`,
+        },
+        {
+          physicalEpoch: epoch2,
+          fencedByEpoch: epoch3,
+          fenceProofRef: `host-readiness-seq:nh_fence_heal:${receiptStoreId}:${epoch3}:1`,
+        },
+      ]);
+    } finally {
+      nhRead.close();
+    }
+  });
 });

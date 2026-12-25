@@ -5594,4 +5594,67 @@ mod tests {
             "same-Epoch unknown claims must remain pinned across omission"
         );
     }
+
+    #[test]
+    fn second_host_restart_receiving_prior_epoch_absent_frees_slot_and_volume() {
+        // First successor E2 saw sbx-prior as Run -> Failed(prior_epoch_receipt) -> Absent -> UnknownReleaseFailed:
+        // E2 holds slot:sandbox and vol:vol-shared until Core omits sbx-prior.
+        let mut e2 = connected_kernel(1);
+        let mut prior_run = sandbox_obj("sbx-prior", "vol-shared", HostObjectWant::Run);
+        prior_run.spec["originPhysicalEpoch"] =
+            serde_json::json!("hepoch_00000000-0000-7000-8000-000000000000");
+        let start_actions = e2.decide(desired_event(1, vec![prior_run.clone()]), 10);
+        let exec = start_exec_id(&start_actions, "sbx-prior");
+        let _ = e2.decide(
+            KernelEvent::ExecutorFinished {
+                id: "sbx-prior".to_owned(),
+                attempt: exec,
+                outcome: ExecutorOutcome::Failed {
+                    cause: "prior_epoch_receipt".to_owned(),
+                    residue: FailureResidue::None,
+                    detail: None,
+                },
+            },
+            20,
+        );
+        let mut prior_absent = prior_run.clone();
+        prior_absent.want = HostObjectWant::Absent;
+        let stop_actions = e2.decide(desired_event(2, vec![prior_absent.clone()]), 30);
+        let stop_exec = stop_exec_id(&stop_actions, "sbx-prior");
+        let _ = e2.decide(
+            KernelEvent::ExecutorFinished {
+                id: "sbx-prior".to_owned(),
+                attempt: stop_exec,
+                outcome: ExecutorOutcome::Unknown {
+                    what: "sandbox_stop_epoch_mismatch".to_owned(),
+                    inspection: "epoch_replacement_required".to_owned(),
+                    detail: None,
+                },
+            },
+            40,
+        );
+        // While Core keeps naming sbx-prior (Absent), E2 cannot start a replacement on vol-shared.
+        let replacement = sandbox_obj("sbx-new", "vol-shared", HostObjectWant::Run);
+        let blocked_on_e2 = e2.decide(
+            desired_event(3, vec![prior_absent.clone(), replacement.clone()]),
+            50,
+        );
+        assert!(
+            !blocked_on_e2
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbx-new")),
+            "E2 must remain blocked while holding prior-Epoch claims and Core still names sbx-prior"
+        );
+
+        // Second restart (fresh E3): Core still names sbx-prior only as Absent alongside sbx-new (Run).
+        // E3 takes zero standing pools for sbx-prior and immediately starts sbx-new on vol-shared.
+        let mut e3 = connected_kernel(1);
+        let e3_actions = e3.decide(desired_event(1, vec![prior_absent, replacement]), 100);
+        assert!(
+            e3_actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbx-new")),
+            "fresh E3 receiving prior-Epoch Sandbox only as Absent must free slot and volume immediately"
+        );
+    }
 }

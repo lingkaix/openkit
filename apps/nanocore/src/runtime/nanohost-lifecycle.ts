@@ -8,6 +8,7 @@ import {
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
+  type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
 import {
   hostReadinessSequenceKey,
@@ -497,6 +498,42 @@ export function fenceHostInTx(
   });
 }
 
+/**
+ * Records that an authenticated successor physical Epoch fenced every older closed unfenced Epoch
+ * on this target (A-FLT-22). The first successor and its readiness proof stay immutable across later
+ * Epochs; calling this on `ready` and `lease-expired` also self-heals rows left unfenced by rc.6/rc.7.
+ */
+function fenceSupersededPhysicalEpochsInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly deploymentId: string;
+    readonly targetId: string;
+    readonly successorEpoch: string;
+    readonly fenceProofRef: string;
+    readonly successorGeneration: number;
+  }
+): void {
+  if (input.successorGeneration < 2) return;
+  tx.run(
+    `UPDATE nanohost_physical_epochs
+     SET fenced_by_epoch = COALESCE(fenced_by_epoch, ?),
+         fence_proof_ref = COALESCE(fence_proof_ref, ?)
+     WHERE deployment_id = ?
+       AND runtime_target_id = ?
+       AND physical_epoch <> ?
+       AND physical_epoch <> '__pre_epoch_closure__'
+       AND closed_up_to_generation >= 1
+       AND closed_up_to_generation < ?
+       AND fenced_by_epoch IS NULL`,
+    input.successorEpoch,
+    input.fenceProofRef,
+    input.deploymentId,
+    input.targetId,
+    input.successorEpoch,
+    input.successorGeneration
+  );
+}
+
 function mutateHostRuntimeTargetInTx(
   ctx: StorageWriteContext,
   input: ControlRuntimeTargetInput
@@ -624,6 +661,29 @@ function mutateHostRuntimeTargetInTx(
       existing.physical_epoch !== input.expectedPhysicalEpoch
     ) {
       return;
+    }
+    if (existing.receipt_store_id !== null && existing.connection_generation > 1) {
+      const prefix = `host-readiness-seq:${existing.target_id}:${existing.receipt_store_id}:${existing.physical_epoch}:`;
+      const priorProof = readTx.get<{ readonly originalKey: string }>(
+        `SELECT original_key AS originalKey
+         FROM lifecycle_original_commits
+         WHERE owner_module = 'Hosts'
+           AND object_name = 'Host'
+           AND original_key BETWEEN ? AND ?
+         ORDER BY length(original_key) DESC, original_key DESC
+         LIMIT 1`,
+        `${prefix}1`,
+        `${prefix}:`
+      );
+      if (priorProof) {
+        fenceSupersededPhysicalEpochsInTx(tx, {
+          deploymentId: existing.deployment_id,
+          targetId: existing.target_id,
+          successorEpoch: existing.physical_epoch,
+          fenceProofRef: priorProof.originalKey,
+          successorGeneration: existing.connection_generation,
+        });
+      }
     }
     const lossKeyPrefix = `host-lease-expired:${input.targetId}:${existing.connection_generation}:${input.observedAt}`;
     quarantineHostExecutionChildrenInTx(tx, readTx, {
@@ -915,6 +975,13 @@ function mutateHostRuntimeTargetInTx(
     existing.target_id,
     input.physicalEpoch
   );
+  fenceSupersededPhysicalEpochsInTx(tx, {
+    deploymentId: existing.deployment_id,
+    targetId: existing.target_id,
+    successorEpoch: input.physicalEpoch,
+    fenceProofRef: sequenceCommit.originalKey,
+    successorGeneration: input.connectionGeneration,
+  });
 }
 
 /**

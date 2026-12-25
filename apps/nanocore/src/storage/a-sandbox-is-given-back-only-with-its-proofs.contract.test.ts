@@ -9,6 +9,7 @@ import {
 import { type Core, disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  completeTurn,
   endOfTask,
   seedWorkers,
   startTask,
@@ -24,7 +25,7 @@ import {
   type OpenExecutionSandboxSummary,
   recordSandboxReleaseHandoffOffMain,
 } from './execution-turn-storage-ops.js';
-import { serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
+import { coreDbPath, serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
 import { mutateNanoHostDesiredObjectsOffMain } from './nanohost-desired-objects-storage-ops.js';
 import { readWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 
@@ -418,4 +419,106 @@ describe('the end of a Sandbox', () => {
       { want: 'absent' },
     ]);
   });
+
+  it('heals unfenced rc.6/rc.7 successor epoch rows on reconnect, omits the old Sandbox, and keeps the original fence immutable across later Epochs', async () => {
+    // A-FLT-22, T26
+    const work = await files.taskWithFiles(seed, (turn) => turn.start());
+    const { core, host, task, begin } = work;
+    const { workspaceId, owner, administrator } = seed.team;
+    begin();
+    await expect
+      .poll(async () => (await heldSandboxes(core))[0]?.state.lifecycleState, PATIENCE)
+      .toBe('open');
+    const priorSandboxId = host.turns[0]!.place.spec.incarnationId as string;
+    const epoch1 = ok(await core.call('nanohost.runtime-target', {}, administrator.session))
+      .physicalEpoch!;
+
+    await host.restart();
+    expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');
+    await released(core);
+    const epoch2 = ok(await core.call('nanohost.runtime-target', {}, administrator.session))
+      .physicalEpoch!;
+    expect(epoch2).not.toBe(epoch1);
+
+    // Simulate pre-fix rc.6/rc.7 persisted rows: E1 unfenced and old Sandbox still active as absent.
+    await core.stop();
+    await host.disconnect();
+    const targetId = inPlaces(core, (db) => {
+      const target = db
+        .prepare('SELECT target_id AS targetId FROM nanohost_runtime_targets LIMIT 1')
+        .get() as { readonly targetId: string };
+      db.prepare(
+        `UPDATE nanohost_physical_epochs
+         SET fenced_by_epoch = NULL, fence_proof_ref = NULL
+         WHERE runtime_target_id = ? AND physical_epoch = ?`
+      ).run(target.targetId, epoch1);
+      return target.targetId;
+    });
+    inDatabase(coreDbPath(core.dataRoot), (db) => {
+      db.prepare(
+        `UPDATE host_desired_objects
+         SET want = 'absent', forgotten_at = NULL
+         WHERE target_id = ? AND object_id = ?`
+      ).run(targetId, priorSandboxId);
+    });
+
+    const healed = await restart(core);
+    host.holdsPriorEpochClaims = true;
+    host.rememberPriorEpochSandbox(priorSandboxId);
+    await host.connect();
+    await expect
+      .poll(() => host.desiredObjects.some(({ id }) => id === priorSandboxId), PATIENCE)
+      .toBe(false);
+
+    const epoch1AfterHeal = inPlaces(
+      healed,
+      (db) =>
+        db
+          .prepare(
+            `SELECT fenced_by_epoch AS fencedByEpoch, fence_proof_ref AS fenceProofRef
+           FROM nanohost_physical_epochs
+           WHERE runtime_target_id = ? AND physical_epoch = ?`
+          )
+          .get(targetId, epoch1) as {
+          readonly fencedByEpoch: string | null;
+          readonly fenceProofRef: string | null;
+        }
+    );
+    expect(epoch1AfterHeal.fencedByEpoch).toBe(epoch2);
+    expect(epoch1AfterHeal.fenceProofRef).toMatch(/^host-readiness-seq:/);
+
+    host.worker = completeTurn;
+    const next = await startTask(healed, workspaceId, owner, task.threadId);
+    expect((await endOfTask(healed, host, next, owner)).status).toBe('completed');
+
+    // A later third Epoch fences E2 while preserving E1's original successor and reference (A-FLT-22).
+    await host.restart();
+    const epoch3 = ok(await healed.call('nanohost.runtime-target', {}, administrator.session))
+      .physicalEpoch!;
+    expect(epoch3).not.toBe(epoch2);
+    const epochRowsAfterE3 = inPlaces(
+      healed,
+      (db) =>
+        db
+          .prepare(
+            `SELECT physical_epoch AS physicalEpoch, fenced_by_epoch AS fencedByEpoch, fence_proof_ref AS fenceProofRef
+           FROM nanohost_physical_epochs
+           WHERE runtime_target_id = ? AND physical_epoch IN (?, ?)`
+          )
+          .all(targetId, epoch1, epoch2) as {
+          readonly physicalEpoch: string;
+          readonly fencedByEpoch: string | null;
+          readonly fenceProofRef: string | null;
+        }[]
+    );
+    const e1Row = epochRowsAfterE3.find((row) => row.physicalEpoch === epoch1);
+    const e2Row = epochRowsAfterE3.find((row) => row.physicalEpoch === epoch2);
+    expect(e1Row).toEqual({
+      physicalEpoch: epoch1,
+      fencedByEpoch: epoch2,
+      fenceProofRef: epoch1AfterHeal.fenceProofRef,
+    });
+    expect(e2Row?.fencedByEpoch).toBe(epoch3);
+    expect(e2Row?.fenceProofRef).toMatch(/^host-readiness-seq:/);
+  }, 180_000);
 });
