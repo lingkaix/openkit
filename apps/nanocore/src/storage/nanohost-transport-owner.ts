@@ -832,7 +832,7 @@ export async function transitionAdmittedNanoHostRuntimeTarget(
         error.domain?.code === 'runtime_target_refused' &&
         error.domain.message === RuntimeTargetRefusal.staleHostSequence
       )
-        throw new RuntimeTargetRefusal(RuntimeTargetRefusal.staleHostSequence);
+        throw new RuntimeTargetRefusal(RuntimeTargetRefusal.staleHostSequence, { cause: error });
       try {
         logRedactedErrorCause('nanohost_transport_readiness_storage_unavailable', error, {
           stage: input.kind,
