@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { WORKER_CONTRACT_LABEL, WORKER_CONTRACT_V2 } from '@openkit/worker-protocol';
 import { describe, expect, it } from 'vitest';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
@@ -103,11 +104,18 @@ describe('container image manifest', () => {
       release: true,
       runtimes: ['codex', 'pi', 'opencode', 'deepseek'],
       target: 'worker-runtimes',
-      workerContract: 'openkit-worker-v1',
+      workerContract: WORKER_CONTRACT_V2,
       smoke: 'containers/worker-runtimes/smoke.sh',
       smokeCommand: 'openkit-worker-runtimes-smoke',
       localTag: 'openkit/worker-runtimes:dev',
     });
+    const workerDockerfile = readFileSync(join(repoRoot, deployment?.dockerfile ?? ''), 'utf8');
+    const contractLabels = [
+      ...workerDockerfile.matchAll(
+        new RegExp(`^LABEL ${WORKER_CONTRACT_LABEL.replaceAll('.', '\\.')}="([^"]+)"$`, 'gm')
+      ),
+    ].map((match) => match[1]);
+    expect(contractLabels).toEqual([WORKER_CONTRACT_V2]);
     expect(workers.map((image) => image.id)).toEqual(['worker-common', 'worker-runtimes']);
     for (const image of workers) expect(image).not.toHaveProperty('runtime');
     expect(deployment?.baseImage).toBeTruthy();

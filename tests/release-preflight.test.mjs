@@ -915,7 +915,7 @@ function makeReleaseFixture(options = {}) {
         ...(options.leafAnonymousPull ? { anonymousPull: true } : {}),
         ...(options.omitWorkerContract
           ? {}
-          : { workerContract: options.workerContract ?? 'openkit-worker-v1' }),
+          : { workerContract: options.workerContract ?? 'openkit-worker-v2' }),
         baseImage: workerBaseImage,
         ...(options.omitWorkerTarget ? {} : { target: 'worker-runtimes' }),
         platforms: ['linux/amd64'],
@@ -1010,7 +1010,7 @@ function makeReleaseWorkerBaseEntry(options) {
     kind: 'worker',
     release: true,
     anonymousPull: options.anonymousPull,
-    ...(options.hasWorkerContract ? { workerContract: 'openkit-worker-v1' } : {}),
+    ...(options.hasWorkerContract ? { workerContract: 'openkit-worker-v2' } : {}),
     baseImage:
       'node:24-bookworm-slim@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
     platforms: ['linux/amd64'],

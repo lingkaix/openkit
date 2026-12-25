@@ -258,7 +258,7 @@ ARG DEEPSEEK_VERSION="0.2.1-rc.5"
 
 LABEL org.openkit.image="worker-runtimes"
 LABEL org.openkit.worker.runtimes="codex,pi,opencode,deepseek"
-LABEL org.openkit.worker.contract="openkit-worker-v1"
+LABEL org.openkit.worker.contract="openkit-worker-v2"
 LABEL org.openkit.worker-shim="/usr/local/bin/openkit-worker-shim"
 LABEL org.openkit.smoke="/usr/local/bin/openkit-worker-runtimes-smoke"
 
