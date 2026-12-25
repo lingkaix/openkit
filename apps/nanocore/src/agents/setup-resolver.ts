@@ -14,6 +14,7 @@ import {
   resolveLogicalModelCatalog,
 } from '../llm/logical-models.js';
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
+import type { ShippedModelTierTable } from '../llm/shipped-tier-expansion.js';
 import type { ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 import type { AgentManifest } from './manifest.js';
 
@@ -81,6 +82,7 @@ export interface AgentSetupResolverDependencies {
   selectedProfileId?: string | null;
   requestedLogicalModelId?: string | null;
   supportedRequiredFeatures?: readonly string[];
+  shippedTierTable?: ShippedModelTierTable;
 }
 
 /**
@@ -235,14 +237,16 @@ export function resolveAgentSetup(
         catalog = resolveHarnessLogicalModelCatalog(
           dependencies.gatewayConfig,
           dependencies.providerRegistry,
-          allowedDeclaration
+          allowedDeclaration,
+          dependencies.shippedTierTable
         );
       } else {
         supplyCatalog = resolveLogicalModelCatalog(
           dependencies.gatewayConfig,
           dependencies.providerRegistry,
           dependencies.subscriptionAccounts,
-          dependencies.providerCredentialConfigured
+          dependencies.providerCredentialConfigured,
+          dependencies.shippedTierTable
         );
         // Gateway setup still requires live Server supply; native metadata grants no such readiness.
         catalog = supplyCatalog.filter((model) =>
@@ -301,7 +305,7 @@ export function resolveAgentSetup(
         namedByAllowlist &&
         !hasEligibleModelSupply(authored, isLogicalModelAllowed)
       ) {
-        reportMissingModelSupply(config.id, preferredLogicalModelId, diagnostics);
+        reportMissingModelSupply(config.id, authored, diagnostics);
       } else {
         diagnostics.push({
           agentId: config.id,
@@ -572,10 +576,11 @@ function hasEligibleModelSupply(
  */
 function reportMissingModelSupply(
   agentId: string,
-  logicalModelId: string,
+  logicalModel: ResolvedLogicalModel,
   diagnostics: AgentSetupDiagnostic[]
 ): void {
-  const message = `Agent ${agentId} has no eligible model supply for logical model: ${logicalModelId}.`;
+  const detail = logicalModel.shipped?.emptyReason ? ` ${logicalModel.shipped.emptyReason}` : '';
+  const message = `Agent ${agentId} has no eligible model supply for logical model: ${logicalModel.id}.${detail}`;
   if (diagnostics.some((diagnostic) => diagnostic.message === message)) return;
   diagnostics.push({
     agentId,

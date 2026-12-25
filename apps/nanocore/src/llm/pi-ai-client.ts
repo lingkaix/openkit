@@ -6,7 +6,6 @@ import {
   type AssistantMessageEvent,
   type Context,
   calculateCost,
-  createModels,
   createProvider,
   type ImageContent,
   type JsonObject,
@@ -27,15 +26,6 @@ import {
 } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
-import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
-import { deepseekProvider } from '@earendil-works/pi-ai/providers/deepseek';
-import { googleProvider } from '@earendil-works/pi-ai/providers/google';
-import { groqProvider } from '@earendil-works/pi-ai/providers/groq';
-import { moonshotaiProvider } from '@earendil-works/pi-ai/providers/moonshotai';
-import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
-import { openrouterProvider } from '@earendil-works/pi-ai/providers/openrouter';
-import { xaiProvider } from '@earendil-works/pi-ai/providers/xai';
-import { zaiProvider } from '@earendil-works/pi-ai/providers/zai';
 import type { ProviderProfile } from '@openkit/config-schema';
 import { ReasoningEffortSchema } from '@openkit/protocol';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
@@ -68,11 +58,14 @@ import {
   type ReasoningAttribution,
   type ReasoningMember,
 } from './reasoning-attribution.js';
+import { createDefaultPiAiGatewayModels, PI_AI_PROVIDER_ALIASES } from './stock-providers.js';
 import {
   isWorkerAdditionalToolsItem,
   isWorkerInferenceToolList,
   WORKER_CLIENT_TOOL_SEARCH_FUNCTION,
 } from './worker-inference-tool-policy.js';
+
+export { createDefaultPiAiGatewayModels } from './stock-providers.js';
 
 /** Binds already encoded immutable bytes to the captured source prefix on the existing stream. */
 function coverModelOutputController(
@@ -189,11 +182,6 @@ const ZERO_USAGE = {
   cacheWrite: 0,
   totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
-const PI_AI_PROVIDER_ALIASES: Record<string, readonly string[]> = {
-  moonshot: ['moonshotai'],
-  zhipu: ['zai'],
 };
 
 /**
@@ -565,25 +553,6 @@ export interface PiAiGatewayClientOptions {
   readonly models?: MutableModels;
   /** Process-local attribution owner; injectable to prove restart and eviction behavior. */
   readonly reasoningAttribution?: ReasoningAttribution;
-}
-
-/**
- * Creates the default pi-ai model collection used by NanoCore provider routing.
- *
- * @returns pi-ai model collection with supported provider families registered.
- */
-export function createDefaultPiAiGatewayModels(): MutableModels {
-  const models = createModels();
-  models.setProvider(anthropicProvider());
-  models.setProvider(deepseekProvider());
-  models.setProvider(googleProvider());
-  models.setProvider(groqProvider());
-  models.setProvider(moonshotaiProvider());
-  models.setProvider(openaiProvider());
-  models.setProvider(openrouterProvider());
-  models.setProvider(xaiProvider());
-  models.setProvider(zaiProvider());
-  return models;
 }
 
 /**

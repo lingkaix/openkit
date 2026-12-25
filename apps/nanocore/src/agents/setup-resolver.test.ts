@@ -187,6 +187,7 @@ describe('resolveAgentSetup', () => {
       ]);
       const gateway = gatewayConfig();
       const model = gateway.logicalModels[0]!;
+      if (!Array.isArray(model.routes)) throw new Error('Expected authored routes array');
       const keyCheck = vi.fn(() => false);
       const result = resolveAgentSetup(agentConfig(), {
         gatewayConfig: {

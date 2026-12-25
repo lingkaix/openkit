@@ -308,6 +308,8 @@ export function computeCurrentReadiness(input: {
   readonly snapshot: BootReadinessSnapshot;
   readonly vaultHealth: 'available' | 'locked' | 'unavailable';
   readonly llmGatewayAvailable: boolean;
+  /** Optional safe explanation when Gateway supply is unavailable (e.g. empty shipped tier). */
+  readonly llmGatewayUnavailableMessage?: string | undefined;
   /** The Turns that are over while the storage does not take their result. */
   readonly waitingTurnResults?: WaitingResults | undefined;
   readonly dataRoot: string;
@@ -344,7 +346,9 @@ export function computeCurrentReadiness(input: {
             reasons: [
               {
                 code: 'llm.gateway_unavailable',
-                message: 'Gateway supply is unavailable or degraded.',
+                message:
+                  input.llmGatewayUnavailableMessage ??
+                  'Gateway supply is unavailable or degraded.',
                 blocks: ['llm.inference'],
               },
             ],

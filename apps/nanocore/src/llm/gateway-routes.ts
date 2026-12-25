@@ -139,6 +139,7 @@ import type {
   CachedSubscriptionQuotaSnapshot,
   ProviderSubscriptionAccountManager,
 } from './provider-subscription-accounts.js';
+import type { ShippedModelTierTable } from './shipped-tier-expansion.js';
 import { digestLlmSystemPrompt } from './system-prompt-digest.js';
 import {
   readWorkerInferenceRuntimeHint,
@@ -2026,6 +2027,7 @@ export function registerWorkerInferenceRoutes({
   readWorkerAdmission,
   resolveGatewayProvider,
   runtimeConfig,
+  shippedTierTable,
   workerControlGateway,
   onRawOutputStop,
 }: {
@@ -2053,6 +2055,8 @@ export function registerWorkerInferenceRoutes({
   readonly runtimeConfig: () => RuntimeConfigSnapshot;
   /** Worker token and durable lease authority. */
   readonly workerControlGateway: WorkerControlGateway;
+  /** Optional shipped tier table override (defaults to the active shipped model tiers table). */
+  readonly shippedTierTable?: ShippedModelTierTable;
   /** Whether the administrators leave this group of entries on. */
   readonly isOn: () => Promise<boolean>;
   /** Existing native stop owner; missing coverage blocks Worker inference before Provider access. */
@@ -2206,7 +2210,8 @@ export function registerWorkerInferenceRoutes({
           currentConfig,
           route.model,
           providerSubscriptionAccountManager,
-          providerCredentialConfigured
+          providerCredentialConfigured,
+          shippedTierTable
         );
       } catch {
         admittedRoute = null;
@@ -3223,6 +3228,7 @@ export async function dispatchLogicalModel<T>(input: {
 
   return executeGatewayPlan({
     logicalModelId: input.logicalModel.id,
+    emptyUnavailableDetail: input.logicalModel.shipped?.emptyReason,
     selections: async (execution) => {
       const assertSelectionWindow = async (selections: readonly GatewaySelection[]) => {
         execution.signal.throwIfAborted();
@@ -3775,6 +3781,7 @@ export function registerLlmGatewayRoutes({
   providerSubscriptionAccountManager,
   resolveGatewayProvider,
   runtimeConfig,
+  shippedTierTable,
 }: {
   readonly app: Hono<{ Variables: AuthVariables }>;
   readonly coreDb?: AuthorityDataRoot;
@@ -3787,6 +3794,8 @@ export function registerLlmGatewayRoutes({
   readonly providerCredentialConfigured?: ProviderCredentialConfigured;
   readonly resolveGatewayProvider: RegistryGatewayProviderResolver;
   readonly runtimeConfig: () => RuntimeConfigSnapshot;
+  /** Optional shipped tier table override (defaults to the active shipped model tiers table). */
+  readonly shippedTierTable?: ShippedModelTierTable;
 }): void {
   /**
    * Checks whether the runtime config and the administrators leave the Gateway on.
@@ -3866,7 +3875,8 @@ export function registerLlmGatewayRoutes({
         runtimeConfig(),
         logicalModelId,
         providerSubscriptionAccountManager,
-        providerCredentialConfigured
+        providerCredentialConfigured,
+        shippedTierTable
       );
       if (supply) return supply;
     } catch (cause) {
@@ -3931,7 +3941,8 @@ export function registerLlmGatewayRoutes({
         snapshot.gatewayConfig,
         snapshot.providerRegistry,
         providerSubscriptionAccountManager,
-        providerCredentialConfigured
+        providerCredentialConfigured,
+        shippedTierTable
       )
         .filter((model) =>
           planLogicalModel(model, [], () => true).some((member) => member.selected)

@@ -71,6 +71,8 @@ export interface LiveFacts
   > {
   /** Tells whether every configured model can answer now. */
   readonly modelsAvailable?: (() => boolean) | undefined;
+  /** Optional safe explanation when no Gateway logical model can currently answer. */
+  readonly modelsUnavailableReason?: (() => string | undefined) | undefined;
   /** The Turns that are over and whose result the storage did not take yet. */
   readonly waitingTurnResults?: (() => WaitingResults) | undefined;
 }

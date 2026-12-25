@@ -7,10 +7,13 @@ import { probeLocalSupply } from '../local-ai/supply.js';
 import {
   gatewayCapabilitiesForProfile,
   isProviderProfileDispatchable,
-  normalizeProviderId,
   type ProviderGatewayCapabilities,
   providerRequiresCredentials,
+  readProviderAdapterId,
 } from './profile-capabilities.js';
+
+export { readProviderAdapterId } from './profile-capabilities.js';
+
 import {
   type ProviderCredentialResolver,
   type ProviderCredentialUseContext,
@@ -100,16 +103,4 @@ export async function resolveProviderProfileToLLMConfig(
         : providerRequiresCredentials(profile),
     ...(isSubscriptionProfile ? { accountSlotId, subscriptionProviderId } : {}),
   };
-}
-
-/**
- * Reads the adapter identity declared by a runtime provider profile.
- *
- * @param profile Provider profile loaded from runtime config.
- * @returns Declared vendor id, or the configured instance id when no vendor is present.
- */
-function readProviderAdapterId(profile: ProviderProfile): string {
-  const vendor = (profile as { vendor?: unknown }).vendor;
-
-  return normalizeProviderId(typeof vendor === 'string' && vendor.trim() ? vendor : profile.id);
 }

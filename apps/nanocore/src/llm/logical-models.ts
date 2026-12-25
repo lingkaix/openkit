@@ -6,8 +6,10 @@ import {
   type GatewayConfig,
   type GatewayLogicalModel,
   type GatewayRoutingStrategy,
+  type GatewayShippedTierId,
   isGatewayConcreteRouteMember,
   isGatewayLogicalRouteMember,
+  isGatewayShippedTierId,
   resolveProviderSubscriptionFamily,
 } from '@openkit/config-schema';
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
@@ -20,6 +22,11 @@ import {
 } from '../providers/profile-capabilities.js';
 import type { ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 import type { ProviderSubscriptionAccountManager } from './provider-subscription-accounts.js';
+import {
+  expandShippedTierRoutes,
+  type ShippedModelTierTable,
+  type ShippedTierExpansion,
+} from './shipped-tier-expansion.js';
 
 interface ModelsDevModel {
   readonly family?: string;
@@ -172,6 +179,12 @@ export interface ResolvedLogicalModel {
   readonly reasoningEffortLevels?: readonly ReasoningEffort[];
   /** Direct ordered route members of this layer (concrete targets or nested logical references). */
   readonly routes: readonly ResolvedLogicalModelRoute[];
+  /** Present when this logical model uses `routes: "shipped"`, holding read-time tier metadata. */
+  readonly shipped?: {
+    readonly tierId: GatewayShippedTierId;
+    readonly lookedForProviders: readonly string[];
+    readonly emptyReason?: string | undefined;
+  };
 }
 
 /** Returns true when a resolved logical model has at least one selectable available concrete leaf. */
@@ -219,7 +232,8 @@ export function resolveLogicalModelCatalog(
   config: GatewayConfig,
   providers: ProviderRegistry,
   subscriptionAccounts?: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
-  providerCredentialConfigured?: ProviderCredentialConfigured
+  providerCredentialConfigured?: ProviderCredentialConfigured,
+  shippedTierTable?: ShippedModelTierTable
 ): ResolvedLogicalModel[] {
   return resolveLogicalModelCatalogForConnection(
     'gateway',
@@ -227,7 +241,8 @@ export function resolveLogicalModelCatalog(
     providers,
     'all',
     subscriptionAccounts,
-    providerCredentialConfigured
+    providerCredentialConfigured,
+    shippedTierTable
   );
 }
 
@@ -240,9 +255,18 @@ export function resolveLogicalModelCatalog(
 export function resolveHarnessLogicalModelCatalog(
   config: GatewayConfig,
   providers: ProviderRegistry,
-  logicalModelIds: 'all' | readonly string[]
+  logicalModelIds: 'all' | readonly string[],
+  shippedTierTable?: ShippedModelTierTable
 ): ResolvedLogicalModel[] {
-  return resolveLogicalModelCatalogForConnection('harness', config, providers, logicalModelIds);
+  return resolveLogicalModelCatalogForConnection(
+    'harness',
+    config,
+    providers,
+    logicalModelIds,
+    undefined,
+    undefined,
+    shippedTierTable
+  );
 }
 
 interface LeafContract {
@@ -259,6 +283,7 @@ interface LeafContract {
 function collectReachableConcreteLeaves(
   logicalModel: GatewayLogicalModel,
   byId: ReadonlyMap<string, GatewayLogicalModel>,
+  expandShipped: (tierId: GatewayShippedTierId) => ShippedTierExpansion,
   visiting: ReadonlySet<string> = new Set()
 ): { id: string; providerProfileId: string; providerModel: string }[] {
   if (visiting.has(logicalModel.id)) {
@@ -266,6 +291,13 @@ function collectReachableConcreteLeaves(
   }
   const nextVisiting = new Set(visiting);
   nextVisiting.add(logicalModel.id);
+
+  if (logicalModel.routes === 'shipped') {
+    if (!isGatewayShippedTierId(logicalModel.id)) {
+      throw new Error(`Shipped routes are not permitted for logical model: ${logicalModel.id}.`);
+    }
+    return [...expandShipped(logicalModel.id).members];
+  }
 
   const leaves: { id: string; providerProfileId: string; providerModel: string }[] = [];
   for (const member of logicalModel.routes) {
@@ -279,7 +311,7 @@ function collectReachableConcreteLeaves(
         `Logical model ${logicalModel.id} references missing logical model: ${member.logicalModelId}.`
       );
     }
-    leaves.push(...collectReachableConcreteLeaves(target, byId, nextVisiting));
+    leaves.push(...collectReachableConcreteLeaves(target, byId, expandShipped, nextVisiting));
   }
   return leaves;
 }
@@ -311,7 +343,8 @@ function resolveLogicalModelCatalogForConnection(
   providers: ProviderRegistry,
   logicalModelIds: 'all' | readonly string[],
   subscriptionAccounts?: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
-  providerCredentialConfigured?: ProviderCredentialConfigured
+  providerCredentialConfigured?: ProviderCredentialConfigured,
+  shippedTierTable?: ShippedModelTierTable
 ): ResolvedLogicalModel[] {
   if (mode === 'gateway' && !config.enabled) {
     return [];
@@ -321,6 +354,29 @@ function resolveLogicalModelCatalogForConnection(
   for (const logicalModel of config.logicalModels) {
     byId.set(logicalModel.id, logicalModel);
   }
+
+  const shippedCache = new Map<GatewayShippedTierId, ShippedTierExpansion>();
+  const expandShipped = (tierId: GatewayShippedTierId): ShippedTierExpansion => {
+    const cached = shippedCache.get(tierId);
+    if (cached) return cached;
+    const expanded = expandShippedTierRoutes({
+      tierId,
+      providers,
+      isProfileConnected: (profile) =>
+        mode === 'harness'
+          ? true
+          : credentialUnavailableReason(
+              profile,
+              subscriptionAccounts,
+              providerCredentialConfigured
+            ) === null,
+      isModelDispatchable: (profile, providerModel) =>
+        hasKnownContext(resolveEffectiveModelMetadata(profile, providerModel)),
+      tierTable: shippedTierTable,
+    });
+    shippedCache.set(tierId, expanded);
+    return expanded;
+  };
 
   const resolvedCache = new Map<string, ResolvedLogicalModel>();
 
@@ -336,7 +392,7 @@ function resolveLogicalModelCatalogForConnection(
     const nextVisiting = new Set(visiting);
     nextVisiting.add(logicalModel.id);
 
-    const leaves = collectReachableConcreteLeaves(logicalModel, byId);
+    const leaves = collectReachableConcreteLeaves(logicalModel, byId, expandShipped);
     if (mode === 'harness') {
       if (leaves.length === 0) {
         throw new Error(`Logical model has no admitted Codex native mapping: ${logicalModel.id}.`);
@@ -408,68 +464,99 @@ function resolveLogicalModelCatalogForConnection(
       throw new Error(`Logical model has incomplete Codex native metadata: ${logicalModel.id}.`);
     }
 
-    const routes: ResolvedLogicalModelRoute[] = logicalModel.routes.map((member) => {
-      if (isGatewayLogicalRouteMember(member)) {
-        const child = byId.get(member.logicalModelId);
-        if (!child) {
-          throw new Error(
-            `Logical model ${logicalModel.id} references missing logical model: ${member.logicalModelId}.`
-          );
-        }
-        const target = resolveOne(child, nextVisiting);
-        if (mode === 'harness') {
+    let shippedMeta: ResolvedLogicalModel['shipped'];
+    let routes: ResolvedLogicalModelRoute[];
+    if (logicalModel.routes === 'shipped') {
+      if (!isGatewayShippedTierId(logicalModel.id)) {
+        throw new Error(`Shipped routes are not permitted for logical model: ${logicalModel.id}.`);
+      }
+      const expanded = expandShipped(logicalModel.id);
+      shippedMeta = {
+        tierId: expanded.tierId,
+        lookedForProviders: expanded.lookedForProviders,
+        ...(expanded.emptyReason === undefined ? {} : { emptyReason: expanded.emptyReason }),
+      };
+      routes = expanded.members.map((member) =>
+        mode === 'harness'
+          ? {
+              id: member.id,
+              providerProfileId: member.providerProfileId,
+              providerModel: member.providerModel,
+              available: false,
+              unavailableReason: 'harness_login_authority_pending',
+            }
+          : {
+              id: member.id,
+              providerProfileId: member.providerProfileId,
+              providerModel: member.providerModel,
+              available: true,
+              unavailableReason: null,
+            }
+      );
+    } else {
+      routes = logicalModel.routes.map((member) => {
+        if (isGatewayLogicalRouteMember(member)) {
+          const child = byId.get(member.logicalModelId);
+          if (!child) {
+            throw new Error(
+              `Logical model ${logicalModel.id} references missing logical model: ${member.logicalModelId}.`
+            );
+          }
+          const target = resolveOne(child, nextVisiting);
+          if (mode === 'harness') {
+            return {
+              id: member.id,
+              logicalModelId: member.logicalModelId,
+              target,
+              available: false,
+              unavailableReason: 'harness_login_authority_pending',
+            };
+          }
+          const available = hasSelectableAvailableLeaf(target);
           return {
             id: member.id,
             logicalModelId: member.logicalModelId,
             target,
+            available,
+            unavailableReason: available ? null : 'logical_model_unavailable',
+          };
+        }
+
+        if (mode === 'harness') {
+          return {
+            id: member.id,
+            providerProfileId: member.providerProfileId,
+            providerModel: member.providerModel,
             available: false,
             unavailableReason: 'harness_login_authority_pending',
           };
         }
-        const available = hasSelectableAvailableLeaf(target);
-        return {
-          id: member.id,
-          logicalModelId: member.logicalModelId,
-          target,
-          available,
-          unavailableReason: available ? null : 'logical_model_unavailable',
-        };
-      }
 
-      if (mode === 'harness') {
+        const profile = providers.get(member.providerProfileId);
+        const unavailableReason =
+          profile === null
+            ? 'provider_profile_absent'
+            : !profile.models.includes(member.providerModel)
+              ? 'provider_model_delisted'
+              : !isProviderProfileDispatchable(profile) ||
+                  !hasKnownContext(resolveEffectiveModelMetadata(profile, member.providerModel))
+                ? 'provider_not_dispatchable'
+                : afterLocalSupply(localSupplyReason(profile, member.providerModel), () =>
+                    credentialUnavailableReason(
+                      profile,
+                      subscriptionAccounts,
+                      providerCredentialConfigured
+                    )
+                  );
         return {
           id: member.id,
           providerProfileId: member.providerProfileId,
           providerModel: member.providerModel,
-          available: false,
-          unavailableReason: 'harness_login_authority_pending',
+          available: unavailableReason === null,
+          unavailableReason,
         };
-      }
-
-      const profile = providers.get(member.providerProfileId);
-      const unavailableReason =
-        profile === null
-          ? 'provider_profile_absent'
-          : !profile.models.includes(member.providerModel)
-            ? 'provider_model_delisted'
-            : !isProviderProfileDispatchable(profile) ||
-                !hasKnownContext(resolveEffectiveModelMetadata(profile, member.providerModel))
-              ? 'provider_not_dispatchable'
-              : afterLocalSupply(localSupplyReason(profile, member.providerModel), () =>
-                  credentialUnavailableReason(
-                    profile,
-                    subscriptionAccounts,
-                    providerCredentialConfigured
-                  )
-                );
-      return {
-        id: member.id,
-        providerProfileId: member.providerProfileId,
-        providerModel: member.providerModel,
-        available: unavailableReason === null,
-        unavailableReason,
-      };
-    });
+      });
+    }
 
     const routing: ResolvedLogicalModelRouting = {
       strategy: logicalModel.routing?.strategy ?? 'order',
@@ -498,6 +585,7 @@ function resolveLogicalModelCatalogForConnection(
       ...(modelParameters.success ? { modelParameters: modelParameters.data } : {}),
       routing,
       routes,
+      ...(shippedMeta === undefined ? {} : { shipped: shippedMeta }),
     };
 
     const availableLeafContracts =
@@ -560,19 +648,69 @@ export interface LogicalModelSupply {
   readonly registry: ProviderRegistry;
 }
 
+/** Summarizes whether Gateway logical models have live supply and explains empty shipped tiers. */
+export function summarizeGatewayModelSupply(
+  snapshot: { gatewayConfig: GatewayConfig; providerRegistry: ProviderRegistry },
+  subscriptionAccounts?: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
+  providerCredentialConfigured?: ProviderCredentialConfigured,
+  shippedTierTable?: ShippedModelTierTable
+): { readonly available: boolean; readonly unavailableReason?: string | undefined } {
+  try {
+    const models = resolveLogicalModelCatalog(
+      snapshot.gatewayConfig,
+      snapshot.providerRegistry,
+      subscriptionAccounts,
+      providerCredentialConfigured,
+      shippedTierTable
+    );
+    const available =
+      snapshot.gatewayConfig.enabled &&
+      models.some((model) =>
+        hasSelectableAvailableLeaf(
+          model,
+          undefined,
+          (route) =>
+            snapshot.providerRegistry.get(route.providerProfileId)?.readiness?.status !== 'degraded'
+        )
+      );
+    if (available || !snapshot.gatewayConfig.enabled) {
+      return { available };
+    }
+    const emptyShippedReasons = [
+      ...new Set(
+        models
+          .map((model) => model.shipped?.emptyReason)
+          .filter((reason): reason is string => typeof reason === 'string' && reason.length > 0)
+      ),
+    ];
+    return {
+      available: false,
+      ...(emptyShippedReasons.length > 0
+        ? {
+            unavailableReason: `Gateway supply is unavailable: ${emptyShippedReasons.join(' ')}`,
+          }
+        : {}),
+    };
+  } catch {
+    return { available: false };
+  }
+}
+
 /** Resolves one logical model and retains the exact registry for every attempt. */
 export function resolveLogicalModelSupply(
   snapshot: { gatewayConfig: GatewayConfig; providerRegistry: ProviderRegistry },
   logicalModelId: string | undefined,
   subscriptions?: Parameters<typeof resolveLogicalModel>[3],
-  credentialConfigured?: ProviderCredentialConfigured
+  credentialConfigured?: ProviderCredentialConfigured,
+  shippedTierTable?: ShippedModelTierTable
 ): LogicalModelSupply | null {
   const logicalModel = resolveLogicalModel(
     snapshot.gatewayConfig,
     snapshot.providerRegistry,
     logicalModelId,
     subscriptions,
-    credentialConfigured
+    credentialConfigured,
+    shippedTierTable
   );
   return logicalModel ? { logicalModel, registry: snapshot.providerRegistry } : null;
 }
@@ -583,7 +721,8 @@ export function resolveLogicalModel(
   providers: ProviderRegistry,
   logicalModelId?: string,
   subscriptionAccounts?: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
-  providerCredentialConfigured?: ProviderCredentialConfigured
+  providerCredentialConfigured?: ProviderCredentialConfigured,
+  shippedTierTable?: ShippedModelTierTable
 ): ResolvedLogicalModel | null {
   const selectedId = logicalModelId ?? config.defaultLogicalModelId;
   if (!selectedId) {
@@ -594,7 +733,8 @@ export function resolveLogicalModel(
       config,
       providers,
       subscriptionAccounts,
-      providerCredentialConfigured
+      providerCredentialConfigured,
+      shippedTierTable
     ).find((model) => model.id === selectedId) ?? null
   );
 }
@@ -965,6 +1105,7 @@ function transcriptionOnlyModelKeys(
 ): Set<string> {
   const chat = new Set<string>();
   for (const model of gateway?.logicalModels ?? []) {
+    if (!Array.isArray(model.routes)) continue;
     for (const route of model.routes) {
       if (!isGatewayConcreteRouteMember(route)) continue;
       chat.add(`${route.providerProfileId}\0${route.providerModel}`);

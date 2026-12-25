@@ -13,6 +13,7 @@ import {
   resolveLogicalModelCatalog,
   resolveTranscriptionRoute,
 } from '../llm/logical-models.js';
+import type { ShippedModelTierTable } from '../llm/shipped-tier-expansion.js';
 import type { FamilyImplementations } from '../operation-contract.js';
 import { CORE_CAPABILITIES } from '../service-routes.js';
 import { createProcessDiagnosticsSample } from './process-sample.js';
@@ -31,6 +32,7 @@ export interface DiagnosticsOperationServices {
   /** Live off-Main Gateway supply observation shared by boot, model, transcription, and setup projections. */
   readonly observeSupply: (config: RuntimeConfigSnapshot) => Promise<ObservedGatewaySupply>;
   readonly supportedRequiredFeatures?: (() => readonly string[]) | undefined;
+  readonly shippedTierTable?: ShippedModelTierTable | undefined;
   readonly readinessPorts: () => OperationalReadinessPorts;
 }
 
@@ -65,7 +67,8 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
             config.gatewayConfig,
             config.providerRegistry,
             supply.subscriptionAccounts,
-            supply.providerCredentialConfigured
+            supply.providerCredentialConfigured,
+            services.shippedTierTable
           ).map(
             ({
               id,
