@@ -4,9 +4,16 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { recordUnavailableWorkerFiles } from '../runtime/workspace-snapshot-chain.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
-import { openWorkers, seedWorkers, type WorkerSeed } from '../test-support/outside-host.js';
+import {
+  completeTurn,
+  endOfTask,
+  openWorkers,
+  seedWorkers,
+  type WorkerSeed,
+} from '../test-support/outside-host.js';
+import { PATIENCE } from '../test-support/worker-files.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { executionCaptureKey } from './execution-turn-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
@@ -2146,5 +2153,127 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     expect(ownerBlocked.status).toBe(409);
     expect(ownerBlocked.body.code).toBe('slot_collection_active');
     expect(JSON.stringify(ownerBlocked.body)).toContain(privTurn3);
+  }, 120_000);
+
+  it('refuses Route C after restore when an earlier Worker repository source record is damaged instead of treating it as non-Git', async () => {
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const threadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Route C unknown source', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+
+    const backupId = `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
+    await expect
+      .poll(
+        async () =>
+          (
+            await core.call(
+              'workspace.backup-capture',
+              { workspaceId, backupId, purpose: 'backup' },
+              administrator.session
+            )
+          ).body.disposition,
+        PATIENCE
+      )
+      .toBe('sealed');
+
+    host.worker = async (turn) => {
+      await turn.start();
+      host.leave(
+        turn,
+        Buffer.from(
+          `diff --git a/note.md b/note.md\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..${'1'.repeat(40)}\n--- /dev/null\n+++ b/note.md\n@@ -0,0 +1 @@\n+hello\n`,
+          'utf8'
+        )
+      );
+      turn.say('Done.');
+      expect((await turn.finish()).status).toBe(200);
+    };
+    const firstTurnId = ok(
+      await core.call('task.start', { workspaceId, threadId, input: 'First.' }, owner.session)
+    ).turn.id as string;
+    const firstEnd = await endOfTask(
+      core,
+      host,
+      { workspaceId, threadId, turnId: firstTurnId },
+      owner
+    );
+    expect(firstEnd.status).toBe('completed');
+
+    const { storages } = ok(
+      await core.call('worker-storage.workspace-list', { workspaceId }, owner.session)
+    );
+    const storage = storages[0];
+    const choice = {
+      workerStorage: {
+        kind: 'selected' as const,
+        storageRef: storage.storageRef as string,
+        expectedRevision: storage.revision as number,
+        purpose: 'work' as const,
+        reuseWorkSlotRef: storage.contributors[0].workSlotRef as string,
+      },
+    };
+
+    const restoreId = `wsrst_${randomUUID().replace(/^(.{14})./, '$17')}`;
+    const prepare = ok(
+      await core.call(
+        'workspace.restore-prepare',
+        { workspaceId, backupId, restoreId, mode: 'replace_existing' },
+        administrator.session
+      )
+    );
+    ok(
+      await core.call(
+        'workspace.restore-commit',
+        { workspaceId, restoreId, confirmationToken: prepare.confirmationToken },
+        administrator.session
+      )
+    );
+
+    const dataRoot = core.dataRoot;
+    await host.disconnect();
+    await core.stop();
+
+    const coreDb = openCoreDbBesideCore(dataRoot);
+    try {
+      const updated = coreDb.sqlite
+        .prepare(
+          `UPDATE scheduler_admission_entries SET workspace_roots_json = 'not-json' WHERE workspace_id = ?`
+        )
+        .run(workspaceId);
+      expect(updated.changes).toBeGreaterThan(0);
+    } finally {
+      coreDb.close();
+    }
+
+    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+    await host.connect();
+    host.worker = completeTurn;
+    const turnsBefore = host.turns.length;
+    const secondTurnId = ok(
+      await restarted.call(
+        'task.start',
+        { workspaceId, threadId, input: 'Continue.', ...choice },
+        owner.session
+      )
+    ).turn.id as string;
+    const refused = await endOfTask(
+      restarted,
+      host,
+      { workspaceId, threadId, turnId: secondTurnId },
+      owner
+    );
+    expect(refused).toMatchObject({
+      status: 'failed',
+      error: {
+        code: 'workspace_data_source_blocked',
+        message: expect.stringContaining('repository source Core cannot verify'),
+      },
+    });
+    expect(host.turns).toHaveLength(turnsBefore);
   }, 120_000);
 });

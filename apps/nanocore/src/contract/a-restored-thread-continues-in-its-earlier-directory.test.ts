@@ -2,10 +2,9 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { EMPTY_DIRECTORY, sameWorkspaceSnapshot } from '../runtime/workspace-collect-wire.js';
-import { coreDbPath, serverStoragePath } from '../storage/fs-layout.js';
+import { serverStoragePath } from '../storage/fs-layout.js';
 import { type Core, disposeCores, ok, startCore, stopCores } from '../test-support/core-process.js';
 import hostCandidates from '../test-support/host-workspace-candidates.json' with { type: 'json' };
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -809,50 +808,5 @@ describe('a restored Thread continues in its earlier directory', () => {
       owner.session
     );
     expect(acceptReply.status).not.toBe(200);
-  }, 120_000);
-
-  it('refuses Route C when the repository source of an earlier Worker cannot be verified instead of treating it as non-Git', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    const threadId = ok(
-      await core.call(
-        'thread.create',
-        { workspaceId, name: 'Route C unknown source', visibility: 'workspace' },
-        owner.session
-      )
-    ).id as string;
-    const backup = await sealBackup(core);
-
-    const first = await runAndLeave(core, host, hostPatch('first'), threadId);
-    expect(first.end.status).toBe('completed');
-    await restoreBackup(core, backup);
-
-    const choice = await earlierDirectoryChoice(core);
-    const dataRoot = core.dataRoot;
-    await host.disconnect();
-    await core.stop();
-
-    // Corrupt workspace_roots_json on the earlier Worker's admission entry so Core cannot verify whether it used Git.
-    const coreDb = new Database(coreDbPath(dataRoot));
-    const updated = coreDb
-      .prepare(
-        `UPDATE scheduler_admission_entries SET workspace_roots_json = 'not-json' WHERE workspace_id = ?`
-      )
-      .run(workspaceId);
-    coreDb.close();
-    expect(updated.changes).toBeGreaterThan(0);
-
-    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
-    await host.connect();
-    const turnsBefore = host.turns.length;
-    const refused = await runAndLeave(restarted, host, null, threadId, choice);
-    expect(refused.end).toMatchObject({
-      status: 'failed',
-      error: {
-        code: 'workspace_data_source_blocked',
-        message: expect.stringContaining('repository source Core cannot verify'),
-      },
-    });
-    expect(host.turns).toHaveLength(turnsBefore);
   }, 120_000);
 });
