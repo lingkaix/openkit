@@ -29,7 +29,7 @@ export interface NativeOpenControl {
 /** Creates the sole open controller; the reserved tail remains available only to cleanup. */
 export function createNativeOpenControl(
   allowanceMs: number,
-  cleanupTailMs = LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs,
+  cleanupTailMs: number = LIFECYCLE_DEFAULTS.nativeStopCleanupTailMs,
   clock: WorkerClock = SYSTEM_WORKER_CLOCK
 ): NativeOpenControl {
   const deadline = createLifecycleDeadline(allowanceMs, cleanupTailMs, clock);
