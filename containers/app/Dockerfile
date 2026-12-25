@@ -11,6 +11,7 @@ ENV LINDERA_BUILD_DICTIONARY_CACHE_DIR="/build/target/lindera"
 ARG TARGETARCH
 WORKDIR /build
 RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends ca-certificates curl g++ python3 pkg-config xz-utils \
   && case "${TARGETARCH}" in \
        amd64) rustup_target=x86_64-unknown-linux-gnu; rustup_sha256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;; \
@@ -47,6 +48,7 @@ ENV PATH="${PNPM_HOME}:${PATH}"
 WORKDIR /build
 
 RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
@@ -94,6 +96,7 @@ ENV OPENKIT_DATA_ROOT="/data/openkit"
 WORKDIR /app/nanocore
 
 RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \

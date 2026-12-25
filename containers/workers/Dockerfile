@@ -12,6 +12,7 @@ ENV PATH="${PNPM_HOME}:${PATH}"
 WORKDIR /build
 
 RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
@@ -90,6 +91,7 @@ ENV DEBIAN_FRONTEND="noninteractive" \
     XDG_STATE_HOME="/sandbox/.local/state"
 
 RUN apt-get update \
+  && apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends \
     bash \
     bind9-dnsutils \

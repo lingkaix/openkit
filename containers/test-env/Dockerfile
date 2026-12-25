@@ -45,6 +45,7 @@ RUN touch /etc/openkit-test-env
 # C/C++ build tools stay so NanoHost cargo build, test, and clippy can
 # compile OpenShell protobuf-src and aws-lc-sys and link the result.
 RUN apt-get update \
+  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
