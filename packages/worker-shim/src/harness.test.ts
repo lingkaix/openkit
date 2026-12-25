@@ -86,6 +86,7 @@ import { LIFECYCLE_DEFAULTS, LifecycleDeadline, type WorkerClock } from './lifec
 import { NativeStartupAdmission } from './native-startup.js';
 import { NativeRuntimeCapture } from './runtime-capture.js';
 import { codexBinary } from './test-support/codex-binary.js';
+import type { FakeChildProcess } from './test-support/fake-child-process.js';
 import { WorkerTranscriptWriter } from './transcript.js';
 import { initializeSessionWorkspace, runResidentTurn } from './turn.js';
 import { TURN_TIMELINE_LABELS, TurnTimeline } from './turn-timeline.js';
@@ -113,7 +114,7 @@ function fixtureId(kind: 'launch' | 'th' | 'tu' | 'it', key: string): string {
 }
 
 const loopFixture = vi.hoisted(() => ({
-  client: null as SandboxIntegrationClient | null,
+  client: null as Pick<SandboxIntegrationClient, 'ready' | 'close' | 'harnessControlFetch'> | null,
   events: [] as string[],
 }));
 
@@ -703,14 +704,7 @@ function harnessFixture(
   const start = (
     launchId: string,
     turnId: string,
-    extra: {
-      allowedModels?: readonly string[];
-      credentialDeclarations?: readonly AgentEnvironmentCredentialDeclaration[];
-      captureCoverage?: { scope: 'server'; value: 'on' | 'off' };
-      leaseId?: string;
-      nativeLogMaxBytes?: number;
-      runtimeEnvNames?: readonly string[];
-    } = {}
+    extra: Parameters<typeof writePackage>[2] & { leaseId?: string } = {}
   ) => {
     writePackage(launchId, turnId, extra);
     return send('turn.start', startBody(launchId, turnId, extra.leaseId));
@@ -1424,7 +1418,7 @@ function openCodexCutoffPeer(
   const nativeThreadId = '10e81453-53bc-4f1d-8b3e-d8a7b7312991';
   const nativeTurn = { id: 'codex-preparation-turn', status: 'inProgress', items: [] };
   const accountId = 'fixture-account';
-  const child = new EventEmitter() as ChildProcessWithoutNullStreams;
+  const child = new EventEmitter() as FakeChildProcess;
   child.stdin = new PassThrough();
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
@@ -2508,7 +2502,7 @@ describe('Worker Shim lifetime', () => {
 describe('concurrent Thread Turns', () => {
   it('starts eight independent Thread Turns in one Harness without a lower convenience cap', async () => {
     const f = harnessFixture({ adapter: fakeAdapter({ readyAtOpen: true }) });
-    const started: string[] = [];
+    const started: `launch_${string}`[] = [];
     const sessions = Array.from({ length: 8 }, () => allocateEntityId('launch'));
     const threads = sessions.map(() => allocateEntityId('th'));
     const turns = sessions.map(() => allocateEntityId('tu'));
@@ -4213,7 +4207,7 @@ describe('Worker Harness loop', () => {
             },
           };
         },
-      } as SandboxIntegrationClient;
+      };
       const run = runWorkerHarness({
         report: TEST_WORKER_LIVE_REPORT,
         signal: controller.signal,
@@ -4294,7 +4288,7 @@ describe('Worker Harness loop', () => {
               },
             };
           },
-        } as SandboxIntegrationClient;
+        };
         const run = runWorkerHarness({
           report: TEST_WORKER_LIVE_REPORT,
           signal: controller.signal,
@@ -5467,27 +5461,32 @@ describe('Worker Harness resident AgentSessions', () => {
           }
         },
       };
-      const wrapTranscriptOp = <
-        K extends 'writeAndAppendEvent' | 'writeTerminalOutcome' | 'writeAssistantMessage',
-      >(
-        method: K
-      ) => {
-        const original = WorkerTranscriptWriter.prototype[method];
-        return vi.spyOn(WorkerTranscriptWriter.prototype, method).mockImplementation(function (
-          this: WorkerTranscriptWriter,
-          ...args: never[]
-        ) {
-          activeTranscriptOps += 1;
-          return (original as (...a: never[]) => Promise<unknown>).apply(this, args).finally(() => {
-            activeTranscriptOps -= 1;
-            notifyQuiescence();
-          }) as never;
+      const trackTranscriptOp = <T>(work: Promise<T>): Promise<T> => {
+        activeTranscriptOps += 1;
+        return work.finally(() => {
+          activeTranscriptOps -= 1;
+          notifyQuiescence();
         });
       };
+      const originalWriteEvent = WorkerTranscriptWriter.prototype.writeAndAppendEvent;
+      const originalWriteTerminal = WorkerTranscriptWriter.prototype.writeTerminalOutcome;
+      const originalWriteAssistant = WorkerTranscriptWriter.prototype.writeAssistantMessage;
       const transcriptSpies = [
-        wrapTranscriptOp('writeAndAppendEvent'),
-        wrapTranscriptOp('writeTerminalOutcome'),
-        wrapTranscriptOp('writeAssistantMessage'),
+        vi
+          .spyOn(WorkerTranscriptWriter.prototype, 'writeAndAppendEvent')
+          .mockImplementation(function (this: WorkerTranscriptWriter, ...args) {
+            return trackTranscriptOp(originalWriteEvent.apply(this, args));
+          }),
+        vi
+          .spyOn(WorkerTranscriptWriter.prototype, 'writeTerminalOutcome')
+          .mockImplementation(function (this: WorkerTranscriptWriter, ...args) {
+            return trackTranscriptOp(originalWriteTerminal.apply(this, args));
+          }),
+        vi
+          .spyOn(WorkerTranscriptWriter.prototype, 'writeAssistantMessage')
+          .mockImplementation(function (this: WorkerTranscriptWriter, ...args) {
+            return trackTranscriptOp(originalWriteAssistant.apply(this, args));
+          }),
       ];
       const listener = createListener();
       const wire = new SandboxIntegrationClient(listener, createHttpServer());
@@ -5569,7 +5568,7 @@ describe('Worker Harness resident AgentSessions', () => {
       };
       let socket: ReturnType<typeof connect> | undefined;
 
-      bridge.on('stream', (stream, headers) => {
+      bridge.on('stream', (stream: ServerHttp2Stream, headers) => {
         stream.on('error', () => undefined);
         const exId =
           typeof headers['x-test-exchange-id'] === 'string'
@@ -8701,7 +8700,7 @@ describe('launch_00000000-0000-7365-a591-c8020c856a67 public native environment'
     GIT_SSL_CAINFO: '/etc/openshell-tls/ca-bundle.pem',
   };
 
-  it.each([{}, { HELLO_NATIVE: 'hello', EMPTY_NATIVE: '' }])(
+  it.each<Record<string, string>>([{}, { HELLO_NATIVE: 'hello', EMPTY_NATIVE: '' }])(
     'preserves every managed proxy/TLS bootstrap value with public map %j',
     async (nativeEnvironment) => {
       const f = harnessFixture({
@@ -8738,7 +8737,10 @@ describe('launch_00000000-0000-7365-a591-c8020c856a67 public native environment'
     }
   );
 
-  it.each([
+  it.each<{
+    nativeEnvironment?: Record<string, string>;
+    runtimeEnvironment?: Record<string, string>;
+  }>([
     { nativeEnvironment: { HOME: '/user' } },
     { nativeEnvironment: { OPENKIT_ROUTE: 'user' } },
     { nativeEnvironment: { SETTING: 'public' }, runtimeEnvironment: { SETTING: 'credential' } },

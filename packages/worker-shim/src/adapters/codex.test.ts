@@ -43,6 +43,7 @@ import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from '../lifecycle-deadline.js'
 import { readNeutralWorkerIdentity } from '../neutral-worker-identity.js';
 import type { RuntimeCaptureInput } from '../runtime-capture.js';
 import { codexBinary } from '../test-support/codex-binary.js';
+import type { FakeChildProcess } from '../test-support/fake-child-process.js';
 import { runResidentTurn } from '../turn.js';
 import {
   CODEX_PRODUCTION_BINARY,
@@ -5221,18 +5222,6 @@ function trackChild(child: ChildProcessWithoutNullStreams): void {
       })
   );
 }
-
-type FakeChildProcess = Omit<
-  ChildProcessWithoutNullStreams,
-  'stdin' | 'stdout' | 'stderr' | 'pid' | 'exitCode' | 'signalCode'
-> & {
-  stdin: PassThrough;
-  stdout: PassThrough;
-  stderr: PassThrough;
-  pid: number;
-  exitCode: number | null;
-  signalCode: NodeJS.Signals | null;
-};
 
 /**
  * Stdio peer that never emits `exit`. Its initialize error fails the open, and `kill` leaves

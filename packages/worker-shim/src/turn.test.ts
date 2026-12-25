@@ -1,5 +1,4 @@
 // openkit-test-platform: posix
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,6 +18,7 @@ import { createOpenCodeAdapter, OPENCODE_PROVIDER_ID } from './adapters/opencode
 import { projectPiTurnSettlement } from './adapters/pi.js';
 import type { SandboxIntegrationClient } from './integration-client.js';
 import { emitRuntimeFact } from './runtime-capture.js';
+import type { FakeChildProcess } from './test-support/fake-child-process.js';
 import { isNativeSettlementUnknown, redactDiagnosticOutput, runResidentTurn } from './turn.js';
 
 const CAUSE_CANARIES = [
@@ -584,17 +584,6 @@ async function captureBoundaryResident(
         fact.kind === 'assistant' && fact.phase === 'interrupted',
     };
   }
-  type FakeChildProcess = Omit<
-    ChildProcessWithoutNullStreams,
-    'stdin' | 'stdout' | 'stderr' | 'pid' | 'exitCode' | 'signalCode'
-  > & {
-    stdin: PassThrough;
-    stdout: PassThrough;
-    stderr: PassThrough;
-    pid: number;
-    exitCode: number | null;
-    signalCode: NodeJS.Signals | null;
-  };
   const child = new EventEmitter() as FakeChildProcess;
   child.stdin = new PassThrough();
   child.stdout = new PassThrough();

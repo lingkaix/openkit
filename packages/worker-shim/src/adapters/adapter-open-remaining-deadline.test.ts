@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 
-import type { ChildProcess, ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
@@ -22,6 +22,7 @@ import {
   type WorkerClock,
 } from '../lifecycle-deadline.js';
 import { nativeStartupAdmission } from '../native-startup.js';
+import type { FakeChildProcess } from '../test-support/fake-child-process.js';
 import { openCodexResidentSession } from './codex.js';
 import { deepseekResidentAdapter } from './deepseek.js';
 import { createOpenCodeAdapter } from './opencode.js';
@@ -773,18 +774,6 @@ describe('session.open cancellation and native establishment', () => {
     }
   );
 });
-
-type FakeChildProcess = Omit<
-  ChildProcessWithoutNullStreams,
-  'stdin' | 'stdout' | 'stderr' | 'pid' | 'exitCode' | 'signalCode'
-> & {
-  stdin: PassThrough;
-  stdout: PassThrough;
-  stderr: PassThrough;
-  pid: number;
-  exitCode: number | null;
-  signalCode: NodeJS.Signals | null;
-};
 
 // Script only the native peer. The real adapters and supervisor still own admission,
 // command order, remaining time, process exit evidence and cleanup.
