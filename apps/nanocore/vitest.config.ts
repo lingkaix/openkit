@@ -26,6 +26,7 @@ export default defineConfig({
     // code, and a provider that is one of them would be empty.
     server: { deps: { external: [/\/src\/test-support\/coverage-v8-core[^/]*\.mjs$/] } },
     testTimeout: 30_000,
+    hookTimeout: 60_000,
     // The default of one second is shorter than ordinary work of Core on a busy machine. A poll ends as soon
     // as its answer is right, so this limit costs time only in a case that fails.
     expect: { poll: { timeout: 20_000 } },

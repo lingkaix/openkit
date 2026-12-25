@@ -54,8 +54,8 @@ export const WEB_ORIGIN = 'https://web.example.invalid';
 export const PASSWORD = 'correct-horse-battery-staple-7';
 
 const running = new Set<Core>();
-/** The Cores that did not end after they were asked to stop. */
-const hung = new WeakSet<Core>();
+/** The Cores that did not end in time after they were asked to stop. */
+const hung = new Set<Core>();
 const roots = new Set<string>();
 /** What each reply answered, for the message about an unexpected refusal. */
 const requested = new WeakMap<Reply, string>();
@@ -132,48 +132,25 @@ async function releaseHelpers(scope: object): Promise<string[]> {
   return stuck;
 }
 
-/** True once the process has closed. `stop` resolves only after that close. */
-async function processEnded(core: Core): Promise<boolean> {
-  let ended = false;
-  void core.exited.then(() => {
-    ended = true;
-  });
-  await Promise.resolve();
-  return ended;
-}
-
 /**
  * The helper that started these Cores ends them here.
- * A case stays green when its Core was still up, and fails when the process is still up after that stop.
+ * A case stays green when its Core was still up, and fails when a Core did not end in time after it was asked to stop.
  * It also fails when Core answered a request with 500, see `unknownErrors`.
  */
 async function endStartedBy(scope: object): Promise<void> {
   const cores = coresOf(scope);
-  const stopped = await Promise.all(
-    cores.map(async (core) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const finished = await Promise.race([
-        core.stop().then(
-          () => true,
-          () => false
-        ),
-        new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(false), 20_000);
-        }),
-      ]);
-      if (timer) clearTimeout(timer);
-      return finished && (await processEnded(core));
-    })
-  );
-  const survived = stopped.filter((ended) => !ended).length;
+  await Promise.all(cores.map((core) => core.stop()));
+  const overdue = [...hung].filter((core) => caseOf.get(core) === scope);
+  for (const core of overdue) hung.delete(core);
+  const survived = overdue.length;
   const stuck = await releaseHelpers(scope);
   const lines = unknownErrors();
   if (survived > 0) {
     const count = survived > 1 ? ` (${survived})` : '';
     lines.push(
       scope === fileScope
-        ? `A Core started outside a case did not end after it was stopped${count}.`
-        : `A Core started by "${caseLabel(scope)}" did not end after it was stopped${count}.`
+        ? `A Core started outside a case did not end in time after it was asked to stop${count}.`
+        : `A Core started by "${caseLabel(scope)}" did not end in time after it was asked to stop${count}.`
     );
   }
   for (const label of stuck)
@@ -241,10 +218,10 @@ export async function unknownErrorOf(core: Core, request: () => Promise<Reply>):
 if (vitest) {
   vitest.afterEach(async (context) => {
     await endStartedBy(context.task);
-  });
+  }, 60_000);
   vitest.afterAll(async () => {
     await endStartedBy(fileScope);
-  });
+  }, 60_000);
 }
 
 /**
@@ -291,8 +268,10 @@ export async function fixtureRoot(): Promise<string> {
 export async function stopCores(): Promise<void> {
   const cores = [...running];
   await Promise.all(cores.map((core) => core.stop()));
-  const count = cores.filter((core) => hung.has(core)).length;
-  if (count > 0) throw new Error(`${count} Core did not end in time after it was asked to stop.`);
+  const overdue = cores.filter((core) => hung.has(core));
+  for (const core of overdue) hung.delete(core);
+  if (overdue.length > 0)
+    throw new Error(`${overdue.length} Core did not end in time after it was asked to stop.`);
 }
 
 /** Ends every process and removes every directory that this file started or created. */
