@@ -1,5 +1,6 @@
-import { allocateEntityId, PolicySubjectV1Schema } from '@openkit/protocol';
+import { allocateEntityId, type PolicyDocumentV1, PolicySubjectV1Schema } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
+import { filterPolicyByAuthorAuthority } from './default-policy.js';
 import { validatePolicyDocument } from './statements.js';
 import { evaluatePolicyKernel } from './workspace-access.js';
 
@@ -19,7 +20,11 @@ const subject = PolicySubjectV1Schema.parse({
   credentialKind: 'session',
   responsibleHumanId: userId,
 });
-const workspace = { owner: { kind: 'workspace', workspaceId }, kind: 'workspace', id: workspaceId };
+const workspace = {
+  owner: { kind: 'workspace' as const, workspaceId },
+  kind: 'workspace',
+  id: workspaceId,
+};
 const prohibition = {
   id: 'process-restriction',
   kind: 'permission',
@@ -72,18 +77,26 @@ function request(statement?: unknown) {
 }
 
 describe('shared primary graph restriction composition', () => {
-  it('keeps ordinary author, anchor, state and expiry termination separate from quarantine', () => {
+  it('keeps restrictions active after author loss while anchor, state and expiry termination remain separate from quarantine', () => {
     expect(evaluatePolicyKernel(request()).effect).toBe('allow');
     const current = request(prohibition);
     expect(evaluatePolicyKernel(current).reasons).toContainEqual({
       code: 'restriction',
       prohibitionId: prohibition.id,
     });
-    for (const policy of [
-      { ...current.policy, authorCurrent: () => false },
-      { ...current.policy, anchorCurrent: () => false },
-    ])
-      expect(evaluatePolicyKernel({ ...current, policy }).effect).toBe('allow');
+    // A-POL-93: a prohibition stays in force after its author loses authority.
+    expect(
+      evaluatePolicyKernel({
+        ...current,
+        policy: { ...current.policy, authorCurrent: () => false },
+      }).effect
+    ).toBe('deny');
+    expect(
+      evaluatePolicyKernel({
+        ...current,
+        policy: { ...current.policy, anchorCurrent: () => false },
+      }).effect
+    ).toBe('allow');
     expect(
       evaluatePolicyKernel(
         request({
@@ -95,6 +108,94 @@ describe('shared primary graph restriction composition', () => {
     expect(evaluatePolicyKernel(request({ ...prohibition, state: 'inactive' })).effect).toBe(
       'allow'
     );
+  });
+
+  it('drops permissions of authors without current authority, keeps restrictions, and propagates authority read errors', () => {
+    const threadResource = {
+      kind: 'container' as const,
+      container: {
+        owner: { kind: 'workspace' as const, workspaceId },
+        kind: 'thread',
+        id: process.threadId,
+      },
+    };
+    const document: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      statements: [
+        {
+          id: 'boundary-thread',
+          kind: 'managed-boundary' as const,
+          state: 'active' as const,
+          author: { kind: 'human' as const, id: authorId },
+          authority: { kind: 'human' as const, userId: authorId },
+          authoredAt: '2026-11-14T00:00:00Z',
+          scope: { subjects: [], actions: [], resources: [threadResource] },
+          lifetime: { anchor: workspace },
+        },
+        {
+          id: 'allow-removed-author',
+          kind: 'permission' as const,
+          state: 'active' as const,
+          effect: 'allow' as const,
+          grant: { kind: 'ordinary' as const },
+          author: { kind: 'human' as const, id: authorId },
+          authority: { kind: 'human' as const, userId: authorId },
+          authoredAt: '2026-11-14T00:00:00Z',
+          scope: {
+            subjects: [{ kind: 'human' as const, id: userId }],
+            actions: ['thread.read'],
+            resources: [threadResource],
+          },
+          lifetime: { anchor: workspace },
+        },
+        {
+          id: 'allow-current-author',
+          kind: 'permission' as const,
+          state: 'active' as const,
+          effect: 'allow' as const,
+          grant: { kind: 'ordinary' as const },
+          author: { kind: 'human' as const, id: userId },
+          authority: { kind: 'human' as const, userId },
+          authoredAt: '2026-11-14T00:00:00Z',
+          scope: {
+            subjects: [{ kind: 'human' as const, id: userId }],
+            actions: ['thread.read'],
+            resources: [threadResource],
+          },
+          lifetime: { anchor: workspace },
+        },
+        {
+          id: 'prohibit-removed-author',
+          kind: 'permission' as const,
+          state: 'active' as const,
+          effect: 'prohibit' as const,
+          grant: { kind: 'ordinary' as const },
+          author: { kind: 'human' as const, id: authorId },
+          authority: { kind: 'human' as const, userId: authorId },
+          authoredAt: '2026-11-14T00:00:00Z',
+          scope: {
+            subjects: [{ kind: 'human' as const, id: userId }],
+            actions: ['workspace.write'],
+            resources: [threadResource],
+          },
+          lifetime: { anchor: workspace },
+        },
+      ],
+    };
+
+    const filtered = filterPolicyByAuthorAuthority(document, (id) => id === userId);
+    expect(filtered.statements.map((statement) => statement.id)).toEqual([
+      'boundary-thread',
+      'allow-current-author',
+      'prohibit-removed-author',
+    ]);
+
+    // An authority that cannot be read stays an error and is never treated as lost.
+    expect(() =>
+      filterPolicyByAuthorAuthority(document, () => {
+        throw new Error('authority snapshot unavailable');
+      })
+    ).toThrow('authority snapshot unavailable');
   });
 
   it('does not read revocable author or anchor facts for a committed quarantine', () => {

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import { applyEdits, modify } from 'jsonc-parser';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
@@ -1729,5 +1730,160 @@ describe('Server Policy restricts named Users across credentials and contexts', 
       await core.call('administration.configuration-apply', applyWorkspace, administrator.session)
     );
     await assertRestricted('workspace-vault-admin', approvedWorkspaceScope);
+  });
+
+  it('keeps a Server prohibition and a required gate in force after their authoring administrator loses the server-admin Token', async () => {
+    // A-POL-93
+    const core = await openDeployment();
+    const { workspaceId, administrator, owner, member } = seed.team;
+    await issueToken(core, administrator, owner, { scope: 'server-admin' });
+    const ownerAdmin = await openSession(core, 'owner', 'sign-in');
+
+    const secret = ok(
+      await core.call(
+        'vault.secret-create',
+        { workspaceId, secretKind: 'git-login', material: `secret-${randomUUID()}` },
+        administrator.session
+      )
+    );
+    const prepareApprovedGrant = async (name: string) => {
+      const { id: threadId } = ok(
+        await core.call(
+          'thread.create',
+          { workspaceId, name, visibility: 'workspace' },
+          ownerAdmin.session
+        )
+      );
+      const requestId = randomUUID();
+      const requested = ok(
+        await core.call(
+          'vault.grant-request',
+          {
+            workspaceId,
+            threadId,
+            requestId,
+            terms: {
+              referenceId: secret.referenceId,
+              ownerScope: 'workspace',
+              lifetime: 'workspace',
+              injectionPath: 'runtime-token',
+            },
+          },
+          ownerAdmin.session,
+          requestId
+        )
+      );
+      ok(
+        await core.call(
+          'approval.respond',
+          {
+            workspaceId,
+            threadId,
+            turnId: requested.raisingTurnId,
+            approvalRequestId: requested.approvalRequestId,
+            decision: 'granted',
+          },
+          ownerAdmin.session,
+          randomUUID()
+        )
+      );
+      return {
+        threadId: threadId as string,
+        approvalRequestId: requested.approvalRequestId as string,
+      };
+    };
+    const approvedBefore = await prepareApprovedGrant('Required gate thread before revocation');
+    const approvedAfter = await prepareApprovedGrant('Required gate thread after revocation');
+
+    // Administrator authors both a Server prohibition on member and a required deterministic gate on vault.grant-issue for owner.
+    const workspaceContainer = {
+      owner: { kind: 'workspace' as const, workspaceId },
+      kind: 'workspace' as const,
+      id: workspaceId,
+    };
+    const gateScope = {
+      subjects: [{ kind: 'human' as const, id: owner.userId }],
+      actions: ['vault.admin'],
+      resources: [{ kind: 'container' as const, container: workspaceContainer }],
+    };
+    const prohibition = serverUserProhibition(
+      'deny-member-write-outlives-admin-token',
+      administrator.userId,
+      member.userId,
+      ['workspace.write']
+    );
+    const requiredGate = {
+      id: 'required-grant-issue-gate-outlives-admin-token',
+      kind: 'binding' as const,
+      state: 'active' as const,
+      operation: 'vault.grant-issue',
+      stage: 'decide' as const,
+      mode: 'gate' as const,
+      participant: {
+        kind: 'deterministic' as const,
+        id: 'required-grant-gate',
+        version: policyDigest({ gate: 'required-grant-gate' }),
+      },
+      author: { kind: 'human' as const, id: administrator.userId },
+      authority: { kind: 'human' as const, userId: administrator.userId },
+      authoredAt: '2026-12-25T00:00:00.000Z',
+      scope: gateScope,
+      inputDisclosure: gateScope,
+      order: 0,
+      timeoutMs: 1_000,
+      failure: 'error' as const,
+      circuit: { failures: 2, recoveryAfterMs: 1_000 },
+      lifetime: { anchor: workspaceContainer },
+    };
+    const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, prohibition, requiredGate],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+
+    // Before Token revocation: both the Server prohibition and the required gate refuse.
+    expect(
+      (
+        await core.call(
+          'thread.create',
+          { workspaceId, name: 'Member blocked before revocation', visibility: 'workspace' },
+          member.session
+        )
+      ).status
+    ).toBe(403);
+    expect(
+      (await core.call('vault.grant-issue', { workspaceId, ...approvedBefore }, ownerAdmin.session))
+        .status
+    ).toBe(403);
+
+    // Revoke administrator's server-admin Token so administrator loses authority.
+    ok(
+      await core.call(
+        'credential.revoke',
+        { kind: 'access-token', id: seed.team.setup.record.tokenId },
+        ownerAdmin.session
+      )
+    );
+    expect((await core.call('vault.status', {}, administrator.session)).status).toBe(403);
+
+    // After Token revocation: both the Server prohibition and the required gate stay in force.
+    expect(
+      (
+        await core.call(
+          'thread.create',
+          { workspaceId, name: 'Member blocked after revocation', visibility: 'workspace' },
+          member.session
+        )
+      ).status
+    ).toBe(403);
+    const issuedAfterLoss = await core.call(
+      'vault.grant-issue',
+      { workspaceId, ...approvedAfter },
+      ownerAdmin.session
+    );
+    expect(issuedAfterLoss.status, issuedAfterLoss.raw).toBe(403);
+    expect(
+      ok(await core.call('vault.grant-list', { workspaceId }, ownerAdmin.session)).items
+    ).toEqual([]);
   });
 });

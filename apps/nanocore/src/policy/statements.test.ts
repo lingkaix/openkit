@@ -227,7 +227,20 @@ describe('native Policy statement owner', () => {
     expect(select({ ...proposal, resource: { ...proposal.resource, toolName: 'write' } })).toEqual(
       []
     );
-    expect(select(proposal, false)).toEqual([]);
+    // A-POL-93: a required gate stays selected after its author loses authority; an observer drops.
+    expect(select(proposal, false)).toEqual([binding]);
+    const observer: PolicyBindingV1 = {
+      ...binding,
+      id: 'observer',
+      mode: 'observe',
+      stage: 'completed',
+      failure: 'continue',
+      lifetime: { anchor: binding.lifetime.anchor },
+    };
+    expect(select(proposal, true, { schemaVersion: 1, statements: [observer] })).toEqual([
+      observer,
+    ]);
+    expect(select(proposal, false, { schemaVersion: 1, statements: [observer] })).toEqual([]);
     expect(
       select({
         ...proposal,
@@ -361,7 +374,24 @@ describe('exact User Policy statement scope', () => {
       anchorCurrent: () => true,
     };
     expect(selectPolicyBindings(input)).toEqual([userBinding]);
-    expect(selectPolicyBindings({ ...input, authorCurrent: () => false })).toEqual([]);
+    // A-POL-93: a required User gate stays selected after author loss; a User observer drops.
+    expect(selectPolicyBindings({ ...input, authorCurrent: () => false })).toEqual([userBinding]);
+    const userObserver: PolicyBindingV1 = {
+      ...userBinding,
+      id: 'user-observe',
+      mode: 'observe',
+      stage: 'completed',
+      failure: 'continue',
+      lifetime: { anchor: resource.container },
+    };
+    expect(
+      selectPolicyBindings({
+        ...input,
+        document: validatePolicyDocument({ schemaVersion: 1, statements: [userObserver] }),
+        stage: 'completed',
+        authorCurrent: () => false,
+      })
+    ).toEqual([]);
     expect(selectPolicyBindings({ ...input, anchorCurrent: () => false })).toEqual([]);
     expect(
       selectPolicyBindings({
@@ -560,7 +590,6 @@ it('inherits only restrictive gates and Tool conditions from verified issuer pri
         subject: inherited.subject,
         restrictingPrincipals: inherited.restrictingPrincipals,
       },
-      authorCurrent: () => true,
     }).map((value) => value.id)
   ).toEqual(['prohibit', 'require_approval']);
   expect(

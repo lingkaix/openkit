@@ -56,6 +56,7 @@ import {
   preflightPendingRequest,
 } from '../runtime/gate.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
+import { policyAuthorFacts } from '../runtime/thread-access.js';
 import {
   getActiveTurn,
   getThread,
@@ -443,7 +444,10 @@ export async function checkVaultGrantCommandIntentAsync(
   actor: Actor
 ): Promise<void> {
   const dataRoot = resolveDataRoot(dependencies);
-  const owner: AuthorityDataRoot = { dataRoot };
+  const owner = {
+    dataRoot,
+    ...(dependencies.runtimeConfig ? { runtimeConfig: dependencies.runtimeConfig } : {}),
+  };
   const intent = IntentSchema.safeParse(record.governedIntent);
   if (!isVaultGrantRequest(record) || !intent.success) {
     throw new PendingRequestCommandError(
@@ -455,6 +459,9 @@ export async function checkVaultGrantCommandIntentAsync(
   const { terms, origin } = intent.data;
   const reference = await findVaultReferenceOffMain(dataRoot, terms.referenceId);
 
+  const policyAuthors = dependencies.runtimeConfig
+    ? policyAuthorFacts({ runtimeConfig: dependencies.runtimeConfig }, record.workspaceId)
+    : {};
   const memberUserIds = [actor.userId, record.responsibleUserId];
   const requesterUserId =
     origin.kind === 'public'
@@ -462,13 +469,14 @@ export async function checkVaultGrantCommandIntentAsync(
       : responsibleUserIdForActor(origin.actor as ActorRef);
   if (requesterUserId) memberUserIds.push(requesterUserId);
   if (reference?.userId) memberUserIds.push(reference.userId);
-  const extraUserIds = [...new Set(memberUserIds)];
+  const extraUserIds = [...new Set([...memberUserIds, ...(policyAuthors.extraUserIds ?? [])])];
   const includeAdminTokensForUserIds = [
     ...new Set([
       ...(actor.kind === 'session' && actor.adminTokenId ? [actor.userId] : []),
       ...(origin.kind === 'public' && origin.actor.kind === 'session' && origin.actor.adminTokenId
         ? [origin.actor.userId]
         : []),
+      ...(policyAuthors.includeAdminTokensForUserIds ?? []),
     ]),
   ];
   const extraTokenIds = [

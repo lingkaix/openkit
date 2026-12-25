@@ -21,6 +21,7 @@ import {
 import {
   credentialLimits,
   credentialPresets,
+  filterPolicyByAuthorAuthority,
   type PublicOperationAccess,
 } from '../policy/default-policy.js';
 import { evaluatePolicyKernel, type ProductPolicyInput } from '../policy/workspace-access.js';
@@ -390,30 +391,30 @@ export function isCurrentServerPolicyAuthor(
   );
 }
 
-/** Rereads current resource Policy authors; lost author authority never makes a boundary unmanaged. */
+/**
+ * Reads a Workspace resource Policy under the single author-authority rule (A-POL-93): restrictions
+ * stay in force after their author loses authority, permissions of authors without current authority
+ * have no effect, and unreadable authority stays an error.
+ */
 export function readCurrentWorkspacePolicy(input: {
   readonly coreDb: AuthorityDataRoot;
   readonly workspaceId: string;
   readonly policy: unknown;
 }) {
   const document = parseWorkspacePolicyDocument(input.workspaceId, input.policy);
-  for (const statement of document.statements) {
-    if (statement.state !== 'active') continue;
-    if (
-      statement.author.kind !== 'human' ||
-      !currentWorkspaceAuthority(
+  return filterPolicyByAuthorAuthority(
+    document,
+    (authorId) =>
+      currentWorkspaceAuthority(
         input.coreDb,
         input.workspaceId,
-        { kind: 'user', id: statement.author.id },
+        { kind: 'user', id: authorId },
         'workspace.configure',
         true,
         undefined,
         { retainedPolicyAuthor: true, dependencyFailure: 'throw' }
-      )
-    )
-      throw new Error('Workspace Policy author no longer has current authority.');
-  }
-  return document;
+      ) !== null
+  );
 }
 
 /** Composes current Workspace authority from one actor, active membership, policy operation, and caller-owned effect authority. */

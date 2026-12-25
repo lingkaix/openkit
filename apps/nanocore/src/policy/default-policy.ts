@@ -77,6 +77,48 @@ export const SELF_PROTECTIVE_OPERATIONS: ReadonlySet<ApiOperationId> = new Set([
 export const POLICY_ADMIN_LOCKOUT_REFUSAL =
   'With this change, no active administrator could change the Policy any more. Leave at least one active administrator the right to change it.';
 
+/** Every statement kind in one admitted Policy document. */
+export type PolicyStatement = PolicyDocumentV1['statements'][number];
+
+/**
+ * Restrictions narrow or gate existing rights (A-POL-93): prohibitions, approval requirements,
+ * required gates, and managed resource boundaries that withdraw baseline access.
+ */
+export function isPolicyRestriction(statement: PolicyStatement): boolean {
+  return (
+    statement.kind === 'managed-boundary' ||
+    (statement.kind === 'binding' && statement.mode === 'gate') ||
+    (statement.kind === 'permission' && statement.effect !== 'allow')
+  );
+}
+
+/**
+ * Single author-authority rule (A-POL-93): a restriction stays in force after its author loses
+ * authority; any other statement applies only while its human author is still current.
+ * Errors thrown while reading authority propagate unchanged and are never treated as lost authority.
+ */
+export function statementAuthorApplies(
+  statement: PolicyStatement,
+  authorCurrent: (authorId: string) => boolean
+): boolean {
+  if (isPolicyRestriction(statement)) return true;
+  return statement.author.kind === 'human' && authorCurrent(statement.author.id);
+}
+
+/** Filters active non-restrictive statements whose author lost authority; restrictions stay and read errors propagate. */
+export function filterPolicyByAuthorAuthority(
+  document: PolicyDocumentV1,
+  authorCurrent: (authorId: string) => boolean
+): PolicyDocumentV1 {
+  return {
+    ...document,
+    statements: document.statements.filter(
+      (statement) =>
+        statement.state === 'inactive' || statementAuthorApplies(statement, authorCurrent)
+    ),
+  };
+}
+
 /** Whether one Policy statement is an active Server-anchored human prohibition over canonical Server/User/Workspace containers. */
 export function isServerUserProhibitionStatement(
   statement: PolicyDocumentV1['statements'][number]

@@ -17,6 +17,7 @@ import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
+import { statementAuthorApplies } from '../policy/default-policy.js';
 import type { InterceptionInput, PolicyInterception } from '../policy/interception.js';
 import type { PolicyProposal } from '../policy/statements.js';
 
@@ -174,7 +175,7 @@ export async function decideWorkspaceVaultEffect<T>(
     participantAuthorized: (binding) =>
       binding.participant.kind === 'deterministic' &&
       binding.author.kind === 'human' &&
-      authorCurrent(binding.author.id),
+      statementAuthorApplies(binding, authorCurrent),
     stillCurrent,
     finalKernel: decideRight,
   };

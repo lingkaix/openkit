@@ -22,6 +22,7 @@ import {
   type OperationPolicy,
 } from '@openkit/protocol/operations';
 import type { z } from 'zod';
+import { statementAuthorApplies } from './default-policy.js';
 import { evaluatePolicyKernel, policyScopeContains } from './workspace-access.js';
 
 /** Release-authored bounds are part of the fixed reviewed template, never operator configuration. */
@@ -983,9 +984,7 @@ export function selectPolicyBindings(input: {
       if (!serverReview && !input.anchorCurrent(anchor)) return false;
       if (lifetime.notAfter && Date.parse(lifetime.notAfter) <= input.now) return false;
       if (statement.author.kind !== 'human') return false;
-      // A required agent gate cannot disappear when its activation author loses authority.
-      if (statement.participant.kind !== 'agent' && !input.authorCurrent(statement.author.id))
-        return false;
+      if (!statementAuthorApplies(statement, input.authorCurrent)) return false;
       return policyScopeIncludesProposal(statement.scope, proposal, statement.mode === 'gate');
     })
     .sort((a, b) => a.order - b.order || compareCodeUnits(a.id, b.id));
@@ -1073,7 +1072,6 @@ export function selectHumanToolConditions(input: {
     readonly subject: PolicyProposal['subject'];
     readonly restrictingPrincipals?: PolicyProposal['restrictingPrincipals'];
   };
-  readonly authorCurrent: (userId: string) => boolean;
   readonly now?: number;
 }): HumanCondition[] {
   const { workspaceId, serverId, toolName } = input.proposal;
@@ -1096,7 +1094,6 @@ export function selectHumanActionConditions(input: {
   readonly workspaceId: string;
   readonly userIds: readonly string[];
   readonly action: ActionConditionRight;
-  readonly authorCurrent: (userId: string) => boolean;
   readonly now?: number;
 }): HumanCondition[] {
   return selectHumanConditions({
@@ -1113,7 +1110,6 @@ function selectHumanConditions(input: {
   readonly principals: readonly PolicyProposal['subject']['principal'][];
   readonly action: string;
   readonly matches: (resource: z.infer<typeof PolicyResourceV1Schema>) => boolean;
-  readonly authorCurrent: (userId: string) => boolean;
   readonly now?: number;
 }): HumanCondition[] {
   const now = input.now ?? Date.now();
@@ -1137,15 +1133,10 @@ function selectHumanConditions(input: {
       (statement.lifetime.notAfter && Date.parse(statement.lifetime.notAfter) <= now)
     )
       return false;
-    if (
-      !statement.scope.subjects.some((subject) => principals.has(policyDigest(subject))) ||
-      !statement.scope.actions.includes(input.action) ||
-      !statement.scope.resources.some(input.matches)
-    )
-      return false;
-    // Lost author authority cannot silently turn a mandatory restriction into permission.
-    if (!input.authorCurrent(statement.author.id))
-      throw new Error('Policy condition author no longer has current authority.');
-    return true;
+    return (
+      statement.scope.subjects.some((subject) => principals.has(policyDigest(subject))) &&
+      statement.scope.actions.includes(input.action) &&
+      statement.scope.resources.some(input.matches)
+    );
   });
 }

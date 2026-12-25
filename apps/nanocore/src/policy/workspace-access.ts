@@ -36,6 +36,7 @@ import {
   IDENTITY_OPERATIONS,
   isServerUserProhibitionStatement,
   SERVER_FAMILY_OPERATIONS,
+  statementAuthorApplies,
   userTokenBaselineOperations,
   WORKSPACE_MEMBER_OPERATIONS,
 } from './default-policy.js';
@@ -1157,8 +1158,7 @@ export function compilePolicyGraph(
           statement.kind === 'permission' &&
           statement.state === 'active' &&
           statement.effect === 'allow' &&
-          statement.author.kind === 'human' &&
-          context.authorCurrent(statement.author.id) &&
+          statementAuthorApplies(statement, context.authorCurrent) &&
           (statement.lifetime.notAfter === undefined ||
             Date.parse(statement.lifetime.notAfter) > context.now) &&
           statement.scope.resources.some(
@@ -1312,10 +1312,10 @@ export function compilePolicyGraph(
       grant !== null &&
       statement.state === 'active' &&
       statement.effect === 'allow' &&
-      statement.author.kind === 'human' &&
       statement.authority.kind === 'human' &&
+      statement.author.kind === 'human' &&
       statement.author.id === statement.authority.userId &&
-      authorCurrent?.(statement.author.id) === true &&
+      (authorCurrent ? statementAuthorApplies(statement, authorCurrent) : false) &&
       statement.scope.actions.length === 1 &&
       statement.scope.actions[0] === 'administration.configuration.apply' &&
       statement.lifetime.anchor.owner.kind === 'server' &&
@@ -1353,7 +1353,7 @@ export function compilePolicyGraph(
     if (
       lifetime.anchor.kind !== 'quarantine' &&
       (statement.author.kind !== 'human' ||
-        !input.policy!.authorCurrent(statement.author.id) ||
+        !statementAuthorApplies(statement, input.policy!.authorCurrent) ||
         !input.policy!.anchorCurrent(lifetime.anchor) ||
         (lifetime.notAfter !== undefined && Date.parse(lifetime.notAfter) <= input.policy!.now))
     )

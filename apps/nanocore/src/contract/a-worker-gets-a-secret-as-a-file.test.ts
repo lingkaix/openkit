@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeMissingCheck } from '../test-support/conversation-policy.js';
 import { type Core, copyRoot, disposeCores, ok, type Reply } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -322,5 +323,66 @@ describe('a rotated secret for a Worker that has the earlier one in a file', () 
       },
     });
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+  }, 120_000);
+
+  it('keeps delivering and rotating a Workspace secret when the author of a Workspace Policy restriction leaves', async () => {
+    // A-POL-93, A-VLT-9
+    const { core, host } = await openWorkersWithSecret(seed, secret);
+    const { workspaceId, owner, member } = seed.team;
+    const restricted = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Member restricted thread', visibility: 'workspace' },
+        owner.session
+      )
+    ).id as string;
+    await restrictThread(core, workspaceId, member, {
+      target: restricted,
+      readers: [owner, member],
+    });
+    const { items } = ok(await core.call('workspace.member-list', { workspaceId }, owner.session));
+    const { revision } = items.find((entry: { userId: string }) => entry.userId === member.userId);
+    ok(
+      await core.call(
+        'workspace.member-remove',
+        { workspaceId, targetUserId: member.userId, expectedRevision: revision },
+        owner.session
+      )
+    );
+
+    let inFileAtStart: string | undefined;
+    let complete = () => {};
+    const done = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    const started = new Promise<WorkerTurn>((resolve) => {
+      host.worker = async (turn) => {
+        await turn.start();
+        inFileAtStart = turn.place.secretFiles.get(SECRET_FILE);
+        resolve(turn);
+        await done;
+        host.leave(turn, WORKER_ARCHIVE);
+        accepted(await turn.finish());
+      };
+    });
+    const task = await startTask(core, workspaceId, owner);
+    const turn = await started;
+    expect(inFileAtStart).toBe(SECRET);
+
+    ok(await rotate(core));
+    const [{ planId }] = await plansOf(core);
+    const [{ receiptId }] = await receiptsOf(core);
+    ok(
+      await asAdministrator(core, 'vault.binding-replace', {
+        bindingThreadId: task.threadId,
+        planId,
+        expectedReceiptId: receiptId,
+        materialVersion: 2,
+        requestId: randomUUID(),
+      })
+    );
+    expect(turn.place.secretFiles.get(SECRET_FILE)).toBe(ROTATED);
+    complete();
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
   }, 120_000);
 });

@@ -399,7 +399,6 @@ describe('Goal Task classification at the final Policy interception seam', () =>
     const permissions = selectHumanToolConditions({
       document,
       proposal: { ...proposal, serverId: 'issues', toolName: 'read' },
-      authorCurrent: input.authorCurrent,
     });
     const decision = await new PolicyInterception().decide({
       ...input,

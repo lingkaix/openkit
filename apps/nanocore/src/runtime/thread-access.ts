@@ -40,7 +40,7 @@ export interface WorkerAgent {
   readonly agentId: string;
 }
 
-/** Reads the loaded resource Policy of one Workspace, limited to authors who are still current. */
+/** Reads the loaded resource Policy of one Workspace: every restriction, and the permissions of authors who are still current. */
 export function workspaceResourcePolicy(
   owner: ThreadAccessOwner,
   workspaceId: string
@@ -52,7 +52,7 @@ export function workspaceResourcePolicy(
   return readCurrentWorkspacePolicy({ coreDb: owner, workspaceId, policy });
 }
 
-/** Selects the human authors of the loaded Policy: a statement counts only while its author is current. */
+/** Selects the people that the loaded Policy names: a permission counts only while its author is current, a restriction always. */
 export function policyAuthorFacts(
   { runtimeConfig }: Pick<ThreadAccessOwner, 'runtimeConfig'>,
   workspaceId?: string

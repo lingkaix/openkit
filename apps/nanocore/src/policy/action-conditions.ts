@@ -38,7 +38,5 @@ export function actionConditions(
       entry.kind === 'worker'
         ? (workerPeople ?? [responsibleUserIdForActor(entry.actor) ?? ''])
         : peopleBehind(owner, entry.actor),
-    // A restriction stays in force when its author later loses the right to write one.
-    authorCurrent: () => true,
   });
 }

@@ -6,7 +6,6 @@ import {
 import { OpenKitConfigSchema } from '@openkit/config-schema';
 import {
   allocateEntityId,
-  type PolicyDocumentV1,
   PolicyDocumentV1Schema,
   PolicyWriteProposalV1Schema,
 } from '@openkit/protocol';
@@ -39,8 +38,10 @@ import { OPENKIT_GENERATIVE_TOOLS } from '../runtime/openkit-generative-supply.j
 import { OPENKIT_WORK_TOOLS } from '../runtime/openkit-work-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
+  isPolicyRestriction,
   isServerUserProhibitionStatement,
   POLICY_ADMIN_LOCKOUT_REFUSAL,
+  type PolicyStatement,
 } from './default-policy.js';
 import {
   listServerPermissionDecisionsOffMain,
@@ -104,16 +105,9 @@ export async function readPolicyShadowEvidenceOffMain(
   return { auditEvents, permissionDecisions };
 }
 
-/** A statement from the single admitted Policy collection. */
-type PolicyStatement = PolicyDocumentV1['statements'][number];
-
-/** Only effective prohibitions, approval conditions and required gates constrain existing rights. */
+/** Only active restrictions constrain existing rights (A-POL-93). */
 function isActiveRestriction(statement: PolicyStatement): boolean {
-  return (
-    statement.state === 'active' &&
-    ((statement.kind === 'binding' && statement.mode === 'gate') ||
-      (statement.kind === 'permission' && statement.effect !== 'allow'))
-  );
+  return statement.state === 'active' && isPolicyRestriction(statement);
 }
 
 /** A self-targeted restriction may be strengthened, but not withdrawn or weakened by its subject. */

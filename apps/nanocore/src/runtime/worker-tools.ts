@@ -330,8 +330,6 @@ export function createWorkerTools(
               },
               restrictingPrincipals: [{ kind: 'agent', id: agentId }],
             },
-            // A restriction stays in force when its author later loses the right to write one.
-            authorCurrent: () => true,
           }).map(({ effect }) => effect);
           return isInTask(serverId, toolName) ? conditions : [...conditions, 'prohibit'];
         },
@@ -399,7 +397,9 @@ export function createWorkerTools(
       },
       restrictingPrincipals: [{ kind: 'agent' as const, id: agentId }],
     };
-    const authorCurrent = () => true;
+    // Required gates survive author authority loss via statementAuthorApplies; any non-restriction
+    // or agent accountability check fails closed here without an author snapshot.
+    const authorCurrent = () => false;
     const anchorCurrent = (anchor: {
       readonly owner: { readonly kind: string; readonly workspaceId?: string };
       readonly kind: string;

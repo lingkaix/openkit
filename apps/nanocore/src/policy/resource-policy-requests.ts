@@ -38,7 +38,7 @@ import {
   preflightPendingRequest,
 } from '../runtime/gate.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
-import { mayUseThread } from '../runtime/thread-access.js';
+import { mayUseThread, policyAuthorFacts } from '../runtime/thread-access.js';
 import { getThreadAudience, getTurnMetadata, workspaceHistory } from '../runtime/work-history.js';
 import { findSchedulerAdmissionForTurnOffMain } from '../storage/scheduler-storage-ops.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -339,12 +339,14 @@ export async function checkResourcePolicyCommandIntentAsync(
       return subject ? [subject.userId] : [];
     }) ?? [];
 
+  const policyAuthors = policyAuthorFacts({ runtimeConfig: manager }, record.workspaceId);
   const involvedUserIds = [
     ...new Set([
       actor.userId,
       record.responsibleUserId,
       ...(origin.kind === 'public' ? [origin.actor.userId] : []),
       ...recipientUserIds,
+      ...(policyAuthors.extraUserIds ?? []),
     ]),
   ];
   const extraTokenIds = [
@@ -364,11 +366,13 @@ export async function checkResourcePolicyCommandIntentAsync(
       actor.userId,
       record.responsibleUserId,
       ...(origin.kind === 'public' ? [origin.actor.userId] : []),
+      ...(policyAuthors.includeAdminTokensForUserIds ?? []),
     ]),
   ];
+  const authorityOwner = { dataRoot, runtimeConfig: manager };
 
   await withWorkerWorkspaceMembership(
-    { dataRoot },
+    authorityOwner,
     {
       mode: 'workspace',
       workspaceId: record.workspaceId,
@@ -440,13 +444,17 @@ export async function checkResourcePolicyCommandIntentAsync(
           requesterCurrent = samePresentedCredential
             ? verifyPublicOrigin()
             : await withWorkerWorkspaceMembership(
-                { dataRoot },
+                authorityOwner,
                 {
                   mode: 'workspace',
                   workspaceId: record.workspaceId,
                   actor: originActor,
-                  memberUserIds: [originActor.userId],
-                  extraUserIds: [originActor.userId],
+                  memberUserIds: [
+                    ...new Set([originActor.userId, ...(policyAuthors.extraUserIds ?? [])]),
+                  ],
+                  extraUserIds: [
+                    ...new Set([originActor.userId, ...(policyAuthors.extraUserIds ?? [])]),
+                  ],
                   ...(originActor.tokenId || originActor.adminTokenId
                     ? {
                         extraTokenIds: [
@@ -455,7 +463,12 @@ export async function checkResourcePolicyCommandIntentAsync(
                         ],
                       }
                     : {}),
-                  includeAdminTokensForUserIds: [originActor.userId],
+                  includeAdminTokensForUserIds: [
+                    ...new Set([
+                      originActor.userId,
+                      ...(policyAuthors.includeAdminTokensForUserIds ?? []),
+                    ]),
+                  ],
                 },
                 verifyPublicOrigin
               );
