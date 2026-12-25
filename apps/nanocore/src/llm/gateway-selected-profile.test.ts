@@ -4,18 +4,26 @@ import { randomUUID } from 'node:crypto';
 import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
 import { allocateEntityId } from '@openkit/protocol';
 import { Hono } from 'hono';
-import { expect, it, onTestFinished } from 'vitest';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { listServerPermissionDecisionsOffMain } from '../policy/permission-decisions.js';
 import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createThread, createTurn } from '../runtime/work-history-writes.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { gateway, leaf, model } from '../test-support/gateway-routing-fixture.js';
+import { gateway, leaf, model, profile, supply } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import { GatewayAttemptFailure } from './gateway-execution.js';
 import { registerLlmGatewayRoutes } from './gateway-routes.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';
 import { LLMGatewayProviderDispatcher } from './provider-dispatcher.js';
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 for (const endpoint of ['chat/completions', 'responses'] as const) {
   it.each([true, false])(
@@ -92,4 +100,183 @@ for (const endpoint of ['chat/completions', 'responses'] as const) {
       expect(new Set(providers)).toEqual(new Set([ready ? 'selected' : null]));
     }
   );
+}
+
+for (const endpoint of ['chat/completions', 'responses'] as const) {
+  it(`${endpoint} Policy records the warm Thread Provider rather than the cold preview guess`, async () => {
+    const userId = allocateEntityId('usr');
+    const fixture = await createWorkspaceFixture([userId]);
+    onTestFinished(fixture.close);
+    const workspaceId = fixture.workspaceId;
+    const owner = { kind: 'workspace' as const, workspaceId };
+    const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+    const actor = { kind: 'user' as const, id: userId };
+    const nowIso = new Date().toISOString();
+    const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+      id: allocateEntityId('th'),
+      owner,
+      name: 'Warm Policy',
+      preview: 'Warm Policy',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    const turn = await createTurn(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+      turn: {
+        id: allocateEntityId('tu'),
+        owner,
+        threadId: thread.id,
+        triggerActor: actor,
+        error: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Hello',
+      start: true,
+      captureCoverage: { scope: 'server', value: 'off' },
+    });
+
+    const profiles = [profile('warm-first'), profile('warm-second')];
+    const providerRegistry = new ProviderRegistry(profiles);
+    const config = gateway(
+      model(`warm-policy-${endpoint}`, [leaf('warm-first'), leaf('warm-second')], 'order')
+    );
+    const routes = supply(config, profiles);
+    const snapshot = {
+      gatewayConfig: config,
+      providerRegistry,
+      openKitConfig: { schemaVersion: 1 },
+      workspaceConfigs: [
+        {
+          workspaceId,
+          path: 'workspace.jsonc',
+          config: {
+            schemaVersion: 1,
+            workspace: { id: workspaceId, displayName: 'Test', agents: [] },
+          },
+        },
+      ],
+    } as unknown as RuntimeConfigSnapshot;
+
+    const dispatcher = new LLMGatewayProviderDispatcher({});
+    let callNumber = 0;
+    const failFirst = (providerId: string) => {
+      if (callNumber === 1 && providerId === 'warm-first') {
+        throw new GatewayAttemptFailure({
+          kind: 'rate_limited',
+          settled: true,
+          status: 429,
+          retryAfter: '20',
+        });
+      }
+    };
+    vi.spyOn(dispatcher, 'createChatCompletion').mockImplementation(
+      async (provider, request, context) => {
+        failFirst(provider.id);
+        await context?.onUsage?.({
+          prompt_tokens: 1024,
+          completion_tokens: 4,
+          total_tokens: 1028,
+        });
+        return {
+          id: `chat-${provider.id}`,
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model: request.model,
+          choices: [
+            {
+              index: 0,
+              message: { role: 'assistant', content: 'ok' },
+              finish_reason: 'stop',
+            },
+          ],
+          usage: { prompt_tokens: 1024, completion_tokens: 4, total_tokens: 1028 },
+        };
+      }
+    );
+    vi.spyOn(dispatcher, 'createResponses').mockImplementation(
+      async (provider, request, context) => {
+        failFirst(provider.id);
+        await context?.onUsage?.({
+          input_tokens: 1024,
+          input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+          output_tokens: 4,
+          total_tokens: 1028,
+        });
+        return {
+          id: `resp-${provider.id}`,
+          object: 'response',
+          model: request.model,
+          status: 'completed',
+          output: [
+            {
+              type: 'message',
+              role: 'assistant',
+              status: 'completed',
+              content: [{ type: 'output_text', text: 'ok' }],
+            },
+          ],
+          usage: {
+            input_tokens: 1024,
+            input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+            output_tokens: 4,
+            total_tokens: 1028,
+          },
+        };
+      }
+    );
+
+    const app = new Hono<{ Variables: AuthVariables }>();
+    app.use('*', createAuthMiddleware('local', undefined, { localUserId: userId }));
+    registerLlmGatewayRoutes({
+      app,
+      coreDb: { dataRoot: fixture.dataRoot },
+      isOn: async () => true,
+      runtimeConfig: () => snapshot,
+      resolveGatewayProvider: routes.provider,
+      llmGatewayDispatcher: dispatcher,
+    });
+
+    const post = () => {
+      callNumber += 1;
+      return app.request(`/v1/${endpoint}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: `warm-policy-${endpoint}`,
+          metadata: {
+            openkit: {
+              workspaceId,
+              threadId: thread.id,
+              turnId: turn.id,
+              requestId: randomUUID(),
+            },
+          },
+          ...(endpoint === 'responses'
+            ? { input: 'Hello' }
+            : { messages: [{ role: 'user', content: 'Hello' }] }),
+        }),
+      });
+    };
+
+    expect((await post()).status).toBe(200);
+    // Advance past warm-first's 20s cooldown so a cold preview would guess warm-first, while the warm Thread plans warm-second.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 25_000);
+    expect((await post()).status).toBe(200);
+
+    const action =
+      endpoint === 'responses' ? 'llm.gateway.responses' : 'llm.gateway.chat_completions';
+    const decisions = (
+      await listServerPermissionDecisionsOffMain(fixture.dataRoot, CORE_CALLER)
+    ).filter((d) => d.action === action);
+    expect(decisions).toHaveLength(2);
+    expect((decisions[1]!.resourceSummary as { providerId: string | null }).providerId).toBe(
+      'warm-second'
+    );
+  });
 }

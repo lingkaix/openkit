@@ -39,7 +39,7 @@ Engineering Doctrine `D-P4`, `D-P5`, `D-P6`, `D-P8`, `D-P13`, `D-P15`; `AGENTS.m
 
 ## Effects
 
-- `docs/core/mediation.md` (`Model Routing`, `Model Route` paragraph): updated to allow concrete or nested Logical Model route members, per-layer strategy, per-invocation snapshot pinning, and shipped tier selection computed on read without rewriting authored configuration.
+- `docs/core/mediation.md` (`Model Routing`, `Model Route` paragraph): updated to allow concrete or nested Logical Model route members, per-layer strategy, and per-invocation snapshot pinning.
 - `docs/core/contract-evolution.md` (`Required Feature Registry`): added active row `gateway.routing.v1`.
 - `packages/config-schema/src/schema-evolution.ts`: registered `gateway.routing.v1` in `REQUIRED_FEATURE_REGISTRY` and exported `GATEWAY_ROUTING_FEATURE`.
 - `packages/config-schema/src/gateway.ts`: updated `GatewayConfigSchema`, `GatewayLogicalModelSchema`, `GatewayChatRoutingSchema`, and `GatewayChatRouteMemberSchema` for `gateway.routing.v1`; retired chat `routing.autoFailover`; kept `GatewayConfigLegacySchema` solely for the accepted one-way startup migration; left `GatewayTranscriptionSchema` unchanged.

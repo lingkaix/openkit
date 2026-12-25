@@ -59,6 +59,7 @@ interface StickyRouteEntry {
   readonly succeededAtMs: number;
   readonly cacheSignalTokens: number;
   readonly cacheWindowMs: number;
+  readonly token?: symbol | undefined;
 }
 
 /** Process-local in-memory rotate cursor per logical model id; cleared on restart. */
@@ -140,9 +141,18 @@ export function parseGatewayCooldownUntilMs(
   return undefined;
 }
 
+/** Advances in-memory rotate cursors for the rotate layers actually dispatched to. */
+export function advanceGatewayRotateCursors(logicalModelIds: readonly string[]): void {
+  for (const id of new Set(logicalModelIds)) {
+    rotateCursors.set(id, ((rotateCursors.get(id) ?? 0) + 1) >>> 0);
+  }
+}
+
 /** Immediately evicts one trusted Thread's sticky route entry (B-R2-1). */
-export function evictGatewayStickyRoute(key: GatewayStickyKey): void {
-  stickyLru.delete(stickyLruKey(key));
+export function evictGatewayStickyRoute(key: GatewayStickyKey, expectedToken?: symbol): void {
+  const mapKey = stickyLruKey(key);
+  if (expectedToken !== undefined && stickyLru.get(mapKey)?.token !== expectedToken) return;
+  stickyLru.delete(mapKey);
 }
 
 /** Records or refreshes one trusted Thread's cache-window sticky route inside the bounded LRU. */
@@ -155,8 +165,20 @@ export function recordGatewayStickySuccess(input: {
   readonly succeededAtMs: number;
   readonly cacheSignalTokens: number;
   readonly cacheWindowMs: number;
+  readonly token?: symbol | undefined;
+  /** False when a stream committed on first output before terminal usage arrived. */
+  readonly usageObserved?: boolean | undefined;
 }): void {
   const mapKey = stickyLruKey(input.key);
+  const existing = stickyLru.get(mapKey);
+  const preservedTokens =
+    input.usageObserved === false &&
+    existing &&
+    existing.providerProfileId === input.providerProfileId &&
+    existing.providerModel === input.providerModel &&
+    existing.bindingFingerprint === input.bindingFingerprint
+      ? existing.cacheSignalTokens
+      : input.cacheSignalTokens;
   stickyLru.delete(mapKey);
   stickyLru.set(mapKey, {
     providerProfileId: input.providerProfileId,
@@ -164,14 +186,33 @@ export function recordGatewayStickySuccess(input: {
     bindingFingerprint: input.bindingFingerprint,
     turnId: input.turnId,
     succeededAtMs: input.succeededAtMs,
-    cacheSignalTokens: input.cacheSignalTokens,
+    cacheSignalTokens: preservedTokens,
     cacheWindowMs: input.cacheWindowMs,
+    ...(input.token === undefined ? {} : { token: input.token }),
   });
   while (stickyLru.size > GATEWAY_STICKY_LRU_CAPACITY) {
     const oldest = stickyLru.keys().next().value;
     if (oldest === undefined) break;
     stickyLru.delete(oldest);
   }
+}
+
+/** Updates one committed stream's sticky entry when terminal usage arrives after first output. */
+export function updateGatewayStickyUsage(input: {
+  readonly key: GatewayStickyKey;
+  readonly token: symbol;
+  readonly cacheSignalTokens: number;
+  readonly nowMs: number;
+}): void {
+  const mapKey = stickyLruKey(input.key);
+  const existing = stickyLru.get(mapKey);
+  if (!existing || existing.token !== input.token) return;
+  stickyLru.delete(mapKey);
+  stickyLru.set(mapKey, {
+    ...existing,
+    cacheSignalTokens: input.cacheSignalTokens,
+    succeededAtMs: input.nowMs,
+  });
 }
 
 /** Request-local selection fact for the later private lineage consumer. */
@@ -182,6 +223,8 @@ export interface GatewaySelection {
   readonly path: readonly string[];
   /** Logical model IDs traversed from root to this leaf. */
   readonly logicalModelIds: readonly string[];
+  /** Rotate-strategy Logical Model IDs along this retained path that chose among ready members. */
+  readonly rotateLogicalModelIds?: readonly string[] | undefined;
   /** True when any Logical Model along this retained path uses strategy `smart`. */
   readonly viaSmart: boolean;
   readonly selected: boolean;
@@ -194,8 +237,6 @@ export interface GatewaySelection {
 
 /** Planning options for layered logical model resolution. */
 export interface GatewayPlanOptions {
-  /** Advance in-memory rotate cursors only for real dispatches that did not hit stickiness. */
-  readonly advanceRotate?: boolean | undefined;
   /** Optional nested Logical Model allowlist check (e.g. Agent allowedLogicalModelIds). */
   readonly isLogicalModelAllowed?: ((logicalModelId: string) => boolean) | undefined;
   /** Read-only cached quota lookup for smart ordering and sticky exhaustion checks. */
@@ -300,29 +341,29 @@ export function planTranscriptionChain(
 }
 
 /**
- * Plans authored layered members synchronously without Provider effects or rotate advancement.
- * Used for discovery, readiness, setup resolution, validation, and Policy preview.
+ * Single pure synchronous expansion shared by both `planLogicalModel` and `planLogicalModelAsync`.
+ * Handles allowlist enforcement, `manual` pick, `order`/`rotate`/`smart` per-layer ordering,
+ * availability, eligibility, cooldown separation, and rotate-layer tagging without mutating state.
  */
-export function planLogicalModel(
+function expandLogicalModel(
   model: ResolvedLogicalModel,
   requiredCapabilities: readonly string[],
-  eligible: (route: ResolvedLogicalModelConcreteRoute, required: readonly string[]) => boolean,
-  options: Omit<GatewayPlanOptions, 'advanceRotate' | 'readQuota' | 'readBindingFingerprint'> & {
-    readonly readQuota?: (
-      route: ResolvedLogicalModelConcreteRoute
-    ) => CachedSubscriptionQuotaSnapshot | null;
-  } = {}
-): readonly GatewaySelection[] {
-  const nowMs = options.nowMs ?? Date.now();
-  const visitedRotateIds = new Set<string>();
-
+  eligible: (
+    route: ResolvedLogicalModelConcreteRoute,
+    required: readonly string[],
+    path: readonly string[]
+  ) => boolean,
+  readQuota: (route: ResolvedLogicalModelConcreteRoute) => CachedSubscriptionQuotaSnapshot | null,
+  nowMs: number,
+  isLogicalModelAllowed?: (logicalModelId: string) => boolean
+): MemberExpansion {
   const expandLayer = (
     node: ResolvedLogicalModel,
     logicalPath: readonly string[],
     memberPath: readonly string[],
     viaSmartSoFar: boolean
   ): MemberExpansion => {
-    if (options.isLogicalModelAllowed && !options.isLogicalModelAllowed(node.id)) {
+    if (isLogicalModelAllowed && !isLogicalModelAllowed(node.id)) {
       return { ready: [], cooling: [], excluded: [] };
     }
     const nextLogicalPath = [...logicalPath, node.id];
@@ -363,7 +404,7 @@ export function planLogicalModel(
     const memberExpansions = node.routes.map((member) =>
       expandMember(member, nextLogicalPath, [...memberPath, member.id], viaSmart)
     );
-    return orderMemberExpansions(node.id, strategy, memberExpansions, excluded, visitedRotateIds);
+    return orderMemberExpansions(node.id, strategy, memberExpansions, excluded);
   };
 
   const expandMember = (
@@ -393,7 +434,7 @@ export function planLogicalModel(
           ],
         };
       }
-      if (!eligible(pathedRoute, requiredCapabilities)) {
+      if (!eligible(pathedRoute, requiredCapabilities, nextPath)) {
         return {
           ready: [],
           cooling: [],
@@ -414,7 +455,7 @@ export function planLogicalModel(
         member.providerModel,
         nowMs
       );
-      const quota = viaSmart && options.readQuota ? options.readQuota(pathedRoute) : null;
+      const quota = viaSmart ? readQuota(pathedRoute) : null;
       const smartRank = smartRankOf(quota);
       const node: CandidateNode = {
         selection: {
@@ -433,19 +474,44 @@ export function planLogicalModel(
         : { ready: [node], cooling: [], excluded: [] };
     }
 
-    if (options.isLogicalModelAllowed && !options.isLogicalModelAllowed(member.logicalModelId)) {
+    if (isLogicalModelAllowed && !isLogicalModelAllowed(member.logicalModelId)) {
       return { ready: [], cooling: [], excluded: [] };
     }
     return expandLayer(member.target, logicalPath, nextPath, viaSmart);
   };
 
-  const root = expandLayer(model, [], [], false);
-  return finalizeRootPlan(root, undefined, nowMs, false, visitedRotateIds).selections;
+  return expandLayer(model, [], [], false);
 }
 
 /**
- * Plans authored layered members asynchronously with read-only quota caching, post-expansion
- * deduplication, global cache-window stickiness, and single-cooling fallback.
+ * Plans authored layered members synchronously without Provider effects or rotate advancement.
+ * Used for discovery, readiness, setup resolution, and validation.
+ */
+export function planLogicalModel(
+  model: ResolvedLogicalModel,
+  requiredCapabilities: readonly string[],
+  eligible: (route: ResolvedLogicalModelConcreteRoute, required: readonly string[]) => boolean,
+  options: Omit<GatewayPlanOptions, 'readQuota' | 'readBindingFingerprint'> & {
+    readonly readQuota?: (
+      route: ResolvedLogicalModelConcreteRoute
+    ) => CachedSubscriptionQuotaSnapshot | null;
+  } = {}
+): readonly GatewaySelection[] {
+  const nowMs = options.nowMs ?? Date.now();
+  const root = expandLogicalModel(
+    model,
+    requiredCapabilities,
+    (route, required) => eligible(route, required),
+    (route) => (options.readQuota ? options.readQuota(route) : null),
+    nowMs,
+    options.isLogicalModelAllowed
+  );
+  return finalizeRootPlan(root, undefined).selections;
+}
+
+/**
+ * Plans authored layered members asynchronously by collecting awaited leaf facts (eligibility and
+ * read-only cached quota) once and running the same pure `expandLogicalModel` expansion.
  */
 export async function planLogicalModelAsync(
   model: ResolvedLogicalModel,
@@ -459,8 +525,6 @@ export async function planLogicalModelAsync(
   options: GatewayPlanOptions = {}
 ): Promise<readonly GatewaySelection[]> {
   const nowMs = options.nowMs ?? Date.now();
-  const visitedRotateIds = new Set<string>();
-  const collectedSelections: GatewaySelection[] = [];
   const quotaMemo = new Map<string, CachedSubscriptionQuotaSnapshot | null>();
 
   const readQuotaCached = async (
@@ -474,132 +538,50 @@ export async function planLogicalModelAsync(
     return snapshot;
   };
 
-  const expandLayer = async (
-    node: ResolvedLogicalModel,
-    logicalPath: readonly string[],
-    memberPath: readonly string[],
-    viaSmartSoFar: boolean
-  ): Promise<MemberExpansion> => {
-    if (options.isLogicalModelAllowed && !options.isLogicalModelAllowed(node.id)) {
-      return { ready: [], cooling: [], excluded: [] };
-    }
-    const nextLogicalPath = [...logicalPath, node.id];
-    const viaSmart = viaSmartSoFar || node.routing.strategy === 'smart';
-    const strategy = node.routing.strategy;
-    const excluded: GatewaySelection[] = [];
-
-    if (strategy === 'manual') {
-      const targetMember =
-        node.routing.pick !== undefined
-          ? node.routes.find((route) => route.id === node.routing.pick)
-          : node.routes[0];
-      const ready: CandidateNode[] = [];
-      const cooling: CandidateNode[] = [];
-      for (const member of node.routes) {
-        const nextPath = [...memberPath, member.id];
-        if (member !== targetMember) {
-          if (isResolvedLogicalModelConcreteRoute(member)) {
-            const skip: GatewaySelection = {
-              route: { ...member, id: makePathId(nextPath) },
-              path: nextPath,
-              logicalModelIds: nextLogicalPath,
-              viaSmart,
-              selected: false,
-              reason: 'manual_unselected',
-            };
-            excluded.push(skip);
-            collectedSelections.push(skip);
-          }
-          continue;
-        }
-        const expanded = await expandMember(member, nextLogicalPath, nextPath, viaSmart);
-        ready.push(...expanded.ready);
-        cooling.push(...expanded.cooling);
-        excluded.push(...expanded.excluded);
+  // Pass 1: discover all reachable available concrete leaves through the one shared expansion.
+  const preliminary = expandLogicalModel(
+    model,
+    requiredCapabilities,
+    () => true,
+    () => null,
+    nowMs,
+    options.isLogicalModelAllowed
+  );
+  const eligibilityByPath = new Map<string, boolean>();
+  const collectedSelections: GatewaySelection[] = [...preliminary.excluded];
+  for (const candidate of [...preliminary.ready, ...preliminary.cooling]) {
+    const pKey = gatewayMemberPathKey(candidate.selection.path);
+    const isEligible = await eligible(
+      candidate.selection.route,
+      requiredCapabilities,
+      collectedSelections,
+      candidate.selection.path
+    );
+    eligibilityByPath.set(pKey, isEligible);
+    if (isEligible) {
+      collectedSelections.push(candidate.selection);
+      if (candidate.selection.viaSmart) {
+        await readQuotaCached(candidate.selection.route);
       }
-      return { ready, cooling, excluded };
+    } else {
+      collectedSelections.push({
+        ...candidate.selection,
+        selected: false,
+        reason: 'pinned_capability_unavailable',
+      });
     }
+  }
 
-    const memberExpansions: MemberExpansion[] = [];
-    for (const member of node.routes) {
-      memberExpansions.push(
-        await expandMember(member, nextLogicalPath, [...memberPath, member.id], viaSmart)
-      );
-    }
-    return orderMemberExpansions(node.id, strategy, memberExpansions, excluded, visitedRotateIds);
-  };
-
-  const expandMember = async (
-    member: ResolvedLogicalModel['routes'][number],
-    logicalPath: readonly string[],
-    nextPath: readonly string[],
-    viaSmart: boolean
-  ): Promise<MemberExpansion> => {
-    if (isResolvedLogicalModelConcreteRoute(member)) {
-      const pathedRoute: ResolvedLogicalModelConcreteRoute = {
-        ...member,
-        id: makePathId(nextPath),
-      };
-      if (!member.available) {
-        const skip: GatewaySelection = {
-          route: pathedRoute,
-          path: nextPath,
-          logicalModelIds: logicalPath,
-          viaSmart,
-          selected: false,
-          reason: member.unavailableReason ?? 'provider_unavailable',
-        };
-        collectedSelections.push(skip);
-        return { ready: [], cooling: [], excluded: [skip] };
-      }
-      const isEligible = await eligible(
-        pathedRoute,
-        requiredCapabilities,
-        collectedSelections,
-        nextPath
-      );
-      if (!isEligible) {
-        const skip: GatewaySelection = {
-          route: pathedRoute,
-          path: nextPath,
-          logicalModelIds: logicalPath,
-          viaSmart,
-          selected: false,
-          reason: 'pinned_capability_unavailable',
-        };
-        collectedSelections.push(skip);
-        return { ready: [], cooling: [], excluded: [skip] };
-      }
-      const cooldownUntilMs = activeCooldownUntilMs(
-        member.providerProfileId,
-        member.providerModel,
-        nowMs
-      );
-      const quota = viaSmart ? await readQuotaCached(pathedRoute) : null;
-      const smartRank = smartRankOf(quota);
-      const selection: GatewaySelection = {
-        route: pathedRoute,
-        path: nextPath,
-        logicalModelIds: logicalPath,
-        viaSmart,
-        selected: true,
-        reason: cooldownUntilMs !== undefined ? 'cooldown_fallback' : 'selected',
-        ...(cooldownUntilMs === undefined ? {} : { cooldownUntilMs }),
-      };
-      collectedSelections.push(selection);
-      const node: CandidateNode = { selection, smartRank };
-      return cooldownUntilMs !== undefined
-        ? { ready: [], cooling: [node], excluded: [] }
-        : { ready: [node], cooling: [], excluded: [] };
-    }
-
-    if (options.isLogicalModelAllowed && !options.isLogicalModelAllowed(member.logicalModelId)) {
-      return { ready: [], cooling: [], excluded: [] };
-    }
-    return await expandLayer(member.target, logicalPath, nextPath, viaSmart);
-  };
-
-  const root = await expandLayer(model, [], [], false);
+  // Pass 2: run the exact same pure expansion with the collected synchronous leaf facts.
+  const root = expandLogicalModel(
+    model,
+    requiredCapabilities,
+    (_route, _required, path) => eligibilityByPath.get(gatewayMemberPathKey(path)) === true,
+    (route) =>
+      quotaMemo.get(concreteRouteKey(route.providerProfileId, route.providerModel)) ?? null,
+    nowMs,
+    options.isLogicalModelAllowed
+  );
 
   // Resolve sticky hit eligibility asynchronously (checking quota exhaustion and binding fingerprint).
   let stickyMatch: { providerProfileId: string; providerModel: string } | undefined;
@@ -652,21 +634,14 @@ export async function planLogicalModelAsync(
     }
   }
 
-  return finalizeRootPlan(
-    root,
-    stickyMatch,
-    nowMs,
-    options.advanceRotate === true,
-    visitedRotateIds
-  ).selections;
+  return finalizeRootPlan(root, stickyMatch).selections;
 }
 
 function orderMemberExpansions(
   logicalModelId: string,
   strategy: 'order' | 'rotate' | 'smart',
   memberExpansions: readonly MemberExpansion[],
-  excluded: GatewaySelection[],
-  visitedRotateIds: Set<string>
+  excluded: GatewaySelection[]
 ): MemberExpansion {
   const allExcluded = [...excluded, ...memberExpansions.flatMap((m) => m.excluded)];
 
@@ -685,12 +660,24 @@ function orderMemberExpansions(
     );
     let orderedReady = readyMembers;
     if (readyMembers.length > 0) {
-      visitedRotateIds.add(logicalModelId);
       const cursor = (rotateCursors.get(logicalModelId) ?? 0) % readyMembers.length;
       orderedReady = [...readyMembers.slice(cursor), ...readyMembers.slice(0, cursor)];
     }
+    const tagRotate = (candidate: CandidateNode): CandidateNode =>
+      readyMembers.length > 0
+        ? {
+            ...candidate,
+            selection: {
+              ...candidate.selection,
+              rotateLogicalModelIds: [
+                logicalModelId,
+                ...(candidate.selection.rotateLogicalModelIds ?? []),
+              ],
+            },
+          }
+        : candidate;
     return {
-      ready: orderedReady.flatMap((m) => m.ready),
+      ready: orderedReady.flatMap((m) => m.ready.map(tagRotate)),
       cooling: [
         ...orderedReady.flatMap((m) => m.cooling),
         ...coolingMembers.flatMap((m) => m.cooling),
@@ -752,10 +739,7 @@ function deduplicateCandidates(root: MemberExpansion): {
 
 function finalizeRootPlan(
   root: MemberExpansion,
-  stickyMatch: { providerProfileId: string; providerModel: string } | undefined,
-  _nowMs: number,
-  advanceRotate: boolean,
-  visitedRotateIds: ReadonlySet<string>
+  stickyMatch: { providerProfileId: string; providerModel: string } | undefined
 ): { selections: GatewaySelection[]; stickyHit: boolean } {
   const deduped = deduplicateCandidates(root);
   let stickyHit = false;
@@ -775,12 +759,6 @@ function finalizeRootPlan(
         stickyHit: true,
       };
       orderedReady = [promoted, ...orderedReady.slice(0, idx), ...orderedReady.slice(idx + 1)];
-    }
-  }
-
-  if (advanceRotate && !stickyHit) {
-    for (const id of visitedRotateIds) {
-      rotateCursors.set(id, ((rotateCursors.get(id) ?? 0) + 1) >>> 0);
     }
   }
 
@@ -891,14 +869,39 @@ export async function executeGatewayPlan<T>(input: {
   logicalModelId?: string | undefined;
   /** Explicit failover override (used by transcription; chat derives failover from the plan's selected count). */
   allowFailover?: boolean | undefined;
+  /** Advance in-memory rotate counters only for layers actually dispatched to on cold attempts. */
+  advanceRotate?: boolean | undefined;
   /** Once attempted, return the observed failure before any replay or recovery. */
   singleAttempt?: true;
   signal: AbortSignal;
   attempt(selection: GatewaySelection, context: GatewayAttemptContext): Promise<T>;
   /** Called immediately when an attempt fails, before retry wait or failover advancement. */
-  onAttemptFailure?(selection: GatewaySelection, failure: PiAiFailure, nowMs: number): void;
+  onAttemptFailure?(
+    selection: GatewaySelection,
+    failure: PiAiFailure,
+    nowMs: number
+  ): void | Promise<void>;
   /** Called when an attempt commits and succeeds, carrying any observed usage payload. */
-  onAttemptSuccess?(selection: GatewaySelection, usage: unknown, nowMs: number): void;
+  onAttemptSuccess?(
+    selection: GatewaySelection,
+    usage: unknown,
+    nowMs: number,
+    meta: { readonly attemptToken: symbol; readonly streamPrepared: boolean }
+  ): void;
+  /** Called when late usage arrives after a committed stream has already returned its Response. */
+  onAttemptUsage?(
+    selection: GatewaySelection,
+    usage: unknown,
+    nowMs: number,
+    meta: { readonly attemptToken: symbol }
+  ): void;
+  /** Called immediately when a committed stream fails or truncates (never on caller cancellation). */
+  onCommittedStreamFailure?(
+    selection: GatewaySelection,
+    failure: PiAiFailure | undefined,
+    nowMs: number,
+    meta: { readonly attemptToken: symbol }
+  ): void | Promise<void>;
   /** Read-only eligibility prevents an unrecoverable member from discarding a recoverable failure. */
   quotaRecoveryEligible?(
     selection: GatewaySelection,
@@ -926,6 +929,7 @@ export async function executeGatewayPlan<T>(input: {
   }, GATEWAY_PRECOMMIT_DEADLINE_MS);
   let active = false;
   let attemptedRecovery = false;
+  const advancedRotateLayers = new Set<string>();
   try {
     let selections = input.selections;
     if (typeof selections === 'function') {
@@ -956,16 +960,32 @@ export async function executeGatewayPlan<T>(input: {
         });
         input.signal.throwIfAborted();
         if (!recovered || committed || expired || clock.now() >= deadline) break;
+        clearGatewayRouteCooldown(
+          quotaSelection.route.providerProfileId,
+          quotaSelection.route.providerModel
+        );
         resetRetry = true;
         selection = quotaSelection;
       }
       if (!selection.selected) continue;
+      if (input.advanceRotate && !selection.stickyHit && selection.rotateLogicalModelIds?.length) {
+        const toAdvance = selection.rotateLogicalModelIds.filter(
+          (id) => !advancedRotateLayers.has(id)
+        );
+        if (toAdvance.length > 0) {
+          for (const id of toAdvance) advancedRotateLayers.add(id);
+          advanceGatewayRotateCursors(toAdvance);
+        }
+      }
       let preDispatchExhaustedKind: PiAiFailureKind | undefined;
       for (let retryIndex = 0; ; retryIndex++) {
         input.signal.throwIfAborted();
         if (expired || clock.now() >= deadline) break;
+        const attemptToken = Symbol('gateway-attempt');
         let outputBegan = false;
         let streamPrepared = false;
+        let attemptSucceeded = false;
+        let streamFailed = false;
         let observedUsage: unknown;
         const context: GatewayAttemptContext = {
           get outputBegan() {
@@ -976,7 +996,11 @@ export async function executeGatewayPlan<T>(input: {
           },
           addUsageRecordIds: () => {},
           observeUsage: (usage) => {
-            if (usage !== undefined) observedUsage = usage;
+            if (usage === undefined) return;
+            observedUsage = usage;
+            if (attemptSucceeded && !streamFailed) {
+              input.onAttemptUsage?.(selection, usage, clock.now(), { attemptToken });
+            }
           },
           signal: input.signal,
           deadline,
@@ -995,6 +1019,21 @@ export async function executeGatewayPlan<T>(input: {
               clock,
               async (state, error) => {
                 if (state === 'output') outputBegan = true;
+                const callerCancelled =
+                  state === 'interrupted' ||
+                  isGatewayCancellation(error, input.signal) ||
+                  input.signal.aborted;
+                if (
+                  (state === 'failed' || state === 'unknown') &&
+                  !callerCancelled &&
+                  !streamFailed
+                ) {
+                  streamFailed = true;
+                  const failure = (error as { failure?: PiAiFailure } | null)?.failure;
+                  await input.onCommittedStreamFailure?.(selection, failure, clock.now(), {
+                    attemptToken,
+                  });
+                }
                 await observe?.(state, error);
               }
             );
@@ -1009,7 +1048,13 @@ export async function executeGatewayPlan<T>(input: {
           // disconnect cannot replace an independently settled Provider failure.
           const result = await input.attempt(selection, context);
           context.commit();
-          input.onAttemptSuccess?.(selection, observedUsage, clock.now());
+          attemptSucceeded = true;
+          if (!streamFailed) {
+            input.onAttemptSuccess?.(selection, observedUsage, clock.now(), {
+              attemptToken,
+              streamPrepared,
+            });
+          }
           return result;
         } catch (error) {
           if (input.signal.aborted && error === input.signal.reason) throw error;
@@ -1017,7 +1062,7 @@ export async function executeGatewayPlan<T>(input: {
           if (!failure) throw error; // Authority, persistence and output validation retain their owning errors.
           lastFailure = failure;
           lastError = error;
-          input.onAttemptFailure?.(selection, failure, clock.now());
+          await input.onAttemptFailure?.(selection, failure, clock.now());
           const decision = gatewayFailureDecision(failure.kind, allowFailover);
           if (
             input.singleAttempt &&

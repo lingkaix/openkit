@@ -1,6 +1,7 @@
 // Gateway route layers §§2–4 and nested access checks.
 // Admin diagnostics use the authored routing object and direct member targets.
 // Product discovery exposes only logical models and their common contract.
+import { randomUUID } from 'node:crypto';
 import { AppDiagnosticsResponseSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { Hono } from 'hono';
@@ -14,6 +15,10 @@ import { createDiagnosticsOperationImplementations } from '../diagnostics/diagno
 import { compileServerPolicy, registerLoadedServerPolicy } from '../policy/admitted-document.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createThread, createTurn } from '../runtime/work-history-writes.js';
+import { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
+import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
   gateway,
@@ -25,7 +30,11 @@ import {
   supply,
 } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
-import { dispatchLogicalModel, registerLlmGatewayRoutes } from './gateway-routes.js';
+import {
+  dispatchLogicalModel,
+  registerLlmGatewayRoutes,
+  registerWorkerInferenceRoutes,
+} from './gateway-routes.js';
 import { resolveHarnessLogicalModelCatalog, resolveLogicalModel } from './logical-models.js';
 import { LLMGatewayProviderDispatcher } from './provider-dispatcher.js';
 
@@ -382,4 +391,205 @@ it('enforces Server Policy llm.gateway.use prohibition on nested logical model w
   expect(nestedRes.status).toBe(403);
   expect(modelsRes.status).toBe(403);
   expect(resolveGatewayProvider).not.toHaveBeenCalled();
+});
+
+it('Worker Turn uses a recovered nested model allowed by the Agent and never reaches a forbidden nested model', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+  const workspaceId = fixture.workspaceId;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const actor = { kind: 'user' as const, id: userId };
+  const nowIso = new Date().toISOString();
+  const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+    id: allocateEntityId('th'),
+    owner,
+    name: 'Worker Nested Recovery',
+    preview: 'Worker Nested Recovery',
+    status: 'active',
+    entryPath: 'conversation',
+    visibility: 'workspace',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  const turn = await createTurn(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+    turn: {
+      id: allocateEntityId('tu'),
+      owner,
+      threadId: thread.id,
+      triggerActor: actor,
+      error: null,
+      configVersion: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: 'Run',
+    start: true,
+    captureCoverage: { scope: 'server', value: 'off' },
+  });
+
+  const forbidden = model('nested-forbidden', [leaf('forbidden-p')]);
+  const recovered = model('nested-recovered', [leaf('recovered-p')]);
+  const root = model(
+    'worker-root',
+    [link('nested-forbidden'), link('nested-recovered'), leaf('primary-p')],
+    'order'
+  );
+  const config = gateway(root, forbidden, recovered);
+  const manifest = agentManifest({
+    models: {
+      preferredLogicalModelId: 'worker-root',
+      allowedLogicalModelIds: ['worker-root', 'nested-recovered'],
+    },
+  });
+
+  // At Turn start, recovered-p is absent so the AEP package only lists worker-root.
+  const startRegistry = new ProviderRegistry([profile('forbidden-p'), profile('primary-p')]);
+  const setupResult = resolveAgentSetup(manifest, {
+    gatewayConfig: config,
+    providerRegistry: startRegistry,
+  });
+  expect(setupResult.diagnostics).toEqual([]);
+  expect(setupResult.setup).not.toBeNull();
+  expect(setupResult.setup!.logicalModels.allowed.map((m) => m.id)).toEqual(['worker-root']);
+
+  const launchId = allocateEntityId('launch');
+  const snapshotId = `snap_${randomUUID()}`;
+  const aep = buildWorkerEnvironmentPackage({
+    snapshotId,
+    launchId,
+    requestId: randomUUID(),
+    turn: { ...turn, items: [] },
+    inputText: 'Check nested recovery',
+    setup: setupResult.setup!,
+    supply: {
+      environment: {
+        imageDigest: `sha256:${'a'.repeat(64)}`,
+        defaultsDigest: `sha256:${'b'.repeat(64)}`,
+        values: {},
+      },
+      skills: { skills: [], files: [] },
+      teamServers: [],
+      secrets: {
+        credentials: { declarations: [] },
+        vault: { grants: [], references: [] },
+      },
+      secretFiles: [],
+      policy: {
+        rules: {
+          filesystem: { default: 'deny', enforcement: 'openshell', rules: [] },
+          network: { default: 'deny', enforcement: 'openshell', rules: [] },
+        },
+        intent: {
+          additionalFilesystemGrants: [],
+          additionalNetworkEndpoints: [],
+        },
+      },
+      observability: {
+        captureCoverage: { scope: 'server', value: 'off' },
+        audit: { required: true, formats: { preferred: 'ocsf-json' } },
+        evidence: { collectBackendLogs: true, collectSessionFiles: true },
+      },
+    },
+    imageDigest: `sha256:${'a'.repeat(64)}`,
+    workSlotRef: 'slot-1',
+    source: null,
+    context: {
+      id: `context_${turn.id}`,
+      kind: 'generated',
+      access: 'read-only',
+      source: { kind: 'generated', pathRef: 'context/test' },
+      target: '/workspace/context',
+      materialization: {
+        strategy: 'filesystem',
+        slotId: 'context',
+        contentDigest: `sha256:${'c'.repeat(64)}`,
+      },
+    },
+    now: nowIso,
+  });
+  expect(aep.llm.routes.map((r) => r.model)).toEqual(['worker-root']);
+
+  // Mid-Turn, recovered-p comes back online.
+  const recoveredProfiles = [profile('forbidden-p'), profile('recovered-p'), profile('primary-p')];
+  const recoveredSupply = supply(config, recoveredProfiles);
+  const liveSnapshot = {
+    gatewayConfig: config,
+    providerRegistry: new ProviderRegistry(recoveredProfiles),
+    openKitConfig: { schemaVersion: 1 },
+    agentManifests: [manifest],
+    workspaceConfigs: [
+      {
+        workspaceId,
+        path: 'workspace.jsonc',
+        config: {
+          schemaVersion: 1,
+          workspace: { id: workspaceId, displayName: 'Test', agents: [] },
+        },
+      },
+    ],
+  } as unknown as RuntimeConfigSnapshot;
+
+  const controlGateway = new WorkerControlGateway({
+    resolveTokenBinding: async () => ({ status: 'accepted' }),
+  });
+  const { workerInferenceToken } = controlGateway.registerSession(aep, {
+    sandboxBindingRef: 'sbx-nested-recovery',
+  });
+  const dispatcher = new LLMGatewayProviderDispatcher({});
+  const contacted: string[] = [];
+  vi.spyOn(dispatcher, 'createResponses').mockImplementation(async (provider, request, context) => {
+    contacted.push(provider.id);
+    const done = context?.transport?.rawOutput?.sourceStarted?.();
+    context?.transport?.rawOutput?.sourceEvent?.();
+    done?.();
+    return {
+      id: `resp-${provider.id}`,
+      object: 'response',
+      model: request.model,
+      status: 'completed',
+      output: [
+        {
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          content: [{ type: 'output_text', text: 'Done' }],
+        },
+      ],
+      usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+    };
+  });
+
+  const app = new Hono<{ Variables: AuthVariables }>();
+  registerWorkerInferenceRoutes({
+    app,
+    coreDb: { dataRoot: fixture.dataRoot },
+    isOn: async () => true,
+    llmGatewayDispatcher: dispatcher,
+    workerControlGateway: controlGateway,
+    runtimeConfig: () => liveSnapshot,
+    resolveGatewayProvider: recoveredSupply.provider,
+    readWorkerAdmission: async () => ({
+      workspaceId,
+      threadId: thread.id,
+      turnId: turn.id,
+      triggerActor: actor,
+      serverAdminTokenId: null,
+      credentialRef: null,
+    }),
+    onRawOutputStop: async () => {},
+  });
+
+  const res = await app.request('/api/worker-inference/v1/responses', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${workerInferenceToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ model: 'worker-root', input: 'Hello' }),
+  });
+  expect(res.status).toBe(200);
+  expect(contacted).toEqual(['recovered-p']);
 });

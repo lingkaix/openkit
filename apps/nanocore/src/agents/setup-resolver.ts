@@ -101,6 +101,33 @@ export function unsupportedAgentResourceDiagnostic(
   };
 }
 
+/**
+ * Resolves the authored logical-model allowlist declaration for an Agent, Profile, and Workspace
+ * independently of whether each declared Logical Model currently has live supply.
+ * Returns null (fail-closed) when a non-null profileId is no longer declared on the Agent.
+ */
+export function resolveAgentAllowedLogicalModelsDeclaration(
+  config: AgentManifest,
+  options?: {
+    readonly profileId?: string | null | undefined;
+    readonly workspaceConfig?: WorkspaceConfig | undefined;
+  }
+): 'all' | readonly string[] | null {
+  const workspaceBinding = options?.workspaceConfig?.workspace.agents.find(
+    (binding) => binding.agentId === config.id
+  );
+  let profile: NonNullable<AgentManifest['profiles']>[number] | undefined;
+  if (options?.profileId) {
+    profile = (config.profiles ?? []).find((candidate) => candidate.id === options.profileId);
+    if (!profile) return null;
+  }
+  return (
+    workspaceBinding?.allowedLogicalModelIds ??
+    profile?.allowedLogicalModelIds ??
+    config.models.allowedLogicalModelIds
+  );
+}
+
 /** Resolves one immutable Agent setup from currently available Server supply plus Workspace and User composition. */
 export function resolveAgentSetup(
   config: AgentManifest,
