@@ -260,7 +260,8 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
       expect.unreachable('Expected cascade_confirmation_required');
     } catch (error) {
       expect(error).toMatchObject({ code: 'cascade_confirmation_required', status: 409 });
-      confirmationDigest = (error as OperationError).details?.confirmationDigest as string;
+      confirmationDigest = ((error as OperationError).details as { confirmationDigest: string })
+        .confirmationDigest;
     }
 
     // Apply memory.forget + verify suppression hides the page from read, list, history, and restore!

@@ -22,8 +22,7 @@ import {
   workspaceGenerationPath,
 } from './fs-layout.js';
 import {
-  DIFFERENT_VERSION_BACKUP_MESSAGE,
-  isDifferentVersionBackupError,
+  backupVersionMismatchMessage,
   isProvenSqliteSidecarPath,
   PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   readWorkspaceCopyDatabase,
@@ -401,8 +400,9 @@ export async function verifyReadableBackup(
     );
     return verified;
   } catch (error) {
-    if (isDifferentVersionBackupError(error)) {
-      throw new WorkerTaskError('recovery_required', DIFFERENT_VERSION_BACKUP_MESSAGE, {
+    const versionMessage = backupVersionMismatchMessage(error);
+    if (versionMessage) {
+      throw new WorkerTaskError('recovery_required', versionMessage, {
         cause: error,
       });
     }

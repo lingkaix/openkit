@@ -171,7 +171,8 @@ function openWorkspaceHarness() {
       expect.unreachable('Expected cascade_confirmation_required');
     } catch (error) {
       expect(error).toMatchObject({ status: 409, code: 'cascade_confirmation_required' });
-      confirmationDigest = (error as OperationError).details?.confirmationDigest as string;
+      confirmationDigest = ((error as OperationError).details as { confirmationDigest: string })
+        .confirmationDigest;
     }
     const masked = await maskWorkspaceNotebookPageAsync(
       fixture.dataRoot,
@@ -435,7 +436,8 @@ describe('notebook-suppressions single gateway', () => {
           notice: SUPPRESSION_QUOTED_TEXT_NOTICE,
         },
       });
-      confirmationDigest = (error as OperationError).details?.confirmationDigest as string;
+      confirmationDigest = ((error as OperationError).details as { confirmationDigest: string })
+        .confirmationDigest;
     }
 
     const maskReqId = randomUUID();
@@ -847,7 +849,8 @@ describe('notebook-suppressions single gateway', () => {
         code: 'cascade_confirmation_required',
         details: { action: 'knowledge.server.mask', notice: SUPPRESSION_QUOTED_TEXT_NOTICE },
       });
-      confirmDigest = (error as OperationError).details?.confirmationDigest as string;
+      confirmDigest = ((error as OperationError).details as { confirmationDigest: string })
+        .confirmationDigest;
     }
 
     const masked = await maskServerNotebookPageAsync(
@@ -973,7 +976,8 @@ describe('notebook-suppressions single gateway', () => {
           notice: SUPPRESSION_QUOTED_TEXT_NOTICE,
         },
       });
-      confirmDigest = (error as OperationError).details?.confirmationDigest as string;
+      confirmDigest = ((error as OperationError).details as { confirmationDigest: string })
+        .confirmationDigest;
     }
 
     const forgotten = await forgetUserMemoryPageDirectAsync(

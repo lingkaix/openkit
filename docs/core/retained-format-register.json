@@ -468,8 +468,8 @@
       "predecessorLocation": "Authored Workspace resource Policy and Goal delegation statements",
       "predecessorOwner": "docs/core/policy.md; docs/core/knowledge.md",
       "class": "authored authority vocabulary",
-      "versionMarkerOrIdentity": "Policy document schemaVersion 1; product operation `knowledge.mask` mapped to NGAC access right `ar:knowledge-mask`",
-      "readerBoundary": "packages/config-schema/src/product-policy.ts registers `knowledge.mask` in `PRODUCT_OPERATION_ACCESS_RIGHTS` and `ProductOperationSchema`; packages/config-schema/src/workspace-resource-policy.ts and C/policy/statements.ts validate actions against that closed vocabulary; C/policy/default-policy.ts excludes `knowledge.mask` from `WORKSPACE_MEMBER_OPERATIONS` and admits it for deployment administrators in `IDENTITY_OPERATIONS` and `SERVER_FAMILY_OPERATIONS.knowledge`",
+      "versionMarkerOrIdentity": "Policy document schemaVersion 1; product operation `knowledge.mask` mapped to NGAC access right `ar:knowledge-mask`, with one-way restriction implication `knowledge.write` -> `knowledge.mask`",
+      "readerBoundary": "packages/config-schema/src/product-policy.ts registers `knowledge.mask` in `PRODUCT_OPERATION_ACCESS_RIGHTS` and `ProductOperationSchema` and maps `knowledge.write` -> `['knowledge.mask']` in `RESTRICTED_OPERATION_IMPLICATIONS` so any stored Policy prohibiting `knowledge.write` also prohibits masking and unmasking; packages/config-schema/src/workspace-resource-policy.ts and C/policy/statements.ts validate actions against that closed vocabulary; C/policy/default-policy.ts excludes `knowledge.mask` from `WORKSPACE_MEMBER_OPERATIONS` and admits it for deployment administrators in `IDENTITY_OPERATIONS` and `SERVER_FAMILY_OPERATIONS.knowledge`",
       "fixtureSources": "C/policy/workspace-access.test.ts",
       "gapOrLimit": "A Core without `knowledge.mask` in `ProductOperationSchema` refuses an authored Policy document naming that action."
     },
