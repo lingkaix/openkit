@@ -77,12 +77,6 @@ export interface ThreadScreenProps {
   mode: 'chat' | 'task';
 }
 
-const BUILTIN_TRIGGER_AGENT_NAMES: Readonly<Record<string, string>> = {
-  'goal-coordinator': 'Coordinator',
-  'knowledge-manager': 'Knowledge Manager',
-  'quick-chat': 'Assistant',
-};
-
 /** Focuses the one Composer text control owned by this Thread screen. */
 function focusComposerMessage(): void {
   const textarea = document.querySelector<HTMLTextAreaElement>(
@@ -583,11 +577,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   (participant) =>
                     participant.kind === activeTurn.triggerActor.kind &&
                     participant.id === activeTurn.triggerActor.id
-                )?.displayName ??
-                  (activeTurn.triggerActor.kind === 'agent'
-                    ? (BUILTIN_TRIGGER_AGENT_NAMES[activeTurn.triggerActor.id] ??
-                      activeTurn.triggerActor.id)
-                    : activeTurn.triggerActor.id)}
+                )?.displayName ?? activeTurn.triggerActor.id}
                 {activeTurn.triggerActor.kind === 'user' &&
                 activeTurn.triggerActor.id === dashboard.data?.viewerUserId
                   ? ' (You)'

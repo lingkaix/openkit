@@ -1918,8 +1918,8 @@ async function assertPublicDurableOutcome(
       toolName: (decision.resourceSummary as { toolName?: string } | null)?.toolName,
       capabilityCallId: (decision.contextSummary as { capabilityCallId?: string } | null)
         ?.capabilityCallId,
-      responsibleUserId: (decision.subjectSummary as { responsibleUserId?: string } | null)
-        ?.responsibleUserId,
+      responsibleHumanId: (decision.subjectSummary as { responsibleHumanId?: string } | null)
+        ?.responsibleHumanId,
       hasPolicyRevision:
         typeof decision.policySnapshotId === 'string' &&
         decision.policySnapshotId !== '' &&
@@ -1934,14 +1934,14 @@ async function assertPublicDurableOutcome(
         serverId: 'echo',
         toolName: 'echo',
         capabilityCallId: call.id,
-        responsibleUserId: caller.userId,
+        responsibleHumanId: caller.userId,
         hasPolicyRevision: true,
       },
     ]
   );
   assert.equal(typeof permission[0]?.subjectSummary, 'object');
   assert.ok(
-    (permission[0]?.subjectSummary as { responsibleUserId?: string } | null)?.responsibleUserId
+    (permission[0]?.subjectSummary as { responsibleHumanId?: string } | null)?.responsibleHumanId
   );
   const cleanup = await publicOperation<AdministratorCleanupReadResponse>(
     app,

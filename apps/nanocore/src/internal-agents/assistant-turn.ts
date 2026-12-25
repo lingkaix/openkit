@@ -14,10 +14,9 @@ import {
   submitConversationTurn,
 } from '../runtime/conversation-turns.js';
 import {
+  CORE_AGENT_NAMES,
   conversationAnswerId,
   conversationMessageId,
-  GOAL_COORDINATOR_AGENT_ID,
-  KNOWLEDGE_MANAGER_AGENT_ID,
   SERVER_STOPPED,
 } from '../runtime/core-run-turns.js';
 import type { TurnMetadata } from '../runtime/history-records.js';
@@ -145,12 +144,6 @@ export function assistantResultItem(turn: Turn): Item | undefined {
 function refusalItemId(turnId: string): string {
   return deriveEntityId('it', ['assistant-refusal', turnId]);
 }
-
-/** Names of the Agents that are Core itself and no Assistant of a person. */
-const CORE_AGENT_NAMES: ReadonlyMap<string, string> = new Map([
-  [GOAL_COORDINATOR_AGENT_ID, 'Coordinator'],
-  [KNOWLEDGE_MANAGER_AGENT_ID, 'Knowledge Manager'],
-]);
 
 export type AssistantTurns = ReturnType<typeof createAssistantTurns>;
 

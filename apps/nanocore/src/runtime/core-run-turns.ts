@@ -16,6 +16,12 @@ export const GOAL_COORDINATOR_AGENT_ID = 'goal-coordinator';
 /** The Agent that answers questions from the Knowledge of a Workspace and maintains it. */
 export const KNOWLEDGE_MANAGER_AGENT_ID = 'knowledge-manager';
 
+/** Names of the Agents that are Core itself and not the Assistant of a person. */
+export const CORE_AGENT_NAMES: ReadonlyMap<string, string> = new Map([
+  [GOAL_COORDINATOR_AGENT_ID, 'Coordinator'],
+  [KNOWLEDGE_MANAGER_AGENT_ID, 'Knowledge Manager'],
+]);
+
 /** Error of a Turn that Core ran and that ended only because the server stopped. */
 export const SERVER_STOPPED = 'server_stopped';
 

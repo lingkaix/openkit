@@ -3756,6 +3756,11 @@ describe('thread lifecycle and attribution (S7)', () => {
                 id: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
                 displayName: 'Administrator',
               },
+              {
+                kind: 'agent',
+                id: 'goal-coordinator',
+                displayName: 'Coordinator',
+              },
             ],
             turns: [TurnSchema.parse({ ...ACTIVE_TURN, triggerActor })],
           }),
