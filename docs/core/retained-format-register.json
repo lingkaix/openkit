@@ -725,7 +725,7 @@
   "auditDelegationChain": [
     {
       "family": "Audit and Turn hand-over delegation chain",
-      "predecessorLocation": "Core/User/Workspace/App SQLite `audit_events.delegated_by_json` (core `0006_audit_delegated_by`, user `0002_audit_delegated_by`, workspace `0004_audit_delegated_by`, app `0001_audit_delegated_by`); `control_turns.record_json` (`delegatedBy`); `agent_environment_package_snapshots` (`scope.delegatedBy`); portable export `records/tables/audit_events.jsonl`, `records/light-app-audit-events.jsonl`, and `records/turns.jsonl`",
+      "predecessorLocation": "Core/User/Workspace/App SQLite: `audit_events.delegated_by_json` (core `0006_audit_delegated_by`, user `0002_audit_delegated_by`, workspace `0004_audit_delegated_by`, app `0001_audit_delegated_by`); Core/Workspace SQLite: `control_turns.record_json` (`delegatedBy`); Workspace files `W/runtime/launches/<launchId>/aep-snapshots/<snapshotId>.json` (`scope.delegatedBy`); portable export `records/tables/audit_events.jsonl`, `records/light-app-audit-events.jsonl`, and `records/turns.jsonl`",
       "predecessorOwner": "docs/core/evidence.md; docs/core/identity.md",
       "class": "additive retained hand-over evidence; grants no authority",
       "versionMarkerOrIdentity": "J(core) `0006_audit_delegated_by`, J(user) `0002_audit_delegated_by`, J(workspace) `0004_audit_delegated_by`, J(app) `0001_audit_delegated_by`; optional `delegatedBy` (1 to 8 ordered `ActorRef` entries, nearest first, ending in one User matching any non-null `responsibleUserId`) on `AuditEvent`, `Turn`, and `AgentEnvironmentPackage.scope`",

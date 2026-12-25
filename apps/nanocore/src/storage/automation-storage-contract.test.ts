@@ -1,7 +1,6 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
@@ -121,13 +120,7 @@ function createAutomationFixture(): AutomationFixture {
   const wsPath = workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
   mkdirSync(dirname(wsPath), { recursive: true });
   const ws = new Database(wsPath);
-  ws.pragma('journal_mode = WAL');
-  ws.exec(
-    readFileSync(
-      fileURLToPath(new URL('../../drizzle/workspace/0000_baseline.sql', import.meta.url)),
-      'utf8'
-    )
-  );
+  applyNativeScopeMigrations(ws, 'workspace');
   ws.prepare(
     `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"shared"}')`
   ).run(workspaceId);
@@ -142,13 +135,7 @@ function createAutomationFixture(): AutomationFixture {
   const uPath = userDbPath(dataRoot, userId);
   mkdirSync(dirname(uPath), { recursive: true });
   const udb = new Database(uPath);
-  udb.pragma('journal_mode = WAL');
-  udb.exec(
-    readFileSync(
-      fileURLToPath(new URL('../../drizzle/user/0000_baseline.sql', import.meta.url)),
-      'utf8'
-    )
-  );
+  applyNativeScopeMigrations(udb, 'user');
   udb.close();
 
   // Pass a minimal CoreDb-compatible object with dataRoot only — proves no Main-thread SQLite access.
