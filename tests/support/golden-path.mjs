@@ -16,6 +16,12 @@ import {
 import { PROTOCOL_VERSION } from '../../packages/protocol/src/common/version.ts';
 import { loopbackAppServer } from '../../scripts/docker/loopback-app-server.mjs';
 import { execute, redact, save, scan } from '../../scripts/release-safety.mjs';
+import {
+  answerRestoreStubPhase,
+  checkRestoreContinueDeleteStage,
+  isRestoreStubPhase,
+  runRestoreContinueDeleteStage,
+} from './golden-path-restore.mjs';
 import { checkWorkerProof, createWorkerProof, VAULT_KEY_PATH } from './golden-path-worker.mjs';
 
 const root = path.join(process.env.RUNNER_TEMP ?? '/tmp', 'golden-path');
@@ -272,7 +278,13 @@ function refusalOf({ message, details }) {
 }
 
 /** Invokes one logical JSON operation and retains its public response. */
-async function operation(id, input = {}, retain = true, credentials = operationCredentials(id)) {
+async function operation(
+  id,
+  input = {},
+  retain = true,
+  credentials = operationCredentials(id),
+  requestId = input.requestId
+) {
   const evidenceNumber = retain ? ++calls : null;
   const url = `${appOrigin}/api/app/operations/${id}`;
   const request = {
@@ -281,7 +293,7 @@ async function operation(id, input = {}, retain = true, credentials = operationC
     headers: {
       'content-type': 'application/json',
       ...credentials,
-      ...(input.requestId ? { 'x-openkit-request-id': input.requestId } : {}),
+      ...(requestId ? { 'x-openkit-request-id': requestId } : {}),
     },
     body: JSON.stringify(input),
   };
@@ -357,6 +369,11 @@ async function stub() {
       if (phase === 'administration') text = 'Golden path setup ready.';
       else if (worker.isMine(phase)) {
         ({ tool, text, toolResult } = worker.answer(phase, step, body));
+      } else if (isRestoreStubPhase(phase)) {
+        ({ tool, text, toolResult } = answerRestoreStubPhase(phase, step, body, {
+          filename,
+          marker,
+        }));
       } else {
         const result = body.messages.findLast((message) => message.role === 'tool');
         if (step > 0) {
@@ -691,12 +708,31 @@ async function startTurn(label, input) {
   return observed;
 }
 
+/** Start one Task Mode Turn with optional explicit storage selection and credentials. */
+async function startTask(
+  label,
+  input,
+  extra = {},
+  credentials = operationCredentials('task.start')
+) {
+  phase = label;
+  const admitted = await operation(
+    'task.start',
+    { ...selector, requestId: randomUUID(), input, ...extra },
+    true,
+    credentials
+  );
+  const observed = { ...selector, turnId: admitted.turn.id };
+  observedTurns.push(observed);
+  return observed;
+}
+
 /** Wait for the public end of one Turn. */
-async function endOfTurn(label, observed) {
+async function endOfTurn(label, observed, credentials = operationCredentials('turn.read')) {
   const { workspaceId, threadId, turnId } = observed;
   const turn = await until(
     label,
-    () => operation('turn.read', { workspaceId, threadId, turnId }),
+    () => operation('turn.read', { workspaceId, threadId, turnId }, true, credentials),
     (value) => ['completed', 'failed', 'cancelled', 'interrupted'].includes(value.status),
     180_000
   );
@@ -704,24 +740,34 @@ async function endOfTurn(label, observed) {
   return turn;
 }
 
-/** Run exactly one ordinary Turn using the configured default Worker and retain its public records. */
-async function turn(label, expected, input = fileMessage(label)) {
-  const turn = await endOfTurn(label, await startTurn(label, input));
-  assert.equal(turn.status, 'completed', `${label} must complete`);
-  assert.equal(turn.agentId, 'agent_pi', 'The configured default Worker must execute');
-  const items = await operation('thread.items', { ...selector, limit: 200 });
+/** Assert exact completed Worker outcome and publicly readable assistant reply for one Turn. */
+async function assertCompletedTurnReply(
+  label,
+  completedTurn,
+  expected,
+  credentials = operationCredentials('thread.items')
+) {
+  assert.equal(completedTurn.status, 'completed', `${label} must complete`);
+  assert.equal(completedTurn.agentId, 'agent_pi', 'The configured default Worker must execute');
+  const items = await operation('thread.items', { ...selector, limit: 200 }, true, credentials);
   assert.equal(items.nextCursor, null, 'The complete small Thread must be observed');
   assert.ok(
     items.items.some(
       (item) =>
-        item.turnId === turn.id &&
+        item.turnId === completedTurn.id &&
         item.type === 'assistant-message' &&
         item.status === 'completed' &&
         item.text === expected
     ),
     'Exact assistant reply must be publicly readable'
   );
-  return turn;
+  return completedTurn;
+}
+
+/** Run exactly one ordinary Turn using the configured default Worker and retain its public records. */
+async function turn(label, expected, input = fileMessage(label)) {
+  const completedTurn = await endOfTurn(label, await startTurn(label, input));
+  return assertCompletedTurnReply(label, completedTurn, expected);
 }
 
 /**
@@ -1040,10 +1086,36 @@ async function workerSetup() {
   await save(path.join(evidence, 'worker-setup.json'), { status: 'passed', ...proof }, secrets);
 }
 
+/** Shared dependency bundle passed into the final restore/continue/delete stage. */
+function restoreStageDeps() {
+  return {
+    operation,
+    turn,
+    startTask,
+    endOfTurn,
+    assertCompletedTurnReply,
+    until,
+    setPhase: (nextPhase) => {
+      phase = nextPhase;
+    },
+    setSelector: (nextSelector) => {
+      selector = nextSelector;
+    },
+    save,
+    evidence,
+    secrets,
+    ownerCookie,
+    appOrigin,
+    filename,
+    marker,
+  };
+}
+
 /** Prove the fresh path and then real retained association reuse across both process restarts. */
 async function run() {
   const server = await stub();
   let failure;
+  let restoreStageDurationMs = null;
   try {
     await command('disk-before', 'df', ['-B1', root, '/var/lib']);
     await install(server.address().port);
@@ -1091,7 +1163,8 @@ async function run() {
     });
     const w2 = await workspace('Golden path W2 after activation');
     selector = w1;
-    await fileObservation(await turn('first-turn', 'GOLDEN FIRST OK'));
+    const w1FirstTurn = await turn('first-turn', 'GOLDEN FIRST OK');
+    await fileObservation(w1FirstTurn);
     const before = (await operation('worker-environment.list', { workspaceId: w1.workspaceId }))
       .items;
     assert.equal(before.length, 1, 'One fresh persistent association for W1');
@@ -1103,11 +1176,9 @@ async function run() {
     await save(path.join(evidence, 'w1-first.json'), { status: 'passed', ...w1 }, secrets);
     selector = w2;
     await fileObservation(await turn('first-turn', 'GOLDEN FIRST OK'));
-    assert.equal(
-      (await operation('worker-environment.list', { workspaceId: w2.workspaceId })).items.length,
-      1,
-      'One fresh persistent association for W2'
-    );
+    const w2Before = (await operation('worker-environment.list', { workspaceId: w2.workspaceId }))
+      .items;
+    assert.equal(w2Before.length, 1, 'One fresh persistent association for W2');
     await save(path.join(evidence, 'w2-first.json'), { status: 'passed', ...w2 }, secrets);
     selector = w1;
     await command('host-stop', 'systemctl', ['stop', 'openkit-nanohost.service']);
@@ -1145,6 +1216,14 @@ async function run() {
       { status: 'passed', before: before[0].storageRef, after: after[0].storageRef },
       secrets
     );
+    const restoreSummary = await runRestoreContinueDeleteStage(restoreStageDeps(), {
+      w1,
+      w1FirstTurnId: w1FirstTurn.id,
+      w1StorageRef: after[0].storageRef,
+      w2,
+      w2StorageRef: w2Before[0].storageRef,
+    });
+    restoreStageDurationMs = restoreSummary.durationMs;
   } catch (error) {
     failure = error;
     await save(path.join(evidence, 'failure.json'), failureRecord(phase, error), secrets);
@@ -1180,7 +1259,7 @@ async function run() {
   }
   if (failure) throw failure;
   console.log(
-    'Golden path PASS: fresh Worker Turn, same-association restart Turn, a killed Core and a killed Host during a Turn, Worker with a whole setup'
+    `Golden path PASS: fresh Worker Turn, same-association restart Turn, a killed Core and a killed Host during a Turn, Worker with a whole setup, restore/continue/delete (${restoreStageDurationMs}ms)`
   );
 }
 
@@ -1819,6 +1898,33 @@ if (mode === 'self-check') {
   await checkDownloadRetry();
   await checkGrantedHostProbe();
   await checkWorkerProof();
+  await checkRestoreContinueDeleteStage({
+    root,
+    stub,
+    filename,
+    marker,
+    withFixtureContext: async (fn) => {
+      const oldBearer = bearer;
+      const oldCookie = ownerCookie;
+      const oldSelector = selector;
+      const oldPhase = phase;
+      bearer = 'fixture-operator';
+      ownerCookie = 'session=fixture-owner';
+      try {
+        await fn();
+      } finally {
+        bearer = oldBearer;
+        ownerCookie = oldCookie;
+        selector = oldSelector;
+        phase = oldPhase;
+      }
+    },
+    stageDeps: restoreStageDeps,
+    getPhase: () => phase,
+    setPhase: (nextPhase) => {
+      phase = nextPhase;
+    },
+  });
   await selfCheck();
 } else {
   validate();
