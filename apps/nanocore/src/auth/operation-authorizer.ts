@@ -644,6 +644,7 @@ export function evaluateProductAuthorization(
       ...(serverPolicy ? { serverPolicy } : {}),
     });
   } catch (error) {
+    if (isPolicyAdmissionUnavailable(error) || isAuthoritySnapshotUnavailable(error)) throw error;
     if (target.kind !== 'server') throw error;
     throw new HTTPException(403, { res: workspaceAccessDenied(), cause: error });
   }
@@ -710,9 +711,45 @@ export function isCanonicalUserOperationAuthorized(
       evaluateWithClientAuthority(input, client, serverPolicy ? { serverPolicy } : undefined)
         .effect === 'allow'
     );
-  } catch {
+  } catch (error) {
+    if (isPolicyAdmissionUnavailable(error) || isAuthoritySnapshotUnavailable(error)) throw error;
     return false;
   }
+}
+
+/**
+ * Evaluates public LLM Gateway calls without Workspace metadata against current caller/credential
+ * usability and Server Policy restrictions on `llm.gateway.use` across the caller and every Token
+ * issuer in lineage, without narrowing baseline access of unrestricted credentials.
+ */
+export function isPublicGatewayUserAuthorized(owner: AuthorityDataRoot, actor: Actor): boolean {
+  const reader = snapshotAuthorityReader(owner);
+  const now = new Date();
+  if (!reader.isUserActive(actor.userId) || !isCredentialUsable(reader, actor, now)) return false;
+  const serverPolicy = currentServerPolicy(owner, now);
+  if (!serverPolicy) return true;
+  for (const userId of peopleBehind(owner, actor)) {
+    if (!reader.isUserActive(userId)) return false;
+    const decision = evaluatePolicyKernel({
+      facts: {
+        userId,
+        activeUser: true,
+        administrator: false,
+        credential: {
+          kind: 'retained-author',
+          current: true,
+          workspaceBound: true,
+          readOnly: false,
+        },
+      },
+      target: { kind: 'user' },
+      operation: 'llm.gateway.use',
+      mutating: false,
+      serverPolicy,
+    });
+    if (decision.effect !== 'allow') return false;
+  }
+  return true;
 }
 
 /** Authorizes one Workspace against current membership, credential, and policy facts. */
@@ -757,7 +794,8 @@ export function authorizeWorkspace(
         workspaceId,
         isOwner: input.target.kind === 'workspace' && input.target.membership === 'owner',
       };
-  } catch {
+  } catch (error) {
+    if (isPolicyAdmissionUnavailable(error) || isAuthoritySnapshotUnavailable(error)) throw error;
     return null;
   }
   const { credential, activeUser } = input.facts;

@@ -13,6 +13,7 @@ import { configurationOutcomeArtifactId } from '../artifact-storage-operations.j
 import { keepConfigurationOutcome, openArtifactContent, readArtifact } from '../artifacts.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
+import { listUsableDeploymentAdminsOffMain } from '../auth/identity-storage.js';
 import {
   DeploymentAdminRequiredError,
   requireAdministratorOperation,
@@ -29,10 +30,15 @@ import {
 } from '../policy/admitted-document.js';
 import { recordPolicyWriteDecision } from '../policy/configuration.js';
 import {
+  isServerUserProhibitionStatement,
+  POLICY_ADMIN_LOCKOUT_REFUSAL,
+} from '../policy/default-policy.js';
+import {
   findConfigApplyReplayOffMain,
   finishConfigApplyOffMain,
   recordConfigApplyStartOffMain,
 } from '../policy/policy-storage.js';
+import { canPersonChangePolicy } from '../policy/workspace-access.js';
 import {
   getThread,
   getThreadAudience,
@@ -407,6 +413,26 @@ async function applyCandidate(
         let restartRequired = body.restartRequired;
         try {
           requireAdmin();
+          if (
+            policyAdmission &&
+            'policyProposal' in prepared &&
+            prepared.policyProposal.proposed.statements.some(isServerUserProhibitionStatement)
+          ) {
+            const usableAdmins = await listUsableDeploymentAdminsOffMain(dataRoot, {
+              serverMode: services.mode === 'server',
+            });
+            const serverPolicy = {
+              document: prepared.policyProposal.proposed,
+              now: Date.now(),
+            };
+            if (!usableAdmins.some((admin) => canPersonChangePolicy({ ...admin, serverPolicy }))) {
+              throw new RuntimeConfigFileServiceError(
+                'policy_no_administrator_left',
+                POLICY_ADMIN_LOCKOUT_REFUSAL,
+                409
+              );
+            }
+          }
           const written = await files.updateFile(
             {
               id: prepared.current.read.file.id,

@@ -94,6 +94,11 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 409,
     message: 'Recovery is required before retrying this operation.',
   },
+  policy_no_administrator_left: {
+    status: 409,
+    message:
+      'If this person is disabled, nobody could change the Policy any more. First withdraw the restriction of another active person, or register one more person.',
+  },
 
   // Light Apps
   validation_failed: { status: 400, message: 'Light App validation failed.' },

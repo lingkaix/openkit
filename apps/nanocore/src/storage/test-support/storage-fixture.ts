@@ -4,6 +4,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
+import {
+  EMPTY_COMPILED_SERVER_POLICY,
+  registerLoadedServerPolicy,
+} from '../../policy/admitted-document.js';
 import { shutdownAllCoreStorageClients } from '../core-write-entry.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from '../fs-layout.js';
 
@@ -51,6 +55,7 @@ export function addUserDatabase({ dataRoot }: StorageFixture, userId: string): v
 /** Creates a data root on the current baselines. The first member owns the Workspace. */
 export function createStorageFixture(memberIds: readonly string[]): StorageFixture {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-storage-'));
+  const unregisterPolicy = registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY);
   const workspaceId = allocateEntityId('ws');
   const core = openBaseline(coreDbPath(dataRoot), 'core');
   core
@@ -84,6 +89,7 @@ export function createStorageFixture(memberIds: readonly string[]): StorageFixtu
     core,
     workspace,
     close: async () => {
+      unregisterPolicy();
       // Another open connection would keep the WAL file and make the worker's clean close fail.
       workspace.close();
       core.close();

@@ -48,7 +48,7 @@ export type CatalogFamily = 'provider' | 'gateway' | 'policy';
  */
 export interface ConfigurationCandidateOwner extends WorkerGitReadRepairOwner {
   readonly actor: Actor;
-  readonly mode?: CoreMode | undefined;
+  readonly mode: CoreMode;
   readonly files: CandidateFileService;
   readonly runtimeConfig: () => RuntimeConfigSnapshot;
 }
@@ -231,7 +231,7 @@ export async function prepareConfigurationCandidate(
     return await preparePolicyConfiguration({
       request,
       actor: owner.actor,
-      ...(owner.mode ? { mode: owner.mode } : {}),
+      mode: owner.mode,
       coreDb: { dataRoot: owner.dataRoot },
       files,
       loadedPolicy: owner.runtimeConfig().openKitConfig.policy?.mediation,

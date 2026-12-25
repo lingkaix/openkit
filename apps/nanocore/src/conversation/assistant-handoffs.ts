@@ -111,6 +111,7 @@ export function createAssistantHandoffs(
           threadId: handoffIds(requestId).taskThreadId,
           words: handoff.input,
           actor: { kind: 'user', id: actor.userId },
+          requestActor: actor,
         });
     });
   }

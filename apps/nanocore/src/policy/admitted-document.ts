@@ -1,10 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { resolve } from 'node:path';
 import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import type { AuthorityDataRoot } from '../auth/operation-authorizer.js';
-import { parseJsoncObject } from '../config/jsonc.js';
 import { OperationError } from '../operation-error-core.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { isServerUserProhibitionStatement } from './default-policy.js';
@@ -78,60 +76,45 @@ export interface PolicyAdmissionSnapshot {
   readonly serverPolicy?: CompiledServerPolicy | undefined;
 }
 
+/** Runtime configuration surface providing the one pre-compiled Server Policy for this process. */
+export interface CompiledServerPolicyRuntimeConfig {
+  readonly current: () => { readonly compiledServerPolicy: CompiledServerPolicy };
+}
+
 /** Minimal owner shape carrying `dataRoot` and optional live `runtimeConfig` for O(1) Server Policy reads. */
 export interface PolicySnapshotOwner {
   readonly dataRoot: string;
-  readonly runtimeConfig?: { readonly current: () => unknown } | undefined;
+  readonly runtimeConfig?: CompiledServerPolicyRuntimeConfig | undefined;
 }
 
 const policyAdmissionStorage = new AsyncLocalStorage<PolicyAdmissionSnapshot>();
+const loadedServerPolicies = new Map<string, () => CompiledServerPolicy>();
 
-/** Extracts the pre-compiled Server Policy from a live `RuntimeConfigManager` when present. */
-export function compiledServerPolicyFromRuntimeConfig(
-  runtimeConfig: { readonly current: () => unknown } | undefined
-): CompiledServerPolicy | undefined {
-  if (!runtimeConfig || typeof runtimeConfig.current !== 'function') return undefined;
-  const snapshot = runtimeConfig.current() as {
-    readonly compiledServerPolicy?: CompiledServerPolicy | undefined;
-    readonly openKitConfig?: { readonly policy?: { readonly mediation?: unknown } } | undefined;
-  } | null;
-  if (!snapshot || typeof snapshot !== 'object') return undefined;
-  if (snapshot.compiledServerPolicy) return snapshot.compiledServerPolicy;
-  if ('openKitConfig' in snapshot) {
-    return compileServerPolicy(snapshot.openKitConfig?.policy?.mediation);
-  }
-  return undefined;
+/**
+ * Registers the serving process's loaded Server Policy reader for one canonical `dataRoot`.
+ * Every serving authorization path for that root reads this one loaded snapshot instead of disk.
+ */
+export function registerLoadedServerPolicy(
+  dataRoot: string,
+  read: () => CompiledServerPolicy
+): () => void {
+  const key = resolve(dataRoot);
+  loadedServerPolicies.set(key, read);
+  return () => {
+    if (loadedServerPolicies.get(key) === read) loadedServerPolicies.delete(key);
+  };
 }
 
-/** Reads `config/server.jsonc` off Main when a caller supplies only `dataRoot` without `runtimeConfig`. */
-async function loadServerPolicyFromDisk(
-  dataRoot: string,
-  admittedRevisions: ReadonlySet<string>
-): Promise<CompiledServerPolicy | undefined> {
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  let rawText: string;
-  try {
-    rawText = await readFile(path, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-      // If server.jsonc disappeared after a Policy write was admitted, fail closed with 503.
-      return admittedRevisions.size > 0 ? undefined : EMPTY_COMPILED_SERVER_POLICY;
-    }
-    return undefined;
-  }
-  try {
-    const parsed = parseJsoncObject(rawText, 'server.jsonc');
-    const policy =
-      parsed.policy && typeof parsed.policy === 'object'
-        ? (parsed.policy as { readonly mediation?: unknown }).mediation
-        : undefined;
-    return compileServerPolicy(policy);
-  } catch (error) {
-    return {
-      ...EMPTY_COMPILED_SERVER_POLICY,
-      invalidError: error instanceof Error ? error : new Error(String(error)),
-    };
-  }
+/** Reads the serving process's loaded Server Policy for `dataRoot`, or `undefined` when unloaded. */
+export function resolveLoadedServerPolicy(dataRoot: string): CompiledServerPolicy | undefined {
+  return loadedServerPolicies.get(resolve(dataRoot))?.();
+}
+
+/** Extracts the pre-compiled Server Policy from a live `RuntimeConfigManager`. */
+export function compiledServerPolicyFromRuntimeConfig(
+  runtimeConfig: CompiledServerPolicyRuntimeConfig | undefined
+): CompiledServerPolicy | undefined {
+  return runtimeConfig?.current().compiledServerPolicy;
 }
 
 /** Whether a decision failed because admitted Policy revisions or Server Policy were not loaded. */
@@ -174,8 +157,7 @@ export async function readAdmittedPolicyRevisionsOffMain(
       admittedRevisions.add(revision);
     }
   }
-  const serverPolicy =
-    precompiledServerPolicy ?? (await loadServerPolicyFromDisk(dataRoot, admittedRevisions));
+  const serverPolicy = precompiledServerPolicy ?? resolveLoadedServerPolicy(dataRoot);
   return {
     dataRoot,
     admittedRevisions,
@@ -214,16 +196,31 @@ function requireSnapshot({ dataRoot }: AuthorityDataRoot): PolicyAdmissionSnapsh
 export const admittedPolicyWrites = (owner: AuthorityDataRoot): number =>
   requireSnapshot(owner).writes;
 
+const UNREADABLE_POLICY_MESSAGE =
+  'Loaded Policy configuration cannot be read as a valid Policy. Repair config/server.jsonc and reload.';
+
+function unadmittedPolicyError(): OperationError {
+  return new OperationError(
+    'policy_admission_unavailable',
+    'Loaded Policy revision has no admitted native Policy change. Repair or reload config/server.jsonc through a native Policy change.',
+    503
+  );
+}
+
 function verifyCompiledPolicy(
   compiled: CompiledServerPolicy,
   snapshot: PolicyAdmissionSnapshot
 ): PolicyDocumentV1 {
-  if (compiled.invalidError) throw compiled.invalidError;
+  if (compiled.invalidError) {
+    throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
+      cause: compiled.invalidError,
+    });
+  }
   if (!compiled.hasActiveStatements) return compiled.document;
   if (snapshot.admittedRevisions.has(compiled.revision)) {
     return compiled.document;
   }
-  throw new Error('Loaded Policy revision has no admitted native Policy change.');
+  throw unadmittedPolicyError();
 }
 
 /**
@@ -231,7 +228,7 @@ function verifyCompiledPolicy(
  *
  * Accepts a single owner shape (`AuthorityDataRoot` = `{ dataRoot }`), never touches synchronous
  * SQLite on Main, reuses pre-compiled Server Policy when the exact loaded object matches, and fails
- * closed with typed 503 when no admission snapshot is bound.
+ * closed with typed 503 when no admission snapshot is bound or Policy is unreadable/unadmitted.
  */
 export function readAdmittedPolicyDocument(
   owner: AuthorityDataRoot,
@@ -246,13 +243,20 @@ export function readAdmittedPolicyDocument(
   ) {
     return verifyCompiledPolicy(snapshot.serverPolicy, snapshot);
   }
-  const document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
+  let document: PolicyDocumentV1;
+  try {
+    document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
+  } catch (error) {
+    throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
+      cause: error,
+    });
+  }
   if (!document.statements.some((statement) => statement.state !== 'inactive')) return document;
   const admitted = snapshot ?? requireSnapshot(owner);
   if (admitted.admittedRevisions.has(policyDigest(document))) {
     return document;
   }
-  throw new Error('Loaded Policy revision has no admitted native Policy change.');
+  throw unadmittedPolicyError();
 }
 
 /**
@@ -278,7 +282,14 @@ export async function readAdmittedPolicyDocumentOffMain(
   dataRoot: string,
   input: unknown
 ): Promise<PolicyDocumentV1> {
-  const document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
+  let document: PolicyDocumentV1;
+  try {
+    document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
+  } catch (error) {
+    throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
+      cause: error,
+    });
+  }
   if (!document.statements.some((statement) => statement.state !== 'inactive')) return document;
   const revision = policyDigest(document);
   const decisions = await listServerPermissionDecisionsOffMain(dataRoot, CORE_CALLER, {
@@ -288,5 +299,5 @@ export async function readAdmittedPolicyDocumentOffMain(
   if (decisions.length > 0) {
     return document;
   }
-  throw new Error('Loaded Policy revision has no admitted native Policy change.');
+  throw unadmittedPolicyError();
 }

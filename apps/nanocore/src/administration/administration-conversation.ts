@@ -86,6 +86,7 @@ export function createAdministrationConversation(
       { ...workspaceAuthority(admission, actor), mode: 'all' },
       async () => {
         requireAdministratorOperation(admission, actor, 'turn.run');
+        requireAdministratorOperation(admission, actor, 'llm.gateway.use');
         return await use();
       }
     );

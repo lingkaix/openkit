@@ -21,7 +21,11 @@ import { asApiError } from '../api-errors.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import type { AuthVariables } from '../auth/middleware.js';
-import { type AuthorityDataRoot, currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import {
+  type AuthorityDataRoot,
+  currentWorkspaceAuthority,
+  isPublicGatewayUserAuthorized,
+} from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
   readTurnReasoningEffortOffMain,
@@ -653,10 +657,6 @@ async function publicGatewayAuthorityDenied(input: {
   metadata: unknown;
 }): Promise<boolean> {
   const lineage = readPublicLlmGatewayLineage(input.metadata);
-
-  if (!lineage) return false;
-  if (!input.coreDb) return true;
-  const { coreDb } = input;
   const selectorActor =
     input.requestActor.kind === 'token'
       ? {
@@ -674,6 +674,22 @@ async function publicGatewayAuthorityDenied(input: {
               : {}),
           }
         : undefined;
+
+  if (!lineage) {
+    if (!input.coreDb) return false;
+    const { coreDb } = input;
+    return withWorkerWorkspaceMembership(
+      coreDb,
+      {
+        mode: 'none',
+        ...(selectorActor ? { actor: selectorActor } : {}),
+        extraUserIds: [input.requestActor.userId],
+      },
+      () => !isPublicGatewayUserAuthorized(coreDb, input.requestActor)
+    );
+  }
+  if (!input.coreDb) return true;
+  const { coreDb } = input;
   return withWorkerWorkspaceMembership(
     coreDb,
     {
@@ -1399,11 +1415,19 @@ function asWorkerInferenceError(error: unknown): Response {
  * Exhaustion exposes only the final closed kind; selection without an attempt omits cause.
  */
 function asOpenAIGatewayError(error: unknown): Response {
-  if (error instanceof OperationError && error.code === 'operation_storage_unavailable') {
+  if (
+    error instanceof OperationError &&
+    (error.code === 'operation_storage_unavailable' ||
+      error.code === 'policy_admission_unavailable' ||
+      error.code === 'authority_snapshot_unavailable')
+  ) {
     return Response.json(
       {
         error: {
-          message: 'Gateway work storage is unavailable.',
+          message:
+            error.code === 'operation_storage_unavailable'
+              ? 'Gateway work storage is unavailable.'
+              : error.message,
           type: 'provider_error',
           code: error.code,
         },

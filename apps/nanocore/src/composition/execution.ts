@@ -569,6 +569,10 @@ export function createExecutionModule(
         if (
           !authorizeWorkspace(admission, actor, replaceNow.workspaceId, {
             mutating: true,
+            policyOperation: 'turn.run',
+          }) ||
+          !authorizeWorkspace(admission, actor, replaceNow.workspaceId, {
+            mutating: true,
             policyOperation: 'runtime.launch',
           })
         ) {

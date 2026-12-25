@@ -64,6 +64,7 @@ export function createGoalOperationImplementations(
       nameNewThread({
         ...{ workspaceId: goal.workspaceId, threadId: goal.threadId, words: goal.intent },
         actor: context.actorRef,
+        requestActor: publicOperationActor(context),
       });
     return result;
   }

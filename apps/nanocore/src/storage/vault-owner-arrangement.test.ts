@@ -9,6 +9,10 @@ import { listServerAuditEvents, listWorkspaceAuditEvents } from '../audit-events
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import {
+  EMPTY_COMPILED_SERVER_POLICY,
+  registerLoadedServerPolicy,
+} from '../policy/admitted-document.js';
 import { PolicyInterception } from '../policy/interception.js';
 import { createGate, getGate, respondGate } from '../runtime/gate.js';
 import { workspaceHistory } from '../runtime/work-history.js';
@@ -48,8 +52,10 @@ import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const openDbs: Array<{ close(): void }> = [];
 const tempRoots: string[] = [];
+const cleanups: (() => void)[] = [];
 
 afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) cleanup();
   for (const db of openDbs.splice(0)) {
     try {
       db.close();
@@ -78,6 +84,7 @@ async function setupVaultFixture(): Promise<{
 }> {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-vault-contract-'));
   tempRoots.push(dataRoot);
+  cleanups.push(registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY));
 
   const coreDb = openCoreDb(dataRoot);
   openDbs.push(coreDb.sqlite);

@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { ActorRef } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import type { Actor } from '../auth/identity.js';
+import { authorizeWorkspace, currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
   type CapabilityLedgerOwner,
   finishCapabilityCall,
@@ -10,6 +13,8 @@ import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { admitModelRequest } from '../context/model-request-admission.js';
 import { trackLocalTitleAbort } from '../local-ai/title-abort.js';
+import { workspaceAuthority } from '../operation-admission.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { getThread, workspaceHistory } from '../runtime/work-history.js';
 import { updateThread } from '../runtime/work-history-writes.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
@@ -58,6 +63,8 @@ export interface NewThread {
   readonly words: string;
   /** Who is responsible for the work, and so for the use of the model. */
   readonly actor: ActorRef;
+  /** Authenticated caller when known, used to check current `llm.gateway.use` authority. */
+  readonly requestActor?: Actor | undefined;
 }
 
 /** Asks for a better name of a new Thread. It returns at once. */
@@ -97,7 +104,7 @@ export function sanitizeTitle(raw: string): string | null {
  * chosen, when the call fails and when Core stops. A name that a person gave meanwhile always stays.
  */
 export function createThreadNames(
-  services: Pick<CoreServices, 'dataRoot' | 'runtimeConfig' | 'shutdown'>,
+  services: Pick<CoreServices, 'admission' | 'dataRoot' | 'runtimeConfig' | 'shutdown'>,
   gateway: Pick<
     GatewayModule,
     | 'dispatcher'
@@ -106,10 +113,48 @@ export function createThreadNames(
     | 'resolveGatewayProvider'
   >
 ): NameNewThread {
-  const { dataRoot, runtimeConfig } = services;
+  const { admission, dataRoot, runtimeConfig } = services;
   const isPaused = () => runtimeConfig.current().openKitConfig.security?.pauseAgentWork;
 
+  async function mayUseModel(input: NewThread): Promise<boolean> {
+    if (input.requestActor) {
+      const { requestActor } = input;
+      return withWorkerWorkspaceMembership(
+        admission,
+        workspaceAuthority(admission, requestActor, input.workspaceId),
+        () =>
+          authorizeWorkspace(admission, requestActor, input.workspaceId, {
+            mutating: false,
+            policyOperation: 'llm.gateway.use',
+          }) !== null
+      );
+    }
+    const userId = input.actor.kind === 'user' ? input.actor.id : input.actor.responsibleUserId;
+    if (!userId) return false;
+    return withWorkerWorkspaceMembership(
+      admission,
+      {
+        mode: 'workspace',
+        workspaceId: input.workspaceId,
+        memberUserIds: [userId],
+        extraUserIds: [userId],
+        includeAdminTokensForUserIds: [userId],
+      },
+      () =>
+        currentWorkspaceAuthority(
+          admission,
+          input.workspaceId,
+          input.actor,
+          'llm.gateway.use',
+          true,
+          undefined,
+          { mutating: false, retainedPolicyAuthor: true }
+        ) !== null
+    );
+  }
+
   async function nameThread(input: NewThread, logicalModelId: string): Promise<void> {
+    if (!(await mayUseModel(input))) return;
     const history = workspaceHistory(dataRoot, input.workspaceId, CORE_CALLER);
     const { name } = await getThread(history, input.threadId);
     const title = await generateTitle(input, logicalModelId);
@@ -199,7 +244,13 @@ export function createThreadNames(
             },
             transport: {
               signal,
-              finalRequestAdmission: async () => assertMayStart(),
+              finalRequestAdmission: async () => {
+                assertMayStart();
+                if (!executionStarted && !(await mayUseModel(input))) {
+                  const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+                  throw new OperationError(code, message, status);
+                }
+              },
               onProviderHandoff: () => {
                 assertMayStart();
                 executionStarted = true;

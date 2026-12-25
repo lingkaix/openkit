@@ -3,17 +3,22 @@ import {
   AccessTokenIdSchema,
   allocateEntityId,
   isEntityId,
+  type PolicyDocumentV1,
+  PolicyDocumentV1Schema,
   RequestIdSchema,
   UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import type { WorkspaceRegistryStatus } from '@openkit/protocol/retained';
 import { z } from 'zod';
+import { isServerUserProhibitionStatement } from '../policy/default-policy.js';
+import { canPersonChangePolicy } from '../policy/workspace-access.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   type EarlierRequest,
+  StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
@@ -74,6 +79,7 @@ import type { Actor } from './identity.js';
 import {
   applyControlAccessTokenLifecycleInTx,
   eligibleDelegationTargetInTx,
+  evaluateCoreAuthorizationInTx,
   getOpenKitAccessTokenRecordInTx,
   isCurrentDeploymentAdministratorInTx,
   listOpenKitAccessTokenRecordsInTx,
@@ -595,6 +601,7 @@ const CredentialSnapshotInputSchema = z
     serverMode: z.boolean(),
     delivery: z.string().optional(),
     now: z.string().max(64).optional(),
+    serverPolicy: PolicyDocumentV1Schema.optional(),
   })
   .strict();
 type CredentialSnapshotInput = z.infer<typeof CredentialSnapshotInputSchema>;
@@ -603,6 +610,7 @@ const TokenLifecycleOpInputSchema = z
   .object({
     input: ControlAccessTokenLifecycleSchema,
     verifiedOwnerWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
+    serverPolicy: PolicyDocumentV1Schema.optional(),
   })
   .strict();
 type TokenLifecycleOpInput = z.infer<typeof TokenLifecycleOpInputSchema>;
@@ -629,9 +637,38 @@ const UserDisableOpInputSchema = z
     actor: ControlCoreSharingActorSchema,
     targetUserId: UserIdSchema,
     requestId: RequestIdSchema,
+    serverMode: z.boolean().optional(),
+    serverPolicy: PolicyDocumentV1Schema.optional(),
   })
   .strict();
 type UserDisableOpInput = z.infer<typeof UserDisableOpInputSchema>;
+
+/** Active people with an active owned personal Workspace, usable in this deployment mode. */
+function listActivePolicyCapableCandidatesInTx(
+  tx: StorageReadTx,
+  serverMode: boolean
+): readonly {
+  readonly userId: string;
+  readonly kind: string;
+  readonly personalWorkspaceId: string;
+}[] {
+  const rows = tx.all<{
+    userId: string;
+    kind: string;
+    personalWorkspaceId: string;
+  }>(
+    `SELECT u.id AS userId, u.kind, u.personal_workspace_id AS personalWorkspaceId
+     FROM users u
+     JOIN workspace_registry w ON w.workspace_id = u.personal_workspace_id
+     WHERE u.status = 'active'
+       AND u.kind IN ('local', 'human')
+       AND w.status = 'active'
+       AND w.lifecycle_state = 'active'
+       AND w.owner_user_id = u.id
+     ORDER BY u.id ASC`
+  );
+  return serverMode ? rows.filter((row) => row.kind === 'human') : rows;
+}
 
 const WorkspaceAuthorityActorSchema = z
   .object({
@@ -974,37 +1011,13 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
     ): { readonly userId: string; readonly personalWorkspaceId: string }[] => {
       const now = payload.now ? new Date(payload.now) : new Date();
       // Local users can act only in local mode; an administrator without an active personal Workspace has no administration home.
-      const sql = payload.serverMode
-        ? `SELECT u.id, u.kind, u.personal_workspace_id AS personalWorkspaceId
-           FROM users u
-           JOIN workspace_registry w ON w.workspace_id = u.personal_workspace_id
-           WHERE u.status = 'active'
-             AND u.kind = 'human'
-             AND w.status = 'active'
-             AND w.lifecycle_state = 'active'
-             AND w.owner_user_id = u.id
-           ORDER BY u.id ASC`
-        : `SELECT u.id, u.kind, u.personal_workspace_id AS personalWorkspaceId
-           FROM users u
-           JOIN workspace_registry w ON w.workspace_id = u.personal_workspace_id
-           WHERE u.status = 'active'
-             AND u.kind IN ('local', 'human')
-             AND w.status = 'active'
-             AND w.lifecycle_state = 'active'
-             AND w.owner_user_id = u.id
-           ORDER BY u.id ASC`;
-      const rows = ctx.tx.all<{
-        id: string;
-        kind: string;
-        personalWorkspaceId: string;
-      }>(sql);
-      return rows
+      return listActivePolicyCapableCandidatesInTx(ctx.tx, payload.serverMode)
         .filter(
           (row) =>
             (!payload.serverMode && row.kind === 'local') ||
-            resolveSessionDeploymentAdminTokenIdInTx(ctx.tx, row.id, now) !== null
+            resolveSessionDeploymentAdminTokenIdInTx(ctx.tx, row.userId, now) !== null
         )
-        .map((row) => ({ userId: row.id, personalWorkspaceId: row.personalWorkspaceId }));
+        .map(({ userId, personalWorkspaceId }) => ({ userId, personalWorkspaceId }));
     },
   },
 
@@ -1050,8 +1063,34 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
     handler: (ctx: StorageReadContext, payload: CredentialSnapshotInput): CredentialSnapshot => {
       const now = payload.now ? new Date(payload.now) : new Date();
       const actor = presentControlFacts(payload.actor);
-      const administrator =
+      let administrator =
         payload.serverMode && isCurrentDeploymentAdministratorInTx(ctx.tx, actor, now);
+      if (administrator && payload.serverPolicy) {
+        try {
+          const allowed =
+            evaluateCoreAuthorizationInTx(
+              ctx.tx,
+              actor,
+              { kind: 'server' },
+              'api.call',
+              false,
+              now,
+              payload.serverPolicy
+            ).effect === 'allow' &&
+            evaluateCoreAuthorizationInTx(
+              ctx.tx,
+              actor,
+              { kind: 'user' },
+              'api.call',
+              false,
+              now,
+              payload.serverPolicy
+            ).effect === 'allow';
+          if (!allowed) administrator = false;
+        } catch {
+          administrator = false;
+        }
+      }
       const canManageOperationsDelegation =
         administrator &&
         payload.delivery !== 'model' &&
@@ -1132,6 +1171,7 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       applyControlAccessTokenLifecycleInTx(ctx.tx, payload.input, {
         now: new Date(ctx.now),
         verifiedOwnerWorkspaceIds: payload.verifiedOwnerWorkspaceIds,
+        serverPolicy: payload.serverPolicy,
       }),
   },
 
@@ -1289,13 +1329,39 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       ctx: StorageWriteContext,
       payload: UserDisableOpInput,
       grant: { readonly actorId: string }
-    ): DisabledCanonicalUser =>
-      applyUserDisableInTx(ctx.tx, {
+    ): DisabledCanonicalUser => {
+      // While a Server Policy user prohibition is active, disabling the last active person who
+      // could change Policy (once given an administrator credential) would lock Policy permanently.
+      if (payload.serverPolicy?.statements.some(isServerUserProhibitionStatement)) {
+        const serverPolicy = { document: payload.serverPolicy, now: Date.parse(ctx.now) };
+        const candidates = listActivePolicyCapableCandidatesInTx(
+          ctx.tx,
+          payload.serverMode ?? true
+        );
+        const target = candidates.find((entry) => entry.userId === payload.targetUserId);
+        if (
+          target &&
+          canPersonChangePolicy({ ...target, serverPolicy }) &&
+          !candidates.some(
+            (other) =>
+              other.userId !== payload.targetUserId &&
+              canPersonChangePolicy({ ...other, serverPolicy })
+          )
+        ) {
+          throw new StorageOperationRefusalError('policy_no_administrator_left', {
+            owner: 'Identity',
+            check: 'lastPolicyChangerInTx',
+            stage: 'write',
+          });
+        }
+      }
+      return applyUserDisableInTx(ctx.tx, {
         actorId: grant.actorId,
         requestId: payload.requestId,
         targetUserId: payload.targetUserId,
         now: new Date(ctx.now),
-      }),
+      });
+    },
   },
 
   adminRecovery: {
@@ -1517,6 +1583,7 @@ export async function readCredentialSnapshotOffMain(
     readonly serverMode: boolean;
     readonly delivery?: string | undefined;
     readonly now?: Date | undefined;
+    readonly serverPolicy?: PolicyDocumentV1 | undefined;
   }
 ): Promise<CredentialSnapshot> {
   return getCoreStorageClient(dataRoot).read(
@@ -1527,6 +1594,7 @@ export async function readCredentialSnapshotOffMain(
       serverMode: input.serverMode,
       ...(input.delivery !== undefined ? { delivery: input.delivery } : {}),
       ...(input.now ? { now: input.now.toISOString() } : {}),
+      ...(input.serverPolicy ? { serverPolicy: input.serverPolicy } : {}),
     }
   );
 }
@@ -1545,7 +1613,8 @@ export async function sessionExistsOffMain(
 
 export async function applyAccessTokenLifecycleOffMain(
   dataRoot: string,
-  input: ControlAccessTokenLifecycle
+  input: ControlAccessTokenLifecycle,
+  options?: { readonly serverPolicy?: PolicyDocumentV1 | undefined }
 ) {
   let verifiedOwnerWorkspaceIds: string[] | undefined;
   if (input.kind === 'issue' && input.workspaceIds.length > 0) {
@@ -1582,6 +1651,7 @@ export async function applyAccessTokenLifecycleOffMain(
     {
       input,
       ...(verifiedOwnerWorkspaceIds ? { verifiedOwnerWorkspaceIds } : {}),
+      ...(options?.serverPolicy ? { serverPolicy: options.serverPolicy } : {}),
     }
   );
   return value;
@@ -1633,6 +1703,8 @@ export async function disableCanonicalUserOffMain(
     readonly actor: Actor;
     readonly targetUserId: string;
     readonly requestId: string;
+    readonly serverMode?: boolean | undefined;
+    readonly serverPolicy?: PolicyDocumentV1 | undefined;
   }
 ): Promise<{ readonly replayed: boolean; readonly value: DisabledCanonicalUser }> {
   return getCoreStorageClient(dataRoot).write(
@@ -1642,6 +1714,8 @@ export async function disableCanonicalUserOffMain(
       actor: presentControlFacts(input.actor),
       targetUserId: input.targetUserId,
       requestId: input.requestId,
+      ...(input.serverMode !== undefined ? { serverMode: input.serverMode } : {}),
+      ...(input.serverPolicy ? { serverPolicy: input.serverPolicy } : {}),
     }
   );
 }

@@ -90,6 +90,14 @@ export function withSchedulerLaunchAuthority<T>(
   run: (allowed: PolicyDecision | null) => T | Promise<T>
 ): Promise<T> {
   return withWorkerWorkspaceMembership(owner, selectorForSchedulerAdmission(entry), () => {
+    const turnAuthority = currentSchedulerAdmissionWorkspaceAuthority(
+      owner,
+      entry,
+      'turn.run',
+      true,
+      { dependencyFailure: 'throw' }
+    );
+    if (!turnAuthority) return run(null);
     let decision: PolicyDecision | undefined;
     const authority = currentSchedulerAdmissionWorkspaceAuthority(
       owner,

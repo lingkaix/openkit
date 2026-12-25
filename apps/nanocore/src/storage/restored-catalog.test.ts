@@ -12,6 +12,10 @@ import {
   resourceCatalogDocumentPath,
 } from '../catalog/resource-catalog.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import {
+  EMPTY_COMPILED_SERVER_POLICY,
+  registerLoadedServerPolicy,
+} from '../policy/admitted-document.js';
 import { archiveWorkspaceOffMain } from '../workspace-lifecycle-service.js';
 import { createWorkspaceOffMain } from '../workspace-provisioning.js';
 import {
@@ -25,8 +29,10 @@ import { ensureLayout } from './fs-layout.js';
 import { applyScopedMigrations } from './migrate.js';
 
 const roots: string[] = [];
+const cleanups: (() => void)[] = [];
 
 afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) cleanup();
   await shutdownAllCoreStorageClients();
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
@@ -64,6 +70,7 @@ const declaration = {
 async function openWorkspace() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-restored-catalog-'));
   roots.push(dataRoot);
+  cleanups.push(registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY));
   ensureLayout(dataRoot);
   const core = openCoreDb(dataRoot);
   applyScopedMigrations({ scope: 'core', sqlite: core.sqlite, dataRoot });

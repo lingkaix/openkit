@@ -175,6 +175,7 @@ export function createGoalTaskTools(
         nameNewThread({
           ...{ workspaceId, threadId: task.threadId, words: asked.objective },
           actor: { kind: 'user', id: actor.userId },
+          requestActor: actor,
         });
     }
     const { modelId, status, isOnlyWork, ...started } = task;

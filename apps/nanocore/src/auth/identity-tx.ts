@@ -1,5 +1,5 @@
 import type { PolicyDecision } from '@openkit/policy-kernel';
-import { readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import { type PolicyDocumentV1, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
 import {
   type ApiOperationId,
   OPERATION_METADATA,
@@ -615,12 +615,17 @@ export function evaluateCoreAuthorizationInTx(
     | { readonly kind: 'server'; readonly family?: string | undefined },
   operation: string,
   mutating = false,
-  now = new Date()
+  now = new Date(),
+  serverPolicy?: PolicyDocumentV1 | undefined
 ): PolicyDecision {
   const reader = txAuthorityReader(tx);
   const input = readProductAuthInput(reader, actor, target, operation, mutating, now);
   const client = readClientAuthorityInputs(reader, actor, target, operation, mutating, now);
-  const decision = evaluateWithClientAuthority(input, client);
+  const decision = evaluateWithClientAuthority(
+    input,
+    client,
+    serverPolicy ? { serverPolicy: { document: serverPolicy, now: now.getTime() } } : undefined
+  );
   if (target.kind === 'server' && decision.effect !== 'allow' && !input.facts.administrator)
     throw new DeploymentAdminRequiredError();
   return decision;
@@ -687,6 +692,7 @@ export function applyControlAccessTokenLifecycleInTx(
   options: {
     readonly now?: Date | undefined;
     readonly verifiedOwnerWorkspaceIds?: readonly string[] | undefined;
+    readonly serverPolicy?: PolicyDocumentV1 | undefined;
   } = {}
 ): ControlAccessTokenLifecycleResult {
   const now = options.now ?? new Date();
@@ -710,15 +716,26 @@ export function applyControlAccessTokenLifecycleInTx(
     return { kind: 'denied', code: 'core.auth.scope_forbidden' };
   }
 
-  const target =
+  const isSelfRevoke =
     input.kind === 'revoke' &&
-    getOpenKitAccessTokenRecordInTx(tx, input.tokenId)?.ownerUserId === input.actor.userId
-      ? ({ kind: 'user' } as const)
-      : ({ kind: 'server' } as const);
+    getOpenKitAccessTokenRecordInTx(tx, input.tokenId)?.ownerUserId === input.actor.userId;
+  const target = isSelfRevoke ? ({ kind: 'user' } as const) : ({ kind: 'server' } as const);
+  const appliedServerPolicy = isSelfRevoke ? undefined : options.serverPolicy;
 
   try {
     if (
-      evaluateCoreAuthorizationInTx(tx, actor, target, 'api.call', true, now).effect !== 'allow'
+      evaluateCoreAuthorizationInTx(tx, actor, target, 'api.call', true, now, appliedServerPolicy)
+        .effect !== 'allow' ||
+      (appliedServerPolicy !== undefined &&
+        evaluateCoreAuthorizationInTx(
+          tx,
+          actor,
+          { kind: 'user' },
+          'api.call',
+          true,
+          now,
+          appliedServerPolicy
+        ).effect !== 'allow')
     ) {
       return { kind: 'denied', code: WORKSPACE_ACCESS_DENIED.code };
     }

@@ -2,6 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId, type PolicyDocumentV1, PolicyDocumentV1Schema } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as auditEvents from '../audit-events.js';
@@ -10,6 +11,7 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import * as repositoryRef from '../workspace/repository-ref.js';
 import { hasUnprovedWorkspaceSourcePolicy } from '../workspace/repository-source.js';
 import { createWorkspaceRepositoryOperations } from '../workspace/repository-supply.js';
@@ -411,7 +413,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
           authoredAt: '2026-12-22T00:00:00.000Z',
           scope: {
             subjects: [{ kind: 'human', id: ownerId }],
-            actions: ['turn.start'],
+            actions: ['turn.run'],
             resources: [
               {
                 kind: 'container',
@@ -425,9 +427,9 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
           },
           lifetime: {
             anchor: {
-              owner: { kind: 'workspace', workspaceId: unrelatedWsId },
-              kind: 'workspace',
-              id: unrelatedWsId,
+              owner: { kind: 'server' },
+              kind: 'server',
+              id: 'server',
             },
           },
         },
@@ -438,6 +440,21 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const fixtureAllowed = createStorageFixture([ownerId]);
     fixtures.push(fixtureAllowed);
     seedSupplyConfig(fixtureAllowed, ownerId, { serverPolicy: unrelatedWorkspacePolicy });
+    const admittedRevision = policyDigest(unrelatedWorkspacePolicy);
+    await recordProductPermissionDecision({
+      coreDb: { dataRoot: fixtureAllowed.dataRoot },
+      decisionId: allocateEntityId('pd'),
+      ownerScope: 'server',
+      policyEngineVersion: 'openkit-policy-kernel:v1',
+      policySnapshotId: admittedRevision,
+      subjectSummary: { kind: 'human', id: ownerId },
+      action: 'workspace.configure',
+      resourceSummary: { kind: 'policy-document', policyRevision: admittedRevision },
+      contextSummary: { operation: 'policy.write' },
+      result: 'allow',
+      reasonCode: 'policy_write_admitted',
+      enforcementPoint: 'administration.configuration.apply',
+    });
     const configAllowed = createRuntimeConfigManager({ dataRoot: fixtureAllowed.dataRoot });
     expect(
       hasUnprovedWorkspaceSourcePolicy(unrelatedWorkspacePolicy, fixtureAllowed.workspaceId)
@@ -508,8 +525,6 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         },
       ],
     });
-    seedSupplyConfig(fixtureBlocked, ownerId, { serverPolicy: sameWorkspaceThreadPolicy });
-    const configBlocked = createRuntimeConfigManager({ dataRoot: fixtureBlocked.dataRoot });
     expect(
       hasUnprovedWorkspaceSourcePolicy(sameWorkspaceThreadPolicy, fixtureBlocked.workspaceId)
     ).toBe(true);
@@ -527,6 +542,61 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         resolveThreadScopes: () => [otherThreadId],
       })
     ).toBe(false);
+
+    // An admitted Server Policy statement targeting this Workspace blocks repository attachment with 409.
+    const sameWorkspaceAdmittedPolicy = PolicyDocumentV1Schema.parse({
+      schemaVersion: 1,
+      statements: [
+        {
+          id: 'stmt-this-ws',
+          kind: 'permission',
+          state: 'active',
+          effect: 'prohibit',
+          grant: { kind: 'ordinary' },
+          author: { kind: 'human', id: ownerId },
+          authority: { kind: 'human', userId: ownerId },
+          authoredAt: '2026-12-22T00:00:00.000Z',
+          scope: {
+            subjects: [{ kind: 'human', id: ownerId }],
+            actions: ['turn.run'],
+            resources: [
+              {
+                kind: 'container',
+                container: {
+                  owner: { kind: 'workspace', workspaceId: fixtureBlocked.workspaceId },
+                  kind: 'workspace',
+                  id: fixtureBlocked.workspaceId,
+                },
+              },
+            ],
+          },
+          lifetime: {
+            anchor: {
+              owner: { kind: 'server' },
+              kind: 'server',
+              id: 'server',
+            },
+          },
+        },
+      ],
+    });
+    seedSupplyConfig(fixtureBlocked, ownerId, { serverPolicy: sameWorkspaceAdmittedPolicy });
+    const blockedRevision = policyDigest(sameWorkspaceAdmittedPolicy);
+    await recordProductPermissionDecision({
+      coreDb: { dataRoot: fixtureBlocked.dataRoot },
+      decisionId: allocateEntityId('pd'),
+      ownerScope: 'server',
+      policyEngineVersion: 'openkit-policy-kernel:v1',
+      policySnapshotId: blockedRevision,
+      subjectSummary: { kind: 'human', id: ownerId },
+      action: 'workspace.configure',
+      resourceSummary: { kind: 'policy-document', policyRevision: blockedRevision },
+      contextSummary: { operation: 'policy.write' },
+      result: 'allow',
+      reasonCode: 'policy_write_admitted',
+      enforcementPoint: 'administration.configuration.apply',
+    });
+    const configBlocked = createRuntimeConfigManager({ dataRoot: fixtureBlocked.dataRoot });
 
     const supplyBlocked = createWorkspaceRepositoryOperations({
       dataRoot: fixtureBlocked.dataRoot,

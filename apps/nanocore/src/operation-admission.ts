@@ -148,6 +148,18 @@ export function operationIdOf(definition: OperationDefinition): OperationId | nu
 /** What everybody who sees a Workspace may do in it. */
 const WORKSPACE_READ = { policyOperation: 'workspace.read', mutating: false } as const;
 
+/** Operations that start an internal model-calling Turn in addition to their own domain right. */
+const INTERNAL_MODEL_TURN_OPERATIONS: ReadonlySet<OperationId | null> = new Set<OperationId>([
+  'knowledge.ask',
+  'knowledge.tell',
+  'knowledge.maintain',
+  'memory.ask',
+  'memory.tell',
+  'memory.maintain',
+  'knowledge.server.tell',
+  'knowledge.server.maintain',
+]);
+
 /** Operations that start new Agent work. The agent-work pause stops only these. */
 const AGENT_WORK: ReadonlySet<OperationId | null> = new Set<OperationId>([
   'turn.start',
@@ -710,18 +722,29 @@ interface ScopeAdmission {
 function permitsServer(
   owner: OperationAdmissionOwner,
   actor: Actor,
+  id: OperationId | null,
   { target, policyOperation, mutating }: OperationDefinition
 ): boolean {
   const family = target.kind === 'server' ? target.family : undefined;
-  return (
+  if (
     evaluateProductAuthorization(
       owner,
       actor,
       { kind: 'server', family },
       policyOperation,
       mutating
-    ).effect === 'allow'
-  );
+    ).effect !== 'allow'
+  )
+    return false;
+  if (INTERNAL_MODEL_TURN_OPERATIONS.has(id)) {
+    return (
+      evaluateProductAuthorization(owner, actor, { kind: 'server', family }, 'turn.run', mutating)
+        .effect === 'allow' &&
+      evaluateProductAuthorization(owner, actor, { kind: 'server' }, 'llm.gateway.use', mutating)
+        .effect === 'allow'
+    );
+  }
+  return true;
 }
 
 function personCaller(owner: OperationAdmissionOwner, actor: Actor) {
@@ -762,6 +785,7 @@ async function admitScope(
       if (entry.kind !== 'public') throw denied();
       const { actor } = entry;
       const selfProtective = call.id !== null && SELF_PROTECTIVE_OPERATIONS.has(call.id);
+      const needsModelTurn = INTERNAL_MODEL_TURN_OPERATIONS.has(call.id);
       const isCurrentUserAuthorized = () =>
         isCanonicalUserOperationAuthorized(
           owner,
@@ -769,7 +793,15 @@ async function admitScope(
           definition.policyOperation,
           memory === 'create',
           selfProtective
-        );
+        ) &&
+        (!needsModelTurn ||
+          (isCanonicalUserOperationAuthorized(owner, actor, 'turn.run', definition.mutating) &&
+            isCanonicalUserOperationAuthorized(
+              owner,
+              actor,
+              'llm.gateway.use',
+              definition.mutating
+            )));
       if (!isCurrentUserAuthorized()) throw denied();
       return {
         scope: { kind: 'user' },
@@ -780,7 +812,7 @@ async function admitScope(
     case 'server': {
       if (entry.kind !== 'public') throw denied();
       try {
-        if (!permitsServer(owner, entry.actor, definition)) throw denied();
+        if (!permitsServer(owner, entry.actor, call.id, definition)) throw denied();
       } catch (error) {
         if (!(error instanceof DeploymentAdminRequiredError)) throw error;
         const { code, message, status } = administratorRequired();
@@ -913,7 +945,13 @@ async function admitWorkspace(
   }
   if (lineage && lineage.workspaceId !== workspaceId) throw denied();
   if (lineage?.threadId) await requireThread(lineage.threadId);
-  const addressed = await admitTarget(owner, call, workspaceId, requireThread);
+  const addressed = await admitTarget(
+    owner,
+    call,
+    workspaceId,
+    requireThread,
+    permission.selfProtectiveOnly === true
+  );
   // A Worker that names no Thread still acts from its own one.
   if (entry.kind === 'worker' && !addressed && !lineage?.threadId)
     await requireThread(entry.lineage.threadId);
@@ -942,6 +980,8 @@ type WorkerPermission = Awaited<ReturnType<NonNullable<AdmissionReaders['worker'
 interface WorkspacePermission {
   readonly worker: WorkerPermission;
   readonly approvalRequirement?: ApprovalRequirement;
+  /** True when Server Policy denied the operation and only a caller-owned target may proceed. */
+  readonly selfProtectiveOnly?: boolean;
 }
 
 /** Checks the operation in its Workspace. An action also needs the matching Workspace permission. */
@@ -953,9 +993,11 @@ async function permitWorkspace(
 ): Promise<WorkspacePermission | null> {
   const registered = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId];
   const id = operationIdOf(definition);
-  const ignoreServerRestrictions = id !== null && SELF_PROTECTIVE_OPERATIONS.has(id);
+  const unconditionallySelfProtective =
+    id !== null && id !== 'turn.interrupt' && SELF_PROTECTIVE_OPERATIONS.has(id);
   const permits = async (
-    policyOperation: OperationDefinition['policyOperation']
+    policyOperation: OperationDefinition['policyOperation'],
+    ignoreServerRestrictions = unconditionallySelfProtective
   ): Promise<{ readonly worker: WorkerPermission } | null> => {
     if (entry.kind === 'worker') {
       const worker = await requireReader(owner, 'worker')(entry, policyOperation);
@@ -978,8 +1020,20 @@ async function permitWorkspace(
       : null;
   };
   const { policyOperation } = definition;
-  const permission = await permits(policyOperation);
-  if (!permission || !isActionConditionRight(policyOperation)) return permission;
+  let permission: WorkspacePermission | null = await permits(policyOperation);
+  if (!permission && id === 'turn.interrupt' && entry.kind === 'public') {
+    const baseline = await permits(policyOperation, true);
+    if (baseline) permission = { ...baseline, selfProtectiveOnly: true };
+  }
+  if (!permission) return null;
+  if (id === 'administration.conversation-submit' && !(await permits('llm.gateway.use')))
+    return null;
+  if (
+    INTERNAL_MODEL_TURN_OPERATIONS.has(id) &&
+    (!(await permits('turn.run')) || !(await permits('llm.gateway.use')))
+  )
+    return null;
+  if (!isActionConditionRight(policyOperation)) return permission;
   const conditions = actionConditions(owner, entry, workspaceId, policyOperation);
   if (
     conditions.some(({ effect }) => effect === 'prohibit') ||
@@ -1043,13 +1097,17 @@ async function readTurnLineage(
   owner: OperationAdmissionOwner,
   workspaceId: string,
   turnId: string
-): Promise<OperationLineage | null> {
+): Promise<(OperationLineage & { readonly responsibleUserId?: string | null }) | null> {
   try {
     const turn = await getTurnMetadata(
       workspaceHistory(owner.dataRoot, workspaceId, CORE_CALLER),
       turnId
     );
-    return { workspaceId, threadId: turn.threadId };
+    return {
+      workspaceId,
+      threadId: turn.threadId,
+      responsibleUserId: responsibleUserIdForActor(turn.triggerActor),
+    };
   } catch (error) {
     if (error instanceof StoreRecordNotFoundError) return null;
     throw error;
@@ -1059,9 +1117,10 @@ async function readTurnLineage(
 /** Checks the Thread or Turn that the input addresses. Returns whether it addressed one. */
 async function admitTarget(
   owner: OperationAdmissionOwner,
-  { definition: { target }, input }: AdmissionCall,
+  { definition: { target }, input, entry }: AdmissionCall,
   workspaceId: string,
-  requireThread: (threadId: string) => Promise<void>
+  requireThread: (threadId: string) => Promise<void>,
+  selfProtectiveOnly = false
 ): Promise<boolean> {
   switch (target.kind) {
     case 'addressed-thread':
@@ -1079,6 +1138,15 @@ async function admitTarget(
         target.lineage === 'recovery-checkpoint'
           ? await requireReader(owner, 'recoveryCheckpoint')(workspaceId, turnId)
           : await readTurnLineage(owner, workspaceId, turnId);
+      if (selfProtectiveOnly) {
+        if (
+          entry.kind !== 'public' ||
+          !lineage ||
+          !('responsibleUserId' in lineage) ||
+          lineage.responsibleUserId !== entry.actor.userId
+        )
+          throw denied();
+      }
       if (!lineage)
         throw new OperationError(
           'missing' in target && target.missing === 'interrupt-failed'
@@ -1217,27 +1285,62 @@ export async function callableOperations(
       const { policyOperation, mutating, scope, target } = definition;
       switch (scope.kind) {
         case 'user':
-          return isCanonicalUserOperationAuthorized(
-            owner,
-            caller.entry.actor,
-            policyOperation,
-            caller.memory === 'create',
-            SELF_PROTECTIVE_OPERATIONS.has(id)
+          return (
+            isCanonicalUserOperationAuthorized(
+              owner,
+              caller.entry.actor,
+              policyOperation,
+              caller.memory === 'create',
+              SELF_PROTECTIVE_OPERATIONS.has(id)
+            ) &&
+            (!INTERNAL_MODEL_TURN_OPERATIONS.has(id) ||
+              (isCanonicalUserOperationAuthorized(
+                owner,
+                caller.entry.actor,
+                'turn.run',
+                mutating
+              ) &&
+                isCanonicalUserOperationAuthorized(
+                  owner,
+                  caller.entry.actor,
+                  'llm.gateway.use',
+                  mutating
+                )))
           );
         case 'server':
-          return await once(JSON.stringify([policyOperation, mutating, target]), async () => {
-            try {
-              return permitsServer(owner, actor, definition);
-            } catch (error) {
-              if (error instanceof DeploymentAdminRequiredError) return false;
-              throw error;
+          return await once(
+            JSON.stringify([
+              policyOperation,
+              mutating,
+              target,
+              INTERNAL_MODEL_TURN_OPERATIONS.has(id),
+            ]),
+            async () => {
+              try {
+                return permitsServer(owner, actor, id, definition);
+              } catch (error) {
+                if (error instanceof DeploymentAdminRequiredError) return false;
+                throw error;
+              }
             }
-          });
+          );
         default: {
           const within = needsActiveWorkspace(id, definition) ? active : visible;
           const selfProtective = SELF_PROTECTIVE_OPERATIONS.has(id);
+          const extraKind =
+            id === 'administration.conversation-submit'
+              ? 'admin-conv'
+              : INTERNAL_MODEL_TURN_OPERATIONS.has(id)
+                ? 'model-turn'
+                : 'plain';
           return await once(
-            JSON.stringify([policyOperation, mutating, within === active, selfProtective]),
+            JSON.stringify([
+              policyOperation,
+              mutating,
+              within === active,
+              selfProtective,
+              extraKind,
+            ]),
             async () => {
               for (const workspaceId of within)
                 if (await permitWorkspace(owner, definition, entry, workspaceId)) return true;

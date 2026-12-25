@@ -3,6 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { identityStorageOps } from '../auth/identity-storage.js';
+import {
+  EMPTY_COMPILED_SERVER_POLICY,
+  registerLoadedServerPolicy,
+} from '../policy/admitted-document.js';
 import { prepareDatabases } from '../storage/boot-preparation.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { ensureLayout } from '../storage/fs-layout.js';
@@ -115,6 +119,7 @@ function fixtureOf(
   workspaceId: string,
   memberIds: readonly string[]
 ): WorkspaceFixture {
+  const unregisterPolicy = registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY);
   let closed = false;
   return {
     dataRoot,
@@ -123,6 +128,7 @@ function fixtureOf(
     close: async () => {
       if (closed) return;
       closed = true;
+      unregisterPolicy();
       await closeAndRemove(dataRoot);
     },
   };

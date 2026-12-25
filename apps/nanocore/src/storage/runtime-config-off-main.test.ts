@@ -356,6 +356,7 @@ describe('Serving configuration file operations execute off Main via the shared 
     const [readTool, , proposeTool] = createAdministrationConfigurationTools({
       dataRoot,
       actor,
+      mode: 'local',
       snapshot: manager.current(),
       runtimeConfig: () => manager.current(),
       files: new RuntimeConfigFileService({

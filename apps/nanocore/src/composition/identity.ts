@@ -7,6 +7,7 @@ import {
 import { createCommunicationCredentials } from '../channel-services.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { readAdmittedServerPolicy } from '../policy/admitted-document.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
@@ -18,7 +19,7 @@ type CredentialRunOwners = Omit<
 
 /** Identity: people, sessions and access tokens. */
 export function createIdentityModule(
-  { dataRoot, mode }: CoreServices,
+  { admission, dataRoot, mode }: CoreServices,
   credentialRunOwners: CredentialRunOwners = {}
 ): CoreModule {
   return {
@@ -39,10 +40,13 @@ export function createIdentityModule(
       },
       'user.disable': async (input, context) => {
         try {
+          const serverPolicy = readAdmittedServerPolicy(admission);
           const { value } = await disableCanonicalUserOffMain(dataRoot, {
             actor: publicOperationActor(context),
             targetUserId: input.targetUserId,
             requestId: input.requestId,
+            serverMode: mode === 'server',
+            ...(serverPolicy ? { serverPolicy } : {}),
           });
           return { user: value };
         } catch (error) {

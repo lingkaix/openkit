@@ -79,10 +79,19 @@ export function createGoalCoordinator(
       admission,
       workspaceAuthority(admission, actor, workspaceId),
       () => {
-        const allowed = authorizeWorkspace(admission, actor, workspaceId, {
-          mutating: true,
-          policyOperation: 'workspace.write',
-        });
+        const allowed =
+          authorizeWorkspace(admission, actor, workspaceId, {
+            mutating: true,
+            policyOperation: 'workspace.write',
+          }) !== null &&
+          authorizeWorkspace(admission, actor, workspaceId, {
+            mutating: true,
+            policyOperation: 'turn.run',
+          }) !== null &&
+          authorizeWorkspace(admission, actor, workspaceId, {
+            mutating: false,
+            policyOperation: 'llm.gateway.use',
+          }) !== null;
         const { code, message, status } = WORKSPACE_ACCESS_DENIED;
         if (!allowed) throw new OperationError(code, message, status);
         return {

@@ -1,6 +1,7 @@
-import type {
-  PolicyConfigurationWarning,
-  ProposeAdministrationConfigurationRequest,
+import {
+  OPERATION_DEFINITIONS,
+  type PolicyConfigurationWarning,
+  type ProposeAdministrationConfigurationRequest,
 } from '@openkit/app-api-schemas';
 import { OpenKitConfigSchema } from '@openkit/config-schema';
 import {
@@ -55,7 +56,35 @@ import {
   preparePolicyDocument,
   validatePolicyDocument,
 } from './statements.js';
-import { evaluatePolicyKernel, policyScopeContains } from './workspace-access.js';
+import { canPersonChangePolicy, policyScopeContains } from './workspace-access.js';
+
+/** Container kinds where each Policy right actually occurs across declared operations and routes. */
+const POLICY_OPERATION_CONTAINERS: ReadonlyMap<
+  string,
+  ReadonlySet<'server' | 'user' | 'workspace'>
+> = (() => {
+  const containers = new Map<string, Set<'server' | 'user' | 'workspace'>>();
+  const add = (operation: string, kind: 'server' | 'user' | 'workspace') => {
+    let set = containers.get(operation);
+    if (!set) {
+      set = new Set();
+      containers.set(operation, set);
+    }
+    set.add(kind);
+  };
+  for (const definition of Object.values(OPERATION_DEFINITIONS)) {
+    const scopeKind = definition.scope.kind;
+    const containerKind: 'server' | 'user' | 'workspace' =
+      scopeKind === 'server' ? 'server' : scopeKind === 'user' ? 'user' : 'workspace';
+    add(definition.policyOperation, containerKind);
+  }
+  // Public /v1/* routes evaluate llm.gateway.use on User/Workspace; internal Assistants & Administration evaluate turn.run and llm.gateway.use.
+  for (const kind of ['server', 'user', 'workspace'] as const) add('llm.gateway.use', kind);
+  for (const kind of ['server', 'user', 'workspace'] as const) add('turn.run', kind);
+  add('runtime.launch', 'workspace');
+  add('vault.use', 'workspace');
+  return containers;
+})();
 
 /** Pre-loaded off-Main Workspace shadow evidence required to activate a shadow agent binding. */
 export interface PolicyShadowEvidence {
@@ -122,7 +151,7 @@ function preservesRestriction(
 export async function preparePolicyConfiguration(input: {
   readonly request: Extract<ProposeAdministrationConfigurationRequest, { targetFamily: 'policy' }>;
   readonly actor: Actor;
-  readonly mode?: CoreMode | undefined;
+  readonly mode: CoreMode;
   readonly coreDb: AuthorityDataRoot;
   readonly files: {
     readonly readFile: (
@@ -531,84 +560,36 @@ export async function preparePolicyConfiguration(input: {
   const hasServerProhibition = prepared.document.statements.some(isServerUserProhibitionStatement);
   if (hasServerProhibition) {
     const nowMs = Date.now();
-    const serverMode =
-      (input.mode ?? (input.actor.kind === 'local' ? 'local' : 'server')) === 'server';
+    const serverMode = input.mode === 'server';
     const usableAdmins = await listUsableDeploymentAdminsOffMain(input.coreDb.dataRoot, {
       serverMode,
     });
     const serverPolicy = { document: prepared.document, now: nowMs };
-    const canChangePolicy = (admin: {
-      readonly userId: string;
-      readonly personalWorkspaceId: string;
-    }) => {
-      const facts = {
-        userId: admin.userId,
-        activeUser: true,
-        administrator: true,
-        credential: {
-          kind: 'session' as const,
-          current: true,
-          workspaceBound: true,
-          readOnly: false,
-        },
-      };
-      const personalWorkspace = {
-        kind: 'workspace' as const,
-        workspaceId: admin.personalWorkspaceId,
-        active: true,
-        membership: 'owner' as const,
-      };
-      return (
-        evaluatePolicyKernel({
-          facts,
-          target: { kind: 'server' },
-          operation: 'workspace.configure',
-          mutating: true,
-          serverPolicy,
-        }).effect === 'allow' &&
-        evaluatePolicyKernel({
-          facts,
-          target: { kind: 'server' },
-          operation: 'turn.run',
-          mutating: false,
-          serverPolicy,
-        }).effect === 'allow' &&
-        evaluatePolicyKernel({
-          facts,
-          target: personalWorkspace,
-          operation: 'turn.run',
-          mutating: true,
-          serverPolicy,
-        }).effect === 'allow' &&
-        evaluatePolicyKernel({
-          facts,
-          target: personalWorkspace,
-          operation: 'workspace.read',
-          mutating: false,
-          serverPolicy,
-        }).effect === 'allow' &&
-        evaluatePolicyKernel({
-          facts,
-          target: personalWorkspace,
-          operation: 'thread.read',
-          mutating: false,
-          serverPolicy,
-        }).effect === 'allow' &&
-        evaluatePolicyKernel({
-          facts,
-          target: personalWorkspace,
-          operation: 'artifact.read',
-          mutating: false,
-          serverPolicy,
-        }).effect === 'allow'
-      );
-    };
-    if (!usableAdmins.some(canChangePolicy)) {
+    if (!usableAdmins.some((admin) => canPersonChangePolicy({ ...admin, serverPolicy }))) {
       throw new RuntimeConfigFileServiceError(
         'policy_no_administrator_left',
         POLICY_ADMIN_LOCKOUT_REFUSAL,
         409
       );
+    }
+  }
+
+  const planWarnings: { readonly code: string; readonly message: string }[] = [];
+  for (const statement of prepared.document.statements) {
+    if (!changedIds.has(statement.id) || !isServerUserProhibitionStatement(statement)) continue;
+    for (const resource of statement.scope.resources) {
+      if (resource.kind !== 'container' || resource.container.kind === 'server') continue;
+      const containerKind = resource.container.kind;
+      if (containerKind !== 'user' && containerKind !== 'workspace') continue;
+      for (const action of statement.scope.actions) {
+        const validKinds = POLICY_OPERATION_CONTAINERS.get(action);
+        if (validKinds && !validKinds.has(containerKind)) {
+          planWarnings.push({
+            code: 'policy_restriction_ineffective_scope',
+            message: `Statement "${statement.id}" restricts "${action}" on a ${containerKind} container, where "${action}" does not occur.`,
+          });
+        }
+      }
     }
   }
 
@@ -642,7 +623,10 @@ export async function preparePolicyConfiguration(input: {
       409
     );
   // Reuse the native validation plan's warning channel without making it part of Policy authority.
-  validation.plan.warnings.push(...warnings.map(({ code, message }) => ({ code, message })));
+  validation.plan.warnings.push(
+    ...warnings.map(({ code, message }) => ({ code, message })),
+    ...planWarnings
+  );
   return {
     warnings,
     plan: validation.plan,

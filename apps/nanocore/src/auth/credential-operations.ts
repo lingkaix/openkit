@@ -18,7 +18,8 @@ import {
   type FamilyImplementations,
   publicOperationActor,
 } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { readAdmittedServerPolicy } from '../policy/admitted-document.js';
 import type { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
 import type { CoreDb } from '../storage/db.js';
 import { findSchedulerAdmissionForTurnOffMain } from '../storage/scheduler-storage-ops.js';
@@ -46,6 +47,7 @@ import {
 import { presentControlFacts } from './identity-tx.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';
+import { isCurrentDeploymentAdministrator } from './operation-authorizer.js';
 
 /** Preserves the existing public refusal codes after native current-fact revalidation. */
 function requireTokenLifecycleResult(
@@ -198,10 +200,12 @@ export function createCommunicationCredentialOperationImplementations(
     'credential.list': async (_input, context) => {
       const actor = publicOperationActor(context);
       const db = storage();
+      const serverPolicy = readAdmittedServerPolicy(db);
       const initialSnapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
         actor,
         serverMode: owners.mode === 'server',
         delivery: context.delivery,
+        ...(serverPolicy ? { serverPolicy } : {}),
       });
       let transportTokens: readonly NanoHostTransportTokenRecord[] = [];
       let snapshot = initialSnapshot;
@@ -219,10 +223,12 @@ export function createCommunicationCredentialOperationImplementations(
         }
         context.signal?.throwIfAborted();
         await context.recheckAdmission?.();
+        const refreshedServerPolicy = readAdmittedServerPolicy(db);
         snapshot = await readCredentialSnapshotOffMain(db.dataRoot, {
           actor,
           serverMode: owners.mode === 'server',
           delivery: context.delivery,
+          ...(refreshedServerPolicy ? { serverPolicy: refreshedServerPolicy } : {}),
         });
       }
       const { administrator, canManageOperationsDelegation } = snapshot;
@@ -289,6 +295,8 @@ export function createCommunicationCredentialOperationImplementations(
     'credential.revoke': async (input, context) => {
       const actor = publicOperationActor(context);
       const db = storage();
+      const serverPolicy = readAdmittedServerPolicy(db);
+      const baselineAdmin = owners.mode === 'server' && isCurrentDeploymentAdministrator(db, actor);
       switch (input.kind) {
         case 'access-token': {
           const [current, snapshot] = await Promise.all([
@@ -297,17 +305,27 @@ export function createCommunicationCredentialOperationImplementations(
               actor,
               serverMode: owners.mode === 'server',
               delivery: context.delivery,
+              ...(serverPolicy ? { serverPolicy } : {}),
             }),
           ]);
-          if (!current || (current.ownerUserId !== actor.userId && !snapshot.administrator)) {
-            throw missing();
+          if (!current) throw missing();
+          if (current.ownerUserId !== actor.userId) {
+            if (!baselineAdmin) throw missing();
+            if (!snapshot.administrator) {
+              const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+              throw new OperationError(code, message, status);
+            }
           }
           const result = requireTokenLifecycleResult(
-            await applyAccessTokenLifecycleOffMain(db.dataRoot, {
-              kind: 'revoke',
-              actor: presentControlFacts(actor),
-              tokenId: input.id,
-            })
+            await applyAccessTokenLifecycleOffMain(
+              db.dataRoot,
+              {
+                kind: 'revoke',
+                actor: presentControlFacts(actor),
+                tokenId: input.id,
+              },
+              serverPolicy ? { serverPolicy } : undefined
+            )
           );
           if (result.kind !== 'revoke' || !result.record) throw missing();
           return { status: 'revoked' as const };
@@ -338,8 +356,13 @@ export function createCommunicationCredentialOperationImplementations(
             actor,
             serverMode: owners.mode === 'server',
             delivery: context.delivery,
+            ...(serverPolicy ? { serverPolicy } : {}),
           });
-          if (!snapshot.administrator) throw missing();
+          if (!baselineAdmin) throw missing();
+          if (!snapshot.administrator) {
+            const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+            throw new OperationError(code, message, status);
+          }
           if (!owners.revokeNanoHostTransportToken) {
             throw new OperationError(
               'nanohost_transport_storage_unavailable',
@@ -439,6 +462,7 @@ export function createCommunicationCredentialOperationImplementations(
     'token.create': async (input, context) => {
       const db = administratorStorage();
       const actor = publicOperationActor(context);
+      const serverPolicy = readAdmittedServerPolicy(db);
       const ownerUserId = input.ownerUserId ?? actor.userId;
       if (!(await isCanonicalUserActiveOffMain(db.dataRoot, ownerUserId))) {
         throw new OperationError(
@@ -454,16 +478,20 @@ export function createCommunicationCredentialOperationImplementations(
         const tokenId = allocateEntityId('tok');
         secret = createOpenKitAccessTokenSecret();
         const mutation = requireTokenLifecycleResult(
-          await applyAccessTokenLifecycleOffMain(db.dataRoot, {
-            kind: 'issue',
-            actor: presentControlFacts(actor),
-            ownerUserId,
-            scope: binding.scope,
-            workspaceIds: binding.workspaceIds,
-            expiresAt: input.expiresAt,
-            ...(input.forMcpClient === undefined ? {} : { forMcpClient: input.forMcpClient }),
-            token: { tokenId, tokenHash: hashOpenKitAccessTokenSecret(secret) },
-          })
+          await applyAccessTokenLifecycleOffMain(
+            db.dataRoot,
+            {
+              kind: 'issue',
+              actor: presentControlFacts(actor),
+              ownerUserId,
+              scope: binding.scope,
+              workspaceIds: binding.workspaceIds,
+              expiresAt: input.expiresAt,
+              ...(input.forMcpClient === undefined ? {} : { forMcpClient: input.forMcpClient }),
+              token: { tokenId, tokenHash: hashOpenKitAccessTokenSecret(secret) },
+            },
+            serverPolicy ? { serverPolicy } : undefined
+          )
         );
         if (mutation.kind !== 'issue') {
           throw new Error('Unexpected canonical token mutation result.');
@@ -482,12 +510,17 @@ export function createCommunicationCredentialOperationImplementations(
 
     'token.set-delegation': async (input, context) => {
       const db = administratorStorage();
+      const serverPolicy = readAdmittedServerPolicy(db);
       const result = requireTokenLifecycleResult(
-        await applyAccessTokenLifecycleOffMain(db.dataRoot, {
-          kind: 'delegation',
-          actor: presentControlFacts(publicOperationActor(context)),
-          ...input,
-        })
+        await applyAccessTokenLifecycleOffMain(
+          db.dataRoot,
+          {
+            kind: 'delegation',
+            actor: presentControlFacts(publicOperationActor(context)),
+            ...input,
+          },
+          serverPolicy ? { serverPolicy } : undefined
+        )
       );
       if (result.kind !== 'delegation') throw new Error('Unexpected delegation result.');
       return { tokenId: result.tokenId, enabled: result.enabled };
@@ -496,18 +529,23 @@ export function createCommunicationCredentialOperationImplementations(
     'token.rotate': async (input, context) => {
       const db = administratorStorage();
       const actor = publicOperationActor(context);
+      const serverPolicy = readAdmittedServerPolicy(db);
       const secret = createOpenKitAccessTokenSecret();
       const mutation = requireTokenLifecycleResult(
-        await applyAccessTokenLifecycleOffMain(db.dataRoot, {
-          kind: 'rotate',
-          actor: presentControlFacts(actor),
-          tokenId: input.tokenId,
-          graceSeconds: input.graceSeconds,
-          successor: {
-            tokenId: allocateEntityId('tok'),
-            tokenHash: hashOpenKitAccessTokenSecret(secret),
+        await applyAccessTokenLifecycleOffMain(
+          db.dataRoot,
+          {
+            kind: 'rotate',
+            actor: presentControlFacts(actor),
+            tokenId: input.tokenId,
+            graceSeconds: input.graceSeconds,
+            successor: {
+              tokenId: allocateEntityId('tok'),
+              tokenHash: hashOpenKitAccessTokenSecret(secret),
+            },
           },
-        })
+          serverPolicy ? { serverPolicy } : undefined
+        )
       );
       if (mutation.kind !== 'rotate') {
         throw new Error('Unexpected canonical token mutation result.');

@@ -1,5 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -24,6 +27,8 @@ import {
 } from '../test-support/outside-agent.js';
 import {
   accepted,
+  endOfTask,
+  openBeforeTheHost,
   openWorkers,
   scheduleWork,
   seedWorkers,
@@ -288,8 +293,8 @@ describe('Server Policy restricts named Users across credentials and contexts', 
       )
     ).id as string;
 
-    // Taking turn.run from the sole usable human administrator must fail with policy_no_administrator_left
-    // and the exact public refusal text on the Tool proposal path.
+    // Taking turn.run or llm.gateway.use from the sole usable human administrator must fail with
+    // policy_no_administrator_left and the exact public refusal text on the Tool proposal path.
     const lockout = serverUserProhibition(
       'lockout-only-admin',
       administrator.userId,
@@ -300,6 +305,22 @@ describe('Server Policy restricts named Users across credentials and contexts', 
       proposePolicy(core, provider, administrator, (document) => ({
         ...document,
         statements: [...document.statements, lockout],
+      }))
+    ).rejects.toThrow(
+      new RegExp(
+        `"code":"policy_no_administrator_left".*${expectedLockoutText.replaceAll('.', '\\.')}`
+      )
+    );
+    const modelLockout = serverUserProhibition(
+      'lockout-only-admin-model',
+      administrator.userId,
+      administrator.userId,
+      ['llm.gateway.use']
+    );
+    await expect(
+      proposePolicy(core, provider, administrator, (document) => ({
+        ...document,
+        statements: [...document.statements, modelLockout],
       }))
     ).rejects.toThrow(
       new RegExp(
@@ -513,10 +534,30 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     ).toBe(403);
     ok(await core.call('turn.interrupt', { ...task }, member.session));
     await expect
-      .poll(() => host.commands.some(({ operation }) => operation === 'turn.interrupt'), {
-        timeout: 20_000,
-      })
+      .poll(
+        () =>
+          host.commands.some(
+            ({ operation, body }) => operation === 'turn.interrupt' && body?.turnId === task.turnId
+          ),
+        {
+          timeout: 20_000,
+        }
+      )
       .toBe(true);
+    accepted(await worker.finish());
+
+    // Member restricted from turn.run cannot interrupt another person's running Turn.
+    const ownerTask = await startTask(core, workspaceId, owner);
+    const ownerWorker = await workerTurn(host, ownerTask);
+    const interruptOther = await core.call('turn.interrupt', { ...ownerTask }, member.session);
+    expect(interruptOther.status, interruptOther.raw).toBe(403);
+    expect(interruptOther.body.code).toBe('workspace_access_denied');
+    expect(
+      host.commands.some(
+        ({ operation, body }) =>
+          operation === 'turn.interrupt' && body?.turnId === ownerWorker.lineage.turnId
+      )
+    ).toBe(false);
   });
 
   it('refuses scheduled work for a restricted User and still runs scheduled work for unaffected members', async () => {
@@ -642,6 +683,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     const policyAdminRights = new Set([
       'workspace.configure',
       'turn.run',
+      'llm.gateway.use',
       'workspace.read',
       'thread.read',
       'artifact.read',
@@ -650,7 +692,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
       (operation) => !policyAdminRights.has(operation)
     );
     expect(allOtherOperations).toEqual(
-      expect.arrayContaining(['llm.gateway.use', 'api.call', 'workspace.write', 'artifact.write'])
+      expect.arrayContaining(['api.call', 'workspace.write', 'artifact.write', 'runtime.launch'])
     );
 
     const restrictAdmin = serverUserProhibition(
@@ -791,5 +833,298 @@ describe('Server Policy restricts named Users across credentials and contexts', 
         ),
       }))
     ).rejects.toThrow(/Policy authors cannot widen their own authority\./);
+  });
+
+  it('applies Server Policy model restrictions on public model routes without Workspace metadata while keeping unrestricted callers working', async () => {
+    // A-POL-36, A-POL-39
+    const core = await openDeployment();
+    const { administrator, owner, member } = seed.team;
+    const memberToken = await issueToken(core, administrator, member, { scope: 'user' });
+    const ownerToken = await issueToken(core, administrator, owner, { scope: 'user' });
+    const memberBearer = { authorization: `Bearer ${memberToken.token}` };
+    const ownerBearer = { authorization: `Bearer ${ownerToken.token}` };
+
+    const callResponses = (caller: Record<string, string>, prompt: string) =>
+      core.send(
+        '/v1/responses',
+        {
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'smart', input: prompt }),
+        },
+        caller
+      );
+    const callChat = (caller: Record<string, string>, prompt: string) =>
+      core.send(
+        '/v1/chat/completions',
+        {
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'smart', messages: [{ role: 'user', content: prompt }] }),
+        },
+        caller
+      );
+
+    // Unrestricted callers (including User-scoped bearer Tokens) continue to work without metadata.
+    expect((await callResponses(member.session, `Before session ${randomUUID()}`)).status).toBe(
+      200
+    );
+    expect((await callResponses(memberBearer, `Before token ${randomUUID()}`)).status).toBe(200);
+    expect((await callResponses(ownerBearer, `Before owner ${randomUUID()}`)).status).toBe(200);
+
+    const statement = serverUserProhibition(
+      'restrict-member-model-use',
+      administrator.userId,
+      member.userId,
+      ['llm.gateway.use']
+    );
+    const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, statement],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+
+    const blockedSessionPrompt = `Blocked session ${randomUUID()}`;
+    const blockedTokenPrompt = `Blocked token ${randomUUID()}`;
+    const blockedChatPrompt = `Blocked chat ${randomUUID()}`;
+
+    expect((await callResponses(member.session, blockedSessionPrompt)).status).toBe(403);
+    expect((await callResponses(memberBearer, blockedTokenPrompt)).status).toBe(403);
+    expect((await callChat(memberBearer, blockedChatPrompt)).status).toBe(403);
+    expect(timesAsked(blockedSessionPrompt)).toBe(0);
+    expect(timesAsked(blockedTokenPrompt)).toBe(0);
+    expect(timesAsked(blockedChatPrompt)).toBe(0);
+
+    // Unrestricted caller keeps working with session and User-scoped bearer Token.
+    const allowedOwnerPrompt = `Allowed owner ${randomUUID()}`;
+    expect((await callResponses(owner.session, `Allowed session ${randomUUID()}`)).status).toBe(
+      200
+    );
+    expect((await callResponses(ownerBearer, allowedOwnerPrompt)).status).toBe(200);
+    expect(timesAsked(allowedOwnerPrompt)).toBe(1);
+  });
+
+  it('rechecks turn.run before starting a waiting Turn once a Host connects', async () => {
+    // A-POL-39
+    const { workspaceId, administrator, member } = seed.team;
+    const first = await openBeforeTheHost(seed);
+    const waiting = await startTask(first.core, workspaceId, member, undefined, 'Wait for Host.');
+    const turnOnly = serverUserProhibition(
+      'restrict-waiting-turn-run-only',
+      administrator.userId,
+      member.userId,
+      ['turn.run']
+    );
+    const proposalA = await proposePolicy(first.core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, turnOnly],
+    }));
+    ok(
+      await first.core.call('administration.configuration-apply', proposalA, administrator.session)
+    );
+    await first.host.connect();
+    const endedA = await endOfTask(first.core, first.host, waiting, member);
+    expect(endedA.status).toBe('failed');
+    expect(endedA.error?.code).toBe('workspace_access_denied');
+    expect(first.host.turns).toHaveLength(0);
+  });
+
+  it('keeps enforcing the loaded Server Policy across all authorization paths when config on disk changes without reload', async () => {
+    // A-POL-39
+    const { workspaceId, administrator, member } = seed.team;
+    const second = await openBeforeTheHost(seed);
+    const waitingDisk = await startTask(
+      second.core,
+      workspaceId,
+      member,
+      undefined,
+      'Wait for Host with disk drift.'
+    );
+    const loadedRestriction = serverUserProhibition(
+      'restrict-waiting-loaded-policy',
+      administrator.userId,
+      member.userId,
+      ['turn.run', 'runtime.launch']
+    );
+    const serverConfigPath = join(second.core.dataRoot, 'config', 'server.jsonc');
+    const beforeRestrictionFile = await readFile(serverConfigPath, 'utf8');
+    const proposalB = await proposePolicy(second.core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, loadedRestriction],
+    }));
+    ok(
+      await second.core.call('administration.configuration-apply', proposalB, administrator.session)
+    );
+    // Revert server.jsonc on disk to the pre-restriction bytes without reloading the running Core.
+    await writeFile(serverConfigPath, beforeRestrictionFile, 'utf8');
+
+    await second.host.connect();
+    const endedB = await endOfTask(second.core, second.host, waitingDisk, member);
+    expect(endedB.status).toBe('failed');
+    expect(endedB.error?.code).toBe('workspace_access_denied');
+    expect(second.host.turns).toHaveLength(0);
+  });
+
+  it('does not run the Goal Coordinator model for a User whose turn.run is restricted', async () => {
+    // A-POL-39
+    const core = await openDeployment();
+    const { workspaceId, administrator, owner, member } = seed.team;
+
+    const statement = serverUserProhibition(
+      'restrict-member-goal-coordinator-turn-run',
+      administrator.userId,
+      member.userId,
+      ['turn.run']
+    );
+    const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, statement],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+
+    const blockedIntent = `Restricted Goal ${randomUUID()}`;
+    ok(await core.call('goal.create', { workspaceId, intent: blockedIntent }, member.session));
+
+    const allowedIntent = `Allowed Goal ${randomUUID()}`;
+    ok(await core.call('goal.create', { workspaceId, intent: allowedIntent }, owner.session));
+    await expect
+      .poll(() => timesAsked(allowedIntent), { timeout: 20_000 })
+      .toBeGreaterThanOrEqual(1);
+    await delay(500);
+    expect(timesAsked(blockedIntent)).toBe(0);
+  });
+
+  it('restricts server-wide credential listing and revoking other Users credentials while keeping own credential revocation open', async () => {
+    // A-POL-39, A-POL-75
+    const core = await openDeployment();
+    const { administrator, owner, member } = seed.team;
+    await issueToken(core, administrator, owner, { scope: 'server-admin' });
+    const memberToken = await issueToken(core, administrator, member, { scope: 'user' });
+    const adminOwnToken = await issueToken(core, administrator, administrator, { scope: 'user' });
+    const memberBearer = { authorization: `Bearer ${memberToken.token}` };
+    const adminOwnBearer = { authorization: `Bearer ${adminOwnToken.token}` };
+
+    const statement = serverUserProhibition(
+      'restrict-admin-api-call-credentials',
+      administrator.userId,
+      administrator.userId,
+      ['api.call']
+    );
+    const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, statement],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+
+    const listed = ok(await core.call('credential.list', {}, administrator.session)) as {
+      canManageServerCredentials: boolean;
+      canManageOperationsDelegation: boolean;
+      items: { kind: string; id: string }[];
+    };
+    expect(listed.canManageServerCredentials).toBe(false);
+    expect(listed.canManageOperationsDelegation).toBe(false);
+    expect(listed.items.some((item) => item.id === memberToken.tokenId)).toBe(false);
+    expect(listed.items.some((item) => item.kind === 'nanohost-transport')).toBe(false);
+    expect(listed.items.some((item) => item.id === adminOwnToken.tokenId)).toBe(true);
+
+    // Revoking another person's token is refused and leaves it usable.
+    const revokeOther = await core.call(
+      'credential.revoke',
+      { kind: 'access-token', id: memberToken.tokenId },
+      administrator.session
+    );
+    expect(revokeOther.status, revokeOther.raw).toBe(403);
+    expect(revokeOther.body.code).toBe('workspace_access_denied');
+    ok(await core.call('workspace.list', {}, memberBearer));
+
+    // Revoking one's own token remains open.
+    ok(
+      await core.call(
+        'credential.revoke',
+        { kind: 'access-token', id: adminOwnToken.tokenId },
+        administrator.session
+      )
+    );
+    expect((await core.call('workspace.list', {}, adminOwnBearer)).status).toBe(401);
+  });
+
+  it('refuses disabling the last active person who can change Policy while a restriction is active, while still allowing disabling restricted accounts', async () => {
+    // A-POL-39, A-POL-75
+    const expectedDisableLockoutText =
+      'If this person is disabled, nobody could change the Policy any more. First withdraw the restriction of another active person, or register one more person.';
+
+    // Without an active restriction, user.disable stays unchanged.
+    const unrestrictedCore = await openDeployment();
+    ok(
+      await unrestrictedCore.call(
+        'user.disable',
+        { targetUserId: seed.team.member.userId },
+        seed.team.administrator.session
+      )
+    );
+    await unrestrictedCore.stop();
+
+    // With an active restriction: owner holds server-admin (for api.call) but is restricted from turn.run,
+    // member and outsider are restricted from turn.run, leaving only administrator able to change Policy.
+    const core = await openDeployment();
+    const { administrator, owner, member, outsider } = seed.team;
+    await issueToken(core, administrator, owner, { scope: 'server-admin' });
+    const ownerAdmin = await openSession(core, 'owner', 'sign-in');
+
+    const restrictOwner = serverUserProhibition(
+      'restrict-owner-turn-run-disable-guard',
+      administrator.userId,
+      owner.userId,
+      ['turn.run']
+    );
+    const restrictMember = serverUserProhibition(
+      'restrict-member-turn-run-disable-guard',
+      administrator.userId,
+      member.userId,
+      ['turn.run']
+    );
+    const restrictOutsider = serverUserProhibition(
+      'restrict-outsider-turn-run-disable-guard',
+      administrator.userId,
+      outsider.userId,
+      ['turn.run']
+    );
+    const applyRestrictions = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, restrictOwner, restrictMember, restrictOutsider],
+    }));
+    ok(
+      await core.call(
+        'administration.configuration-apply',
+        applyRestrictions,
+        administrator.session
+      )
+    );
+
+    // Disabling a restricted account always works.
+    ok(await core.call('user.disable', { targetUserId: member.userId }, ownerAdmin.session));
+
+    // Disabling the last active person who could change Policy is refused with 409 policy_no_administrator_left.
+    const refusedDisable = await core.call(
+      'user.disable',
+      { targetUserId: administrator.userId },
+      ownerAdmin.session
+    );
+    expect(refusedDisable.status, refusedDisable.raw).toBe(409);
+    expect(refusedDisable.body).toMatchObject({
+      code: 'policy_no_administrator_left',
+      message: expectedDisableLockoutText,
+    });
+    expect(ok(await core.call('caller.read', {}, administrator.session)).userId).toBe(
+      administrator.userId
+    );
+
+    // After withdrawing owner's restriction, another active person can change Policy, so disabling administrator succeeds.
+    const withdrawOwner = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: document.statements.filter(
+        (entry: { id: string }) => entry.id !== restrictOwner.id
+      ),
+    }));
+    ok(await core.call('administration.configuration-apply', withdrawOwner, administrator.session));
+    ok(await core.call('user.disable', { targetUserId: administrator.userId }, ownerAdmin.session));
   });
 });

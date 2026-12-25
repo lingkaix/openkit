@@ -80,7 +80,7 @@ docker run --rm --entrypoint openkit-operator \
   --confirm issue-server-admin-token:user_example:<future-expiry-ISO8601>
 ```
 
-Use the deployment's named volume instead of the first bind mount when it owns `/data/openkit`. The command refuses a held data-root lock and never stops NanoCore. Do not run it against a live mount, print or inspect the recovery envelope, or reuse an output path for a different owner or expiry. Pass the complete `0600` envelope directly through stdin to the bundled Skill's `credential.store`; only its Token enters endpoint credential storage. When the command cannot create, open, inspect or parse the envelope file, it refuses and writes the operator event `admin_recovery_replaced_error` with the failed stage and a redacted cause.
+Use the deployment's named volume instead of the first bind mount when it owns `/data/openkit`. The command refuses a held data-root lock and never stops NanoCore. Do not run it against a live mount, print or inspect the recovery envelope, or reuse an output path for a different owner or expiry. Pass the complete `0600` envelope directly through stdin to the bundled Skill's `credential.store`; only its Token enters endpoint credential storage. If the last unrestricted administrator loses their administrator credential through revocation or expiry while a Server Policy restriction is active, use this offline recovery command to issue a new administrator credential to an active unrestricted User. When the command cannot create, open, inspect or parse the envelope file, it refuses and writes the operator event `admin_recovery_replaced_error` with the failed stage and a redacted cause.
 
 ## Vault Startup
 

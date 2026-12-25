@@ -25,15 +25,20 @@ import { listUsableDeploymentAdminsOffMain } from '../auth/identity-storage.js';
 import {
   authorizedWorkspaceSet,
   authorizeWorkspace,
+  currentWorkspaceAuthority,
   evaluateProductAuthorization,
   isCanonicalUserActive,
+  isCanonicalUserOperationAuthorized,
   isCurrentDeploymentAdministrator,
 } from '../auth/operation-authorizer.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { loadBootPolicyKernel } from '../bootstrap/policy.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
+  compileServerPolicy,
+  EMPTY_COMPILED_SERVER_POLICY,
   readAdmittedServerPolicy,
+  registerLoadedServerPolicy,
   runWithAdmittedPolicySnapshot,
 } from '../policy/admitted-document.js';
 import { preparePolicyConfiguration } from '../policy/configuration.js';
@@ -58,8 +63,10 @@ import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
 
 const roots: string[] = [];
 const handles: Database.Database[] = [];
+const cleanups: (() => void)[] = [];
 
 afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) cleanup();
   for (const sqlite of handles.splice(0)) {
     if (sqlite.open) sqlite.close();
   }
@@ -77,6 +84,7 @@ function createRoot(prefix: string): string {
 
 function setupCoreWithUserAndWorkspace(prefix: string) {
   const dataRoot = createRoot(prefix);
+  cleanups.push(registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY));
   const coreDb = openCoreDb(dataRoot);
   handles.push(coreDb.sqlite);
   applyMigrations(coreDb);
@@ -610,7 +618,135 @@ describe('Policy Tier 1 storage contracts', () => {
           )
         ).toThrow(expect.objectContaining({ code: 'policy_admission_unavailable', status: 503 }));
       });
+
+      // Unadmitted or unreadable Server Policy fails closed with typed 503 across all 4 evaluators.
+      const unadmittedPolicy = compileServerPolicy({
+        schemaVersion: 1,
+        statements: [
+          {
+            id: 'unadmitted-prohibit',
+            kind: 'permission',
+            state: 'active',
+            effect: 'prohibit',
+            grant: { kind: 'ordinary' },
+            author: { kind: 'human', id: ownerUserId },
+            authority: { kind: 'human', userId: ownerUserId },
+            authoredAt: new Date().toISOString(),
+            scope: {
+              subjects: [{ kind: 'human', id: ownerUserId }],
+              actions: ['workspace.read'],
+              resources: [
+                {
+                  kind: 'container',
+                  container: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+                },
+              ],
+            },
+            lifetime: {
+              anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+            },
+          },
+        ],
+      });
+      const invalidPolicy = compileServerPolicy({ schemaVersion: 999, statements: 'bad' });
+      for (const broken of [unadmittedPolicy, invalidPolicy]) {
+        runWithAdmittedPolicySnapshot(
+          { dataRoot, admittedRevisions: new Set(), writes: 0, serverPolicy: broken },
+          () => {
+            const expected503 = expect.objectContaining({
+              code: 'policy_admission_unavailable',
+              status: 503,
+            });
+            expect(() =>
+              evaluateProductAuthorization(
+                ownerOnly,
+                localActor,
+                { kind: 'server' },
+                'workspace.configure',
+                true
+              )
+            ).toThrow(expected503);
+            expect(() =>
+              isCanonicalUserOperationAuthorized(ownerOnly, localActor, 'api.call', false)
+            ).toThrow(expected503);
+          }
+        );
+      }
     });
+
+    await withWorkerWorkspaceMembership(ownerOnly, { mode: 'all', actor: localActor }, () => {
+      const unadmittedPolicy = compileServerPolicy({
+        schemaVersion: 1,
+        statements: [
+          {
+            id: 'unadmitted-ws-prohibit',
+            kind: 'permission',
+            state: 'active',
+            effect: 'prohibit',
+            grant: { kind: 'ordinary' },
+            author: { kind: 'human', id: ownerUserId },
+            authority: { kind: 'human', userId: ownerUserId },
+            authoredAt: new Date().toISOString(),
+            scope: {
+              subjects: [{ kind: 'human', id: ownerUserId }],
+              actions: ['workspace.read'],
+              resources: [
+                {
+                  kind: 'container',
+                  container: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+                },
+              ],
+            },
+            lifetime: {
+              anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+            },
+          },
+        ],
+      });
+      const invalidPolicy = compileServerPolicy({ schemaVersion: 999, statements: 'bad' });
+      for (const broken of [unadmittedPolicy, invalidPolicy]) {
+        runWithAdmittedPolicySnapshot(
+          { dataRoot, admittedRevisions: new Set(), writes: 0, serverPolicy: broken },
+          () => {
+            const expected503 = expect.objectContaining({
+              code: 'policy_admission_unavailable',
+              status: 503,
+            });
+            expect(() =>
+              authorizeWorkspace(ownerOnly, localActor, workspaceId, {
+                mutating: false,
+                policyOperation: 'workspace.read',
+              })
+            ).toThrow(expected503);
+            expect(() =>
+              currentWorkspaceAuthority(
+                ownerOnly,
+                workspaceId,
+                { kind: 'user', id: ownerUserId },
+                'workspace.read',
+                true,
+                localActor
+              )
+            ).toThrow(expected503);
+          }
+        );
+      }
+    });
+
+    // Unregistered dataRoot (no loaded RuntimeConfigManager) must fail closed with typed 503, never read disk.
+    for (const cleanup of cleanups.splice(0)) cleanup();
+    await withWorkerWorkspaceMembership(ownerOnly, { mode: 'all', actor: localActor }, () => {
+      expect(() =>
+        evaluateProductAuthorization(
+          ownerOnly,
+          localActor,
+          { kind: 'server' },
+          'workspace.configure',
+          true
+        )
+      ).toThrow(expect.objectContaining({ code: 'policy_admission_unavailable', status: 503 }));
+    });
+    cleanups.push(registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY));
 
     // Usable administrator counting excludes local users in server mode and excludes admins without an active personal Workspace.
     const localOnlyUserId = allocateEntityId('usr');
@@ -1083,6 +1219,7 @@ describe('Policy Tier 1 storage contracts', () => {
             changes: { proposed: proposedActivePolicy, rationale: 'Activate shadow gate' },
           },
           actor: localActor,
+          mode: 'local',
           coreDb: ownerOnly,
           files: fakeFiles as never,
           loadedPolicy: currentShadowPolicy,
@@ -1149,6 +1286,9 @@ describe('Policy Tier 1 storage contracts', () => {
       },
     });
 
+    coreDb.sqlite
+      .prepare("UPDATE users SET kind = 'local', personal_workspace_id = ? WHERE id = ?")
+      .run(workspaceId, ownerUserId);
     prepareSpy.mockClear();
     wsPrepareSpy.mockClear();
     await withWorkerWorkspaceMembership(ownerOnly, { mode: 'all', actor: localActor }, async () => {
@@ -1160,11 +1300,67 @@ describe('Policy Tier 1 storage contracts', () => {
           changes: { proposed: proposedActivePolicy, rationale: 'Activate shadow gate' },
         },
         actor: localActor,
+        mode: 'local',
         coreDb: ownerOnly,
         files: fakeFiles as never,
         loadedPolicy: currentShadowPolicy,
       });
       expect(prepared.policyProposal.validation).toBe('valid');
+
+      // Ineffective resource container on a Server Policy prohibition emits a plan warning.
+      const ineffectiveProposal = await preparePolicyConfiguration({
+        request: {
+          targetFamily: 'policy',
+          targetId: 'server',
+          expectedRevision: 'rev-1',
+          changes: {
+            proposed: {
+              schemaVersion: 1,
+              statements: [
+                ...currentShadowPolicy.statements,
+                {
+                  id: 'ineffective-launch-on-user',
+                  kind: 'permission',
+                  state: 'active',
+                  effect: 'prohibit',
+                  grant: { kind: 'ordinary' },
+                  author: { kind: 'human', id: ownerUserId },
+                  authority: { kind: 'human', userId: ownerUserId },
+                  authoredAt: nowIso,
+                  scope: {
+                    subjects: [{ kind: 'human', id: ownerUserId }],
+                    actions: ['runtime.launch'],
+                    resources: [
+                      {
+                        kind: 'container',
+                        container: {
+                          owner: { kind: 'user', userId: ownerUserId },
+                          kind: 'user',
+                          id: ownerUserId,
+                        },
+                      },
+                    ],
+                  },
+                  lifetime: {
+                    anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+                  },
+                },
+              ],
+            },
+            rationale: 'Test ineffective scope warning',
+          },
+        },
+        actor: localActor,
+        mode: 'local',
+        coreDb: ownerOnly,
+        files: fakeFiles as never,
+        loadedPolicy: currentShadowPolicy,
+      });
+      expect(ineffectiveProposal.plan.warnings).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ code: 'policy_restriction_ineffective_scope' }),
+        ])
+      );
     });
     expect(prepareSpy).not.toHaveBeenCalled();
     expect(wsPrepareSpy).not.toHaveBeenCalled();

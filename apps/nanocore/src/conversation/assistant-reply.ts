@@ -62,6 +62,10 @@ export function createAssistantReplies(
             mutating: true,
             policyOperation: 'turn.run',
           }) !== null &&
+          authorizeWorkspace(admission, actor, workspaceId, {
+            mutating: true,
+            policyOperation: 'llm.gateway.use',
+          }) !== null &&
           PolicyInterception.isConversationAvailable({
             coreDb: admission,
             policy: runtimeConfig.current().openKitConfig.policy?.mediation,

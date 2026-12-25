@@ -1470,3 +1470,92 @@ export interface ProductPolicyInput {
     readonly anchorCurrent: (anchor: PolicyBindingV1['lifetime']['anchor']) => boolean;
   };
 }
+
+/**
+ * Whether one active person with an active owned personal Workspace could complete the full public
+ * Policy-change path under `serverPolicy` once they hold an administrator credential.
+ *
+ * Shared by Policy-change lockout prevention (`preparePolicyConfiguration`) and `user.disable`.
+ */
+export function canPersonChangePolicy(input: {
+  readonly userId: string;
+  readonly personalWorkspaceId: string;
+  readonly serverPolicy: { readonly document: PolicyDocumentV1; readonly now: number };
+}): boolean {
+  const facts = {
+    userId: input.userId,
+    activeUser: true,
+    administrator: true,
+    credential: {
+      kind: 'session' as const,
+      current: true,
+      workspaceBound: true,
+      readOnly: false,
+    },
+  };
+  const personalWorkspace = {
+    kind: 'workspace' as const,
+    workspaceId: input.personalWorkspaceId,
+    active: true,
+    membership: 'owner' as const,
+  };
+  const { serverPolicy } = input;
+  return (
+    evaluatePolicyKernel({
+      facts,
+      target: { kind: 'server' },
+      operation: 'workspace.configure',
+      mutating: true,
+      serverPolicy,
+    }).effect === 'allow' &&
+    evaluatePolicyKernel({
+      facts,
+      target: { kind: 'server' },
+      operation: 'turn.run',
+      mutating: false,
+      serverPolicy,
+    }).effect === 'allow' &&
+    evaluatePolicyKernel({
+      facts,
+      target: { kind: 'server' },
+      operation: 'llm.gateway.use',
+      mutating: false,
+      serverPolicy,
+    }).effect === 'allow' &&
+    evaluatePolicyKernel({
+      facts,
+      target: personalWorkspace,
+      operation: 'turn.run',
+      mutating: true,
+      serverPolicy,
+    }).effect === 'allow' &&
+    evaluatePolicyKernel({
+      facts,
+      target: personalWorkspace,
+      operation: 'llm.gateway.use',
+      mutating: true,
+      serverPolicy,
+    }).effect === 'allow' &&
+    evaluatePolicyKernel({
+      facts,
+      target: personalWorkspace,
+      operation: 'workspace.read',
+      mutating: false,
+      serverPolicy,
+    }).effect === 'allow' &&
+    evaluatePolicyKernel({
+      facts,
+      target: personalWorkspace,
+      operation: 'thread.read',
+      mutating: false,
+      serverPolicy,
+    }).effect === 'allow' &&
+    evaluatePolicyKernel({
+      facts,
+      target: personalWorkspace,
+      operation: 'artifact.read',
+      mutating: false,
+      serverPolicy,
+    }).effect === 'allow'
+  );
+}

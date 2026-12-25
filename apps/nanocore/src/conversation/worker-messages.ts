@@ -87,6 +87,7 @@ export function createWorkerMessages(admission: TurnAdmission, nameNewThread: Na
           nameNewThread({
             ...{ workspaceId, threadId: work.threadId, words: input },
             actor: message.actorRef,
+            requestActor: actor,
           });
         // A repeat hands over a Turn that the first request stored and could not hand over.
         if (facts || work.status === 'pending')
