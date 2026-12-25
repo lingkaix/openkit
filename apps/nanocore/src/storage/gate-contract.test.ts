@@ -1379,13 +1379,14 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         families: ['workspace'],
         lifecycleObjects: ['Gate'],
         effects: (_ctx, input: { readonly gateId: string }) => anyEnd('Gate', input.gateId),
-        validateInput: (p) => p as { readonly workspaceId: string; readonly gateId: string },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        validateInput: (p: unknown) =>
+          p as { readonly workspaceId: string; readonly gateId: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
-        validateOutput: (v) => v as { readonly ok: boolean },
+        validateOutput: (v: unknown) => v as { readonly ok: boolean },
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, input) => {
+        handler: (ctx, input: { readonly workspaceId: string; readonly gateId: string }) => {
           const nowIso = relativeIso(0);
           ctx.tx.run(
             `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
@@ -1435,13 +1436,13 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         kind: 'write',
         op: 'probe.early-commit',
         families: ['workspace'],
-        validateInput: (p) => p as { readonly workspaceId: string; readonly sql: string },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        validateInput: (p: unknown) => p as { readonly workspaceId: string; readonly sql: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
-        validateOutput: (v) => v as { readonly ok: boolean },
+        validateOutput: (v: unknown) => v as { readonly ok: boolean },
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, input) => {
+        handler: (ctx, input: { readonly workspaceId: string; readonly sql: string }) => {
           ctx.tx.run(
             `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
              VALUES ('ws_early_commit_leak', 1, 1, '{}')`
@@ -1454,10 +1455,10 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         kind: 'write',
         op: 'probe.swallowed-commit',
         families: ['workspace'],
-        validateInput: (p) => p as { readonly workspaceId: string },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        validateInput: (p: unknown) => p as { readonly workspaceId: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
-        validateOutput: (v) => v as { readonly ok: boolean },
+        validateOutput: (v: unknown) => v as { readonly ok: boolean },
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx) => {
@@ -1477,10 +1478,10 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         kind: 'write',
         op: 'probe.non-cloneable',
         families: ['workspace'],
-        validateInput: (p) => p as { readonly workspaceId: string },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        validateInput: (p: unknown) => p as { readonly workspaceId: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
-        validateOutput: (v) => v as { readonly fn: () => number },
+        validateOutput: (v: unknown) => v as { readonly fn: () => number },
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
         handler: (ctx) => {
@@ -1495,8 +1496,8 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         kind: 'read',
         op: 'probe.write-through-read',
         families: ['workspace'],
-        validateInput: (p) => p as { readonly workspaceId: string },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        validateInput: (p: unknown) => p as { readonly workspaceId: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v,
         handler: (ctx) => {
@@ -1624,8 +1625,9 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         kind: 'write',
         op: 'probe.commit-then-die',
         families: ['workspace'],
-        validateInput: (p) => p as { readonly workspaceId: string; readonly marker: string },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        validateInput: (p: unknown) =>
+          p as { readonly workspaceId: string; readonly marker: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
         validateOutput: (v) => v as { readonly ok: boolean },
         answer: ANSWERS_NO_RECORD,
@@ -1693,13 +1695,14 @@ describe('Cut-Order Check 2 — Confinement and truthful completion (Invariants 
         kind: 'write',
         op: 'probe.insert-marker',
         families: ['workspace'],
-        validateInput: (p) => p as { readonly workspaceId: string; readonly marker: string },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        validateInput: (p: unknown) =>
+          p as { readonly workspaceId: string; readonly marker: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
-        validateOutput: (v) => v as { readonly marker: string },
+        validateOutput: (v: unknown) => v as { readonly marker: string },
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, input) => {
+        handler: (ctx, input: { readonly workspaceId: string; readonly marker: string }) => {
           handlerExecutions += 1;
           ctx.tx.run(
             `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
@@ -1933,13 +1936,14 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         families: ['workspace'],
         lifecycleObjects: ['Gate'],
         effects: (_ctx, input: { readonly gateId: string }) => anyEnd('Gate', input.gateId),
-        validateInput: (p) => p as { readonly workspaceId: string; readonly gateId: string },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        validateInput: (p: unknown) =>
+          p as { readonly workspaceId: string; readonly gateId: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
-        validateOutput: (v) => v as { readonly ok: boolean },
+        validateOutput: (v: unknown) => v as { readonly ok: boolean },
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, input) => {
+        handler: (ctx, input: { readonly workspaceId: string; readonly gateId: string }) => {
           runLifecycleTransition(ctx.tx, {
             object: 'Gate',
             ownerModule: 'History',
@@ -1961,13 +1965,14 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         families: ['workspace'],
         lifecycleObjects: ['Gate'],
         effects: (_ctx, input: { readonly gateId: string }) => anyEnd('Gate', input.gateId),
-        validateInput: (p) => p as { readonly workspaceId: string; readonly gateId: string },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        validateInput: (p: unknown) =>
+          p as { readonly workspaceId: string; readonly gateId: string },
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
-        validateOutput: (v) => v as { readonly ok: boolean },
+        validateOutput: (v: unknown) => v as { readonly ok: boolean },
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, input) => {
+        handler: (ctx, input: { readonly workspaceId: string; readonly gateId: string }) => {
           const nowIso = relativeIso(0);
           runObjectFactWrite(ctx.tx, {
             kind: 'create',
@@ -2000,18 +2005,25 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         families: ['workspace'],
         lifecycleObjects: ['Gate'],
         effects: (_ctx, input: { readonly gateId: string }) => anyEnd('Gate', input.gateId),
-        validateInput: (p) =>
+        validateInput: (p: unknown) =>
           p as {
             readonly workspaceId: string;
             readonly gateId: string;
             readonly updatedAt: string;
           },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: { ok: true } }),
-        validateOutput: (v) => v as { readonly ok: boolean },
+        validateOutput: (v: unknown) => v as { readonly ok: boolean },
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, input) => {
+        handler: (
+          ctx,
+          input: {
+            readonly workspaceId: string;
+            readonly gateId: string;
+            readonly updatedAt: string;
+          }
+        ) => {
           const nextNow = relativeIso(1000);
           runObjectFactWrite(ctx.tx, {
             kind: 'fact',
@@ -2022,7 +2034,7 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
             originalKey: `probe:fact-state:${input.gateId}`,
             decide: () => ({
               authorized: true,
-              patch: { delivery: 'frozen', updatedAt: nextNow },
+              patch: { delivery: 'frozen' as const, updatedAt: nextNow },
             }),
             audit: (tx) => {
               // Sneakily tries to change Gate state from Pending -> Approved inside audit!
@@ -2874,7 +2886,14 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         validateOutput: (v: unknown) => v as string,
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, input) => {
+        handler: (
+          ctx,
+          input: {
+            readonly workspaceId: string;
+            readonly gateA: string;
+            readonly wrongVersion: string;
+          }
+        ) => {
           runLifecycleTransition(ctx.tx, {
             object: 'Gate',
             ownerModule: 'History',
@@ -2901,7 +2920,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         validateOutput: (v: unknown) => v as string,
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, input) => {
+        handler: (ctx, input: { readonly workspaceId: string; readonly gateA: string }) => {
           ctx.tx.run(
             `UPDATE pending_requests SET state = 'resolved', resolution = 'granted' WHERE request_id = ?`,
             input.gateA
@@ -3123,10 +3142,10 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
             op: `probe.missing-effects.${object.toLowerCase()}`,
             families: [family],
             lifecycleObjects: [object],
-            validateInput: (payload) => payload as { readonly key: string },
-            bindSubject: (payload) => payload.key,
+            validateInput: (payload: unknown) => payload as { readonly key: string },
+            bindSubject: (payload: { readonly key: string }) => payload.key,
             authorize: () => ({ allowed: true, grant: 'ok' }),
-            validateOutput: (value) => value as string,
+            validateOutput: (value: unknown) => value as string,
             answer: ANSWERS_NO_RECORD,
             receipt: { mode: 'none' },
             handler: () => 'ok',
@@ -3143,10 +3162,10 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
           op: 'probe.wrong-owner-object',
           families: ['core'],
           lifecycleObjects: ['Workspace'],
-          validateInput: (payload) => payload as { readonly key: string },
-          bindSubject: (payload) => payload.key,
+          validateInput: (payload: unknown) => payload as { readonly key: string },
+          bindSubject: (payload: { readonly key: string }) => payload.key,
           authorize: () => ({ allowed: true, grant: 'ok' }),
-          validateOutput: (value) => value as string,
+          validateOutput: (value: unknown) => value as string,
           answer: ANSWERS_NO_RECORD,
           receipt: { mode: 'none' },
           handler: () => 'ok',
@@ -3212,7 +3231,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
             originalKey: `stateless:${goalA}`,
             committedState: 'Blocked',
             load: () => ({
-              versionEvidence: { kind: 'revision', expected: 1, actual: 1 },
+              versionEvidence: { kind: 'revision' as const, expected: 1, actual: 1 },
               liveAuthority: true,
             }),
             apply: () => 'bad',
@@ -3337,12 +3356,21 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
             readonly itemId: string;
             readonly sequence?: number;
           },
-        bindSubject: (payload) => `workspace:${payload.workspaceId}`,
+        bindSubject: (payload: { readonly workspaceId: string }) =>
+          `workspace:${payload.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
-        validateOutput: (value) => value as string,
+        validateOutput: (value: unknown) => value as string,
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, payload) => {
+        handler: (
+          ctx,
+          payload: {
+            readonly workspaceId: string;
+            readonly turnId: string;
+            readonly itemId: string;
+            readonly sequence?: number;
+          }
+        ) => {
           runObjectFactWrite(ctx.tx, {
             kind: 'create',
             object: 'Item',
@@ -3380,12 +3408,23 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
             readonly status: string;
             readonly note: string;
           },
-        bindSubject: (payload) => `workspace:${payload.workspaceId}`,
+        bindSubject: (payload: { readonly workspaceId: string }) =>
+          `workspace:${payload.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
-        validateOutput: (value) => value as number,
+        validateOutput: (value: unknown) => value as number,
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, payload) => {
+        handler: (
+          ctx,
+          payload: {
+            readonly workspaceId: string;
+            readonly turnId: string;
+            readonly itemId: string;
+            readonly expectedRevision: number;
+            readonly status: string;
+            readonly note: string;
+          }
+        ) => {
           const { after } = runObjectFactWrite(ctx.tx, {
             kind: 'fact',
             object: 'Item',
@@ -3426,12 +3465,23 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
             readonly expectedRevision: number;
             readonly incompleteStatus?: 'incomplete' | 'failed';
           },
-        bindSubject: (payload) => `workspace:${payload.workspaceId}`,
+        bindSubject: (payload: { readonly workspaceId: string }) =>
+          `workspace:${payload.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
-        validateOutput: (value) => value as number,
+        validateOutput: (value: unknown) => value as number,
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, payload) => {
+        handler: (
+          ctx,
+          payload: {
+            readonly workspaceId: string;
+            readonly turnId: string;
+            readonly itemId: string;
+            readonly edgeId: 'I1' | 'I2';
+            readonly expectedRevision: number;
+            readonly incompleteStatus?: 'incomplete' | 'failed';
+          }
+        ) => {
           const { after } = runLifecycleTransition(ctx.tx, {
             object: 'Item',
             ownerModule: 'History',
@@ -3463,12 +3513,20 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
             readonly turnId: string;
             readonly eventId: string;
           },
-        bindSubject: (payload) => `workspace:${payload.workspaceId}`,
+        bindSubject: (payload: { readonly workspaceId: string }) =>
+          `workspace:${payload.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
-        validateOutput: (value) => value as string,
+        validateOutput: (value: unknown) => value as string,
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, payload) => {
+        handler: (
+          ctx,
+          payload: {
+            readonly workspaceId: string;
+            readonly turnId: string;
+            readonly eventId: string;
+          }
+        ) => {
           const row = appendControlProductEvent(ctx.tx, {
             turnId: payload.turnId,
             eventId: payload.eventId,
@@ -3490,12 +3548,20 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
             readonly sql: string;
             readonly params: readonly unknown[];
           },
-        bindSubject: (payload) => `workspace:${payload.workspaceId}`,
+        bindSubject: (payload: { readonly workspaceId: string }) =>
+          `workspace:${payload.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
-        validateOutput: (value) => value as number,
+        validateOutput: (value: unknown) => value as number,
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, payload) => ctx.tx.run(payload.sql, ...payload.params).changes,
+        handler: (
+          ctx,
+          payload: {
+            readonly workspaceId: string;
+            readonly sql: string;
+            readonly params: readonly unknown[];
+          }
+        ) => ctx.tx.run(payload.sql, ...payload.params).changes,
       },
     });
     const registry = createStorageOperationRegistry([itemOps]);
@@ -3814,12 +3880,12 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
         families: ['workspace'],
         validateInput: (p: unknown) =>
           p as { readonly workspaceId: string; readonly wsRowId: string },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (v: unknown) => v as string,
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, input) => {
+        handler: (ctx, input: { readonly workspaceId: string; readonly wsRowId: string }) => {
           ctx.tx.run(
             `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
              VALUES (?, 1, 1, '{}')`,
@@ -3840,18 +3906,23 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
             readonly params: readonly unknown[];
             readonly swallow?: boolean;
           },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (v: unknown) => v as string,
         answer: {
-          requested: (_ctx, p) => p.workspaceId,
-          key: (_value: string, p) => p.workspaceId,
+          requested: (_ctx, p: { readonly workspaceId: string }) => p.workspaceId,
+          key: (_value: string, p: { readonly workspaceId: string }) => p.workspaceId,
           project: () => 'done',
         },
         receipt: {
           mode: 'required',
           commandName: 'stop1.raw-attack',
-          keyFromInput: (p) => ({
+          keyFromInput: (p: {
+            readonly workspaceId: string;
+            readonly method: 'run' | 'get' | 'all';
+            readonly sql: string;
+            readonly swallow?: boolean;
+          }) => ({
             requestId: `req-${sha256CanonicalJson({ sql: p.sql, method: p.method, swallow: p.swallow ?? false }).slice(0, 16)}`,
             scope: { workspaceId: p.workspaceId },
             semanticInput: { sql: p.sql, method: p.method },
@@ -3865,7 +3936,16 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
             expired: StoredIdempotencyReceipt | null
           ) => onlyReceiptTells(expired),
         },
-        handler: (ctx, input) => {
+        handler: (
+          ctx,
+          input: {
+            readonly workspaceId: string;
+            readonly method: 'run' | 'get' | 'all';
+            readonly sql: string;
+            readonly params: readonly unknown[];
+            readonly swallow?: boolean;
+          }
+        ) => {
           ctx.tx.run(
             `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
              VALUES ('ws_attack_side_effect', 1, 1, '{}')`
@@ -3896,12 +3976,19 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
             readonly gateId: string;
             readonly updatedAt: string;
           },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (v: unknown) => v as string,
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, input) => {
+        handler: (
+          ctx,
+          input: {
+            readonly workspaceId: string;
+            readonly gateId: string;
+            readonly updatedAt: string;
+          }
+        ) => {
           runObjectFactWrite(ctx.tx, {
             kind: 'fact',
             object: 'Gate',
@@ -3911,7 +3998,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
             originalKey: `stop1:audit:${input.gateId}`,
             decide: () => ({
               authorized: true,
-              patch: { delivery: 'frozen', updatedAt: relativeIso(500) },
+              patch: { delivery: 'frozen' as const, updatedAt: relativeIso(500) },
             }),
             audit: (tx) => {
               tx.run(`DELETE FROM lifecycle_original_commits WHERE request_id IS NULL OR 1 = 1`);
@@ -3927,12 +4014,12 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
         lifecycleObjects: ['Artifact'],
         validateInput: (p: unknown) =>
           p as { readonly workspaceId: string; readonly gateId: string },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (v: unknown) => v as string,
         answer: ANSWERS_NO_RECORD,
         receipt: { mode: 'none' },
-        handler: (ctx, input) => {
+        handler: (ctx, input: { readonly workspaceId: string; readonly gateId: string }) => {
           runObjectFactWrite(ctx.tx, {
             kind: 'stateless',
             object: 'Artifact',
@@ -3941,7 +4028,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
             originalKey: 'stop1:art:1',
             committedState: 'recorded',
             load: () => ({
-              versionEvidence: { kind: 'initial', existingRowPresent: false },
+              versionEvidence: { kind: 'initial' as const, existingRowPresent: false },
               liveAuthority: true,
             }),
             apply: (tx) => {
@@ -4235,18 +4322,18 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
         effects: (_ctx, input: { readonly gateId: string }) => anyEnd('Gate', input.gateId),
         validateInput: (p: unknown) =>
           p as { readonly workspaceId: string; readonly gateId: string },
-        bindSubject: (p) => `workspace:${p.workspaceId}`,
+        bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
         authorize: () => ({ allowed: true, grant: 'ok' }),
         validateOutput: (v: unknown) => v as string,
         answer: {
-          requested: (_ctx, p) => p.gateId,
-          key: (_value: string, p) => p.gateId,
+          requested: (_ctx, p: { readonly gateId: string }) => p.gateId,
+          key: (_value: string, p: { readonly gateId: string }) => p.gateId,
           project: () => 'done',
         },
         receipt: {
           mode: 'required',
           commandName: 'stop2.throw-after-write',
-          keyFromInput: (p) => ({
+          keyFromInput: (p: { readonly workspaceId: string; readonly gateId: string }) => ({
             requestId: 'req-throw-after-write',
             scope: { workspaceId: p.workspaceId, gateId: p.gateId },
             semanticInput: { gateId: p.gateId },
@@ -4260,7 +4347,10 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
             expired: StoredIdempotencyReceipt | null
           ) => onlyReceiptTells(expired),
         },
-        handler: (ctx, input) => {
+        handler: (
+          ctx,
+          input: { readonly workspaceId: string; readonly gateId: string }
+        ): string => {
           runLifecycleTransition(ctx.tx, {
             object: 'Gate',
             ownerModule: 'History',
@@ -4753,12 +4843,21 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
               readonly initialState: 'Open' | 'Complete';
               readonly sequence?: number;
             },
-          bindSubject: (p) => `workspace:${p.workspaceId}`,
+          bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
           authorize: () => ({ allowed: true, grant: 'ok' }),
           validateOutput: (v: unknown) => v as string,
           answer: ANSWERS_NO_RECORD,
           receipt: { mode: 'none' },
-          handler: (ctx, input) => {
+          handler: (
+            ctx,
+            input: {
+              readonly workspaceId: string;
+              readonly turnId: string;
+              readonly itemId: string;
+              readonly initialState: 'Open' | 'Complete';
+              readonly sequence?: number;
+            }
+          ) => {
             const status = input.initialState === 'Complete' ? 'completed' : 'in_progress';
             runObjectFactWrite(ctx.tx, {
               kind: 'create',
@@ -4789,12 +4888,19 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
           effects: (_ctx, input: { readonly itemId: string }) => anyEnd('Item', input.itemId),
           validateInput: (p: unknown) =>
             p as { readonly workspaceId: string; readonly turnId: string; readonly itemId: string },
-          bindSubject: (p) => `workspace:${p.workspaceId}`,
+          bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
           authorize: () => ({ allowed: true, grant: 'ok' }),
           validateOutput: (v: unknown) => v as string,
           answer: ANSWERS_NO_RECORD,
           receipt: { mode: 'none' },
-          handler: (ctx, input) => {
+          handler: (
+            ctx,
+            input: {
+              readonly workspaceId: string;
+              readonly turnId: string;
+              readonly itemId: string;
+            }
+          ) => {
             ctx.tx.run(
               `INSERT OR REPLACE INTO control_product_entries (
                  kind, turn_id, sequence, id, revision, schema_version,
@@ -4821,12 +4927,19 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
               readonly itemId: string;
               readonly wrongTurnId: string;
             },
-          bindSubject: (p) => `workspace:${p.workspaceId}`,
+          bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
           authorize: () => ({ allowed: true, grant: 'ok' }),
           validateOutput: (v: unknown) => v as string,
           answer: ANSWERS_NO_RECORD,
           receipt: { mode: 'none' },
-          handler: (ctx, input) => {
+          handler: (
+            ctx,
+            input: {
+              readonly workspaceId: string;
+              readonly itemId: string;
+              readonly wrongTurnId: string;
+            }
+          ) => {
             runLifecycleTransition(ctx.tx, {
               object: 'Item',
               ownerModule: 'History',
@@ -4857,12 +4970,19 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
               readonly sql: string;
               readonly params: readonly unknown[];
             },
-          bindSubject: (p) => `workspace:${p.workspaceId}`,
+          bindSubject: (p: { readonly workspaceId: string }) => `workspace:${p.workspaceId}`,
           authorize: () => ({ allowed: true, grant: 'ok' }),
           validateOutput: (v: unknown) => v as number,
           answer: ANSWERS_NO_RECORD,
           receipt: { mode: 'none' },
-          handler: (ctx, input) => ctx.tx.run(input.sql, ...input.params).changes,
+          handler: (
+            ctx,
+            input: {
+              readonly workspaceId: string;
+              readonly sql: string;
+              readonly params: readonly unknown[];
+            }
+          ) => ctx.tx.run(input.sql, ...input.params).changes,
         },
       });
       const registry = createStorageOperationRegistry([stop3Bundle]);

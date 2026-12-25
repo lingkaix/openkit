@@ -801,7 +801,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
             )!,
         },
         receipt: { mode: 'none' },
-        handler: (ctx, p): void => {
+        handler: (ctx, p: { readonly omitParticipant?: boolean }): void => {
           runLifecycleTransition(ctx.tx, {
             object: 'Sandbox',
             ownerModule: 'Execution',
@@ -1176,7 +1176,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           project: () => 'vol_mat_guard',
         },
         receipt: { mode: 'none' },
-        handler: (ctx, p): void => {
+        handler: (ctx, p: { readonly physicalEpoch: string | null }): void => {
           runLifecycleTransition(ctx.tx, {
             object: 'Volume',
             ownerModule: 'Execution',
@@ -1353,7 +1353,10 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           project: () => participantId,
         },
         receipt: { mode: 'none' },
-        handler: (ctx, p): void => {
+        handler: (
+          ctx,
+          p: { readonly reports: 'stopped' | 'lost'; readonly physicalEpoch: string | null }
+        ): void => {
           runLifecycleTransition(ctx.tx, {
             object: 'Sandbox',
             ownerModule: 'Execution',
@@ -3122,7 +3125,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         validateOutput: (v: unknown) => v as string,
         answer: { requested: () => sbx2, key: (r: string) => r, project: () => sbx2 },
         receipt: { mode: 'none' },
-        handler: (ctx, p): void => {
+        handler: (ctx, p: { readonly highestCarriedGeneration: number }): void => {
           runLifecycleTransition(ctx.tx, {
             object: 'SandboxParticipant',
             ownerModule: 'Execution',
