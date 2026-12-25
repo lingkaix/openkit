@@ -12,6 +12,7 @@ import { ItemView } from '../ItemView';
 const owner = { kind: 'workspace' as const, workspaceId: allocateEntityId('ws') };
 const threadId = allocateEntityId('th');
 const turnId = allocateEntityId('tu');
+const publishedRevision = 'a'.repeat(64);
 
 function status(revision: string | null): ThreadItem {
   return ItemSchema.parse({
@@ -64,13 +65,13 @@ describe('knowledge revision links', () => {
   it('links a knowledge change to its published revision and nowhere else', () => {
     render(
       <MemoryRouter>
-        <ItemView item={status('rev_published')} />
+        <ItemView item={status(publishedRevision)} />
       </MemoryRouter>
     );
     const link = screen.getByRole('link', { name: 'Published notebook revision' });
     expect(link).toHaveAttribute(
       'href',
-      `/knowledge?workspace=${encodeURIComponent(owner.workspaceId)}&revision=rev_published`
+      `/knowledge?workspace=${encodeURIComponent(owner.workspaceId)}&revision=${publishedRevision}`
     );
     expect(link.getAttribute('href')).not.toContain(threadId);
     expect(link.getAttribute('href')).not.toContain(turnId);
