@@ -11,9 +11,6 @@ import {
   providerRequiresCredentials,
   readProviderAdapterId,
 } from './profile-capabilities.js';
-
-export { readProviderAdapterId } from './profile-capabilities.js';
-
 import {
   type ProviderCredentialResolver,
   type ProviderCredentialUseContext,

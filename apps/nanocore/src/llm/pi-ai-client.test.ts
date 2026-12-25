@@ -34,12 +34,12 @@ import type {
 } from './openai-compatible-client.js';
 import {
   assertResponsesRequestAdmission,
-  createDefaultPiAiGatewayModels,
   GatewayUnsupportedFeatureError,
   PiAiGatewayClient,
   PiAiGatewayConfigurationError,
 } from './pi-ai-client.js';
 import { LLMGatewayProviderDispatcher } from './provider-dispatcher.js';
+import { createDefaultPiAiGatewayModels } from './stock-providers.js';
 import { WORKER_CLIENT_TOOL_SEARCH_FUNCTION } from './worker-inference-tool-policy.js';
 
 /**

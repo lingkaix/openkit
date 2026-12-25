@@ -65,8 +65,6 @@ import {
   WORKER_CLIENT_TOOL_SEARCH_FUNCTION,
 } from './worker-inference-tool-policy.js';
 
-export { createDefaultPiAiGatewayModels } from './stock-providers.js';
-
 /** Binds already encoded immutable bytes to the captured source prefix on the existing stream. */
 function coverModelOutputController(
   output: ReadableStreamDefaultController<Uint8Array>,

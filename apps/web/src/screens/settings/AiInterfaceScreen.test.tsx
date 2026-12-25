@@ -2211,7 +2211,9 @@ describe('Gateway dependency and routing completion', () => {
     renderScreen(client);
     await user.click(await screen.findByRole('button', { name: 'Edit route' }));
     expect(
-      await screen.findByText(/Routes use the shipped tier selection computed on read/i)
+      await screen.findByText(
+        /OpenKit chooses the models for this name from the providers you connected/i
+      )
     ).toBeInTheDocument();
     expect(screen.queryByLabelText('Pinned direct member id (optional)')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Save routes' }));

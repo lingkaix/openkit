@@ -758,8 +758,8 @@ function RouteChainEditor({
   if (isShippedRoutesDraft(draft)) {
     return (
       <p className="text-sm text-fg-muted">
-        Routes use the shipped tier selection computed on read from connected official Providers.
-        Replace the route source with a JSON array to author explicit members.
+        OpenKit chooses the models for this name from the providers you connected. To choose them
+        yourself, replace the route source with a list.
       </p>
     );
   }
@@ -1001,7 +1001,7 @@ function GatewayEditor({
         );
       } else if (target.type === 'routing') {
         if (value !== 'shipped' && !Array.isArray(value))
-          throw new Error('Routes must be "shipped" or an ordered array.');
+          throw new Error('Routes must be "shipped" or a list of route members.');
         const index = (source.logicalModels as { id: string }[]).findIndex(
           (model) => model.id === target.id
         );

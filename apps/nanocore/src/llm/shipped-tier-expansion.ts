@@ -65,7 +65,8 @@ export type ShippedProfileEligibility =
  * endpoint profiles are always excluded so prompts reach them only through authored route members.
  */
 export function classifyShippedProfileEligibility(
-  profile: ProviderProfile
+  profile: ProviderProfile,
+  options?: { readonly requireSubscriptionAccountSlot?: boolean }
 ): ShippedProfileEligibility {
   if (profile.kind === 'custom' || profile.kind === 'local') {
     return { eligible: false };
@@ -84,10 +85,11 @@ export function classifyShippedProfileEligibility(
     subscriptionFamily = null;
   }
   const accountSlotId = profile.extensions?.openkit?.subscriptionAccount?.accountSlotId;
+  const requireSlot = options?.requireSubscriptionAccountSlot ?? true;
   if (profile.kind === 'oauth') {
     if (
       subscriptionFamily !== null &&
-      accountSlotId !== undefined &&
+      (!requireSlot || accountSlotId !== undefined) &&
       profile.secretRef === undefined &&
       profile.baseUrl === undefined
     ) {
@@ -123,14 +125,19 @@ export function matchShippedProfileModel(
  * Computes the read-time ordered concrete routes for a `routes: "shipped"` logical model
  * without rewriting authored configuration.
  */
-export function expandShippedTierRoutes(input: {
-  readonly tierId: GatewayShippedTierId;
-  readonly providers: ProviderRegistry;
-  readonly isProfileConnected: (profile: ProviderProfile) => boolean;
-  readonly isModelDispatchable: (profile: ProviderProfile, providerModel: string) => boolean;
-  readonly tierTable?: ShippedModelTierTable | undefined;
-}): ShippedTierExpansion {
-  const table = input.tierTable ?? EMPTY_SHIPPED_MODEL_TIERS;
+export function expandShippedTierRoutes(
+  input: {
+    readonly tierId: GatewayShippedTierId;
+    readonly providers: ProviderRegistry;
+    readonly isProfileConnected: (profile: ProviderProfile) => boolean;
+    readonly isModelDispatchable: (profile: ProviderProfile, providerModel: string) => boolean;
+    readonly doesModelFit?:
+      | ((profile: ProviderProfile, providerModel: string) => boolean)
+      | undefined;
+    readonly requireSubscriptionAccountSlot?: boolean | undefined;
+  },
+  table: ShippedModelTierTable = EMPTY_SHIPPED_MODEL_TIERS
+): ShippedTierExpansion {
   const entries = table[input.tierId];
   const lookedForProviders: string[] = [];
   const seenProviders = new Set<string>();
@@ -147,7 +154,12 @@ export function expandShippedTierRoutes(input: {
     readonly isSubscription: boolean;
   }> = [];
   for (const profile of input.providers.list()) {
-    const eligibility = classifyShippedProfileEligibility(profile);
+    const eligibility = classifyShippedProfileEligibility(
+      profile,
+      input.requireSubscriptionAccountSlot === undefined
+        ? undefined
+        : { requireSubscriptionAccountSlot: input.requireSubscriptionAccountSlot }
+    );
     if (!eligibility.eligible) continue;
     if (!input.isProfileConnected(profile)) continue;
     eligibleProfiles.push({
@@ -159,6 +171,8 @@ export function expandShippedTierRoutes(input: {
 
   const members: ShippedExpandedMember[] = [];
   const seenTargets = new Set<string>();
+  const skippedForContextLimits: string[] = [];
+  const seenSkipped = new Set<string>();
   for (const entry of entries) {
     const matches: Array<{
       readonly profile: ProviderProfile;
@@ -170,6 +184,14 @@ export function expandShippedTierRoutes(input: {
       const matchedModel = matchShippedProfileModel(candidate.profile, entry.provider, entry.model);
       if (matchedModel === null) continue;
       if (!input.isModelDispatchable(candidate.profile, matchedModel)) continue;
+      if (input.doesModelFit && !input.doesModelFit(candidate.profile, matchedModel)) {
+        const skippedLabel = `${candidate.profile.id}/${matchedModel}`;
+        if (!seenSkipped.has(skippedLabel)) {
+          seenSkipped.add(skippedLabel);
+          skippedForContextLimits.push(skippedLabel);
+        }
+        continue;
+      }
       matches.push({
         profile: candidate.profile,
         providerModel: matchedModel,
@@ -201,9 +223,11 @@ export function expandShippedTierRoutes(input: {
   const emptyReason =
     members.length > 0
       ? undefined
-      : lookedForProviders.length > 0
-        ? `No connected official provider among ${lookedForProviders.join(', ')} lists a shipped ${input.tierId} model.`
-        : `No shipped tier entries are defined for ${input.tierId}.`;
+      : skippedForContextLimits.length > 0
+        ? `Connected official provider candidates (${skippedForContextLimits.join(', ')}) do not fit the context compaction threshold for shipped ${input.tierId}; no other connected official provider among ${lookedForProviders.join(', ')} lists a usable shipped ${input.tierId} model.`
+        : lookedForProviders.length > 0
+          ? `No connected official provider among ${lookedForProviders.join(', ')} lists a shipped ${input.tierId} model.`
+          : `No shipped tier entries are defined for ${input.tierId}.`;
 
   return {
     tierId: input.tierId,

@@ -312,6 +312,35 @@ it('migrates a restored backup containing a legacy gateway.jsonc on the next sta
   }
 });
 
+it('leaves a gateway.jsonc that already declares routes: "shipped" byte for byte unchanged on startup', async () => {
+  const authored = [
+    '// Authored shipped tier comment stays intact.',
+    '{',
+    '  "schemaVersion": 1,',
+    '  "requiredFeatures": ["gateway.routing.v1"],',
+    '  "defaultLogicalModelId": "core",',
+    '  "logicalModels": [',
+    '    {',
+    '      "id": "core",',
+    '      "displayName": "Core",',
+    '      "contextManagement": [{ "type": "compaction", "compactThreshold": 48000 }],',
+    '      "routes": "shipped"',
+    '    }',
+    '  ]',
+    '}',
+    '',
+  ].join('\n');
+  const f = rootWith(authored);
+  const result = await prepare(f.root, 'shipped-already-migrated');
+  try {
+    expect(result.migrated).toBe(false);
+    expect(result.lock).toBeNull();
+    expect(f.read()).toBe(authored);
+  } finally {
+    result.lock?.release();
+  }
+});
+
 it('migrates legacy gateway.jsonc with comments before commas and commas inside comments while keeping all comments', async () => {
   const samples = [
     ['{"autoFailover": true /* why */ , "note": "n"}', 'order', ['/* why */']],

@@ -1,8 +1,5 @@
 // Contract & format-condition proofs for routes: "shipped" (A-MED-41 and Format Conditions 1-4, 6).
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { GatewayConfig, ProviderProfile } from '@openkit/config-schema';
 import { GATEWAY_ROUTING_FEATURE } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
@@ -20,46 +17,63 @@ import {
   listCapabilityCallsOffMain,
   listUsageRecordsOffMain,
 } from '../capability/gateway-storage.js';
-import { prepareGatewayConfigForStartup } from '../config/gateway-routing-migration.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { createDiagnosticsOperationImplementations } from '../diagnostics/diagnostics-operations.js';
 import { compileServerPolicy, registerLoadedServerPolicy } from '../policy/admitted-document.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
+import { workspaceHistory } from '../runtime/work-history.js';
+import { createThread, createTurn } from '../runtime/work-history-writes.js';
+import { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
+import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { leaf, link, model, subscriptions } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { planLogicalModel } from './gateway-execution.js';
-import { registerLlmGatewayRoutes } from './gateway-routes.js';
+import { registerLlmGatewayRoutes, registerWorkerInferenceRoutes } from './gateway-routes.js';
 import {
   isResolvedLogicalModelConcreteRoute,
+  resolveHarnessLogicalModelCatalog,
   resolveLogicalModelCatalog,
   summarizeGatewayModelSupply,
 } from './logical-models.js';
 import { LLMGatewayProviderDispatcher } from './provider-dispatcher.js';
 import type { ShippedModelTierTable } from './shipped-tier-expansion.js';
 
-afterEach(() => {
-  vi.restoreAllMocks();
+const { SAMPLE_SHIPPED_TIERS, activeTierTable } = vi.hoisted(() => {
+  const sample: ShippedModelTierTable = {
+    pro: [
+      { provider: 'openai-codex', model: 'gpt-5.4' },
+      { provider: 'openai', model: 'gpt-5.4' },
+      { provider: 'anthropic', model: 'claude-opus-4.6' },
+    ],
+    core: [
+      { provider: 'openai-codex', model: 'gpt-5.4' },
+      { provider: 'openai', model: 'gpt-5.4' },
+      { provider: 'xai', model: 'grok-4.7' },
+      { provider: 'anthropic', model: 'claude-sonnet-4.6' },
+      { provider: 'openrouter', model: 'anthropic/claude-sonnet-4.6' },
+    ],
+    flash: [{ provider: 'google', model: 'gemini-2.5-flash' }],
+    lite: [{ provider: 'openai', model: 'gpt-5-mini' }],
+  };
+  return { SAMPLE_SHIPPED_TIERS: sample, activeTierTable: { current: sample } };
 });
 
-const SAMPLE_SHIPPED_TIERS: ShippedModelTierTable = {
-  pro: [
-    { provider: 'openai-codex', model: 'gpt-5.4' },
-    { provider: 'openai', model: 'gpt-5.4' },
-    { provider: 'anthropic', model: 'claude-opus-4.6' },
-  ],
-  core: [
-    { provider: 'openai-codex', model: 'gpt-5.4' },
-    { provider: 'openai', model: 'gpt-5.4' },
-    { provider: 'xai', model: 'grok-4' },
-    { provider: 'anthropic', model: 'claude-sonnet-4.6' },
-    { provider: 'openrouter', model: 'anthropic/claude-sonnet-4.6' },
-  ],
-  flash: [{ provider: 'google', model: 'gemini-2.5-flash' }],
-  lite: [{ provider: 'openai', model: 'gpt-5-mini' }],
-};
+vi.mock('./shipped-tier-expansion.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./shipped-tier-expansion.js')>();
+  return {
+    ...actual,
+    expandShippedTierRoutes: (input: Parameters<typeof actual.expandShippedTierRoutes>[0]) =>
+      actual.expandShippedTierRoutes(input, activeTierTable.current),
+  };
+});
+
+afterEach(() => {
+  activeTierTable.current = SAMPLE_SHIPPED_TIERS;
+  vi.restoreAllMocks();
+});
 
 function shippedGateway(...extraModels: GatewayConfig['logicalModels']): GatewayConfig {
   return {
@@ -237,13 +251,7 @@ it('never expands a custom, local, or non-official baseUrl profile into a shippe
     officialExplicit,
     officialDefault,
   ]);
-  const [core] = resolveLogicalModelCatalog(
-    shippedGateway(),
-    registry,
-    undefined,
-    () => true,
-    SAMPLE_SHIPPED_TIERS
-  );
+  const [core] = resolveLogicalModelCatalog(shippedGateway(), registry, undefined, () => true);
   const concrete = core!.routes.filter(isResolvedLogicalModelConcreteRoute);
   expect(concrete.map((r) => [r.providerProfileId, r.providerModel])).toEqual([
     ['openai-official', 'gpt-5.4'],
@@ -286,7 +294,6 @@ it('never expands a custom, local, or non-official baseUrl profile into a shippe
     isOn: async () => true,
     runtimeConfig: () => snapshot,
     providerCredentialConfigured: () => true,
-    shippedTierTable: SAMPLE_SHIPPED_TIERS,
     resolveGatewayProvider: (id, nativeModel, _ctx, reg) =>
       resolveProviderProfileToLLMConfig(reg.get(id)!, () => 'sk-test', nativeModel),
     llmGatewayDispatcher: dispatcher,
@@ -331,22 +338,22 @@ it('orders subscription accounts before API keys across codex/openai and within 
     models: ['gpt-5.4'],
     secretRef: 'vault_openai',
   });
-  const xaiSubB = subProfile('xai-sub-b', 'xai', 'xai-slot-b', ['grok-4']);
-  const xaiSubA = subProfile('xai-sub-a', 'xai', 'xai-slot-a', ['grok-4']);
-  const xaiSubOffline = subProfile('xai-sub-offline', 'xai', 'xai-offline', ['grok-4']);
+  const xaiSubB = subProfile('xai-sub-b', 'xai', 'xai-slot-b', ['grok-4.7']);
+  const xaiSubA = subProfile('xai-sub-a', 'xai', 'xai-slot-a', ['grok-4.7']);
+  const xaiSubOffline = subProfile('xai-sub-offline', 'xai', 'xai-offline', ['grok-4.7']);
   const xaiKeyZ = directProfile('xai-key-z', {
     vendor: 'xai',
-    models: ['grok-4'],
+    models: ['grok-4.7'],
     secretRef: 'vault_xai_z',
   });
   const xaiKeyA = directProfile('xai-key-a', {
     vendor: 'xai',
-    models: ['grok-4'],
+    models: ['grok-4.7'],
     secretRef: 'vault_xai_a',
   });
   const xaiKeyMissing = directProfile('xai-key-missing', {
     vendor: 'xai',
-    models: ['grok-4'],
+    models: ['grok-4.7'],
     secretRef: 'vault_missing',
   });
 
@@ -364,8 +371,7 @@ it('orders subscription accounts before API keys across codex/openai and within 
     shippedGateway(),
     registry,
     subs.manager,
-    (secretRef) => secretRef !== 'vault_missing',
-    SAMPLE_SHIPPED_TIERS
+    (secretRef) => secretRef !== 'vault_missing'
   );
   const concrete = core!.routes.filter(isResolvedLogicalModelConcreteRoute);
   // Codex subscription precedes OpenAI API key; xAI subscriptions precede xAI API keys in code-unit id order;
@@ -443,7 +449,6 @@ it('orders subscription accounts before API keys across codex/openai and within 
     runtimeConfig: () => snapshot,
     providerSubscriptionAccountManager: subs.manager,
     providerCredentialConfigured: () => true,
-    shippedTierTable: SAMPLE_SHIPPED_TIERS,
     resolveGatewayProvider: (id, nativeModel, _ctx, reg) =>
       resolveProviderProfileToLLMConfig(reg.get(id)!, () => 'sk-test', nativeModel),
     llmGatewayDispatcher: dispatcher,
@@ -489,13 +494,7 @@ it('matches vendorless profiles by id via readProviderAdapterId, prefixed models
     openrouter,
     anthropicUnlisted,
   ]);
-  const [core] = resolveLogicalModelCatalog(
-    shippedGateway(),
-    registry,
-    subs.manager,
-    () => true,
-    SAMPLE_SHIPPED_TIERS
-  );
+  const [core] = resolveLogicalModelCatalog(shippedGateway(), registry, subs.manager, () => true);
   const concrete = core!.routes.filter(isResolvedLogicalModelConcreteRoute);
   expect(concrete.map((r) => [r.id, r.providerProfileId, r.providerModel])).toEqual([
     ['shipped:codex-prefixed:openai-codex/gpt-5.4', 'codex-prefixed', 'openai-codex/gpt-5.4'],
@@ -513,13 +512,12 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
   const fixture = await createWorkspaceFixture([userId]);
   onTestFinished(fixture.close);
 
-  const emptyConfig = shippedGateway();
+  const emptyConfig = shippedGateway(model('team-wrapper', [link('core')]));
   const emptyRegistry = new ProviderRegistry([]);
   const supplySummary = summarizeGatewayModelSupply(
     { gatewayConfig: emptyConfig, providerRegistry: emptyRegistry },
     undefined,
-    () => true,
-    SAMPLE_SHIPPED_TIERS
+    () => true
   );
   expect(supplySummary.available).toBe(false);
   expect(supplySummary.unavailableReason).toContain('openai-codex');
@@ -544,11 +542,27 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
     {
       gatewayConfig: emptyConfig,
       providerRegistry: emptyRegistry,
-      shippedTierTable: SAMPLE_SHIPPED_TIERS,
     }
   );
   expect(setup.diagnostics[0]?.message).toContain('openai-codex');
   expect(setup.diagnostics[0]?.message).toContain('core');
+
+  // Empty shipped tier behind another logical model explains the missing providers in setup too.
+  const nestedSetup = resolveAgentSetup(
+    agentManifest({
+      models: {
+        preferredLogicalModelId: 'team-wrapper',
+        allowedLogicalModelIds: ['team-wrapper', 'core'],
+      },
+    }),
+    {
+      gatewayConfig: emptyConfig,
+      providerRegistry: emptyRegistry,
+    }
+  );
+  expect(nestedSetup.diagnostics[0]?.message).toContain('team-wrapper');
+  expect(nestedSetup.diagnostics[0]?.message).toContain('openai-codex');
+  expect(nestedSetup.diagnostics[0]?.message).toContain('openai');
 
   const app = new Hono<{ Variables: AuthVariables }>();
   app.use('*', createAuthMiddleware('local', undefined, { localUserId: userId }));
@@ -562,41 +576,42 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
         providerRegistry: emptyRegistry,
         openKitConfig: { schemaVersion: 1 },
       }) as unknown as RuntimeConfigSnapshot,
-    shippedTierTable: SAMPLE_SHIPPED_TIERS,
     resolveGatewayProvider: () => {
       throw new Error('Should not be called');
     },
     llmGatewayDispatcher: new LLMGatewayProviderDispatcher({}),
   });
-  const res503 = await app.request('/v1/responses', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      model: 'core',
-      input: 'Hello',
-      metadata: { openkit: { workspaceId: fixture.workspaceId, requestId: randomUUID() } },
-    }),
-  });
-  expect(res503.status).toBe(503);
-  const body503 = (await res503.json()) as { error: { code: string; message: string } };
-  expect(body503.error.code).toBe('gateway_logical_model_unavailable');
-  expect(body503.error.message).toContain('openai-codex');
-  expect(body503.error.message).toContain('openai');
+  for (const requestedModel of ['core', 'team-wrapper']) {
+    const res503 = await app.request('/v1/responses', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: requestedModel,
+        input: 'Hello',
+        metadata: { openkit: { workspaceId: fixture.workspaceId, requestId: randomUUID() } },
+      }),
+    });
+    expect(res503.status).toBe(503);
+    const body503 = (await res503.json()) as { error: { code: string; message: string } };
+    expect(body503.error.code).toBe('gateway_logical_model_unavailable');
+    expect(body503.error.message).toContain('openai-codex');
+    expect(body503.error.message).toContain('openai');
 
-  const chatRes503 = await app.request('/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      model: 'core',
-      messages: [{ role: 'user', content: 'Hello' }],
-      metadata: { openkit: { workspaceId: fixture.workspaceId, requestId: randomUUID() } },
-    }),
-  });
-  expect(chatRes503.status).toBe(503);
-  const chatBody503 = (await chatRes503.json()) as { error: { code: string; message: string } };
-  expect(chatBody503.error.code).toBe('gateway_logical_model_unavailable');
-  expect(chatBody503.error.message).toContain('openai-codex');
-  expect(chatBody503.error.message).toContain('openai');
+    const chatRes503 = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: requestedModel,
+        messages: [{ role: 'user', content: 'Hello' }],
+        metadata: { openkit: { workspaceId: fixture.workspaceId, requestId: randomUUID() } },
+      }),
+    });
+    expect(chatRes503.status).toBe(503);
+    const chatBody503 = (await chatRes503.json()) as { error: { code: string; message: string } };
+    expect(chatBody503.error.code).toBe('gateway_logical_model_unavailable');
+    expect(chatBody503.error.message).toContain('openai-codex');
+    expect(chatBody503.error.message).toContain('openai');
+  }
 
   // Once an official profile connects, diagnostics.app exposes the present shipped tier members.
   const connectedRegistry = new ProviderRegistry([
@@ -630,7 +645,6 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
       subscriptionAccounts: { gatewayUnavailableReason: () => null },
       modelsAvailable: true,
     }),
-    shippedTierTable: SAMPLE_SHIPPED_TIERS,
     readinessPorts: () => ({ mode: 'local' }),
   });
   const appDiag = await diag['diagnostics.app']({}, {
@@ -661,13 +675,7 @@ it('enforces Policy and Agent allowlists on expanded shipped members at call tim
   const config = shippedGateway(model('team-wrapper', [link('core')]));
 
   // Agent allowlist forbids reaching shipped tier `core` through `team-wrapper`.
-  const resolved = resolveLogicalModelCatalog(
-    config,
-    registry,
-    undefined,
-    () => true,
-    SAMPLE_SHIPPED_TIERS
-  );
+  const resolved = resolveLogicalModelCatalog(config, registry, undefined, () => true);
   const wrapper = resolved.find((m) => m.id === 'team-wrapper')!;
   expect(
     planLogicalModel(wrapper, [], () => true, {
@@ -718,7 +726,6 @@ it('enforces Policy and Agent allowlists on expanded shipped members at call tim
     isOn: async () => true,
     runtimeConfig: () => snapshot,
     providerCredentialConfigured: () => true,
-    shippedTierTable: SAMPLE_SHIPPED_TIERS,
     resolveGatewayProvider: (id, nativeModel, _ctx, reg) =>
       resolveProviderProfileToLLMConfig(reg.get(id)!, () => 'sk-test', nativeModel),
     llmGatewayDispatcher: dispatcher,
@@ -833,34 +840,461 @@ it('enforces Policy and Agent allowlists on expanded shipped members at call tim
   expect(deniedDirect.status).toBe(403);
   expect(deniedWrapper.status).toBe(403);
   expect(createResponsesSpy).toHaveBeenCalledTimes(1);
+});
 
-  // 3. Startup migration leaves a gateway.jsonc that already declares routes: "shipped" byte-for-byte untouched.
-  const dataRoot = await mkdtemp(join(tmpdir(), 'openkit-shipped-startup-'));
-  onTestFinished(() => rm(dataRoot, { recursive: true, force: true }));
-  const configDir = join(dataRoot, 'config');
-  const { mkdir } = await import('node:fs/promises');
-  await mkdir(configDir, { recursive: true });
-  const gatewayPath = join(configDir, 'gateway.jsonc');
-  const authoredBytes = [
-    '// Authored shipped tier comment stays intact.',
-    '{',
-    '  "schemaVersion": 1,',
-    '  "requiredFeatures": ["gateway.routing.v1"],',
-    '  "defaultLogicalModelId": "core",',
-    '  "logicalModels": [',
-    '    {',
-    '      "id": "core",',
-    '      "displayName": "Core",',
-    '      "contextManagement": [{ "type": "compaction", "compactThreshold": 48000 }],',
-    '      "routes": "shipped"',
-    '    }',
-    '  ]',
-    '}',
-    '',
-  ].join('\n');
-  await writeFile(gatewayPath, authoredBytes, 'utf8');
-  const migrationResult = prepareGatewayConfigForStartup(dataRoot, { bootId: createBootId() });
-  expect(migrationResult.migrated).toBe(false);
-  expect(migrationResult.lock).toBeNull();
-  expect(await readFile(gatewayPath, 'utf8')).toBe(authoredBytes);
+it('serves xai with real catalog limits (output = context) and isolates unfit shipped candidates from other members and models', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+
+  // Real catalog limits (no modelMetadata override): xai grok-4.7 reports context = 500,000 and output = 500,000.
+  const xaiRealCatalog: ProviderProfile = {
+    id: 'xai-official',
+    displayName: 'xAI',
+    kind: 'direct',
+    vendor: 'xai',
+    models: ['grok-4.7'],
+  };
+  const authoredBackup = directProfile('openai-authored', {
+    vendor: 'openai',
+    models: ['gpt-5.4'],
+  });
+  const config = shippedGateway(model('second-model', [leaf('openai-authored', 'o', 'gpt-5.4')]));
+  const registry = new ProviderRegistry([xaiRealCatalog, authoredBackup]);
+
+  const resolved = resolveLogicalModelCatalog(config, registry, undefined, () => true);
+  const core = resolved.find((m) => m.id === 'core')!;
+  expect(
+    core.routes
+      .filter(isResolvedLogicalModelConcreteRoute)
+      .map((r) => [r.providerProfileId, r.providerModel])
+  ).toEqual([
+    ['openai-authored', 'gpt-5.4'],
+    ['xai-official', 'grok-4.7'],
+  ]);
+
+  // With only xai connected (real catalog 500k/500k) plus a second authored model on another provider:
+  const xaiOnlyCoreRegistry = new ProviderRegistry([
+    xaiRealCatalog,
+    directProfile('custom-second', {
+      kind: 'custom',
+      vendor: 'openai',
+      baseUrl: 'https://custom.example.invalid/v1',
+      models: ['gpt-5.4'],
+    }),
+  ]);
+  const xaiOnlyConfig = shippedGateway(
+    model('second-model', [leaf('custom-second', 'c', 'gpt-5.4')])
+  );
+  const dispatcher = new LLMGatewayProviderDispatcher({});
+  const asked: Array<[string, string]> = [];
+  vi.spyOn(dispatcher, 'createResponses').mockImplementation(async (provider, request) => {
+    asked.push([provider.id, request.model]);
+    return {
+      id: `resp-${provider.id}`,
+      object: 'response',
+      model: request.model,
+      status: 'completed',
+      output: [
+        {
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          content: [{ type: 'output_text', text: 'ok' }],
+        },
+      ],
+      usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+    };
+  });
+
+  let activeSnapshot = {
+    gatewayConfig: xaiOnlyConfig,
+    providerRegistry: xaiOnlyCoreRegistry,
+    openKitConfig: { schemaVersion: 1 },
+  } as unknown as RuntimeConfigSnapshot;
+
+  const app = new Hono<{ Variables: AuthVariables }>();
+  app.use('*', createAuthMiddleware('local', undefined, { localUserId: userId }));
+  registerLlmGatewayRoutes({
+    app,
+    coreDb: { dataRoot: fixture.dataRoot },
+    isOn: async () => true,
+    runtimeConfig: () => activeSnapshot,
+    providerCredentialConfigured: () => true,
+    resolveGatewayProvider: (id, nativeModel, _ctx, reg) =>
+      resolveProviderProfileToLLMConfig(reg.get(id)!, () => 'sk-test', nativeModel),
+    llmGatewayDispatcher: dispatcher,
+  });
+
+  const xaiRes = await app.request('/v1/responses', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'core',
+      input: 'Answer via xai real catalog limits',
+      metadata: { openkit: { workspaceId: fixture.workspaceId, requestId: randomUUID() } },
+    }),
+  });
+  expect(xaiRes.status).toBe(200);
+  const secondRes = await app.request('/v1/responses', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'second-model',
+      input: 'Answer via second model',
+      metadata: { openkit: { workspaceId: fixture.workspaceId, requestId: randomUUID() } },
+    }),
+  });
+  expect(secondRes.status).toBe(200);
+  expect(asked).toEqual([
+    ['xai-official', 'grok-4.7'],
+    ['custom-second', 'gpt-5.4'],
+  ]);
+
+  // An unfit shipped candidate (32k context < 48k compactThreshold) is skipped without taking down
+  // another shipped member or a second logical model, and explains the exclusion when no member fits.
+  const tinyOpenAi: ProviderProfile = {
+    id: 'openai-tiny',
+    displayName: 'Tiny OpenAI',
+    kind: 'direct',
+    vendor: 'openai',
+    models: ['gpt-5.4'],
+    modelMetadata: {
+      'gpt-5.4': {
+        limit: { context: 32_000, output: 4_096 },
+        modalities: { input: ['text'], output: ['text'] },
+      },
+    },
+  };
+  const mixedRegistry = new ProviderRegistry([tinyOpenAi, xaiRealCatalog]);
+  const [mixedCore] = resolveLogicalModelCatalog(
+    shippedGateway(),
+    mixedRegistry,
+    undefined,
+    () => true
+  );
+  expect(
+    mixedCore!.routes
+      .filter(isResolvedLogicalModelConcreteRoute)
+      .map((r) => [r.providerProfileId, r.providerModel])
+  ).toEqual([['xai-official', 'grok-4.7']]);
+
+  activeSnapshot = {
+    gatewayConfig: xaiOnlyConfig,
+    providerRegistry: new ProviderRegistry([
+      tinyOpenAi,
+      directProfile('custom-second', {
+        kind: 'custom',
+        vendor: 'openai',
+        baseUrl: 'https://custom.example.invalid/v1',
+        models: ['gpt-5.4'],
+      }),
+    ]),
+    openKitConfig: { schemaVersion: 1 },
+  } as unknown as RuntimeConfigSnapshot;
+
+  const unfitCoreRes = await app.request('/v1/responses', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'core',
+      input: 'Only unfit shipped candidate exists',
+      metadata: { openkit: { workspaceId: fixture.workspaceId, requestId: randomUUID() } },
+    }),
+  });
+  expect(unfitCoreRes.status).toBe(503);
+  const unfitBody = (await unfitCoreRes.json()) as { error: { message: string } };
+  expect(unfitBody.error.message).toContain('openai-tiny/gpt-5.4');
+  expect(unfitBody.error.message).toContain('compaction threshold');
+
+  const secondStillWorks = await app.request('/v1/responses', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'second-model',
+      input: 'Second model still answers',
+      metadata: { openkit: { workspaceId: fixture.workspaceId, requestId: randomUUID() } },
+    }),
+  });
+  expect(secondStillWorks.status).toBe(200);
+});
+
+it('keeps a running Worker Turn on its started capability contract when a smaller-context official provider connects mid-Turn', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+  const workspaceId = fixture.workspaceId;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const actor = { kind: 'user' as const, id: userId };
+  const nowIso = new Date().toISOString();
+  const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+    id: allocateEntityId('th'),
+    owner,
+    name: 'Shipped Turn Pin',
+    preview: 'Shipped Turn Pin',
+    status: 'active',
+    entryPath: 'conversation',
+    visibility: 'workspace',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  const turn = await createTurn(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
+    turn: {
+      id: allocateEntityId('tu'),
+      owner,
+      threadId: thread.id,
+      triggerActor: actor,
+      error: null,
+      configVersion: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: 'Run shipped Turn',
+    start: true,
+    captureCoverage: { scope: 'server', value: 'off' },
+  });
+
+  const subs = await subscriptions();
+  onTestFinished(subs.close);
+
+  // At Turn start, only openai-large (256k context / 16k output) is connected.
+  const openaiLarge: ProviderProfile = {
+    id: 'openai-large',
+    displayName: 'OpenAI Large',
+    kind: 'direct',
+    vendor: 'openai',
+    models: ['gpt-5.4'],
+    modelMetadata: {
+      'gpt-5.4': {
+        limit: { context: 256_000, output: 16_000 },
+        modalities: { input: ['text'], output: ['text'] },
+        reasoning: true,
+        tool_call: true,
+      },
+    },
+  };
+  const codexSmall: ProviderProfile = {
+    id: 'codex-small',
+    displayName: 'Codex Small',
+    kind: 'oauth',
+    vendor: 'openai-codex',
+    models: ['gpt-5.4'],
+    extensions: { openkit: { subscriptionAccount: { accountSlotId: 'codex-small-slot' } } },
+    modelMetadata: {
+      'gpt-5.4': {
+        limit: { context: 64_000, output: 4_096 },
+        modalities: { input: ['text'], output: ['text'] },
+        reasoning: true,
+        tool_call: true,
+      },
+    },
+  };
+  const config = shippedGateway();
+  const startRegistry = new ProviderRegistry([openaiLarge]);
+  const manifest = agentManifest({
+    models: { preferredLogicalModelId: 'core', allowedLogicalModelIds: ['core'] },
+  });
+  const setupResult = resolveAgentSetup(manifest, {
+    gatewayConfig: config,
+    providerRegistry: startRegistry,
+    providerCredentialConfigured: () => true,
+  });
+  expect(setupResult.diagnostics).toEqual([]);
+  expect(setupResult.setup?.logicalModels.allowed[0]?.modelParameters).toMatchObject({
+    contextWindow: 256_000,
+    maxOutputTokens: 16_000,
+  });
+
+  const aep = buildWorkerEnvironmentPackage({
+    snapshotId: `snap_${randomUUID()}`,
+    launchId: allocateEntityId('launch'),
+    requestId: randomUUID(),
+    turn: { ...turn, items: [] },
+    inputText: 'Keep started contract',
+    setup: setupResult.setup!,
+    supply: {
+      environment: {
+        imageDigest: `sha256:${'a'.repeat(64)}`,
+        defaultsDigest: `sha256:${'b'.repeat(64)}`,
+        values: {},
+      },
+      skills: { skills: [], files: [] },
+      teamServers: [],
+      secrets: {
+        credentials: { declarations: [] },
+        vault: { grants: [], references: [] },
+      },
+      secretFiles: [],
+      policy: {
+        rules: {
+          filesystem: { default: 'deny', enforcement: 'openshell', rules: [] },
+          network: { default: 'deny', enforcement: 'openshell', rules: [] },
+        },
+        intent: {
+          additionalFilesystemGrants: [],
+          additionalNetworkEndpoints: [],
+        },
+      },
+      observability: {
+        captureCoverage: { scope: 'server', value: 'off' },
+        audit: { required: true, formats: { preferred: 'ocsf-json' } },
+        evidence: { collectBackendLogs: true, collectSessionFiles: true },
+      },
+    },
+    imageDigest: `sha256:${'a'.repeat(64)}`,
+    workSlotRef: 'slot-1',
+    source: null,
+    context: {
+      id: `context_${turn.id}`,
+      kind: 'generated',
+      access: 'read-only',
+      source: { kind: 'generated', pathRef: 'context/test' },
+      target: '/workspace/context',
+      materialization: {
+        strategy: 'filesystem',
+        slotId: 'context',
+        contentDigest: `sha256:${'c'.repeat(64)}`,
+      },
+    },
+    now: nowIso,
+  });
+
+  // Mid-Turn, codex-small (higher in tier order, 64k context) connects and shrinks core.contract.context to 64k.
+  await subs.login('codex-small-slot', 'openai-codex');
+  const midTurnRegistry = new ProviderRegistry([codexSmall, openaiLarge]);
+  const [liveCore] = resolveLogicalModelCatalog(config, midTurnRegistry, subs.manager, () => true);
+  expect(liveCore?.contract?.context).toBe(64_000);
+
+  const liveSnapshot = {
+    gatewayConfig: config,
+    providerRegistry: midTurnRegistry,
+    openKitConfig: { schemaVersion: 1 },
+    agentManifests: [manifest],
+    workspaceConfigs: [
+      {
+        workspaceId,
+        path: 'workspace.jsonc',
+        config: {
+          schemaVersion: 1,
+          workspace: { id: workspaceId, displayName: 'Test', agents: [] },
+        },
+      },
+    ],
+  } as unknown as RuntimeConfigSnapshot;
+
+  const controlGateway = new WorkerControlGateway({
+    resolveTokenBinding: async () => ({ status: 'accepted' }),
+  });
+  const { workerInferenceToken } = controlGateway.registerSession(aep, {
+    sandboxBindingRef: 'sbx-shipped-pin',
+  });
+  const dispatcher = new LLMGatewayProviderDispatcher({});
+  const contacted: string[] = [];
+  vi.spyOn(dispatcher, 'createResponses').mockImplementation(async (provider, request, context) => {
+    contacted.push(provider.id);
+    // Run finalRequestAdmission with a ~80k-token payload that exceeds codex-small (64k)
+    // while fitting inside the Turn's pinned 256k context contract.
+    await context?.transport?.finalRequestAdmission?.({
+      payload: { input: 'x'.repeat(240_000) },
+      contextWindowTokens: 256_000,
+      outputReserveTokens: 4_096,
+    });
+    const done = context?.transport?.rawOutput?.sourceStarted?.();
+    context?.transport?.rawOutput?.sourceEvent?.();
+    done?.();
+    return {
+      id: `resp-${provider.id}`,
+      object: 'response',
+      model: request.model,
+      status: 'completed',
+      output: [
+        {
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          content: [{ type: 'output_text', text: 'Kept pinned contract' }],
+        },
+      ],
+      usage: { input_tokens: 80_000, output_tokens: 100, total_tokens: 80_100 },
+    };
+  });
+
+  const app = new Hono<{ Variables: AuthVariables }>();
+  registerWorkerInferenceRoutes({
+    app,
+    coreDb: { dataRoot: fixture.dataRoot },
+    isOn: async () => true,
+    llmGatewayDispatcher: dispatcher,
+    providerSubscriptionAccountManager: subs.manager,
+    providerCredentialConfigured: () => true,
+    workerControlGateway: controlGateway,
+    runtimeConfig: () => liveSnapshot,
+    resolveGatewayProvider: (id, nativeModel, _ctx, reg) =>
+      resolveProviderProfileToLLMConfig(reg.get(id)!, () => 'sk-test', nativeModel),
+    readWorkerAdmission: async () => ({
+      workspaceId,
+      threadId: thread.id,
+      turnId: turn.id,
+      triggerActor: actor,
+      serverAdminTokenId: null,
+      credentialRef: null,
+    }),
+    onRawOutputStop: async () => {},
+  });
+
+  const res = await app.request('/api/worker-inference/v1/responses', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${workerInferenceToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ model: 'core', input: 'Continue Turn under pinned 256k contract' }),
+  });
+  expect(res.status).toBe(200);
+  expect(contacted).toEqual(['openai-large']);
+});
+
+it('resolves a shipped tier for a Codex-login Agent using only the Codex member even when an Anthropic profile is configured, and refuses plainly without Codex', () => {
+  const codexProfile: ProviderProfile = {
+    id: 'codex-harness',
+    displayName: 'OpenAI Codex',
+    kind: 'oauth',
+    vendor: 'openai-codex',
+    models: ['gpt-5.4'],
+    modelMetadata: {
+      'gpt-5.4': {
+        limit: { context: 128_000, output: 16_000 },
+        modalities: { input: ['text', 'image'], output: ['text'] },
+        reasoning: true,
+        tool_call: true,
+      },
+    },
+  };
+  const anthropicProfile = directProfile('anthropic-main', {
+    vendor: 'anthropic',
+    models: ['claude-sonnet-4.6'],
+  });
+  const config = shippedGateway();
+
+  // With both Codex and Anthropic profiles present, Codex harness resolution selects only the Codex member.
+  const mixedRegistry = new ProviderRegistry([anthropicProfile, codexProfile]);
+  const explicit = resolveHarnessLogicalModelCatalog(config, mixedRegistry, ['core']);
+  expect(explicit).toHaveLength(1);
+  expect(
+    explicit[0]!.routes
+      .filter(isResolvedLogicalModelConcreteRoute)
+      .map((r) => [r.providerProfileId, r.providerModel])
+  ).toEqual([['codex-harness', 'gpt-5.4']]);
+  expect(resolveHarnessLogicalModelCatalog(config, mixedRegistry, 'all').map((m) => m.id)).toEqual([
+    'core',
+  ]);
+
+  // With only an Anthropic profile, explicit Codex harness resolution fails closed with a plain reason.
+  const anthropicOnlyRegistry = new ProviderRegistry([anthropicProfile]);
+  expect(() => resolveHarnessLogicalModelCatalog(config, anthropicOnlyRegistry, ['core'])).toThrow(
+    /Shipped logical model core has no OpenAI Codex profile/
+  );
+  expect(resolveHarnessLogicalModelCatalog(config, anthropicOnlyRegistry, 'all')).toEqual([]);
 });
