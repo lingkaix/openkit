@@ -13,7 +13,7 @@ import {
   seedWorkers,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
-import { PATIENCE } from '../test-support/worker-files.js';
+import { PATIENCE, released } from '../test-support/worker-files.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { executionCaptureKey } from './execution-turn-storage-ops.js';
 import { CORE_CALLER } from './storage-caller.js';
@@ -2203,18 +2203,18 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
       owner
     );
     expect(firstEnd.status).toBe('completed');
+    await released(core, seed);
 
-    const { storages } = ok(
-      await core.call('worker-storage.workspace-list', { workspaceId }, owner.session)
+    const { items } = ok(
+      await core.call('worker-environment.list', { workspaceId }, administrator.session)
     );
-    const storage = storages[0];
+    const [{ storageRef, revision }] = items as { storageRef: string; revision: number }[];
     const choice = {
-      workerStorage: {
+      workerStorageChoice: {
         kind: 'selected' as const,
-        storageRef: storage.storageRef as string,
-        expectedRevision: storage.revision as number,
         purpose: 'work' as const,
-        reuseWorkSlotRef: storage.contributors[0].workSlotRef as string,
+        storageRef,
+        expectedRevision: revision,
       },
     };
 
