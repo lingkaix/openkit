@@ -8,15 +8,13 @@ import {
 } from '../storage-operations/files.js';
 import {
   credentialHitFile,
+  EMPTY_DIRECTORY,
   WORKER_FILES_CONTAIN_SECRET,
   WorkspaceCollectionRecoveryCauseSchema,
   type WorkspaceSnapshotPair,
   WorkspaceSnapshotPairSchema,
 } from './workspace-collect-wire.js';
 import type { WorkspaceCollectionIdentity } from './workspace-snapshot-chain.js';
-
-/** The Git identity of a directory without files. */
-const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 function unknownStart(reason: string): OperationError {
   return new OperationError(
@@ -78,13 +76,13 @@ export async function acceptFirstFiles(
       409
     );
   }
-  if (commit === null && first.data.tree !== EMPTY_TREE)
+  if (commit === null && first.data.tree !== EMPTY_DIRECTORY.tree)
     throw unknownStart('The new directory of the Worker already had files.');
   await publish({
     action: 'accept',
     identity,
     head: first.data,
-    expectedTree: commit === null ? EMPTY_TREE : null,
+    expectedTree: commit === null ? EMPTY_DIRECTORY.tree : null,
     acceptedCommit: commit,
   });
   return first.data;

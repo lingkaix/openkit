@@ -24,6 +24,8 @@ export interface CandidatePathFingerprint {
 export interface ParsedCandidateDiff {
   readonly changedPaths: readonly WorkspaceChangedPath[];
   readonly pathFingerprints: ReadonlyMap<string, CandidatePathFingerprint>;
+  /** The permissions of each new directory. The Host lists them, but a directory is not a changed file. */
+  readonly newDirectories: ReadonlyMap<string, string>;
   readonly additions: number;
   readonly deletions: number;
   readonly patchBytes: Buffer;
@@ -293,15 +295,21 @@ export function parseWorkspaceCandidateDiff(candidate: Buffer): ParsedCandidateD
     }
   }
 
+  const newDirectories = new Map<string, string>();
   for (const record of modeRecords) {
     const existing = byPath.get(record.path);
+    // A new file always has its own part of the difference, also when it is empty.
+    if (!existing && !record.oldPermissions) {
+      newDirectories.set(record.path, record.newPermissions);
+      continue;
+    }
     if (existing) {
       if (record.oldPermissions) existing.oldPermissions = record.oldPermissions;
       existing.newPermissions = record.newPermissions;
     } else {
       byPath.set(record.path, {
         path: record.path,
-        status: record.oldPermissions ? 'mode_changed' : 'added',
+        status: 'mode_changed',
         binary: false,
         postBlobId: null,
         diffLines: [],
@@ -325,8 +333,12 @@ export function parseWorkspaceCandidateDiff(candidate: Buffer): ParsedCandidateD
           ? 'mode_changed'
           : entry.status;
       const postBlobId =
-        entry.postBlobId ??
-        (entry.diffLines.length > 0 ? sha256Hex(Buffer.from(entry.diffLines.join('\n'))) : null);
+        status === 'deleted'
+          ? null
+          : (entry.postBlobId ??
+            (entry.diffLines.length > 0
+              ? sha256Hex(Buffer.from(entry.diffLines.join('\n')))
+              : null));
       pathFingerprints.set(entry.path, {
         path: entry.path,
         status,
@@ -345,12 +357,43 @@ export function parseWorkspaceCandidateDiff(candidate: Buffer): ParsedCandidateD
     });
 
   const patchBytes = diffBytes.length > 0 ? diffBytes : candidate;
-  const patchPayload =
-    changedPaths.length > 0 && patchBytes.length <= TEXT_PATCH_BYTE_LIMIT
-      ? buildPatchPayload(patchBytes)
-      : null;
+  const patchPayload = changedPaths.length > 0 ? patchPayloadOf(patchBytes) : null;
 
-  return { changedPaths, pathFingerprints, additions, deletions, patchBytes, patchPayload };
+  return {
+    changedPaths,
+    pathFingerprints,
+    newDirectories,
+    additions,
+    deletions,
+    patchBytes,
+    patchPayload,
+  };
+}
+
+/** Takes the parts of a difference that belong to the named files, byte for byte. */
+export function selectPatch(patchBytes: Buffer, paths: ReadonlySet<string>): Buffer {
+  const parts: Buffer[] = [];
+  // Each line of a file's content begins with a sign, so this text at a line start is a new part.
+  const header = Buffer.from('diff --git ');
+  let start = patchBytes.subarray(0, header.length).equals(header) ? 0 : -1;
+  while (start !== -1) {
+    const next = patchBytes.indexOf('\ndiff --git ', start);
+    const part = patchBytes.subarray(start, next === -1 ? patchBytes.length : next + 1);
+    const lineEnd = part.indexOf(0x0a);
+    const path = parseDiffGitHeader(
+      part.subarray(0, lineEnd === -1 ? part.length : lineEnd).toString('utf8')
+    );
+    if (path !== null && paths.has(path)) parts.push(part);
+    start = next === -1 ? -1 : next + 1;
+  }
+  return Buffer.concat(parts);
+}
+
+/** The text of a difference for a person, or null when it is empty or too large to show. */
+export function patchPayloadOf(patchBytes: Buffer): WorkspaceSyncReviewPatchPayload | null {
+  return patchBytes.length > 0 && patchBytes.length <= TEXT_PATCH_BYTE_LIMIT
+    ? buildPatchPayload(patchBytes)
+    : null;
 }
 
 function buildPatchPayload(patchBytes: Buffer): WorkspaceSyncReviewPatchPayload {

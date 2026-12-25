@@ -26,6 +26,8 @@ Each kind of record has one home. A database row accepts a file: a file that no 
 
 A person decides whether the collected files of a Worker are accepted, and Core refuses while an acceptance could lose files that can still arrive (`A-STO-122`). `findPendingPlaceFileDeliveriesInTx` in `execution-turn-storage-ops.ts` owns the rule that decides when the acceptance must wait; change it there. `files.review.finish` in `../storage-operations/files.ts` applies the rule in the transaction that accepts, after it checked that the person may read the review and that the review is still the latest one (`isCollectionReviewSuperseded` in `workspace-candidate-diff.ts`). `workspace-review-publication.ts` has the words of each refusal, and `../auth/operation-access.ts` keeps the decision from agents. `workspace-review-accept-rule.contract.test.ts` decides the rule.
 
+The Host compares the files of a Worker with the accepted ones, and `workspace-candidate-parser.ts` reads its difference. A Host that no longer has the accepted files compares with an empty directory, so it lists every file as new and cannot name what is gone. `readCollectedFiles` in `accepted-workspace-files.ts` then finds the accepted files in the accepted reviews of that directory and compares with them. Read what a collection changed only through this function. The difference of the real Host is kept in `../test-support/host-workspace-candidates.json`: the Host test `candidates_match_the_ones_that_core_is_tested_with` in `apps/nanohost/src/workers/workspace_collect.rs` fails when the Host sends something else, and prints the new text of the file.
+
 ## Rules for files
 
 - Store a path relative to the Data Root. The text of a person can mention an absolute path; no check looks for that.

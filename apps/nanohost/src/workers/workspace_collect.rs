@@ -4638,6 +4638,85 @@ mod tests {
         );
     }
 
+    /// The differences that Core reads in its own tests. Core adds up the accepted ones, so it needs
+    /// what this collector really sends, and not what a stand-in makes up.
+    #[test]
+    fn candidates_match_the_ones_that_core_is_tested_with() {
+        type State = BTreeMap<&'static str, (&'static str, u32)>;
+        let first: State = BTreeMap::from([
+            ("docs/changed.md", ("one\n", 0o644)),
+            ("docs/early.md", ("early\n", 0o644)),
+            ("docs/gone.md", ("gone\n", 0o644)),
+            ("docs/kept.md", ("kept\n", 0o644)),
+            ("docs/old name.md", ("renamed\n", 0o644)),
+            ("docs/private.md", ("private\n", 0o600)),
+            ("notes.log", ("notes\n", 0o644)),
+            ("run.sh", ("#!/bin/sh\n", 0o644)),
+        ]);
+        let mut second = first.clone();
+        second.remove("docs/early.md");
+        second.insert("docs/changed.md", ("two\n", 0o644));
+        second.insert("docs/second.md", ("second\n", 0o644));
+        let mut now = second.clone();
+        now.remove("docs/gone.md");
+        now.remove("docs/old name.md");
+        now.insert(".gitignore", ("*.log\n", 0o644));
+        now.insert("docs/changed.md", ("three\n", 0o644));
+        now.insert("docs/new näme.md", ("renamed\n", 0o644));
+        now.insert("new/added.md", ("added\n", 0o644));
+        now.insert("new/empty.md", ("", 0o644));
+        now.insert("run.sh", ("#!/bin/sh\n", 0o755));
+        let mut later = now.clone();
+        later.insert("docs/last.md", ("last\n", 0o644));
+
+        // The permissions of the directory `new` change in the last step.
+        let write = |root: &Path, state: &State, new_mode: u32| {
+            for (path, (text, mode)) in state {
+                write_file(&root.join(path), text.as_bytes(), *mode);
+                if let Some((directory, _)) = path.rsplit_once('/') {
+                    let mode = if directory == "new" { new_mode } else { 0o755 };
+                    let mode = fs::Permissions::from_mode(mode);
+                    fs::set_permissions(root.join(directory), mode).unwrap();
+                }
+            }
+        };
+        let empty = State::new();
+        let steps = [
+            ("first", &empty, &first, 0o755),
+            ("second", &first, &second, 0o755),
+            ("now", &empty, &now, 0o755),
+            ("later", &empty, &later, 0o700),
+        ];
+        let sent = steps.map(|(name, before, after, new_mode)| {
+            let fixture = Fixture::new();
+            let mut collector = fixture.open();
+            write(&fixture.worktree(), before, 0o755);
+            let base = collector.retain_worktree_as_base();
+            for path in before.keys() {
+                fs::remove_file(fixture.worktree().join(path)).unwrap();
+            }
+            write(&fixture.worktree(), after, new_mode);
+            let delivery = collector.collect(&command_for(&base, &base));
+            let found = candidate(&delivery);
+            serde_json::json!({
+                "name": name,
+                "base": {"tree": base.tree, "manifest": base.manifest},
+                "head": {"tree": found.head.tree, "manifest": found.head.manifest},
+                "patch": String::from_utf8(found.body.bytes().to_vec()).unwrap(),
+            })
+        });
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../nanocore/src/test-support/host-workspace-candidates.json"
+        ))
+        .unwrap();
+        let sent = serde_json::Value::from(sent.to_vec());
+        assert!(
+            sent == expected,
+            "{}",
+            serde_json::to_string_pretty(&sent).unwrap()
+        );
+    }
+
     #[test]
     fn h1_deletion_is_a_candidate() {
         let fixture = Fixture::new();

@@ -19,14 +19,12 @@ import {
   WorkspaceCollectionIdentitySchema,
   type WorkspaceCollectionOutcome,
 } from '../runtime/workspace-snapshot-chain.js';
+import { type CollectedFiles, readCollectedFiles } from './accepted-workspace-files.js';
 import { artifactOriginThread } from './artifacts/artifact-version-records.js';
 import type { StorageReadTx, StorageWriteTx } from './core-write-operation-table.js';
 import type { WorkspaceDb } from './db.js';
 import { mayReadThreadRecord, type StorageCaller } from './storage-caller.js';
-import {
-  type CandidatePathFingerprint,
-  parseWorkspaceCandidateDiff,
-} from './workspace-candidate-parser.js';
+import type { CandidatePathFingerprint } from './workspace-candidate-parser.js';
 import {
   recordWorkspaceInputSnapshot,
   recordWorkspaceMaterializationRecord,
@@ -42,15 +40,19 @@ function deterministicId(prefix: string, parts: readonly string[]): string {
   return `${prefix}_${sha256CanonicalJson([prefix, ...parts]).slice(0, 24)}`;
 }
 
-function formatRiskSummary(
-  filesChanged: number,
-  additions: number,
-  deletions: number,
-  hasBinary: boolean
-): string {
-  const noun = filesChanged === 1 ? 'file' : 'files';
-  const binaryNote = hasBinary ? ' Includes binary changes.' : '';
-  return `Worker changed ${filesChanged} ${noun} (+${additions} / -${deletions}).${binaryNote}`;
+function formatRiskSummary(files: CollectedFiles): string {
+  const { changedPaths, additions, deletions, comparedBy, sameCount } = files;
+  const binaryNote = changedPaths.some(({ binary }) => binary) ? ' Includes binary changes.' : '';
+  if (comparedBy === 'nobody')
+    return `The directory has ${countFiles(changedPaths.length)}. OpenKit cannot read which files were accepted earlier, so it cannot tell which of them are new and which files are gone.${binaryNote}`;
+  const summary = `Worker changed ${countFiles(changedPaths.length)} (+${additions} / -${deletions}).${binaryNote}`;
+  return comparedBy === 'core'
+    ? `${summary} OpenKit compared the directory with the files that were accepted earlier: ${countFiles(sameCount)} without a change ${sameCount === 1 ? 'is' : 'are'} not listed, and the numbers count the lines of new files only.`
+    : summary;
+}
+
+function countFiles(count: number): string {
+  return `${count} ${count === 1 ? 'file' : 'files'}`;
 }
 
 /**
@@ -65,18 +67,19 @@ export function stageCapturedCandidateInDb(
 ): void {
   if (outcome.result.outcome !== 'candidate' || !outcome.candidate) return;
   const { identity, result, candidate } = outcome;
-  const existingLink = tx.get<{ readonly change_set_id: string | null }>(
-    `SELECT change_set_id FROM workspace_snapshot_collections
+  const stored = tx.get<{ readonly rowid: number; readonly change_set_id: string | null }>(
+    `SELECT rowid, change_set_id FROM workspace_snapshot_collections
      WHERE workspace_id = ? AND storage_ref = ? AND work_slot = ? AND collection_id = ?`,
     identity.workspaceId,
     identity.storageRef,
     identity.workSlot,
     identity.collectionId
   );
-  if (existingLink?.change_set_id) return;
+  if (!stored || stored.change_set_id) return;
 
-  const parsed = parseWorkspaceCandidateDiff(candidate);
-  if (parsed.changedPaths.length === 0) return;
+  const acceptedBase = SnapshotPairSchema.parse(result.acceptedBase);
+  const files = readCollectedFiles(tx, identity, { rowid: stored.rowid, acceptedBase, candidate });
+  if (files.changedPaths.length === 0) return;
 
   const collectedAt =
     typeof result.collectedAt === 'string' ? result.collectedAt : new Date().toISOString();
@@ -84,7 +87,6 @@ export function stageCapturedCandidateInDb(
   const isGit = acceptedCommit !== null;
   const strategy = isGit ? 'git' : 'filesystem';
   const resourceKind = isGit ? 'git_repository' : 'filesystem';
-  const acceptedBase = result.acceptedBase as { readonly tree: string; readonly manifest: string };
   const head = result.head as { readonly tree: string; readonly manifest: string };
 
   const inputSnapshotId = deterministicId('wis', [
@@ -163,12 +165,12 @@ export function stageCapturedCandidateInDb(
     strategy,
     base: { commit: acceptedCommit, contentDigest: acceptedBase.tree },
     head: { commit: null, contentDigest: head.tree },
-    changedPaths: [...parsed.changedPaths],
-    patch: parsed.patchPayload
+    changedPaths: [...files.changedPaths],
+    patch: files.patchPayload
       ? {
           ref: `collection://${identity.collectionId}`,
-          digest: parsed.patchPayload.digest,
-          bytes: parsed.patchPayload.bytes,
+          digest: files.patchPayload.digest,
+          bytes: files.patchPayload.bytes,
         }
       : null,
     bundle: {
@@ -197,7 +199,7 @@ export function stageCapturedCandidateInDb(
       workerSessionId: identity.sandboxId,
       backendKind: 'openshell',
       strategy: 'git',
-      changedPaths: [...parsed.changedPaths],
+      changedPaths: [...files.changedPaths],
       artifactIds: [],
       logRefs: [],
       testOutputRefs: [],
@@ -219,16 +221,11 @@ export function stageCapturedCandidateInDb(
       ref: `collection://${identity.collectionId}`,
     },
     diffSummary: {
-      filesChanged: parsed.changedPaths.length,
-      additions: parsed.additions,
-      deletions: parsed.deletions,
+      filesChanged: files.changedPaths.length,
+      additions: files.additions,
+      deletions: files.deletions,
     },
-    riskSummary: formatRiskSummary(
-      parsed.changedPaths.length,
-      parsed.additions,
-      parsed.deletions,
-      parsed.changedPaths.some((path) => path.binary)
-    ),
+    riskSummary: formatRiskSummary(files),
     validation: [],
     actionCenterRowId: `workspace-review:${reviewId}`,
     createdAt: collectedAt,
@@ -239,7 +236,7 @@ export function stageCapturedCandidateInDb(
     item: {
       artifactId,
       changeSet,
-      patchPayload: parsed.patchPayload,
+      patchPayload: files.patchPayload,
       review,
     },
     producer: {
@@ -1042,13 +1039,14 @@ export function computePreviouslyRefusedChanges(
 ): PreviouslyRefusedChanges {
   if (currentFingerprints.size === 0) return { paths: [], reviewIds: [] };
   const rows = tx.all<{
+    readonly rowid: number;
     readonly schemaVersion: unknown;
     readonly review_id: string;
     readonly identity_json: string;
     readonly result_json: string;
     readonly candidate: Buffer | null;
   }>(
-    `SELECT c.schema_version AS schemaVersion, r.review_id, c.identity_json, c.result_json, c.candidate
+    `SELECT c.rowid AS rowid, c.schema_version AS schemaVersion, r.review_id, c.identity_json, c.result_json, c.candidate
      FROM workspace_snapshot_collections c
      JOIN staged_workspace_reviews r
        ON r.workspace_id = c.workspace_id AND r.change_set_id = c.change_set_id
@@ -1086,7 +1084,11 @@ export function computePreviouslyRefusedChanges(
       earlierThreadId = null;
     }
     const canNameReview = earlierThreadId !== null && canReadThread(earlierThreadId);
-    const earlierFingerprints = parseWorkspaceCandidateDiff(row.candidate).pathFingerprints;
+    const { pathFingerprints: earlierFingerprints } = readCollectedFiles(
+      tx,
+      { ...slot, workspaceId },
+      { rowid: row.rowid, acceptedBase: baseParsed.data, candidate: row.candidate }
+    );
     for (const [path, currentFp] of currentFingerprints) {
       const earlierFp = earlierFingerprints.get(path);
       if (earlierFp && samePathPostImage(currentFp, earlierFp)) {
@@ -1127,7 +1129,11 @@ export function readReviewProjectionMeta(
           tx,
           workspaceId,
           origin,
-          parseWorkspaceCandidateDiff(row.candidate).pathFingerprints,
+          readCollectedFiles(
+            tx,
+            { ...origin, workspaceId },
+            { ...origin, candidate: row.candidate }
+          ).pathFingerprints,
           canReadThread
         )
       : { paths: [], reviewIds: [] };
@@ -1164,8 +1170,15 @@ function computeTurnAttribution(
     readonly schemaVersion: unknown;
     readonly identity_json: string;
     readonly result_json: string;
+    readonly isAccepted: 0 | 1;
   }>(
-    `SELECT rowid, schema_version AS schemaVersion, identity_json, result_json
+    `SELECT rowid, schema_version AS schemaVersion, identity_json, result_json,
+            EXISTS (
+              SELECT 1 FROM staged_workspace_reviews r
+              WHERE r.workspace_id = workspace_snapshot_collections.workspace_id
+                AND r.change_set_id = workspace_snapshot_collections.change_set_id
+                AND r.status = 'accepted'
+            ) AS isAccepted
      FROM workspace_snapshot_collections
      WHERE workspace_id = ?
        AND storage_ref = ?
@@ -1197,7 +1210,9 @@ function computeTurnAttribution(
         current.acceptedBase &&
         priorBase.success &&
         sameWorkspaceSnapshot(priorBase.data, current.acceptedBase) &&
-        priorOutcome === 'candidate'
+        priorOutcome === 'candidate' &&
+        // The base can be the empty directory again after an accept, when the Host lost the files.
+        prior.isAccepted === 0
       ) {
         const blobRow = tx.get<{ readonly candidate: Buffer | null }>(
           `SELECT candidate
@@ -1207,8 +1222,10 @@ function computeTurnAttribution(
           prior.rowid
         );
         if (blobRow?.candidate) {
-          priorCandidateFingerprints = parseWorkspaceCandidateDiff(
-            blobRow.candidate
+          priorCandidateFingerprints = readCollectedFiles(
+            tx,
+            { ...current, workspaceId },
+            { rowid: prior.rowid, acceptedBase: priorBase.data, candidate: blobRow.candidate }
           ).pathFingerprints;
           try {
             priorThreadId = readRetainedV1(prior, () =>
@@ -1307,7 +1324,11 @@ export function countTurnCollectedFilesInTx(
     ).turnChangedPaths.length;
   }
   if (outcome !== 'candidate' || !row.candidate) return 0;
-  const parsed = parseWorkspaceCandidateDiff(row.candidate);
+  const files = readCollectedFiles(
+    tx,
+    { workspaceId, storageRef: row.storage_ref, workSlot: row.work_slot },
+    { rowid: row.rowid, acceptedBase, candidate: row.candidate }
+  );
   const attribution = computeTurnAttribution(
     tx,
     workspaceId,
@@ -1317,13 +1338,13 @@ export function countTurnCollectedFilesInTx(
       workSlot: row.work_slot,
       outcome: 'candidate',
       acceptedBase,
-      fingerprints: parsed.pathFingerprints,
+      fingerprints: files.pathFingerprints,
     },
     canReadThread
   );
   return attribution.turnAttribution === 'exact'
     ? attribution.turnChangedPaths.length
-    : parsed.changedPaths.length;
+    : files.changedPaths.length;
 }
 
 export interface StoredTurnWorkspaceChanges {
@@ -1489,7 +1510,11 @@ export function readTurnWorkspaceChangesInDb(
     };
   }
 
-  const parsed = parseWorkspaceCandidateDiff(row.candidate);
+  const files = readCollectedFiles(
+    tx,
+    { workspaceId, storageRef: row.storage_ref, workSlot: row.work_slot },
+    { rowid: row.rowid, acceptedBase, candidate: row.candidate }
+  );
   const attribution = computeTurnAttribution(
     tx,
     workspaceId,
@@ -1499,7 +1524,7 @@ export function readTurnWorkspaceChangesInDb(
       workSlot: row.work_slot,
       outcome: 'candidate',
       acceptedBase,
-      fingerprints: parsed.pathFingerprints,
+      fingerprints: files.pathFingerprints,
     },
     canReadThread
   );
@@ -1514,19 +1539,19 @@ export function readTurnWorkspaceChangesInDb(
             workSlot: row.work_slot,
             acceptedBase,
           },
-          parsed.pathFingerprints,
+          files.pathFingerprints,
           canReadThread
         )
       : { paths: [], reviewIds: [] };
 
-  let changedPaths: WorkspaceChangedPath[] = [...parsed.changedPaths];
-  let patchPayload = parsed.patchPayload;
+  let changedPaths: WorkspaceChangedPath[] = [...files.changedPaths];
+  let patchPayload = files.patchPayload;
   let diffSummary =
     changedPaths.length > 0
       ? {
           filesChanged: changedPaths.length,
-          additions: parsed.additions,
-          deletions: parsed.deletions,
+          additions: files.additions,
+          deletions: files.deletions,
         }
       : null;
   let reviewSummary: StoredTurnWorkspaceChanges['review'] = null;

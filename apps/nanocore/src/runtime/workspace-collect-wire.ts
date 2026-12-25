@@ -14,6 +14,11 @@ export const WorkspaceSnapshotPairSchema = z.object({
 });
 /** Captured tree and full-permission manifest in NanoHost's private store. */
 export type WorkspaceSnapshotPair = z.infer<typeof WorkspaceSnapshotPairSchema>;
+/** A directory without files: the Git identities of an empty tree and of an empty list of permissions. */
+export const EMPTY_DIRECTORY: WorkspaceSnapshotPair = {
+  tree: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+  manifest: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+};
 /** Closed recovery vocabulary owned by Workspace Synchronization. */
 export const WorkspaceCollectionRecoveryCauseSchema = z.enum([
   'accepted_base_unknown',
