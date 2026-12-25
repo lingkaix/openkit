@@ -366,7 +366,7 @@ describe('User Memory decisions over public HTTP operations and persisted record
     expect(contrary.body.code).toBe('conflict');
   });
 
-  it('asks for recovery without the Audit of the decision (A-STO-7, A-KNW-11)', async () => {
+  it('asks for recovery of one Proposal without the Audit of its decision, and the pages stay in use (A-STO-7, A-KNW-11)', async () => {
     const person = team.outsider;
     const userId = person.userId;
     const scope = { kind: 'user', userId } as const;
@@ -383,7 +383,49 @@ describe('User Memory decisions over public HTTP operations and persisted record
     );
     expect(accepted.status).toBe('accepted');
 
-    // The head moves past the candidate before the damage: the evidence must agree even then (A-KNW-11).
+    const db = new Database(join(team.dataRoot, 'users', userId, 'db', 'user.sqlite'));
+    try {
+      const deleted = db
+        .prepare(
+          `DELETE FROM audit_events WHERE workspace_id IS NULL AND request_id = ? AND action = 'knowledge.proposal.decide'`
+        )
+        .run(decideRequestId);
+      expect(deleted.changes).toBe(1);
+    } finally {
+      db.close();
+    }
+
+    const askForThisProposal = async () => {
+      const newRequestId = randomUUID();
+      const replies = [
+        await core.call(
+          'memory.proposal.read',
+          { proposalId: proposal.proposalId, offset: 0 },
+          person.session
+        ),
+        await core.call('memory.proposal.decide', decideBody, person.session, decideRequestId),
+        await core.call(
+          'memory.proposal.decide',
+          { ...decideBody, decision: 'rejected' },
+          person.session,
+          decideRequestId
+        ),
+        await core.call(
+          'memory.proposal.decide',
+          { ...decideBody, requestId: newRequestId, decision: 'rejected' },
+          person.session,
+          newRequestId
+        ),
+      ];
+      return replies.map((reply) => reply.body.code);
+    };
+    const recovery = Array(4).fill('recovery_required');
+    expect(await askForThisProposal()).toEqual(recovery);
+    expect(
+      ok(await core.call('memory.read', { pageId: 'cand' }, person.session)).page?.content
+    ).toContain('Accepted memory.');
+
+    // The published revision moves past the candidate: the evidence of the Proposal must agree even then.
     const other = ok(
       await core.call(
         'memory.create',
@@ -397,39 +439,7 @@ describe('User Memory decisions over public HTTP operations and persisted record
       )
     );
     expect(other.outcome).toBe('published');
-
-    const dbPath = join(team.dataRoot, 'users', userId, 'db', 'user.sqlite');
-    {
-      const db = new Database(dbPath);
-      try {
-        const deleted = db
-          .prepare(
-            `DELETE FROM audit_events WHERE workspace_id IS NULL AND request_id = ? AND action = 'knowledge.proposal.decide'`
-          )
-          .run(decideRequestId);
-        expect(deleted.changes).toBe(1);
-      } finally {
-        db.close();
-      }
-    }
-    // Notebook pages remain readable; damage stays isolated to that Proposal (A-KNW-11).
-    const readAfterDecideAuditDeleted = ok(
-      await core.call('memory.read', { pageId: 'cand' }, person.session)
-    );
-    expect(readAfterDecideAuditDeleted.page?.content).toContain('Accepted memory.');
-    const proposalReadWithoutDecideAudit = await core.call(
-      'memory.proposal.read',
-      { proposalId: proposal.proposalId },
-      person.session
-    );
-    expect(proposalReadWithoutDecideAudit.body.code).toBe('recovery_required');
-    const decideWithoutAudit = await core.call(
-      'memory.proposal.decide',
-      decideBody,
-      person.session,
-      decideRequestId
-    );
-    expect(decideWithoutAudit.body.code).toBe('recovery_required');
+    expect(await askForThisProposal()).toEqual(recovery);
   });
 
   it('asks for recovery when the stored Proposal commit is damaged, also for a changed resend (A-STO-7)', async () => {

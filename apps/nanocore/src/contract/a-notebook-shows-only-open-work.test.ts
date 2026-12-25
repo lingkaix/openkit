@@ -101,6 +101,16 @@ describe('Proposal Review, Application, And Reversal: what enters the notebook o
     expect(await notebook.revision()).toBe(before);
   });
 
+  it('is changed by every Proposal: one that leaves its page as it is says so and is not kept', async () => {
+    const source = await notebook.source(await notebook.thread('workspace'));
+    const text = notebook.text('cay', 'Coral and sand.');
+    ok(await notebook.create('cay', text));
+    const before = JSON.stringify(ok(await notebook.call('attention.list', {})).items);
+    const reply = await notebook.propose('cay', text, [source]);
+    expect(reply, reply.raw).toMatchObject({ status: 400, body: { code: 'invalid_request' } });
+    expect(JSON.stringify(ok(await notebook.call('attention.list', {})).items)).toBe(before);
+  });
+
   it('is asked again when a Proposal is accepted or reversed, and when a page is restored', async () => {
     const accepted = async (id: string, content: string, cites: readonly string[]) => {
       const { proposal } = ok(await notebook.propose(id, content, cites));
@@ -270,14 +280,14 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     expect(refusal(await notebook.restore('atoll-near', accepted))).toEqual(REFUSED);
   });
 
-  it('is not told by a Proposal that names it beside a text that stays the same', async () => {
+  it('is not told by a Proposal that names it only beside its text', async () => {
     const threadId = await notebook.thread('workspace');
     const source = await notebook.source(threadId);
     const open = await notebook.source(await notebook.thread('workspace'));
-    const same = notebook.text('shoal', 'Sand and shells.');
-    ok(await notebook.create('shoal', same));
-    const read = await notebook.readProposal(await notebook.propose('shoal', same, [source]));
-    const other = await notebook.readProposal(await notebook.propose('shoal', same, [open]));
+    ok(await notebook.create('shoal', notebook.text('shoal', 'Sand and shells.')));
+    const text = notebook.text('shoal', 'Sand, shells and weed.');
+    const read = await notebook.readProposal(await notebook.propose('shoal', text, [source]));
+    const other = await notebook.readProposal(await notebook.propose('shoal', text, [open]));
     const seenBy = async (person: typeof team.owner) => {
       const attention = ok(await notebook.call('attention.list', {}, person)).items;
       const schema = await previewSchema(person);
@@ -314,12 +324,12 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     expect(await notebook.ids(team.member)).toContain('shoal');
   });
 
-  it('is not told by the history of a Proposal that changed no text', async () => {
+  it('is not told by the history of a Proposal that names it only beside its text', async () => {
     const threadId = await notebook.thread('workspace');
     const source = await notebook.source(threadId);
-    const same = notebook.text('spit', 'A long bank.');
-    ok(await notebook.create('spit', same));
-    const drafted = await notebook.propose('spit', same, [source]);
+    ok(await notebook.create('spit', notebook.text('spit', 'A long bank.')));
+    const text = notebook.text('spit', 'A long and low bank.');
+    const drafted = await notebook.propose('spit', text, [source]);
     ok(await notebook.accept(await notebook.readProposal(drafted)));
     const last = async (person: typeof team.owner) =>
       ok(await notebook.call('knowledge.notebook.history', { limit: 1 }, person)).revisions[0];
@@ -327,8 +337,8 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     await close(threadId);
     expect(await last(team.member)).toMatchObject({ availability: 'unavailable' });
     expect(await last(team.owner)).toMatchObject({ availability: 'available' });
-    // The text was there before anybody named the conversation.
-    expect(await notebook.ids(team.member)).toContain('spit');
+    // The text of today was made from the conversation.
+    expect(await notebook.ids(team.member)).not.toContain('spit');
   });
 
   it('answers each decision on such a Proposal as if there was none', async () => {
