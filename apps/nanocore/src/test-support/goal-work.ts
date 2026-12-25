@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout } from 'node:timers/promises';
 import { expect } from 'vitest';
 import { ok, type Person, startCore } from './core-process.js';
 import { recordOf } from './goals.js';
@@ -129,6 +130,18 @@ export function planFirst({ record, results }: CoordinatorView): ModelReply | nu
 }
 
 const scripts = new Map<string, CoordinatorScript>();
+
+/** Repeats a command that needs an idle Thread while the Coordinator has its Turn. */
+export async function whenIdle<T extends { body: { code?: string } }>(
+  run: () => Promise<T>
+): Promise<T> {
+  let answer = await run();
+  while (answer.body?.code === 'thread_busy') {
+    await setTimeout(50);
+    answer = await run();
+  }
+  return answer;
+}
 
 /** Opens a Goal whose Coordinator follows a script, on a Core with a Host. A Worker runs until the case ends it. */
 export async function openGoal(

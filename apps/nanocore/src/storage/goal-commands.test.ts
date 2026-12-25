@@ -1,11 +1,11 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { setTimeout } from 'node:timers/promises';
 import { deriveEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { whenIdle } from '../test-support/goal-work.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 
 afterAll(disposeCores);
@@ -15,16 +15,6 @@ const recorded = <T extends { goal: object }>(view: T) => ({
   ...view,
   goal: { ...view.goal, consideredRevision: null },
 });
-
-/** Repeats a command that needs an idle Thread while the Coordinator has its Turn. */
-async function whenIdle<T extends { body: { code?: string } }>(run: () => Promise<T>): Promise<T> {
-  let answer = await run();
-  while (answer.body?.code === 'thread_busy') {
-    await setTimeout(50);
-    answer = await run();
-  }
-  return answer;
-}
 
 it('A-POL-53: goal.create publishes one handoff on the origin without copying its history, including after restart', async () => {
   const { workspaceId, dataRoot, owner } = await seedTeam();

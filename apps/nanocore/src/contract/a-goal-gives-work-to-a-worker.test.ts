@@ -13,6 +13,7 @@ import {
   planFirst,
   proposal,
   toolResource,
+  whenIdle,
 } from '../test-support/goal-work.js';
 import { startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -225,9 +226,13 @@ describe('the Coordinator of a Goal', () => {
     [
       'the person approved another Plan',
       async (goal: OpenGoal) => {
-        const { commitment, ...plan } = proposal(await goal.read());
-        const other = { ...plan, commitment: { ...commitment, boundaries: 'One short file' } };
-        ok(await goal.call('goal.plan.propose', { ...goal.address, ...other }));
+        // The Coordinator can still have the Turn in which it gave the work out.
+        const proposed = await whenIdle(async () => {
+          const { commitment, ...plan } = proposal(await goal.read());
+          const other = { ...plan, commitment: { ...commitment, boundaries: 'One short file' } };
+          return goal.call('goal.plan.propose', { ...goal.address, ...other });
+        });
+        ok(proposed);
         await goal.decide(PLAN);
       },
     ],
