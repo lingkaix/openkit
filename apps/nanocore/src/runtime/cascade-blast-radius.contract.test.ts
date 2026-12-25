@@ -307,82 +307,106 @@ describe('#978 Cascade blast-radius contract', () => {
     });
 
     // Create a Goal and Card, verify cascade preview lists them, then cancel Goal and verify `affected`.
+    // Hold the Coordinator's first model answer so its Turn stays running across preview and cancel.
     const goalReq = randomUUID();
-    const createdGoal = ok(
-      await core.call(
-        'goal.create',
-        {
-          workspaceId,
-          intent: 'Ship rc7 blast-radius verification',
-          requestId: goalReq,
-        },
-        owner.session,
-        goalReq
-      )
-    );
-    const goalId = createdGoal.goal.goalId;
-    const goalThreadId = createdGoal.goal.threadId;
-
-    const cardReq = randomUUID();
-    const withCard = ok(
-      await core.call(
-        'goal.card.create',
-        {
-          workspaceId,
-          threadId: goalThreadId,
-          goalId,
-          description: 'Verify cascade preview',
-          priority: 1,
-          requestId: cardReq,
-        },
-        owner.session,
-        cardReq
-      )
-    );
-    const cardId = withCard.cards[0].cardId;
-
-    const goalPreview = ok(
-      await core.call(
-        'work.cascade-preview',
-        { workspaceId, action: 'goal.cancel', threadId: goalThreadId, goalId },
-        owner.session
-      )
-    );
-    expect(goalPreview.affected.goals).toEqual([
-      expect.objectContaining({ goalId, threadId: goalThreadId }),
-    ]);
-    expect(goalPreview.affected.cards).toEqual([expect.objectContaining({ cardId, goalId })]);
-
-    const cardPreview = ok(
-      await core.call(
-        'work.cascade-preview',
-        { workspaceId, action: 'goal.card.cancel', threadId: goalThreadId, goalId, cardId },
-        owner.session
-      )
-    );
-    expect(cardPreview.affected.cards).toEqual([expect.objectContaining({ cardId, goalId })]);
-
-    const cancelGoalReq = randomUUID();
-    const cancelledGoal = ok(
-      await core.call(
-        'goal.cancel',
-        {
-          workspaceId,
-          threadId: goalThreadId,
-          goalId,
-          expectedRevision: withCard.goal.changeRevision,
-          reason: 'No longer needed',
-          requestId: cancelGoalReq,
-          confirmCascadeDigest: goalPreview.confirmationDigest,
-        },
-        owner.session,
-        cancelGoalReq
-      )
-    );
-    expect(cancelledGoal.affected).toMatchObject({
-      goals: [expect.objectContaining({ goalId })],
-      cards: [expect.objectContaining({ cardId })],
+    const expectedGoalId = `g_${goalReq}`;
+    const previousAnswer = provider.answer;
+    let coordinatorAtModel = (): void => undefined;
+    const coordinatorRunning = new Promise<void>((resolve) => {
+      coordinatorAtModel = resolve;
     });
+    provider.answer = (request) => {
+      if (request.raw.includes(expectedGoalId)) {
+        coordinatorAtModel();
+        return { text: 'Planning goal...', hold: true };
+      }
+      return previousAnswer(request);
+    };
+    let goalId: string;
+    let goalThreadId: string;
+    try {
+      const createdGoal = ok(
+        await core.call(
+          'goal.create',
+          {
+            workspaceId,
+            intent: 'Ship rc7 blast-radius verification',
+            requestId: goalReq,
+          },
+          owner.session,
+          goalReq
+        )
+      );
+      goalId = createdGoal.goal.goalId;
+      goalThreadId = createdGoal.goal.threadId;
+      expect(goalId).toBe(expectedGoalId);
+      await coordinatorRunning;
+
+      const cardReq = randomUUID();
+      const withCard = ok(
+        await core.call(
+          'goal.card.create',
+          {
+            workspaceId,
+            threadId: goalThreadId,
+            goalId,
+            description: 'Verify cascade preview',
+            priority: 1,
+            requestId: cardReq,
+          },
+          owner.session,
+          cardReq
+        )
+      );
+      const cardId = withCard.cards[0].cardId;
+
+      const goalPreview = ok(
+        await core.call(
+          'work.cascade-preview',
+          { workspaceId, action: 'goal.cancel', threadId: goalThreadId, goalId },
+          owner.session
+        )
+      );
+      expect(goalPreview.affected.hasRunningDescendants).toBe(true);
+      expect(goalPreview.affected.goals).toEqual([
+        expect.objectContaining({ goalId, threadId: goalThreadId }),
+      ]);
+      expect(goalPreview.affected.cards).toEqual([expect.objectContaining({ cardId, goalId })]);
+
+      const cardPreview = ok(
+        await core.call(
+          'work.cascade-preview',
+          { workspaceId, action: 'goal.card.cancel', threadId: goalThreadId, goalId, cardId },
+          owner.session
+        )
+      );
+      expect(cardPreview.affected.cards).toEqual([expect.objectContaining({ cardId, goalId })]);
+
+      const cancelGoalReq = randomUUID();
+      const cancelledGoal = ok(
+        await core.call(
+          'goal.cancel',
+          {
+            workspaceId,
+            threadId: goalThreadId,
+            goalId,
+            expectedRevision: withCard.goal.changeRevision,
+            reason: 'No longer needed',
+            requestId: cancelGoalReq,
+            confirmCascadeDigest: goalPreview.confirmationDigest,
+          },
+          owner.session,
+          cancelGoalReq
+        )
+      );
+      expect(cancelledGoal.affected).toMatchObject({
+        goals: [expect.objectContaining({ goalId })],
+        cards: [expect.objectContaining({ cardId })],
+      });
+    } finally {
+      provider.answer = previousAnswer;
+      provider.settle('complete');
+    }
 
     // Wait for the cancelled Goal to settle, then archive the Workspace and confirm `affected`.
     await expect
@@ -540,6 +564,7 @@ describe('#978 Cascade blast-radius contract', () => {
       );
       const goalId = createdGoal.goal.goalId as string;
       const goalThreadId = createdGoal.goal.threadId as string;
+      expect(goalId).toBe(expectedGoalId);
       await coordinatorRunning;
       const goalPreview = ok(
         await core.call(
