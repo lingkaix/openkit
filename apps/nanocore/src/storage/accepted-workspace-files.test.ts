@@ -771,100 +771,98 @@ describe('a directory whose accepted files the Host no longer has', () => {
   });
 
   it('classifies missing or damaged workspace_roots_json as unknown gitSourceState in listAttachedWorkers', async () => {
-    const fixture = createFixture();
-    const nh = createNanoHostDatabase(fixture.dataRoot);
-    nh.close();
     const now = '2026-12-25T08:00:00.000Z';
-    const place = { storageRef: 'stor_src', workSlot: 'slot_src' };
+    createNanoHostDatabase(fixture.core, fixture.dataRoot);
+    const nanohost = new Database(serverStoragePath(fixture.dataRoot, 'nanohost'));
+    nanohost.pragma('foreign_keys = OFF');
 
-    const addAttachedWorker = (gen: number, rootsJson: string | 'omit_admission'): void => {
-      const attemptId = `att_src_${gen}`;
-      const admissionId = `adm_src_${gen}`;
-      const sandboxId = `sbxi_src_${gen}`;
-      const launchId = `launch_src_${gen}`;
-      const turnId = `tu_src_${gen}`;
-      if (rootsJson !== 'omit_admission') {
+    try {
+      const addAttachedWorker = (gen: number, rootsJson: string | 'omit_admission'): void => {
+        const queueEntryId = `qe_src_${gen}`;
+        const identity = identityOf(`src_${gen}`, { attachmentGeneration: gen });
+        if (rootsJson !== 'omit_admission') {
+          fixture.core
+            .prepare(
+              `INSERT INTO scheduler_admission_entries (
+                 backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
+                 workspace_roots_json, workspace_id, thread_id, turn_id, input_id, input_digest,
+                 requested_agent_id, enqueued_at, status, schema_version
+               ) VALUES ('nanohost', ?, ?, NULL, '{"kind":"user","id":"usr_1"}', ?, ?, ?, ?, ?, ?, 'worker', ?, 'admitted', 1)`
+            )
+            .run(
+              `sha256:${String(gen).repeat(64).slice(0, 64)}`,
+              queueEntryId,
+              rootsJson,
+              identity.workspaceId,
+              identity.threadId,
+              identity.turnId,
+              `in_src_${gen}`,
+              '5'.repeat(64),
+              now
+            );
+        }
         fixture.core
           .prepare(
-            `INSERT INTO scheduler_admission_entries (
-               id, workspace_id, thread_id, turn_id, root_turn_id, requested_by_user_id,
-               target_agent_id, queue_scope, workspace_roots_json, state, created_at, updated_at
-             ) VALUES (?, ?, 'th_1', ?, ?, 'user_1', 'agent_1', 'workspace', ?, 'running', ?, ?)`
-          )
-          .run(admissionId, fixture.workspaceId, turnId, turnId, rootsJson, now, now);
-      }
-      fixture.core
-        .prepare(
-          `INSERT INTO scheduler_execution_attempts (
-             id, admission_id, workspace_id, thread_id, turn_id, launch_id, attempt_index,
-             state, created_at, updated_at
-           ) VALUES (?, ?, ?, 'th_1', ?, ?, 1, 'completed', ?, ?)`
-        )
-        .run(attemptId, admissionId, fixture.workspaceId, turnId, launchId, now, now);
-
-      const nhDb = openNanoHostDb(fixture.dataRoot);
-      try {
-        nhDb.sqlite
-          .prepare(
-            `INSERT INTO worker_backend_sessions (
-               schema_version, attempt_id, workspace_id, thread_id, turn_id, launch_id,
-               package_snapshot_id, backend_kind, deployment_id, runtime_target_id,
-               origin_physical_epoch, backend_lineage_json, sandbox_binding_ref,
-               backend_session_id, staging_directory_ref, workspace_handoff_state,
-               state, created_at, updated_at
-             ) VALUES (1, ?, ?, 'th_1', ?, ?, 'pkg_1', 'nanohost', 'dep_1', 'host_1', 'ep_1', '{}', ?, ?, '/tmp/stage', 'completed', 'completed', ?, ?)`
+            `INSERT INTO scheduler_execution_attempts (
+               attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, launch_id, input_ref,
+               phase, disposition, created_at, schema_version
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'closed', 'accepted', ?, 1)`
           )
           .run(
-            attemptId,
-            fixture.workspaceId,
-            turnId,
-            launchId,
-            `bind_${gen}`,
-            sandboxId,
-            now,
+            `att_src_${gen}`,
+            queueEntryId,
+            identity.workspaceId,
+            identity.threadId,
+            identity.turnId,
+            identity.launchId,
+            identity.packageSnapshotId,
             now
           );
-        nhDb.sqlite
+        nanohost
           .prepare(
-            `INSERT INTO nanohost_sandbox_storage_attachments (
-               schema_version, sandbox_id, storage_ref, attachment_generation,
-               mounted_volume_ref, work_slot, scope_digest, attached_at, released_at, updated_at
-             ) VALUES (1, ?, ?, ?, ?, ?, 'sha256:scope', ?, ?, ?)`
+            `INSERT INTO worker_storage_contributors (
+               contributor_ref, storage_ref, attachment_generation, workspace_id,
+               responsible_user_id, thread_id, reservation_launch_id, purpose, work_slot_ref, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'work', ?, ?)`
           )
           .run(
-            sandboxId,
+            `contrib_src_${gen}`,
             place.storageRef,
             gen,
-            `vol_${place.storageRef}`,
+            fixture.workspaceId,
+            fixture.memberIds[0],
+            threadId,
+            identity.launchId,
             place.workSlot,
-            now,
-            now,
             now
           );
-      } finally {
-        nhDb.close();
-      }
-    };
+      };
 
-    addAttachedWorker(1, '[]');
-    addAttachedWorker(2, 'not-json');
-    addAttachedWorker(3, '');
-    addAttachedWorker(4, '{"not":"array"}');
-    addAttachedWorker(5, 'omit_admission');
-    addAttachedWorker(6, JSON.stringify([{ kind: 'git', url: 'https://example.com/repo.git' }]));
+      addAttachedWorker(1, '[]');
+      addAttachedWorker(2, 'not-json');
+      addAttachedWorker(3, '');
+      addAttachedWorker(4, '{"not":"array"}');
+      addAttachedWorker(5, 'omit_admission');
+      addAttachedWorker(6, JSON.stringify([{ kind: 'git', url: 'https://example.com/repo.git' }]));
+      nanohost.close();
 
-    const state = await readSandboxCaptureStateOffMain(fixture.dataRoot, {
-      workspaceId: fixture.workspaceId,
-      storageRef: place.storageRef,
-      workSlot: place.workSlot,
-    });
-    expect(state.attachedWorkers?.map((w) => [w.attachmentGeneration, w.gitSourceState])).toEqual([
-      [1, 'none'],
-      [2, 'unknown'],
-      [3, 'unknown'],
-      [4, 'unknown'],
-      [5, 'unknown'],
-      [6, 'git'],
-    ]);
+      const state = await readSandboxCaptureStateOffMain(fixture.dataRoot, {
+        workspaceId: fixture.workspaceId,
+        storageRef: place.storageRef,
+        workSlot: place.workSlot,
+      });
+      expect(state.attachedWorkers?.map((w) => [w.attachmentGeneration, w.gitSourceState])).toEqual(
+        [
+          [1, 'none'],
+          [2, 'unknown'],
+          [3, 'unknown'],
+          [4, 'unknown'],
+          [5, 'unknown'],
+          [6, 'git'],
+        ]
+      );
+    } finally {
+      if (nanohost.open) nanohost.close();
+    }
   });
 });
