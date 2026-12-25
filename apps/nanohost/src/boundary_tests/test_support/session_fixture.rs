@@ -1044,9 +1044,7 @@ pub(crate) async fn completion(session: &mut SessionControlLoop) -> Observation 
 /// own commands are accepted, so a case that only needs some command can take this one.
 pub(crate) fn create_command() -> Value {
     const ID: &str = "sbxi_00000000-0000-7000-8000-000000000001";
-    let volume = |target: &str, number: u8| {
-        json!({"target": target, "volumeRef": format!("wsv_{number:032}")})
-    };
+    let volume = |target: &str, number: u8| json!({"target": target, "volumeRef": format!("wsv_{number:032}")});
     json!({
         "incarnationId": ID, "sandboxId": ID, "backendSessionId": ID,
         "leaseId": "attempt_00000000-0000-7000-8000-000000000001",
