@@ -1211,7 +1211,7 @@ describe('knowledge package off-Main export and import', () => {
   });
 
   it('holds back an imported page that contains a credential, names the page, and publishes nothing', async () => {
-    // docs/core/knowledge.md:197. An edit already refuses such a page; import uses the same check.
+    // A-VLT-24. An edit already refuses such a page; import uses the same check.
     const ownerId = allocateEntityId('usr');
     const ownerCtx = makeContext(ownerId);
     const fixtureA = createStorageFixture([ownerId]);

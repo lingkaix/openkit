@@ -14,15 +14,12 @@ import {
 } from './nanohost.js';
 
 /**
- * S-2b-1 predicate start: NanoHost transport token class / schema surface.
+ * NanoHost transport token class / schema surface.
  *
  * Contract: `legacy:docs/specs/20260802-nanohost_runtime_and_transport.md` requires a
  * dedicated Core Token projection with closed type and scope
  * `nanohost-transport`, distinct from human remote-access scopes owned by
  * `legacy:docs/specs/20260704-remote_auth_credential_bootstrap.md`.
- *
- * Prefer fail-on-absence: this file imports production schemas that do not
- * exist yet. Do not implement `nanohost.ts` here.
  */
 describe('NanoHost transport token class schema', () => {
   it('exports a closed nanohost-transport token type', () => {

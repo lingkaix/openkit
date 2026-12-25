@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-// Anchors: docs/core/knowledge.md:147. The accepted section "Knowledge Manager daily maintenance"
+// Anchors: A-KNW-15 in docs/core/knowledge.md. The accepted section "Knowledge Manager daily maintenance"
 // in legacy:docs/specs/20260711-scheduler_recurring_event_triggers.md. A failed dependency is a
 // visible skip, an independent enabled scope still runs, and a failed read does not consume the day.
 import { afterEach, expect, it, vi } from 'vitest';

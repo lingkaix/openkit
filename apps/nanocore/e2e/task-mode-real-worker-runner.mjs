@@ -15,7 +15,7 @@ import {
   writeExclusiveEvidenceFile,
 } from './_lib/real-codex-support.mjs';
 
-// L3 layer owner: legacy:docs/specs/20260529-test_strategy.md.
+// Test layer L3: docs/cookbooks/testing-and-verification.md.
 // Task and provenance behavior owners: legacy:docs/specs/20260704-task_mode_worker_delegation.md and
 // legacy:docs/specs/20260711-worker_runtime_subagent_provenance.md.
 const nanoCoreE2eRoot = fileURLToPath(new URL('.', import.meta.url));

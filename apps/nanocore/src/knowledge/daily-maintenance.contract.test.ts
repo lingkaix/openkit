@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-// Anchors: docs/core/knowledge.md:145-147. The accepted section "Knowledge Manager daily maintenance"
+// Anchors: A-KNW-15 in docs/core/knowledge.md. The accepted section "Knowledge Manager daily maintenance"
 // in legacy:docs/specs/20260711-scheduler_recurring_event_triggers.md. A scheduled run is the same
 // maintenance a person can ask for, at most once each UTC day, and a skip stays visible.
 import { mkdir, readFile, writeFile } from 'node:fs/promises';

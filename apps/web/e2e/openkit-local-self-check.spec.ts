@@ -50,8 +50,6 @@ test.afterEach(async () => {
 
 /**
  * Verifies private Assistant reuse, member navigation, refused undisclosed handoff, and safe Diagnostics inspection.
- *
- * Contract: legacy:docs/specs/20260529-test_strategy.md
  */
 test('completes the local Workspace self-check', async ({ page }) => {
   const browserRuntimeErrors: string[] = [];

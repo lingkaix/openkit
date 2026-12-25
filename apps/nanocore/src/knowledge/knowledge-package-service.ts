@@ -804,7 +804,7 @@ export async function importKnowledgePackageOffMain(input: {
         kind: 'direct',
         instructionReference: `knowledge.package.import:${requestId}`,
       };
-      // Imported packages carry no trusted source context proving clear ancestry (docs/core/knowledge.md:181).
+      // Imported packages carry no trusted source context proving clear ancestry (A-KNW-23).
       const metadata: NotebookCommitMetadata = {
         summary: 'Import Knowledge package',
         changeRequest: { requestId, inputDigest },

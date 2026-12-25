@@ -12,14 +12,11 @@ import {
 } from './nanohost-transport-token.js';
 
 /**
- * S-2b-1 Unit 2 red: NanoHost transport token class helpers.
+ * NanoHost transport token class helpers.
  *
  * Contract: `legacy:docs/specs/20260802-nanohost_runtime_and_transport.md` requires a
  * dedicated `nanohost-transport` Token class that reuses `okt_` create/hash/verify
  * from `access-token.ts` and must not admit human remote-access scopes.
- *
- * Prefer fail-on-absence: this file imports `./nanohost-transport-token.js`, which
- * does not exist yet. Do not implement the production module here.
  */
 describe('NanoHost transport token class', () => {
   it('exposes closed nanohost-transport type and scope, not human scopes', () => {

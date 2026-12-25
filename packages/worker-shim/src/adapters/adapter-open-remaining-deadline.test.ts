@@ -309,7 +309,7 @@ describe('adapter open remaining outer deadline', () => {
       pi: await latePiOpen(),
       deepseek: await lateDeepSeekOpen(),
     };
-    // docs/core/fault-tolerance.md:26 and :286: the open is an inner wait. It ends when the
+    // A-FLT-95: the open is an inner wait. It ends when the
     // operation owner's remaining allowance is gone, and a queue wait must not grant nativeOpenMs again.
     expect(ended).toEqual({ pi: true, deepseek: true });
   });
@@ -408,7 +408,7 @@ async function lateDeepSeekOpen(): Promise<boolean> {
   }
 }
 
-// docs/core/fault-tolerance.md:26,286. Each inner wait spends the same open allowance.
+// A-FLT-95. Each inner wait spends the same open allowance.
 describe('session.open from receipt through native startup', () => {
   it('honours a shorter upstream allowance across Harness setup and Pi preparation', async () => {
     vi.useFakeTimers({ toFake: ['performance'] });
@@ -648,7 +648,7 @@ async function publicPiOpen(openAllowanceMs: number) {
   return result;
 }
 
-// docs/core/fault-tolerance.md:26,283–286. The owner must retain uncertainty after
+// A-FLT-59, A-FLT-60 and A-FLT-95. The owner must retain uncertainty after
 // expiry. In particular a queued open has no native work to finish on stop.
 describe('session.open cancellation and native establishment', () => {
   it('stop withdraws a waiting Worker before a startup slot becomes available', async () => {
@@ -795,7 +795,7 @@ function scriptedHost() {
   return child;
 }
 
-// docs/core/fault-tolerance.md:26,283–286. A new native session can survive the RPC.
+// A-FLT-59, A-FLT-60 and A-FLT-95. A new native session can survive the RPC.
 // Never accept a late result as an open or silently drop an uncertain create.
 it.each(['in time', 'before create', 'during create'] as const)(
   'OpenCode accounts for the session effect when the clock advances %s',
@@ -870,7 +870,7 @@ it.each(['in time', 'before create', 'during create'] as const)(
   }
 );
 
-// docs/core/fault-tolerance.md:26,286. A silent initialize must leave cleanup
+// A-FLT-95. A silent initialize must leave cleanup
 // inside the original open, even when the native request ceiling is longer.
 it('Codex spends the cleanup reserve inside the original session.open allowance', async () => {
   const dirs = await workspace();

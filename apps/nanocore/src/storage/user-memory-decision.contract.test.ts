@@ -3,7 +3,7 @@
 // one case for each fact; the cases share one deployment and one Core, and each fact owns one
 // person, because a start of a real Core costs seconds and the memory of a person is their own.
 // observes ONLY through compiled Core HTTP operations and persisted user.sqlite / disk records.
-// Anchors: A-PRT-103, A-PRT-104, A-PRT-105, A-PRT-106, A-PRT-109, A-STO-7, docs/core/knowledge.md:99,193.
+// Anchors: A-PRT-103, A-PRT-104, A-PRT-105, A-PRT-106, A-PRT-109, A-STO-7, A-KNW-4, A-KNW-11.
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';

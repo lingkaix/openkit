@@ -398,7 +398,7 @@ export async function readHeadOffMain(
 }
 
 /**
- * Resolves carried external influence (`docs/core/knowledge.md:181`) from the exact parent
+ * Resolves carried external influence (`A-KNW-23`) from the exact parent
  * revision(s) and who writes. Absent or unknown ancestry counts as influenced, and so does what an
  * outside agent of a person sends (`A-PRT-46`).
  */

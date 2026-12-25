@@ -9,12 +9,8 @@ import {
 } from './nanohost-transport-session.js';
 
 /**
- * S-2b-3 Unit 1 reds: one authoritative NanoHost transport session and
- * predecessor fencing (`legacy:docs/specs/20260802-nanohost_runtime_and_transport.md`).
- *
- * Prefer fail-on-absence: the harness stub admits every generation as
- * authoritative and always allows work, so these predicates fail until the
- * builder lands real session authority.
+ * Only a connection that the listener itself accepted can become the one authoritative NanoHost
+ * transport session (`legacy:docs/specs/20260802-nanohost_runtime_and_transport.md`).
  */
 describe('nanohost-transport-session authority', () => {
   const identityId = 'nanohost_test_identity';
