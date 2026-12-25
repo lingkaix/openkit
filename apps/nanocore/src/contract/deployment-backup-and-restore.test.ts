@@ -497,7 +497,11 @@ describe('a backup of the whole deployment', () => {
     await useModelProvider(dataRoot, provider);
     await arrangeConversationPolicy(dataRoot, team.administrator.userId);
     let core = await start(dataRoot);
-    const adminWorkspaceId = ok(await call(core, 'workspace.list', {})).items[0].workspace.id;
+    // The backup does not hold every Workspace of this list, and the order of the list says nothing.
+    const { workspace: inTheBackup } = ok(await call(core, 'workspace.list', {})).items.find(
+      ({ workspace }: { workspace: { name: string } }) =>
+        workspace.name !== 'Created after the backup'
+    );
     provider.answer = (request) => ({
       toolCalls: [
         lastToolResult(request) === undefined
@@ -541,7 +545,7 @@ describe('a backup of the whole deployment', () => {
     core = await start(dataRoot);
     const retrieval = ok(
       await call(core, 'knowledge.retrieval', {
-        workspaceId: adminWorkspaceId,
+        workspaceId: inTheBackup.id,
         query: 'beacon',
         sourceScope: 'server',
       })
