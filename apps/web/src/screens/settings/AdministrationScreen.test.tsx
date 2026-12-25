@@ -2220,6 +2220,8 @@ describe('Administration', () => {
       const next = 'tu_00000000-0000-72c5-a55e-00fc996645c9';
       state.turn = { ...ended, id: next, status: 'running' };
       await pass(15_000);
+      // The page reads more often while a Turn runs, so it must know of the Turn before the clock goes on.
+      expect(await screen.findByText(RUNNING)).toBeInTheDocument();
       state.turn = { ...ended, id: next };
       await pass(5_000);
       await waitFor(() => expect(readItems).toHaveBeenCalledTimes(whileRunning + 2));
