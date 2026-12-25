@@ -2,7 +2,7 @@
 
 This directory turns the authored provider files into the providers that this server can use. `../llm/` sends the requests.
 
-- `../config/providers-loader.ts` reads the files with the schema of `@openkit/config-schema`. `data-root.ts` makes the registry from them and adds the metadata of the model catalog to the models that a profile lists. The files do not change.
+- `../config/providers-loader.ts` reads the files with the schema of `@openkit/config-schema` and adds the metadata of the model catalog to the models that a profile lists, and `../config/runtime-config.ts` builds the registry from them. The files do not change.
 - `registry.ts` is the only list of configured providers. Do not add a second one.
 - `profile-capabilities.ts` says what a kind of provider can do and whether it needs a credential. The kind of a gateway is `llm-gateway`. A stored file with the old word `gateway` is still read, and a new file with it is refused.
 - `llm-config.ts` gives `../llm/` the endpoint, the models and the credential of one configured provider. It never falls back to another provider with a similar name.
