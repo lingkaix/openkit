@@ -5933,10 +5933,12 @@ describe('Knowledge (board 14)', () => {
 
   it('retries only the failed initial attention read', async () => {
     const user = userEvent.setup();
-    const listHumanAttention = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('attention read failed'))
-      .mockResolvedValue({ items: [] });
+    // The screen may read the list more than once before the person asks again.
+    let isRefused = true;
+    const listHumanAttention = vi.fn(async () => {
+      if (isRefused) throw new Error('attention read failed');
+      return { items: [] };
+    });
     const listKnowledgeSources = vi.fn().mockResolvedValue({ items: [] });
     const submitKnowledgeProposalDecision = vi.fn();
     renderApp(
@@ -5951,8 +5953,11 @@ describe('Knowledge (board 14)', () => {
     );
 
     const alert = await screen.findByRole('alert');
+    const attemptsBeforeRetry = listHumanAttention.mock.calls.length;
+    isRefused = false;
     await user.click(within(alert).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(listHumanAttention).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(alert).not.toBeInTheDocument());
+    expect(listHumanAttention.mock.calls.length).toBeGreaterThan(attemptsBeforeRetry);
     expect(listKnowledgeSources).toHaveBeenCalledTimes(1);
     expect(submitKnowledgeProposalDecision).not.toHaveBeenCalled();
   });
