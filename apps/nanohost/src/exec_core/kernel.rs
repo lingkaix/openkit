@@ -5754,10 +5754,7 @@ mod tests {
 
         // Stop Sandbox 1 while suspicion is active: Stop still dispatches immediately.
         let sbx1_absent = sandbox_obj("sbx-1", "vol-1", HostObjectWant::Absent);
-        let stop_actions = k.decide(
-            desired_event(3, vec![sbx1_absent, sbx2, img1]),
-            50,
-        );
+        let stop_actions = k.decide(desired_event(3, vec![sbx1_absent, sbx2, img1]), 50);
         let stop_exec = stop_exec_id(&stop_actions, "sbx-1");
         k.decide(
             KernelEvent::ExecutorFinished {

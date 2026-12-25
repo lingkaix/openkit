@@ -1028,8 +1028,14 @@ fn a_sustained_unhealthy_gateway_fences_at_90s_idle_and_300s_active_and_on_last_
                 step_silent_health_probe(&clock, &gateway, &signals, 1, Duration::from_secs(15))
                     .await;
                 for probe in 2..=6_u64 {
-                    step_silent_health_probe(&clock, &gateway, &signals, probe, Duration::from_secs(5))
-                        .await;
+                    step_silent_health_probe(
+                        &clock,
+                        &gateway,
+                        &signals,
+                        probe,
+                        Duration::from_secs(5),
+                    )
+                    .await;
                 }
                 assert!(!root.0.join("fence-started").exists());
             };
@@ -1065,7 +1071,8 @@ fn a_sustained_unhealthy_gateway_fences_at_90s_idle_and_300s_active_and_on_last_
             coordinator.fixture_empty_stop_daemon(&root.0);
             coordinator.fixture_invalidation_reports(&root.0);
             coordinator.fixture_image_probe("/usr/bin/true".into());
-            let (working, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
+            let (working, _, gateway) =
+                sandbox_with_polling_worker(&mut coordinator, &root.0).await;
             let working_id = working["id"].as_str().unwrap().to_owned();
             let clock = Arc::new(ManualClock::new(0));
             let _watch_abort = coordinator.fixture_start_gateway_health_watch(
@@ -1109,8 +1116,14 @@ fn a_sustained_unhealthy_gateway_fences_at_90s_idle_and_300s_active_and_on_last_
                 step_silent_health_probe(&clock, &gateway, &signals, 1, Duration::from_secs(15))
                     .await;
                 for probe in 2..=20_u64 {
-                    step_silent_health_probe(&clock, &gateway, &signals, probe, Duration::from_secs(5))
-                        .await;
+                    step_silent_health_probe(
+                        &clock,
+                        &gateway,
+                        &signals,
+                        probe,
+                        Duration::from_secs(5),
+                    )
+                    .await;
                 }
                 assert!(!root.0.join("fence-started").exists());
             };
@@ -1147,7 +1160,8 @@ fn a_sustained_unhealthy_gateway_fences_at_90s_idle_and_300s_active_and_on_last_
             coordinator.fixture_empty_stop_daemon(&root.0);
             coordinator.fixture_invalidation_reports(&root.0);
             coordinator.fixture_image_probe("/usr/bin/true".into());
-            let (working, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
+            let (working, _, gateway) =
+                sandbox_with_polling_worker(&mut coordinator, &root.0).await;
             let working_id = working["id"].as_str().unwrap().to_owned();
             let mut withdrawn = working.clone();
             withdrawn["want"] = json!("absent");
@@ -1200,8 +1214,14 @@ fn a_sustained_unhealthy_gateway_fences_at_90s_idle_and_300s_active_and_on_last_
                 step_silent_health_probe(&clock, &gateway, &signals, 1, Duration::from_secs(15))
                     .await;
                 for probe in 2..=9_u64 {
-                    step_silent_health_probe(&clock, &gateway, &signals, probe, Duration::from_secs(5))
-                        .await;
+                    step_silent_health_probe(
+                        &clock,
+                        &gateway,
+                        &signals,
+                        probe,
+                        Duration::from_secs(5),
+                    )
+                    .await;
                 }
                 assert!(!root.0.join("fence-started").exists());
             };

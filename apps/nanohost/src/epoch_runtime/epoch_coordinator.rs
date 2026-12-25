@@ -898,12 +898,12 @@ impl Drop for HealthWatchGuard {
         self.signals.set_suspected(false);
         if !*self.stop_rx.borrow() && !self.member_failure_signal.is_failed() {
             self.member_failure_signal.fail();
-            let _ = self.fence_tx.try_send(Some(EpochFault::MemberExited(Some(
-                MemberFailure::new(
-                    MemberFailureSubject::OpenShellGateway,
-                    MemberObservation::ProofUnavailable(MemberProofKind::MonitorDisconnected),
-                ),
-            ))));
+            let _ =
+                self.fence_tx
+                    .try_send(Some(EpochFault::MemberExited(Some(MemberFailure::new(
+                        MemberFailureSubject::OpenShellGateway,
+                        MemberObservation::ProofUnavailable(MemberProofKind::MonitorDisconnected),
+                    )))));
         }
     }
 }

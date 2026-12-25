@@ -533,7 +533,8 @@ impl EpochCoordinator {
         config: super::GatewayHealthWatchConfig,
         clock: Arc<dyn crate::exec_core::Clock>,
     ) -> tokio::task::AbortHandle {
-        let target = super::super::openshell_client::GatewayHealthTarget::loopback_fixture(endpoint);
+        let target =
+            super::super::openshell_client::GatewayHealthTarget::loopback_fixture(endpoint);
         self.monitor
             .start_gateway_health_watch(&self.runtime, target, config, clock);
         self.monitor
