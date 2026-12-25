@@ -143,8 +143,22 @@ describe('a backup of the whole deployment', () => {
   it('gives back all accepted content and every account on an empty place, without later changes', async () => {
     // A-FLT-57, A-STO-31
     const target = await workCopy();
+    const manifest = JSON.parse(
+      await readFile(join(target.backupRoot, 'openkit-data-root-backup.json'), 'utf8')
+    ) as { backupCompletedAt: string };
     const { code, output } = await restore(target);
     expect(code, output).toBe(0);
+    const report = JSON.parse(output) as {
+      backupCreatedAt: string;
+      notice: string;
+      restored: boolean;
+    };
+    expect(report.restored).toBe(true);
+    expect(report.backupCreatedAt).toBe(manifest.backupCompletedAt);
+    expect(report.notice).toContain(manifest.backupCompletedAt);
+    expect(report.notice).toContain(
+      'Every forget and mask made after this backup was lost and must be made again.'
+    );
     let core = await start(target.dataRoot);
     for (const restarted of [false, true]) {
       if (restarted) {

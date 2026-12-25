@@ -575,6 +575,7 @@ export function fileWorkerEnsureWorkspaceKnowledgeConfig(
   input: {
     readonly workspaceRoot: string;
     readonly workspaceId: string;
+    readonly preferredKnowledgeBaseId?: string | undefined;
   },
   signal?: AbortSignal
 ): Promise<{ readonly knowledgeBaseId: string }> {
@@ -583,6 +584,9 @@ export function fileWorkerEnsureWorkspaceKnowledgeConfig(
       kind: 'ensure-workspace-kb-config',
       workspaceRoot: input.workspaceRoot,
       workspaceId: input.workspaceId,
+      ...(input.preferredKnowledgeBaseId !== undefined
+        ? { preferredKnowledgeBaseId: input.preferredKnowledgeBaseId }
+        : {}),
     },
     signal
   );

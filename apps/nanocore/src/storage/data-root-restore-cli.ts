@@ -23,12 +23,16 @@ export interface DataRootRestoreCliArgs {
 export interface DataRootRestoreCliSummary {
   /** Backup id from the verified backup manifest. */
   backupId: string;
+  /** Backup timestamp from the verified manifest (when the backup completed). */
+  backupCreatedAt: string;
   /** Backup capture mode from the verified manifest. */
   backupMode: 'cold' | 'hot';
   /** Backup consistency from the verified manifest. */
   consistency: 'clean' | 'crash-consistent';
   /** Inventory files verified before restore. */
   checkedFiles: string[];
+  /** Plain-language notice explaining that forgets and masks made after this backup were lost. */
+  notice: string;
   /** True after the target data root replacement completed. */
   restored: true;
 }
@@ -66,11 +70,14 @@ export async function runDataRootRestoreCli(
 
   try {
     const restored = await restoreDataRootBackup({ ...args, targetLock: lock });
+    const backupCreatedAt = restored.manifest.backupCompletedAt ?? restored.manifest.createdAt;
     const summary: DataRootRestoreCliSummary = {
       backupId: restored.manifest.id,
+      backupCreatedAt,
       backupMode: restored.manifest.backupMode,
       consistency: restored.manifest.consistency,
       checkedFiles: restored.checkedFiles,
+      notice: `Restored backup from ${backupCreatedAt}. Every forget and mask made after this backup was lost and must be made again.`,
       restored: true,
     };
 

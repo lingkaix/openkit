@@ -4,6 +4,7 @@ import { createZstdCompress } from 'node:zlib';
 import { allocateEntityId, RequestIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
+  type WorkspaceRestoreKnowledgeSchemaChange,
   type WorkspaceSnapshotReport,
   WorkspaceSnapshotReportSchema,
 } from '@openkit/protocol/retained';
@@ -134,6 +135,7 @@ export function buildSnapshotReport(input: {
   readonly manifestDigest: string;
   readonly currentRevision?: number | undefined;
   readonly interruptedTurnIds?: readonly string[] | undefined;
+  readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
 }): WorkspaceSnapshotReport {
   const totalBytes = input.manifest.inventory.reduce((sum, entry) => sum + entry.bytes, 0);
   const topRoots = new Set<string>(['db']);
@@ -196,6 +198,9 @@ export function buildSnapshotReport(input: {
       source: { kind: 'live-workspace' },
       interruptedTurnIds: [...(input.interruptedTurnIds ?? [])],
       unknownEffectTurnIds: [],
+      ...(input.knowledgeSchemaChange !== undefined
+        ? { knowledgeSchemaChange: input.knowledgeSchemaChange }
+        : {}),
     },
     droppedSourceMemberIds: [],
     restrictedRecovery: false,
@@ -742,6 +747,7 @@ export async function restoreWorkspaceBackupOffMain(
             manifestDigest: verified.manifestDigest,
             currentRevision: existingReceipt.record.registryRevision,
             interruptedTurnIds: existingReceipt.interruptedTurnIds,
+            knowledgeSchemaChange: existingReceipt.knowledgeSchemaChange,
           });
         }
         return null;
@@ -751,7 +757,20 @@ export async function restoreWorkspaceBackupOffMain(
       const earlyReplay = await lookupAndReplayRestoreReceipt();
       if (earlyReplay) return earlyReplay;
 
-      // 2. Run preflight, W7, preservation backup, staging, whole-root swap, W1 (or deterministic
+      // 2. Verify the entire source backup off-Main BEFORE freezing the Workspace or making any
+      //    preservation backup (rejects incompatible-version, damaged, or non-restorable bundles
+      //    without disturbing the live Workspace).
+      const verified = await fileWorkerVerifyWorkspaceBackup(
+        {
+          dataRoot,
+          workspaceId: input.workspaceId,
+          backupId: input.backupId,
+          expectedPurposes: ['backup', 'preservation'],
+        },
+        input.signal
+      );
+
+      // 3. Run preflight, W7, preservation backup, staging, whole-root swap, W1 (or deterministic
       //    three-layout reversal + W2) inside ONE uninterrupted Workspace freeze.
       const report = await client.withWorkspaceFreeze(
         input.workspaceId,
@@ -777,17 +796,6 @@ export async function restoreWorkspaceBackupOffMain(
             );
           }
 
-          // Verify the entire source backup off-Main BEFORE entering W7 (rejecting MOVE/final bundles).
-          const verified = await fileWorkerVerifyWorkspaceBackup(
-            {
-              dataRoot,
-              workspaceId: input.workspaceId,
-              backupId: input.backupId,
-              expectedPurposes: ['backup', 'preservation'],
-            },
-            input.signal
-          );
-
           const preservationBackupId = allocateEntityId('wsbak');
           const restoreOriginalKey = workspaceRestoreW7OriginalKey(
             input.workspaceId,
@@ -803,6 +811,7 @@ export async function restoreWorkspaceBackupOffMain(
             readonly committedW7Rev: number;
             readonly currentRevision: number;
             readonly interruptedTurnIds: readonly string[];
+            readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
           };
           try {
             // The replaced Workspace is kept before anything about it changes.
@@ -884,6 +893,7 @@ export async function restoreWorkspaceBackupOffMain(
                     w7Revision ?? inspection.w7?.toRevision ?? inspection.w1.toRevision - 1,
                   currentRevision: inspection.record?.registryRevision ?? inspection.w1.toRevision,
                   interruptedTurnIds: inspection.w1.interruptedTurnIds,
+                  knowledgeSchemaChange: inspection.w1.knowledgeSchemaChange,
                 };
               } else {
                 // If our exact W7 committed and is still current in Core, reverse it LIVE under this freeze!
@@ -923,6 +933,7 @@ export async function restoreWorkspaceBackupOffMain(
             manifestDigest: verified.manifestDigest,
             currentRevision: committedW1.currentRevision,
             interruptedTurnIds: committedW1.interruptedTurnIds,
+            knowledgeSchemaChange: committedW1.knowledgeSchemaChange,
           });
         },
         { ...(input.signal ? { signal: input.signal } : {}) }

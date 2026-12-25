@@ -37,6 +37,8 @@ import {
   type WorkspaceMember,
   WorkspaceMemberSchema,
   type WorkspaceRegistryStatus,
+  type WorkspaceRestoreKnowledgeSchemaChange,
+  WorkspaceRestoreKnowledgeSchemaChangeSchema,
   WorkspaceSnapshotSelectionSchema,
 } from '@openkit/protocol/retained';
 import { readCanonicalTextFile, writeCanonicalFileAtomic } from '@openkit/storage';
@@ -1535,6 +1537,7 @@ const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   /** The request that finishes a stopped restore, and who had asked for that restore. */
   finish: z.strictObject({ requestId: RequestIdSchema, requestedBy: UserIdSchema }).optional(),
   interruptedTurnIds: z.array(z.string().min(1)).default([]),
+  knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
 });
 
 const WorkspaceRecoveryRequestSchema = z.strictObject({
@@ -6396,6 +6399,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             status: z.literal('match'),
             record: CoreWorkspaceRegistryRecordSchema,
             interruptedTurnIds: z.array(z.string().min(1)),
+            knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
           }),
         ])
         .parse(value),
@@ -6412,6 +6416,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           readonly status: 'match';
           readonly record: CoreWorkspaceRegistryRecord;
           readonly interruptedTurnIds: readonly string[];
+          readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
         } => {
       const requestKey = storageIdempotencyKey('workspace.restore', input.query.requestId, {
         workspaceId: input.query.workspaceId,
@@ -6474,6 +6479,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             readonly sourceBackupId?: unknown;
             readonly backupId?: unknown;
             readonly interruptedTurnIds?: unknown;
+            readonly knowledgeSchemaChange?: unknown;
           };
           const recordedBackup =
             typeof parsedIntent.sourceBackupId === 'string'
@@ -6491,7 +6497,20 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             )
               ? [...parsedIntent.interruptedTurnIds]
               : [];
-          return { status: 'match', record: projectRegistryRow(row), interruptedTurnIds };
+          const parsedSchemaChange =
+            parsedIntent.knowledgeSchemaChange !== undefined
+              ? WorkspaceRestoreKnowledgeSchemaChangeSchema.safeParse(
+                  parsedIntent.knowledgeSchemaChange
+                )
+              : null;
+          return {
+            status: 'match',
+            record: projectRegistryRow(row),
+            interruptedTurnIds,
+            ...(parsedSchemaChange?.success
+              ? { knowledgeSchemaChange: parsedSchemaChange.data }
+              : {}),
+          };
         }
       }
       // On receipt miss or expiry, check durable W1 original commits (A-PRT-106 / A-PRT-109).
@@ -6638,6 +6657,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               toRevision: z.number().int().positive(),
               preservationManifestDigest: SealedBackupDigestSchema.nullable(),
               interruptedTurnIds: z.array(z.string().min(1)),
+              knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
             })
             .nullable(),
           w2: z
@@ -6840,6 +6860,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
                   )
                     ? [...w1Intent.interruptedTurnIds]
                     : [],
+                ...(w1Intent.knowledgeSchemaChange !== undefined &&
+                WorkspaceRestoreKnowledgeSchemaChangeSchema.safeParse(
+                  w1Intent.knowledgeSchemaChange
+                ).success
+                  ? {
+                      knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.parse(
+                        w1Intent.knowledgeSchemaChange
+                      ),
+                    }
+                  : {}),
               }
             : null,
         w2:
@@ -7792,6 +7822,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           placedLiveIno: activate.placementProof.liveIno,
           placedDbIno: activate.placementProof.dbIno,
           interruptedTurnIds: [...activate.interruptedTurnIds],
+          ...(activate.knowledgeSchemaChange !== undefined
+            ? { knowledgeSchemaChange: activate.knowledgeSchemaChange }
+            : {}),
         }),
         audit: (tx) => {
           appendAuditEvent(

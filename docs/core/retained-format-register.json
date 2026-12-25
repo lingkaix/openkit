@@ -108,7 +108,7 @@
       "predecessorLocation": "Core SQLite: `control_executions`, `control_execution_steps`; immutable Core content",
       "predecessorOwner": "B; X",
       "class": "canonical restore/MOVE ownership, decisions and restart evidence",
-      "versionMarkerOrIdentity": "schema_version 1; core-workspace-recovery/v1; J(core)",
+      "versionMarkerOrIdentity": "schema_version 1; core-workspace-recovery/v1; J(core); WorkspaceRestoreActivate optional additive knowledgeSchemaChange (status, restored/replaced schema version and sha256 digest only, never schema text)",
       "readerBoundary": "C/storage-operations/workspace.ts and C/runtime/execution-journal.ts bind the exact admission/revision, candidate and original proof to the journal scope and stage; the existing byte owner verifies Core content identity and digest. Journal order is not admission revision, and logical completion is not physical close",
       "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
       "gapOrLimit": "No predecessor table, fallback or temporary proof-file codec; bundle presence alone grants no authority. Current restart tests do not qualify a release pair."

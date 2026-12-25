@@ -1303,11 +1303,23 @@ export class KnowledgeNotebook {
     return notebook.finishPlumbingAsync(notebook.prepareSourcePointerSteps(input));
   }
 
+  /** Synchronously prepares and publishes a revision inside the off-Main file worker (Workspace restore). */
+  prepareAndPublishSync(input: Parameters<KnowledgeNotebook['prepareAsync']>[0]): string {
+    const candidateRevision = this.finishPlumbing(this.prepareSteps(input, true));
+    const candidate = this.inspectRevision(candidateRevision);
+    if (candidate.parentRevision !== input.baseRevision) throw new NotebookError('invalid_request');
+    this.git(['fsck', '--strict', '--no-reflogs', '--no-dangling', candidateRevision]);
+    this.git(['update-ref', PUBLISHED_REF, candidateRevision]);
+    return candidateRevision;
+  }
+
   /** Common edit validation and native serialization, independent of scheduling. */
   private *prepareSteps(
-    input: Parameters<KnowledgeNotebook['prepareAsync']>[0]
+    input: Parameters<KnowledgeNotebook['prepareAsync']>[0],
+    allowUnlimitedChanges = false
   ): Generator<NotebookGitCommand, string, string> {
-    if (Object.keys(input.changes).length > 256) throw new NotebookError('invalid_request');
+    if (!allowUnlimitedChanges && Object.keys(input.changes).length > 256)
+      throw new NotebookError('invalid_request');
     const metadata = NotebookCommitMetadataSchema.safeParse(input.metadata);
     if (!metadata.success) throw new NotebookError('invalid_request');
     const inspected = this.inspectRevisionTree(input.baseRevision);
@@ -1586,7 +1598,7 @@ export class KnowledgeNotebook {
           throw new NotebookError('recovery_required');
         continue;
       }
-      const proposal = /^refs\/proposals\/([A-Za-z0-9_-]+)$/.exec(ref);
+      const proposal = /^refs\/proposals\/([A-Za-z0-9_-]+)(?:\/v([1-9]\d*))?$/.exec(ref);
       if (!proposal) throw new NotebookError('recovery_required');
       const candidate = this.inspectRevision(revision);
       if (
