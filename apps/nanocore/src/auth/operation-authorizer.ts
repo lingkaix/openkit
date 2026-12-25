@@ -25,6 +25,7 @@ import {
   type PublicOperationAccess,
 } from '../policy/default-policy.js';
 import { evaluatePolicyKernel, type ProductPolicyInput } from '../policy/workspace-access.js';
+import { GOAL_COORDINATOR_AGENT_ID } from '../runtime/core-run-turns.js';
 import type { CoreDb } from '../storage/db.js';
 import {
   type CurrentDeploymentAdminAuthority,
@@ -474,10 +475,15 @@ export function currentWorkspaceAuthority(
         options.policy.subject.process !== null)
     )
       return null;
+    const isGoalCoordinatorActor =
+      actor.kind === 'agent' &&
+      actor.id === GOAL_COORDINATOR_AGENT_ID &&
+      actor.responsibleUserId === responsibleUserId;
     if (
       requestActor?.kind === 'token' &&
       requestActor.tokenScope === 'server-admin' &&
       actor.kind !== 'user' &&
+      !isGoalCoordinatorActor &&
       !(
         presentedActor?.kind === 'token' &&
         actor.kind === 'integration' &&

@@ -16,6 +16,8 @@ import type { CoreServices } from './composition/core-module.js';
 import { resolveDefaultAgentId } from './config/runtime-config.js';
 import { StoreRecordNotFoundError } from './lib/store-errors.js';
 import type { AdmittedOperationContext } from './operation-contract.js';
+import { QUICK_CHAT_AGENT_ID } from './quick-chat-agent.js';
+import { GOAL_COORDINATOR_AGENT_ID, KNOWLEDGE_MANAGER_AGENT_ID } from './runtime/core-run-turns.js';
 import type { GateRecord } from './runtime/gate.js';
 import {
   type StoredDashboard,
@@ -51,6 +53,11 @@ export interface ThreadDashboardPorts extends Pick<CoreServices, 'dataRoot' | 'r
 
 const MAX_ATTENTION = 8;
 const SHAPE = { placement: THREAD_TIMELINE_PLACEMENT, limits: THREAD_TIMELINE_LIMITS };
+const CORE_AGENT_NAMES: ReadonlyMap<string, string> = new Map([
+  [GOAL_COORDINATOR_AGENT_ID, 'Coordinator'],
+  [KNOWLEDGE_MANAGER_AGENT_ID, 'Knowledge Manager'],
+  [QUICK_CHAT_AGENT_ID, 'Assistant'],
+]);
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 /** Answers what a person needs at a glance beside a Thread: its run, its outputs and its decisions. */
@@ -191,9 +198,14 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
     viewerUserId: string | null
   ): Promise<Dashboard['participants']> {
     const nameOf = async ({ kind, id }: ActorRef) => {
+      if (kind === 'agent') {
+        const coreName = CORE_AGENT_NAMES.get(id);
+        if (coreName) return coreName;
+        return seesWorkspace
+          ? runtimeConfig.current().agentManifests.find((agent) => agent.id === id)?.displayName
+          : id;
+      }
       if (!seesWorkspace && id !== viewerUserId) return id;
-      if (kind === 'agent')
-        return runtimeConfig.current().agentManifests.find((agent) => agent.id === id)?.displayName;
       if (kind !== 'user') return id;
       const user = await getCoreStorageClient(dataRoot).read(
         coreTarget(dataRoot),

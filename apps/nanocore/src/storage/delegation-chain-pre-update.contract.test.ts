@@ -2,6 +2,10 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createKernelOperations } from '../generative-kernel/commands.js';
+import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { knowledgeWorkOperations } from '../runtime/knowledge-work-operations.js';
 import {
   type Core,
   copyRoot,
@@ -22,11 +26,17 @@ import {
   type WorkerSeed,
   type WorkerTurn,
 } from '../test-support/outside-host.js';
+import { contentMount } from './content-body.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { shutdownFileWorker } from './file-worker-client.js';
 import {
   corruptAuditDelegatedBy,
+  expireLightAppReceiptsForTest,
   insertLegacyAuditEventWithoutDelegatedBy,
   stripTurnDelegatedByForPreUpdateFixture,
 } from './test-support/delegation-chain-fixtures.js';
+import { createStorageFixture } from './test-support/storage-fixture.js';
+import { workspaceTarget } from './workspace-target.js';
 
 /*
  * Storage-owned contract tests for `dg02-audit-chain` states that no current public operation can
@@ -198,4 +208,199 @@ describe('audit delegation chain pre-update and damaged storage fixtures (dg02-a
       expect(event.delegatedBy).toBeUndefined();
     }
   }, 150_000);
+
+  it('returns plain idempotency_key_conflict without a second effect or recovery_required when a Worker repeats a pre-update Light App or Knowledge write under its Agent actor', async () => {
+    const ownerId = allocateEntityId('usr');
+    const memberId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId, memberId]);
+    const makeCtx = (
+      userId: string,
+      actorRef: AdmittedOperationContext['actorRef'],
+      delegatedBy?: AdmittedOperationContext['delegatedBy']
+    ): AdmittedOperationContext =>
+      ({
+        kind: 'public',
+        modelRole: null,
+        actor: {
+          kind: 'session',
+          sessionId: allocateEntityId('auth'),
+          userId,
+          role: 'member',
+          fresh: true,
+        },
+        actorRef,
+        ...(delegatedBy === undefined ? {} : { delegatedBy }),
+        caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+        scope: { kind: 'workspace', workspaceId: fixture.workspaceId },
+      }) as AdmittedOperationContext;
+
+    const preUpdateUserCtx = makeCtx(ownerId, { kind: 'user', id: ownerId });
+    const postUpdateWorkerCtx = makeCtx(
+      ownerId,
+      { kind: 'agent', id: WORKER_AGENT, responsibleUserId: ownerId },
+      [{ kind: 'user', id: ownerId }]
+    );
+    const otherMemberCtx = makeCtx(memberId, { kind: 'user', id: memberId });
+
+    try {
+      // 1. Light App write: pre-update user actor -> post-update Worker Agent actor (live and expired receipt).
+      const kernelOps = createKernelOperations(fixture.dataRoot, () => false);
+      const createdApp = await kernelOps['kernel.apps.create'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          ...LIGHT_APP_NOTES,
+        },
+        preUpdateUserCtx
+      );
+      const appRequestId = randomUUID();
+      const createdRecord = await kernelOps['kernel.records.create'](
+        {
+          workspaceId: fixture.workspaceId,
+          appId: createdApp.appId,
+          collection: 'entries',
+          schemaRevision: createdApp.schemaRevision,
+          requestId: appRequestId,
+          data: { note: 'Written once before update.' },
+        },
+        preUpdateUserCtx
+      );
+
+      await expect(
+        kernelOps['kernel.records.create'](
+          {
+            workspaceId: fixture.workspaceId,
+            appId: createdApp.appId,
+            collection: 'entries',
+            schemaRevision: createdApp.schemaRevision,
+            requestId: appRequestId,
+            data: { note: 'Written once before update.' },
+          },
+          postUpdateWorkerCtx
+        )
+      ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+      expireLightAppReceiptsForTest(fixture.dataRoot, fixture.workspaceId, createdApp.appId);
+      await expect(
+        kernelOps['kernel.records.create'](
+          {
+            workspaceId: fixture.workspaceId,
+            appId: createdApp.appId,
+            collection: 'entries',
+            schemaRevision: createdApp.schemaRevision,
+            requestId: appRequestId,
+            data: { note: 'Written once before update.' },
+          },
+          postUpdateWorkerCtx
+        )
+      ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+      const listedRecords = await kernelOps['kernel.records.list'](
+        {
+          workspaceId: fixture.workspaceId,
+          appId: createdApp.appId,
+          collection: 'entries',
+          schemaRevision: createdApp.schemaRevision,
+        },
+        preUpdateUserCtx
+      );
+      expect(listedRecords.items.map((item) => item.id)).toEqual([createdRecord.id]);
+
+      // 2. Workspace Knowledge source registration: pre-update user actor -> post-update Worker Agent actor.
+      const knowledgeOps = createKnowledgeOperationImplementations({
+        dataRoot: fixture.dataRoot,
+        reviewRequiredPageIds: () => [],
+      });
+      const sourceRequestId = randomUUID();
+      const firstSource = await knowledgeOps['knowledge.source.register'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: sourceRequestId,
+          kind: 'document',
+          title: 'Pre-update source',
+          content: 'Captured once before update.',
+        },
+        preUpdateUserCtx
+      );
+
+      await expect(
+        knowledgeOps['knowledge.source.register'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: sourceRequestId,
+            kind: 'document',
+            title: 'Pre-update source',
+            content: 'Captured once before update.',
+          },
+          postUpdateWorkerCtx
+        )
+      ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+      const sourcesAfterConflict = await knowledgeOps['knowledge.source.list'](
+        { workspaceId: fixture.workspaceId },
+        preUpdateUserCtx
+      );
+      expect(sourcesAfterConflict.items.map((source) => source.id)).toEqual([
+        firstSource.source.id,
+      ]);
+
+      // A fresh requestId from another member still succeeds normally.
+      const otherSource = await knowledgeOps['knowledge.source.register'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          kind: 'document',
+          title: 'Member source',
+          content: 'Independent request from another member.',
+        },
+        otherMemberCtx
+      );
+      expect(otherSource.source.id).not.toBe(firstSource.source.id);
+
+      // 3. Knowledge maintenance request: pre-update user actor -> post-update Worker Agent actor.
+      const notebookState = await knowledgeOps['knowledge.notebook.list'](
+        { workspaceId: fixture.workspaceId },
+        preUpdateUserCtx
+      );
+      const target = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
+        access: 'write',
+      });
+      const maintainRequestId = randomUUID();
+      const baseMaintain = {
+        owner: { kind: 'workspace' as const, workspaceId: fixture.workspaceId },
+        caller: preUpdateUserCtx.caller,
+        contentRoot: contentMount(fixture.dataRoot, {
+          kind: 'workspace',
+          workspaceId: fixture.workspaceId,
+        }).root,
+        name: 'Knowledge maintenance',
+        request: 'Record maintenance once',
+        asking: null,
+        captureCoverage: { scope: 'workspace' as const, value: 'off' as const },
+        command: 'knowledge.tell' as const,
+        requestId: maintainRequestId,
+        conditions: { note: 'Run once' },
+        notebookRevision: notebookState.notebookRevision,
+        trigger: 'request' as const,
+      };
+      await getCoreStorageClient(fixture.dataRoot).write(
+        target,
+        knowledgeWorkOperations.ops.maintain,
+        {
+          ...baseMaintain,
+          actor: { kind: 'user', id: ownerId },
+        }
+      );
+      await expect(
+        getCoreStorageClient(fixture.dataRoot).write(target, knowledgeWorkOperations.ops.maintain, {
+          ...baseMaintain,
+          actor: { kind: 'agent', id: WORKER_AGENT, responsibleUserId: ownerId },
+          delegatedBy: [{ kind: 'user', id: ownerId }],
+        })
+      ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+    } finally {
+      await shutdownFileWorker();
+      await fixture.close();
+    }
+  }, 60_000);
 });

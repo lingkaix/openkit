@@ -416,6 +416,26 @@ export const knowledgeWorkOperations = defineOwnerStorageOperations('History', {
         // The Turn shows the request, not each page and Source that it named.
         if (readTurnRow(tx, input.owner, maintenanceTurnId(input)))
           return expired ? 'key-used' : 'unknown';
+        // Pre-update Worker requests derived the Turn ID from the Turn's triggerActor instead of the Agent.
+        if (!expired && input.actor.kind === 'agent') {
+          const priorActors: ActorRef[] = [];
+          const directDelegator = input.delegatedBy?.[0];
+          if (directDelegator) priorActors.push(directDelegator);
+          const responsibleUserId = responsibleUserIdForActor(input.actor);
+          if (
+            responsibleUserId &&
+            !priorActors.some((actor) => actor.kind === 'user' && actor.id === responsibleUserId)
+          ) {
+            priorActors.push({ kind: 'user', id: responsibleUserId });
+          }
+          if (
+            priorActors.some((priorActor) =>
+              readTurnRow(tx, input.owner, maintenanceTurnId({ ...input, actor: priorActor }))
+            )
+          ) {
+            return 'key-used';
+          }
+        }
         return onlyReceiptTells(expired);
       },
     },

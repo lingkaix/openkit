@@ -27,6 +27,7 @@ import {
   type WorkspaceMembershipQuerySelector,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
+import { GOAL_COORDINATOR_AGENT_ID } from '../runtime/core-run-turns.js';
 
 /** Pre-loaded off-Main scheduler admission record required to authorize a Worker entry without Main SQLite reads. */
 export interface SchedulerAdmissionAuthorityRecord {
@@ -60,6 +61,15 @@ function sameActorRef(left: ActorRef, right: ActorRef): boolean {
     left.id === right.id &&
     (left.kind === 'user' ||
       (right.kind !== 'user' && left.responsibleUserId === right.responsibleUserId))
+  );
+}
+
+/** True only when the Goal Coordinator dispatched the Turn for a responsible person. */
+function isGoalCoordinatorTrigger(actor: ActorRef): boolean {
+  return (
+    actor.kind === 'agent' &&
+    actor.id === GOAL_COORDINATOR_AGENT_ID &&
+    actor.responsibleUserId !== null
   );
 }
 
@@ -161,7 +171,7 @@ function resolveSchedulerRequestActor(
         !token ||
         token.ownerUserId !== userId ||
         !principal ||
-        (admission.triggerActor.kind !== 'agent' &&
+        (!isGoalCoordinatorTrigger(admission.triggerActor) &&
           !sameActorRef(principal, admission.triggerActor))
       )
         return { valid: false };
@@ -176,7 +186,7 @@ function resolveSchedulerRequestActor(
         },
       };
     }
-    if (admission.triggerActor.kind !== 'user' && admission.triggerActor.kind !== 'agent')
+    if (admission.triggerActor.kind !== 'user' && !isGoalCoordinatorTrigger(admission.triggerActor))
       return { valid: false };
     return {
       valid: true,
@@ -194,7 +204,7 @@ function resolveSchedulerRequestActor(
   if (
     admission.serverAdminTokenId.length === 0 ||
     !adminUserId ||
-    (admission.triggerActor.kind !== 'user' && admission.triggerActor.kind !== 'agent')
+    (admission.triggerActor.kind !== 'user' && !isGoalCoordinatorTrigger(admission.triggerActor))
   ) {
     return { valid: false };
   }
@@ -346,7 +356,9 @@ export function turnDecisionSubject(
   } else {
     const userKind = readCanonicalUserKind(owner, userId);
     credential =
-      admission.triggerActor.kind === 'user' && userKind === 'local'
+      (admission.triggerActor.kind === 'user' ||
+        isGoalCoordinatorTrigger(admission.triggerActor)) &&
+      userKind === 'local'
         ? { kind: 'local' }
         : { kind: 'none' };
   }

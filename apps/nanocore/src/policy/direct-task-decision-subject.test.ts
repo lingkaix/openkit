@@ -7,11 +7,16 @@ import {
 import { policyDigest } from '@openkit/protocol/digest';
 import { describe, expect, it } from 'vitest';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
+import { currentWorkspaceAuthority } from '../auth/operation-authorizer.js';
 import {
   runWithWorkspaceMembershipContext,
   type WorkspaceAuthorityCoreSnapshot,
 } from '../auth/workspace-membership-context.js';
 import { OperationError } from '../operation-error.js';
+import {
+  EMPTY_COMPILED_SERVER_POLICY,
+  runWithAdmittedPolicySnapshot,
+} from './admitted-document.js';
 import {
   type PolicyProposal,
   policyScopeIncludesProposal,
@@ -19,6 +24,7 @@ import {
   validatePolicyDocument,
 } from './statements.js';
 import {
+  currentSchedulerAdmissionWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
   turnDecisionSubject,
@@ -68,12 +74,19 @@ function makeToken(
 function withAuthority<T>(
   dataRoot: string,
   authority: WorkspaceAuthorityCoreSnapshot,
-  fn: () => T
+  fn: () => T | Promise<T>,
+  snapshots: readonly {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly generation: number;
+    readonly members: readonly never[];
+    readonly invitations: readonly never[];
+  }[] = []
 ): Promise<T> {
   return runWithWorkspaceMembershipContext(
     dataRoot,
     undefined,
-    async () => ({ snapshots: [], authority }),
+    async () => ({ snapshots: [...snapshots], authority }),
     fn
   );
 }
@@ -683,5 +696,251 @@ describe('direct-Task Kernel baseline and observer selection (gh-908)', () => {
     }
 
     expect(policyDigest(directProposal.subject)).not.toBe(policyDigest(goalProposal.subject));
+  });
+
+  it('allows goal-coordinator to act under the responsible administrator credential while refusing other agents, automations, and revoked credentials', async () => {
+    const dataRoot = '/virtual/goal-coordinator-admin';
+    const owner = { dataRoot };
+    const adminTokenId = allocateEntityId('tok');
+    const sessionId = 'sess_00000000-0000-7000-8000-000000000009';
+    const activeAdminToken = makeToken({
+      tokenId: adminTokenId,
+      scope: 'server-admin',
+      workspaceIds: [],
+      ownerUserId: userId,
+    });
+    const revokedAdminToken = makeToken({
+      tokenId: adminTokenId,
+      scope: 'server-admin',
+      workspaceIds: [],
+      ownerUserId: userId,
+      status: 'revoked',
+      revokedAt: '2026-12-25T14:00:00.000Z',
+    });
+    const makeSnapshot = (
+      token: OpenKitAccessTokenRecord,
+      actor: WorkspaceAuthorityCoreSnapshot['actor'],
+      presentedSession?: WorkspaceAuthorityCoreSnapshot['presentedSession']
+    ): WorkspaceAuthorityCoreSnapshot => ({
+      dataRoot,
+      mode: 'workspace',
+      targetWorkspaceId: workspaceId,
+      workspaces: {
+        [workspaceId]: {
+          workspaceId,
+          ownerUserId: issuerId,
+          status: 'active',
+          lifecycleState: 'active',
+          generation: 1,
+          deleteAfter: 0,
+          revision: 1,
+        },
+      },
+      workspacesComplete: true,
+      actor,
+      ...(presentedSession ? { presentedSession } : {}),
+      users: {
+        [userId]: {
+          active: true,
+          kind: 'human',
+          defaultServerAdminTokenId: adminTokenId,
+        },
+      },
+      tokensById: { [adminTokenId]: token },
+      queriedTokenIds: [adminTokenId],
+    });
+    const workspaceSnapshots = [
+      { dataRoot, workspaceId, generation: 1, members: [], invitations: [] },
+    ] as const;
+
+    const coordinatorActor = {
+      kind: 'agent' as const,
+      id: 'goal-coordinator',
+      responsibleUserId: userId,
+    };
+    const otherAgentActor = {
+      kind: 'agent' as const,
+      id: agentId,
+      responsibleUserId: userId,
+    };
+    const automationActor = {
+      kind: 'automation' as const,
+      id: allocateEntityId('auto'),
+      responsibleUserId: userId,
+    };
+    const mismatchedIntegrationActor = {
+      kind: 'integration' as const,
+      id: allocateEntityId('tok'),
+      responsibleUserId: userId,
+    };
+
+    const runWithPolicy = <T>(snapshot: WorkspaceAuthorityCoreSnapshot, fn: () => T): Promise<T> =>
+      withAuthority(
+        dataRoot,
+        snapshot,
+        () =>
+          runWithAdmittedPolicySnapshot(
+            {
+              dataRoot,
+              admittedRevisions: new Set(),
+              writes: 0,
+              serverPolicy: EMPTY_COMPILED_SERVER_POLICY,
+            },
+            fn
+          ),
+        workspaceSnapshots
+      );
+
+    // 1. Administrator session + goal-coordinator succeeds; other agent / automation refused.
+    const adminSessionSnapshot = makeSnapshot(
+      activeAdminToken,
+      { kind: 'session', userId, sessionId, adminTokenId },
+      { userId, expiresAt: Date.now() + 60_000 }
+    );
+    const coordinatorSessionAdmission: SchedulerAdmissionAuthorityRecord = {
+      workspaceId,
+      threadId,
+      turnId,
+      triggerActor: coordinatorActor,
+      serverAdminTokenId: adminTokenId,
+      credentialRef: { kind: 'session', id: sessionId },
+    };
+    expect(
+      await runWithPolicy(adminSessionSnapshot, () =>
+        currentSchedulerAdmissionWorkspaceAuthority(
+          owner,
+          coordinatorSessionAdmission,
+          'turn.run',
+          true
+        )
+      )
+    ).not.toBeNull();
+
+    // 2. Administrator server-admin Token + goal-coordinator succeeds; revoked Token refuses.
+    const adminTokenSnapshot = makeSnapshot(activeAdminToken, {
+      kind: 'token',
+      userId,
+      tokenId: adminTokenId,
+    });
+    const coordinatorTokenAdmission: SchedulerAdmissionAuthorityRecord = {
+      workspaceId,
+      threadId,
+      turnId,
+      triggerActor: coordinatorActor,
+      serverAdminTokenId: adminTokenId,
+      credentialRef: { kind: 'token', id: adminTokenId },
+    };
+    expect(
+      await runWithPolicy(adminTokenSnapshot, () =>
+        currentSchedulerAdmissionWorkspaceAuthority(
+          owner,
+          coordinatorTokenAdmission,
+          'turn.run',
+          true
+        )
+      )
+    ).not.toBeNull();
+    const revokedTokenSnapshot = makeSnapshot(revokedAdminToken, {
+      kind: 'token',
+      userId,
+      tokenId: adminTokenId,
+    });
+    expect(
+      await runWithPolicy(revokedTokenSnapshot, () =>
+        currentSchedulerAdmissionWorkspaceAuthority(
+          owner,
+          coordinatorTokenAdmission,
+          'turn.run',
+          true
+        )
+      )
+    ).toBeNull();
+
+    // 3. No other agent, automation, or mismatched integration may use a server-admin credential.
+    for (const nonCoordinator of [otherAgentActor, automationActor, mismatchedIntegrationActor]) {
+      expect(
+        await runWithPolicy(adminTokenSnapshot, () =>
+          currentSchedulerAdmissionWorkspaceAuthority(
+            owner,
+            { ...coordinatorTokenAdmission, triggerActor: nonCoordinator },
+            'turn.run',
+            true
+          )
+        )
+      ).toBeNull();
+      expect(
+        await runWithPolicy(adminSessionSnapshot, () =>
+          currentSchedulerAdmissionWorkspaceAuthority(
+            owner,
+            { ...coordinatorSessionAdmission, triggerActor: nonCoordinator },
+            'turn.run',
+            true
+          )
+        )
+      ).toBeNull();
+      expect(
+        await runWithPolicy(adminTokenSnapshot, () =>
+          currentSchedulerAdmissionWorkspaceAuthority(
+            owner,
+            {
+              workspaceId,
+              triggerActor: nonCoordinator,
+              serverAdminTokenId: adminTokenId,
+              credentialRef: null,
+            },
+            'turn.run',
+            true
+          )
+        )
+      ).toBeNull();
+      expect(
+        await runWithPolicy(adminTokenSnapshot, () =>
+          currentWorkspaceAuthority(owner, workspaceId, nonCoordinator, 'turn.run', true, {
+            kind: 'token',
+            userId,
+            tokenId: adminTokenId,
+            tokenScope: 'server-admin',
+          })
+        )
+      ).toBeNull();
+      expect(
+        await withAuthority(dataRoot, adminTokenSnapshot, () =>
+          turnDecisionSubject(
+            owner,
+            { ...coordinatorTokenAdmission, triggerActor: nonCoordinator },
+            agentId,
+            { goalTask: true, isAgentCurrent: () => true, now: NOW }
+          )
+        )
+      ).toBeNull();
+    }
+
+    // 4. Local-mode Goal Task preserves credential kind 'local'.
+    const localGoalResult = await withAuthority(
+      dataRoot,
+      {
+        dataRoot,
+        mode: 'none',
+        workspaces: {},
+        workspacesComplete: false,
+        users: { [userId]: { active: true, kind: 'local' } },
+        tokensById: {},
+      },
+      () =>
+        turnDecisionSubject(
+          owner,
+          {
+            workspaceId,
+            threadId,
+            turnId,
+            triggerActor: coordinatorActor,
+            serverAdminTokenId: null,
+            credentialRef: null,
+          },
+          agentId,
+          { goalTask: true, isAgentCurrent: () => true, now: NOW }
+        )
+    );
+    expect(localGoalResult?.credential).toEqual({ kind: 'local' });
   });
 });

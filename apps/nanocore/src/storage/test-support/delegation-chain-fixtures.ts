@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import type { ActorRef } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { workspaceGenerationPath } from '../fs-layout.js';
+import { lightAppDbPath, workspaceGenerationPath } from '../fs-layout.js';
 
 function workspaceDbFile(dataRoot: string, workspaceId: string): string {
   return workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
@@ -80,6 +80,37 @@ export function stripTurnDelegatedByForPreUpdateFixture(
       JSON.stringify(parsed),
       turnId
     );
+  } finally {
+    db.close();
+  }
+}
+
+/** Expires all stored receipts in one Light App database to exercise expired-receipt replay. */
+export function expireLightAppReceiptsForTest(
+  dataRoot: string,
+  workspaceId: string,
+  appId: string
+): void {
+  const db = new Database(lightAppDbPath(dataRoot, workspaceId, appId));
+  db.pragma('busy_timeout = 5000');
+  try {
+    const rows = db
+      .prepare('SELECT request_key, created_at, expires_at FROM idempotency_requests')
+      .all() as {
+      readonly request_key: string;
+      readonly created_at: string;
+      readonly expires_at: string | null;
+    }[];
+    const shiftMs = 48 * 60 * 60 * 1000;
+    const update = db.prepare(
+      'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_key = ?'
+    );
+    for (const row of rows) {
+      if (!row.expires_at) continue;
+      const createdAt = new Date(Date.parse(row.created_at) - shiftMs).toISOString();
+      const expiresAt = new Date(Date.parse(row.expires_at) - shiftMs).toISOString();
+      update.run(createdAt, expiresAt, row.request_key);
+    }
   } finally {
     db.close();
   }

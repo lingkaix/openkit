@@ -79,6 +79,9 @@ it('A-POL-52: a dashboard shows the run of its Thread and the decision to the pe
     ],
     environment: { visibility: 'available', model: { source: 'turn-admission' } },
   });
+  expect(live.participants).toEqual(
+    expect.arrayContaining([{ kind: 'agent', id: 'goal-coordinator', displayName: 'Coordinator' }])
+  );
   // The effect is the exact Plan that an approval puts in force, not a description of it.
   const [request] = live.pendingRequests;
   expect(request.approvalEffect.detail).toContain('Local walks only');

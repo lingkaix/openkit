@@ -245,6 +245,93 @@ it('joins the rows of every owner by age and leaves out a Thread that the caller
   expect((await list(MEMBER, { other })).map(({ id }) => id)).toEqual(['older']);
 });
 
+it('attributes Coordinator-dispatched Goal Task handoffs to the responsible person while leaving other agent handoffs null', async () => {
+  const { dataRoot, workspaceId } = fixture;
+  const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+  const owner = { kind: 'workspace' as const, workspaceId };
+
+  async function startHandoffTurn(triggerActor: {
+    readonly kind: 'agent';
+    readonly id: string;
+    readonly responsibleUserId: string;
+  }) {
+    const threadId = allocateEntityId('th');
+    const turnId = allocateEntityId('tu');
+    await createThread(history, {
+      id: threadId,
+      owner,
+      name: 'Delegated Thread',
+      preview: 'Delegated Thread',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: TIME,
+      updatedAt: TIME,
+    } as never);
+    await createTurn(history, {
+      turn: {
+        id: turnId,
+        owner,
+        threadId,
+        triggerActor,
+        delegatedBy: [{ kind: 'user', id: OWNER }],
+        triggerSource: { kind: 'handoff', summary: 'Task Worker handoff.' },
+        error: null,
+        configVersion: null,
+        startedAt: null,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Delegated work',
+      start: true,
+    });
+    return { threadId, turnId };
+  }
+
+  const coordinatorRun = await startHandoffTurn({
+    kind: 'agent',
+    id: 'goal-coordinator',
+    responsibleUserId: OWNER,
+  });
+  const otherAgentRun = await startHandoffTurn({
+    kind: 'agent',
+    id: 'local-worker',
+    responsibleUserId: OWNER,
+  });
+  const coordinatorGate = await ask(coordinatorRun);
+  const otherAgentGate = await ask(otherAgentRun);
+
+  const ownerRows = await list(OWNER);
+  expect(
+    ownerRows.find((row) => row.id === `approval:${coordinatorGate.requestId}`)?.origin
+  ).toMatchObject({
+    startedBy: { kind: 'agent', id: 'goal-coordinator', responsibleUserId: OWNER },
+    viewerStartedRun: true,
+    viewerCausedHandoff: true,
+  });
+  expect(
+    ownerRows.find((row) => row.id === `approval:${otherAgentGate.requestId}`)?.origin
+  ).toMatchObject({
+    startedBy: { kind: 'agent', id: 'local-worker', responsibleUserId: OWNER },
+    viewerStartedRun: null,
+    viewerCausedHandoff: null,
+  });
+
+  const adminRows = await list(ADMINISTRATOR);
+  expect(
+    adminRows.find((row) => row.id === `approval:${coordinatorGate.requestId}`)?.origin
+  ).toMatchObject({
+    viewerStartedRun: false,
+    viewerCausedHandoff: false,
+  });
+  expect(
+    adminRows.find((row) => row.id === `approval:${otherAgentGate.requestId}`)?.origin
+  ).toMatchObject({
+    viewerStartedRun: null,
+    viewerCausedHandoff: null,
+  });
+});
+
 it('fails when one owner cannot answer, instead of showing a short list', async () => {
   const operations = createAttentionOperations(fixture.dataRoot, [
     async () => [],

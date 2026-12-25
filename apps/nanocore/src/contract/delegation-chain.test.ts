@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
+  joinWorkspace,
   ok,
   type Person,
   startCore,
@@ -16,6 +17,7 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
 import {
   accepted,
+  askQuestion,
   completeTurn,
   endOfTask,
   eventually,
@@ -345,6 +347,7 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
         eventTurnId = result.structuredContent.turnId as string;
       } else {
         await createAppAsWorker(turn);
+        await askQuestion(turn, randomUUID());
       }
       turn.say('Handled.');
       accepted(await turn.finish());
@@ -363,6 +366,25 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
       )
         ? true
         : undefined;
+    });
+
+    const automationAttention = await eventually('automation attention row', async () => {
+      const attention = ok(await core.call('attention.list', { workspaceId }, member.session));
+      return (
+        attention.items as {
+          readonly turnId?: string;
+          readonly origin?: {
+            readonly startedBy?: { readonly kind?: string };
+            readonly viewerStartedRun?: boolean | null;
+            readonly viewerCausedHandoff?: boolean | null;
+          };
+        }[]
+      ).find((item) => item.turnId === eventTurnId);
+    });
+    expect(automationAttention.origin).toMatchObject({
+      startedBy: { kind: 'automation' },
+      viewerStartedRun: null,
+      viewerCausedHandoff: false,
     });
 
     const expectedPerson = { kind: 'user', id: member.userId };
@@ -534,6 +556,211 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
     ).find((decision) => decision.decisionId === resolveEvent?.permissionDecisionId);
     expect(linked).toMatchObject({ action: 'vault.use', result: 'allow' });
   }, 120_000);
+
+  it('starts a Goal Task for a server administrator via Web session or server-admin Token, displays Coordinator on the dashboard, and refuses waiting work after Token revocation', async () => {
+    seed.needHost();
+    const { workspaceId, owner, administrator } = seed.team;
+    const goalScript = (view: Parameters<Parameters<typeof openGoal>[2]>[0]) =>
+      planFirst(view) ??
+      (view.record.tasks.length + view.results.length === 0
+        ? dispatchFor(view.record, 'Write the administrator guide.')
+        : { text: 'Given.' });
+
+    // 1. Administrator Web session (even when also joined as a Workspace member, matching probe-admin-goal-task).
+    const adminGoal = await openGoal(seed, provider, goalScript, administrator);
+    await joinWorkspace(adminGoal.core(), workspaceId, owner, administrator);
+    await adminGoal.decide('goal.plan.approve');
+    const sessionWorker = await adminGoal.worker();
+    expect(sessionWorker.input).toContain('Write the administrator guide.');
+    const taskDashboard = ok(
+      await adminGoal
+        .core()
+        .call(
+          'thread.dashboard',
+          { workspaceId, threadId: sessionWorker.lineage.threadId },
+          administrator.session
+        )
+    );
+    expect(taskDashboard.participants).toEqual(
+      expect.arrayContaining([
+        { kind: 'agent', id: 'goal-coordinator', displayName: 'Coordinator' },
+      ])
+    );
+    accepted(await sessionWorker.finish());
+
+    // 2. Administrator server-admin Token: Goal Task starts while active.
+    const routeGoalScript = (goalId: string, script: typeof goalScript): (() => void) => {
+      const previous = provider.answer;
+      provider.answer = (request) => {
+        const userMessage = request.body.messages.findLast(
+          ({ role }: { role: string }) => role === 'user'
+        );
+        const content =
+          typeof userMessage?.content === 'string'
+            ? userMessage.content
+            : userMessage?.content?.map(({ text = '' }: { text?: string }) => text).join('');
+        try {
+          const parsed = JSON.parse(content ?? '') as { goal?: { goalId?: string } };
+          if (parsed.goal?.goalId === goalId) {
+            const results = request.body.messages
+              .filter(({ role }: { role: string }) => role === 'tool')
+              .map(({ content: toolContent }: { content: string | { text?: string }[] }) => {
+                const text =
+                  typeof toolContent === 'string'
+                    ? toolContent
+                    : toolContent.map(({ text: part = '' }) => part).join('');
+                try {
+                  return JSON.parse(text);
+                } catch {
+                  return text;
+                }
+              });
+            return script({ record: parsed as never, results });
+          }
+        } catch {
+          // Not a Goal Coordinator prompt.
+        }
+        return previous(request);
+      };
+      return () => {
+        provider.answer = previous;
+      };
+    };
+
+    const core = adminGoal.core();
+    const { token: activeAdminToken } = await issueToken(core, administrator, administrator, {
+      scope: 'server-admin',
+    });
+    const activeTokenReqId = randomUUID();
+    const activeTokenGoalId = `g_${activeTokenReqId}`;
+    const restoreActiveRoute = routeGoalScript(activeTokenGoalId, goalScript);
+    try {
+      const { goal: tokenGoal } = ok(
+        await core.call(
+          'goal.create',
+          { workspaceId, intent: 'Write one file via admin token' },
+          { authorization: `Bearer ${activeAdminToken}` },
+          activeTokenReqId
+        )
+      );
+      const tokenGoalAddress = {
+        workspaceId,
+        goalId: tokenGoal.goalId,
+        threadId: tokenGoal.threadId,
+      };
+      const pendingTokenPlan = await eventually(
+        'pending plan for admin-token Goal',
+        async () => {
+          const view = ok(await core.call('goal.read', tokenGoalAddress, administrator.session));
+          return view.requests.find(
+            (req: { state: string; operation: string }) =>
+              req.state === 'pending' && req.operation === 'goal.plan.approve'
+          );
+        },
+        adminGoal.host
+      );
+      ok(
+        await core.call(
+          'goal.plan.approve',
+          {
+            ...tokenGoalAddress,
+            pendingRequestId: pendingTokenPlan.requestId,
+            decision: 'granted',
+          },
+          administrator.session
+        )
+      );
+      const tokenWorker = await eventually(
+        'Worker for admin-token Goal',
+        async () => {
+          const view = ok(await core.call('goal.read', tokenGoalAddress, administrator.session));
+          const threads = view.tasks.map(({ threadId }: { threadId: string }) => threadId);
+          return adminGoal.host.turns.find((turn) => threads.includes(turn.lineage.threadId));
+        },
+        adminGoal.host
+      );
+      expect(tokenWorker.input).toContain('Write the administrator guide.');
+      accepted(await tokenWorker.finish());
+    } finally {
+      restoreActiveRoute();
+    }
+
+    // 3. Revoked server-admin Token stops a queued Goal Task from starting once the Host connects.
+    const { core: heldCore, host: heldHost } = await openBeforeTheHost(seed);
+    await joinWorkspace(heldCore, workspaceId, owner, administrator);
+    const { token: revocableAdminToken, tokenId: revocableAdminTokenId } = await issueToken(
+      heldCore,
+      administrator,
+      administrator,
+      { scope: 'server-admin' }
+    );
+    const heldReqId = randomUUID();
+    const heldGoalId = `g_${heldReqId}`;
+    const restoreHeldRoute = routeGoalScript(heldGoalId, goalScript);
+    try {
+      const { goal: heldGoal } = ok(
+        await heldCore.call(
+          'goal.create',
+          { workspaceId, intent: 'Stop once admin token is revoked' },
+          { authorization: `Bearer ${revocableAdminToken}` },
+          heldReqId
+        )
+      );
+      const heldAddress = { workspaceId, goalId: heldGoal.goalId, threadId: heldGoal.threadId };
+      const pendingHeldPlan = await eventually(
+        'pending plan for revocable admin-token Goal',
+        async () => {
+          const view = ok(await heldCore.call('goal.read', heldAddress, administrator.session));
+          return view.requests.find(
+            (req: { state: string; operation: string }) =>
+              req.state === 'pending' && req.operation === 'goal.plan.approve'
+          );
+        }
+      );
+      ok(
+        await heldCore.call(
+          'goal.plan.approve',
+          { ...heldAddress, pendingRequestId: pendingHeldPlan.requestId, decision: 'granted' },
+          administrator.session
+        )
+      );
+      const queuedTask = await eventually('queued Task before revocation', async () => {
+        const view = ok(await heldCore.call('goal.read', heldAddress, administrator.session));
+        return view.tasks[0] as
+          | { readonly threadId: string; readonly turns: readonly { readonly turnId: string }[] }
+          | undefined;
+      });
+      const queuedTurnId = queuedTask.turns[0]!.turnId;
+
+      // Revoke the administrator Token before connecting the Host.
+      ok(
+        await heldCore.call(
+          'credential.revoke',
+          { kind: 'access-token', id: revocableAdminTokenId },
+          administrator.session
+        )
+      );
+      await heldHost.connect();
+      const failedTurn = await eventually(
+        'queued Goal Task fails after admin token revocation',
+        async () => {
+          const turn = ok(
+            await heldCore.call(
+              'turn.read',
+              { workspaceId, threadId: queuedTask.threadId, turnId: queuedTurnId },
+              administrator.session
+            )
+          );
+          return turn.status === 'failed' ? turn : undefined;
+        },
+        heldHost
+      );
+      expect(failedTurn.error?.code).toBe('workspace_access_denied');
+      expect(heldHost.turns.filter((turn) => turn.lineage.turnId === queuedTurnId)).toHaveLength(0);
+    } finally {
+      restoreHeldRoute();
+    }
+  }, 240_000);
 });
 
 function coreOf(core: Core): Core {

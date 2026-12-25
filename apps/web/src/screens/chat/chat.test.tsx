@@ -3715,6 +3715,16 @@ describe('thread lifecycle and attribution (S7)', () => {
       expected: 'Triggered by auto_00000000-0000-768a-8658-44c33d82c1f5',
       unexpected: ['Administrator', '(You)'],
     },
+    {
+      label: 'Goal Coordinator handing off a Goal Task',
+      triggerActor: {
+        kind: 'agent' as const,
+        id: 'goal-coordinator',
+        responsibleUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
+      },
+      expected: 'Triggered by Coordinator',
+      unexpected: ['goal-coordinator', '(You)'],
+    },
   ])(
     'resolves the running Task trigger for a $label without borrowing another kind',
     async ({ triggerActor, expected, unexpected }) => {

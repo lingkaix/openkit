@@ -11,6 +11,7 @@ import {
   KnowledgeSourceIdSchema,
   RequestIdSchema,
   readRetainedV1,
+  responsibleUserIdForActor,
   UserIdSchema,
   WorkspaceIdSchema,
   writeRetainedV1,
@@ -898,6 +899,45 @@ function collectScopedWorkspaceAuditRows(
   return { completionRows, admitRows };
 }
 
+/**
+ * Pre-update Workers wrote Knowledge commits under their Turn's triggerActor (mostly the responsible
+ * User) instead of the Agent. When an Agent repeats the same requestId across the update, the receipt
+ * misses under the new actorId; matching the prior non-agent or direct delegator Audit row refuses
+ * with idempotency_key_conflict rather than executing twice or raising recovery_required.
+ */
+function hasPriorPreUpdateWorkerAuditInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly workspaceId: string;
+    readonly requestId: string;
+    readonly commandName: string;
+    readonly actor: ActorRef;
+    readonly delegatedBy?: readonly ActorRef[] | undefined;
+  }
+): boolean {
+  if (input.actor.kind !== 'agent') return false;
+  const responsibleUserId = input.actor.responsibleUserId;
+  const directDelegator = input.delegatedBy?.[0];
+  if (!responsibleUserId && !directDelegator) return false;
+  const rows = tx.all<{ readonly actor_json: string | null }>(
+    `SELECT actor_json FROM audit_events
+     WHERE workspace_id = ? AND request_id = ? AND action = ? AND outcome = 'succeeded'`,
+    input.workspaceId,
+    input.requestId,
+    input.commandName
+  );
+  return rows.some((row) => {
+    const storedActor = parseStoredActorStrict(row.actor_json, 'replay');
+    if (isDeepStrictEqual(storedActor, input.actor)) return false;
+    if (directDelegator && isDeepStrictEqual(storedActor, directDelegator)) return true;
+    return (
+      responsibleUserId !== null &&
+      storedActor.kind !== 'agent' &&
+      responsibleUserIdForActor(storedActor) === responsibleUserId
+    );
+  });
+}
+
 function findPriorDirectWorkspaceAdmission(
   tx: StorageReadTx,
   input: {
@@ -905,6 +945,7 @@ function findPriorDirectWorkspaceAdmission(
     readonly requestId: string;
     readonly commandName: string;
     readonly actor: ActorRef;
+    readonly delegatedBy?: readonly ActorRef[] | undefined;
     /** Without it, the request itself is the authority. */
     readonly authority?: ExpectedAdmissionAuthority | undefined;
     readonly semanticInput: Readonly<Record<string, unknown>>;
@@ -933,6 +974,17 @@ function findPriorDirectWorkspaceAdmission(
         check: 'expired-receipt-without-audit',
         stage: 'replay',
       });
+    }
+    if (
+      hasPriorPreUpdateWorkerAuditInTx(tx, {
+        workspaceId: input.workspaceId,
+        requestId: input.requestId,
+        commandName: input.commandName,
+        actor: input.actor,
+        delegatedBy: input.delegatedBy,
+      })
+    ) {
+      return 'key-used';
     }
     return 'never-happened';
   }
@@ -1148,6 +1200,7 @@ function defineNotebookHeadPublishOp(
           requestId: input.requestId,
           commandName,
           actor: input.actor,
+          delegatedBy: input.audits?.[0]?.delegatedBy,
           authority: authorityOf(input),
           semanticInput: input.semanticInput,
           expiredReceipt,
@@ -1460,6 +1513,7 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
           requestId: input.requestId,
           commandName: 'knowledge.source.register',
           actor: input.actor,
+          delegatedBy: input.audits?.[0]?.delegatedBy,
           semanticInput: input.semanticInput,
           expiredReceipt,
           resourceKind: 'source',
@@ -1681,7 +1735,20 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
           commandName: 'knowledge.schema.apply',
           actor: input.actor,
         });
-        if (completionRows.length === 0 && !expired) return 'never-happened';
+        if (completionRows.length === 0 && !expired) {
+          if (
+            hasPriorPreUpdateWorkerAuditInTx(tx, {
+              workspaceId: input.workspaceId,
+              requestId: input.requestId,
+              commandName: 'knowledge.schema.apply',
+              actor: input.actor,
+              delegatedBy: input.audits?.[0]?.delegatedBy,
+            })
+          ) {
+            return 'key-used';
+          }
+          return 'never-happened';
+        }
         if (
           !expired ||
           completionRows.length !== 1 ||
@@ -1821,6 +1888,19 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
           actor: input.actor,
         });
         const stored = readProposalRowInTx(tx, input.workspaceId, input.proposalId);
+        if (
+          completionRows.length === 0 &&
+          expiredReceipt === null &&
+          hasPriorPreUpdateWorkerAuditInTx(tx, {
+            workspaceId: input.workspaceId,
+            requestId: input.requestId,
+            commandName: 'knowledge.proposal.draft',
+            actor: input.actor,
+            delegatedBy: input.audits?.[0]?.delegatedBy,
+          })
+        ) {
+          return 'key-used';
+        }
         if (completionRows.length === 0 && stored && expiredReceipt === null) {
           const otherActorAudit = tx.all<{ readonly actor_json: string | null }>(
             `SELECT actor_json FROM audit_events
@@ -2271,6 +2351,17 @@ export const knowledgeStorageOperations = defineOwnerStorageOperations('Knowledg
               check: 'expired-proposal-review-without-evidence',
               stage: 'replay',
             });
+          }
+          if (
+            hasPriorPreUpdateWorkerAuditInTx(tx, {
+              workspaceId: input.workspaceId,
+              requestId: input.requestId,
+              commandName: 'knowledge.proposal.decide',
+              actor: input.actor,
+              delegatedBy: input.audits?.[0]?.delegatedBy,
+            })
+          ) {
+            return 'key-used';
           }
           return 'never-happened';
         }
