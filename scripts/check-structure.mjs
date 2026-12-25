@@ -9,7 +9,8 @@
  * vanished keys and lowers values. Keys never contain line numbers.
  *
  * Signals (never gate, no baseline): D4 cognitive complexity, D5 LCOM4 cohesion, D6
- * list-then-search, D7 pass-through units. `--report` prints their top items on demand.
+ * list-then-search, D7 pass-through units, D8 dead code candidates (exports and functions without
+ * production callers). `--report` prints their top items on demand.
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -29,7 +30,7 @@ export const PRIMITIVE_OWNERS = {
 };
 
 export const BLOCKING = ['D1', 'D2'];
-export const SIGNALS = ['D4', 'D5', 'D6', 'D7'];
+export const SIGNALS = ['D4', 'D5', 'D6', 'D7', 'D8'];
 
 /** Rounded p95 of cognitive complexity at pilot start (b440a144e); a report band, not a target. */
 export const D4_BAND = 13;
@@ -69,7 +70,15 @@ const HINT = {
   D5: 'cohesion components',
   D6: 'list-then-search; prefer a keyed read',
   D7: 'pass-through unit',
+  D8: 'dead code candidate (export or function without production caller)',
 };
+const APP_ENTRYPOINTS = new Set([
+  'apps/nanocore/src/index.ts',
+  'apps/nanocore/src/storage-worker-entry.ts',
+  'apps/web/src/main.tsx',
+]);
+const TOOL_ENTRYPOINT_FILE = /(?:^|\/)(?:[^/]+\.config\.[cm]?tsx?|scripts\/.*)$/;
+const EXTRA_CONSUMER_ROOTS = ['scripts', 'skills'];
 
 /**
  * @param {string} repoRoot
@@ -84,19 +93,23 @@ export function analyzeStructure(repoRoot, options = {}) {
   const ctx = { owners, findings, valueImports: [], parseErrors: [], bridgeFiles };
 
   const parsed = [];
+  const sources = new Map();
   for (const rel of files) {
     const text = readFileSync(join(repoRoot, rel), 'utf8');
     if (GENERATED_HEADER.test(text.slice(0, 800))) continue;
     parsed.push(rel);
     const kind = rel.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
     const source = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, kind);
+    sources.set(rel, source);
     if (source.parseDiagnostics.length > 0) ctx.parseErrors.push(rel);
     inspectFile(source, rel, ctx);
   }
 
-  const valueEdges = resolveEdges(ctx.valueImports, new Set(parsed));
+  const parsedSet = new Set(parsed);
+  const valueEdges = resolveEdges(ctx.valueImports, parsedSet);
   addCycles(findings, valueEdges, tarjan(parsed, valueEdges));
-  return { findings, files: parsed.length, parseErrors: ctx.parseErrors };
+  addDeadCodeCandidates(repoRoot, scopeRoots, sources, parsedSet, findings);
+  return { findings, files: parsed.length, parsedFiles: parsed, parseErrors: ctx.parseErrors };
 }
 
 export function emptyBaseline() {
@@ -237,7 +250,7 @@ function parseArgs(argv) {
 }
 
 function emptyFindings() {
-  return { D1: {}, D2: {}, D4: {}, D5: {}, D6: {}, D7: {} };
+  return { D1: {}, D2: {}, D4: {}, D5: {}, D6: {}, D7: {}, D8: {} };
 }
 
 function collectFiles(repoRoot, scopeRoots) {
@@ -1845,6 +1858,581 @@ function renderReport(findings, top = 20) {
     for (const [key, item] of items) lines.push(`  ${item.value} ${item.file}:${item.line} ${key}`);
   }
   return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Candidate dead-code signal (D8): production value exports with no external production/script
+ * caller and no same-file reference (test-only exports count as candidates), plus non-exported
+ * top-level functions with no reference outside their own declaration. Advisory only; never gates.
+ */
+function addDeadCodeCandidates(repoRoot, scopeRoots, sources, parsedSet, findings) {
+  const { packageSpecifiers, entryFiles } = loadWorkspaceEntries(repoRoot, scopeRoots, parsedSet);
+  const importedNames = new Map();
+  const importedAll = new Set();
+  const reExports = new Map();
+
+  const markName = (target, name) => {
+    if (name === '*') {
+      importedAll.add(target);
+      return;
+    }
+    let set = importedNames.get(target);
+    if (!set) {
+      set = new Set();
+      importedNames.set(target, set);
+    }
+    set.add(name);
+  };
+
+  const resolveConsumerTarget = (fromRel, spec) => {
+    if (typeof spec !== 'string' || spec.length === 0) return null;
+    if (spec.startsWith('.')) return resolveSpecifier(fromRel, spec, parsedSet);
+    return packageSpecifiers.get(spec) ?? null;
+  };
+
+  for (const [rel, source] of sources) {
+    collectModuleReferences(source, rel, resolveConsumerTarget, markName, reExports);
+  }
+  for (const consumerRel of collectExtraConsumerFiles(repoRoot, scopeRoots)) {
+    const text = readFileSync(join(repoRoot, consumerRel), 'utf8');
+    const kind = consumerRel.endsWith('.tsx')
+      ? ts.ScriptKind.TSX
+      : /\.[cm]?js$/.test(consumerRel)
+        ? ts.ScriptKind.JS
+        : ts.ScriptKind.TS;
+    const source = ts.createSourceFile(consumerRel, text, ts.ScriptTarget.Latest, true, kind);
+    collectModuleReferences(source, consumerRel, resolveConsumerTarget, markName, null);
+  }
+
+  propagateReExportUsage(importedNames, importedAll, reExports);
+
+  for (const [rel, source] of sources) {
+    const isEntry = entryFiles.has(rel) || TOOL_ENTRYPOINT_FILE.test(rel);
+    const { valueExports, localFunctions } = collectTopLevelDeclarations(source);
+    const externalAll = importedAll.has(rel);
+    const externalNames = importedNames.get(rel);
+    const refs = collectIdentifierReferences(source);
+
+    if (!isEntry && !externalAll) {
+      for (const item of valueExports) {
+        if (externalNames?.has(item.exportName)) continue;
+        if (item.localName && hasReferenceOutside(refs, item.localName, item.declRanges)) continue;
+        setOnce(
+          findings.D8,
+          `${rel} :: ${item.exportName} :: dead-export`,
+          site(rel, item.line, 1, 'dead-code candidate: export without production caller')
+        );
+      }
+    }
+
+    for (const fn of localFunctions) {
+      if (hasReferenceOutside(refs, fn.name, fn.declRanges)) continue;
+      setOnce(
+        findings.D8,
+        `${rel} :: ${fn.name} :: dead-fn`,
+        site(rel, fn.line, 1, 'dead-code candidate: function without caller')
+      );
+    }
+  }
+}
+
+function loadWorkspaceEntries(repoRoot, scopeRoots, parsedSet) {
+  const packageSpecifiers = new Map();
+  const entryFiles = new Set();
+  for (const rel of APP_ENTRYPOINTS) {
+    if (parsedSet.has(rel)) entryFiles.add(rel);
+  }
+  for (const scope of scopeRoots) {
+    const scopeAbs = join(repoRoot, scope);
+    if (!existsSync(scopeAbs)) continue;
+    for (const entry of readdirSync(scopeAbs, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const pkgRel = `${scope}/${entry.name}`;
+      const pkgPath = join(repoRoot, pkgRel, 'package.json');
+      if (!existsSync(pkgPath)) continue;
+      let pkg;
+      try {
+        pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      } catch {
+        continue;
+      }
+      if (!pkg || typeof pkg !== 'object') continue;
+      const pkgName = typeof pkg.name === 'string' ? pkg.name : null;
+      const addTarget = (spec, target) => {
+        const resolved = resolvePackageTarget(pkgRel, target, parsedSet);
+        if (resolved && spec) packageSpecifiers.set(spec, resolved);
+        return resolved;
+      };
+      if (typeof pkg.main === 'string' && pkgName) addTarget(pkgName, pkg.main);
+      if (typeof pkg.bin === 'string') {
+        const resolved = resolvePackageTarget(pkgRel, pkg.bin, parsedSet);
+        if (resolved) entryFiles.add(resolved);
+      } else if (pkg.bin && typeof pkg.bin === 'object') {
+        for (const target of Object.values(pkg.bin)) {
+          if (typeof target !== 'string') continue;
+          const resolved = resolvePackageTarget(pkgRel, target, parsedSet);
+          if (resolved) entryFiles.add(resolved);
+        }
+      }
+      if (pkgName && pkg.exports && typeof pkg.exports === 'object') {
+        for (const [subpath, target] of Object.entries(pkg.exports)) {
+          if (subpath.includes('*')) continue;
+          const spec = subpath === '.' ? pkgName : `${pkgName}/${subpath.replace(/^\.\//, '')}`;
+          const targetPath = extractExportTarget(target);
+          if (targetPath) addTarget(spec, targetPath);
+        }
+      }
+    }
+  }
+  return { packageSpecifiers, entryFiles };
+}
+
+function extractExportTarget(target) {
+  if (typeof target === 'string') return target;
+  if (!target || typeof target !== 'object') return null;
+  for (const key of ['default', 'import', 'node', 'types']) {
+    if (typeof target[key] === 'string') return target[key];
+  }
+  return null;
+}
+
+function resolvePackageTarget(pkgRel, rawTarget, parsedSet) {
+  if (typeof rawTarget !== 'string') return null;
+  const normalized = rawTarget.replace(/^\.\//, '');
+  const candidates = [];
+  const pushStem = (stem) => {
+    candidates.push(
+      `${pkgRel}/${stem}.ts`,
+      `${pkgRel}/${stem}.tsx`,
+      `${pkgRel}/${stem}.mts`,
+      `${pkgRel}/${stem}/index.ts`,
+      `${pkgRel}/${stem}/index.tsx`
+    );
+  };
+  if (normalized.startsWith('src/')) {
+    const stem = normalized.replace(/\.(?:ts|tsx|mts|d\.ts|js|mjs|cjs)$/, '');
+    pushStem(stem);
+  } else if (normalized.startsWith('dist/')) {
+    const stem = `src/${normalized.slice('dist/'.length).replace(/\.(?:d\.ts|js|mjs|cjs)$/, '')}`;
+    pushStem(stem);
+  }
+  return candidates.find((candidate) => parsedSet.has(candidate)) ?? null;
+}
+
+function collectExtraConsumerFiles(repoRoot, scopeRoots) {
+  const files = [];
+  const scanDir = (absDir) => {
+    if (!existsSync(absDir)) return;
+    for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+      const full = join(absDir, entry.name);
+      if (entry.isDirectory()) {
+        if (!SKIP_DIRS.has(entry.name)) scanDir(full);
+        continue;
+      }
+      if (
+        entry.isFile() &&
+        /\.[cm]?[jt]sx?$/.test(entry.name) &&
+        !entry.name.endsWith('.d.ts') &&
+        !/\.(?:test|fixture|spec)\.[cm]?[jt]sx?$/.test(entry.name)
+      ) {
+        files.push(relative(repoRoot, full).split(sep).join('/'));
+      }
+    }
+  };
+  for (const extra of EXTRA_CONSUMER_ROOTS) scanDir(join(repoRoot, extra));
+  for (const scope of scopeRoots) {
+    const scopeAbs = join(repoRoot, scope);
+    if (!existsSync(scopeAbs)) continue;
+    for (const entry of readdirSync(scopeAbs, { withFileTypes: true })) {
+      if (entry.isDirectory()) scanDir(join(scopeAbs, entry.name, 'scripts'));
+    }
+  }
+  return files.sort();
+}
+
+function collectModuleReferences(source, fromRel, resolveTarget, markName, reExports) {
+  const namespaceImports = new Map();
+  const visit = (node) => {
+    if (ts.isImportDeclaration(node)) {
+      const spec = literalText(node.moduleSpecifier);
+      const target = resolveTarget(fromRel, spec);
+      if (target) {
+        const clause = node.importClause;
+        if (!clause) {
+          markName(target, '*');
+        } else {
+          if (clause.name) markName(target, 'default');
+          const bindings = clause.namedBindings;
+          if (bindings && ts.isNamespaceImport(bindings)) {
+            namespaceImports.set(bindings.name.text, target);
+          } else if (bindings && ts.isNamedImports(bindings)) {
+            for (const element of bindings.elements) {
+              markName(
+                target,
+                element.propertyName ? element.propertyName.text : element.name.text
+              );
+            }
+          }
+        }
+      }
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      const spec = literalText(node.moduleSpecifier);
+      const target = resolveTarget(fromRel, spec);
+      if (target) {
+        if (reExports) {
+          let list = reExports.get(fromRel);
+          if (!list) {
+            list = [];
+            reExports.set(fromRel, list);
+          }
+          if (!node.exportClause) {
+            list.push({ target, kind: 'star' });
+          } else if (ts.isNamespaceExport(node.exportClause)) {
+            list.push({ target, kind: 'named', pairs: [[node.exportClause.name.text, '*']] });
+          } else if (ts.isNamedExports(node.exportClause)) {
+            const pairs = node.exportClause.elements.map((element) => [
+              element.name.text,
+              element.propertyName ? element.propertyName.text : element.name.text,
+            ]);
+            list.push({ target, kind: 'named', pairs });
+          }
+        } else {
+          if (!node.exportClause || ts.isNamespaceExport(node.exportClause)) markName(target, '*');
+          else if (ts.isNamedExports(node.exportClause)) {
+            for (const element of node.exportClause.elements) {
+              markName(
+                target,
+                element.propertyName ? element.propertyName.text : element.name.text
+              );
+            }
+          }
+        }
+      }
+    } else if (ts.isCallExpression(node)) {
+      const isDynImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require';
+      if ((isDynImport || isRequire) && node.arguments.length > 0) {
+        for (const spec of staticUrlSpecifiers(node.arguments[0])) {
+          const target = resolveTarget(fromRel, spec);
+          if (target) markName(target, '*');
+        }
+      }
+    } else if (
+      ts.isNewExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'URL' &&
+      node.arguments &&
+      node.arguments.length >= 2 &&
+      isImportMetaUrl(node.arguments[1])
+    ) {
+      for (const spec of staticUrlSpecifiers(node.arguments[0])) {
+        const target = resolveTarget(fromRel, spec);
+        if (target) markName(target, '*');
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+
+  if (namespaceImports.size > 0) {
+    const inspectNs = (node) => {
+      if (ts.isIdentifier(node) && namespaceImports.has(node.text) && !isNonReferenceId(node)) {
+        const target = namespaceImports.get(node.text);
+        const parent = node.parent;
+        if (parent && ts.isPropertyAccessExpression(parent) && parent.expression === node) {
+          markName(target, parent.name.text);
+        } else if (parent && ts.isQualifiedName(parent) && parent.left === node) {
+          markName(target, parent.right.text);
+        } else {
+          markName(target, '*');
+        }
+      }
+      ts.forEachChild(node, inspectNs);
+    };
+    inspectNs(source);
+  }
+}
+
+function isImportMetaUrl(node) {
+  const expr = unwrap(node);
+  return Boolean(
+    expr &&
+      ts.isPropertyAccessExpression(expr) &&
+      expr.name.text === 'url' &&
+      ts.isMetaProperty(expr.expression) &&
+      expr.expression.keywordToken === ts.SyntaxKind.ImportKeyword
+  );
+}
+
+function staticUrlSpecifiers(node) {
+  const expr = unwrap(node);
+  if (!expr) return [];
+  if (ts.isStringLiteralLike(expr)) return [expr.text];
+  if (ts.isConditionalExpression(expr)) {
+    return [...staticUrlSpecifiers(expr.whenTrue), ...staticUrlSpecifiers(expr.whenFalse)];
+  }
+  if (ts.isTemplateExpression(expr) && expr.templateSpans.length === 1) {
+    const head = expr.head.text;
+    const tail = expr.templateSpans[0].literal.text;
+    return ['ts', 'js', 'mts', 'mjs'].map((ext) => `${head}${ext}${tail}`);
+  }
+  return [];
+}
+
+function propagateReExportUsage(importedNames, importedAll, reExports) {
+  const queue = [];
+  const seen = new Set();
+  const enqueue = (file, name) => {
+    const key = `${file}\0${name}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    queue.push([file, name]);
+  };
+  for (const file of importedAll) enqueue(file, '*');
+  for (const [file, names] of importedNames) {
+    for (const name of names) enqueue(file, name);
+  }
+  while (queue.length > 0) {
+    const [file, name] = queue.pop();
+    const list = reExports.get(file);
+    if (!list) continue;
+    for (const edge of list) {
+      if (edge.kind === 'star') {
+        if (name === '*') {
+          importedAll.add(edge.target);
+          enqueue(edge.target, '*');
+        } else {
+          let set = importedNames.get(edge.target);
+          if (!set) {
+            set = new Set();
+            importedNames.set(edge.target, set);
+          }
+          set.add(name);
+          enqueue(edge.target, name);
+        }
+      } else if (edge.kind === 'named') {
+        for (const [exportedName, importedName] of edge.pairs) {
+          if (name !== '*' && name !== exportedName) continue;
+          if (importedName === '*') {
+            importedAll.add(edge.target);
+            enqueue(edge.target, '*');
+          } else {
+            let set = importedNames.get(edge.target);
+            if (!set) {
+              set = new Set();
+              importedNames.set(edge.target, set);
+            }
+            set.add(importedName);
+            enqueue(edge.target, importedName);
+          }
+        }
+      }
+    }
+  }
+}
+
+function collectTopLevelDeclarations(source) {
+  const valueDecls = new Map();
+  const typeOnlyNames = new Set();
+  const exportedLocals = new Set();
+  const valueExports = [];
+  const localFunctions = [];
+
+  const recordValueDecl = (name, range, line, isFunc, isExported) => {
+    let entry = valueDecls.get(name);
+    if (!entry) {
+      entry = { name, line, ranges: [], isFunc: false, isExported: false };
+      valueDecls.set(name, entry);
+    }
+    entry.ranges.push(range);
+    if (isFunc) entry.isFunc = true;
+    if (isExported) entry.isExported = true;
+  };
+
+  for (const stmt of source.statements) {
+    if (hasDeclare(stmt)) continue;
+    if (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) {
+      typeOnlyNames.add(stmt.name.text);
+      continue;
+    }
+    if (ts.isFunctionDeclaration(stmt)) {
+      if (!stmt.body) continue;
+      const exported = hasExport(stmt);
+      const isDefault = hasModifier(stmt, ts.SyntaxKind.DefaultKeyword);
+      const line = lineOf(source, stmt);
+      const range = [stmt.getStart(source), stmt.getEnd()];
+      if (stmt.name) {
+        recordValueDecl(stmt.name.text, range, line, true, exported);
+        if (exported) {
+          exportedLocals.add(stmt.name.text);
+          valueExports.push({
+            exportName: isDefault ? 'default' : stmt.name.text,
+            localName: stmt.name.text,
+            line,
+            declRanges: [range],
+          });
+        }
+      } else if (exported && isDefault) {
+        valueExports.push({ exportName: 'default', localName: null, line, declRanges: [range] });
+      }
+      continue;
+    }
+    if (ts.isClassDeclaration(stmt) || ts.isEnumDeclaration(stmt)) {
+      const exported = hasExport(stmt);
+      const isDefault = hasModifier(stmt, ts.SyntaxKind.DefaultKeyword);
+      const line = lineOf(source, stmt);
+      const range = [stmt.getStart(source), stmt.getEnd()];
+      if (stmt.name) {
+        recordValueDecl(stmt.name.text, range, line, false, exported);
+        if (exported) {
+          exportedLocals.add(stmt.name.text);
+          valueExports.push({
+            exportName: isDefault ? 'default' : stmt.name.text,
+            localName: stmt.name.text,
+            line,
+            declRanges: [range],
+          });
+        }
+      } else if (exported && isDefault) {
+        valueExports.push({ exportName: 'default', localName: null, line, declRanges: [range] });
+      }
+      continue;
+    }
+    if (ts.isVariableStatement(stmt)) {
+      const exported = hasExport(stmt);
+      for (const decl of stmt.declarationList.declarations) {
+        const init = decl.initializer ? unwrap(decl.initializer) : null;
+        const isFunc = Boolean(init && isPlainFn(init));
+        const line = lineOf(source, decl);
+        const range = [decl.getStart(source), decl.getEnd()];
+        const names = [];
+        collectBindingNames(decl.name, names);
+        for (const name of names) {
+          recordValueDecl(name, range, line, isFunc, exported);
+          if (exported) {
+            exportedLocals.add(name);
+            valueExports.push({ exportName: name, localName: name, line, declRanges: [range] });
+          }
+        }
+      }
+      continue;
+    }
+    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+      const expr = unwrap(stmt.expression);
+      const localName = expr && ts.isIdentifier(expr) ? expr.text : null;
+      if (localName) exportedLocals.add(localName);
+      const existing = localName ? valueDecls.get(localName) : null;
+      valueExports.push({
+        exportName: 'default',
+        localName,
+        line: lineOf(source, stmt),
+        declRanges: existing
+          ? [...existing.ranges, [stmt.getStart(source), stmt.getEnd()]]
+          : [[stmt.getStart(source), stmt.getEnd()]],
+      });
+      continue;
+    }
+    if (
+      ts.isExportDeclaration(stmt) &&
+      !stmt.moduleSpecifier &&
+      !stmt.isTypeOnly &&
+      stmt.exportClause &&
+      ts.isNamedExports(stmt.exportClause)
+    ) {
+      for (const element of stmt.exportClause.elements) {
+        if (element.isTypeOnly) continue;
+        const localName = element.propertyName ? element.propertyName.text : element.name.text;
+        if (typeOnlyNames.has(localName) && !valueDecls.has(localName)) continue;
+        exportedLocals.add(localName);
+        const existing = valueDecls.get(localName);
+        if (!existing) continue;
+        valueExports.push({
+          exportName: element.name.text,
+          localName,
+          line: existing.line,
+          declRanges: [...existing.ranges, [element.getStart(source), element.getEnd()]],
+        });
+      }
+    }
+  }
+
+  for (const entry of valueDecls.values()) {
+    if (entry.isFunc && !entry.isExported && !exportedLocals.has(entry.name)) {
+      localFunctions.push({ name: entry.name, line: entry.line, declRanges: entry.ranges });
+    }
+  }
+  return { valueExports, localFunctions };
+}
+
+function collectIdentifierReferences(source) {
+  const refs = new Map();
+  const visit = (node) => {
+    if (ts.isIdentifier(node) && !isNonReferenceId(node)) {
+      let positions = refs.get(node.text);
+      if (!positions) {
+        positions = [];
+        refs.set(node.text, positions);
+      }
+      positions.push(node.getStart(source));
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return refs;
+}
+
+function hasReferenceOutside(refs, name, declRanges) {
+  const positions = refs.get(name);
+  if (!positions) return false;
+  return positions.some((pos) => !declRanges.some(([start, end]) => pos >= start && pos <= end));
+}
+
+function isNonReferenceId(node) {
+  const parent = node.parent;
+  if (!parent) return true;
+  if (ts.isPropertyAccessExpression(parent) && parent.name === node) return true;
+  if (ts.isQualifiedName(parent) && parent.right === node) return true;
+  if (ts.isPropertyAssignment(parent) && parent.name === node) return true;
+  if (ts.isJsxAttribute(parent) && parent.name === node) return true;
+  if (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node)) {
+    return true;
+  }
+  if (
+    (ts.isVariableDeclaration(parent) ||
+      ts.isFunctionDeclaration(parent) ||
+      ts.isFunctionExpression(parent) ||
+      ts.isClassDeclaration(parent) ||
+      ts.isClassExpression(parent) ||
+      ts.isInterfaceDeclaration(parent) ||
+      ts.isTypeAliasDeclaration(parent) ||
+      ts.isEnumDeclaration(parent) ||
+      ts.isEnumMember(parent) ||
+      ts.isModuleDeclaration(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isMethodSignature(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isPropertySignature(parent) ||
+      ts.isGetAccessorDeclaration(parent) ||
+      ts.isSetAccessorDeclaration(parent) ||
+      ts.isParameter(parent) ||
+      ts.isTypeParameterDeclaration(parent) ||
+      ts.isLabeledStatement(parent) ||
+      ts.isBreakStatement(parent) ||
+      ts.isContinueStatement(parent)) &&
+    (parent.name === node || parent.label === node)
+  ) {
+    return true;
+  }
+  if (
+    ts.isImportSpecifier(parent) ||
+    ts.isExportSpecifier(parent) ||
+    ts.isImportClause(parent) ||
+    ts.isNamespaceImport(parent) ||
+    ts.isNamespaceExport(parent)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

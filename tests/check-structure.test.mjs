@@ -195,6 +195,11 @@ test('Signals are recorded but never compared with the baseline', () => {
         'export type T = number;',
         '',
       ].join('\n'),
+      'apps/nanocore/src/dead.ts': [
+        'function uncalledLocal() { return 1; }',
+        'export function uncalledExport() { return 2; }',
+        '',
+      ].join('\n'),
     },
     (root) => {
       const { findings } = analyzeStructure(root);
@@ -206,6 +211,8 @@ test('Signals are recorded but never compared with the baseline', () => {
       assert.equal(findings.D6['apps/nanocore/src/scale.ts :: bad :: listThreads.filter'].value, 1);
       assert.equal(hasKey(findings, 'D6', /:: other ::/), false);
       assert.equal(hasKey(findings, 'D7', /pass\.ts :: <module> :: pass-through$/), true);
+      assert.equal(hasKey(findings, 'D8', /dead\.ts :: uncalledExport :: dead-export$/), true);
+      assert.equal(hasKey(findings, 'D8', /dead\.ts :: uncalledLocal :: dead-fn$/), true);
       assert.deepEqual(evaluateBaseline(findings, emptyBaseline()), {
         violations: [],
         shrinkable: 0,
@@ -215,6 +222,9 @@ test('Signals are recorded but never compared with the baseline', () => {
       });
       assert.equal(report.status, 0, report.stderr);
       assert.match(report.stdout, /complexity\.ts:\d+ apps\/nanocore\/src\/complexity\.ts :: deep/);
+      assert.match(report.stdout, /D8 dead code candidate/);
+      assert.match(report.stdout, /dead\.ts :: uncalledExport :: dead-export/);
+      assert.match(report.stdout, /dead\.ts :: uncalledLocal :: dead-fn/);
     }
   );
 });
@@ -651,4 +661,89 @@ test('docs/core/module-map.json fails closed when a bridgeFiles entry does not e
       assert.match(run.stderr, /apps\/nanocore\/src\/renamed-bridge\.ts/);
     }
   );
+});
+
+test('D8 reports uncalled exports (including test-only) and local functions while respecting callers and entries', () => {
+  const files = {
+    'packages/protocol/package.json': JSON.stringify({
+      name: '@openkit/protocol',
+      exports: { '.': { default: './dist/index.js' } },
+    }),
+    'packages/protocol/src/index.ts': "export * from './helpers.js';\n",
+    'packages/protocol/src/helpers.ts': [
+      'export function usedViaPackage() { return 1; }',
+      'export function unusedEvenThroughBarrel() { return 2; }',
+      'export type TypeOnlyExport = { id: string };',
+      '',
+    ].join('\n'),
+    'apps/nanocore/package.json': JSON.stringify({
+      name: '@openkit/nanocore',
+      bin: { 'openkit-operator': 'dist/openkit-operator.js' },
+    }),
+    'apps/nanocore/src/index.ts': [
+      "import { usedViaPackage } from '@openkit/protocol';",
+      "import { usedByProd, usedViaNs } from './lib.js';",
+      "import * as ns from './ns-target.js';",
+      "const workerUrl = new URL('./bg-worker.js', import.meta.url);",
+      'export function startServer() { return [usedViaPackage(), usedByProd(), usedViaNs, ns.picked(), workerUrl]; }',
+      '',
+    ].join('\n'),
+    'apps/nanocore/src/openkit-operator.ts': 'export function runCli() { return 0; }\n',
+    'apps/nanocore/src/bg-worker.ts': 'export function workerEntry() { return 1; }\n',
+    'apps/nanocore/vitest.config.ts': 'export default { test: {} };\n',
+    'apps/nanocore/src/ns-target.ts': [
+      'export function picked() { return 1; }',
+      'export function notPicked() { return 2; }',
+      '',
+    ].join('\n'),
+    'apps/nanocore/src/lib.ts': [
+      'export function usedByProd() { return calledLocal() + usedInternally(); }',
+      'export const usedViaNs = 42;',
+      'export function usedInternally() { return 1; }',
+      'export function testOnlyExport() { return 2; }',
+      'export function completelyDeadExport() { return completelyDeadExport(); }',
+      'export function usedByRepoScript() { return 3; }',
+      'function calledLocal() { return 4; }',
+      'function uncalledLocal() { return uncalledLocal(); }',
+      'const uncalledArrow = () => 5;',
+      'const propNameTrap = () => 6;',
+      'export function inspectProp(obj: { propNameTrap: number }) { return { propNameTrap: obj.propNameTrap }; }',
+      '',
+    ].join('\n'),
+    'apps/nanocore/src/lib.test.ts': [
+      "import { testOnlyExport } from './lib.js';",
+      'testOnlyExport();',
+      '',
+    ].join('\n'),
+    'scripts/consumer.mjs': [
+      "import { usedByRepoScript } from '../apps/nanocore/src/lib.js';",
+      'console.log(usedByRepoScript());',
+      '',
+    ].join('\n'),
+  };
+  withTree(files, (root) => {
+    const { findings } = analyzeStructure(root);
+    assert.equal(
+      hasKey(findings, 'D8', /helpers\.ts :: unusedEvenThroughBarrel :: dead-export$/),
+      true
+    );
+    assert.equal(hasKey(findings, 'D8', /helpers\.ts :: usedViaPackage ::/), false);
+    assert.equal(hasKey(findings, 'D8', /helpers\.ts :: TypeOnlyExport ::/), false);
+    assert.equal(hasKey(findings, 'D8', /index\.ts :: startServer ::/), false);
+    assert.equal(hasKey(findings, 'D8', /openkit-operator\.ts :: runCli ::/), false);
+    assert.equal(hasKey(findings, 'D8', /bg-worker\.ts :: workerEntry ::/), false);
+    assert.equal(hasKey(findings, 'D8', /vitest\.config\.ts :: default ::/), false);
+    assert.equal(hasKey(findings, 'D8', /ns-target\.ts :: picked ::/), false);
+    assert.equal(hasKey(findings, 'D8', /ns-target\.ts :: notPicked :: dead-export$/), true);
+    assert.equal(hasKey(findings, 'D8', /lib\.ts :: usedByProd ::/), false);
+    assert.equal(hasKey(findings, 'D8', /lib\.ts :: usedViaNs ::/), false);
+    assert.equal(hasKey(findings, 'D8', /lib\.ts :: usedInternally ::/), false);
+    assert.equal(hasKey(findings, 'D8', /lib\.ts :: usedByRepoScript ::/), false);
+    assert.equal(hasKey(findings, 'D8', /lib\.ts :: testOnlyExport :: dead-export$/), true);
+    assert.equal(hasKey(findings, 'D8', /lib\.ts :: completelyDeadExport :: dead-export$/), true);
+    assert.equal(hasKey(findings, 'D8', /lib\.ts :: calledLocal ::/), false);
+    assert.equal(hasKey(findings, 'D8', /lib\.ts :: uncalledLocal :: dead-fn$/), true);
+    assert.equal(hasKey(findings, 'D8', /lib\.ts :: uncalledArrow :: dead-fn$/), true);
+    assert.equal(hasKey(findings, 'D8', /lib\.ts :: propNameTrap :: dead-fn$/), true);
+  });
 });
