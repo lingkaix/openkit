@@ -1465,7 +1465,17 @@ export function createNanoHostObjectExchange(
 
     // The lease was captured before the first read. Bind only the stored image origin,
     // never the connection generation or a new lease installed during that read.
+    // If a successor Epoch already replaced the origin Epoch before this wait started, skip
+    // waiting and re-check durable settlement so a stored result still wins over Host loss.
+    const originLost = Boolean(
+      lease &&
+        initial?.kind === 'image' &&
+        initial.targetId === targetId &&
+        initial.originEpochId !== null &&
+        initial.originEpochId !== lease.physicalEpoch
+    );
     const loss =
+      !originLost &&
       lease &&
       initial?.kind === 'image' &&
       initial.targetId === targetId &&
@@ -1473,73 +1483,75 @@ export function createNanoHostObjectExchange(
         ? lease.loss
         : undefined;
     const waitSignal = loss && signal ? AbortSignal.any([signal, loss]) : (loss ?? signal);
-    const observed = await new Promise<HostObjectStatus | null>((resolve, reject) => {
-      let settled = false;
-      let abortCleanup: Disposable | undefined;
-      let sharedUnsubscribe: (() => void) | undefined;
-      const cleanup = () => {
-        if (settled) return;
-        settled = true;
-        sharedUnsubscribe?.();
-        abortCleanup?.[Symbol.dispose]();
-      };
-      const onRecord = (record: StoredNanoHostDesiredObject) => {
-        if (settled) return;
-        const result = terminal(record);
-        if (!result) return;
-        cleanup();
-        if (result instanceof Error) reject(result);
-        else resolve(result);
-      };
-      let reading = false;
-      let dirty = false;
-      const reloadFromCore = () => {
-        if (settled) return;
-        if (reading) {
-          dirty = true;
-          return;
-        }
-        reading = true;
-        void readDesiredObject(targetId, objectId, waitSignal)
-          .then(
-            (loaded) => {
-              if (loaded) onRecord(loaded);
-            },
-            () => {
-              // A writer exit schedules another read when the same file reopens.
+    const observed = originLost
+      ? null
+      : await new Promise<HostObjectStatus | null>((resolve, reject) => {
+          let settled = false;
+          let abortCleanup: Disposable | undefined;
+          let sharedUnsubscribe: (() => void) | undefined;
+          const cleanup = () => {
+            if (settled) return;
+            settled = true;
+            sharedUnsubscribe?.();
+            abortCleanup?.[Symbol.dispose]();
+          };
+          const onRecord = (record: StoredNanoHostDesiredObject) => {
+            if (settled) return;
+            const result = terminal(record);
+            if (!result) return;
+            cleanup();
+            if (result instanceof Error) reject(result);
+            else resolve(result);
+          };
+          let reading = false;
+          let dirty = false;
+          const reloadFromCore = () => {
+            if (settled) return;
+            if (reading) {
+              dirty = true;
+              return;
             }
-          )
-          .finally(() => {
-            reading = false;
-            if (dirty) {
-              dirty = false;
-              reloadFromCore();
+            reading = true;
+            void readDesiredObject(targetId, objectId, waitSignal)
+              .then(
+                (loaded) => {
+                  if (loaded) onRecord(loaded);
+                },
+                () => {
+                  // A writer exit schedules another read when the same file reopens.
+                }
+              )
+              .finally(() => {
+                reading = false;
+                if (dirty) {
+                  dirty = false;
+                  reloadFromCore();
+                }
+              });
+          };
+          const onAbort = () => {
+            if (settled) return;
+            cleanup();
+            if (loss?.aborted && !signal?.aborted) {
+              resolve(null);
+              return;
             }
-          });
-      };
-      const onAbort = () => {
-        if (settled) return;
-        cleanup();
-        if (loss?.aborted && !signal?.aborted) {
-          resolve(null);
-          return;
-        }
-        reject(
-          signal?.reason instanceof Error
-            ? signal.reason
-            : new Error('NanoHost object wait aborted.')
-        );
-      };
-      sharedUnsubscribe = subscribeDesiredCommits(reloadFromCore);
-      if (waitSignal) {
-        abortCleanup = addAbortListener(waitSignal, onAbort);
-        if (waitSignal.aborted) {
-          onAbort();
-          return;
-        }
-      }
-      reloadFromCore();
-    });
+            reject(
+              signal?.reason instanceof Error
+                ? signal.reason
+                : new Error('NanoHost object wait aborted.')
+            );
+          };
+          sharedUnsubscribe = subscribeDesiredCommits(reloadFromCore);
+          if (waitSignal) {
+            abortCleanup = addAbortListener(waitSignal, onAbort);
+            if (waitSignal.aborted) {
+              onAbort();
+              return;
+            }
+          }
+          reloadFromCore();
+        });
     if (observed) return observed;
 
     // H1 ends only the wait. A racing durable settlement still owns the result.
