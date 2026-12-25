@@ -84,19 +84,39 @@ interface RestoreInProgressMarker {
 }
 
 /**
- * Returns true when `dataRoot` exists and contains entries (or cannot be proved empty).
+ * Returns true when `dataRoot` contains at least one non-directory entry (or cannot be proved empty).
  *
- * Fail closed on permission or non-directory errors so restore never discards an existing root.
+ * A directory tree with only empty subdirectories (such as a lock shell left by an earlier failed
+ * run) is treated as empty; unreadable entries fail closed as non-empty so restore never discards
+ * an existing deployment.
  */
 export function hasExistingDataRootContent(dataRoot: string): boolean {
-  const entry = fsSync.lstatSync(dataRoot, { throwIfNoEntry: false });
-  if (!entry) return false;
-  if (!entry.isDirectory()) return true;
+  let entry: fsSync.Stats | undefined;
   try {
-    return fsSync.readdirSync(dataRoot).length > 0;
+    entry = fsSync.lstatSync(dataRoot, { throwIfNoEntry: false });
   } catch {
     return true;
   }
+  if (!entry) return false;
+  if (!entry.isDirectory()) return true;
+  const pending = [dataRoot];
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    try {
+      for (const name of fsSync.readdirSync(current)) {
+        const childPath = join(current, name);
+        const stat = fsSync.lstatSync(childPath);
+        if (stat.isDirectory()) {
+          pending.push(childPath);
+        } else {
+          return true;
+        }
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -106,16 +126,56 @@ export function hasExistingDataRootContent(dataRoot: string): boolean {
  * @throws Error naming the kept predecessor or in-progress marker.
  */
 export function assertDataRootRestoreRecoveryClear(dataRoot: string): void {
-  const targetParent = dirname(resolve(dataRoot));
+  const resolvedTarget = resolve(dataRoot);
+  const targetParent = dirname(resolvedTarget);
   assertNoRestoreHold(
+    resolvedTarget,
     targetParent,
     `${dataRoot}.restore-previous`,
     `${dataRoot}.restore-in-progress`
   );
 }
 
+/** Reports whether a path entry exists without following symlinks; returns null when unreadable. */
+function pathEntryExists(path: string): boolean | null {
+  try {
+    return fsSync.lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return null;
+  }
+}
+
+/** Describes the observed hold state from the marker and filesystem paths. */
+function describeRestoreHoldState(
+  resolvedDataRoot: string,
+  marker: RestoreInProgressMarker | null
+): string | null {
+  if (!marker) return null;
+  const targetExists = pathEntryExists(marker.dataRoot || resolvedDataRoot);
+  if (targetExists === null) return null;
+  if (marker.replacedRoot) {
+    const replacedExists = pathEntryExists(marker.replacedRoot);
+    if (replacedExists === null) return null;
+    if (targetExists && !replacedExists) {
+      return 'State: target present, replaced Data Root absent (nothing was moved; remove the staging tree and marker, then start NanoCore or repeat openkit-restore).';
+    }
+    if (!targetExists && replacedExists) {
+      return 'State: target absent, replaced Data Root present (move the replaced Data Root back to target or restore to a fresh sibling, then remove the marker).';
+    }
+    if (targetExists && replacedExists) {
+      return 'State: target present, replaced Data Root present (restore was published; verify the target, then remove only the marker).';
+    }
+    return 'State: target absent, replaced Data Root absent (inspect both paths and the staging tree before proceeding).';
+  }
+  if (targetExists) {
+    return 'State: target present, no replaced Data Root recorded (verify the target, remove the staging tree if unused, then remove the marker).';
+  }
+  return 'State: target absent, no replaced Data Root recorded (remove the staging tree and marker, then repeat openkit-restore).';
+}
+
 /** Fails closed when a legacy `.restore-previous` or active `.restore-in-progress` marker exists. */
 function assertNoRestoreHold(
+  resolvedDataRoot: string,
   targetParent: string,
   previousRoot: string,
   inProgressPath: string
@@ -134,6 +194,10 @@ function assertNoRestoreHold(
     }
     if (marker?.stagingRoot) {
       details.push(`Staging tree: ${marker.stagingRoot}.`);
+    }
+    const stateDescription = describeRestoreHoldState(resolvedDataRoot, marker);
+    if (stateDescription) {
+      details.push(stateDescription);
     }
     const suffix = details.length > 0 ? ` ${details.join(' ')}` : '';
     throw new Error(
@@ -161,7 +225,7 @@ export async function restoreDataRootBackup(
   const inProgressPath = `${input.dataRoot}.restore-in-progress`;
   const targetParent = dirname(resolve(input.dataRoot));
   const stagingParent = dirname(stagingRoot);
-  const replacedId = allocateUniqueReplacedId(targetParent, basename(input.dataRoot));
+  const replacedId = allocateUniqueReplacedId(input.dataRoot);
   const replacedRoot = `${input.dataRoot}.replaced-${replacedId}`;
   const emptyLockShell = `${input.dataRoot}.restore-empty-lock-${replacedId}`;
 
@@ -174,7 +238,7 @@ export async function restoreDataRootBackup(
     replacedRoot,
     inProgressPath
   );
-  assertNoRestoreHold(targetParent, previousRoot, inProgressPath);
+  assertNoRestoreHold(resolve(input.dataRoot), targetParent, previousRoot, inProgressPath);
 
   const replaceExistingTarget =
     input.replaceExistingTarget ?? hasExistingDataRootContent(input.dataRoot);
@@ -197,9 +261,9 @@ export async function restoreDataRootBackup(
     if (stagingParent !== targetParent)
       ensureCanonicalDirectory(stagingParent, 0o777, 'retry-creation');
 
-    await assertRestoreFreeSpace(stagingParent, backupRoot, verified);
-
+    // Remove any leftover staging tree from an interrupted copy before measuring free disk space.
     fsSync.rmSync(stagingRoot, { recursive: true, force: true });
+    await assertRestoreFreeSpace(stagingParent, backupRoot, verified);
     copyBackupTree(backupRoot, stagingRoot);
 
     try {
@@ -341,7 +405,7 @@ async function assertRestoreFreeSpace(
   }
 }
 
-const REPLACED_STAMP_RE = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z(?:-(\d{6})(?:-.*)?|(.*))$/;
+const REPLACED_STAMP_RE = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z-[0-9a-f]{8}$/;
 
 /** Formats epoch milliseconds as compact UTC `YYYYMMDDTHHMMSSZ` (16-char fixed-width lexical order). */
 function formatUtcStamp(epochMs: number): string {
@@ -368,7 +432,7 @@ function incrementUtcStampSecond(stamp: string): string {
 
 /**
  * Returns the kept replaced Data Root that was replaced last beside `dataRoot`, by lexical order
- * of its `<data-root>.replaced-<ID>` name, independent of filesystem timestamps.
+ * of its `<data-root>.replaced-<YYYYMMDDTHHMMSSZ>-<8hex>` name, independent of filesystem timestamps.
  */
 export function findLatestKeptReplacedRoot(dataRoot: string): string | null {
   const resolved = resolve(dataRoot);
@@ -383,59 +447,21 @@ export function findLatestKeptReplacedRoot(dataRoot: string): string | null {
 }
 
 /**
- * Allocates a unique `<YYYYMMDDTHHMMSSZ>-<seq6>-<8hex>` suffix that always sorts strictly after
- * every existing `<data-root>.replaced-*` sibling, even if the wall clock was set back.
+ * Allocates a unique `<YYYYMMDDTHHMMSSZ>-<8hex>` suffix whose UTC second is the later of now
+ * and one second after the last kept replaced root, so lexical order matches replacement order.
  */
-function allocateUniqueReplacedId(targetParent: string, dataRootBase: string): string {
-  const prefix = `${dataRootBase}.replaced-`;
-  const existingNames = readLayoutDirectory(targetParent).map((entry) => entry.name);
-  const existingSet = new Set(existingNames);
-  const stampedSuffixes = existingNames
-    .filter((name) => name.startsWith(prefix))
-    .map((name) => name.slice(prefix.length))
-    .filter((suffix) => REPLACED_STAMP_RE.test(suffix))
-    .sort(compareCodeUnits);
-
+function allocateUniqueReplacedId(dataRoot: string): string {
+  const latest = findLatestKeptReplacedRoot(dataRoot);
   let stamp = formatUtcStamp(Date.now());
-  let seq = 0;
-
-  for (const suffix of stampedSuffixes) {
-    const match = REPLACED_STAMP_RE.exec(suffix);
-    if (!match) continue;
-    const rawStamp = `${match[1]}${match[2]}${match[3]}T${match[4]}${match[5]}${match[6]}Z`;
-    const hasSeq = match[7] !== undefined;
-    const effectiveStamp = hasSeq ? rawStamp : incrementUtcStampSecond(rawStamp);
-    const nextSeq = hasSeq ? Number.parseInt(match[7]!, 10) + 1 : 0;
-
-    if (compareCodeUnits(effectiveStamp, stamp) > 0) {
-      stamp = effectiveStamp;
-      seq = nextSeq;
-    } else if (effectiveStamp === stamp && nextSeq > seq) {
-      seq = nextSeq;
+  if (latest) {
+    const prefix = `${basename(resolve(dataRoot))}.replaced-`;
+    const latestStamp = basename(latest).slice(prefix.length, prefix.length + 16);
+    const minNextStamp = incrementUtcStampSecond(latestStamp);
+    if (compareCodeUnits(minNextStamp, stamp) > 0) {
+      stamp = minNextStamp;
     }
   }
-
-  if (seq > 999_999) {
-    stamp = incrementUtcStampSecond(stamp);
-    seq = 0;
-  }
-
-  const maxStampedSuffix = stampedSuffixes.at(-1);
-  for (let attempt = 0; attempt < 32; attempt += 1) {
-    const id = `${stamp}-${String(seq).padStart(6, '0')}-${randomBytes(4).toString('hex')}`;
-    if (
-      !existingSet.has(`${prefix}${id}`) &&
-      (maxStampedSuffix === undefined || compareCodeUnits(id, maxStampedSuffix) > 0)
-    ) {
-      return id;
-    }
-    seq += 1;
-    if (seq > 999_999) {
-      stamp = incrementUtcStampSecond(stamp);
-      seq = 0;
-    }
-  }
-  throw new Error('Could not allocate a unique name for the replaced Data Root.');
+  return `${stamp}-${randomBytes(4).toString('hex')}`;
 }
 
 /** Strips any group or world permissions from the kept root without widening owner bits. */
@@ -489,35 +515,55 @@ async function buildReplacedDataRootInfo(
 ): Promise<ReplacedDataRootInfo> {
   const sizeBytes = measureRegularTreeBytes(replacedRoot);
   const removeCommand = `rm -rf -- ${shellQuotePosix(replacedRoot)}`;
-  const [replacedEntities, restoredEntities] = await Promise.all([
-    listDataRootEntitiesReadOnly(replacedRoot),
-    listDataRootEntitiesReadOnly(restoredRoot),
-  ]);
-  if (!replacedEntities || !restoredEntities) {
+  try {
+    const [replacedResult, restoredResult] = await Promise.all([
+      listDataRootEntitiesReadOnly(replacedRoot),
+      listDataRootEntitiesReadOnly(restoredRoot),
+    ]);
+    if (!replacedResult.ok || !restoredResult.ok) {
+      const tempFailed =
+        (!replacedResult.ok && replacedResult.reason === 'temp-unavailable') ||
+        (!restoredResult.ok && restoredResult.reason === 'temp-unavailable');
+      const inventoryNote = tempFailed
+        ? 'Could not prepare a private temporary copy to list Workspaces and Users; inspect the kept directory manually before removing it.'
+        : !replacedResult.ok
+          ? 'Could not read the replaced deployment to list its Workspaces and Users; inspect the kept directory manually before removing it.'
+          : 'Could not read the restored deployment to compare Workspaces and Users; inspect the kept directory manually before removing it.';
+      return {
+        path: replacedRoot,
+        sizeBytes,
+        removeCommand,
+        inventoryStatus: 'unreadable',
+        inventoryNote,
+        workspacesOnlyInReplaced: [],
+        usersOnlyInReplaced: [],
+      };
+    }
+    const restoredWorkspaceIds = new Set(restoredResult.workspaces.map((entry) => entry.id));
+    const restoredUserIds = new Set(restoredResult.users.map((entry) => entry.id));
+    return {
+      path: replacedRoot,
+      sizeBytes,
+      removeCommand,
+      inventoryStatus: 'listed',
+      inventoryNote: null,
+      workspacesOnlyInReplaced: replacedResult.workspaces.filter(
+        (entry) => !restoredWorkspaceIds.has(entry.id)
+      ),
+      usersOnlyInReplaced: replacedResult.users.filter((entry) => !restoredUserIds.has(entry.id)),
+    };
+  } catch {
     return {
       path: replacedRoot,
       sizeBytes,
       removeCommand,
       inventoryStatus: 'unreadable',
       inventoryNote:
-        'Could not read the replaced deployment to list its Workspaces and Users; inspect the kept directory manually before removing it.',
+        'Could not list Workspaces and Users after restore; inspect the kept directory manually before removing it.',
       workspacesOnlyInReplaced: [],
       usersOnlyInReplaced: [],
     };
   }
-  const restoredWorkspaceIds = new Set(restoredEntities.workspaces.map((entry) => entry.id));
-  const restoredUserIds = new Set(restoredEntities.users.map((entry) => entry.id));
-  return {
-    path: replacedRoot,
-    sizeBytes,
-    removeCommand,
-    inventoryStatus: 'listed',
-    inventoryNote: null,
-    workspacesOnlyInReplaced: replacedEntities.workspaces.filter(
-      (entry) => !restoredWorkspaceIds.has(entry.id)
-    ),
-    usersOnlyInReplaced: replacedEntities.users.filter((entry) => !restoredUserIds.has(entry.id)),
-  };
 }
 
 /** Sums regular-file bytes in a directory tree without following symlinks; returns null when unreadable. */
