@@ -240,13 +240,19 @@ describe('PiAiGatewayClient', () => {
     ).not.toThrow();
   });
 
-  it('keeps the pi-ai dependency exact-pinned and importable inside nanocore', async () => {
+  it('keeps the pi-ai dependency exact-pinned, unified with the Pi host, and importable inside nanocore', async () => {
     const packageJson = JSON.parse(
       readFileSync(new URL('../../package.json', import.meta.url), 'utf8')
     ) as { dependencies: Record<string, string> };
+    const piHostPackageJson = JSON.parse(
+      readFileSync(
+        new URL('../../../../packages/pi-runtime-host/package.json', import.meta.url),
+        'utf8'
+      )
+    ) as { dependencies: Record<string, string> };
     const version = packageJson.dependencies['@earendil-works/pi-ai'];
 
-    expect(version).toBe('0.99.2');
+    expect(version).toBe(piHostPackageJson.dependencies['@earendil-works/pi-ai']);
     expect(version).not.toMatch(/^[~^]/);
     await expect(import('@earendil-works/pi-ai')).resolves.toHaveProperty('createModels');
   });

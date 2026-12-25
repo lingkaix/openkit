@@ -85,9 +85,13 @@ export function classifyPiAiFailure(input: unknown): PiAiFailure | undefined {
     .join(' ');
   const refusalCode =
     /^(?:refusal|content_filter|SAFETY|BLOCKLIST|PROHIBITED_CONTENT|SPII|IMAGE_SAFETY|IMAGE_PROHIBITED_CONTENT)$/;
+  const quotaCodes =
+    'insufficient_quota|usage_limit_reached|usage_not_included|subscription_sharing_usage_limit_exceeded|subscription_sharing_workplace_individual_usage_limit_exceeded|GoUsageLimitError|FreeUsageLimitError';
   // Classification can recognize broad wording; replay needs a retained Provider code, including inline codes in stock terminal messages.
-  const rejectionCode =
-    /\b(insufficient_quota|usage_limit_reached|usage_not_included|subscription_sharing_usage_limit_exceeded|GoUsageLimitError|FreeUsageLimitError|invalid_api_key|authentication_error|invalid_token|unauthorized|unsupported_parameter|unsupported_feature|unsupported_gateway_feature|not_supported|rate_limit_exceeded|rate_limit_error|rate_limited|ThrottlingException|invalid_request_error|invalid_request|validation_error)\b/i;
+  const rejectionCode = new RegExp(
+    `\\b(${quotaCodes}|invalid_api_key|authentication_error|invalid_token|unauthorized|unsupported_parameter|unsupported_feature|unsupported_gateway_feature|not_supported|rate_limit_exceeded|rate_limit_error|rate_limited|ThrottlingException|invalid_request_error|invalid_request|validation_error)\\b`,
+    'i'
+  );
   const providerRefusal =
     refusalCode.test(providerCode ?? '') ||
     refusalCode.test(typeof source.rawStopReason === 'string' ? source.rawStopReason : '') ||
@@ -103,9 +107,10 @@ export function classifyPiAiFailure(input: unknown): PiAiFailure | undefined {
   )
     kind = 'cancelled';
   else if (
-    /\b(insufficient_quota|usage_limit_reached|usage_not_included|subscription_sharing_usage_limit_exceeded|GoUsageLimitError|FreeUsageLimitError)\b|You have hit your ChatGPT usage limit|Monthly usage limit reached|out of budget|quota exceeded|exceeded your current quota|credit balance is too low|billing (?:limit|hard limit|quota)/i.test(
-      text
-    )
+    new RegExp(
+      `\\b(${quotaCodes})\\b|You have hit your ChatGPT usage limit|Monthly usage limit reached|out of budget|quota exceeded|exceeded your current quota|credit balance is too low|billing (?:limit|hard limit|quota)`,
+      'i'
+    ).test(text)
   )
     kind = 'quota_exhausted';
   else if (

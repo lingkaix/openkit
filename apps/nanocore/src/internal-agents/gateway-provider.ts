@@ -322,7 +322,7 @@ export function createInternalAgentGatewayProvider(
                 status <= 599
                   ? status
                   : observedHttpRejection;
-              // pi-ai 0.99.2 flattens this local serializer rejection into terminal text after stock handoff.
+              // pi-ai flattens this local serializer rejection into terminal text after stock handoff.
               // Recognize only its fixed signature for diagnostics; never use it for routing or emit the Tool name, schema or exception text.
               if (
                 error instanceof Error &&

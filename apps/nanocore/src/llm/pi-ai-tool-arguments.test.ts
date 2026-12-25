@@ -31,18 +31,23 @@ async function* responses(deltas: readonly string[], argumentsJson?: string) {
 it('emits every Responses tool delta without parsing its growing prefix', async () => {
   const deltas = ['{"body":"', ...Array.from({ length: 128 }, () => 'a')];
   const tail = '"}';
+  const complete = deltas.join('') + tail;
   const output = fauxAssistantMessage([]);
   const stream = createAssistantMessageEventStream();
   const sent = vi.spyOn(stream, 'push');
   const parse = vi.spyOn(JSON, 'parse');
   try {
     await processResponsesStream(
-      responses(deltas, deltas.join('') + tail) as ResponsesEvents,
+      responses(deltas, complete) as ResponsesEvents,
       output,
       stream,
       model as Parameters<typeof processResponsesStream>[3]
     );
-    expect(parse.mock.calls.filter(([text]) => text.startsWith('{"body"'))).toHaveLength(2);
+    const parsedArguments = parse.mock.calls
+      .map(([text]) => text)
+      .filter((text): text is string => typeof text === 'string' && text.startsWith('{"body"'));
+    expect(parsedArguments).not.toEqual([]);
+    for (const text of parsedArguments) expect(text).toBe(complete);
   } finally {
     parse.mockRestore();
   }

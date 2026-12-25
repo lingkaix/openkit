@@ -20,6 +20,7 @@
 /** pi-ai API modules that a registered provider loads on the first model request. */
 export const REQUEST_SERVING_API_MODULES = {
   'openai-completions': () => import('@earendil-works/pi-ai/api/openai-completions'),
+  'openai-decisions': () => import('@earendil-works/pi-ai/api/openai-decisions'),
   'openai-responses': () => import('@earendil-works/pi-ai/api/openai-responses'),
   'anthropic-messages': () => import('@earendil-works/pi-ai/api/anthropic-messages'),
   'google-generative-ai': () => import('@earendil-works/pi-ai/api/google-generative-ai'),

@@ -4465,7 +4465,7 @@ function toPiMessage(
       throw new GatewayUnsupportedFeatureError('pi-ai Chat reasoning_content');
     return {
       role: 'assistant' as const,
-      // The source protocol is Chat; stock converts its unsigned thinking to readable text on Responses.
+      // The source protocol is Chat; stock Responses drops cross-API unsigned thinking rather than emitting it as reply text.
       api:
         typeof reasoning === 'string' && reasoning && isResponsesApi(model.api)
           ? 'openai-completions'

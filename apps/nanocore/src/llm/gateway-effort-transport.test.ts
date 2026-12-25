@@ -333,7 +333,7 @@ describe('stock serialized canonical effort delivery', () => {
     }
   );
   it.each([
-    { model: '~anthropic/claude-sonnet-latest', off: null },
+    { model: '~google/gemini-pro-latest', off: null },
     { model: '~deepseek/deepseek-flash-latest', off: 'none' },
   ])('keeps stock catalog off=$off disabled body unchanged for $model', async ({ model, off }) => {
     const f = transport(openrouterProvider, model);
@@ -381,7 +381,7 @@ describe('stock serialized canonical effort delivery', () => {
     it.each(paths)(
       `shipped OpenRouter stock ${effort} control in $endpoint stream=$stream`,
       async (path) => {
-        const f = transport(openrouterProvider, 'poolside/laguna-s-2.1:free');
+        const f = transport(openrouterProvider, 'cohere/north-mini-code:free');
         expect(f.models.getModel(f.provider.id, f.config.models[0]!)).toHaveProperty(
           'api',
           'openai-completions'
@@ -669,7 +669,7 @@ describe('stock serialized canonical effort delivery', () => {
     'Codex Responses retains native $effort and payload cap stream=$stream',
     async ({ stream, effort }) => {
       const body = await send(
-        transport(openaiCodexProvider, 'gpt-5.5'),
+        transport(openaiCodexProvider, 'gpt-6-luna'),
         { endpoint: 'responses', stream },
         effort
       );

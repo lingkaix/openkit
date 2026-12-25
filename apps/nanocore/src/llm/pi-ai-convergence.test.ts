@@ -1237,7 +1237,7 @@ it.each(['{"nested":', '{ "nested": { "n": 2 } }'])(
 );
 
 it.each([false, true])(
-  'hands readable Chat reasoning to stock Responses as unsigned text; stream=%s',
+  'drops unsigned Chat reasoning on stock Responses without empty messages or broken tool order; stream=%s',
   async (stream) => {
     const payloads: Record<string, unknown>[] = [];
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
@@ -1272,30 +1272,69 @@ it.each([false, true])(
       const request = {
         model: 'physical',
         stream,
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'lookup',
+              parameters: { type: 'object', properties: { q: { type: 'string' } } },
+            },
+          },
+        ],
         messages: [
+          { role: 'user' as const, content: 'start' },
           {
             role: 'assistant' as const,
             reasoning_content: 'readable history',
             content: 'earlier answer',
           },
+          {
+            role: 'assistant' as const,
+            reasoning_content: 'reasoning only',
+            content: '',
+          },
+          {
+            role: 'assistant' as const,
+            reasoning_content: 'before tool',
+            content: null,
+            tool_calls: [
+              {
+                id: 'call_lookup',
+                type: 'function',
+                function: { name: 'lookup', arguments: '{"q":"a"}' },
+              },
+            ],
+          },
+          {
+            role: 'tool' as const,
+            tool_call_id: 'call_lookup',
+            content: 'found',
+          },
         ],
       };
       if (stream) await frames(await client.createChatCompletionStream(provider, request));
       else await client.createChatCompletion(provider, request);
-      const input = payloads[0]?.input as Array<Record<string, unknown>>;
-      expect(
-        input
-          .flatMap((item) => item.content as Array<{ text: string }>)
-          .map((part) => part.text)
-          .join(' ')
-      ).toContain('readable history');
-      expect(
-        input
-          .flatMap((item) => item.content as Array<{ text: string }>)
-          .map((part) => part.text)
-          .join(' ')
-      ).toContain('earlier answer');
-      expect(input.every((item) => item.type !== 'reasoning')).toBe(true);
+      expect(payloads[0]?.input).toEqual([
+        { role: 'user', content: [{ type: 'input_text', text: 'start' }] },
+        {
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: 'earlier answer', annotations: [] }],
+          status: 'completed',
+          id: 'msg_pi_1',
+        },
+        {
+          type: 'function_call',
+          call_id: 'call_lookup',
+          name: 'lookup',
+          arguments: '{"q":"a"}',
+        },
+        {
+          type: 'function_call_output',
+          call_id: 'call_lookup',
+          output: 'found',
+        },
+      ]);
     } finally {
       fetchMock.mockRestore();
     }

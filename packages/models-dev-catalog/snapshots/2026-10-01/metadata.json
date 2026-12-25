@@ -11,9 +11,18 @@
   "checksumSha256": "30c053663ce55d27ac68f1370ff7a33f5eca08596fc6df72cc9e66726ea275e7",
   "maintenanceNote": "Vendored for OpenKit provider-template traceability. The observed source revision records repository state at fetch time and is not claimed as deployment provenance for the rolling API response.",
   "piAiReconciliation": {
-    "piAiVersion": "0.99.2",
+    "piAiVersion": "1.5.2",
     "priceToleranceRatio": 0.05,
-    "acceptedPriceDifferences": [],
+    "acceptedPriceDifferences": [
+      {
+        "modelsDevProviderId": "anthropic",
+        "piAiProviderId": "anthropic",
+        "modelId": "claude-sonnet-5-5",
+        "field": "cacheRead",
+        "modelsDev": 0.2,
+        "piAi": 0.1
+      }
+    ],
     "providers": [
       {
         "modelsDevProviderId": "anthropic",

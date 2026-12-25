@@ -2,7 +2,7 @@
 
 This directory owns LLM Gateway behavior, provider dispatch, upstream clients and adapters, provider-subscription accounts, public OpenAI-compatible projection, and usage observation.
 
-All provider calls go through the library pi-ai (`PiAiGatewayClient`), whose version `package.json` pins. A patch in `patches/` lets it pass on the arguments of a Tool call without parsing the text again for each piece; `pi-ai-tool-arguments.test.ts` checks that, and `node apps/nanocore/scripts/measure-streamed-tool-arguments.ts` measures it offline. What Core knows about public models comes from [the models.dev snapshot](../../../../packages/models-dev-catalog/README.md).
+All provider calls go through the library pi-ai (`PiAiGatewayClient`), whose version `package.json` pins. It streams Tool call arguments without parsing the text again for each piece; `pi-ai-tool-arguments.test.ts` checks that, and `node apps/nanocore/scripts/measure-streamed-tool-arguments.ts` measures it offline. What Core knows about public models comes from [the models.dev snapshot](../../../../packages/models-dev-catalog/README.md).
 
 ## Boundaries
 

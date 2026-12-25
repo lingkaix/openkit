@@ -205,6 +205,25 @@ const failureProbes = [
   ['Cancellation with timeout', new DOMException('timeout terminated', 'AbortError'), 'cancelled'],
   ['Refused word without provider evidence', new Error('request refused'), 'unknown'],
   [
+    'Status digits inside request id are not transient outage',
+    new Error('Request failed (request_id=req_500123)'),
+    'unknown',
+  ],
+  [
+    'Gateway upstream stream read error',
+    new Error('upstream_stream_read_error'),
+    'provider_unavailable',
+  ],
+  [
+    'ChatGPT workplace individual allowance over 429',
+    {
+      status: 429,
+      code: 'subscription_sharing_workplace_individual_usage_limit_exceeded',
+      message: 'You have reached your workplace individual usage limit.',
+    },
+    'quota_exhausted',
+  ],
+  [
     'Transport mentions safety',
     new Error('connection refused: safety proxy timeout'),
     'provider_unavailable',
