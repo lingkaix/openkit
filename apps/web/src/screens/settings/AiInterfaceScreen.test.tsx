@@ -2110,68 +2110,76 @@ describe('Unified Gateway acceptance', () => {
 });
 
 describe('Gateway dependency and routing completion', () => {
-  it('edits primary, ordered backups and routing strategy through validation/CAS while active routes remain unchanged until reload', async () => {
-    const user = userEvent.setup();
-    const original = {
-      schemaVersion: 1,
-      enabled: true,
-      requiredFeatures: ['gateway.routing.v1'],
-      logicalModels: [
-        {
-          id: 'tier',
-          displayName: 'Tier',
-          contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
-          routes: GATEWAY_DIAGNOSTICS.gateway.models[0]!.routes,
-          routing: { strategy: 'manual' },
+  it.each([
+    { source: 'a routing block', authored: { routing: { strategy: 'manual' } } },
+    { source: 'no routing block', authored: {} },
+  ])(
+    'edits primary, ordered backups and routing strategy of a model with $source through validation/CAS while active routes remain unchanged until reload',
+    async ({ authored }) => {
+      const user = userEvent.setup();
+      const original = {
+        schemaVersion: 1,
+        enabled: true,
+        requiredFeatures: ['gateway.routing.v1'],
+        logicalModels: [
+          {
+            id: 'tier',
+            displayName: 'Tier',
+            contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
+            routes: GATEWAY_DIAGNOSTICS.gateway.models[0]!.routes,
+            ...authored,
+          },
+        ],
+      };
+      const updateFile = vi.fn().mockResolvedValue({ file: { revision: 'routes-saved' } });
+      const client = makeClient({
+        operations: {
+          'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+          'runtime.file-read': vi.fn().mockResolvedValue({
+            file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'routes-read' },
+            content: JSON.stringify(original),
+          }),
+          'runtime.file-update': updateFile,
         },
-      ],
-    };
-    const updateFile = vi.fn().mockResolvedValue({ file: { revision: 'routes-saved' } });
-    const client = makeClient({
-      operations: {
-        'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
-        'runtime.file-read': vi.fn().mockResolvedValue({
-          file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'routes-read' },
-          content: JSON.stringify(original),
-        }),
-        'runtime.file-update': updateFile,
-      },
-    });
-    renderScreen(client);
-    await user.click(await screen.findByRole('button', { name: 'Edit route' }));
-    const routes = await screen.findByLabelText('Ordered routes JSON');
-    await user.clear(routes);
-    const edited = [
-      { id: 'primary', providerProfileId: 'provider_demo', providerModel: 'gpt-demo' },
-      { id: 'backup', providerProfileId: 'provider_codex', providerModel: 'gpt-demo' },
-    ];
-    await user.paste(JSON.stringify(edited));
-    await user.click(screen.getByRole('button', { name: /Routing strategy/ }));
-    await user.click(screen.getByRole('option', { name: 'Order' }));
-    await user.click(screen.getByRole('button', { name: 'Save routes' }));
-    await waitFor(() => expect(updateFile).toHaveBeenCalled());
-    const request = updateFile.mock.calls[0]![0];
-    expect(request).toMatchObject({
-      id: 'gateway.jsonc',
-      kind: 'gateway',
-      expectedRevision: 'routes-read',
-    });
-    expect(JSON.parse(request.content).logicalModels[0]).toMatchObject({
-      routes: edited,
-      routing: { strategy: 'order' },
-    });
-    expect(JSON.parse(request.content).logicalModels[0].routing).not.toHaveProperty('autoFailover');
-    expect(client.operations['runtime.validate']).toHaveBeenCalledBefore(updateFile);
-    expect(client.operations['runtime.reload']).not.toHaveBeenCalled();
-    const tier = screen.getByRole('region', { name: 'Tier', hidden: true });
-    const members = within(tier).getAllByRole('listitem', { hidden: true });
-    expect(members[0]).toHaveTextContent('Primary');
-    expect(members[0]).toHaveTextContent('Codex work');
-    expect(members[0]).toHaveTextContent('unavailable: slot not signed in');
-    expect(members[1]).toHaveTextContent('Backup 1');
-    expect(members[1]).toHaveTextContent('Demo provider');
-    expect(await screen.findByText('Persisted revision: routes-saved')).toBeInTheDocument();
-  });
+      });
+      renderScreen(client);
+      await user.click(await screen.findByRole('button', { name: 'Edit route' }));
+      const routes = await screen.findByLabelText('Ordered routes JSON');
+      await user.clear(routes);
+      const edited = [
+        { id: 'primary', providerProfileId: 'provider_demo', providerModel: 'gpt-demo' },
+        { id: 'backup', providerProfileId: 'provider_codex', providerModel: 'gpt-demo' },
+      ];
+      await user.paste(JSON.stringify(edited));
+      await user.click(screen.getByRole('button', { name: /Routing strategy/ }));
+      await user.click(screen.getByRole('option', { name: 'Order' }));
+      await user.click(screen.getByRole('button', { name: 'Save routes' }));
+      await waitFor(() => expect(updateFile).toHaveBeenCalled());
+      const request = updateFile.mock.calls[0]![0];
+      expect(request).toMatchObject({
+        id: 'gateway.jsonc',
+        kind: 'gateway',
+        expectedRevision: 'routes-read',
+      });
+      expect(JSON.parse(request.content).logicalModels[0]).toMatchObject({
+        routes: edited,
+        routing: { strategy: 'order' },
+      });
+      expect(JSON.parse(request.content).logicalModels[0].routing).not.toHaveProperty(
+        'autoFailover'
+      );
+      expect(client.operations['runtime.validate']).toHaveBeenCalledBefore(updateFile);
+      expect(client.operations['runtime.reload']).not.toHaveBeenCalled();
+      const tier = screen.getByRole('region', { name: 'Tier', hidden: true });
+      const members = within(tier).getAllByRole('listitem', { hidden: true });
+      expect(members[0]).toHaveTextContent('Primary');
+      expect(members[0]).toHaveTextContent('Codex work');
+      expect(members[0]).toHaveTextContent('unavailable: slot not signed in');
+      expect(members[1]).toHaveTextContent('Backup 1');
+      expect(members[1]).toHaveTextContent('Demo provider');
+      expect(await screen.findByText('Persisted revision: routes-saved')).toBeInTheDocument();
+    }
+  );
 
   it('retains the exact draft and original revision after conflict until explicit source reload', async () => {
     const user = userEvent.setup();

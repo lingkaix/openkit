@@ -996,13 +996,14 @@ function GatewayEditor({
           modify(content, ['logicalModels', index, 'routes'], value, options)
         );
         const trimmedPick = pick.trim();
-        content = applyEdits(
-          content,
-          modify(content, ['logicalModels', index, 'routing', 'autoFailover'], undefined, options)
-        );
+        // Setting the strategy first creates a missing routing block; a removal inside one would throw.
         content = applyEdits(
           content,
           modify(content, ['logicalModels', index, 'routing', 'strategy'], strategy, options)
+        );
+        content = applyEdits(
+          content,
+          modify(content, ['logicalModels', index, 'routing', 'autoFailover'], undefined, options)
         );
         content = applyEdits(
           content,
