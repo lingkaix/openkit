@@ -177,7 +177,11 @@ OpenKit does not use `TaskRun` as a default core concept.
 
 ## Personal Workspace
 
-As a convenience, the system creates a personal Workspace for a User who may create Workspaces. Core does not require one: a deployment may turn this default off, and a User restricted from Workspace creation gets none. A personal Workspace is an ordinary Workspace with Task, Goal, Artifact, Sandbox, repository, and data-source capability under their existing owners. Ordinary work in it follows its ordinary owners, without a restriction that exists only because the Workspace is personal. It stays with its owner only and cannot add members. User Memory belongs to the User independently of that Workspace.
+As a convenience, the system creates a personal Workspace for a User who may create Workspaces. Core does not require one: a deployment may turn this default off, and a User restricted from Workspace creation gets none. A personal Workspace is an ordinary Workspace with Task, Goal, Artifact, Sandbox, repository, and data-source capability under their existing owners. Ordinary work in it follows its ordinary owners, without a restriction that exists only because the Workspace is personal.
+
+- A personal Workspace MUST stay with its owner only and MUST NOT accept another member. (`A-WRK-36`; tier 1; enforced by: review)
+
+User Memory belongs to the User independently of the personal Workspace.
 
 Exact kinds, provisioning, migration, and client selection belong to implementation-facing contracts.
 
@@ -444,10 +448,10 @@ Worker inventory can show participant state and Turn occupancy.
 
 Product surfaces present an Artifact as a durable user-visible output that can be inspected, reused, exported, or referenced later. Artifact is an output role, not the universal identity for every editable material, source, external record, or piece of feedback. An Artifact reaches people without membership or administrator authority only through an [External Share](policy.md#external-shares).
 
-When work creates or changes an Artifact, that change stands in the ordered Item history with its Workspace, Thread, Turn, and Item lineage. A-PRT-81 and A-PRT-82 in [Protocol](protocol.md) state this rule, and also when an import or a registration may have no Thread and Turn.
+When work creates or changes an Artifact, that change stands in the ordered Item history with its Workspace, Thread, Turn, and Item lineage. A-PRT-81 and A-PRT-82 in [Protocol](protocol.md) state this rule. They also state when an import or a registration may have no Thread and Turn, and that it does not pose as the work output of a user or an agent.
 
 - Artifact indexes, read models, and byte stores MUST NOT become a competing work log. (`A-WRK-30`; tier 2; enforced by: review)
-- An imported or registered Artifact MUST stay visibly imported or registered and MUST NOT masquerade as the work output of a user or an agent. (`A-WRK-31`; tier 1; enforced by: review)
+- An imported or registered Artifact MUST stay visibly imported or registered. (`A-WRK-31`; tier 1; enforced by: review)
 
 Deliverable, task, job, and goal are product-facing terms. A Deliverable normally projects one or more Artifacts plus Item-backed status or summary, and none of these labels creates parallel durable truth.
 
