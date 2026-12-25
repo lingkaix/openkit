@@ -29,7 +29,7 @@ CoreServer
     Artifact
     ApprovalRequest
 
-Channel -- submits work to --> CoreServer
+Channel -- carries messages for a User to or from --> CoreServer
 TriggerSource -- causes --> Turn
 Artifact and ApprovalRequest -- anchored by --> Item history
 ```
@@ -163,9 +163,13 @@ Human-attention mechanics and concrete item-backed materialization belong to the
 
 ### Channel
 
-`Channel` is a product-facing origin surface and routing context through which work reaches Core.
+A `Channel` connects one outside place to one inside end for the User who opened it. The User can pause it, change either end or close it. Its owner cannot change. A Channel is not an actor or a transport.
 
-It is not an actor, agent, or transport. A product may project Channel metadata without requiring Channel to be a peer durable protocol record.
+The outside end is a place and sender on one connection. A connection is the account through which a program exchanges messages. The Server, a Workspace or a User owns the connection. Several Channels can use it.
+
+The inside end is either the User's inbox across selected or all accessible Workspaces, or one agent in one Thread. An inbox sends notices only. An agent receives messages and can return its answers. [Communication](communication.md#common-channel-contract) owns what can pass between the ends.
+
+An entry is a way to reach Core. Remote MCP and the administrator CLI are entries, not Channels.
 
 ### TriggerSource
 

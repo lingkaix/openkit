@@ -5,7 +5,7 @@ status: Accepted
 
 This document owns how OpenKit work appears to users and product surfaces and the Core workflow mechanisms used to coordinate worker-agent work.
 
-It projects the canonical Core model without redefining root concepts, protocol records, App API shapes, UI components, storage, runtime behavior, or agent-native protocols. This document does not own agent runtime substrate, Sandbox participant continuity, agent supply, agent capability routing, protocol record schemas, channel-specific remote MCP interface behavior, Skill implementation, App API endpoints, storage schemas, or agent-private task graphs. The loop that runs an internal role is implementation; this document owns only the durable workflow mechanisms around it.
+It projects the canonical Core model without redefining root concepts, protocol records, App API shapes, UI components, storage, runtime behavior, or agent-native protocols. This document does not own agent runtime substrate, Sandbox participant continuity, agent supply, agent capability routing, protocol record schemas, the remote MCP entry's interface behavior, Skill implementation, App API endpoints, storage schemas, or agent-private task graphs. The loop that runs an internal role is implementation; this document owns only the durable workflow mechanisms around it.
 
 `Agent Workflow` is the Core-owned mechanism layer for composing planned, bounded, reviewable, resumable worker-agent work.
 
@@ -29,7 +29,7 @@ Workspace -> Thread -> Turn -> Item[]
 
 Agent workflow organizes that backbone into reusable mechanisms.
 
-Goal Mode is OpenKit's default workflow setup over those mechanisms: the person keeps the intent, one approved Plan version authorizes the work, and the Coordinator admits ordinary Tasks. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the channel rule. That setup is optimized for low-configuration, reviewable worker-agent work, but it is not the only valid workflow shape. [Architecture](architecture.md#app-and-channel) owns the App and Channel boundary.
+Goal Mode is OpenKit's default workflow setup over those mechanisms: the person keeps the intent, one approved Plan version authorizes the work, and the Coordinator admits ordinary Tasks. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule. That setup is optimized for low-configuration, reviewable worker-agent work, but it is not the only valid workflow shape. [Architecture](architecture.md#app-and-channel) owns the App and Channel boundary.
 
 ## Principles
 
@@ -40,13 +40,13 @@ Goal Mode is OpenKit's default workflow setup over those mechanisms: the person 
 - Quick reply, delegated work, long-running goals, grounded collaboration, and human attention must preserve the same Core backbone.
 - An explicit interruption or uncertain external outcome is a legitimate work state when Core cannot safely prove continuation or completion. The product should preserve prior history, explain what is known, and offer only the inspect or new-attempt actions authorized by the owning workflow.
 - Mechanisms come first, modes come second. Core should stabilize primitives that many workflows can reuse before treating one product mode as canonical.
-- Core owns workflow truth. Worker agents may execute work, and channels may operate the workflow, but durable workflow state belongs to Core.
+- Core owns workflow truth. Worker agents may execute work, and entries may operate the workflow, but durable workflow state belongs to Core.
 - Default setup is not a universal model. Goal Mode, one-step loops, Action Center projections, artifacts, and evidence bundles form the current recommended setup, not the definition of all agent workflows.
 - Keep the default backbone small. Use workspace, thread, turn, item, artifact, approval, and Sandbox participant records before promoting richer workflow objects.
 - Move work forward in bounded, reviewable steps. A worker step should produce observable items, artifacts, evidence, pending human attention, or a terminal state before the next step begins.
 - Deliver the accepted worker request itself. A Turn-owned worker input must preserve the exact Coordinator-composed request; routing summaries, dashboard projections, context summaries, and checkpoints cannot substitute for that request or prove its delivery.
 - Keep human decisions explicit. Plan approval, user input, sensitive action approval, review, retry, refinement, acceptance, and stop decisions must be visible and auditable.
-- Treat channels as projections. Web UI, desktop apps, automations, and future integrations may operate the same workflow mechanisms, but they do not redefine them. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the remote MCP and administrator CLI rule.
+- Treat entries as projections. Web UI, desktop apps, automations, and future integrations may operate the same workflow mechanisms, but they do not redefine them. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the remote MCP and administrator CLI rule.
 - Keep agent-private loops private until Core needs them. Tool retries, model self-reflection, private planner traces, and runtime-native task graphs should not become core records unless Core must schedule, retry, show, approve, audit, or attach artifacts to them.
 - Avoid a `Core Agent` concept by default. Workflow orchestration is a Core responsibility, not a separate canonical agent unless a future design proves that abstraction is necessary.
 - Delegated work is a tree, not a mesh. Threads are its nodes and delegations its edges. Control, such as dispatching work, answering a pending request, or cancelling, flows only between a parent and its child through Core. Each scope has one director. A person directs a Task. The Goal Coordinator directs a Goal. Worker execution is always a leaf: a worker cannot spawn Threads, start other workers, or control a sibling (A-COM-33 in [Communication](communication.md)). Read-only views of peers create no control edge.
@@ -106,7 +106,7 @@ This document owns:
 - workflow mode and recipe composition boundaries
 - default workflow setup semantics
 - planning and the human approval of one exact Plan version as workflow mechanisms, ordinary bounded Tasks, gate, decision, evidence, checkpoint, context compaction, handoff, retry, refinement, stop, and closeout semantics. This document does not own the Goal record or the person's approval record.
-- the relationship between workflow mechanisms, current Goal Mode, worker execution, artifacts, evidence, and review. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the channel rule
+- the relationship between workflow mechanisms, current Goal Mode, worker execution, artifacts, evidence, and review. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule
 - the rule that prevents premature `TaskRun`-style core concepts
 - the concept-level meanings of `Judgement Grounding`, `Judgement`, `Candidate Set`, and `Improvement Input` as the human ground truth for improvement
 
@@ -117,7 +117,7 @@ This document does not own:
 - agent catalogs, setup contracts, and profile supply, which belong to `agent-supply.md`
 - LLM, MCP, tool, network, credential, context, usage, and rate-limit supply for worker agents, which belongs to `mediation.md`
 - protocol schemas, commands, events, and public lifecycle projections, which belong to `protocol.md` and `communication.md`; durable lifecycle state sets belong to `lifecycle-contract.json`
-- Action Center response fields, channel operation arguments, Skill file contents, Web UI components, database tables, or route paths
+- Action Center response fields, entry operation arguments, Skill file contents, Web UI components, database tables, or route paths
 - agent-private planning, hidden chain-of-thought, tool retry traces, runtime-native task graphs, or provider-native workflow representations
 - a single mandatory workflow shape that every user or workspace must follow
 
@@ -243,7 +243,7 @@ Task Mode is a non-trivial work path. It should route to a Workflow Coordinator 
 
 Core should keep the routing decision explicit enough to explain why a request stayed in quick reply or moved into worker-agent workflow.
 
-A channel may operate Goal Mode. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states that rule. NanoCore remains the source of truth for Goal state.
+An entry may operate Goal Mode. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states that rule. NanoCore remains the source of truth for Goal state.
 
 The Goal is one continuous outcome, its work-intent cards, and immutable Plan versions. Records outside that ownership stay usable.
 
@@ -253,9 +253,9 @@ A workflow mode is a named composition of mechanisms.
 
 OpenKit may provide built-in modes, and future workspaces, Skills, automations, or templates may define their own modes when the authoring model is stable.
 
-A workflow recipe is the operating playbook for a mode. It may define the expected phase order, default gates, required evidence, retry policy, review policy, stop condition, and channel guidance.
+A workflow recipe is the operating playbook for a mode. It may define the expected phase order, default gates, required evidence, retry policy, review policy, stop condition, and guidance for each entry.
 
-- A workflow mode or a recipe MUST compose mechanisms that Core owns. It MUST NOT bypass that ownership or make state that is local to a channel or private to an agent the source of truth of the product. (`A-WRK-11`; tier 1; enforced by: review)
+- A workflow mode or a recipe MUST compose mechanisms that Core owns. It MUST NOT bypass that ownership or make state that is local to an entry or private to an agent the source of truth of the product. (`A-WRK-11`; tier 1; enforced by: review)
 
 ## Default Workflow Setup
 
@@ -267,12 +267,12 @@ Goal Mode
   + ordinary Tasks inside that version
   + Action Center projections for human attention
   + artifacts and evidence bundles
-  + remote MCP guide as a channel. See Remote MCP Loop Projection.
+  + remote MCP guide as an entry. See Remote MCP Loop Projection.
 ```
 
 This setup is recommended when the user wants reviewable worker-agent work without custom workflow configuration.
 
-The built-in default setup combines one approved Plan version for a Goal, ordinary Tasks inside that version, Action Center projections, artifacts, evidence bundles, and workspace review and apply records. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the channel rule. Its channels follow the [App and Channel boundary](architecture.md#app-and-channel). Approving the Plan version does not require a separate approval of each Task. An additional editorial review of Plan wording may be optional, and it never substitutes for the exact Plan approval.
+The built-in default setup combines one approved Plan version for a Goal, ordinary Tasks inside that version, Action Center projections, artifacts, evidence bundles, and workspace review and apply records. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule. Its entries follow the [App and Channel boundary](architecture.md#app-and-channel). Approving the Plan version does not require a separate approval of each Task. An additional editorial review of Plan wording may be optional, and it never substitutes for the exact Plan approval.
 
 That setup is a recommended composition of Core workflow mechanisms, not the definition of Agent Workflow itself.
 
@@ -292,12 +292,12 @@ Remote MCP and the administrator CLI can operate Agent Workflow mechanisms throu
 
 The remote MCP guide provides setup guidance, safe workflow policy, operation ordering, review expectations, and recovery playbooks alongside bounded operation discovery.
 
-- A channel, also remote MCP and the administrator CLI, does not own workflow state. It MUST NOT bypass workflow mechanisms that Core owns, approval gates, user-input gates, artifacts, evidence, repository readiness when a Git source is selected, human decisions, or Action Center projections of the App API. (`A-WRK-12`; tier 1; enforced by: review)
-- A channel MUST NOT advance workflow state by directly changing internals of the worker runtime, internals of the storage, or state that is private to an agent. (`A-WRK-13`; tier 1; enforced by: review)
+- An entry, including remote MCP and the administrator CLI, does not own workflow state. It MUST NOT bypass workflow mechanisms that Core owns, approval gates, user-input gates, artifacts, evidence, repository readiness when a Git source is selected, human decisions, or Action Center projections of the App API. (`A-WRK-12`; tier 1; enforced by: review)
+- An entry MUST NOT advance workflow state by directly changing internals of the worker runtime, internals of the storage, or state that is private to an agent. (`A-WRK-13`; tier 1; enforced by: review)
 
-The bundled CLI is a deterministic channel facade over public Core or App API contracts. Worker-side MCP capability supply belongs to Mediation.
+The bundled CLI is a deterministic entry over public Core or App API contracts. Worker-side MCP capability supply belongs to Mediation.
 
-A channel does not advance a Goal by a step. Remote MCP uses the same operations. The operator CLI is the administrator channel. The remote MCP guide's loop guidance is a workflow recipe for worker work in the default setup. It should drive one bounded worker step at a time, read workflow state after each step, present evidence, and ask the human before continuing when a gate or external side effect is involved.
+An entry does not advance a Goal by a step. Remote MCP uses the same operations. The operator CLI is the administrator entry. The remote MCP guide's loop guidance is a workflow recipe for worker work in the default setup. It should drive one bounded worker step at a time, read workflow state after each step, present evidence, and ask the human before continuing when a gate or external side effect is involved.
 
 ## Planning
 
@@ -305,7 +305,7 @@ Planning is a mechanism, not a mandatory global mode.
 
 A workflow mode may require a planning phase, skip planning for trivial work, or use planning only after the workflow becomes risky or ambiguous.
 
-Product or channel surfaces may call a planning-heavy interaction Plan Mode when it helps users understand the experience, but `Planning Phase` is the stable core concept unless a later design promotes Plan Mode as a separate workflow mode.
+Products or entries may call a planning-heavy interaction Plan Mode when it helps users understand the experience, but `Planning Phase` is the stable core concept unless a later design promotes Plan Mode as a separate workflow mode.
 
 Planning may ask the user questions, present alternatives, request scope clarification, estimate risk, or propose step boundaries.
 
@@ -327,7 +327,7 @@ A bounded step should have:
 - a return path to Core with status and observations
 
 - A bounded step MUST NOT hide an unbounded worker loop behind one product action. It MUST return an observable status to Core before the next bounded step runs, and Core SHOULD first read the resulting Items, artifacts, evidence, pending gates, audit projections, and checkpoint state. (`A-WRK-14`; tier 2; enforced by: review)
-- Once a workflow accepts an immutable execution request, that accepted record MUST own every fact of the worker request that is specific to the task. A coordinator, a channel, a caller payload, a default, or a mutable projection MUST NOT replace or reconstruct those accepted facts. (`A-WRK-15`; tier 1; enforced by: review)
+- Once a workflow accepts an immutable execution request, that accepted record MUST own every fact of the worker request that is specific to the task. A coordinator, an entry, a caller payload, a default, or a mutable projection MUST NOT replace or reconstruct those accepted facts. (`A-WRK-15`; tier 1; enforced by: review)
 
 ## Active Work Semantics
 
@@ -368,7 +368,7 @@ When compaction promotes reusable learning, `knowledge.md` owns the resulting kn
 
 When compaction prepares material for the next bounded step, the Workflow Coordinator owns semantic worker-context composition, the owning workflow boundary owns persistence, materialization, and delivery, and the Knowledge Manager supports knowledge-derived material.
 
-Handoff is a workflow mechanism for moving work from one agent, profile, role, mode, or channel to another while preserving history and decision traceability.
+Handoff is a workflow mechanism for moving work from one agent, profile, role, mode, or entry to another while preserving history and decision traceability.
 
 A handoff should be item-backed, checkpoint-aware, and explicit about what context, evidence, constraints, and pending gates move forward.
 
