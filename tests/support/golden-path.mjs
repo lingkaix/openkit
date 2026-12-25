@@ -851,6 +851,14 @@ async function run() {
       requestId: randomUUID(),
       input: 'Reply with Golden path setup ready.',
     });
+    const administrationObserved = {
+      workspaceId: administration.receivingWorkspaceId,
+      threadId: administration.receivingThreadId,
+      turnId: administration.turn.id,
+    };
+    observedTurns.push(administrationObserved);
+    const administrationTurn = await endOfTurn('administration', administrationObserved);
+    assert.equal(administrationTurn.status, 'completed', 'administration must complete');
     const w1 = await workspace('Golden path W1 before activation');
     const file = await operation('runtime.file-read', { id: 'agents/pi.agent.jsonc' });
     const preparationRequestId = randomUUID();
