@@ -359,7 +359,8 @@ it('stops after one request when the Host reports candidate_too_large and keeps 
     status: 'failed',
     error: {
       code: 'workspace_collection_failed',
-      message: expect.stringMatching(/256 MiB.*smaller.*\.gitignore/i),
+      message:
+        'The directory of the Worker is too large: its files, or its changes, are more than 256 MiB. Core did not take the changes. They stay in the directory of the Thread. Remove large files or make them smaller. A new large file can also go into .gitignore; files that the Workspace already has count in any case.',
     },
   });
   expect(ended.error?.message).not.toMatch(/next Task/i);
@@ -380,4 +381,32 @@ it('stops after one request when the Host reports candidate_too_large and keeps 
       message: ended.error?.message,
     },
   });
+}, 120_000);
+
+it('refuses to start a Worker with the repository 256 MiB message when baseline reports candidate_too_large', async () => {
+  const { core, host } = await openWorkers(seed);
+  let started = false;
+  host.worker = async (turn) => {
+    started = true;
+    await completeTurn(turn);
+  };
+  host.collected = (mode) =>
+    mode === 'baseline'
+      ? { outcome: 'recovery_required', cause: 'candidate_too_large' }
+      : undefined;
+  const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
+  const ended = await endOfTask(core, host, task, seed.team.owner);
+  expect(ended).toMatchObject({
+    status: 'failed',
+    error: {
+      code: 'workspace_collection_failed',
+      message:
+        'The files of the repository are more than 256 MiB together, so the Worker did not start. Use a repository with less content, or remove large files from it.',
+    },
+  });
+  expect(ended.error?.message).not.toContain('.gitignore');
+  expect(ended.error?.message).not.toMatch(/next Task/i);
+  expect(ended.error?.message).not.toContain('candidate_too_large');
+  expect(started).toBe(false);
+  await released(core);
 }, 120_000);

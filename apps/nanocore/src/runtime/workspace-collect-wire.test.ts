@@ -139,9 +139,6 @@ describe('workspace collection closed wire', () => {
       ).toEqual({ requestId: command.requestId, outcome: 'recovery_required', cause });
     }
   );
-  it('includes candidate_too_large in the closed recovery causes', () => {
-    expect(WorkspaceCollectionRecoveryCauseSchema.options).toContain('candidate_too_large');
-  });
   it('rejects unknown outcomes, causes and mismatched request or mode', () => {
     for (const result of [
       { requestId: command.requestId, outcome: 'baseline_unstable' },

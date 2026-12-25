@@ -123,7 +123,7 @@ const codeOf = (reason: Reason) =>
 type HostReason = z.output<typeof WorkspaceCollectionRecoveryCauseSchema>;
 const notTaken = (reason: Reason, hostReason?: HostReason, file?: string | null) => {
   if (hostReason === 'candidate_too_large')
-    return `The changed files of the Worker exceed the 256 MiB limit. ${NOT_TAKEN} Make the changed files smaller, or add the large ones to .gitignore.`;
+    return `The directory of the Worker is too large: its files, or its changes, are more than 256 MiB. ${NOT_TAKEN} Remove large files or make them smaller. A new large file can also go into .gitignore; files that the Workspace already has count in any case.`;
   if (hostReason)
     return `The Host cannot read the files of the Worker. Its reason is ${hostReason}. ${NOT_TAKEN}`;
   return `${REASONS[reason].text}${file ? ` The Host found it in ${JSON.stringify(file)}.` : ''}`;

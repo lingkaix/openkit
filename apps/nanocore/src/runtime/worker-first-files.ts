@@ -104,7 +104,7 @@ export async function acceptFirstFiles(
     if (reason.success && reason.data === 'candidate_too_large') {
       throw new OperationError(
         'workspace_collection_failed',
-        'The directory of the Worker exceeds the 256 MiB limit, so the Worker did not start. Make the files smaller, or add the large ones to .gitignore.',
+        'The files of the repository are more than 256 MiB together, so the Worker did not start. Use a repository with less content, or remove large files from it.',
         409
       );
     }

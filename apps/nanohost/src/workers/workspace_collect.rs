@@ -2324,21 +2324,9 @@ impl WorkspaceCollector {
     }
 
     fn charge(&mut self, bytes: u64) -> Result<(), ScanFault> {
-        if !self.attempt {
-            if bytes > self.limits.source_bytes {
-                return Err(ScanFault::CandidateTooLarge);
-            }
-            if bytes > MAX_STORE_BYTES {
-                return Err(ScanFault::Failed);
-            }
-            return Ok(());
-        }
         let next = self.attempt_bytes.saturating_add(bytes);
         if next > self.limits.source_bytes {
             return Err(ScanFault::CandidateTooLarge);
-        }
-        if bytes > MAX_STORE_BYTES {
-            return Err(ScanFault::Failed);
         }
         self.attempt_bytes = next;
         Ok(())
@@ -7766,6 +7754,42 @@ mod tests {
         let full = collector.collect(&command_for(&base, &base));
         assert_outcome(&full, &failed_json());
         assert!(!rendered(&full).contains("candidate_too_large"));
+    }
+
+    #[test]
+    fn h1_r8_accepted_files_count_toward_source_limit_even_when_ignored() {
+        let fixture = Fixture::new();
+        write_file(&fixture.worktree().join("accepted.bin"), &[b'a'; 50], 0o644);
+        let mut collector = fixture.open();
+        let base = collector.retain_worktree_as_base();
+
+        // Unchanged accepted file (50 B x 2 scans = 100 B) fits inside 120 B on its own.
+        collector.limits.source_bytes = 120;
+        assert!(rendered(&collector.collect(&command_for(&base, &base))).contains("no_new_head"));
+
+        // Adding a small new file (15 B) pushes the two-scan total to 130 B > 120 B -> candidate_too_large.
+        write_file(&fixture.worktree().join("small.txt"), &[b'b'; 15], 0o644);
+        let combined = collector.collect(&command_for(&base, &base));
+        assert_outcome(&combined, &recovery("candidate_too_large"));
+        assert_eq!(collector.state.as_ref().unwrap().head, base);
+
+        // Naming the already-accepted file in .gitignore does not exclude it from the source limit:
+        // even after removing small.txt, accepted.bin (50 B) + .gitignore (13 B) x 2 = 126 B > 120 B.
+        fs::remove_file(fixture.worktree().join("small.txt")).unwrap();
+        write_file(
+            &fixture.worktree().join(".gitignore"),
+            b"accepted.bin\n",
+            0o644,
+        );
+        let still_counted = collector.collect(&command_for(&base, &base));
+        assert_outcome(&still_counted, &recovery("candidate_too_large"));
+        assert_eq!(collector.state.as_ref().unwrap().head, base);
+
+        // Shrinking the already-accepted file lets collection succeed under the same limit.
+        write_file(&fixture.worktree().join("accepted.bin"), b"tiny", 0o644);
+        write_file(&fixture.worktree().join("small.txt"), &[b'b'; 15], 0o644);
+        let recovered = collector.collect(&command_for(&base, &base));
+        assert!(!candidate(&recovered).body.is_empty());
     }
 
     #[test]
