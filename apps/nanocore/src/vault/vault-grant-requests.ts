@@ -924,7 +924,7 @@ export function createVaultGrantRequestImplementations(
         }
 
         const existingGates = await listGates(dataRoot, target, input.workspaceId, gateCaller, {
-          threadId: input.threadId,
+          threadIds: [input.threadId],
         });
         const duplicate = existingGates.find(
           (record) =>
@@ -1084,7 +1084,7 @@ export function createVaultGrantRequestImplementations(
           workerAgentId = turn.agentId ?? null;
         }
         const gates = await listGates(dataRoot, target, input.workspaceId, gateCaller, {
-          threadId: input.threadId,
+          threadIds: [input.threadId],
         });
         const visible = gates.filter(
           (record) =>

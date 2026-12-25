@@ -162,6 +162,24 @@ export function readGoal(tx: StorageReadTx, key: GoalKey): GoalRow | null {
   return { goal, pending: row.pending, payload: row.payload };
 }
 
+/** The Goal that a Thread belongs to as its narrative, and the Threads of the Tasks of that Goal. */
+export function readGoalOfThread(
+  tx: StorageReadTx,
+  { workspaceId, threadId }: { readonly workspaceId: string; readonly threadId: string }
+): { readonly goal: GoalRow['goal']; readonly taskThreadIds: readonly string[] } | null {
+  const found = tx.get<{ readonly goalId: string }>(
+    'SELECT goal_id AS goalId FROM goals WHERE thread_id = ?',
+    threadId
+  );
+  const goal = found && readGoal(tx, { workspaceId, goalId: found.goalId })?.goal;
+  if (!goal) return null;
+  const tasks = tx.all<{ readonly id: string }>(
+    'SELECT thread_id AS id FROM goal_card_tasks WHERE goal_id = ?',
+    goal.goalId
+  );
+  return { goal, taskThreadIds: tasks.map(({ id }) => id) };
+}
+
 /** G1_ and G2_ derive from the Coordinator Gate; no second writer stores its state on the Goal. */
 export function goalState({ goal, pending }: GoalRow) {
   if (goal.disposition)

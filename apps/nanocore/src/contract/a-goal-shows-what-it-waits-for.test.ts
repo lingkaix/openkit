@@ -1,7 +1,8 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { disposeCores, ok, type Person } from '../test-support/core-process.js';
 import { dispatchFor, openGoal, planFirst } from '../test-support/goal-work.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import { startModelProvider } from '../test-support/model-provider-stub.js';
 import { accepted, seedWorkers, type WorkerSeed } from '../test-support/outside-host.js';
 import { reportOf, restrictTool, SUBMIT, useTool } from '../test-support/worker-tools.js';
@@ -25,19 +26,25 @@ afterAll(async () => {
 
 const PLAN = 'goal.plan.approve';
 
+/** A Goal with one Task whose Worker waits for the permission to use a Tool. */
+async function goalThatWaits() {
+  const restricted = await restrictTool(seed, SUBMIT, 'require_approval');
+  const goal = await openGoal(restricted, provider, (view) => {
+    const planning = planFirst(view);
+    if (planning) return planning;
+    if (view.record.tasks.length === 0) return dispatchFor(view.record, 'Write the guide.');
+    return { text: 'The Worker works.' };
+  });
+  await goal.decide(PLAN);
+  const worker = await goal.worker();
+  accepted(await worker.tools('openkit-work'));
+  const { requestId } = await useTool(worker, SUBMIT, reportOf(worker));
+  return { goal, worker, requestId };
+}
+
 describe('a Goal whose Worker lacks a permission', () => {
   it('shows the person what that Goal waits for', async () => {
-    const restricted = await restrictTool(seed, SUBMIT, 'require_approval');
-    const goal = await openGoal(restricted, provider, (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
-      if (view.record.tasks.length === 0) return dispatchFor(view.record, 'Write the guide.');
-      return { text: 'The Worker works.' };
-    });
-    await goal.decide(PLAN);
-    const worker = await goal.worker();
-    accepted(await worker.tools('openkit-work'));
-    const { requestId } = await useTool(worker, SUBMIT, reportOf(worker));
+    const { goal, worker, requestId } = await goalThatWaits();
     const { tasks } = await goal.read();
     expect(tasks).toMatchObject([
       {
@@ -67,5 +74,32 @@ describe('a Goal whose Worker lacks a permission', () => {
         turnId: worker.lineage.turnId,
       },
     });
+  }, 240_000);
+
+  it('says on the Thread of the Goal what its Task waits for, but not to a person who may not see that Task', async () => {
+    const { goal, worker, requestId } = await goalThatWaits();
+    const { threadId: task } = worker.lineage;
+    const { owner, administrator } = seed.team;
+    const waitsFor = async (person: Person) => {
+      const { workStatus, attention, pendingRequests } = ok(
+        await goal.as(person)('thread.dashboard', { threadId: goal.address.threadId })
+      );
+      expect(pendingRequests).toEqual([]);
+      return {
+        approvals: workStatus.pendingApprovalCount,
+        rows: attention.items.map((row: { threadId: string; id: string }) => [
+          row.threadId,
+          row.id,
+        ]),
+        more: attention.more,
+      };
+    };
+    const shown = { approvals: 1, rows: [[task, `approval:${requestId}`]], more: false };
+    expect(await waitsFor(owner)).toEqual(shown);
+    expect(await waitsFor(administrator)).toEqual(shown);
+
+    await restrictThread(goal.core(), goal.workspaceId, owner, { target: task, readers: [owner] });
+    expect(await waitsFor(administrator)).toEqual({ approvals: 0, rows: [], more: false });
+    expect(await waitsFor(owner)).toEqual(shown);
   }, 240_000);
 });

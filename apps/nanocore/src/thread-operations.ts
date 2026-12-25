@@ -149,7 +149,7 @@ export function createThreadOperations(dataRoot: string, ports: ThreadOperationP
       const { caller } = context;
       const itemsOnTheirWay = { asOf: new Date().toISOString(), itemIds: ports.itemsOnTheirWay() };
       const [rows, seenItemIds] = await Promise.all([
-        ports.attention({ workspaceId, threadId, context }),
+        ports.attention({ workspaceId, threadIds: [threadId], context }),
         caller.kind === 'user' ? readAllSeenItemIds(dataRoot, caller, threadOf(input)) : [],
       ]);
       const mayRead = (policyOperation: 'artifact.read' | 'audit.read') =>

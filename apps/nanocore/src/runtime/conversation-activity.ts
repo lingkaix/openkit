@@ -6,7 +6,7 @@ import {
   type StorageReadContext,
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
-import { readGoal } from '../storage/lifecycle-bindings-agents.js';
+import { readGoalOfThread } from '../storage/lifecycle-bindings-agents.js';
 import { mayReadThreadRecord } from '../storage/storage-caller.js';
 import {
   authorizeHistoryCaller,
@@ -139,13 +139,11 @@ function readActivity(
       itemTimes?.completedAt ?? null,
     ]),
   };
-  const goalId = tx.get<{ id: string }>(
-    'SELECT goal_id AS id FROM goals WHERE thread_id = ?',
-    thread.id
-  )?.id;
-  const goal = goalId
-    ? (readGoal(tx, { workspaceId: workspaceIdOf(request), goalId })?.goal ?? null)
-    : null;
+  const work = readGoalOfThread(tx, {
+    workspaceId: workspaceIdOf(request),
+    threadId: thread.id,
+  });
+  const goal = work?.goal ?? null;
   const open = goal !== null && goal.disposition === null;
   // A Turn that waits in the queue has no time yet. It is newer than a Goal that has ended.
   const turnIsNewer =
@@ -161,17 +159,7 @@ function readActivity(
         .filter((time) => time !== null)
         .sort()
         .at(-1) ?? thread.createdAt,
-    decisionThreadIds: [
-      thread.id,
-      ...(goalId
-        ? tx
-            .all<{ id: string }>(
-              'SELECT thread_id AS id FROM goal_card_tasks WHERE goal_id = ?',
-              goalId
-            )
-            .map(({ id }) => id)
-        : []),
-    ],
+    decisionThreadIds: [thread.id, ...(work?.taskThreadIds ?? [])],
     goalOpen: open,
   };
 }

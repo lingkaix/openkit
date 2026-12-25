@@ -8,7 +8,7 @@ import {
 import type { ActorRef } from '@openkit/protocol';
 import { approvalEffect } from './approval-effect.js';
 import { readArtifact } from './artifacts.js';
-import { type AttentionSource, presentAttention } from './attention.js';
+import { type AttentionRequest, type AttentionSource, presentAttention } from './attention.js';
 import { identityStorageOperations } from './auth/identity-storage.js';
 import { boundedJsonText } from './bounded-read-text.js';
 import type { CoreServices } from './composition/core-module.js';
@@ -34,7 +34,7 @@ type Permission =
   | 'review.apply';
 
 export interface ThreadDashboardPorts extends Pick<CoreServices, 'dataRoot' | 'runtimeConfig'> {
-  /** Reads what waits for a decision of this person in one Thread. */
+  /** Reads what waits for a decision of this person. */
   readonly attention: AttentionSource;
   /** Tells whether the Policy lets this person do something in the Workspace now. */
   readonly may: (
@@ -64,16 +64,13 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
     const allowed = (permission: Permission) => may(context, workspaceId, permission);
     const seesWorkspace = allowed('workspace.read');
     const mayRespond = allowed('approval.respond');
-    const request = { workspaceId, threadId, context };
-    const [stored, waiting] = await Promise.all([
-      getCoreStorageClient(dataRoot).read(
-        await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
-        threadDashboardOperations.ops.read,
-        { owner: scope.owner, caller, threadId, shape: SHAPE },
-        { signal }
-      ),
-      attention(request).then((rows) => presentAttention(dataRoot, request, rows)),
-    ]);
+    const stored = await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
+      threadDashboardOperations.ops.read,
+      { owner: scope.owner, caller, threadId, shape: SHAPE },
+      { signal }
+    );
+    const waiting = await readWaiting(stored, { workspaceId, context });
     const { thread, run } = stored;
     const turn = run ? projectProductTurn({ ...run.turn, items: [] }) : null;
     const defaultAgentId = seesWorkspace
@@ -165,6 +162,21 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
       },
     });
   };
+
+  /**
+   * What waits for this person here and, on the Thread of a Goal, in its Tasks. A Task that the person
+   * may not see is left out and not counted. As in Navigation, a Review counts only for an open Goal.
+   */
+  async function readWaiting(
+    { thread, goal }: StoredDashboard,
+    who: Pick<AttentionRequest, 'workspaceId' | 'context'>
+  ) {
+    const request = { ...who, threadIds: [thread.id, ...(goal?.taskThreadIds ?? [])] };
+    const rows = await presentAttention(dataRoot, request, await attention(request));
+    return rows.filter(
+      (row) => row.threadId === thread.id || goal?.open || row.kind !== 'artifact_review'
+    );
+  }
 
   /** The people and agents of the current run. A person sees other names only inside the Workspace. */
   async function nameParticipants(

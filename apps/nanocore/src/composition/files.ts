@@ -147,9 +147,9 @@ async function visibleReviewTurn(
 }
 
 function createWorkspaceReviewAttentionSource(dataRoot: string): AttentionSource {
-  return async ({ workspaceId, context, threadId }) => {
+  return async ({ workspaceId, context, threadIds }) => {
     // Staged Workspace Reviews and recovery records are Workspace-scoped, not filtered to one Thread.
-    if (threadId !== undefined) return [];
+    if (threadIds !== undefined) return [];
     const target = await workspaceTarget(dataRoot, workspaceId, {
       access: 'read',
       signal: context.signal,

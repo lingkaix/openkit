@@ -8,6 +8,7 @@ import {
   StorageOperationRefusalError,
   type StorageReadContext,
 } from '../storage/core-write-operation-table.js';
+import { readGoalOfThread } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
 import { type GateRecord, OPEN_REQUESTS_PER_THREAD, rowToGateRecord } from './gate.js';
@@ -65,6 +66,8 @@ export interface StoredDashboard {
   readonly artifacts: readonly { readonly artifactId: string; readonly version: number }[];
   /** Every open request that this person may answer, and the newest settled ones of the current run. */
   readonly requests: readonly GateRecord[];
+  /** The Threads of the Tasks when this Thread is the narrative of a Goal. */
+  readonly goal: { readonly open: boolean; readonly taskThreadIds: readonly string[] } | null;
 }
 
 function parseRequest(payload: unknown): DashboardRequest {
@@ -115,6 +118,7 @@ function readDashboard(ctx: StorageReadContext, request: DashboardRequest): Stor
     placedItems: new Map(),
   };
   const activeRow = readActiveTurnRow(tx, owner, threadId);
+  const work = readGoalOfThread(tx, { workspaceId: owner.workspaceId, threadId });
   const current = activeRow ?? listTurnRowsBefore(tx, owner, threadId, END, 1)[0];
   return {
     thread: row.thread,
@@ -131,6 +135,7 @@ function readDashboard(ctx: StorageReadContext, request: DashboardRequest): Stor
     latestPlan: readLatestPlan(reader),
     artifacts: readNewestOutputs(reader),
     requests: readRequests(reader, caller, current?.turn.id ?? null),
+    goal: work && { open: work.goal.disposition === null, taskThreadIds: work.taskThreadIds },
   };
 }
 

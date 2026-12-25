@@ -56,7 +56,7 @@ export function createTurnsModule(
             }),
             workspaceId,
             { actorId: actor.userId, actorAuthority },
-            { threadId, state: 'pending' }
+            { threadIds: [threadId], state: 'pending' }
           );
           return gates.some(({ raisingTurnId }) => raisingTurnId === id);
         });

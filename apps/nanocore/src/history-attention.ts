@@ -13,7 +13,7 @@ import { workspaceTarget } from './storage/workspace-target.js';
  */
 export async function pendingRequestAttention(
   dataRoot: string,
-  { workspaceId, threadId, context }: AttentionRequest,
+  { workspaceId, threadIds, context }: AttentionRequest,
   caller: GateReadCaller,
   mayApprove: (gate: GateRecord) => Promise<boolean>
 ): Promise<HumanAttentionRow[]> {
@@ -23,7 +23,7 @@ export async function pendingRequestAttention(
   });
   const gates = await listGates(dataRoot, target, workspaceId, caller, {
     state: 'pending',
-    ...(threadId ? { threadId } : {}),
+    ...(threadIds ? { threadIds } : {}),
   });
   return Promise.all(
     gates
@@ -131,7 +131,7 @@ function questionRow(gate: GateRecord): HumanAttentionRow {
 /** Versions whose Review is open. The caller decides them, so only a possible decider asks. */
 export async function artifactReviewAttention(
   dataRoot: string,
-  { workspaceId, threadId: only, context }: AttentionRequest
+  { workspaceId, threadIds, context }: AttentionRequest
 ): Promise<HumanAttentionRow[]> {
   const scope = {
     ...workspaceHistory(dataRoot, workspaceId, context.caller),
@@ -139,7 +139,7 @@ export async function artifactReviewAttention(
   };
   const reviews = await listOpenArtifactReviews(scope);
   return reviews
-    .filter(({ threadId }) => !only || threadId === only)
+    .filter(({ threadId }) => !threadIds || threadIds.includes(threadId))
     .map((review) => {
       const { reviewId, artifactId, artifactVersion, threadId, turnId } = review;
       const lineage = { reviewId, artifactId, artifactVersion, workspaceId, threadId, turnId };

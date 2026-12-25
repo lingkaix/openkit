@@ -2998,10 +2998,10 @@ export function readProposalDocuments(
 
 /** Projects pending/deferred Knowledge Proposals into the unified Human Attention Action Center. */
 export function createKnowledgeReviewAttentionSource(dataRoot: string): AttentionSource {
-  return async ({ workspaceId, context, threadId }) => {
+  return async ({ workspaceId, context, threadIds }) => {
     try {
       // Knowledge Proposals are Workspace-scoped, not tied to one Thread filter.
-      if (threadId !== undefined) return [];
+      if (threadIds !== undefined) return [];
       const target = await workspaceTarget(dataRoot, workspaceId, {
         access: 'read',
         signal: context.signal,

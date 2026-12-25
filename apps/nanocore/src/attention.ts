@@ -14,8 +14,8 @@ import { readTurnStarts, workspaceHistory } from './runtime/work-history.js';
 export interface AttentionRequest {
   readonly workspaceId: string;
   readonly context: AdmittedOperationContext;
-  /** Asks for one Thread only. */
-  readonly threadId?: string | undefined;
+  /** Asks for these Threads only. */
+  readonly threadIds?: readonly string[] | undefined;
 }
 
 /**

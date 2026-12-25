@@ -43,7 +43,7 @@ function schedulerAdmissionActions(entry: CoreSchedulerQueueEntry): HumanAttenti
  * `presentAttention` hides Threads the caller may not see, adds Turn origin, bounds texts, and sorts.
  */
 export function createExecutionAttentionSource(dataRoot: string): AttentionSource {
-  return async ({ workspaceId, threadId, context }) => {
+  return async ({ workspaceId, threadIds, context }) => {
     const [admissions, attempts, checkpoints] = await Promise.all([
       listWorkspaceSchedulerAdmissionsOffMain(dataRoot, {
         workspaceId,
@@ -56,7 +56,7 @@ export function createExecutionAttentionSource(dataRoot: string): AttentionSourc
     const rows: HumanAttentionRow[] = [];
 
     for (const entry of admissions) {
-      if (threadId && entry.threadId !== threadId) continue;
+      if (threadIds && !threadIds.includes(entry.threadId)) continue;
       const status = entry.status === 'denied' ? 'denied' : 'queued';
       rows.push({
         id: `scheduler-admission:${entry.queueEntryId}`,
@@ -88,7 +88,7 @@ export function createExecutionAttentionSource(dataRoot: string): AttentionSourc
 
     for (const attempt of attempts) {
       if (attempt.workspaceId !== workspaceId) continue;
-      if (threadId && attempt.threadId !== threadId) continue;
+      if (threadIds && !threadIds.includes(attempt.threadId)) continue;
       if (attempt.phase !== 'closing' && attempt.disposition !== 'unknown') continue;
       rows.push({
         id: `execution-attempt:${attempt.attemptId}`,
@@ -116,7 +116,7 @@ export function createExecutionAttentionSource(dataRoot: string): AttentionSourc
     }
 
     for (const { checkpoint, retryEligible } of checkpoints) {
-      if (threadId && checkpoint.threadId !== threadId) continue;
+      if (threadIds && !threadIds.includes(checkpoint.threadId)) continue;
       rows.push({
         id: `checkpoint:${checkpoint.checkpointId}`,
         kind: 'checkpoint_recovery',

@@ -3462,7 +3462,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
             );
           }
           const pendingGates = await listGates(dataRoot, target, input.workspaceId, gateCaller, {
-            threadId: existingTimeline.id,
+            threadIds: [existingTimeline.id],
             state: 'pending',
           });
           if (pendingGates.length >= PENDING_REQUEST_BOUND) {

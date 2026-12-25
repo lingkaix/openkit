@@ -195,7 +195,7 @@ interface GateSettlementInput extends GetGateInput {
 
 interface ListGatesInput {
   readonly workspaceId: string;
-  readonly threadId?: string | undefined;
+  readonly threadIds?: readonly string[] | undefined;
   /** Leaves out requests that already have an outcome. */
   readonly state?: 'pending' | undefined;
   readonly caller: GateReadCaller;
@@ -392,6 +392,15 @@ function assertNonEmptyString(value: unknown, _label: string): string {
     });
   }
   return value;
+}
+
+function assertList(value: unknown): readonly unknown[] {
+  if (Array.isArray(value)) return value;
+  throw new StorageOperationRefusalError('invalid_request', {
+    owner: 'History',
+    check: 'input-list',
+    stage: 'validate',
+  });
 }
 
 function assertObjectRecord(value: unknown, _label: string): Record<string, unknown> {
@@ -3042,12 +3051,14 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     validateInput: (payload: unknown): ListGatesInput => {
       const obj = assertObjectRecord(payload, 'gate.list');
       const workspaceId = assertNonEmptyString(obj.workspaceId, 'workspaceId');
-      const threadId =
-        obj.threadId === undefined ? undefined : assertNonEmptyString(obj.threadId, 'threadId');
+      const threadIds =
+        obj.threadIds === undefined
+          ? undefined
+          : assertList(obj.threadIds).map((id) => assertNonEmptyString(id, 'threadId'));
       const caller = assertReadCaller(obj.caller);
       return {
         workspaceId,
-        threadId,
+        threadIds,
         state: obj.state === 'pending' ? 'pending' : undefined,
         caller,
       };
@@ -3068,11 +3079,13 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     handler: (ctx, input: ListGatesInput, grant: GateReadGrant): GateRecord[] => {
       const rows = ctx.tx.all<StoredGateRow>(
         `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-         WHERE workspace_id = ? AND thread_id = coalesce(?, thread_id) AND state = coalesce(?, state)
+         WHERE workspace_id = ? AND state = coalesce(?, state)
+           AND (? OR thread_id IN (SELECT value FROM json_each(?)))
          ORDER BY created_at ASC, request_id ASC`,
         input.workspaceId,
-        input.threadId ?? null,
-        input.state ?? null
+        input.state ?? null,
+        input.threadIds ? 0 : 1,
+        JSON.stringify(input.threadIds ?? [])
       );
       const visible: GateRecord[] = [];
       for (const row of rows) {
@@ -3382,13 +3395,13 @@ export function gateDecisionRecorded(
   return getCoreStorageClient(dataRoot).read(target, gateStorageOps.settlement, input);
 }
 
-/** Lists caller-authorized Gate projections for a Workspace (optionally filtered to one Thread) off the Main loop (A2). */
+/** Lists caller-authorized Gate projections for a Workspace (optionally only of some Threads) off the Main loop (A2). */
 export async function listGates(
   dataRoot: string,
   target: StorageDbTarget<'workspace'>,
   workspaceId: string,
   caller: GateReadCaller,
-  filter: Pick<ListGatesInput, 'threadId' | 'state'> = {}
+  filter: Pick<ListGatesInput, 'threadIds' | 'state'> = {}
 ): Promise<GateRecord[]> {
   return getCoreStorageClient(dataRoot).read(target, gateStorageOps.list, {
     workspaceId,

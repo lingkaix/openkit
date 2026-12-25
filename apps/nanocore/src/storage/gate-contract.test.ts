@@ -984,7 +984,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
     expect(expired.state).toBe('ended');
     expect(expired.ending).toBe('invalidated');
     const listed = await listGates(fixture.dataRoot, fixture.target, WORKSPACE_ID, OWNER_CALLER, {
-      threadId: THREAD_ID,
+      threadIds: [THREAD_ID],
     });
     expect(listed.length).toBe(3);
   });
