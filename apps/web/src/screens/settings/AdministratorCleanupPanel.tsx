@@ -10,6 +10,7 @@ import type {
 import { useQuery } from '@tanstack/react-query';
 import { Fragment, useId } from 'react';
 import { Disclosure, DisclosurePanel } from 'react-aria-components';
+import { Link } from 'react-router-dom';
 import { useCoreClient } from '../../app/core-client';
 import { ActionButton, Button, Card, InlineAlert, Skeleton } from '../../primitives';
 
@@ -210,7 +211,17 @@ function HostCapacityCard({ targets }: { targets: readonly AdministratorCleanupH
                   message={
                     target.connected
                       ? 'Every place on this execution host is held without stop proof. Restart openkit-nanohost.service on that host to replace its Epoch and settle the held places; restarting interrupts any running work on that host.'
-                      : 'Every place on this execution host is held without stop proof and the host is disconnected. Reconnect the host to settle the held places, or if the machine is gone for good, inspect nanohost.fence-read and run nanohost.fence from a signed-in administrator session.'
+                      : 'Every place on this execution host is held without stop proof and the host is disconnected. Reconnect the host to settle the held places, or if the machine is gone for good, end it on the Hosts page.'
+                  }
+                  action={
+                    target.connected ? undefined : (
+                      <Link
+                        to="/settings/hosts"
+                        className="text-sm font-bold text-accent hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+                      >
+                        Open Hosts
+                      </Link>
+                    )
                   }
                 />
               ) : null}

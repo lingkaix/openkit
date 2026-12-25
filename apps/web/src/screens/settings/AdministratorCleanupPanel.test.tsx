@@ -6,6 +6,7 @@ import {
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AdministratorCleanupPanel } from './AdministratorCleanupPanel';
@@ -137,11 +138,13 @@ function mount(
   const client = { operations: { 'administration.cleanup-read': read } } as unknown as CoreClient;
   return {
     ...render(
-      <QueryClientProvider client={queryClient}>
-        <CoreClientProvider client={client}>
-          <AdministratorCleanupPanel />
-        </CoreClientProvider>
-      </QueryClientProvider>
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <CoreClientProvider client={client}>
+            <AdministratorCleanupPanel />
+          </CoreClientProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
     ),
     read,
     queryClient,
@@ -484,12 +487,17 @@ describe('Administrator cleanup inspection', () => {
     });
     expect(within(fullConnected).getByRole('alert')).toHaveTextContent(/openkit-nanohost\.service/);
 
-    // Every place held without stop proof on disconnected Host -> reconnect or nanohost.fence advice.
+    // Every place held without stop proof on disconnected Host -> links to Hosts page, does not name operations.
     const fullDisconnected = screen.getByRole('article', {
       name: 'Host capacity host-full-disconnected',
     });
-    expect(within(fullDisconnected).getByRole('alert')).toHaveTextContent(/nanohost\.fence-read/);
-    expect(within(fullDisconnected).getByRole('alert')).toHaveTextContent(/nanohost\.fence/);
+    const disconnectedAlert = within(fullDisconnected).getByRole('alert');
+    expect(disconnectedAlert).toHaveTextContent(/Hosts page/);
+    expect(disconnectedAlert).not.toHaveTextContent(/nanohost\.fence/);
+    expect(within(disconnectedAlert).getByRole('link', { name: 'Open Hosts' })).toHaveAttribute(
+      'href',
+      '/settings/hosts'
+    );
     withCapacity.unmount();
   });
 });
