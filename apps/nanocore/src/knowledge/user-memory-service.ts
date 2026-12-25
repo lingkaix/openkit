@@ -987,6 +987,9 @@ async function validateUserProposalCandidateAsync(input: {
     'user',
     await readMemorySuppressionsAsync(dataRoot, userId, caller, signal)
   );
+  // Check page path, byte digest, and navigation links here while leaving source-ref checks to
+  // `citesForgottenSourceFromSuppressions` below so forgotten-source citations return
+  // `source_not_available` instead of `MemoryPageUnavailableError`.
   for (const path of changedPaths) {
     const content = candidateFiles[path];
     if (

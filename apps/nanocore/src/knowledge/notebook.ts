@@ -1175,22 +1175,6 @@ export class KnowledgeNotebook {
     return result;
   }
 
-  /**
-   * Synchronously collects every non-navigation page that any revision reachable from
-   * `headRevision` ever held, paired with the newest revision and bytes for each page ID.
-   */
-  listAllHistoricalPagesSync(
-    headRevision: string
-  ): ReadonlyMap<string, { readonly lastRevision: string; readonly content: string }> {
-    const refs = this.listAllHistoricalPageRefsSync(headRevision);
-    const blobs = this.readHistoricalBlobsSync([...refs.values()].map((entry) => entry.blobOid));
-    const found = new Map<string, { readonly lastRevision: string; readonly content: string }>();
-    for (const [pageId, { lastRevision, blobOid }] of refs) {
-      found.set(pageId, { lastRevision, content: blobs.get(blobOid)! });
-    }
-    return found;
-  }
-
   /** Reads exact path-qualified content for edit and Proposal deltas; Page projections stay separate. */
   readContent(revision: string, paths?: readonly string[]): Readonly<Record<string, string>> {
     let selected: readonly string[] = [];

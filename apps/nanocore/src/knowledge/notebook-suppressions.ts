@@ -139,12 +139,6 @@ export function findProposalSuppressedPageIds(input: {
     const content = afterFiles?.[path] ?? null;
     if (suppressions.blocksWrite(path, content)) {
       blocked.add(path.slice(0, -'.md'.length));
-    } else if (
-      content !== null &&
-      isNavigationFile(path) &&
-      navigationLinksSuppressedPage(path, content, suppressions.suppressedPageIds)
-    ) {
-      blocked.add(path.slice(0, -'.md'.length));
     }
   }
   for (const citedId of parseCitedPageIds(sourceReferences, pageScopeId)) {
