@@ -413,10 +413,10 @@ export function createWorkerFiles(dataRoot: string, collectMs: number): WorkerFi
         const isRead = Boolean(latestState.capture?.request.transfer && !settled);
         // The Host may still read the directory, so nobody else writes there before the Sandbox ended.
         if (isRead) return { problem, canCollectLater: false };
-        if (typeof settled?.stagingPath === 'string')
-          await removePrivateTree(dirname(settled.stagingPath)).catch(() => {});
         await recordUnavailableFilesOffMain(dataRoot, { worker, cause, sandboxEnd: null }, signal);
         await confirm(worker, options);
+        if (typeof settled?.stagingPath === 'string')
+          await removePrivateTree(dirname(settled.stagingPath)).catch(() => {});
         return { problem, canCollectLater: false };
       };
       if (isArchivingState(state.workspaceLifecycleState)) {

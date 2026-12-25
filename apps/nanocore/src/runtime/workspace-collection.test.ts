@@ -254,4 +254,40 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
     expect(recordUnavailableFilesOffMain).not.toHaveBeenCalled();
     expect(recordSandboxReleaseHandoffOffMain).not.toHaveBeenCalled();
   });
+
+  it('keeps the staged copy when recording unavailable files fails, and removes it only after the record is stored and confirmed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'openkit-archive-staging-keep-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    const stagingPath = join(dir, 'candidate.tar');
+    writeFileSync(stagingPath, '0123456789');
+
+    const archivingState = makeState({ workspaceLifecycleState: 'archiving', stagingPath });
+    vi.mocked(readSandboxCaptureStateOffMain).mockResolvedValue(archivingState);
+    vi.mocked(recordUnavailableFilesOffMain)
+      .mockRejectedValueOnce(new ControlStoreWorkerError('busy', 'not-committed'))
+      .mockResolvedValueOnce(undefined);
+    vi.mocked(recordSandboxReleaseHandoffOffMain).mockResolvedValue(HANDOFF_STUB);
+
+    const files = createWorkerFiles('/tmp/data-root', 60_000);
+    const signal = new AbortController().signal;
+
+    // Pass 1: store refuses the record -> staged copy stays intact on disk.
+    await expect(
+      files.settle(WORKER, { askHost: null, mustEndNow: () => false, signal })
+    ).rejects.toThrow(ControlStoreWorkerError);
+    expect(existsSync(stagingPath)).toBe(true);
+    expect(recordSandboxReleaseHandoffOffMain).not.toHaveBeenCalled();
+
+    // Pass 2: record is stored and confirmed -> staged copy is removed afterwards.
+    const result = await files.settle(WORKER, {
+      askHost: null,
+      mustEndNow: () => false,
+      signal,
+    });
+    expect(result.canCollectLater).toBe(false);
+    expect(result.problem?.message).toMatch(/The Workspace is archiving/i);
+    expect(recordUnavailableFilesOffMain).toHaveBeenCalledTimes(2);
+    expect(recordSandboxReleaseHandoffOffMain).toHaveBeenCalledTimes(1);
+    expect(existsSync(stagingPath)).toBe(false);
+  });
 });
