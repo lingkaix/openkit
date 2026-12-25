@@ -11,6 +11,7 @@ import {
   readStoredNotebook,
   type StoredNotebook,
 } from './notebook-pages.js';
+import { indexActiveSuppressions } from './notebook-suppressions.js';
 import {
   decodeUserSourcePointers,
   ensureInitializedUserMemoryAsync,
@@ -95,12 +96,13 @@ async function readCurrent(
   const { knowledgeBaseId, memoryRoot, notebook, notebookRevision: revision } = loaded;
   const { scopeSchemaText } = loaded;
   const forgotten = await readMemorySuppressionsAsync(dataRoot, userId, caller, signal);
+  const suppressions = indexActiveSuppressions('user', forgotten);
   const pinned: Pinned = { revision, scopeSchemaText, forgotten };
   const stored =
     earlier && isDeepStrictEqual(earlier.pinned, pinned) ? earlier.stored : await read();
 
   async function read(): Promise<StoredNotebook> {
-    const all = await readStoredNotebook(
+    return readStoredNotebook(
       {
         ownerRoot: dirname(userMemoryRoot(dataRoot, userId)),
         rawRoot: join(memoryRoot, 'raw'),
@@ -114,17 +116,15 @@ async function readCurrent(
         decodeUserSourcePointers({ userId, knowledgeBaseId, scopeSchemaText, rawSources }),
       signal
     );
-    const gone = new Set(forgotten.map(({ pageId }) => pageId));
-    const isKept = ({ id }: { readonly id: string }) =>
-      !gone.has(id) && (forgotten.length === 0 || !all.navigationIds.includes(id));
-    return { ...all, read: all.read.filter(isKept) };
   }
 
-  const suppressed = new Set(forgotten.flatMap(({ sourceReferences }) => sourceReferences));
   return openNotebook(
     stored,
     { threadIds: [], turnIds: [], itemIds: [] },
-    ({ source }) => !suppressed.has(`source:${source.id}@${source.contentDigest}`),
-    () => readCurrent(scope, { pinned, stored }).catch(mapMemoryError)
+    ({ source }) =>
+      !suppressions.suppressedSourceReferences.has(`source:${source.id}@${source.contentDigest}`),
+    () => readCurrent(scope, { pinned, stored }).catch(mapMemoryError),
+    new Set(),
+    suppressions
   );
 }

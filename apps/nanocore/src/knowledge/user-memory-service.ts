@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   KNOWLEDGE_NOTEBOOK_DIFF_TEXT_LIMIT_BYTES,
@@ -93,6 +93,14 @@ import {
   validateNotebookFiles,
 } from './notebook.js';
 import { withNotebookGate } from './notebook-gate.js';
+import {
+  computeSuppressionImpact,
+  indexActiveSuppressions,
+  isNavigationFile,
+  navigationLinksSuppressedPage,
+  stripSuppressedNavigationLinks,
+  suppressionConfirmationRequiredError,
+} from './notebook-suppressions.js';
 import {
   attributedNotebookPageBytes,
   createDefaultScopeKnowledgeSchemaText,
@@ -1225,13 +1233,17 @@ async function validateUserProposalCandidateAsync(input: {
   if (changedPaths.some((path) => path.startsWith('@sources/'))) {
     throw new NotebookError('invalid_request');
   }
-  if (
-    changedPaths.some((path) => ['index.md', 'log.md'].includes(basename(path))) &&
-    (await readMemorySuppressionsAsync(dataRoot, userId, caller, signal)).length > 0
-  ) {
-    throw new NotebookError('invalid_request');
-  }
   await assertPagesNotSuppressedAsync(dataRoot, userId, caller, changedPaths, signal);
+  const activeSuppressions = indexActiveSuppressions(
+    'user',
+    await readMemorySuppressionsAsync(dataRoot, userId, caller, signal)
+  );
+  for (const path of changedPaths) {
+    const content = candidateFiles[path];
+    if (content !== undefined && activeSuppressions.blocksWrite(path, content)) {
+      throw new MemoryPageUnavailableError();
+    }
+  }
 
   for (const path of changedPaths) {
     const content = candidateFiles[path];
@@ -1314,6 +1326,7 @@ export async function draftUserMemoryProposalAsync(input: {
   readonly summary: string;
   readonly producer: ActorRef;
   readonly sourceReferences?: readonly string[] | undefined;
+  readonly kind?: 'edit' | 'forget' | undefined;
   readonly createdAt?: string | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<{
@@ -1326,6 +1339,7 @@ export async function draftUserMemoryProposalAsync(input: {
 }> {
   const { dataRoot, userId, caller, requestId, baseRevision, changes, summary, producer, signal } =
     input;
+  const proposalKind = input.kind ?? 'edit';
   if (producer.kind !== 'agent' || producer.responsibleUserId !== userId) {
     throw new NotebookError('invalid_request');
   }
@@ -1407,6 +1421,22 @@ export async function draftUserMemoryProposalAsync(input: {
               previousContent: baseRev.files[path] ?? null,
             });
     }
+    if (proposalKind === 'forget') {
+      const removedIds = new Set(
+        Object.entries(attributedChanges)
+          .filter(([path, content]) => content === null && !isNavigationFile(path))
+          .map(([path]) => path.slice(0, -'.md'.length))
+      );
+      if (removedIds.size === 0) {
+        throw new NotebookError('invalid_request');
+      }
+      const { changed: navChanges } = stripSuppressedNavigationLinks(baseRev.files, removedIds);
+      for (const [navPath, navContent] of Object.entries(navChanges)) {
+        if (!Object.hasOwn(attributedChanges, navPath)) {
+          attributedChanges[navPath] = navContent;
+        }
+      }
+    }
     const diff = computeUserProposalDiffFromBase(baseRev.files, attributedChanges);
     await validateUserProposalCandidateAsync({
       dataRoot,
@@ -1457,7 +1487,7 @@ export async function draftUserMemoryProposalAsync(input: {
         knowledgeBaseId: loaded.knowledgeBaseId,
         baseRevision,
         proposedRevision: candidateRevision,
-        kind: 'edit',
+        kind: proposalKind,
         requireHeadMatchesBase: true,
         semanticInput,
         summary: 'User Memory Proposal drafted.',
@@ -1635,7 +1665,15 @@ async function commitUserMemoryEdit(dataRoot: string, input: UserMemoryEdit) {
           ? undefined
           : { actor: producer, previousContent: baseFiles[path] ?? null }
       );
-      if (!memoryPageFacts(path, normalized)) {
+      if (isNavigationFile(path)) {
+        const active = indexActiveSuppressions(
+          'user',
+          await readMemorySuppressionsAsync(dataRoot, userId, context.caller, context.signal)
+        );
+        if (navigationLinksSuppressedPage(path, normalized, active.suppressedPageIds)) {
+          throw new MemoryPageUnavailableError();
+        }
+      } else if (!memoryPageFacts(path, normalized)) {
         throw new NotebookError('invalid_request');
       }
       if (pageBytesContainCredentialPattern(normalized)) {
@@ -1846,6 +1884,10 @@ export function createUserMemoryOperationImplementations(dependencies: {
     signal?: AbortSignal
   ): Promise<Readonly<Record<string, string>>> {
     await assertPagesNotSuppressedAsync(dataRoot, userId, caller, paths, signal);
+    const activeSuppressions = indexActiveSuppressions(
+      'user',
+      await readMemorySuppressionsAsync(dataRoot, userId, caller, signal)
+    );
     const schema = await fileWorkerParseScopeSchema(loaded.scopeSchemaText, signal);
     if (!schema.ok) throw new NotebookError('recovery_required');
     if (paths.length === 0) return {};
@@ -1868,6 +1910,12 @@ export function createUserMemoryOperationImplementations(dependencies: {
       const path = `${page.id}.md`;
       if (!page.document) throw new NotebookError('recovery_required');
       if (page.document.reserved) {
+        if (
+          isNavigationFile(path) &&
+          navigationLinksSuppressedPage(path, page.content, activeSuppressions.suppressedPageIds)
+        ) {
+          throw new MemoryPageUnavailableError();
+        }
         const sources = extractOkfSourceReferences(page.document);
         if (
           sources?.length ||
@@ -1876,6 +1924,9 @@ export function createUserMemoryOperationImplementations(dependencies: {
           throw new MemoryPageUnavailableError();
         }
       } else {
+        if (activeSuppressions.hidesPage(page.id, page.content)) {
+          throw new MemoryPageUnavailableError();
+        }
         if (!memoryPageFactsFromParsed(path, page.content, page.document)) {
           throw new MemoryPageUnavailableError();
         }
@@ -1961,7 +2012,8 @@ export function createUserMemoryOperationImplementations(dependencies: {
     userId: string,
     caller: StorageCaller,
     proposalId: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { readonly allowSuppressed?: boolean | undefined }
   ) {
     if (!/^kp_[a-f0-9]{64}$/.test(proposalId)) {
       throw new NotebookError('invalid_request');
@@ -1991,13 +2043,9 @@ export function createUserMemoryOperationImplementations(dependencies: {
       proposalState: snapshot.proposal,
       headCommit: snapshot.head.notebookCommit,
     });
-    if (
-      verified.paths.some((path) => ['index.md', 'log.md'].includes(basename(path))) &&
-      (await readMemorySuppressionsAsync(dataRoot, userId, caller, signal)).length > 0
-    ) {
-      throw new NotebookError('invalid_request');
+    if (!options?.allowSuppressed) {
+      await assertPagesNotSuppressedAsync(dataRoot, userId, caller, verified.paths, signal);
     }
-    await assertPagesNotSuppressedAsync(dataRoot, userId, caller, verified.paths, signal);
     return {
       loaded,
       head: snapshot.head,
@@ -3115,7 +3163,8 @@ export function createUserMemoryOperationImplementations(dependencies: {
             userId,
             context.caller,
             input.proposalId,
-            context.signal
+            context.signal,
+            { allowSuppressed: input.decision === 'rejected' }
           );
           const { loaded, proposalState, verified } = selected;
           if (
@@ -3135,6 +3184,14 @@ export function createUserMemoryOperationImplementations(dependencies: {
           if (input.requestId === verified.version.requestId) {
             throw new NotebookError('conflict');
           }
+          let forgetSuppressPages:
+            | readonly {
+                readonly pageId: string;
+                readonly lastRevision: string;
+                readonly pageDigest: string;
+                readonly sourceReferences: readonly string[];
+              }[]
+            | undefined;
           if (input.decision === 'accepted') {
             if (loaded.notebookRevision !== verified.version.baseRevision) {
               throw new NotebookError('conflict');
@@ -3155,6 +3212,38 @@ export function createUserMemoryOperationImplementations(dependencies: {
               sourceReferences: verified.metadata.sourceReferences,
               signal: context.signal,
             });
+            if (proposalState.kind === 'forget') {
+              const removedPaths = selected.paths.filter(
+                (path) =>
+                  !isNavigationFile(path) &&
+                  selected.candidateFiles[path] === undefined &&
+                  selected.baseFiles[path] !== undefined
+              );
+              if (removedPaths.length === 0) {
+                throw new NotebookError('invalid_request');
+              }
+              const removedIds = new Set(removedPaths.map((path) => path.slice(0, -'.md'.length)));
+              for (const [path, content] of Object.entries(selected.candidateFiles)) {
+                if (
+                  isNavigationFile(path) &&
+                  navigationLinksSuppressedPage(path, content, removedIds)
+                ) {
+                  throw new NotebookError('invalid_request');
+                }
+              }
+              forgetSuppressPages = removedPaths.map((path) => {
+                const baseText = selected.baseFiles[path]!;
+                const parsed = parseOkfDocument({ path, content: baseText });
+                return {
+                  pageId: path.slice(0, -'.md'.length),
+                  lastRevision: verified.version.baseRevision,
+                  pageDigest: sha256Digest(baseText),
+                  sourceReferences: parsed.ok
+                    ? (extractOkfSourceReferences(parsed.document) ?? [])
+                    : [],
+                };
+              });
+            }
             await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), context.signal);
           }
 
@@ -3170,6 +3259,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
                         expectedHeadRevision: verified.version.baseRevision,
                         publishedRevision: verified.version.proposedRevision,
                         sourceReferences: [...verified.metadata.sourceReferences],
+                        ...(forgetSuppressPages ? { suppressPages: forgetSuppressPages } : {}),
                       }
                     : {}),
                 },
@@ -3616,7 +3706,11 @@ export function createUserMemoryOperationImplementations(dependencies: {
                 if (current === undefined || sha256Digest(current) !== intent.digest) {
                   throw new NotebookError('conflict');
                 }
-                const candidateFiles: Record<string, string> = { ...baseFiles };
+                const { changed: navChanges } = stripSuppressedNavigationLinks(
+                  baseFiles,
+                  new Set([intent.pageId])
+                );
+                const candidateFiles: Record<string, string> = { ...baseFiles, ...navChanges };
                 delete candidateFiles[path];
                 const rawSources = await loaded.notebook.readSourcePointersAsync(
                   intent.notebookRevision
@@ -3638,7 +3732,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
                 const inputDigest = `sha256:${sha256CanonicalJson(forgetSemanticInput)}`;
                 const candidateRevision = await loaded.notebook.prepareAsync({
                   baseRevision: intent.notebookRevision,
-                  changes: { [path]: null },
+                  changes: { [path]: null, ...navChanges },
                   metadata: {
                     summary: 'Forget personal Memory; Git history retained',
                     producer,
@@ -3708,4 +3802,221 @@ export function createUserMemoryOperationImplementations(dependencies: {
       }
     },
   };
+}
+
+/**
+ * Directly forgets one User Memory page for its signed-in person after
+ * `cascade_confirmation_required` confirmation (`A-KNW-30`), removing the page, stripping links
+ * from `index.md` and `log.md`, and recording the permanent suppression in one SQL transaction.
+ */
+export async function forgetUserMemoryPageDirectAsync(
+  dataRoot: string,
+  input: {
+    readonly requestId: string;
+    readonly pageId: string;
+    readonly baseRevision: string;
+    readonly confirmationDigest?: string | undefined;
+  },
+  context: AdmittedOperationContext
+): Promise<z.infer<typeof MemoryPublicationSchema>> {
+  try {
+    if (context.actorRef.kind !== 'user') {
+      throw new OperationError(
+        'human_review_required',
+        'A signed-in person must forget a Memory page.',
+        403
+      );
+    }
+    const userId = requireSelfUserId(context);
+    const ownerScope = { kind: 'user' as const, userId };
+    const path = pathForPageId(input.pageId);
+    if (isNavigationFile(path)) {
+      throw new OperationError('invalid_request', 'Navigation pages cannot be forgotten.', 400);
+    }
+    const producer = { kind: 'user' as const, id: userId };
+    const semanticInput = {
+      userId,
+      pageId: input.pageId,
+      baseRevision: input.baseRevision,
+      confirmationDigest: input.confirmationDigest ?? null,
+    };
+
+    return await withUserMemoryGate(dataRoot, userId, async () => {
+      const target = userTarget(dataRoot, userId);
+      const replay = await getCoreStorageClient(dataRoot).findReplay(
+        target,
+        userNotebookStorageOperations.ops.suppressPages,
+        {
+          userId,
+          caller: context.caller,
+          requestId: input.requestId,
+          actor: producer,
+          pages: [
+            {
+              pageId: input.pageId,
+              lastRevision: input.baseRevision,
+              pageDigest: sha256Digest(''),
+              sourceReferences: [],
+            },
+          ],
+          semanticInput,
+        },
+        { signal: context.signal }
+      );
+      if (replay) {
+        return MemoryPublicationSchema.parse({
+          outcome: 'published',
+          ownerScope,
+          baseRevision: input.baseRevision,
+          notebookRevision: replay.value.notebookRevision,
+          changedPageIds: [input.pageId],
+          receiptRef: {
+            operation: 'memory.forget',
+            requestId: input.requestId,
+            ownerScope,
+          },
+        });
+      }
+
+      const loaded = await loadExistingUserMemoryAsync(
+        dataRoot,
+        userId,
+        context.caller,
+        context.signal
+      );
+      if (!loaded) {
+        throw new OperationError('not_found', 'Memory page not found.', 404);
+      }
+      const existingSuppressions = indexActiveSuppressions(
+        'user',
+        await readMemorySuppressionsAsync(dataRoot, userId, context.caller, context.signal)
+      );
+      if (existingSuppressions.suppressedPageIds.has(input.pageId)) {
+        throw new MemoryPageUnavailableError();
+      }
+      await loaded.notebook.assertPublishedAncestryAsync(input.baseRevision);
+      const [baseFiles, headFiles] = await Promise.all([
+        loaded.notebook.readContentAsync(input.baseRevision),
+        loaded.notebook.readContentAsync(loaded.notebookRevision),
+      ]);
+      const baseBytes = baseFiles[path];
+      const headBytes = headFiles[path];
+      if (baseBytes === undefined || headBytes === undefined) {
+        throw new OperationError('not_found', 'Memory page not found.', 404);
+      }
+      if (baseBytes !== headBytes) {
+        throw new NotebookError('conflict', loaded.notebookRevision);
+      }
+
+      const pageDigest = sha256Digest(headBytes);
+      const impact = computeSuppressionImpact({
+        action: 'memory.forget',
+        pageId: input.pageId,
+        lastRevision: loaded.notebookRevision,
+        pageDigest,
+        files: headFiles,
+        pageScopeId: `page/user/${userId}/${loaded.knowledgeBaseId}`,
+      });
+      if (input.confirmationDigest !== impact.confirmationDigest) {
+        throw suppressionConfirmationRequiredError(impact);
+      }
+
+      const candidateFiles: Record<string, string> = {
+        ...headFiles,
+        ...impact.navigationChanges,
+      };
+      delete candidateFiles[path];
+      const rawSources = await loaded.notebook.readSourcePointersAsync(loaded.notebookRevision);
+      const pointers = await decodeUserSourcePointers({
+        userId,
+        knowledgeBaseId: loaded.knowledgeBaseId,
+        scopeSchemaText: loaded.scopeSchemaText,
+        rawSources,
+      });
+      await validateMemoryCandidate({
+        userId,
+        loaded,
+        baseFiles: headFiles,
+        candidateFiles,
+        pointers,
+        signal: context.signal,
+      });
+
+      const parsed = parseOkfDocument({ path, content: headBytes });
+      const sourceReferences = parsed.ok ? (extractOkfSourceReferences(parsed.document) ?? []) : [];
+      const inputDigest = `sha256:${sha256CanonicalJson(semanticInput)}`;
+      const candidateRevision = await loaded.notebook.prepareAsync({
+        baseRevision: loaded.notebookRevision,
+        changes: { [path]: null, ...impact.navigationChanges },
+        metadata: {
+          summary: 'Forget personal Memory; Git history retained',
+          producer,
+          authority: {
+            kind: 'direct',
+            instructionReference: `memory.forget:${input.requestId}`,
+          },
+          changeRequest: {
+            requestId: input.requestId,
+            inputDigest,
+          },
+          sourceReferences: [],
+          externallyInfluenced: false,
+        },
+      });
+      await loaded.notebook.verifyCandidateForPublishAsync({
+        baseRevision: loaded.notebookRevision,
+        candidateRevision,
+      });
+      await fileWorkerSyncTree(userNotebookRepoPath(dataRoot, userId), context.signal);
+
+      const committed = await getCoreStorageClient(dataRoot).write(
+        target,
+        userNotebookStorageOperations.ops.suppressPages,
+        {
+          userId,
+          caller: context.caller,
+          requestId: input.requestId,
+          actor: producer,
+          responseId: candidateRevision,
+          pages: [
+            {
+              pageId: input.pageId,
+              lastRevision: loaded.notebookRevision,
+              pageDigest,
+              sourceReferences,
+            },
+          ],
+          expectedHead: {
+            knowledgeBaseId: loaded.knowledgeBaseId,
+            notebookCommit: loaded.notebookRevision,
+          },
+          nextHead: {
+            knowledgeBaseId: loaded.knowledgeBaseId,
+            notebookCommit: candidateRevision,
+          },
+          semanticInput,
+        },
+        { signal: context.signal }
+      );
+      if (!committed.replayed) {
+        await loaded.notebook
+          .syncPublishedRefAsync(committed.value.head.notebookCommit)
+          .catch(() => undefined);
+      }
+      return MemoryPublicationSchema.parse({
+        outcome: 'published',
+        ownerScope,
+        baseRevision: loaded.notebookRevision,
+        notebookRevision: committed.value.notebookRevision,
+        changedPageIds: [input.pageId],
+        receiptRef: {
+          operation: 'memory.forget',
+          requestId: input.requestId,
+          ownerScope,
+        },
+      });
+    });
+  } catch (error) {
+    mapMemoryError(error);
+  }
 }

@@ -71,6 +71,7 @@ import {
   NotebookError,
 } from './notebook.js';
 import { mayRead, originsAtRevision } from './notebook-audience.js';
+import { indexActiveSuppressions, suppressedPageConflictError } from './notebook-suppressions.js';
 import { isDefaultScopeKnowledgeSchema, parseScopeKnowledgeSchema } from './okf.js';
 import {
   assertNoReviewRequired,
@@ -329,7 +330,8 @@ export async function exportKnowledgePackageOffMain(input: {
   const revision = loaded.head.notebookCommit;
   const snapshot = await loaded.notebook.readRevisionAsync(revision);
   const rawPointers = await loaded.notebook.readSourcePointersAsync(revision);
-  const pages = snapshot.files;
+  const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+  const pages = suppressions.filterVisibleFiles(snapshot.files);
   const schema = loaded.scopeSchemaText;
   const pointers = await decodeWorkspaceSourcePointers(
     workspaceId,
@@ -714,6 +716,16 @@ export async function importKnowledgePackageOffMain(input: {
     );
     if ('refused' in reminted) throw new NotebookError(reminted.refused);
     const { installItems, files: finalFiles, validation } = reminted;
+    const suppressions = indexActiveSuppressions('workspace', readRes.suppressions);
+    const blockedImportPages: string[] = [];
+    for (const [path, content] of Object.entries(finalFiles)) {
+      if (suppressions.blocksWrite(path, content)) {
+        blockedImportPages.push(path.slice(0, -'.md'.length));
+      }
+    }
+    if (blockedImportPages.length > 0) {
+      throw suppressedPageConflictError(blockedImportPages);
+    }
     await assertPackageOriginals(installItems, signal);
     if (validation.errors.length > 0) {
       throw new NotebookError(
