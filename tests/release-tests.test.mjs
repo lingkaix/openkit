@@ -302,6 +302,22 @@ test('an error of the run outside every case fails it and is readable', (t) => {
   assert.match(result.stdout, /^ok 1 /m);
   assert.match(result.stderr, /Error of the test run, outside every case: Error: late and outside/);
 });
+test('an unexpected fork exit code names the test file and exit code', (t) => {
+  const fixture = vitestFixture(t, 'test("exit",()=>{ process.reallyExit(42); });');
+  const result = runAdmissionFixture(`coveredSuite(${JSON.stringify(fixture)});`);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /Error of the test run, outside every case:/);
+  assert.match(result.stderr, /Caused by: .*exit code 42/);
+  assert.match(result.stderr, /Caused by: .*subject\.test\.js/);
+});
+test('an unexpected fork signal names the test file and signal', (t) => {
+  const fixture = vitestFixture(t, 'test("signal",()=>{ process.kill(process.pid, "SIGKILL"); });');
+  const result = runAdmissionFixture(`coveredSuite(${JSON.stringify(fixture)});`);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /Error of the test run, outside every case:/);
+  assert.match(result.stderr, /Caused by: .*signal SIGKILL/);
+  assert.match(result.stderr, /Caused by: .*subject\.test\.js/);
+});
 test('actual single coverage execution refuses a deliberate undeclared Vitest skip', (t) => {
   const fixture = vitestFixture(
     t,

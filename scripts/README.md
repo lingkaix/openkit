@@ -86,7 +86,7 @@ With `--run -- <command>` it runs a test command and fails when a test was skipp
 - `ci-vitest-sequencer.mjs` spreads the NanoCore test files over the parts by the times in `ci-nanocore-timings.json`. A file without a time still runs. `generate-ci-nanocore-timings.mjs RUN_ID LOG [OUTPUT]` makes the times from the log of a run. The sequencer also names the latency tests, which run alone, one after the other.
 - `coverage-numbers.mjs` prints the coverage beside its threshold. A number below the threshold does not fail the run; a missing number does.
 - `ci-shard-run.sh` runs one part and keeps its exit status. While a command runs, it prints a line about memory, free bytes and free inodes every 15 seconds, without arguments, environment or paths. For the parts that need much disk it also keeps a log of free bytes and free inodes, and the marker `execution_result=incomplete` until the command has ended. A part that never returns therefore does not look like a success.
-- `vitest-run-errors.mjs` prints the errors of a run that belong to no case.
+- `vitest-run-errors.mjs` prints the errors of a run that belong to no case, including each error's cause chain (such as an unexpected worker exit's file, exit code, and signal).
 
 ## Release
 
