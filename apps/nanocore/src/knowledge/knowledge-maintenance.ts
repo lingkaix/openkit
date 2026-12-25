@@ -48,6 +48,7 @@ import {
   workspaceHistory,
 } from '../runtime/work-history.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
+import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { type ContentOwner, contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -171,6 +172,7 @@ export interface MaintainedNotebook {
   /** Reads an open Proposal that a maintenance run was asked to revise onto the current head. */
   readonly readProposal: (
     proposalId: string,
+    outputThreadId: string | null,
     signal?: AbortSignal
   ) => Promise<RevisingProposalContext>;
   /** What the run with this request id has left in the notebook. */
@@ -553,11 +555,17 @@ export function createNotebookMaintenance(
       }
       const revisingProposal =
         task.kind === 'maintain' && task.input.proposalId
-          ? await home.readProposal(task.input.proposalId, signal)
+          ? await home.readProposal(task.input.proposalId, turn.threadId, signal)
           : null;
       // Whoever reads this Thread reads what the run says, so nothing else than they may read comes in.
       const notebook = await home.read(turn.threadId, signal);
-      await receiveNotebookInfluence(asker.scope, turn.id, notebook);
+      // A revising run receives the Proposal's text too, so it inherits that version's influence (A-KNW-23).
+      const externallyInfluenced =
+        contextIsExternallyInfluenced(notebook.metadata) ||
+        (revisingProposal !== null && contextIsExternallyInfluenced(revisingProposal));
+      await receiveNotebookInfluence(asker.scope, turn.id, {
+        metadata: { externallyInfluenced },
+      });
       const reading = openReading(asker, notebook, KNOWLEDGE_MANAGER_LIMITS.maxToolCalls);
 
       if (told) reading.gaveSource(told.id, told.contentDigest);
@@ -626,7 +634,19 @@ export function createNotebookMaintenance(
           now: new Date().toISOString(),
           instructions,
           ...(information ? { information } : {}),
-          ...(revisingProposal ? { revisingProposal } : {}),
+          ...(revisingProposal
+            ? {
+                revisingProposal: {
+                  proposalId: revisingProposal.proposalId,
+                  versionNumber: revisingProposal.versionNumber,
+                  baseRevision: revisingProposal.baseRevision,
+                  candidateRevision: revisingProposal.candidateRevision,
+                  summary: revisingProposal.summary,
+                  changedPaths: revisingProposal.changedPaths,
+                  changes: revisingProposal.changes,
+                },
+              }
+            : {}),
           sources,
           pages: listed.map((page) => ({
             path: `${page.id}.md`,
@@ -784,7 +804,7 @@ export function createNotebookMaintenance(
         { signal }
       );
       if (!existingTurn) {
-        await home.readProposal(task.input.proposalId, signal);
+        await home.readProposal(task.input.proposalId, null, signal);
       }
     }
     const { value: turn, replayed } = await getCoreStorageClient(dataRoot).write(
@@ -855,12 +875,13 @@ export function createKnowledgeMaintenanceOperations(
       publish: (copy, delegation) =>
         publishMaintainedNotebook(dataRoot, { ...copy, workspaceId }, delegation),
       propose: (copy) => proposeMaintainedNotebook(dataRoot, { ...copy, workspaceId }),
-      readProposal: (proposalId, during) =>
+      readProposal: (proposalId, outputThreadId, during) =>
         readWorkspaceProposalForRevisionAsync(
           dataRoot,
           workspaceId,
           proposalId,
-          during ? { ...context, signal: during } : context
+          during ? { ...context, signal: during } : context,
+          outputThreadId
         ),
       effect: async (requestId) =>
         getCoreStorageClient(dataRoot).read(

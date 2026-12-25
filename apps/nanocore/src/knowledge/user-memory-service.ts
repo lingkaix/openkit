@@ -31,6 +31,7 @@ import {
 } from '../operation-error.js';
 import { PendingRequestCommandError } from '../runtime/pending-request-error.js';
 import { listThreads, workspaceHistory } from '../runtime/work-history.js';
+import { contextIsExternallyInfluenced } from '../security/context-influence.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
@@ -76,8 +77,10 @@ import { withNotebookGate } from './notebook-gate.js';
 import {
   assertTouchedPathsUnchanged,
   filterStaleOpenProposalsAsync,
+  filterVisibleProposalRevisionFilesAsync,
   headCheckFailedError,
   type RevisingProposalContext,
+  rebaseProposalChangesOntoHead,
   resolveEditBaseAsync,
   resolveProposalDraftTarget,
 } from './notebook-rebase.js';
@@ -1122,7 +1125,6 @@ export async function draftUserMemoryProposalAsync(input: {
   readonly requestId: string;
   readonly proposalId?: string | undefined;
   readonly baseRevision: string;
-  readonly allowUnrelatedHeadMove?: boolean | undefined;
   readonly changes: Readonly<Record<string, string | null>>;
   readonly summary: string;
   readonly producer: ActorRef;
@@ -1229,23 +1231,14 @@ export async function draftUserMemoryProposalAsync(input: {
       };
     }
 
-    let commitBaseRevision = baseRevision;
-    let baseFiles: Readonly<Record<string, string>>;
-    if (input.allowUnrelatedHeadMove) {
-      const resolved = await resolveEditBaseAsync(
-        loaded.notebook,
-        baseRevision,
-        loaded.notebookRevision
-      );
-      assertTouchedPathsUnchanged(resolved.seenFiles, resolved.headFiles, Object.keys(changes));
-      commitBaseRevision = resolved.headRevision;
-      baseFiles = resolved.headFiles;
-    } else {
-      if (loaded.notebookRevision !== baseRevision) {
-        throw new NotebookError('conflict');
-      }
-      baseFiles = (await loaded.notebook.readRevisionAsync(baseRevision)).files;
-    }
+    const resolved = await resolveEditBaseAsync(
+      loaded.notebook,
+      baseRevision,
+      loaded.notebookRevision
+    );
+    assertTouchedPathsUnchanged(resolved.seenFiles, resolved.headFiles, Object.keys(changes));
+    const commitBaseRevision = resolved.headRevision;
+    const baseFiles = resolved.headFiles;
     const createdAt = input.createdAt ?? new Date().toISOString();
     const attributedChanges: Record<string, string | null> = Object.create(null);
     for (const [path, content] of Object.entries(changes)) {
@@ -1703,7 +1696,6 @@ export async function proposeMaintainedMemory(
     caller,
     producer,
     signal,
-    allowUnrelatedHeadMove: true,
     changes,
     sourceReferences: [...new Set(sourceReferences)].sort(compareCodeUnits),
   });
@@ -1752,6 +1744,7 @@ async function readStoredUserProposalAsync(
   return {
     loaded,
     head: snapshot.head,
+    suppressions: snapshot.suppressions,
     proposalState: snapshot.proposal,
     verified,
     status: snapshot.proposal.status,
@@ -1814,17 +1807,31 @@ export async function readUserProposalForRevisionAsync(
     );
   }
   const { verified } = selected;
+  const suppressions = indexActiveSuppressions('user', selected.suppressions);
+  const [visibleBefore, visibleAfter] = await Promise.all([
+    filterVisibleProposalRevisionFilesAsync({
+      revision: verified.version.baseRevision,
+      files: selected.baseFiles,
+      suppressions,
+    }),
+    filterVisibleProposalRevisionFilesAsync({
+      revision: verified.version.proposedRevision,
+      files: selected.candidateFiles,
+      suppressions,
+    }),
+  ]);
   return {
     proposalId: verified.version.proposalId,
     versionNumber: verified.version.versionNumber,
     baseRevision: verified.version.baseRevision,
     candidateRevision: verified.version.proposedRevision,
     summary: verified.metadata.summary,
+    externallyInfluenced: contextIsExternallyInfluenced(verified.metadata),
     changedPaths: [...selected.paths],
     changes: selected.paths.map((path) => ({
       path,
-      previousBase: selected.baseFiles[path] ?? null,
-      proposed: selected.candidateFiles[path] ?? null,
+      previousBase: visibleBefore[path] ?? null,
+      proposed: visibleAfter[path] ?? null,
     })),
   };
 }
@@ -2943,15 +2950,36 @@ export function createUserMemoryOperationImplementations(dependencies: {
           context.caller,
           context.signal
         );
+        const suppressions = indexActiveSuppressions('user', selected.suppressions);
         const previousVersionRow =
           selected.verified.version.versionNumber > 1
             ? selected.proposalState.versions.find(
                 (entry) => entry.versionNumber === selected.verified.version.versionNumber - 1
               )
             : undefined;
-        const previousBaseFiles = previousVersionRow
-          ? await selected.loaded.notebook.readContentAsync(previousVersionRow.baseRevision)
-          : undefined;
+        const [visibleBefore, visibleAfter, previousBaseFiles] = await Promise.all([
+          filterVisibleProposalRevisionFilesAsync({
+            revision: selected.verified.version.baseRevision,
+            files: selected.baseFiles,
+            suppressions,
+          }),
+          filterVisibleProposalRevisionFilesAsync({
+            revision: selected.verified.version.proposedRevision,
+            files: selected.candidateFiles,
+            suppressions,
+          }),
+          previousVersionRow
+            ? selected.loaded.notebook
+                .readContentAsync(previousVersionRow.baseRevision)
+                .then((files) =>
+                  filterVisibleProposalRevisionFilesAsync({
+                    revision: previousVersionRow.baseRevision,
+                    files,
+                    suppressions,
+                  })
+                )
+            : Promise.resolve(undefined),
+        ]);
         return projectKnowledgeProposalPreview(
           {
             proposalId: selected.verified.version.proposalId,
@@ -2970,8 +2998,8 @@ export function createUserMemoryOperationImplementations(dependencies: {
               : {}),
             paths: [...selected.paths],
           },
-          selected.baseFiles,
-          selected.candidateFiles,
+          visibleBefore,
+          visibleAfter,
           { path: input.path, offset: input.offset },
           previousBaseFiles
         );
@@ -3134,27 +3162,23 @@ export function createUserMemoryOperationImplementations(dependencies: {
             const headFiles = headMoved
               ? await loaded.notebook.readContentAsync(headRevision)
               : selected.baseFiles;
+            let targetFiles: Record<string, string>;
+            let rebasedChanges: Record<string, string | null> = Object.create(null);
             if (headMoved) {
-              assertTouchedPathsUnchanged(selected.baseFiles, headFiles, selected.paths);
+              const rebased = rebaseProposalChangesOntoHead({
+                seenFiles: selected.baseFiles,
+                headFiles,
+                candidateFiles: selected.candidateFiles,
+                changedPaths: selected.paths,
+              });
+              rebasedChanges = rebased.patch;
+              targetFiles = rebased.files;
             } else {
               await loaded.notebook.verifyCandidateForPublishAsync({
                 baseRevision: verified.version.baseRevision,
                 candidateRevision: verified.version.proposedRevision,
               });
-            }
-            const targetFiles: Record<string, string> = headMoved
-              ? { ...headFiles }
-              : { ...selected.candidateFiles };
-            const rebasedChanges: Record<string, string | null> = Object.create(null);
-            if (headMoved) {
-              for (const change of verified.changes) {
-                rebasedChanges[change.path] = change.content;
-                if (change.content === null) {
-                  delete targetFiles[change.path];
-                } else {
-                  targetFiles[change.path] = change.content;
-                }
-              }
+              targetFiles = { ...selected.candidateFiles };
             }
             const forgetRemovedIds =
               proposalState.kind === 'forget'
