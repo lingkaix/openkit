@@ -863,6 +863,47 @@ interface CoreSharingCredential {
   readonly serverAdminTokenId: string | null;
 }
 
+function assertIncomingJoinAttemptOpenInTx(
+  coreTx: StorageReadTx | undefined,
+  input: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly attemptId: string;
+    readonly launchId: string;
+  }
+): void {
+  if (!coreTx) {
+    refuseExecution('recovery_required', 'sandbox-join-core-view-unavailable', 'load');
+  }
+  const row = coreTx.get<{
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly launchId: string | null;
+    readonly phase: string;
+  }>(
+    `SELECT workspace_id AS workspaceId,
+            thread_id AS threadId,
+            turn_id AS turnId,
+            launch_id AS launchId,
+            phase
+     FROM scheduler_execution_attempts
+     WHERE attempt_id = ?`,
+    input.attemptId
+  );
+  if (
+    !row ||
+    row.phase !== 'open' ||
+    row.workspaceId !== input.workspaceId ||
+    row.threadId !== input.threadId ||
+    row.turnId !== input.turnId ||
+    row.launchId !== input.launchId
+  ) {
+    refuseExecution('worker_storage_fenced', 'sandbox-join-attempt-not-open', 'execute');
+  }
+}
+
 /**
  * Verifies live Core authority and exact credential parity for a joining Worker and every open
  * resident inside the serialized `join-participant` transaction (`readsCore: true`).
@@ -3778,6 +3819,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             );
           }
         }
+        assertIncomingJoinAttemptOpenInTx(ctx.coreTx, input);
         if (openParticipants.length > 0) {
           assertCoreSharingAuthorityInTx(ctx.coreTx, ctx.now, input, openParticipants);
         }
