@@ -142,7 +142,15 @@ export function visibleThread(
 
 export function writerOf(ctx: StorageWriteContext, input: ThreadCommandRequest): HistoryWriter {
   const { owner, contentRoot, requestId } = input;
-  return { tx: ctx.tx, owner, contentRoot, requestId, now: ctx.now, generation: ctx.generation };
+  return {
+    tx: ctx.tx,
+    coreTx: ctx.coreTx,
+    owner,
+    contentRoot,
+    requestId,
+    now: ctx.now,
+    generation: ctx.generation,
+  };
 }
 
 /** Records that a command was carried out, on its Thread or on the Turn that it started. */

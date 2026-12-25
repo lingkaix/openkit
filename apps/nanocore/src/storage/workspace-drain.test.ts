@@ -8,9 +8,11 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { stopAgent, stopAgentEffects } from '../runtime/agent-stop.js';
 import { createGate, getGate } from '../runtime/gate.js';
 import { goalOperations } from '../runtime/goal-commands.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../runtime/nanohost-lifecycle.js';
+import { turnCommandOperations } from '../runtime/turn-command-operations.js';
 import { getTurn, listTurnItems, workspaceHistory } from '../runtime/work-history.js';
 import {
   cancelTurn,
@@ -18,6 +20,7 @@ import {
   createTurn,
   endTurn,
   recordTurn,
+  startWorkerTurn,
 } from '../runtime/work-history-writes.js';
 import { previewCascadeImpact } from '../runtime/work-lineage.js';
 import {
@@ -45,6 +48,8 @@ import {
 } from '../workspace-snapshot-service.js';
 import { FileStorageAdmission } from './artifacts/file-admission.js';
 import { prepareDatabases } from './boot-preparation.js';
+import { contentMount } from './content-body.js';
+import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
@@ -53,6 +58,8 @@ import {
   fileWorkerRemoveDeletedWorkspace,
 } from './file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath } from './fs-layout.js';
+import { agentScopeKey } from './lifecycle-bindings-agents.js';
+import { assertLifecycleEffects, declareLifecycleEffects } from './lifecycle-commit-p03.js';
 import { applyScopedMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { mutateWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
@@ -1248,4 +1255,288 @@ it('deferred watchDrain archive-delete wakeup preserves destination admission on
   });
   await shutdownAllCoreStorageClients();
   expect(committedWorkspaceEdges(workspaceId)).not.toContain('W8');
+});
+
+describe('W6/W9 unarchive reopens archive-stopped chat Agents through A4', () => {
+  function agentRow(threadId: string, scopeKind: 'chat' | 'goal' | 'task', ref: string) {
+    const path = workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
+    const db = new Database(path, { readonly: true, fileMustExist: true });
+    try {
+      const row = db
+        .prepare<[string], { scopes: string }>(
+          'SELECT agent_scopes_json AS scopes FROM control_threads WHERE id = ?'
+        )
+        .get(threadId);
+      if (!row) return null;
+      const scopeKey = agentScopeKey(workspaceId, 1, scopeKind, ref);
+      return JSON.parse(row.scopes)[scopeKey] ?? null;
+    } finally {
+      db.close();
+    }
+  }
+
+  async function admitAndStartTask(threadId: string) {
+    const client = getCoreStorageClient(dataRoot);
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+    const owner = { kind: 'workspace' as const, workspaceId };
+    const requestId = randomUUID();
+    const { value: queued } = await client.write(target, turnCommandOperations.ops.startTask, {
+      owner,
+      caller,
+      contentRoot: contentMount(dataRoot, owner).root,
+      requestId,
+      actor: { kind: 'user', id: caller.userId },
+      authentication: null,
+      threadId,
+      choices: {},
+      facts: {
+        text: 'Continue after unarchive.',
+        agentId: 'writer',
+        agentProfileId: null,
+        configVersion: null,
+        captureCoverage: { scope: 'workspace', value: 'on' },
+      },
+    });
+    const started = await startWorkerTurn(history(), queued.id, [], randomUUID());
+    return started.turn;
+  }
+
+  it('reopens archive-stopped chat Agents without starting work, keeps user-stopped chat Agents and retired Goal Agents stopped', async () => {
+    // 1. Archive-stopped chat Agent (idle Active before W4).
+    const archivedChat = await run();
+    await endTurn(history(), archivedChat.id, { outcome: 'completed' });
+
+    // 2. Chat Agent stopped explicitly outside W4 BEFORE archive.
+    const userStoppedChat = await run();
+    await endTurn(history(), userStoppedChat.id, { outcome: 'completed' });
+    await shutdownAllCoreStorageClients();
+    {
+      const wsPath = workspaceGenerationPath(
+        join(dataRoot, 'workspaces', workspaceId),
+        workspaceId,
+        1
+      );
+      const db = new Database(wsPath);
+      try {
+        const key = {
+          threadId: userStoppedChat.threadId,
+          scopeKey: agentScopeKey(workspaceId, 1, 'chat', userStoppedChat.threadId),
+        };
+        controlStoreFor(db).write((tx) => {
+          const writer = {
+            tx,
+            owner: { kind: 'workspace' as const, workspaceId },
+            contentRoot: null,
+            now: new Date().toISOString(),
+            requestId: randomUUID(),
+            generation: 1,
+          };
+          declareLifecycleEffects(tx, stopAgentEffects(writer, key));
+          stopAgent(writer, key, new Date(Date.now() + 30_000).toISOString());
+          assertLifecycleEffects(tx);
+        });
+      } finally {
+        db.close();
+      }
+    }
+    const userStoppedRevision = agentRow(
+      userStoppedChat.threadId,
+      'chat',
+      userStoppedChat.threadId
+    ).revision;
+
+    // 3. Goal Coordinator Agent (scope_kind === 'goal', stopped by W4 -> must stay Stopped).
+    const client = getCoreStorageClient(dataRoot);
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+    const {
+      value: { goal },
+    } = await client.write(target, goalOperations.ops['goal.create'], {
+      workspaceId,
+      requestId: randomUUID(),
+      caller,
+      actor,
+      operation: 'goal.create',
+      intent: 'Stay stopped after unarchive.',
+    });
+
+    expect((await archive()).state).toBe('archived');
+    expect(agentRow(archivedChat.threadId, 'chat', archivedChat.threadId)).toMatchObject({
+      state: 'Stopped',
+      active_turn_id: null,
+    });
+    expect(agentRow(goal!.threadId, 'goal', goal!.goalId)).toMatchObject({
+      state: 'Stopped',
+      active_turn_id: null,
+    });
+
+    expect(
+      (await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: randomUUID() }))
+        .state
+    ).toBe('active');
+
+    // Archive-stopped chat Agent returned to idle Active via A4; no Turn started by itself.
+    expect(agentRow(archivedChat.threadId, 'chat', archivedChat.threadId)).toMatchObject({
+      state: 'Active',
+      active_turn_id: null,
+    });
+    // User-stopped chat Agent kept its Stopped state and revision untouched.
+    expect(agentRow(userStoppedChat.threadId, 'chat', userStoppedChat.threadId)).toMatchObject({
+      state: 'Stopped',
+      active_turn_id: null,
+      revision: userStoppedRevision,
+    });
+    // Retired Goal Agent stayed Stopped.
+    expect(agentRow(goal!.threadId, 'goal', goal!.goalId)).toMatchObject({
+      state: 'Stopped',
+      active_turn_id: null,
+    });
+
+    // Archive-stopped chat Thread accepts the next Task cleanly; user-stopped Thread still refuses T1.
+    const next = await admitAndStartTask(archivedChat.threadId);
+    expect(next.status).toBe('running');
+    await endTurn(history(), next.id, { outcome: 'completed' });
+    await expect(admitAndStartTask(userStoppedChat.threadId)).rejects.toMatchObject({
+      code: 'conflict',
+    });
+  });
+
+  it('recovers across a crash between W6 and Workspace A4 on both unarchive replay and direct next Task admission', async () => {
+    const first = await run();
+    await endTurn(history(), first.id, { outcome: 'completed' });
+    expect((await archive()).state).toBe('archived');
+
+    // Simulate crash right after Core W6 commits Active, before Workspace reopenUnarchived runs.
+    const reg1 = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId,
+    });
+    expect(reg1.kind === 'registry' && reg1.record?.lifecycleState).toBe('archived');
+    const replayReq = randomUUID();
+    const client = getCoreStorageClient(dataRoot);
+    await client.withWorkspaceFreeze(workspaceId, () =>
+      client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleReopen, {
+        caller,
+        commit: {
+          dataRoot,
+          workspaceId,
+          edgeId: 'W6',
+          expectedRegistryRevision: (reg1 as { record: { registryRevision: number } }).record
+            .registryRevision,
+          deleteAfter: false,
+          requestId: replayReq,
+        },
+      })
+    );
+    expect(agentRow(first.threadId, 'chat', first.threadId)).toMatchObject({ state: 'Stopped' });
+
+    // Path A: repeating workspace.unarchive with the same requestId finishes A4.
+    expect(
+      (await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: replayReq }))
+        .state
+    ).toBe('active');
+    expect(agentRow(first.threadId, 'chat', first.threadId)).toMatchObject({
+      state: 'Active',
+      active_turn_id: null,
+    });
+
+    // Archive a second time and simulate another crash right after Core W6 commits Active.
+    expect((await archive()).state).toBe('archived');
+    const reg2 = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId,
+    });
+    await client.withWorkspaceFreeze(workspaceId, () =>
+      client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleReopen, {
+        caller,
+        commit: {
+          dataRoot,
+          workspaceId,
+          edgeId: 'W6',
+          expectedRegistryRevision: (reg2 as { record: { registryRevision: number } }).record
+            .registryRevision,
+          deleteAfter: false,
+          requestId: randomUUID(),
+        },
+      })
+    );
+    expect(agentRow(first.threadId, 'chat', first.threadId)).toMatchObject({ state: 'Stopped' });
+
+    // Path B: without repeating workspace.unarchive, the next Task admission completes A4 atomically before queueing.
+    const continued = await admitAndStartTask(first.threadId);
+    expect(continued.status).toBe('running');
+    await endTurn(history(), continued.id, { outcome: 'completed' });
+    expect(agentRow(first.threadId, 'chat', first.threadId)).toMatchObject({
+      state: 'Active',
+      active_turn_id: null,
+    });
+  });
+
+  it('recovers when W9 unarchives while a Turn is Cancelling and A3 finishes after W9', async () => {
+    const { turnId, item } = await openCall();
+    const { threadId } = item;
+    await shutdownAllCoreStorageClients();
+    await prepareDatabases(dataRoot, { freshInitialization: true });
+    await seedSandbox(dataRoot, workspaceId, caller.userId, 'lost');
+    await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+    expect(await lifecycleState()).toBe('archiving');
+    expect(agentRow(threadId, 'chat', threadId)).toMatchObject({
+      state: 'Stopping',
+      active_turn_id: turnId,
+    });
+
+    // W9 cancels the blocked archive back to Active while the Turn is still Cancelling (Agent still Stopping).
+    expect(
+      (await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: randomUUID() }))
+        .state
+    ).toBe('active');
+    expect(agentRow(threadId, 'chat', threadId)).toMatchObject({
+      state: 'Stopping',
+      active_turn_id: turnId,
+    });
+
+    // Now the cancelling Turn finishes, running A3 (Stopping -> Stopped) AFTER W9 already returned.
+    await endTurn(history(), turnId, {
+      outcome: 'completed',
+      items: [
+        {
+          ...item,
+          status: 'completed' as const,
+          result: 'published',
+          completedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    expect(agentRow(threadId, 'chat', threadId)).toMatchObject({
+      state: 'Stopped',
+      active_turn_id: null,
+    });
+
+    // The next Task admission sees A2 (W4 request) + A3 and completes A4 atomically before queueing.
+    const next = await admitAndStartTask(threadId);
+    expect(next.status).toBe('running');
+    await endTurn(history(), next.id, { outcome: 'completed' });
+  });
+
+  it('W6 reopens a chat Agent stopped while running (A2 + A3) so the next Task runs cleanly', async () => {
+    const running = await run();
+    expect((await archive()).state).toBe('archived');
+    expect((await getTurn(history(), running.id)).status).toBe('cancelled');
+    expect(agentRow(running.threadId, 'chat', running.threadId)).toMatchObject({
+      state: 'Stopped',
+      active_turn_id: null,
+    });
+
+    expect(
+      (await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: randomUUID() }))
+        .state
+    ).toBe('active');
+    expect(agentRow(running.threadId, 'chat', running.threadId)).toMatchObject({
+      state: 'Active',
+      active_turn_id: null,
+    });
+
+    const next = await admitAndStartTask(running.threadId);
+    expect(next.status).toBe('running');
+    await endTurn(history(), next.id, { outcome: 'completed' });
+  });
 });

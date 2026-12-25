@@ -40,7 +40,11 @@ import {
   readActiveMemberRevision,
   type StorageCaller,
 } from '../storage/storage-caller.js';
-import { claimEffects } from './agent-turns.js';
+import {
+  claimEffects,
+  reopenArchiveStoppedChatAgentEffects,
+  reopenArchiveStoppedChatAgentInThread,
+} from './agent-turns.js';
 import { type HistoryWriter, refuseHistoryConflict } from './history-events.js';
 import { isRecordedItem, putItems } from './history-items.js';
 import {
@@ -128,7 +132,15 @@ function parseWriteRequest(payload: unknown, fields: readonly string[]): History
 
 function writerOf(ctx: StorageWriteContext, input: HistoryWriteRequest): HistoryWriter {
   const { owner, contentRoot, requestId } = input;
-  return { tx: ctx.tx, owner, contentRoot, requestId, now: ctx.now, generation: ctx.generation };
+  return {
+    tx: ctx.tx,
+    coreTx: ctx.coreTx,
+    owner,
+    contentRoot,
+    requestId,
+    now: ctx.now,
+    generation: ctx.generation,
+  };
 }
 
 function requireVisibleThread(
@@ -397,7 +409,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
     bindSubject: (request: CreateAutomationTurnInput) => historyDbKey(request.owner),
     receipt: { mode: 'none' as const },
     op: 'history.turn.create-for-automation',
-    lifecycleObjects: ['Turn'],
+    lifecycleObjects: ['Turn', 'Agent'],
     effects: (ctx: StorageReadContext, input: CreateAutomationTurnInput): LifecycleEffect[] => {
       const occurrence = readCommittedAutomationOccurrence(
         ctx.tx,
@@ -409,7 +421,19 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       const subjectKey = { id: occurrence.turnId };
       return existing
         ? [{ object: 'Turn', subjectKey, endsIn: [existing.state], optional: true }]
-        : [{ object: 'Turn', subjectKey, endsIn: ['Queued'] }];
+        : [
+            ...reopenArchiveStoppedChatAgentEffects(
+              {
+                tx: ctx.tx,
+                coreTx: ctx.coreTx,
+                generation: ctx.generation,
+                owner: input.owner,
+                contentRoot: input.contentRoot,
+              },
+              occurrence.snapshot.threadId
+            ),
+            { object: 'Turn', subjectKey, endsIn: ['Queued'] },
+          ];
     },
     validateInput: (payload: unknown): CreateAutomationTurnInput => {
       const base = parseWriteRequest(payload, [
@@ -546,7 +570,9 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
             ? 'Recurring schedule admission.'
             : 'Scheduled event admission.',
       };
-      createTurn(writerOf(ctx, input), thread, {
+      const writer = writerOf(ctx, input);
+      reopenArchiveStoppedChatAgentInThread(writer, occurrence.snapshot.threadId);
+      createTurn(writer, thread, {
         turn: {
           id: occurrence.turnId,
           owner: input.owner,

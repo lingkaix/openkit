@@ -15,6 +15,10 @@ import {
   StoredCaptureCoverageV1Schema,
   StoredTurnPayloadV1Shape,
 } from '../storage/retained-work-metadata-v1.js';
+import {
+  reopenArchiveStoppedChatAgentEffects,
+  reopenArchiveStoppedChatAgentInThread,
+} from './agent-turns.js';
 import { decidedGateEffect, type ShownOutcome } from './gate-outcomes.js';
 import { requireTaskTakesWork, whyNoTaskWork } from './goal-task-state.js';
 import type { HistoryReader, HistoryWriter } from './history-events.js';
@@ -147,6 +151,7 @@ export function admitWorkerTurnEffects(
   { agentId, text: message }: Pick<WorkerTurnFacts, 'agentId' | 'text'>
 ): LifecycleEffect[] {
   return [
+    ...reopenArchiveStoppedChatAgentEffects(reader, turn.threadId),
     { object: 'Turn', subjectKey: { id: turn.id }, endsIn: ['Queued'] },
     ...(message === null
       ? []
@@ -196,6 +201,7 @@ export function admitWorkerTurn(
     personOfOutcomes(facts.text, turn)
   );
   if (facts.text === null && outcomes.length === 0) refuse('invalid_request', 'worker-input');
+  reopenArchiveStoppedChatAgentInThread(writer, threadId);
   const row = createTurn(writer, thread, {
     turn: {
       ...turn,
@@ -277,11 +283,12 @@ function startCommand(command: StartCommand) {
     kind: 'write',
     op: `history.turn-command.${command}`,
     families: ['workspace'],
-    lifecycleObjects: ['Turn', 'Item', 'Gate'],
+    readsCore: true,
+    lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
     bindSubject: (input: StartTurnInput) => historyDbKey(input.owner),
-    effects: ({ tx }: StorageReadContext, input: StartTurnInput) =>
+    effects: ({ tx, coreTx, generation }: StorageReadContext, input: StartTurnInput) =>
       admitWorkerTurnEffects(
-        { ...input, tx },
+        { ...input, tx, coreTx, generation },
         {
           id: startedTurnId(command, input),
           threadId: input.threadId,
@@ -393,7 +400,8 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'history.turn-command.start-for-outcomes',
     families: ['workspace'],
-    lifecycleObjects: ['Turn', 'Item', 'Gate'],
+    readsCore: true,
+    lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
     bindSubject: (input: StartForOutcomesInput) => historyDbKey(input.owner),
     authorize: authorizeHistoryCaller,
     receipt: { mode: 'none' },
@@ -416,10 +424,13 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
       };
     },
     validateOutput: (value: unknown) => value as boolean,
-    effects: ({ tx }: StorageReadContext, input: StartForOutcomesInput): LifecycleEffect[] =>
+    effects: (
+      { tx, coreTx, generation }: StorageReadContext,
+      input: StartForOutcomesInput
+    ): LifecycleEffect[] =>
       outcomesToStart(tx, input).length > 0
         ? admitWorkerTurnEffects(
-            { ...input, tx },
+            { ...input, tx, coreTx, generation },
             {
               id: input.turnId,
               threadId: input.threadId,
@@ -428,12 +439,23 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
             input.facts
           )
         : [],
-    handler: ({ tx, now }: StorageWriteContext, input: StartForOutcomesInput): boolean => {
+    handler: (
+      { tx, coreTx, generation, now }: StorageWriteContext,
+      input: StartForOutcomesInput
+    ): boolean => {
       const outcomes = outcomesToStart(tx, input);
       if (outcomes.length === 0) return false;
       const approvals = outcomes.filter(({ gate }) => gate.kind === 'approval').length;
       admitWorkerTurn(
-        { tx, now, owner: input.owner, contentRoot: input.contentRoot, requestId: null },
+        {
+          tx,
+          coreTx,
+          generation,
+          now,
+          owner: input.owner,
+          contentRoot: input.contentRoot,
+          requestId: null,
+        },
         visibleThread(tx, input, input.threadId),
         {
           id: input.turnId,

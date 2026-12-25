@@ -2,8 +2,13 @@ import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import {
+  findArchiveStoppedChatAgents,
+  reopenArchiveStoppedChatAgent,
+} from '../runtime/agent-turns.js';
 import { readThreadRow } from '../runtime/history-records.js';
 import {
+  ANSWERS_NO_RECORD,
   compareWithEarlier,
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
@@ -63,6 +68,14 @@ function authorize(ctx: StorageReadContext, input: Start) {
     conflict();
   return grant;
 }
+
+const reopenRequest = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  requestId: RequestIdSchema.nullable().optional(),
+  caller: z.unknown().transform(parseStorageCaller),
+});
+type ReopenUnarchived = z.output<typeof reopenRequest>;
+const reopenResult = z.int().nonnegative();
 
 /** Start changes one retained chat scope. It never creates an Agent definition or a new Thread. */
 export const agentOperations = defineOwnerStorageOperations('History', {
@@ -171,6 +184,59 @@ export const agentOperations = defineOwnerStorageOperations('History', {
             })
           ),
       });
+    },
+  },
+  /**
+   * Moves retained chat Agents that were stopped by a W4 Workspace archive back to idle `Active`
+   * through `A4` after the Workspace returns to `Active` (`W6`/`W9`). Leaves non-chat Agents and
+   * Agents stopped outside W4 untouched and starts no Turns.
+   */
+  reopenUnarchived: {
+    kind: 'write',
+    op: 'history.agent.reopen-unarchived',
+    families: ['workspace'],
+    readsCore: true,
+    lifecycleObjects: ['Agent'],
+    bindSubject: (input: ReopenUnarchived) => `workspace:${input.workspaceId}`,
+    validateInput: (v: unknown) => {
+      const parsed = reopenRequest.safeParse(v);
+      if (!parsed.success) throw new StorageOperationRefusalError('invalid_request');
+      return parsed.data;
+    },
+    validateOutput: (v: unknown) => reopenResult.parse(v),
+    authorize: (_ctx: StorageReadContext, input: ReopenUnarchived) =>
+      input.caller.kind === 'core'
+        ? { allowed: true as const, grant: input.caller }
+        : { allowed: false as const, refusal: 'forbidden' as const },
+    receipt: { mode: 'none' },
+    answer: ANSWERS_NO_RECORD,
+    effects: (ctx: StorageReadContext, input: ReopenUnarchived) =>
+      findArchiveStoppedChatAgents(ctx.tx, ctx.coreTx, input.workspaceId, ctx.generation).map(
+        ({ agent }) => ({
+          object: 'Agent' as const,
+          subjectKey: { threadId: agent.threadId, scopeKey: agent.scopeKey },
+          expectedVersion: agent.fact.revision,
+          endsIn: ['Active'] as const,
+        })
+      ),
+    handler: (ctx: StorageWriteContext, input: ReopenUnarchived): number => {
+      if (!ctx.generation) return 0;
+      const targets = findArchiveStoppedChatAgents(
+        ctx.tx,
+        ctx.coreTx,
+        input.workspaceId,
+        ctx.generation
+      );
+      for (const target of targets) {
+        reopenArchiveStoppedChatAgent(ctx.tx, {
+          workspaceId: input.workspaceId,
+          generation: ctx.generation,
+          now: ctx.now,
+          requestId: input.requestId ?? null,
+          target,
+        });
+      }
+      return targets.length;
     },
   },
 });

@@ -105,9 +105,13 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
     kind: 'write',
     op: 'history.conversation.give-to-worker',
     families: ['workspace'],
-    lifecycleObjects: ['Turn', 'Item', 'Gate'],
+    readsCore: true,
+    lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
     bindSubject: (input: GiveToWorkerInput) => historyDbKey(input.owner),
-    effects: ({ tx }: StorageReadContext, input: GiveToWorkerInput): LifecycleEffect[] => {
+    effects: (
+      { tx, coreTx, generation }: StorageReadContext,
+      input: GiveToWorkerInput
+    ): LifecycleEffect[] => {
       const { threadId, turnId, originTurnId } = placesOf(input);
       if (!input.facts) return [];
       return [
@@ -123,7 +127,7 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
             ]
           : []),
         ...admitWorkerTurnEffects(
-          { ...input, tx },
+          { ...input, tx, coreTx, generation },
           { id: turnId, threadId, triggerActor: input.actor },
           input.facts
         ),

@@ -44,6 +44,9 @@ import {
 /** One owner's History inside one storage transaction. */
 export interface HistoryReader {
   readonly tx: StorageReadTx;
+  /** Read-only view of Core when the operation declares `readsCore: true`. */
+  readonly coreTx?: StorageReadTx | undefined;
+  readonly generation?: number | undefined;
   readonly owner: ContentOwner;
   /** Directory of the owner's immutable work bytes, or null when every body fits in its row. */
   readonly contentRoot: string | null;
@@ -51,7 +54,6 @@ export interface HistoryReader {
 
 /** The same History, open for changes. */
 export interface HistoryWriter extends HistoryReader {
-  readonly generation?: number | undefined;
   readonly tx: StorageWriteTx;
   readonly now: string;
   /** Request that caused the write. Its events carry it. */

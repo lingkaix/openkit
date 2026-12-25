@@ -3,6 +3,7 @@ import type { CascadeAffectedSummary } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { agentOperations } from './agents/agent-storage.js';
 import { invalidateWorkspaceMembershipSnapshot } from './auth/identity-port.js';
 import { assertScopeAdmitted, refuseScope } from './bootstrap/readiness.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
@@ -511,6 +512,21 @@ export async function archiveWorkspaceOffMain(
   });
 }
 
+async function reopenUnarchivedChatAgents(
+  dataRoot: string,
+  workspaceId: string,
+  requestId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
+  await getCoreStorageClient(dataRoot).write(
+    target,
+    agentOperations.ops.reopenUnarchived,
+    { workspaceId, requestId, caller: CORE_CALLER },
+    { signal }
+  );
+}
+
 /** Unarchives one Workspace off-Main through `W9` or `W6` (`workspace.unarchive`). */
 export async function unarchiveWorkspaceOffMain(
   dataRoot: string,
@@ -522,7 +538,17 @@ export async function unarchiveWorkspaceOffMain(
   return withWorkspacePublisherGate(dataRoot, input.workspaceId, async () => {
     try {
       const reg = await checkAttempt(dataRoot, input, 'workspace.unarchive');
-      if (reg.replayed) return { workspaceId: input.workspaceId, state: reg.record.lifecycleState };
+      if (reg.replayed) {
+        if (reg.record.lifecycleState === 'active') {
+          await reopenUnarchivedChatAgents(
+            dataRoot,
+            input.workspaceId,
+            input.requestId,
+            input.signal
+          );
+        }
+        return { workspaceId: input.workspaceId, state: reg.record.lifecycleState };
+      }
       if (reg.record.lifecycleState !== 'archiving' && reg.record.lifecycleState !== 'archived') {
         throw new OperationError(
           'workspace_lifecycle_conflict',
@@ -555,6 +581,7 @@ export async function unarchiveWorkspaceOffMain(
         );
       }
       invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
+      await reopenUnarchivedChatAgents(dataRoot, input.workspaceId, input.requestId, input.signal);
       return { workspaceId: input.workspaceId, state: unarchived.value.lifecycleState };
     } catch (error) {
       throwWorkspaceError(error);
