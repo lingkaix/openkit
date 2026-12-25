@@ -357,6 +357,16 @@ export const SURFACES: Surface[] = [
     wp: 'P28',
   },
   {
+    id: 'hosts',
+    title: 'Hosts',
+    path: '/settings/hosts',
+    tier: 'A',
+    nav: 'settings-admin',
+    icon: 'connect',
+    board: '10/11/22',
+    wp: 'P28',
+  },
+  {
     id: 'administration',
     title: 'Administration',
     path: '/settings/administration',

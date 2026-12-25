@@ -48,6 +48,23 @@ describe('definition-derived client operations', () => {
     expect(client.app).not.toHaveProperty('createLightAppRecord');
   });
 
+  it('sends the request ID of a call whose input has no field for it', async () => {
+    const sent: (string | null)[] = [];
+    const client = createCoreClient({
+      baseUrl: 'http://nanocore.test',
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        sent.push(request.headers.get('x-openkit-request-id'), await request.text());
+        return new Response('{}', { status: 503 });
+      },
+    });
+    const input = { hostId: 'host-1', expectedRevision: 7, machineCannotRunAgain: true } as const;
+    await expect(
+      client.operations['nanohost.fence'](input, { requestId: 'req-1' })
+    ).rejects.toThrow();
+    expect(sent).toEqual(['req-1', JSON.stringify(input)]);
+  });
+
   it('derives POST placement, keeps request identity in its header, and validates returned output', async () => {
     const requests: Request[] = [];
     const result = {

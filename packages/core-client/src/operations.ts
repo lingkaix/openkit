@@ -25,6 +25,15 @@ type OperationClientResult<K extends ClientOperationId> = K extends 'workspace.b
       ? OperationOutput<K>
       : never;
 
+/** What one call of an operation can carry beside its input. */
+export interface OperationRequestOptions extends ClientRequestOptions {
+  /**
+   * The request ID of a mutation whose input has no field for it. The same ID sends the same request
+   * again, so that a caller can find out what became of it.
+   */
+  readonly requestId?: string;
+}
+
 /** Typed operation methods derived solely from the shared definition table. */
 export type OperationClient = {
   readonly [K in ClientOperationId]: (
@@ -33,7 +42,7 @@ export type OperationClient = {
         ? Omit<OperationArguments<K>, 'requestId'> & { requestId?: string }
         : OperationArguments<K>
       : OperationArguments<K>,
-    options?: ClientRequestOptions
+    options?: OperationRequestOptions
   ) => Promise<OperationClientResult<K>>;
 };
 
@@ -46,13 +55,15 @@ export function createOperationClient(transport: ClientTransport): OperationClie
       )
       .map(([id, definition]) => [
         id,
-        async (value: Record<string, unknown>, options?: ClientRequestOptions) => {
+        async (value: Record<string, unknown>, options?: OperationRequestOptions) => {
           const parsed = definition.inputSchema.parse(
             definition.mutating && 'requestId' in definition.inputSchema.shape
               ? { ...value, requestId: value.requestId ?? createRequestId() }
               : value
           );
-          const { requestId, ...body } = parsed as typeof parsed & { requestId?: string };
+          const { requestId = options?.requestId, ...body } = parsed as typeof parsed & {
+            requestId?: string;
+          };
           if (id === 'workspace.backup-download')
             return transport.getStream(
               operationHttpPath(id),

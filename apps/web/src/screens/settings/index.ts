@@ -37,6 +37,7 @@ export {
   useVaultInjectionReceipts,
 } from './data';
 export { GeneralSettingsScreen } from './GeneralSettingsScreen';
+export { HostsScreen } from './HostsScreen';
 export { MyAdminAccessScreen } from './MyAdminAccessScreen';
 export { ServerAuditScreen } from './ServerAuditScreen';
 export { ServerOperationsScreen } from './ServerOperationsScreen';

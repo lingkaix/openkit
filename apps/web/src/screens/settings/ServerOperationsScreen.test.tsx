@@ -42,6 +42,7 @@ describe('Server operations destination', () => {
     for (const [name, path] of [
       ['Configuration and Policy', '/settings/configuration'],
       ['Vault backend and secrets', '/settings/vault-admin'],
+      ['Hosts', '/settings/hosts'],
       ['Server audit', '/settings/server-audit'],
       ['App update', '/settings/app-update'],
       ['Administration', '/settings/administration'],

@@ -15,6 +15,11 @@ const MAINTENANCE = [
     hint: 'Inspect Providers, accounts, models and model routes.',
   },
   {
+    path: '/settings/hosts',
+    title: 'Hosts',
+    hint: 'Inspect the machines that run Sandboxes, change their Tokens, or end a Host that is gone.',
+  },
+  {
     path: '/settings/vault-admin',
     title: 'Vault backend and secrets',
     hint: 'Inspect backend state and manage secrets for the selected Workspace.',
