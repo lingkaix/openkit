@@ -1617,6 +1617,35 @@ jobs:
           IMAGE_ID: ${{ matrix.id }}
           CANDIDATE_TAG: ${{ needs.candidate-plan.outputs.tag }}
         run: node scripts/release-candidate.mjs index --id "${IMAGE_ID}" --tag "${CANDIDATE_TAG}" --directory temp/candidate-platforms
+      - name: Set up pinned Rust for App license notice verification
+        if: matrix.id == 'app'
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+          working_directory: packages/retrieval-kernel
+          install_args: rust
+      - name: Verify App image license notices
+        if: matrix.id == 'app'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd packages/retrieval-kernel && cargo fetch --locked)
+          IMAGE_REFS="$(python3 -c '
+          import json
+          record = json.load(open("temp/candidate-platforms/app.json", encoding="utf-8"))
+          image = record["image"]
+          platforms = {entry["platform"]: entry["digest"] for entry in record["platforms"]}
+          for platform in ("linux/amd64", "linux/arm64"):
+              print(image + "@" + platforms[platform])
+          ')"
+          AMD64_IMAGE="$(printf '%s\n' "${IMAGE_REFS}" | sed -n '1p')"
+          ARM64_IMAGE="$(printf '%s\n' "${IMAGE_REFS}" | sed -n '2p')"
+          test -n "${AMD64_IMAGE}" && test -n "${ARM64_IMAGE}"
+          docker pull --platform linux/amd64 "${AMD64_IMAGE}"
+          docker pull --platform linux/arm64 "${ARM64_IMAGE}"
+          python3 packages/retrieval-kernel/verify-image-notices.py \
+            --amd64-image "${AMD64_IMAGE}" \
+            --arm64-image "${ARM64_IMAGE}"
       - name: Retain the immutable candidate index record
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

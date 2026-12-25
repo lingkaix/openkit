@@ -12,7 +12,7 @@ When a dependency changes, look for its license text again. Dependencies that on
 
 ## Check an image
 
-The package tests check these files, not an image. `verify-image-notices.py` compares the notices inside two built App images with the files here. No automatic job runs it. It needs Docker, Python 3, the pinned Cargo and both images on the machine:
+The package tests check these files, not an image. `verify-image-notices.py` compares the notices inside two built App images with the files here. In CI, the `candidate-index` job runs it for `app` after indexing both platform digests and before uploading the candidate record. To run it by hand, it needs Docker, Python 3, the pinned Cargo and both images on the machine:
 
 ```sh
 python3 packages/retrieval-kernel/verify-image-notices.py --amd64-image <image> --arm64-image <image>

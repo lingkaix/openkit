@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -101,4 +102,28 @@ test('NanoCore build orders the kernel executable before its runtime consumer', 
   const nanocore = tasks.find((task) => task.taskId === '@openkit/nanocore#build');
   assert.ok(kernel, 'NanoCore build must supply the retrieval kernel executable');
   assert.ok(nanocore?.dependencies.includes(kernel.taskId), 'kernel must precede NanoCore build');
+});
+
+test('CI candidate-index verifies App image license notices before uploading the candidate record', () => {
+  const { parse } = createRequire(join(root, 'package.json'))('yaml');
+  const ci = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'));
+  const steps = ci.jobs['candidate-index']?.steps ?? [];
+  const rustSetupIndex = steps.findIndex(
+    (step) =>
+      step.uses?.startsWith('jdx/mise-action@') &&
+      step.with?.working_directory === 'packages/retrieval-kernel'
+  );
+  const verifyIndex = steps.findIndex((step) =>
+    (step.run ?? '').includes('packages/retrieval-kernel/verify-image-notices.py')
+  );
+  const uploadIndex = steps.findIndex(
+    (step) =>
+      step.uses?.startsWith('actions/upload-artifact@') &&
+      step.with?.path === 'temp/candidate-platforms/${{ matrix.id }}.json'
+  );
+  assert.ok(rustSetupIndex >= 0, 'candidate-index must set up pinned Rust for notice verification');
+  assert.equal(steps[rustSetupIndex].if, "matrix.id == 'app'");
+  assert.ok(verifyIndex > rustSetupIndex, 'notice verification must run after Rust setup');
+  assert.equal(steps[verifyIndex].if, "matrix.id == 'app'");
+  assert.ok(uploadIndex > verifyIndex, 'notice verification must precede candidate record upload');
 });
