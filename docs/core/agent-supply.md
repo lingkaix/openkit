@@ -37,7 +37,10 @@ Runtime capability access belongs to `mediation.md`; agent supply may declare wh
 
 ## Scope
 
-Solidified reusable procedures MUST use Skills as their canonical owner; other reusable understanding belongs in the governed Knowledge Base. Catalog descriptions and selected runtime copies remain metadata or projections, not additional grounding stores. A participant provider binding reuses the applicable supply/capability owner and MUST NOT turn an installed package into trusted NanoCore plugin code or grant it effects.
+Reusable understanding that is not a settled procedure belongs in the governed Knowledge Base. Catalog descriptions and selected runtime copies remain metadata or projections, not additional grounding stores. A participant provider binding reuses the applicable supply or capability owner.
+
+- A settled reusable procedure MUST have a Skill as its canonical owner. (`A-SUP-1`; tier 2; enforced by: review)
+- A participant provider binding MUST NOT turn an installed package into trusted NanoCore plugin code, and MUST NOT grant it effects. (`A-SUP-2`; tier 1; enforced by: review)
 
 Agent supply is projected into a workspace-visible catalog by default. Workspace launch bindings and default selections do not filter that inventory. The reusable conversation-target projection separately uses Workspace pins or the selected default; an eligible unpinned Agent remains selectable by an exact Task request.
 
@@ -75,7 +78,7 @@ The catalog should answer:
 - which Agent is the default
 - which version of the setup this summary comes from
 
-The catalog is a selection surface, not a complete runtime setup object.
+- An Agent catalog MUST remain a surface for selection and explanation. It MUST NOT become a runtime launch manifest or a complete runtime setup object. (`A-SUP-3`; tier 2; enforced by: `apps/nanocore/src/agents/served-agents.test.ts` case "agent.list and agent.read expose only catalog facts; agent.start never creates a missing chat scope", review)
 
 ## AgentCatalogEntry
 
@@ -99,6 +102,8 @@ An administrator-published Sandbox template supplies an exact image and environm
 
 It may declare the runtime, the inputs from the Workspace, the models, Tools, Skills and instructions, the profiles, the required capabilities, permissions and approvals, the Sandbox expectations and the resource limits. This list is open; the configuration schema owns the exact fields.
 
+- An Agent Manifest MUST NOT embed secret values, absolute local paths, provider-native payloads, or adapter-private launch details as canonical fields. (`A-SUP-4`; tier 1; enforced by: `apps/nanocore/src/config/agents-loader.test.ts` cases "rejects unsafe workspace paths and overlapping targets" and "rejects executable or credential-bearing MCP entries", review)
+
 ## AgentProfile
 
 An `AgentProfile` is an optional setup-local profile for selecting behavior inside one `AgentManifest`.
@@ -109,6 +114,8 @@ Profiles can declare or reference behavior-oriented settings such as instruction
 
 Profiles are not standalone agents, top-level core objects, or protocol-level agent registries.
 
+- An Agent profile MUST remain a behavior profile inside one setup, unless a future Core design promotes a standalone concept. (`A-SUP-5`; tier 2; enforced by: review)
+
 If an `AgentManifest` does not declare profiles, Core treats it as one implicit default behavior profile.
 
 ## Capability Catalog Areas
@@ -117,7 +124,8 @@ The catalog should summarize capability needs without authorizing them or routin
 
 Capability is separate from permission, sandbox, and agent capability routing. An agent can declare that it is capable of shell execution while permission policy denies shell use, sandbox policy prevents access to specific paths, and the agent capability gateway projection withholds external capability routes.
 
-Launch-time capability availability is the intersection of authored requirements and proof supplied by the selected runtime adapter and governed image. Missing required proof blocks readiness, while optional unproven capability remains unavailable.
+- Agent supply MAY declare capability categories. It MUST NOT own the routing of runtime capabilities, gateway projection, metering, permission decisions, or sandbox containment. (`A-SUP-6`; tier 1; enforced by: review)
+- At launch, a capability MUST be available only when the authored setup requires it and the selected runtime adapter and the governed image prove it. A missing proof of a required capability MUST block readiness. An optional capability without proof MUST remain unavailable. (`A-SUP-7`; tier 2; enforced by: `apps/nanocore/src/agents/setup-resolver.test.ts` case "fails closed for unsupported required features", review)
 
 ## Readiness
 
@@ -155,15 +163,19 @@ one selected AgentManifest plus Workspace binding, nested profile, and User pref
 
 The resolved result is captured in one immutable launch package used to initialize a Worker.
 
-`Agent Environment Package` (AEP) is the name of that immutable launch package in its current realization for the first-party resource platform. An AEP is a resolved, immutable record that binds one exact worker launch to its lineage, runtime, Workspace inputs, supplied resources, governed access, and backend requirements. An AEP is an output of resolution and is never an authored setup. A material change to supply, Policy, Workspace inputs, or the request produces a new AEP. An external platform MAY consume another representation of the same launch package, and that representation MUST preserve the same authority chain.
+`Agent Environment Package` (AEP) is the name of that immutable launch package in its current realization for the first-party resource platform. An AEP is a resolved, immutable record that binds one exact worker launch to its lineage, runtime, Workspace inputs, supplied resources, governed access, and backend requirements. An AEP is an output of resolution and is never an authored setup. A material change to supply, Policy, Workspace inputs, or the request produces a new AEP.
 
-The exact resolved-setup, launch-package, and materialization records remain implementation-facing projections. They must preserve this authority chain without becoming additional authored setup models.
+The exact resolved-setup, launch-package, and materialization records remain implementation-facing projections of this authority chain.
+
+- Each launch MUST derive from exactly one `AgentManifest` and one selected setup-local profile. Resolution, governance materialization, and runtime adaptation, with their records, MUST NOT become additional authored supply authorities. (`A-SUP-8`; tier 1; enforced by: review)
+- Workspace bindings and User preferences MAY take part in the authored composition. They MUST yield one composed authored setup before resolution, and they MUST NOT turn catalogs, grants, policy, runtime proof, or materialization into authored supply. (`A-SUP-9`; tier 1; enforced by: review)
+- An external platform MAY consume another representation of the launch package. That representation MUST preserve the same authority chain. (`A-SUP-10`; tier 1; enforced by: review)
 
 ## Materialization
 
 Materialization converts the immutable launch package into a governed runtime environment. The selected runtime and adapter project that package into runtime-native process, configuration, workspace, capability, and containment inputs.
 
-Generated native files are outputs, not the canonical agent setup source.
+- Generated native configuration files MUST remain outputs of materialization. They MUST NOT become the canonical source of an Agent setup. (`A-SUP-11`; tier 2; enforced by: review)
 
 Core should be able to explain which setup source and resolution inputs produced a Worker launch, even if the runtime-native materialization is adapter-specific.
 
@@ -171,16 +183,16 @@ Core should be able to explain which setup source and resolution inputs produced
 
 A person who may configure an active Workspace can attach one public repository to it and refresh the attached commit. That person names the repository and either a branch or its default branch.
 
-- Core MUST read only from the public host that it supports, which is GitHub over HTTPS, and MUST NOT follow a redirect, because a redirect can lead from a public address into a private network.
-- Core MUST read the repository without credentials and MUST store the exact commit, not a name that can move.
-- The attachment MUST NOT give a credential, a network grant or the right to publish. The network rules of the Agent and of the Workspace still decide whether a Worker can fetch the repository.
-- Core MUST refuse an attachment that it cannot prove usable under the current source rules and for the Agent that would use it.
-- A refresh moves only the commit. This operation MUST NOT change the attachment to another repository, and MUST refuse a change that was not based on the current state.
-- Only a person who may configure the Workspace MAY see the state of the attachment.
-- The attachment MUST NOT replace a catalog of data sources that an operator wrote.
-- Each change of the attachment or of its commit MUST have an Audit record.
-- When Core cannot confirm that a change was recorded or took effect, it MUST report what it observed and MUST NOT repeat the change by itself.
-- An Agent without its own Workspace inputs gets the attached repository by default. A Turn MUST keep the commit that it was admitted with, also when the attachment changes while the Turn waits, and Core MUST prove that commit and the current source rules again before the Worker starts.
+- Core MUST read only from the public host that it supports, which is GitHub over HTTPS, and MUST NOT follow a redirect, because a redirect can lead from a public address into a private network. (`A-SUP-12`; tier 1; enforced by: review)
+- Core MUST read the repository without credentials and MUST store the exact commit, not a name that can move. (`A-SUP-13`; tier 1; enforced by: review)
+- The attachment MUST NOT give a credential, a network grant or the right to publish. The network rules of the Agent and of the Workspace still decide whether a Worker can fetch the repository. (`A-SUP-14`; tier 1; enforced by: review)
+- Core MUST refuse an attachment that it cannot prove usable under the current source rules and for the Agent that would use it. (`A-SUP-15`; tier 1; enforced by: `apps/nanocore/src/storage/repository-supply.test.ts` case "B1: shares one pure source Policy decision between attachment and Worker admission for unrelated Workspaces and future Threads", review)
+- A refresh moves only the commit. This operation MUST NOT change the attachment to another repository, and MUST refuse a change that was not based on the current state. (`A-SUP-16`; tier 2; enforced by: review)
+- Only a person who may configure the Workspace MAY see the state of the attachment. (`A-SUP-17`; tier 1; enforced by: review)
+- The attachment MUST NOT replace a catalog of data sources that an operator wrote. (`A-SUP-18`; tier 1; enforced by: review)
+- Each change of the attachment or of its commit MUST have an Audit record. (`A-SUP-19`; tier 1; enforced by: `apps/nanocore/src/storage/repository-supply.test.ts` case "A1 + A2: records redacted durable Audit on first attach and changed pin, skips unchanged pin, refuses failed Audit without activation or retry, and runs off Main", review)
+- When Core cannot confirm that a change was recorded or took effect, it MUST report what it observed and MUST NOT repeat the change by itself. (`A-SUP-20`; tier 1; enforced by: `apps/nanocore/src/storage/repository-supply.test.ts` case "A1 + A2: records redacted durable Audit on first attach and changed pin, skips unchanged pin, refuses failed Audit without activation or retry, and runs off Main", review)
+- An Agent without its own Workspace inputs gets the attached repository by default. A Turn MUST keep the commit that it was admitted with, also when the attachment changes while the Turn waits, and Core MUST prove that commit and the current source rules again before the Worker starts. (`A-SUP-21`; tier 1; enforced by: `apps/nanocore/src/runtime/worker-work-place.contract.test.ts` cases "is the one that a waiting Task was accepted with, also when it %s", "is not accepted at another commit" and "stops the Task with its reason when it %s", review)
 
 ## Extension Namespaces
 
@@ -190,13 +202,9 @@ The current manifest schema is validated strictly. Unknown or unsupported author
 
 ## Invariants
 
-- Agent catalogs MUST remain selection and explanation surfaces, not runtime launch manifests.
-- Agent Manifests MUST NOT embed secret values, absolute local paths, provider-native payloads, or adapter-private launch details as canonical fields.
-- Agent supply MAY declare capability categories, but it MUST NOT own runtime capability routing, gateway projection, metering, permission decisions, or sandbox containment.
-- Agent profiles MUST remain setup-local behavior profiles unless a future core design promotes a standalone concept.
-- Generated native config files MUST remain materialization outputs, not the canonical agent setup source.
-- Each launch MUST derive from exactly one `AgentManifest` and one selected setup-local profile; resolution, governance materialization, and runtime adaptation MUST NOT become additional authored supply authorities.
-- Workspace bindings and User preferences MAY participate in authored composition, but they MUST yield one composed authored setup before resolution and MUST NOT turn catalogs, grants, policy, runtime proof, or materialization into authored supply.
-- Launch-time capability availability MUST be the intersection of authored requirements and selected runtime adapter and image proof; missing required proof MUST block readiness, and optional unproven capability MUST remain unavailable.
-- Server, Workspace and plugin catalogs may supply only HTTP endpoints for managed Model Context Protocol (MCP) servers. Retained standard input/output (stdio) declarations and versions remain readable and inactive. Local entries still shadow shared entries with the same identity.
-- Agent supply MUST NOT create a direct or runtime-native MCP execution route for NanoCore-managed supply; that supply belongs to the governed capability plane owned by `mediation.md`. This rule does not govern worker-owned in-Sandbox configuration. External routing follows [Sandbox](sandbox.md). [Mediation](mediation.md#routing) owns Gateway mediation and the separately authorized REST exception. Such a grant creates no NanoCore-managed supply route.
+- Server, Workspace and plugin catalogs MAY supply only HTTP endpoints for managed Model Context Protocol (MCP) servers. Retained standard input/output (stdio) declarations and versions remain readable and inactive. (`A-SUP-22`; tier 1; enforced by: `apps/nanocore/src/catalog/resource-catalog.test.ts` case "keeps $label unavailable while admitting unrelated valid components", `apps/nanocore/src/runtime/public-network-grants.test.ts` case "refuses a retained stdio selection as unavailable", review)
+- Agent supply MUST NOT create a direct or runtime-native MCP execution route for NanoCore-managed supply; that supply belongs to the governed capability plane that [Mediation](mediation.md#routing) owns. (`A-SUP-23`; tier 1; enforced by: review)
+
+A local catalog entry shadows a shared entry with the same identity.
+
+The rule about MCP routes does not govern configuration that a Worker owns inside its Sandbox. External routing follows [Sandbox](sandbox.md). [Mediation](mediation.md#routing) owns Gateway mediation and the separately authorized REST exception. Such a grant creates no NanoCore-managed supply route.

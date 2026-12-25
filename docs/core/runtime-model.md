@@ -31,13 +31,23 @@ The runtime model keeps those workflows inside the stable `Workspace -> Thread -
 
 These four rules govern every execution substrate Core will ever admit, not one implementation of one. They exist here because each was previously re-derived in more than one place, and a doctrine that is re-derived is a doctrine that drifts.
 
-**An execution substrate collects execution facts; Core accepts product facts.** Between those two verbs there is a third that must never be silently merged into either: normalization. Turning runtime-native activity into OpenKit record shapes is adaptation, and it happens where the runtime-native detail lives. Normalized output is therefore a candidate claim, and Core's acceptance is a separate act of verification that may reject it. A substrate MUST NOT normalize, and a normalizer MUST NOT accept.
+**An execution substrate collects execution facts; Core accepts product facts.** Between those two verbs there is a third that must never be silently merged into either: normalization. Turning runtime-native activity into OpenKit record shapes is adaptation, and it happens where the runtime-native detail lives. Normalized output is therefore a candidate claim, and Core's acceptance is a separate act of verification that may reject it.
 
-**Push work down, not authority.** A substrate may hold effects, bytes, caches, materializations, and processes that Core no longer touches, and none of that makes it a decision owner. It owns exactly one authority: the truth about its own local effects. Only the substrate can prove that an effect it accepted reached a definite result, so Core MUST accept that proof and MUST NOT infer it — and that authority is non-transferable in the other direction too, because the substrate MUST NOT extend it into product meaning, terminal status, permission, review, or completion. An unprovable local effect is therefore a substrate-level failure, not a product-level guess.
+- An execution substrate MUST NOT normalize runtime-native activity into product records, accept a candidate record, or store canonical product truth. (`A-RUN-1`; tier 1; enforced by: review)
+- A normalizer MUST NOT accept its own output. Core MUST treat normalized runtime output as a candidate claim and verify it, including that the exact adapter that the launch authority named produced it. (`A-RUN-2`; tier 1; enforced by: review)
 
-**Move bytes, not truth.** A substrate may move, stage and buffer bytes under their storage owner, and discard only bytes whose retention/deletion owner permits it; no byte becomes product truth by arriving. Evidence is the sharp case, because evidence is bytes that look like truth: evidence MAY explain a decision and MUST NOT make one. No readiness, capacity, recovery, review, or terminal decision may depend on a substrate's private forensic record. Current owner-defined storage identity and attachment checks are operational preconditions, not forensic evidence promoted into authority.
+**Push work down, not authority.** A substrate may hold effects, bytes, caches, materializations, and processes that Core no longer touches, and none of that makes it a decision owner. It owns exactly one authority: the truth about its own local effects. Only the substrate can prove that an effect it accepted reached a definite result, and that authority is not transferable in either direction. An unprovable local effect is therefore a substrate-level failure, not a product-level guess.
 
-**Buffer what you produce; never cache what you were granted.** A substrate MAY hold bounded quantities of the facts it produces while they await acceptance, because those bytes are not yet truth and holding them costs nothing but space. It MUST NOT cache the authority it received. A cached authorization, policy decision, capability grant, or lease state turns every stale read into a decision made on old truth. Where a substrate legitimately needs to act without asking again, the correct instrument is an immutable grant with an explicit deadline, which is not a cache and MUST NOT acquire invalidation, refresh, or fallback semantics.
+- Core MUST accept the substrate's proof that a local effect reached a definite result, and MUST NOT infer one. The substrate MUST NOT extend this proof into product meaning, terminal status, permission, review, or completion. (`A-RUN-3`; tier 1; enforced by: review)
+
+**Move bytes, not truth.** A substrate may move, stage and buffer bytes under their storage owner, and discard only bytes whose retention/deletion owner permits it; no byte becomes product truth by arriving. Evidence is the sharp case, because evidence is bytes that look like truth. Current owner-defined storage identity and attachment checks are operational preconditions, not forensic evidence promoted into authority.
+
+- Evidence MAY explain a decision and MUST NOT make one. A decision about readiness, capacity, recovery, review, or a terminal state MUST NOT depend on a substrate's private forensic record. (`A-RUN-4`; tier 1; enforced by: review)
+
+**Buffer what you produce; never cache what you were granted.** The facts that a substrate produces are not yet truth while they await acceptance, and holding them costs nothing but space. A cached authorization, policy decision, capability grant, or lease state turns every stale read into a decision made on old truth. Where a substrate legitimately needs to act without asking again, the correct instrument is an immutable grant with an explicit deadline, which is not a cache.
+
+- A substrate MAY hold a bounded buffer of the facts that it produced while they await acceptance, but only when overflow or expiry is a truthful failure through the contract of the owning record and not a silent loss. The buffer MUST NOT become authority, durable history, or a recovery input. (`A-RUN-5`; tier 1; enforced by: review)
+- A substrate MUST NOT cache a received authorization, policy decision, capability grant, or lease state. An immutable grant with an explicit deadline MUST NOT acquire invalidation, refresh, or fallback semantics. (`A-RUN-6`; tier 1; enforced by: review)
 
 ## Boundary
 
@@ -137,9 +147,13 @@ NanoHost runtime placement decomposes into four distinct private projections:
 
 The Sandbox runtime projection is a Sandbox incarnation, and the runtime host instance of a Harness handle is a Worker incarnation. Core issues the identity of each once, before the effect that creates it, and never reuses it. The Worker Shim of the Sandbox incarnation starts and stops Worker incarnations. [Sandbox](sandbox.md#long-running-sandbox) owns both terms. The shared long-running Sandbox is the base placement, and one Worker in one Sandbox is the restricted placement ([Sandbox Scope](sandbox.md#sandbox-scope)).
 
-The Sandbox, Harness, and Harness handle projections remain inside the NanoCore-process backend adapter, alongside Core's separate attempt grant. These projections MUST NOT be collapsed into one backend record. A Sandbox MAY host multiple compatibility-keyed Harnesses, and one harness process runs exactly one harness session of one Thread. Sharing placement MUST NOT merge Core identity, Thread affinity, native conversation context, authorization, sequence, interruption, output, evidence, or terminal outcome. Bounded active Turns may execute concurrently only across distinct Sandbox participants and Threads under Harness and Sandbox capacity; a Harness is not an Agent, Thread, workflow owner, scheduling authority, or product conversation.
+The Sandbox, Harness, and Harness handle projections remain inside the NanoCore-process backend adapter, alongside Core's separate attempt grant. A Sandbox can host multiple compatibility-keyed Harnesses, and one harness process runs exactly one harness session of one Thread. That participants that share a Sandbox keep separate identity, authority, lineage, sequence, interruption, output, evidence, terminal outcome and native conversation context is A-SBX-15 and A-SBX-23 in [Sandbox](sandbox.md#sandbox-scope). Bounded active Turns may execute concurrently only across distinct Sandbox participants and Threads under Harness and Sandbox capacity; a Harness is not an Agent, Thread, workflow owner, scheduling authority, or product conversation.
 
 Core persists the separately admitted Turn attempt and immutable preparation inputs before preparation effects. Backend preparation then proves Sandbox and Harness readiness and exact Harness handle; submit requires the persisted immutable launch package, accepted Workspace baseline, and fresh launch authority. An idle Sandbox participant may retain continuity and open-session capacity without retaining an execution attempt or authority to start work. Each new Turn receives current admission independently of any warm placement.
+
+- Runtime MUST keep Sandbox, Harness, Harness handle, and active Turn attempt as distinct private projections, and MUST NOT collapse them into one backend record. Sharing a placement MUST NOT become sharing of identity, authority, lineage, or outcome. (`A-RUN-7`; tier 1; enforced by: review)
+- An idle Sandbox participant MAY consume open-session capacity. It MUST NOT retain an active-Turn attempt or the authority to begin another Turn. (`A-RUN-8`; tier 1; enforced by: review)
+- Each dispatched Worker run MUST use the exact participant, package and original attempt that Core admitted. (`A-RUN-9`; tier 1; enforced by: review)
 
 A clean terminal inspect releases the active Turn place for the exact run. Interrupt and dirty inspect keep the place occupied. An idle participant retains its open-session place until close or proof of physical removal. Closing a handle leaves compatible siblings resident on a shared host. Harness or Sandbox termination stops new admission and settles each participant independently.
 
@@ -165,13 +179,21 @@ Task graphs, tool retries, chain-of-thought internals, process logs, native SDK 
 
 Core schedules work at the thread and turn level. [Fault Tolerance](fault-tolerance.md#durable-execution) owns `Durable Execution`, including step continuation from committed state, durable signals and timers, rebuildable dispatch indexing, idempotent capacity reservation, and effect-uncertainty recovery.
 
-The [Control Kernel](storage.md#server-storage-owners) owns admission, attempts, and the decisions to revoke authority or release an execution conflict. Claim and attempt creation MUST commit together. Before submit, Core binds the target Sandbox participant and generation where applicable and records intent and unknown disposition. The extension owns native routing, liveness, and inspection evidence. Core validates callback lineage, sequence and fingerprint and commits the consumed proof in the same transaction as its deciding transition before acknowledging the adapter. Lost rejection evidence leaves the possible effect unknown. Core MUST revoke predecessor grants and Vault holders before successor readiness.
+The [Control Kernel](storage.md#server-storage-owners) owns admission, attempts, and the decisions to revoke authority or release an execution conflict. Before submit, Core binds the target Sandbox participant and generation where applicable and records intent and unknown disposition. The extension owns native routing, liveness, and inspection evidence. Core validates callback lineage, sequence and fingerprint and commits the consumed proof in the same transaction as its deciding transition before acknowledging the adapter. Lost rejection evidence leaves the possible effect unknown.
+
+- The claim and the creation of its attempt MUST commit together. (`A-RUN-10`; tier 2; enforced by: review)
+- Core MUST revoke the grants and the Vault holders of a predecessor before its successor is ready. (`A-RUN-11`; tier 1; enforced by: review)
+- Runtime MUST NOT admit more than one in-flight Turn in a Thread or in a Sandbox participant. Concurrent work MUST use distinct Threads and Sandbox participants. (`A-RUN-12`; tier 2; enforced by: review)
 
 Placement follows [Occupancy And Limits](fault-tolerance.md#occupancy-and-limits). Before contact with the environment, the deciding writer reserves all affected claims it owns in one transaction. Obligations in other stores use receipt handoffs. A unit that is starting, stopping or unknown counts as occupied. The capacity view that placement reads is derived and can be stale; a stale view causes a refusal and never a second claim. The number of Sandboxes for a Host and of Workers for a Sandbox is configuration. A draining Sandbox incarnation or execution-substrate epoch accepts no placement.
 
-When Core selects an input for delivery, it MUST commit one attempt-bound obligation before contact. The obligation binds original invocation, input identity, order and digest, target Turn, attempt, and generation. Deduplicate by original owner, input ID, attempt and generation. A changed digest conflicts. Replaying an admission or losing the acknowledgement of a projection to the work owner cannot deliver the input again. A completed admission still owes processing proof for that input. Claim, cancellation, attempt progress, and terminal status cannot erase an unresolved obligation. [Work Model](work-model.md#active-work-semantics) owns accepted input bytes, and [Fault Tolerance](fault-tolerance.md#input-read-back-and-scoped-release) owns the proof required to settle the obligation.
+When Core selects an input for delivery, the obligation binds original invocation, input identity, order and digest, target Turn, attempt, and generation. Deduplicate by original owner, input ID, attempt and generation. A changed digest conflicts. Replaying an admission or losing the acknowledgement of a projection to the work owner cannot deliver the input again. A completed admission still owes processing proof for that input. Claim, cancellation, attempt progress, and terminal status cannot erase an unresolved obligation. [Work Model](work-model.md#active-work-semantics) owns accepted input bytes, and [Fault Tolerance](fault-tolerance.md#input-read-back-and-scoped-release) owns the proof required to settle the obligation.
 
-A durable recurring instruction remains a source of new Turn requests rather than a parallel run model. Each due occurrence must enter the ordinary admission boundary with current authority and its own stable lineage; after admission, the existing Thread, Turn, Sandbox participant, scheduler, and runtime owners determine execution and outcome. Recurrence must not duplicate Turn status, bypass a Gate, retry an uncertain effect, or execute concurrent Turns in one Thread.
+- Core MUST commit one obligation, bound to the attempt, before it contacts the receiver of a selected input. (`A-RUN-13`; tier 2; enforced by: review)
+
+A durable recurring instruction remains a source of new Turn requests rather than a parallel run model. Each due occurrence must enter the ordinary admission boundary with current authority and its own stable lineage; after admission, the existing Thread, Turn, Sandbox participant, scheduler, and runtime owners determine execution and outcome.
+
+- A recurring instruction MUST enter execution through an ordinary Turn admission. It MUST NOT create a second execution lifecycle, duplicate the status or the outcome of a Turn, bypass a Gate, execute concurrent Turns in one Thread, retry an uncertain effect, or submit an accepted Turn again because its later execution failed or became uncertain. (`A-RUN-14`; tier 1; enforced by: `apps/nanocore/src/contract/workers-work-at-the-same-time.test.ts` case "counts scheduled work among the 20 that wait, and admits it when there is room", review)
 
 A thread may contain:
 
@@ -187,15 +209,21 @@ A thread may contain:
 
 Parallel work is represented by multiple Threads, each with at most one Turn in flight. Each concurrently scheduled Goal worker execution receives its own Thread and Sandbox participant, even when the executions use the same Agent or share a compatible runtime substrate.
 
-The Coordinator Thread remains the narrative addressed to the Coordinator. It retains one reference Item for each worker execution, naming that execution's Thread and current lineage, and MUST NOT accumulate the worker Thread's Items. Results and evidence remain owned by the worker execution's records and are read through the Goal workflow's authorized mechanisms.
+The Coordinator Thread remains the narrative addressed to the Coordinator. It retains one reference Item for each worker execution, naming that execution's Thread and current lineage. Results and evidence remain owned by the worker execution's records and are read through the Goal workflow's authorized mechanisms.
 
-The reference Item is created and finalized only after Core accepts the worker execution's exact Thread and initial Turn lineage. Its identity, target Thread, and named execution lineage are immutable once written; progress, Items, results, and later lifecycle changes remain in the referenced execution records and MUST NOT update or mirror into the Coordinator Thread.
+The reference Item is created and finalized only after Core accepts the worker execution's exact Thread and initial Turn lineage. Its identity, target Thread, and named execution lineage are immutable once written.
+
+- The Items of a concurrent Goal worker execution MUST remain in its own Thread. The Coordinator Thread MUST retain references. It MUST NOT accumulate or copy the Items of that Thread, and progress, results and later lifecycle changes MUST NOT update it or be mirrored into it. (`A-RUN-15`; tier 2; enforced by: review)
 
 Retry or recovery preserves the prior reference Item and its lineage. Because retry or recovery creates a new Turn under fresh admission, the Coordinator Thread appends a new reference Item for that new worker execution and links it through ordinary causation rather than retargeting the prior Item or reconstructing worker history.
 
-A missing dependency blocks reference-Item creation. After creation, a missing, inaccessible, stale, or contradictory execution-Thread or lineage target leaves the immutable reference unresolved and MUST fail closed in projections as unresolved lineage; Core MUST NOT infer a current execution, copy or reconstruct worker Items, retarget the reference, or claim worker status, evidence, or results from another record. Restart applies the same validation from durable Thread, Turn, and Item records. Observable conformance requires exactly one finalized reference Item for each admitted Goal worker execution and requires that Item either resolve to its exact Thread and lineage or project the unresolved failure explicitly without mirrored worker history.
+A missing dependency blocks reference-Item creation. After creation, a missing, inaccessible, stale, or contradictory execution-Thread or lineage target leaves the immutable reference unresolved. Restart applies the same validation from durable Thread, Turn, and Item records. Observable conformance requires exactly one finalized reference Item for each admitted Goal worker execution and requires that Item either resolve to its exact Thread and lineage or project the unresolved failure explicitly without mirrored worker history.
 
-Runtime-native child or sub-agent activity remains private runtime activity or evidence lineage under the outer governed execution. A native parent-child relationship alone MUST NOT create an OpenKit Agent, Sandbox participant, or Turn; those owners exist only when Core explicitly schedules a separately governed execution.
+- A reference that does not resolve MUST fail closed in projections as unresolved lineage. Core MUST NOT infer a current execution, copy or reconstruct worker Items, retarget the reference, or claim worker status, evidence, or results from another record. (`A-RUN-16`; tier 1; enforced by: review)
+
+Runtime-native child or sub-agent activity remains private runtime activity or evidence lineage under the outer governed execution.
+
+- A native parent-child relationship alone MUST NOT create an OpenKit Agent, Sandbox participant, or Turn. These exist only when Core explicitly schedules a separately governed execution. (`A-RUN-17`; tier 1; enforced by: review)
 
 ## Handoff And Review
 
@@ -207,9 +235,13 @@ Review is also a normal turn. A reviewer agent reads thread history, artifacts, 
 
 This keeps implementation-review loops visible without creating a special run model.
 
+- Handoff, review, retry, and refinement MUST map back to Thread, Turn, Item, Artifact, ApprovalRequest, Agent, and Sandbox participant records. (`A-RUN-18`; tier 2; enforced by: review)
+
 ## Long-Lived Environments And Replacement
 
-NanoCore remains the orchestration and governance center. A container, VM or other admitted backend is an execution resource, not the center of the product model. Healthy compatible Sandboxes SHOULD remain reusable; routine NanoCore/Web delivery MUST NOT require NanoHost delivery or destruction of healthy execution resources. A bounded Core disconnect may preserve exact execution only under the existing attempt, identity, sequence and continuity proofs; it does not guarantee every in-flight inference or external call survives.
+NanoCore remains the orchestration and governance center. A container, VM or other admitted backend is an execution resource, not the center of the product model. Routine NanoCore/Web delivery MUST NOT require NanoHost delivery or destruction of healthy execution resources. A bounded Core disconnect may preserve exact execution only under the existing attempt, identity, sequence and continuity proofs; it does not guarantee every in-flight inference or external call survives.
+
+- A healthy compatible Sandbox SHOULD remain reusable. (`A-RUN-19`; tier 2; enforced by: review)
 
 [Storage](storage.md) owns retained working volumes independently of execution lifetime. Planned environment replacement prepares and validates the candidate before draining affected work, fences every old writer before reattachment, refreshes current authority, and proves the new environment before admitting execution. Replacement may occur during a long-running logical task, but it does not move an active Turn between identities or restore process memory; a successor Sandbox participant may resume the exact retained native conversation. Failed continuity retains the truthful result the Turn's lifecycle owner determined and permits only new authorized work. [Fault Tolerance](fault-tolerance.md#principles) owns effect uncertainty and recovery responsibility during environment replacement. Image rollback is not data rollback.
 
@@ -235,15 +267,22 @@ Core-mediated MCP configuration, Gateway permissions, and resolved resource auth
 
 ### Turn Closeout And Sandbox Release
 
-A Turn and the Sandbox that it used end separately. The end of a Turn, with any outcome, MUST NOT end a Sandbox and MUST NOT hold one. A Sandbox ends for its own causes: its idle limit, a withdrawal of access, an exposure, a drain or a loss.
+A Turn and the Sandbox that it used end separately. A Sandbox ends for its own causes: its idle limit, a withdrawal of access, an exposure, a drain or a loss.
 
-Each Worker that could change files ends with one terminal record of its files: collected, or not collected with a cause. A record of files that were not collected MUST NOT claim a collection or change the outcome of the Turn. A collection that is refused for good gets this record at once. Any other failed collection is repeated inside one bound, which counts from the end of the Worker and also ends when another Turn waits for the capacity that this Sandbox holds, and then gets it. The files stay in the storage of the Thread, and the next collection there compares with the last files that the Workspace accepted.
+- The end of a Turn, with any outcome, MUST NOT end a Sandbox and MUST NOT hold one. (`A-RUN-20`; tier 2; enforced by: review)
 
-While the outcome of a collection request is unknown, the Sandbox that is being read and the writer claim on its directory stay held, because the reader needs the Sandbox and another writer could change the files. The Host MUST bound a read, and a stop of the Sandbox MUST end the read. The answer to the request, proof that the Sandbox ended, or a new Epoch releases both, and an unknown outcome MUST NOT be recorded as collected.
+Each Worker that could change files ends with one terminal record of its files: collected, or not collected with a cause. A collection that is refused for good gets this record at once. Any other failed collection is repeated inside one bound, which counts from the end of the Worker and also ends when another Turn waits for the capacity that this Sandbox holds, and then gets it. The files stay in the storage of the Thread, and the next collection there compares with the last files that the Workspace accepted.
 
-A release of capacity can request another ordinary FIFO pass. The scheduler MUST preserve queue identities and recheck current eligibility. A fence, a cleanup or the end of a Turn alone MUST NOT admit the next request.
+While the outcome of a collection request is unknown, the Sandbox that is being read and the writer claim on its directory stay held, because the reader needs the Sandbox and another writer could change the files. The answer to the request, proof that the Sandbox ended, or a new Epoch releases both.
 
-When a Worker loses its authority, Core ends its access to routes and helpers at once, without waiting for the stop of its Sandbox. When direct secret material was exposed, the cleanup can use the delete that the Turn already requested; while the result of that delete is unknown, Core MUST NOT request a new delete ([Fault Tolerance](fault-tolerance.md#exit-of-every-hold) defines when it repeats the original one). Neither the end of the access nor the cleanup decides the outcome of the Turn. The close of one participant releases neither the place on the Host nor the writer of the Volume.
+- A record of files that were not collected MUST NOT claim a collection or change the outcome of the Turn. An unknown outcome of a collection request MUST NOT be recorded as collected. (`A-RUN-21`; tier 1; enforced by: review)
+- The Host MUST bound a read of the files, and a stop of the Sandbox MUST end the read. (`A-RUN-22`; tier 2; enforced by: review)
+
+A release of capacity can request another ordinary FIFO pass.
+
+- The scheduler MUST preserve queue identities and MUST check current eligibility again. A fence, a cleanup or the end of a Turn alone MUST NOT admit the next request. (`A-RUN-23`; tier 1; enforced by: `apps/nanocore/src/contract/workers-act-only-with-current-authority.test.ts` case "ends without a Worker, and its entry stays denied until a person cancels it", review)
+
+When a Worker loses its authority, Core ends its access to routes and helpers at once, without waiting for the stop of its Sandbox. When direct secret material was exposed, the cleanup can use the delete that the Turn already requested. That Core requests no new delete while the result of that delete is unknown is A-SBX-43 in [Sandbox](sandbox.md#draining), and [Fault Tolerance](fault-tolerance.md#exit-of-every-hold) defines when Core repeats the original one. Neither the end of the access nor the cleanup decides the outcome of the Turn. The close of one participant releases neither the place on the Host nor the writer of the Volume.
 
 ## Execution-Substrate Lifecycle
 
@@ -257,23 +296,30 @@ The substrate lifecycle has these responsibilities:
 2. Liveness and assignment bind the admitted substrate to the exact Sandbox participant and worker Turn, observe health, and prevent an unproved or incompatible substrate from impersonating the assigned execution.
 3. Interruption preserves the existing Turn, Sandbox participant, evidence, and effect uncertainty when liveness or control is lost. A known stop does not by itself prove whether an external effect occurred, and an unprovable outcome must not be guessed or replayed automatically.
 4. Ordinary Sandbox participant termination revokes that Sandbox participant's control and removes only its local runtime binding and owned resources. It preserves a compatible shared Sandbox and epoch when exact local cleanup and continued sibling safety are proved. When exact local cleanup is not proved, the Sandbox incarnation drains under [Sandbox](sandbox.md#draining).
-5. Invalidation interrupts affected Sandbox participants, fences new admissions to that epoch and requests termination of its effect-capable writers. Keep each conflict until evidence covers all writers capable of affecting it. An accepted Sandbox create or delete whose completion is not proved MUST hold only that Sandbox ([Fault Tolerance](fault-tolerance.md#exit-of-every-hold)). An independently proved fault of the epoch's own effect infrastructure MUST invalidate the epoch. Loss of the epoch's own containment MUST invalidate it immediately. Otherwise, when other Sandboxes of that epoch hold admitted work, the epoch drains before invalidation under the same rule as a Sandbox incarnation.
+5. Invalidation interrupts affected Sandbox participants, fences new admissions to that epoch and requests termination of its effect-capable writers. Keep each conflict until evidence covers all writers capable of affecting it. That an unproved create or delete holds only its own Sandbox is A-SBX-43 in [Sandbox](sandbox.md#draining). Except on a loss of the epoch's own containment, when other Sandboxes of that epoch hold admitted work, the epoch drains before invalidation under the same rule as a Sandbox incarnation.
 6. Recovery may adopt only the exact surviving execution under an accepted proof contract. A parent that reconnects is the same incarnation and may keep its live children when the full inventory confirms them. A new process parent adopts no child of its predecessor: a new Worker Shim adopts no Worker, and a new Host agent adopts no Sandbox. Otherwise it completes existing cleanup and preserves interruption or uncertainty. An invalid epoch may return capacity only to the extent that evidence covers the affected writers. A replacement epoch must be compatible, ready, and free of prior mutable execution state. Separately retained working volumes remain subject to fresh authorized attachment and the [scoped fence rules](fault-tolerance.md#input-read-back-and-scoped-release). Replacement and retry require a fresh authorized request and do not rewrite the prior attempt.
 7. Dependency failure before admission blocks launch. Dependency failure after admission follows the same interruption, evidence, cleanup, and fresh-request boundaries; runtime must not synthesize authority or a successful terminal result.
 
+- An independently proved fault of the epoch's own containment or effect infrastructure MUST invalidate the complete epoch, and a loss of its containment MUST invalidate it immediately. Its capacity MUST then stay fenced until the prior effect domain is terminated and a fresh epoch is proved ready. (`A-RUN-24`; tier 1; enforced by: review)
+- A shared execution-substrate epoch MUST NOT merge the identity, lineage, authorization, Workspace truth, evidence, or terminal outcome of the Sandbox participants that it hosts, also when its failure interrupts several of them. (`A-RUN-25`; tier 1; enforced by: review)
+
 When a step requests a blocking human Gate, Core Workspace Runtime moves the raising Turn to `Waiting` under the lifecycle contract and closes that run's binding while the Sandbox participant stays `Claimed` unless idle policy, revocation, exposure, or parent close ends it; approval or a continuable denial returns that Turn to `Queued`, expiry fails it, and cancellation cancels it. A pending request outside that transition never pauses the Turn that raised it and never closes its Sandbox participant, and a worker's outcome is delivered on a later Turn of the same Thread, which the current Sandbox participant executes, or a successor that resumes the native conversation when that binding has ended. Outcomes for the internal Assistant or for a person are delivered by their own owners without a Sandbox participant. The Goal owner admits ordinary Tasks through the existing worker path. A Goal-dispatched Task is an ordinary worker Turn, and this runtime adds no separate Goal execution path.
 
-An execution substrate can fail while a Turn remains inspectable or eligible for a separately authorized retry, and after a Turn completes, is cancelled, or fails, its Sandbox participant remains reusable only when the owning runtime can prove that continuity and reuse are safe. Failure of one shared epoch may interrupt multiple Sandbox participants, but it MUST NOT merge their identities, lineages, evidence, or terminal outcomes.
+An execution substrate can fail while a Turn remains inspectable or eligible for a separately authorized retry, and after a Turn completes, is cancelled, or fails, its Sandbox participant remains reusable only when the owning runtime can prove that continuity and reuse are safe. Failure of one shared epoch may interrupt multiple Sandbox participants.
 
-[Governed repair](mediation.md#governed-repair-calls) uses kernel execution steps. It MUST remain callable with Server work, Workspace, and extension stores absent.
+[Governed repair](mediation.md#governed-repair-calls) uses kernel execution steps.
+
+- Governed repair MUST remain callable while the Server work store, the Workspace stores, and the extension stores are absent. (`A-RUN-26`; tier 2; enforced by: review)
 
 ### Safe Points And Danger Windows
 
-[Fault Tolerance](fault-tolerance.md) defines safe points and in-doubt windows. A durable admission, preparation intent, dispatch intent, accepted observation or terminal result establishes only its recorded facts. It does not prove that dependent runtime effects have settled. Recovery MUST follow the owning lifecycle above and obtain its required proof before adopting execution or releasing resources.
+[Fault Tolerance](fault-tolerance.md) defines safe points and in-doubt windows. A durable admission, preparation intent, dispatch intent, accepted observation or terminal result establishes only its recorded facts. It does not prove that dependent runtime effects have settled. Recovery follows the lifecycle above. The proof that it needs before it adopts an execution is A-SBX-33 in [Sandbox](sandbox.md#shared-sandbox-lifecycle-and-failure), and the proof that it needs before it releases a resource or claims a replacement is A-FLT-16 and A-FLT-28 in [Fault Tolerance](fault-tolerance.md#fencing-release-and-replacement).
 
-[Policy](policy.md) owns authorization and [Mediation](mediation.md#enforcement-points) owns checks at each governed effect boundary. Decisions permitting an effect MUST be recorded before that effect's in-doubt window opens; a separately governed effect within a larger operation retains its own checks. An extension MUST NOT change an already committed decision or the immutable inputs of an effect that may have occurred.
+[Policy](policy.md) owns authorization and [Mediation](mediation.md#enforcement-points) owns checks at each governed effect boundary. That the decision that permits an effect is durable before dispatch is A-FLT-1 in [Fault Tolerance](fault-tolerance.md#durable-execution). A separately governed effect within a larger operation retains its own checks.
 
-The resolved Agent setup and declared execution-environment inputs MUST remain fixed for the prepared Turn; later Agent, Skill or image changes apply to later Turns. This does not freeze mutable working data. Each further governed effect MUST satisfy current authorization at its enforcement point.
+- An extension MUST NOT change a committed decision or the immutable inputs of an effect that may have occurred. (`A-RUN-27`; tier 1; enforced by: review)
+- The resolved Agent setup and the declared inputs of the execution environment MUST remain fixed for the prepared Turn; later Agent, Skill or image changes apply to later Turns. This does not freeze mutable working data. (`A-RUN-28`; tier 1; enforced by: review)
+- Each further governed effect of a prepared Turn MUST satisfy current authorization at its enforcement point. (`A-RUN-29`; tier 1; enforced by: review)
 
 ## Runtime Setup
 
@@ -299,27 +345,15 @@ Adapter-native launch config, runtime config snapshots, absolute local paths, wo
 
 ## Invariants
 
-- A turn MUST be represented as the core execution unit instead of introducing `AgentRun` or `TaskRun` as default core objects.
-- Each dispatched Worker run MUST use the exact admitted participant, package and original attempt.
-- Runtime MUST NOT admit more than one in-flight Turn in a Thread or Sandbox participant; concurrent work MUST use distinct Threads and Sandbox participants.
-- A recurring instruction MUST enter execution through an ordinary Turn admission and MUST NOT create a second execution lifecycle, duplicate Turn outcome, or resubmit an accepted Turn because its later execution failed or became uncertain.
-- Runtime MUST keep Sandbox, Harness, Harness handle, and active Turn attempt as distinct private projections; placement sharing MUST NOT become identity, authority, lineage, or outcome sharing.
-- An idle Sandbox participant MAY consume open-session capacity but MUST NOT retain an active-Turn attempt or authority to begin another Turn.
-- Concurrent Goal worker Items MUST remain in their execution Threads; the Coordinator Thread MUST retain references rather than copied worker history.
-- Sandbox participants MUST NOT replace Thread history, Item history, Knowledge, or Artifacts as the durable product record.
-- Runtime-private task graphs, process handles, provider sessions, launch commands, and backend IDs MUST NOT leak into the core protocol as stable fields.
-- An execution substrate MUST NOT normalize runtime-native activity into product records, accept a candidate record, or store canonical product truth.
-- Normalized runtime output MUST be treated as a candidate claim subject to Core verification, including verification that it was produced by the exact adapter the launch authority named.
-- An execution substrate MUST NOT cache a received authorization, policy decision, capability grant, or lease state, and MUST NOT let a bounded buffer of facts it produced become authority, durable history, or a recovery input.
-- A substrate MAY hold bounded produced-fact buffers only when overflow or expiry is a truthful failure through the owning record's contract rather than silent loss.
-- Handoff, review, retry, and refinement MUST map back to Thread, Turn, Item, Artifact, ApprovalRequest, Agent, and Sandbox participant records.
-- Runtime MUST NOT release capacity, reuse a substrate, or claim replacement until its owning cleanup and continuity proofs succeed.
-- Ordinary Sandbox participant termination MAY clean only that Sandbox participant's native binding and local resources, MUST preserve a compatible shared Sandbox and sibling Sandbox participants when exact cleanup and continued safety are proved, and MUST NOT force replacement of a compatible shared execution-substrate epoch.
-- An accepted Sandbox create or delete that is not proved inside its original deadline MUST hold only that Sandbox and MUST NOT invalidate its epoch. An independently proved fault of the epoch's own containment or effect infrastructure MUST invalidate the complete epoch, and then its capacity MUST stay fenced until the prior effect domain is terminated and a fresh epoch is proved ready.
-- A shared execution-substrate epoch MUST NOT merge the identity, lineage, authorization, workspace truth, evidence, or terminal outcome of the Sandbox participants it hosts.
-- The environment provider and the Worker Shim MUST NOT decide admission, exclusion, release or replacement. They converge on desired state from Core and report observations.
-- A report from inside a Sandbox MUST be treated as evidence and MUST NOT release an exclusion by itself.
-- A new process parent MUST NOT adopt a Worker or a Sandbox of its predecessor.
+- A Turn MUST be the unit of execution in Core. Core MUST NOT introduce `AgentRun` or `TaskRun` as default Core objects. (`A-RUN-30`; tier 2; enforced by: review)
+- A Sandbox participant MUST NOT replace Thread history, Item history, Knowledge, or Artifacts as the durable product record. (`A-RUN-31`; tier 1; enforced by: review)
+- Runtime-private task graphs, process handles, provider sessions, launch commands, and backend IDs MUST NOT leak into the Core protocol as stable fields. (`A-RUN-32`; tier 2; enforced by: review)
+
+These rules of the execution model have their number in the document that owns the resource:
+
+- the close of one participant in a shared Sandbox, and when a cleanup can widen: A-SBX-21 in [Sandbox](sandbox.md#sandbox-scope)
+- what a report of an environment provider or of a Worker Shim can decide: A-SBX-11 and A-SBX-13 in [Sandbox](sandbox.md#long-running-sandbox)
+- what a new process parent can adopt: A-FLT-42 in [Fault Tolerance](fault-tolerance.md#disposable-processes)
 
 ## Non-Core Names
 
