@@ -1,8 +1,10 @@
 import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
 import {
+  DecommissionNanoHostRequestSchema,
   EnrollNanoHostRequestSchema,
   EnrollNanoHostResponseSchema,
+  HostIdSchema,
   IssueNanoHostTransportTokenRequestSchema,
   IssueNanoHostTransportTokenResponseSchema,
   NanoHostRuntimeTargetStatusResponseSchema,
@@ -175,19 +177,62 @@ describe('NanoHost safe-sink App API schemas', () => {
     }
   });
 
-  it('keeps configured identity, deployment, and filesystem targets out of App API input', () => {
+  it('requires hostId and keeps deployment and filesystem targets out of App API input', () => {
+    expect(HostIdSchema.parse('integration_nanohost_primary')).toBe('integration_nanohost_primary');
+    expect(() => HostIdSchema.parse('')).toThrow();
+    expect(() => HostIdSchema.parse('h'.repeat(257))).toThrow();
+
     expect(
       EnrollNanoHostRequestSchema.parse({
+        hostId: 'integration_nanohost_primary',
         targetSlot: 'A',
         expiresAt: '2026-09-08T00:00:00.000Z',
       })
     ).toEqual({
+      hostId: 'integration_nanohost_primary',
       targetSlot: 'A',
       expiresAt: '2026-09-08T00:00:00.000Z',
     });
 
     expect(() =>
       EnrollNanoHostRequestSchema.parse({
+        targetSlot: 'A',
+        expiresAt: '2026-09-08T00:00:00.000Z',
+      })
+    ).toThrow();
+
+    expect(
+      IssueNanoHostTransportTokenRequestSchema.parse({
+        hostId: 'integration_nanohost_primary',
+        targetSlot: 'B',
+        expiresAt: '2026-09-08T00:00:00.000Z',
+      })
+    ).toEqual({
+      hostId: 'integration_nanohost_primary',
+      targetSlot: 'B',
+      expiresAt: '2026-09-08T00:00:00.000Z',
+    });
+
+    expect(() =>
+      IssueNanoHostTransportTokenRequestSchema.parse({
+        targetSlot: 'B',
+        expiresAt: '2026-09-08T00:00:00.000Z',
+      })
+    ).toThrow();
+
+    expect(
+      DecommissionNanoHostRequestSchema.parse({
+        hostId: 'integration_nanohost_primary',
+      })
+    ).toEqual({
+      hostId: 'integration_nanohost_primary',
+    });
+
+    expect(() => DecommissionNanoHostRequestSchema.parse({})).toThrow();
+
+    expect(() =>
+      EnrollNanoHostRequestSchema.parse({
+        hostId: 'integration_nanohost_primary',
         identityId: 'integration_attacker_selected',
         deploymentId: 'dep_00000000-0000-7abc-85fb-9d6031c8c952',
         targetSlot: 'A',
@@ -201,6 +246,7 @@ describe('NanoHost safe-sink App API schemas', () => {
 
     expect(() =>
       IssueNanoHostTransportTokenRequestSchema.parse({
+        hostId: 'integration_nanohost_primary',
         ownerNanoHostIdentityId: 'integration_attacker_selected',
         deploymentId: 'dep_00000000-0000-7abc-85fb-9d6031c8c952',
         targetSlot: 'B',

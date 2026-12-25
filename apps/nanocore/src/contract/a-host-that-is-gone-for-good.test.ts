@@ -207,7 +207,11 @@ it('names what the decision ends, and frees every place with it', async () => {
   expect(await readdir(seed.place.slots)).toEqual([]);
   await cp(credentials, seed.place.slots, { recursive: true });
   await expect(host.connect()).rejects.toThrow('401');
-  const enroll = { targetSlot: 'A', expiresAt: new Date(Date.now() + 86_400_000).toISOString() };
+  const enroll = {
+    hostId: HOST,
+    targetSlot: 'A',
+    expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+  };
   expect(await core.call('nanohost.enroll', enroll, administrator.session)).toMatchObject(
     refusal('nanohost_fenced')
   );
@@ -292,7 +296,7 @@ it('waits also after its Tokens were withdrawn, but not for what that machine ca
   // It calls once more. Core refuses it for its release, and the administrator withdraws its Tokens.
   host.transportRevision = '4';
   await expect(host.connect()).rejects.toThrow('nanohost_protocol_mismatch');
-  ok(await core.call('nanohost.decommission', {}, administrator.session));
+  ok(await core.call('nanohost.decommission', { hostId: HOST }, administrator.session));
   const withdrawn = await read(core);
   expect(withdrawn.refusal?.code).toBe('nanohost_not_silent');
   expect(withdrawn.lastContactAt > lastContactAt).toBe(true);

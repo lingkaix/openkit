@@ -956,7 +956,7 @@
     "nanohost.enroll": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1a8c3ff78dfc7015e1685201d3b9e9f9d056ce2e78e453fce2dd48fcef3479b7"
+      "digest": "sha256:1f2d8c038baab0601b85f98d2f6b614c8eee4cdc46d22f8e9028c07dc1da1ba8"
     },
     "nanohost.fence": {
       "stability": "release-coupled",

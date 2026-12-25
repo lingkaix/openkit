@@ -216,9 +216,19 @@ export async function startStandInWorkers(
     session,
   };
   const host = new OutsideHost(place);
+  const configuredHostId =
+    (
+      JSON.parse(await readFile(join(dataRoot, 'config', 'server.jsonc'), 'utf8')) as {
+        nanohost?: { identityId?: string };
+      }
+    ).nanohost?.identityId ?? 'stand-in-host';
   const enrolled = await core.call(
     'nanohost.enroll',
-    { targetSlot: 'A', expiresAt: new Date(Date.now() + 86_400_000).toISOString() },
+    {
+      hostId: configuredHostId,
+      targetSlot: 'A',
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    },
     session
   );
   if (enrolled.status !== 201) {

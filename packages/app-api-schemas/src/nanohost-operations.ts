@@ -2,6 +2,7 @@ import { NanoHostTransportTokenIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import {
   AbortNanoHostTransportRotationResponseSchema,
+  DecommissionNanoHostRequestSchema,
   DecommissionNanoHostResponseSchema,
   EnrollNanoHostRequestSchema,
   EnrollNanoHostResponseSchema,
@@ -19,7 +20,8 @@ export const NANOHOST_OPERATION_DEFINITIONS = {
     stability: 'settled',
     binding: 'json',
     returnsOneTimeSecret: false,
-    description: 'Enroll the configured NanoHost through an exclusive named-slot credential write.',
+    description:
+      'Enroll the named configured NanoHost (`nanohost.identityId` in the server configuration) through an exclusive named-slot credential write.',
     inputSchema: EnrollNanoHostRequestSchema.strict(),
     outputSchema: EnrollNanoHostResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
@@ -48,7 +50,8 @@ export const NANOHOST_OPERATION_DEFINITIONS = {
     stability: 'release-coupled',
     binding: 'json',
     returnsOneTimeSecret: false,
-    description: 'Issue a NanoHost transport Token through a proved configured-slot write.',
+    description:
+      'Issue a NanoHost transport Token for the named enrolled NanoHost through a proved configured-slot write.',
     inputSchema: IssueNanoHostTransportTokenRequestSchema.strict(),
     outputSchema: IssueNanoHostTransportTokenResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
@@ -93,8 +96,9 @@ export const NANOHOST_OPERATION_DEFINITIONS = {
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
-    description: 'Decommission the configured NanoHost identity and clear both credential slots.',
-    inputSchema: z.object({}).strict(),
+    description:
+      'Decommission the named configured NanoHost identity and clear both credential slots. Repeating the same request finishes incomplete cleanup.',
+    inputSchema: DecommissionNanoHostRequestSchema.strict(),
     outputSchema: DecommissionNanoHostResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
     scope: { kind: 'server' },
