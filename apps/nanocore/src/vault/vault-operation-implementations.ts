@@ -1803,6 +1803,8 @@ export function createVaultOperationImplementations(dependencies: {
       );
     },
     'vault.reference-rebind': async (input, c) => {
+      if (!isDeploymentAdminActor(publicOperationActor(c)))
+        return vaultFailure('Vault administration is forbidden.', 'deployment_admin_required', 403);
       const unlockState = vaultUnlockState;
 
       if (!unlockState) {

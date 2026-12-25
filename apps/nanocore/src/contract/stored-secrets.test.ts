@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomBytes } from 'node:crypto';
-import { readdir, readFile, rename } from 'node:fs/promises';
+import { readdir, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { OPERATION_REGISTRY } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -8,6 +8,7 @@ import {
   type Caller,
   type Core,
   disposeCores,
+  joinWorkspace,
   ok,
   runningCore,
   seedTeam,
@@ -209,6 +210,89 @@ describe('a stored secret', () => {
         expect([401, 403], `${operation}: ${reply.raw}`).toContain(reply.status);
       }
     await expectUsable(grantId, secret);
+  });
+
+  it('rebinds an unbound Workspace reference for an administrator only', async () => {
+    // A-POL-60
+    const { administrator, owner, member } = team;
+    const createdWorkspace = ok(
+      await core.call('workspace.create', { name: 'Rebind check' }, owner.session)
+    );
+    const workspaceId = (createdWorkspace.workspaceId ?? createdWorkspace.id) as string;
+    await joinWorkspace(core, workspaceId, owner, member);
+    const stored = ok(
+      await core.call(
+        'vault.secret-create',
+        { workspaceId, secretKind: 'api-key', material: newSecret() },
+        administrator.session
+      )
+    );
+    const referenceId = stored.referenceId as string;
+    const backupId = 'wsbak_01a29bf6-0000-7000-8000-000000000099';
+    ok(
+      await core.call(
+        'workspace.backup-capture',
+        { workspaceId, backupId, purpose: 'backup' },
+        administrator.session
+      )
+    );
+    ok(await core.call('workspace.archive', { workspaceId }, administrator.session));
+    ok(
+      await core.call(
+        'workspace.backup-restore',
+        { workspaceId, backupId, acknowledgeLostSafety: true },
+        administrator.session
+      )
+    );
+    // Simulate a restored Workspace whose server Vault does not yet hold material for this reference.
+    await core.stop();
+    await rm(join(core.dataRoot, 'server', 'vault', 'entries', referenceId), {
+      recursive: true,
+      force: true,
+    });
+    core = await start(core.dataRoot);
+    const beforeRebind = ok(
+      await core.call('vault.reference-list', { workspaceId }, administrator.session)
+    ) as { items: { referenceId: string; status: string }[] };
+    expect(beforeRebind.items.find((entry) => entry.referenceId === referenceId)?.status).toBe(
+      'unbound'
+    );
+
+    const memberReply = await core.call(
+      'vault.reference-rebind',
+      {
+        workspaceId,
+        referenceId,
+        materialBase64: Buffer.from(newSecret()).toString('base64'),
+      },
+      member.session
+    );
+    expect(memberReply.status, memberReply.raw).toBe(403);
+    const afterRefusal = ok(
+      await core.call('vault.reference-list', { workspaceId }, administrator.session)
+    ) as { items: { referenceId: string; status: string }[] };
+    expect(afterRefusal.items.find((entry) => entry.referenceId === referenceId)?.status).toBe(
+      'unbound'
+    );
+
+    const adminRebound = ok(
+      await core.call(
+        'vault.reference-rebind',
+        {
+          workspaceId,
+          referenceId,
+          materialBase64: Buffer.from(newSecret()).toString('base64'),
+        },
+        administrator.session
+      )
+    );
+    expect(adminRebound.status).toBe('active');
+    const afterAdmin = ok(
+      await core.call('vault.reference-list', { workspaceId }, administrator.session)
+    ) as { items: { referenceId: string; status: string }[] };
+    expect(afterAdmin.items.find((entry) => entry.referenceId === referenceId)?.status).toBe(
+      'active'
+    );
   });
 
   it('is replaced by a rotation, and the former value is not used again', async () => {
