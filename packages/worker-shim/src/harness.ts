@@ -10,6 +10,8 @@ import {
   type HarnessCommandEnvelope,
   HarnessCommandEnvelopeReaderSchema,
   HarnessExhaustedBoundSchema,
+  type HarnessNativeConfigurationRefusal,
+  HarnessNativeConfigurationRefusalSchema,
   type HarnessRefusalReason,
   type HarnessResultEnvelope,
   HarnessResultEnvelopeSchema,
@@ -516,7 +518,7 @@ class ResidentRuntime {
               (error.retainedSessionWork === 'suspended' || error.retainedSessionWork === 'queued')
             )
               Object.assign(refusal, { retainedSessionWork: error.retainedSessionWork });
-            throw refusal;
+            throw Object.assign(refusal, nativeConfigurationOf(error));
           });
         let openCompleted = false;
         closeResident =
@@ -831,6 +833,7 @@ class ResidentRuntime {
           throw Object.assign(harnessError('dependency_failed'), {
             cause: error,
             startupFailure,
+            ...nativeConfigurationOf(error),
           });
         }
       ),
@@ -1245,9 +1248,19 @@ export class WorkerHarness {
           ? { exhaustedBound: error.exhaustedBound }
           : {}),
         ...(startupFailure ? { startupFailure } : {}),
+        ...nativeConfigurationOf(error),
       });
     }
   }
+}
+
+/** Reads which part of the person's configuration an adapter could not work with, and nothing else of its error. */
+function nativeConfigurationOf(error: unknown): {
+  nativeConfiguration?: HarnessNativeConfigurationRefusal;
+} {
+  if (!isRecord(error)) return {};
+  const { data } = HarnessNativeConfigurationRefusalSchema.safeParse(error.nativeConfiguration);
+  return data ? { nativeConfiguration: data } : {};
 }
 
 /** Retains the original start while child observations and local cleanup advance independently. */

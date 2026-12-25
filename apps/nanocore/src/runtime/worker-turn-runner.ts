@@ -2600,18 +2600,19 @@ export function createWorkerTurnRunner(deps: {
           'unknown'
         );
         if (sessionOpen.disposition !== 'succeeded') {
-          throw place.resume
+          // What is wrong in the configuration of the person says nothing about the earlier conversation.
+          throw place.resume && !sessionOpen.body.nativeConfiguration
             ? new WorkerStartRefusedError(
                 'recovery_required',
                 'The Worker could not open the earlier conversation of this Thread. Try again, or start a new Task.',
-                sessionOpen.body.startupFailure
+                sessionOpen.body
               )
             : new WorkerStartRefusedError(
                 'harness_session_open_failed',
                 source
                   ? 'The Worker could not check out its repository or open a session.'
                   : 'Worker Harness refused to open a session.',
-                sessionOpen.body.startupFailure
+                sessionOpen.body
               );
         }
         sessionOpened = true;
@@ -2878,7 +2879,7 @@ export function createWorkerTurnRunner(deps: {
           throw new WorkerStartRefusedError(
             'harness_turn_start_failed',
             'Worker Harness refused to start the Turn.',
-            turnStartResult.body.startupFailure
+            turnStartResult.body
           );
         }
         if (!activeRunRecord.interruptedByStop) activeRunRecord.instructions = 'open';

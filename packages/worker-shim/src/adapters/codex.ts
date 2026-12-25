@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { isRecord } from '@openkit/protocol';
 import {
   HARNESS_STEER_INPUT_MAX_BYTES,
+  type HarnessNativeConfigurationRefusal,
   isProtectedNativeEnvironmentName,
 } from '@openkit/worker-protocol';
 import type {
@@ -395,9 +396,32 @@ function freeMcpNames(
   );
 }
 
+/** The configuration of the person stops Codex. Only the entry names and one closed problem pass, never text of Codex. */
+class CodexConfigurationError extends Error {
+  constructor(
+    message: string,
+    readonly nativeConfiguration: HarnessNativeConfigurationRefusal
+  ) {
+    super(message);
+  }
+}
+
+/** The problems that Codex 0.169 states before any value of the file. Another text is only `invalid`. */
+const CONFIGURATION_PROBLEMS: ReadonlyArray<
+  readonly [RegExp, HarnessNativeConfigurationRefusal['problem']]
+> = [
+  [/^invalid configuration: url is not supported for stdio\s/, 'command_and_url'],
+  [/^invalid configuration: invalid transport\s/, 'no_command_or_url'],
+  [/^invalid configuration: invalid type: /, 'wrong_field_type'],
+  [
+    /^invalid configuration: \w+ is not supported for (?:stdio|streamable_http)\s/,
+    'unsupported_field',
+  ],
+];
+
 /**
  * Replaces an error text of Codex that can repeat the configuration of the person, such as the address of a server
- * with a token in it. Only the names of the MCP entries at fault pass.
+ * with a token in it.
  *
  * @param error What Codex answered to `config/read`, or to the start of a Thread.
  * @param requiredNames The MCP entries of the person that Codex must connect before a Thread starts.
@@ -405,11 +429,14 @@ function freeMcpNames(
 function withoutConfigurationText(error: unknown, requiredNames?: readonly string[]): unknown {
   if (!(error instanceof CodexRpcError)) return error;
   if (!requiredNames) {
-    const entry = /in `mcp_servers\.([A-Za-z0-9_-]{1,128})(?:\.[^`]*)?`\s*$/.exec(
-      error.message
-    )?.[1];
-    return new Error(
-      `Codex cannot read its configuration${entry ? `, because the MCP entry "${entry}" is not valid` : ''}.`
+    if (!/^(?:invalid configuration|failed to read configuration layers): /.test(error.message))
+      return new Error('Codex did not answer with its configuration.');
+    const entry =
+      /in `mcp_servers\.([A-Za-z0-9_-]{1,128})(?:\.[^`]*)?`\s*$/.exec(error.message)?.[1] ?? null;
+    const problem = CONFIGURATION_PROBLEMS.find(([text]) => text.test(error.message))?.[1];
+    return new CodexConfigurationError(
+      `Codex cannot read its configuration${entry ? `, because the MCP entry "${entry}" is not valid` : ''}.`,
+      { entry, problem: (entry && problem) || 'invalid' }
     );
   }
   const marker = 'required MCP servers failed to initialize:';
@@ -417,9 +444,14 @@ function withoutConfigurationText(error: unknown, requiredNames?: readonly strin
   if (at < 0) return error;
   const text = error.message.slice(at + marker.length);
   const named = requiredNames.filter((name) => text.includes(` ${name}: `));
-  const names = (named.length ? named : requiredNames).map((name) => `"${name}"`).join(', ');
-  return new Error(
-    `Codex did not start the Thread, because a required MCP entry of its configuration did not connect: ${names}.`
+  const names = named.length ? named : requiredNames;
+  const [first] = names;
+  return new CodexConfigurationError(
+    `Codex did not start the Thread, because a required MCP entry of its configuration did not connect: ${names.map((name) => `"${name}"`).join(', ')}.`,
+    {
+      entry: first && /^[A-Za-z0-9_-]{1,128}$/.test(first) ? first : null,
+      problem: 'required_not_connected',
+    }
   );
 }
 
@@ -1834,6 +1866,7 @@ class CodexResidentSession implements WorkerResidentSession {
       this.noteExitUnproved();
       return;
     }
+    if (error instanceof CodexConfigurationError) throw error;
     const message = error instanceof Error ? error.message : 'Codex session.open failed.';
     const withoutThread = resumeThreadId ? message.split(resumeThreadId).join('[thread]') : message;
     throw new Error(redactDiagnostic(withoutThread, secrets).slice(0, 300));

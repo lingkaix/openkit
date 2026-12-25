@@ -901,6 +901,48 @@ describe('Codex preparation warning of earlier releases', () => {
   });
 });
 
+describe('refusal of the configuration of the person', () => {
+  const nativeConfiguration = { entry: 'mine', problem: 'command_and_url' };
+  const body = { reasonCode: 'dependency_failed', nativeConfiguration };
+  const refused = (value: Record<string, unknown>) => ({
+    disposition: 'refused' as const,
+    body: value,
+  });
+
+  it.each(['session.open', 'turn.start'] as const)(
+    'carries the entry and the problem of a refused %s, and may be absent',
+    (operation) => {
+      for (const value of [
+        body,
+        { ...body, nativeConfiguration: { entry: null, problem: 'invalid' } },
+        { reasonCode: 'dependency_failed' },
+      ]) {
+        expect(isHarnessResultBodyValid(operation, refused(value))).toBe(true);
+        expect(parseHarnessResultBody(operation, refused(value))).toEqual(value);
+      }
+    }
+  );
+
+  it('refuses another operation, another reason, an open text and an unbounded name', () => {
+    for (const [operation, value] of [
+      ['session.close', body],
+      ['turn.start', { ...body, reasonCode: 'busy' }],
+      [
+        'session.open',
+        { ...body, nativeConfiguration: { entry: 'mine', problem: 'url PRIVATEVALUE' } },
+      ],
+      ['session.open', { ...body, nativeConfiguration: { ...nativeConfiguration, entry: 'a b' } }],
+      [
+        'session.open',
+        { ...body, nativeConfiguration: { ...nativeConfiguration, entry: 'x'.repeat(129) } },
+      ],
+    ] as const) {
+      expect(isHarnessResultBodyValid(operation, refused(value))).toBe(false);
+      expect(() => parseHarnessResultBody(operation, refused(value))).toThrow();
+    }
+  });
+});
+
 describe('private live-steer carriage', () => {
   it('queues references only and materializes bounded exact user text on the live exchange', () => {
     expect(HarnessOperationSchema.safeParse('turn.steer').success).toBe(true);

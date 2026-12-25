@@ -93,6 +93,61 @@ describe('a Worker that could not fetch its repository', () => {
 });
 
 /*
+ * Codex does not work with a configuration of the person that it finds invalid, or whose required MCP
+ * entry does not connect. Only the person can correct that, so the answer names the entry and the
+ * problem. A new Task would fail in the same way, also when the Thread has an earlier conversation.
+ */
+describe('a Worker that cannot use the Codex configuration of the person', () => {
+  it.each([
+    [
+      'session.open',
+      'harness_session_open_failed',
+      'command_and_url',
+      'has both a command and a url',
+    ],
+    [
+      'turn.start',
+      'harness_turn_start_failed',
+      'required_not_connected',
+      'is required, but it did not connect',
+    ],
+  ])(
+    'names the entry and the problem when %s is refused, in a new and in an earlier conversation',
+    async (operation, code, problem, words) => {
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed);
+      const expected = {
+        code,
+        message: `The Worker could not start, because the MCP entry "mine" of your Codex configuration ${words}. Correct this entry, and then send the request again.`,
+      };
+      const refuse: typeof host.answer = (command) =>
+        command.operation === operation
+          ? {
+              body: {
+                reasonCode: 'dependency_failed',
+                nativeConfiguration: { entry: 'mine', problem },
+              },
+              disposition: 'refused',
+            }
+          : undefined;
+      host.answer = refuse;
+      const first = await startTask(core, workspaceId, owner);
+      expect((await endOfTask(core, host, first, owner)).error).toMatchObject(expected);
+
+      host.answer = () => undefined;
+      const good = await startTask(core, workspaceId, owner);
+      expect((await endOfTask(core, host, good, owner)).status).toBe('completed');
+      host.answer = refuse;
+      const next = await startTask(core, workspaceId, owner, good.threadId);
+      expect((await endOfTask(core, host, next, owner)).error).toMatchObject(expected);
+      const opened = host.commands.filter((command) => command.operation === 'session.open').at(-1);
+      expect(opened?.body.resume).not.toBeNull();
+    },
+    120_000
+  );
+});
+
+/*
  * An Agent can declare a secret that the Sandbox puts into the requests of its Worker, so that the
  * Worker sees only a placeholder (legacy:docs/specs/20260703-vault_secret_injection.md). This version
  * does not offer that delivery, and the Worker never gets the secret in another way instead.

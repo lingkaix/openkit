@@ -352,7 +352,33 @@ const HarnessConfigCollisionDiagnosticSchema = z
   .strict();
 
 /**
+ * Why the runtime does not work with the configuration of the person: the MCP entry at fault, when it is known, and one closed problem. It never holds text of the runtime, because that text can repeat a value of the configuration.
+ */
+export const HarnessNativeConfigurationRefusalSchema = z
+  .object({
+    entry: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{1,128}$/)
+      .nullable(),
+    problem: z.enum([
+      'command_and_url',
+      'no_command_or_url',
+      'wrong_field_type',
+      'unsupported_field',
+      'required_not_connected',
+      'invalid',
+    ]),
+  })
+  .strict();
+
+/** The entry and the problem for which a runtime refused the configuration of the person. */
+export type HarnessNativeConfigurationRefusal = z.infer<
+  typeof HarnessNativeConfigurationRefusalSchema
+>;
+
+/**
  * Refusal body. `startupFailure` is the value-free pre-native stage and reason that a dependency-failed `turn.start` or workspace-materialization `session.open` refusal may carry.
+ * `nativeConfiguration` says which part of the person's configuration a dependency-failed `session.open` or `turn.start` could not work with.
  * `diagnostics` is read only from stored refusals of earlier releases.
  */
 export const HarnessRefusedBodySchema = z
@@ -360,6 +386,7 @@ export const HarnessRefusedBodySchema = z
     reasonCode: HarnessRefusalReasonSchema,
     diagnostics: z.tuple([HarnessConfigCollisionDiagnosticSchema]).optional(),
     exhaustedBound: HarnessExhaustedBoundSchema.optional(),
+    nativeConfiguration: HarnessNativeConfigurationRefusalSchema.optional(),
     startupFailure: WorkerStartupFailureSchema.optional(),
     retainedSessionWork: z.enum(['suspended', 'queued']).optional(),
   })
@@ -484,6 +511,9 @@ export function isHarnessResultBodyValid(
       refused.success &&
       (refused.data.diagnostics === undefined ||
         (operation === 'turn.start' && refused.data.reasonCode === 'dependency_failed')) &&
+      (refused.data.nativeConfiguration === undefined ||
+        (refused.data.reasonCode === 'dependency_failed' &&
+          (operation === 'session.open' || operation === 'turn.start'))) &&
       (refused.data.retainedSessionWork === undefined ||
         (operation === 'session.open' && refused.data.reasonCode === 'dependency_failed')) &&
       (refused.data.startupFailure === undefined ||
@@ -506,6 +536,7 @@ export const WorkerStartupFailureReaderSchema = WorkerStartupFailureSchema.safeE
 
 const HarnessRefusedBodyReaderSchema = HarnessRefusedBodySchema.extend({
   diagnostics: z.tuple([HarnessConfigCollisionDiagnosticSchema.strip()]).optional(),
+  nativeConfiguration: HarnessNativeConfigurationRefusalSchema.strip().optional(),
   startupFailure: WorkerStartupFailureReaderSchema.optional(),
 }).strip();
 const HarnessUnknownBodyReaderSchema = HarnessUnknownBodySchema.strip();
@@ -547,6 +578,12 @@ export function parseHarnessResultBody(
     const body = HarnessRefusedBodyReaderSchema.parse(result.body);
     if (body.diagnostics !== undefined && body.reasonCode !== 'dependency_failed')
       throw new Error('Harness configuration warning requires a turn.start dependency refusal.');
+    if (
+      body.nativeConfiguration !== undefined &&
+      (body.reasonCode !== 'dependency_failed' ||
+        (operation !== 'session.open' && operation !== 'turn.start'))
+    )
+      throw new Error('A native configuration refusal requires a dependency refusal of a start.');
     if (
       body.retainedSessionWork !== undefined &&
       (operation !== 'session.open' || body.reasonCode !== 'dependency_failed')

@@ -1,5 +1,7 @@
 import {
   type GitFailureExplanation,
+  type HarnessNativeConfigurationRefusal,
+  HarnessNativeConfigurationRefusalSchema,
   type WorkerStartupFailure,
   WorkerStartupFailureSchema,
 } from '@openkit/worker-protocol';
@@ -24,19 +26,43 @@ function adviceOf({ stage, reason, explanation }: WorkerStartupFailure): string 
   }
 }
 
+const CONFIGURATION_PROBLEMS: Record<HarnessNativeConfigurationRefusal['problem'], string> = {
+  command_and_url: 'has both a command and a url',
+  no_command_or_url: 'has no command and no url',
+  wrong_field_type: 'has a field with a value of the wrong type',
+  unsupported_field: 'has a field that Codex does not support for this kind of entry',
+  required_not_connected: 'is required, but it did not connect',
+  invalid: 'is not valid',
+};
+
+/** Says what a person must correct in their own Codex configuration. A new Task fails in the same way. */
+function configurationSentence({ entry, problem }: HarnessNativeConfigurationRefusal): string {
+  const [subject, object] = entry
+    ? [`the MCP entry "${entry}" of your Codex configuration`, 'this entry']
+    : ['your Codex configuration', 'the configuration'];
+  return `The Worker could not start, because ${subject} ${CONFIGURATION_PROBLEMS[problem]}. Correct ${object}, and then send the request again.`;
+}
+
 /** A Harness refused before its Worker ran. It keeps what the Worker saw when its fetch failed. */
 export class WorkerStartRefusedError extends OperationError {
   readonly explanation: GitFailureExplanation | undefined;
 
   /**
    * @param refused What did not happen, as one sentence.
-   * @param failure The part of the refusal that names the step and the reason, when it has one.
+   * @param body The refusal. It can name the step and the reason, or the entry of the person's configuration that is wrong.
    */
-  constructor(code: string, refused: string, failure: unknown) {
-    const { data } = WorkerStartupFailureSchema.safeParse(failure);
+  constructor(code: string, refused: string, body: Readonly<Record<string, unknown>>) {
+    const { data } = WorkerStartupFailureSchema.safeParse(body.startupFailure);
+    const configuration = HarnessNativeConfigurationRefusalSchema.safeParse(
+      body.nativeConfiguration
+    ).data;
     super(
       code,
-      data ? `${refused} (${data.stage}: ${data.reason})${adviceOf(data)}` : refused,
+      configuration
+        ? configurationSentence(configuration)
+        : data
+          ? `${refused} (${data.stage}: ${data.reason})${adviceOf(data)}`
+          : refused,
       409
     );
     this.explanation = data?.explanation;

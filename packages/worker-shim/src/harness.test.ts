@@ -6447,7 +6447,10 @@ describe('Worker Harness resident AgentSessions', () => {
     const receipt = await f.send('turn.start', f.startBody(sessionId, turnId));
     expect(receipt).toMatchObject({
       disposition: 'refused',
-      body: { reasonCode: 'dependency_failed' },
+      body: {
+        reasonCode: 'dependency_failed',
+        nativeConfiguration: { entry: 'mine', problem: 'required_not_connected' },
+      },
     });
     const final = f.integration.finalStatuses.at(-1);
     expect(final?.body.diagnostics?.native).toBe(
@@ -6456,6 +6459,32 @@ describe('Worker Harness resident AgentSessions', () => {
     expect(JSON.stringify([receipt, f.integration.finalStatuses])).not.toContain('PRIVATEVALUE');
     await f.send('session.close', f.selector(sessionId));
   }, 60_000);
+
+  it.each([
+    ['command_and_url', 'command = "/bin/true"\nurl = "http://127.0.0.1:9/PRIVATEVALUE"\n'],
+    ['no_command_or_url', 'startup_timeout_sec = 5\n'],
+    ['wrong_field_type', 'command = "/bin/true"\nargs = "PRIVATEVALUE"\n'],
+    ['unsupported_field', 'url = "http://127.0.0.1:9/x"\nbearer_token = "PRIVATEVALUE"\n'],
+    ['invalid', 'command = "/bin/true"\ndefault_tools_approval_mode = "PRIVATEVALUE"\n'],
+    ['invalid', 'command = "PRIVATEVALUE\n', null],
+  ])(
+    'names the MCP entry of the person that Codex finds invalid, without its values: %s, %s',
+    async (problem, fields, entry: string | null = 'mine') => {
+      const f = harnessFixture({ adapterId: 'codex' });
+      const adapter = createCodexResidentAdapter({ binaryPath: codexBinary() });
+      vi.spyOn(f.fake.adapter, 'openSession').mockImplementation((input) => {
+        writeFileSync(join(input.stateRoot, 'config.toml'), `[mcp_servers.mine]\n${fields}`);
+        return adapter.openSession(input);
+      });
+      const receipt = await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
+      expect(receipt).toMatchObject({ disposition: 'refused' });
+      expect(receipt.body).toEqual({
+        reasonCode: 'dependency_failed',
+        nativeConfiguration: { entry, problem },
+      });
+    },
+    60_000
+  );
 
   it('keeps a pending binding non-reusable after a refused first native Turn', async () => {
     const f = harnessFixture();
