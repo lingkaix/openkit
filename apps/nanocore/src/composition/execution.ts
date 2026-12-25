@@ -450,7 +450,6 @@ export function createExecutionModule(
         () => {
           if (
             !isWorkspaceOperationAuthorized(admission, actor, replaceNow.workspaceId, {
-              authentication: 'deployment-admin',
               mutating: true,
               policyOperation: 'workspace.configure',
             })

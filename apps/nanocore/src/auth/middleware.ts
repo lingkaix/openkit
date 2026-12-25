@@ -16,7 +16,6 @@ import {
 } from './identity.js';
 import { isLoopbackHost } from './loopback-host.js';
 import { NANOHOST_TRANSPORT_TOKEN_SCOPE } from './nanohost-transport-token.js';
-import type { WorkspaceAccess } from './operation-authorizer.js';
 import { permitsRemoteMcp } from './operation-authorizer.js';
 
 /**
@@ -42,8 +41,6 @@ export interface AuthVariables {
   actor: Actor;
   /** Trusted actorless bootstrap admission after secure transport and ordinary credential refusal. */
   bootstrapSecretAdmission?: true;
-  /** Optional centralized Workspace authorization result for the current operation. */
-  workspaceAccess?: WorkspaceAccess;
 }
 
 /**

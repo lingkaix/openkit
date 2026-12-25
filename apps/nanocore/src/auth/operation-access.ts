@@ -9,12 +9,6 @@ export interface PublicOperationAccess {
   readonly mutating: boolean;
   /** The operation that Policy decides on. */
   readonly policyOperation: ProductOperation;
-  /** Who authenticates the caller. Absence means the access of a person to the Workspace. */
-  readonly authentication?:
-    | 'bootstrap-secret'
-    | 'canonical-user'
-    | 'deployment-admin'
-    | 'gateway-actor';
 }
 
 // These are defaults on the original operation, including its non-HTTP projections.

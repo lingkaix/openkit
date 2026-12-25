@@ -112,27 +112,6 @@ export interface WorkspaceAuthorityOptions {
   readonly onEvaluation?: (event: WorkspaceAuthorityEvaluation) => void;
 }
 
-/** Authorized Workspace context exposed to one guarded handler. */
-export type WorkspaceAccess =
-  | {
-      /** Single-Workspace authorization result. */
-      readonly kind: 'workspace';
-      /** Canonical authorized Workspace id. */
-      readonly workspaceId: string;
-      /** Whether the actor is the actual registry owner; eligibility has no owner ceiling. */
-      readonly isOwner: boolean;
-      /** Product operation allowed by the policy adapter. */
-      readonly policyOperation: ProductOperation;
-    }
-  | {
-      /** Multi-Workspace collection authorization result. */
-      readonly kind: 'workspace-set';
-      /** Canonical authorized Workspace ids. */
-      readonly workspaceIds: string[];
-      /** Product operation allowed for every returned Workspace. */
-      readonly policyOperation: ProductOperation;
-    };
-
 /** One successful single-Workspace policy result. */
 interface AuthorizedWorkspace {
   /** Actual ownership identity; this does not grant a permission tier. */

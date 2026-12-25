@@ -182,7 +182,6 @@ export function createWorkerEnvironmentOperations(
         }
         if (
           !isWorkspaceOperationAuthorized(admission, context.actor, context.workspaceId, {
-            authentication: 'deployment-admin',
             mutating,
             policyOperation: mutating ? 'workspace.configure' : 'workspace.read',
           })

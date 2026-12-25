@@ -409,7 +409,6 @@ async function requireWorkspaceAuthority(
     () => {
       if (
         !isWorkspaceOperationAuthorized(admission, actor, workspaceId, {
-          authentication: 'deployment-admin',
           mutating: true,
           policyOperation: 'workspace.configure',
         })
