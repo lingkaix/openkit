@@ -136,7 +136,7 @@ const adapters = [
   {
     name: 'budget Anthropic',
     provider: anthropicProvider,
-    model: 'claude-sonnet-4-5',
+    model: 'claude-opus-4-5',
     kind: 'budget',
   },
   {
@@ -381,7 +381,7 @@ describe('stock serialized canonical effort delivery', () => {
     it.each(paths)(
       `shipped OpenRouter stock ${effort} control in $endpoint stream=$stream`,
       async (path) => {
-        const f = transport(openrouterProvider, 'cohere/north-mini-code:free');
+        const f = transport(openrouterProvider, 'nvidia/nemotron-3-ultra-550b-a55b:free');
         expect(f.models.getModel(f.provider.id, f.config.models[0]!)).toHaveProperty(
           'api',
           'openai-completions'
@@ -628,7 +628,7 @@ describe('stock serialized canonical effort delivery', () => {
   it.each(paths)(
     'pins accepted Anthropic cap/temperature consequence in $endpoint stream=$stream',
     async (path) => {
-      const body = await send(transport(anthropicProvider, 'claude-sonnet-4-5'), path, 'low');
+      const body = await send(transport(anthropicProvider, 'claude-opus-4-5'), path, 'low');
       expect(body).toHaveProperty('max_tokens', 3048);
       expect(body).toHaveProperty('thinking.budget_tokens', 2024);
       expect(body).not.toHaveProperty('temperature');

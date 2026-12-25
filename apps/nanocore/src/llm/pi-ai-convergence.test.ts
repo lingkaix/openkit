@@ -1328,6 +1328,7 @@ it.each([false, true])(
           call_id: 'call_lookup',
           name: 'lookup',
           arguments: '{"q":"a"}',
+          status: 'completed',
         },
         {
           type: 'function_call_output',

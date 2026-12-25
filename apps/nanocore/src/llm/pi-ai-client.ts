@@ -1054,15 +1054,34 @@ export class PiAiGatewayClient {
       });
       api = template.provider;
     } else {
-      if (!provider.baseUrl) {
+      const adapterProvider = this.lookupAdapterProvider(provider);
+      const baseUrl = provider.baseUrl ?? adapterProvider?.baseUrl ?? null;
+      if (!baseUrl) {
         return null;
       }
 
+      const nativeVendor =
+        adapterProvider?.id === 'anthropic' || adapterProvider?.id === 'google'
+          ? adapterProvider.id
+          : null;
+      const useNativeVendorApi =
+        nativeVendor !== null &&
+        (DROPPED_VENDOR_NATIVE_MODELS[nativeVendor].has(modelId) ||
+          !provider.baseUrl ||
+          (adapterProvider?.baseUrl !== undefined &&
+            trimTrailingSlashes(provider.baseUrl) ===
+              trimTrailingSlashes(adapterProvider.baseUrl)));
+      const vendorApi = useNativeVendorApi
+        ? nativeVendor === 'anthropic'
+          ? 'anthropic-messages'
+          : 'google-generative-ai'
+        : null;
       // Unknown xAI APIs use the existing Chat transport; either public format maps through stock IR.
       const apiName =
-        provider.gatewayCapabilities.responses === 'native' && provider.adapterId !== 'xai'
+        vendorApi ??
+        (provider.gatewayCapabilities.responses === 'native' && provider.adapterId !== 'xai'
           ? 'openai-responses'
-          : 'openai-completions';
+          : 'openai-completions');
       const effective = resolveEffectiveModelMetadata(metadataProfile(provider), modelId);
       const context = effective.limit?.context;
       if (typeof context !== 'number') {
@@ -1073,7 +1092,7 @@ export class PiAiGatewayClient {
         modelId,
         {
           api: apiName,
-          baseUrl: provider.baseUrl,
+          baseUrl,
           contextWindow: context,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           id: modelId,
@@ -1085,7 +1104,12 @@ export class PiAiGatewayClient {
         },
         false
       );
-      api = apiName === 'openai-responses' ? openAIResponsesApi() : openAICompletionsApi();
+      api =
+        vendorApi && adapterProvider
+          ? adapterProvider
+          : apiName === 'openai-responses'
+            ? openAIResponsesApi()
+            : openAICompletionsApi();
     }
 
     this.models.setProvider(
@@ -1107,6 +1131,23 @@ export class PiAiGatewayClient {
     );
 
     return applied;
+  }
+
+  /**
+   * Finds the stock adapter provider for an OpenKit provider config.
+   *
+   * @param provider Resolved provider instance.
+   * @returns Matching stock adapter provider, or null for custom endpoints without one.
+   */
+  private lookupAdapterProvider(provider: ResolvedLLMProviderConfig): Provider | null {
+    for (const providerId of this.lookupProviderIds(provider)) {
+      const adapterProvider = this.adapterProviders.get(providerId);
+      if (adapterProvider) {
+        return adapterProvider;
+      }
+    }
+
+    return null;
   }
 
   /**
@@ -5178,6 +5219,13 @@ function adapterCostRates(cost: Model<string>['cost']): {
   }
   return rates;
 }
+
+/** Stock vendor models dropped between pi-ai 1.5.2 and 1.11.0 that keep their native vendor format at any baseUrl (DA-1). */
+const DROPPED_VENDOR_NATIVE_MODELS: Readonly<Record<'anthropic' | 'google', ReadonlySet<string>>> =
+  {
+    anthropic: new Set(['claude-sonnet-4-5', 'claude-sonnet-4-5-20250929']),
+    google: new Set(['gemini-2.5-computer-use-preview-10-2025', 'gemini-3.1-flash-lite-preview']),
+  };
 
 /** Removes trailing slashes so URL comparisons ignore a lone slash difference. */
 function trimTrailingSlashes(url: string): string {

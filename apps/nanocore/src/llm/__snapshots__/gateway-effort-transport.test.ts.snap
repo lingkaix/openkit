@@ -16,10 +16,10 @@ exports[`stock serialized canonical effort delivery > adaptive Anthropic omitted
 
 exports[`stock serialized canonical effort delivery > adaptive Anthropic omitted effort preserves native serialization in responses stream=true 1`] = `"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"Hello"}],"max_tokens":1000,"stream":true,"temperature":0.5}"`;
 
-exports[`stock serialized canonical effort delivery > budget Anthropic omitted effort preserves native serialization in chat stream=false 1`] = `"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"Hello"}],"max_tokens":1000,"stream":true,"temperature":0.5}"`;
+exports[`stock serialized canonical effort delivery > budget Anthropic omitted effort preserves native serialization in chat stream=false 1`] = `"{"model":"claude-opus-4-5","messages":[{"role":"user","content":"Hello"}],"max_tokens":1000,"stream":true,"temperature":0.5}"`;
 
-exports[`stock serialized canonical effort delivery > budget Anthropic omitted effort preserves native serialization in chat stream=true 1`] = `"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"Hello"}],"max_tokens":1000,"stream":true,"temperature":0.5}"`;
+exports[`stock serialized canonical effort delivery > budget Anthropic omitted effort preserves native serialization in chat stream=true 1`] = `"{"model":"claude-opus-4-5","messages":[{"role":"user","content":"Hello"}],"max_tokens":1000,"stream":true,"temperature":0.5}"`;
 
-exports[`stock serialized canonical effort delivery > budget Anthropic omitted effort preserves native serialization in responses stream=false 1`] = `"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"Hello"}],"max_tokens":1000,"stream":true,"temperature":0.5}"`;
+exports[`stock serialized canonical effort delivery > budget Anthropic omitted effort preserves native serialization in responses stream=false 1`] = `"{"model":"claude-opus-4-5","messages":[{"role":"user","content":"Hello"}],"max_tokens":1000,"stream":true,"temperature":0.5}"`;
 
-exports[`stock serialized canonical effort delivery > budget Anthropic omitted effort preserves native serialization in responses stream=true 1`] = `"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"Hello"}],"max_tokens":1000,"stream":true,"temperature":0.5}"`;
+exports[`stock serialized canonical effort delivery > budget Anthropic omitted effort preserves native serialization in responses stream=true 1`] = `"{"model":"claude-opus-4-5","messages":[{"role":"user","content":"Hello"}],"max_tokens":1000,"stream":true,"temperature":0.5}"`;

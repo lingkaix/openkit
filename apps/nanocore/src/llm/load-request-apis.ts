@@ -25,6 +25,7 @@ export const REQUEST_SERVING_API_MODULES = {
   'anthropic-messages': () => import('@earendil-works/pi-ai/api/anthropic-messages'),
   'google-generative-ai': () => import('@earendil-works/pi-ai/api/google-generative-ai'),
   'openai-codex-responses': () => import('@earendil-works/pi-ai/api/openai-codex-responses'),
+  'openrouter-chat-images': () => import('@earendil-works/pi-ai/api/openrouter-chat-images'),
   'openrouter-images': () => import('@earendil-works/pi-ai/api/openrouter-images'),
   'typesafe-system-one': () => import('@earendil-works/pi-ai/api/typesafe-system-one'),
 } as const;
