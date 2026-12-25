@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import type { Dirent } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
@@ -117,15 +118,38 @@ function inThread(core: Core, threadId: string) {
   return { call, ask, frame, post, send, items };
 }
 
+const isGone = (error: unknown): boolean =>
+  typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
+
 /** Every file of the deployment that holds a text, by its path. A database holds messages, not files. */
 async function filesWith(core: Core, text: string): Promise<string[]> {
   const found: string[] = [];
-  for (const entry of await readdir(core.dataRoot, { recursive: true, withFileTypes: true })) {
-    const path = join(entry.parentPath, entry.name);
-    if (!entry.isFile() || /\.sqlite|\.db/.test(entry.name)) continue;
-    const bytes = await readFile(path).catch(() => null);
-    if (bytes?.includes(text)) found.push(path.slice(core.dataRoot.length + 1));
+  async function walk(directory: string): Promise<void> {
+    let entries: Dirent[];
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch (error) {
+      if (directory !== core.dataRoot && isGone(error)) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        await walk(path);
+        continue;
+      }
+      if (!entry.isFile() || /\.sqlite|\.db/.test(entry.name)) continue;
+      let bytes: Buffer;
+      try {
+        bytes = await readFile(path);
+      } catch (error) {
+        if (isGone(error)) continue;
+        throw error;
+      }
+      if (bytes.includes(text)) found.push(path.slice(core.dataRoot.length + 1));
+    }
   }
+  await walk(core.dataRoot);
   return found;
 }
 
