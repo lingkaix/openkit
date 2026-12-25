@@ -10,7 +10,7 @@ This directory owns the start and the end of the NanoCore process: boot phases, 
 2. Prepare the databases with `../storage/boot-preparation.ts`. This is the only database work on the Main thread. It runs before the storage worker starts.
 3. Load the policy kernel, open the Vault and ensure the local person.
 4. Compose the owner modules with `../composition/compose.ts` and run the `recover()` step of each module.
-5. Open the listeners, then run the `start()` step of each module. While modules are starting, `/health` and `/api/health` answer `503` with `{"status":"starting","service":"nanocore"}` and mutating product work returns `503` (`startup.in_progress`); once every module `start()` returns, health answers `200` (`ok`) and product work opens.
+5. Open the listeners, then run the `start()` step of each module. While modules are starting, `/health` and `/api/health` answer `503` with `{"status":"starting","service":"nanocore"}`, mutating product work returns `503` with error code `product_work_unavailable`, and `diagnostics.app` reports `startup.in_progress` on `subsystems.scheduler` with `acceptingProductWork: false`; once every module `start()` returns, health answers `200` (`ok`) and product work opens.
 
 Shutdown closes the listeners, stops the modules, locks the Vault, writes the Audit record, closes the storage worker and releases the lock. A deadline ends the process when one of these steps does not finish.
 

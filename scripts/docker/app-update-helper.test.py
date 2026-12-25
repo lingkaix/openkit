@@ -5554,6 +5554,163 @@ class PrepareBindingEligibilityTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_starting_forever_rolls_back_before_job_timeout_with_advancing_clock(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            clock = [1_000_000.0]
+            effects = RecordingEffects()
+            original_run = effects.run
+
+            def timed_run(argv, timeout=None):
+                result = original_run(argv, timeout=timeout)
+                if argv[:2] == ["docker", "pull"]:
+                    clock[0] += 900.0
+                elif argv[:2] == ["docker", "stop"] and not effects.replaced:
+                    clock[0] += 300.0
+                elif effects.replaced and argv[:2] in (["docker", "inspect"], ["docker", "exec"]):
+                    clock[0] += 4.0
+                return result
+
+            def timed_sleep(seconds: float) -> None:
+                clock[0] += max(float(seconds), 2.0)
+                effects.sleep_calls += 1
+
+            effects.run = timed_run
+            effects.sleep = timed_sleep
+            config_path, effects, _code, prepared = _prepare(
+                module, root, effects=effects, now=lambda: clock[0]
+            )
+            invoke(
+                module,
+                {
+                    "maintenanceConsent": True,
+                    "op": "start",
+                    "requestId": prepared["requestId"],
+                },
+                config_path,
+                effects=effects,
+                now=lambda: clock[0],
+            )
+            effects.candidate_starting_ticks = 10_000
+            apply_started = clock[0]
+            body = invoke(
+                module,
+                {},
+                config_path,
+                effects=effects,
+                now=lambda: clock[0],
+                extra_argv=["--apply", prepared["requestId"]],
+                stdin_bytes=b"",
+            )[1]
+            elapsed = clock[0] - apply_started
+            self.assertEqual(body["stage"], "failed", body)
+            self.assertEqual(body["previousAppRestored"], True, body)
+            # Must roll back well before jobTimeoutSeconds (1800), leaving the full rollback reserve.
+            self.assertLessEqual(elapsed, 1800.0 - 390.0, f"elapsed={elapsed}s exceeded rollback-safe job budget")
+            self.assertGreater(effects.sleep_calls, 10)
+
+    def test_silent_candidate_with_slow_rounds_gives_up_at_ready_timeout_on_clock(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            clock = [1_000_000.0]
+            effects = RecordingEffects()
+            original_run = effects.run
+
+            def timed_run(argv, timeout=None):
+                result = original_run(argv, timeout=timeout)
+                if effects.replaced and argv[:2] in (["docker", "inspect"], ["docker", "exec"]):
+                    clock[0] += 5.0
+                return result
+
+            def timed_sleep(seconds: float) -> None:
+                clock[0] += float(seconds)
+                effects.sleep_calls += 1
+
+            effects.run = timed_run
+            effects.sleep = timed_sleep
+            config_path, effects, _code, prepared = _prepare(
+                module, root, effects=effects, now=lambda: clock[0], readyTimeoutSeconds=45
+            )
+            invoke(
+                module,
+                {
+                    "maintenanceConsent": True,
+                    "op": "start",
+                    "requestId": prepared["requestId"],
+                },
+                config_path,
+                effects=effects,
+                now=lambda: clock[0],
+            )
+            effects.candidate_unready_ticks = 10_000
+            apply_started = clock[0]
+            body = invoke(
+                module,
+                {},
+                config_path,
+                effects=effects,
+                now=lambda: clock[0],
+                extra_argv=["--apply", prepared["requestId"]],
+                stdin_bytes=b"",
+            )[1]
+            elapsed = clock[0] - apply_started
+            self.assertEqual(body["stage"], "failed", body)
+            self.assertEqual(body["previousAppRestored"], True, body)
+            # Each round takes ~11s; must give up once 45s passes on the clock, not after 45 rounds (~495s).
+            self.assertLessEqual(elapsed, 70.0, f"silent Core waited {elapsed}s instead of ~45s")
+            self.assertLessEqual(effects.sleep_calls, 6)
+
+    def test_little_job_time_left_still_allows_normal_ready_timeout_window(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            clock = [1_000_000.0]
+            effects = RecordingEffects()
+            original_run = effects.run
+
+            def timed_run(argv, timeout=None):
+                result = original_run(argv, timeout=timeout)
+                if argv[:2] == ["docker", "pull"]:
+                    clock[0] += 1500.0
+                return result
+
+            def timed_sleep(seconds: float) -> None:
+                clock[0] += float(seconds)
+                effects.sleep_calls += 1
+                if effects.replaced and effects.candidate_unready_ticks > 0:
+                    effects.candidate_unready_ticks -= 1
+
+            effects.run = timed_run
+            effects.sleep = timed_sleep
+            config_path, effects, _code, prepared = _prepare(
+                module, root, effects=effects, now=lambda: clock[0], readyTimeoutSeconds=45
+            )
+            invoke(
+                module,
+                {
+                    "maintenanceConsent": True,
+                    "op": "start",
+                    "requestId": prepared["requestId"],
+                },
+                config_path,
+                effects=effects,
+                now=lambda: clock[0],
+            )
+            effects.candidate_unready_ticks = 5
+            body = invoke(
+                module,
+                {},
+                config_path,
+                effects=effects,
+                now=lambda: clock[0],
+                extra_argv=["--apply", prepared["requestId"]],
+                stdin_bytes=b"",
+            )[1]
+            self.assertEqual(body["stage"], "succeeded", body)
+            self.assertEqual(body["previousAppRestored"], False, body)
+
 
 if __name__ == "__main__":
     unittest.main()

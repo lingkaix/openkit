@@ -63,6 +63,9 @@ PREPARE_TTL_SECONDS = 600
 LAUNCH_UNKNOWN_AFTER_SECONDS = 30
 JOB_TIMEOUT_SECONDS = 1800
 READY_TIMEOUT_SECONDS = 45
+# Reserve for _restore_previous worst-case Docker limits (ps 15s + stop 60s + writer-check 45s +
+# rename 30s + rename 120s + start 120s = 390s) plus 30s headroom for Web digest and receipt writes.
+ROLLBACK_RESERVE_SECONDS = 420
 SCHEMA_VERSION = 1
 IN_PROGRESS_STAGES = frozenset({"launching", "applying", "verifying"})
 TERMINAL_STAGES = frozenset({"succeeded", "failed", "unknown", "recovery_required"})
@@ -946,7 +949,11 @@ class AppUpdateHelper:
                     return True, current
             return False, None
 
-        ready, current = self._wait_until_ready(name, check)
+        ready, current = self._wait_until_ready(
+            name,
+            check,
+            job_deadline=self.now() + float(self.config["jobTimeoutSeconds"]),
+        )
         if ready and current is not None:
             self._assert_configured_deployment_bindings(current, image)
             return
@@ -989,7 +996,11 @@ class AppUpdateHelper:
                 return True, True
             return False, None
 
-        ready, healthy = self._wait_until_ready(original_id, check)
+        ready, healthy = self._wait_until_ready(
+            original_id,
+            check,
+            job_deadline=self.now() + float(self.config["jobTimeoutSeconds"]),
+        )
         if ready and healthy is True:
             return not running
         raise HelperError("app_update_recovery_required", "The original App did not return to a healthy state.")
@@ -1197,6 +1208,7 @@ class AppUpdateHelper:
         return project_status(receipt)
 
     def apply(self, request_id: str) -> Dict[str, Any]:
+        job_started_at = self.now()
         lock_handle = self._acquire_lock()
         try:
             receipt = self._load_receipt(request_id, missing_code="app_update_recovery_required")
@@ -1307,7 +1319,12 @@ class AppUpdateHelper:
                     )
                 set_stage(receipt, "verifying")
                 self._write_receipt(receipt)
-                boot = self._verify(receipt, candidate, previous_readiness)
+                boot = self._verify(
+                    receipt,
+                    candidate,
+                    previous_readiness,
+                    job_deadline=job_started_at + float(self.config["jobTimeoutSeconds"]),
+                )
                 receipt["candidateBoot"] = boot
                 if not isinstance(boot, dict) or not BOOT_ID_RE.match(str(boot.get("bootId") or "")):
                     raise HelperError(
@@ -2422,30 +2439,51 @@ class AppUpdateHelper:
         self,
         container_ref: str,
         check: Callable[[Dict[str, Any]], Tuple[bool, Any]],
+        *,
+        job_deadline: float,
+        rollback_reserve: float = 0.0,
     ) -> Tuple[bool, Any]:
-        """Wait for a container to become ready, extending the wait while Core answers starting."""
-        ready_timeout = int(self.config["readyTimeoutSeconds"])
-        max_wait = max(ready_timeout, int(self.config["jobTimeoutSeconds"]))
+        """Wait for a container to become ready, extending on starting only within the rollback-safe job clock."""
+        ready_timeout = float(self.config["readyTimeoutSeconds"])
+        starting_deadline = job_deadline - rollback_reserve
+        wait_started_at = self.now()
+        silent_since = wait_started_at
         unready_attempts = 0
-        total_waited = 0
+        starting_attempts = 0
+        max_starting_attempts = max(0, int(starting_deadline - wait_started_at))
         while True:
             current = self._inspect_container(container_ref)
             done, value = check(current)
             if done:
                 return True, value
-            if total_waited >= max_wait:
+            now = self.now()
+            if now >= job_deadline:
                 return False, value
-            if self._container_core_starting(container_ref, current):
+            can_extend_starting = now < starting_deadline and starting_attempts < max_starting_attempts
+            if can_extend_starting and self._container_core_starting(container_ref, current):
                 unready_attempts = 0
+                starting_attempts += 1
+                silent_since = self.now()
+                if silent_since >= starting_deadline:
+                    return False, value
             else:
-                if unready_attempts >= ready_timeout:
+                if starting_attempts > 0 and now >= starting_deadline:
+                    return False, value
+                after_probe = self.now()
+                if (after_probe - silent_since) >= ready_timeout or unready_attempts >= ready_timeout:
                     return False, value
                 unready_attempts += 1
-            total_waited += 1
+            if self.now() >= job_deadline:
+                return False, value
             self._sleep(1)
 
     def _verify(
-        self, receipt: Dict[str, Any], candidate: Mapping[str, Any], previous_readiness: Mapping[str, Any]
+        self,
+        receipt: Dict[str, Any],
+        candidate: Mapping[str, Any],
+        previous_readiness: Mapping[str, Any],
+        *,
+        job_deadline: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Require candidate identity, retained data and readiness without new capability blocks."""
         previous = receipt.get("previousBoot")
@@ -2465,7 +2503,17 @@ class AppUpdateHelper:
                 return True, (observed[0], observed[1], identity)
             return False, None
 
-        ready, result = self._wait_until_ready(self.config["containerName"], check)
+        effective_deadline = (
+            job_deadline
+            if job_deadline is not None
+            else self.now() + float(self.config["jobTimeoutSeconds"])
+        )
+        ready, result = self._wait_until_ready(
+            self.config["containerName"],
+            check,
+            job_deadline=effective_deadline,
+            rollback_reserve=float(ROLLBACK_RESERVE_SECONDS),
+        )
         if not ready or result is None:
             raise RuntimeError("candidate boot observation is missing")
         boot, parsed, running_identity = result

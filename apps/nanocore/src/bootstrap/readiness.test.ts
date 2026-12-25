@@ -94,7 +94,7 @@ describe('boot readiness computation', () => {
           reasons: [
             {
               code: 'startup.in_progress',
-              message: 'NanoCore is starting its modules.',
+              message: 'NanoCore is starting. Try again in a moment.',
               blocks: ['product_work'],
             },
           ],
