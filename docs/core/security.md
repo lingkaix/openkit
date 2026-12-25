@@ -105,7 +105,7 @@ Security is not a separate subsystem. It is a set of properties that Identity, P
     - An authorized stop of monitoring records its alarm first. A loss of monitoring that is discovered later records a gap outcome.
     - Acknowledging a finding does not resolve the exposure. An exception keeps its review obligation and its expiry.
     - Authority checks fail closed, and required gates fail to block or escalation.
-    - Inert deception assets make otherwise unexplained use detectable. Continuous self-attack finds failures before adversaries. Confirmed findings become replay tests and reviewed deterministic defenses.
+    - Continuous self-attack finds failures before adversaries. Confirmed findings become replay tests and reviewed deterministic defenses.
 
 14. **Editable defaults, scoped administration.** Security Policy ships as working defaults that administrators may change within their own scope. No author can widen authority beyond their own ([Policy](policy.md)).
 
@@ -236,6 +236,7 @@ OpenKit does not claim absolute security. It aims to bound the harm from any sin
 | A tool-definition hold catches changed interfaces, not changed behavior behind the same interface. | Behavior cannot be verified statically. | Extension identity, digests and review of new versions. |
 | Audience bounds make agents say less in shared conversations. | Leaking one member's data into a room is worse. | People can ask in a private conversation. |
 | Matching is only as good as the feeds and the inventory. Counting unknown reachability as reachable adds noise. | Missing a known exploited flaw is worse than noise. | Stated coverage gaps; reasoned `not affected` dispositions. |
+| Advisory and audit scans are periodic. | Continuous scanning costs too much for most deployments. | Exploitation signals run more often. |
 | A sudden crash, a storage failure or a credential expiring naturally can stop monitoring before it raises an alarm. | No process can raise an alarm about its own sudden loss. | Gap outcomes on recovery; alarm-first only for authorized stops. |
 | A single-administrator deployment has no separation of duties. | Small teams are a primary audience. | Audit and alarm-first stop still apply. |
 | A malicious administrator, a compromised host or a compromised Provider is not prevented. | They sit outside the product boundary. | Audit; operator hardening; per-route Provider choice. |

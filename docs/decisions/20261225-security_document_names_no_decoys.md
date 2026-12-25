@@ -4,7 +4,7 @@ id: security_document_names_no_decoys
 date: "2026-12-25"
 level: L2
 decider: SUPERVISOR, as the design channel of the engineer
-ruling: "Instruction of 2026-12-25 05:10Z to the primary of the access track: remove both lines about decoys from docs/core/security.md"
+ruling: "SUP-DECOY-WORDS-1225"
 discussion: "A comparison of the product with an earlier release found that the security document describes decoys that no code provides"
 supersedes: none
 ---
@@ -25,7 +25,7 @@ Engineering Doctrine D-P5, D-P6 and D-P13.
 
 ## Choice
 
-The sentences about decoys leave the document. No numbered promise names decoys, so no promise changes.
+The sentences that say or assume that decoys work leave the document. No promise with an A-SEC number names decoys, so no numbered promise changes. Two of the numbered principles did: principle 13 loses its sentence about them. Principle 15 keeps its words "Deception and testing stay inside systems the operator owns", because they set a limit and claim no protection. The row about periodic scans stays without its half about decoys, because it is the limit of the promise about advisory feeds that still stands.
 
 ## Premises
 
@@ -33,8 +33,9 @@ The sentences about decoys leave the document. No numbered promise names decoys,
 
 ## Effects
 
+- `docs/core/security.md`, principle 13: the sentence about inert deception assets ends.
 - `docs/core/security.md`, Defense Loop, step 3: the item about inert deception assets ends.
-- `docs/core/security.md`, Limits And Trade-offs: two rows end, the one about periodic scans, whose mitigation relied on decoys, and the one about decoys touched by legitimate work.
+- `docs/core/security.md`, Limits And Trade-offs: the row about decoys touched by legitimate work ends, and the row about periodic scans no longer names decoys.
 
 ## Reasoning
 
