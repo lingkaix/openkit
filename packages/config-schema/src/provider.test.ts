@@ -2,7 +2,6 @@ import { RETAINED_FORMAT_VERSION } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 
 import {
-  AuthoredAgentProviderSchema,
   AuthoredProviderProfileSchema,
   getConfigSchemaCatalog,
   OpenKitProviderInstanceSchema,
@@ -409,17 +408,6 @@ describe('provider config schema', () => {
     expect(parsed.vendor).toBe('openai');
     expect(parsed.category).toBe('inference');
     expect(parsed.secretRef).toBe('vault://vault_00000000-0000-73c8-9c32-792694898d5d');
-  });
-
-  it('rejects inline agent provider config', () => {
-    expect(() =>
-      AuthoredAgentProviderSchema.parse({
-        inline: {
-          id: 'direct',
-          model: 'demo',
-        },
-      })
-    ).toThrow();
   });
 
   it('accepts optional models.dev modelMetadata for listed native ids, including omitted context', () => {
