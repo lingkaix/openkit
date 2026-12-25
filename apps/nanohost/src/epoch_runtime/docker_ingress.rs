@@ -293,7 +293,9 @@ impl DockerIngress {
             if !startup_closed_cleanly {
                 return Err("Docker admission startup unproved");
             }
-            state.entries.insert(name.to_owned(), Incarnation::default());
+            state
+                .entries
+                .insert(name.to_owned(), Incarnation::default());
         }
         Self::joined_mutations(state, name)
     }
@@ -303,10 +305,12 @@ impl DockerIngress {
             .entries
             .get(name)
             .ok_or("Docker admission original unavailable")?;
-        Ok((entry.in_flight == 0 && !entry.uncertain).then(|| ClosedIngress {
-            containers: entry.containers.clone(),
-            native_id: entry.native.clone(),
-        }))
+        Ok(
+            (entry.in_flight == 0 && !entry.uncertain).then(|| ClosedIngress {
+                containers: entry.containers.clone(),
+                native_id: entry.native.clone(),
+            }),
+        )
     }
 }
 

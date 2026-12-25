@@ -1639,15 +1639,11 @@ pub(super) async fn start_stock_gateway_peer(
                             {
                                 ("3", Vec::new())
                             }
-                            "CreateSandbox"
-                                if fault_of_this == Some(CreateFault::NeverShown) =>
-                            {
+                            "CreateSandbox" if fault_of_this == Some(CreateFault::NeverShown) => {
                                 respond.send_reset(h2::Reason::INTERNAL_ERROR);
                                 return;
                             }
-                            "CreateSandbox"
-                                if fault_of_this == Some(CreateFault::HangCreate) =>
-                            {
+                            "CreateSandbox" if fault_of_this == Some(CreateFault::HangCreate) => {
                                 std::future::pending::<()>().await;
                                 return;
                             }

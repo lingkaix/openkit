@@ -2347,28 +2347,28 @@ impl EpochCoordinator {
         original.stop_deadline = Some(effective_deadline);
         let original = original.clone();
         let resource_summary = match self.stop_original(&original, name, cancel) {
-                Ok(summary) => summary,
-                Err(stage) => {
-                    eprintln!("nanohost Sandbox stop pending: {stage}");
-                    let shared_host_dead = self
-                        .docker_ingress
+            Ok(summary) => summary,
+            Err(stage) => {
+                eprintln!("nanohost Sandbox stop pending: {stage}");
+                let shared_host_dead = self
+                    .docker_ingress
+                    .as_ref()
+                    .is_none_or(|ingress| !ingress.is_live())
+                    || self
+                        .source_projection
                         .as_ref()
-                        .is_none_or(|ingress| !ingress.is_live())
-                        || self
-                            .source_projection
-                            .as_ref()
-                            .is_none_or(|sources| sources.require_closed_gate().is_err());
-                    if shared_host_dead {
-                        // Shared runtime member or gate failed: whole-Host Epoch fault.
-                        return Err(self.fence_unproved_stop());
-                    }
-                    // Keep only this instance's Docker ingress closed; Host keeps its Epoch (r02, S10).
-                    if let Some(ingress) = self.docker_ingress.as_ref() {
-                        let _ = ingress.close(name);
-                    }
-                    return pending(self);
+                        .is_none_or(|sources| sources.require_closed_gate().is_err());
+                if shared_host_dead {
+                    // Shared runtime member or gate failed: whole-Host Epoch fault.
+                    return Err(self.fence_unproved_stop());
                 }
-            };
+                // Keep only this instance's Docker ingress closed; Host keeps its Epoch (r02, S10).
+                if let Some(ingress) = self.docker_ingress.as_ref() {
+                    let _ = ingress.close(name);
+                }
+                return pending(self);
+            }
+        };
         let bindings = self
             .incarnation_bindings_mut()
             .ok_or(StopIncarnationError::Refused)?;

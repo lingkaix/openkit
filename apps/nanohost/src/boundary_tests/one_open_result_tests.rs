@@ -352,7 +352,11 @@ fn an_open_create_that_the_gateway_never_shows_frees_its_place_and_volume_for_th
                 1 => exchange(seen, 1, std::slice::from_ref(&working)),
                 2 => exchange(seen, 2, &[working.clone(), open.clone()]),
                 3 => exchange(seen, 3, &[working.clone(), withdrawn.clone()]),
-                _ => exchange(seen, 4, &[working.clone(), forgotten.clone(), third.clone()]),
+                _ => exchange(
+                    seen,
+                    4,
+                    &[working.clone(), forgotten.clone(), third.clone()],
+                ),
             }
         })
         .await;
@@ -372,9 +376,9 @@ fn an_open_create_that_the_gateway_never_shows_frees_its_place_and_volume_for_th
                             .path
                             .ends_with("/api/nanohost/transport/session/readiness")
                 });
-                let last_after_reconnect = seen.iter().rfind(|request| {
-                    request.connection >= 1 && request.body["objects"].is_array()
-                });
+                let last_after_reconnect = seen
+                    .iter()
+                    .rfind(|request| request.connection >= 1 && request.body["objects"].is_array());
                 let phase = |id: &str| {
                     last_after_reconnect
                         .and_then(|request| status(request, id))
@@ -385,7 +389,9 @@ fn an_open_create_that_the_gateway_never_shows_frees_its_place_and_volume_for_th
                 {
                     let live = readiness.body["liveSandboxes"].as_array().unwrap();
                     assert!(
-                        !live.iter().any(|entry| entry.as_str() == Some(open_id.as_str())),
+                        !live
+                            .iter()
+                            .any(|entry| entry.as_str() == Some(open_id.as_str())),
                         "late Gateway record must not appear in reconnect liveSandboxes: {live:?}"
                     );
                     let polls = gateway.answered_polls.load(Ordering::SeqCst);
@@ -715,7 +721,11 @@ fn unprovable_stops_fail_closed_and_keep_the_epoch_healthy() {
             let (grant, loans) = admit(&mut session, open_obj.clone());
             assert!(
                 session
-                    .apply_control_actions(vec![ControlAction::SpawnAttempt { grant, loans }], None, None)
+                    .apply_control_actions(
+                        vec![ControlAction::SpawnAttempt { grant, loans }],
+                        None,
+                        None
+                    )
                     .is_ok()
             );
             let exit = next_exit(&mut session).await;
@@ -743,7 +753,10 @@ fn unprovable_stops_fail_closed_and_keep_the_epoch_healthy() {
                 }
             })
             .await;
-            assert!(closed.is_ok(), "Stop must close DockerIngress on its deciding path");
+            assert!(
+                closed.is_ok(),
+                "Stop must close DockerIngress on its deciding path"
+            );
             // Give the Stop loop at least one retry cycle to prove it keeps failing closed.
             tokio::time::sleep(Duration::from_millis(300)).await;
             let bound =

@@ -310,7 +310,9 @@ impl EpochCoordinator {
                                     (&http::Method::HEAD, "/_ping") => {
                                         (http::StatusCode::OK, Vec::new())
                                     }
-                                    (&http::Method::POST, p) if p.ends_with("/containers/create") => {
+                                    (&http::Method::POST, p)
+                                        if p.ends_with("/containers/create") =>
+                                    {
                                         creates_r.fetch_add(1, Ordering::SeqCst);
                                         let raw = request
                                             .into_body()
@@ -336,7 +338,10 @@ impl EpochCoordinator {
                                             }
                                             let seq = next_r.fetch_add(1, Ordering::SeqCst);
                                             let cid = format!("{seq:064x}");
-                                            containers_r.lock().unwrap().insert(cid.clone(), labels);
+                                            containers_r
+                                                .lock()
+                                                .unwrap()
+                                                .insert(cid.clone(), labels);
                                             let out = serde_json::json!({ "Id": cid });
                                             (
                                                 http::StatusCode::CREATED,
@@ -357,10 +362,7 @@ impl EpochCoordinator {
                                                 })
                                             })
                                             .collect();
-                                        (
-                                            http::StatusCode::OK,
-                                            serde_json::to_vec(&rows).unwrap(),
-                                        )
+                                        (http::StatusCode::OK, serde_json::to_vec(&rows).unwrap())
                                     }
                                     (&http::Method::GET, p)
                                         if p.contains("/containers/") && p.ends_with("/json") =>
@@ -396,7 +398,9 @@ impl EpochCoordinator {
                                         }
                                     }
                                     (m, p) => {
-                                        panic!("unexpected stateful fixture Docker request: {m} {p}")
+                                        panic!(
+                                            "unexpected stateful fixture Docker request: {m} {p}"
+                                        )
                                     }
                                 };
                                 Ok::<_, std::convert::Infallible>(
