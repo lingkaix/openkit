@@ -345,10 +345,11 @@ it.each([30_720, 40_960, undefined])(
       });
       const path = join(team.dataRoot, 'config', 'gateway.jsonc');
       const gateway = JSON.parse(await readFile(path, 'utf8'));
-      const smart = gateway.logicalModels.find(({ id }: { id: string }) => id === 'smart');
-      smart.contextManagement = [{ type: 'compaction', compactThreshold: 16_384 }];
-      smart.routes = order.map((model) => ({
-        id: `smart-${model}`,
+      const targetId = gateway.defaultLogicalModelId ?? 'core';
+      const targetModel = gateway.logicalModels.find(({ id }: { id: string }) => id === targetId);
+      targetModel.contextManagement = [{ type: 'compaction', compactThreshold: 16_384 }];
+      targetModel.routes = order.map((model) => ({
+        id: `${targetId}-${model}`,
         providerProfileId: 'provider_stand_in',
         providerModel: model,
       }));
