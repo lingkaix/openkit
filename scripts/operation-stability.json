@@ -479,7 +479,7 @@
     "environment.snapshot-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:c4253715da7a0b41689cdc32a23b13b0cde29668b7fe785aa28a47e7c51d9ed9"
+      "digest": "sha256:1ba555769e326f4f051264c83d84195b4519310fa7fdf81b0550112b9a4f036c"
     },
     "environment.snapshot-read": {
       "stability": "release-coupled",
@@ -664,7 +664,7 @@
     "knowledge.maintain": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:383cc3f15c798ec0f84f5072202f9fdcff679e1048919341f8aa7ed4ec5bb441"
+      "digest": "sha256:48ff94c033afc8a712b1d2f450403931a0a4ae2c8de3629d880c173cf34ef838"
     },
     "knowledge.notebook.create": {
       "stability": "settled",
@@ -759,7 +759,7 @@
     "knowledge.server.maintain": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:fae1abfb242f8d4ba394bfd4dc3f53d4b11420040c53ab067cf1edd956d44c8c"
+      "digest": "sha256:f3cf0619285f71c0f30fe7f5543d5a336347c0af185b7d6bdf9f8153413f96f5"
     },
     "knowledge.server.mask": {
       "stability": "release-coupled",
@@ -786,7 +786,7 @@
     "knowledge.server.tell": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:9ddfbbf1977cd6bbb974496bd5659648567dc76cb3c7506e8662f264853cb110"
+      "digest": "sha256:b1913cb0816b82cfba26f61c90a147ffae024e8a2b6c7dab549d0321c10004d0"
     },
     "knowledge.server.unmask": {
       "stability": "release-coupled",
@@ -807,7 +807,7 @@
     "knowledge.tell": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:a9d90d0871c1e7aa0aa73ba9634d8f0ad00188cb993ac64c0aec0d67b00ac51c"
+      "digest": "sha256:1dcdf24acacd89fe00e810aac898ecb75b9aa5adcce03f44842afba8ec090215"
     },
     "local-ai.disable": {
       "stability": "release-coupled",
@@ -874,6 +874,14 @@
       "state": "active"
     },
     "mcp.call-tool": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "mcp.oauth-approve": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "mcp.oauth-preview": {
       "stability": "release-coupled",
       "state": "active"
     },
@@ -1004,6 +1012,10 @@
       "state": "active"
     },
     "pending-request.withdraw": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "permission.decision-read": {
       "stability": "release-coupled",
       "state": "active"
     },
@@ -1240,7 +1252,7 @@
     "thread.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:8a53798482a855e02b56e7a9e5a6ef0f1b574eee9d57bb58b615f8db739f5c38"
+      "digest": "sha256:069be9373153af22909370d28cebdd653928bedb0d18784cbeec277826541528"
     },
     "thread.item-body": {
       "stability": "release-coupled",

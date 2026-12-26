@@ -322,6 +322,8 @@ const ENTRY_CLASS_RULES = [
   entryClassRule(
     'decision',
     [
+      'mcp.oauth-preview',
+      'mcp.oauth-approve',
       'approval.respond',
       'question.answer',
       'pending-request.withdraw',

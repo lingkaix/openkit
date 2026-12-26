@@ -34,11 +34,11 @@ export async function parseJsonResponse<TSchema extends z.ZodType>(
       });
     }
 
-    throw new ApiCallError(
-      response.status,
-      fallbackHttpErrorMessage(response, body),
-      retryAfterField
-    );
+    const betterAuthCode = jsonBetterAuthCode(body);
+    throw new ApiCallError(response.status, fallbackHttpErrorMessage(response, body), {
+      ...(betterAuthCode === null ? {} : { code: betterAuthCode }),
+      ...retryAfterField,
+    });
   }
 
   const parsed = schema.safeParse(body);
@@ -103,9 +103,24 @@ function fallbackHttpErrorMessage(response: Response, body: unknown): string {
   return `HTTP ${response.status}`;
 }
 
+/** Closed set of safe Better Auth machine codes preserved without echoing raw error text. */
+const BETTER_AUTH_ERROR_CODES = new Set([
+  'INVALID_PASSWORD',
+  'PASSWORD_TOO_SHORT',
+  'PASSWORD_TOO_LONG',
+  'CREDENTIAL_ACCOUNT_NOT_FOUND',
+]);
+
 /** Reads a JSON object's message when that field is a string. */
 function jsonMessage(body: unknown): string | null {
   if (typeof body !== 'object' || body === null || !('message' in body)) return null;
   const message = body.message;
   return typeof message === 'string' ? message : null;
+}
+
+/** Reads a closed Better Auth machine code without accepting arbitrary untrusted codes. */
+function jsonBetterAuthCode(body: unknown): string | null {
+  if (typeof body !== 'object' || body === null || !('code' in body)) return null;
+  const code = body.code;
+  return typeof code === 'string' && BETTER_AUTH_ERROR_CODES.has(code) ? code : null;
 }

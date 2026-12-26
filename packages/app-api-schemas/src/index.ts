@@ -49,6 +49,7 @@ export * from './light-apps.js';
 export * from './local-ai-operations.js';
 export * from './material.js';
 export { MATERIAL_OPERATION_DEFINITIONS } from './material-operations.js';
+export * from './mcp-oauth-operations.js';
 export * from './memory.js';
 export * from './nanohost.js';
 export * from './nanohost-operations.js';

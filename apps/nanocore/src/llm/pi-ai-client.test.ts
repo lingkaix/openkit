@@ -50,8 +50,8 @@ import { WORKER_CLIENT_TOOL_SEARCH_FUNCTION } from './worker-inference-tool-poli
  */
 function providerConfig(
   input: Partial<ResolvedLLMProviderConfig> & {
-    readonly modelMetadata?: Readonly<Record<string, unknown>>;
-    readonly vendor?: string;
+    readonly modelMetadata?: Readonly<Record<string, unknown>> | undefined;
+    readonly vendor?: string | undefined;
   } = {}
 ): ResolvedLLMProviderConfig {
   return {
@@ -155,7 +155,11 @@ describe('PiAiGatewayClient', () => {
       providerConfig({ adapterId: 'openai-codex', subscriptionProviderId: 'openai-codex' }),
       { model: 'gpt-test', input: 'hello', stream: true, store: false },
       undefined,
-      { onModelEvent: (event) => observed.push(event) },
+      {
+        onModelEvent: (event) => {
+          observed.push(event);
+        },
+      },
       models
     );
     const reader = stream.getReader();
@@ -194,7 +198,6 @@ describe('PiAiGatewayClient', () => {
       const provider = providerConfig({
         adapterId: 'openrouter',
         models: ['stealth/ox-alpha'],
-        subscriptionProviderId: 'openrouter',
       });
       const request = {
         model: 'stealth/ox-alpha',
@@ -207,7 +210,8 @@ describe('PiAiGatewayClient', () => {
       for (let attempt = 0; attempt < 2; attempt++) {
         if (!stream) {
           const response = await client.createResponses(provider, request);
-          identities.push(response.output.map((item) => item.id));
+          expect(response.output).toBeDefined();
+          identities.push(response.output!.map((item) => item.id));
           continue;
         }
         const body = await new Response(
@@ -568,7 +572,9 @@ describe('PiAiGatewayClient', () => {
           },
         ],
       },
-      (usage) => observedUsage.push(usage),
+      (usage) => {
+        observedUsage.push(usage);
+      },
       { onCodexTurnState: (turnState) => turnStates.push(turnState) },
       models
     ).then(
@@ -1149,7 +1155,11 @@ describe('PiAiGatewayClient', () => {
       models: [{ id: 'gpt-5.6-sol' }],
     });
     const pairModels = createModels();
-    pairModels.setProvider({ ...faux.provider, baseUrl: openaiCodexProvider().baseUrl });
+    const codexBaseUrl = openaiCodexProvider().baseUrl;
+    pairModels.setProvider({
+      ...faux.provider,
+      ...(codexBaseUrl !== undefined ? { baseUrl: codexBaseUrl } : {}),
+    });
     const originalModels = pairModels.getModels('openai-codex');
     faux.setResponses([
       (_context, _options, _state, model) => {
@@ -1248,7 +1258,7 @@ describe('PiAiGatewayClient', () => {
       const pairModels = createModels({ credentials });
       pairModels.setProvider({
         ...faux.provider,
-        baseUrl: stock.baseUrl,
+        ...(stock.baseUrl !== undefined ? { baseUrl: stock.baseUrl } : {}),
         auth: { oauth: stock.auth.oauth! },
       });
       const originalModels = structuredClone(pairModels.getModels('xai'));
@@ -1281,7 +1291,9 @@ describe('PiAiGatewayClient', () => {
       const response = await client.createChatCompletion(
         config,
         request,
-        (usage) => observed.push(usage),
+        (usage) => {
+          observed.push(usage);
+        },
         {},
         pairModels
       );
@@ -1352,7 +1364,7 @@ describe('PiAiGatewayClient', () => {
       const pairModels = createModels({ credentials });
       pairModels.setProvider({
         ...faux.provider,
-        baseUrl: stock.baseUrl,
+        ...(stock.baseUrl !== undefined ? { baseUrl: stock.baseUrl } : {}),
         auth: { oauth: stock.auth.oauth! },
       });
       const additionalTools = {
@@ -1388,6 +1400,7 @@ describe('PiAiGatewayClient', () => {
         },
       ]);
       const profile = {
+        displayName: 'xAI Work',
         id: 'xai-work',
         kind: 'oauth' as const,
         vendor: 'xai',
@@ -1423,14 +1436,16 @@ describe('PiAiGatewayClient', () => {
         expect(events.at(-1)?.type).toBe('response.completed');
         expect(events.filter((event) => event.type === 'response.completed')).toHaveLength(1);
         response = events.at(-1).response;
+        const output = response.output;
+        expect(output).toBeDefined();
         expect(
           events
             .filter((event) => event.type === 'response.output_item.done')
             .map((event) => event.item)
-        ).toMatchObject(response.output);
+        ).toMatchObject(output!);
         for (const event of events) {
-          if (event.item) expect(event.item.id).toBe(response.output[event.output_index]?.id);
-          if (event.item_id) expect(event.item_id).toBe(response.output[event.output_index]?.id);
+          if (event.item) expect(event.item.id).toBe(output![event.output_index]?.id);
+          if (event.item_id) expect(event.item_id).toBe(output![event.output_index]?.id);
         }
       } else {
         response = await client.createResponses(config, request, undefined, {}, pairModels);
@@ -1517,10 +1532,11 @@ describe('PiAiGatewayClient', () => {
     const pairModels = createModels({ credentials });
     pairModels.setProvider({
       ...faux.provider,
-      baseUrl: stock.baseUrl,
+      ...(stock.baseUrl !== undefined ? { baseUrl: stock.baseUrl } : {}),
       auth: { oauth: stock.auth.oauth! },
     });
     const profile = {
+      displayName: 'xAI Work',
       id: 'xai-work',
       kind: 'oauth' as const,
       vendor: 'xai',
@@ -1646,7 +1662,9 @@ describe('PiAiGatewayClient', () => {
         models: ['gpt-5.1'],
       }),
       { messages: [{ content: 'Hello', role: 'user' }], model: 'gpt-5.1' },
-      (usage) => completeObserved.push(usage)
+      (usage) => {
+        completeObserved.push(usage);
+      }
     );
     const completeUsage = completeObserved[0] as Usage;
     expect(completeModel).toBeTruthy();
@@ -1675,7 +1693,9 @@ describe('PiAiGatewayClient', () => {
         messages: [{ content: 'Hello', role: 'user' }],
         model: 'gpt-5.1',
       },
-      (usage) => incompleteNonstream.push(usage)
+      (usage) => {
+        incompleteNonstream.push(usage);
+      }
     );
     expect(incompleteNonstream[0]).toEqual(
       expect.objectContaining({
@@ -1705,7 +1725,9 @@ describe('PiAiGatewayClient', () => {
         model: 'gpt-5.1',
         stream: true,
       },
-      (usage) => incompleteStream.push(usage)
+      (usage) => {
+        incompleteStream.push(usage);
+      }
     );
     await new Response(stream).text();
     expect(incompleteStream[0]).toEqual(
@@ -1745,7 +1767,9 @@ describe('PiAiGatewayClient', () => {
         input: [{ content: [{ text: 'Hello', type: 'input_text' }], role: 'user' }],
         model: 'gpt-5.1-codex',
       },
-      (usage) => incompleteNative.push(usage),
+      (usage) => {
+        incompleteNative.push(usage);
+      },
       {},
       nativeModels
     );
@@ -1874,7 +1898,9 @@ describe('PiAiGatewayClient', () => {
           },
         ],
       },
-      (usage) => observedUsage.push(usage),
+      (usage) => {
+        observedUsage.push(usage);
+      },
       {
         codexTurnState: 'previous-state',
         onCodexTurnState: (turnState) => turnStates.push(turnState),
@@ -2630,7 +2656,6 @@ describe('PiAiGatewayClient', () => {
         gatewayCapabilities: { chatCompletions: 'native', responses: 'bridged' },
         id: 'openrouter-a1',
         models: ['stealth/ox-alpha'],
-        subscriptionProviderId: 'openrouter',
       });
       const client = new LLMGatewayProviderDispatcher({
         piAiClient: new PiAiGatewayClient({ models }),
@@ -2645,7 +2670,7 @@ describe('PiAiGatewayClient', () => {
         tools: [
           {
             type: 'namespace',
-            name: namespace,
+            name: namespace as string,
             description: 'Workspace tools.',
             tools: [
               {
@@ -2697,7 +2722,8 @@ describe('PiAiGatewayClient', () => {
         ).toBe('read_file');
       } else {
         const response = await client.createResponses(provider, wireRequest, { models });
-        call = response.output.find((item) => item.type === 'function_call')!;
+        expect(response.output).toBeDefined();
+        call = response.output!.find((item) => item.type === 'function_call')!;
       }
       expect(call).toMatchObject({
         type: 'function_call',
@@ -2850,7 +2876,7 @@ describe('PiAiGatewayClient', () => {
       },
     ]);
 
-    const stream = await new PiAiGatewayClient().createResponsesStream(
+    const stream = await new PiAiGatewayClient({ models }).createResponsesStream(
       providerConfig({
         adapterId: 'openrouter',
         apiKey: 'openrouter-secret',
@@ -2858,7 +2884,6 @@ describe('PiAiGatewayClient', () => {
         gatewayCapabilities: { chatCompletions: 'native', responses: 'bridged' },
         id: 'openrouter-a1',
         models: ['stealth/ox-alpha'],
-        subscriptionProviderId: 'openrouter',
       }),
       {
         include: ['reasoning.encrypted_content'],
@@ -3007,7 +3032,7 @@ describe('PiAiGatewayClient', () => {
             toolCall,
             partial: { ...base, content: [reasoning, toolCall] },
           });
-          stream.push({ type: 'done', reason: message.stopReason, message });
+          stream.push({ type: 'done', reason: 'toolUse', message });
           stream.end(message);
         });
         return stream;
@@ -3023,7 +3048,6 @@ describe('PiAiGatewayClient', () => {
       gatewayCapabilities: { chatCompletions: 'native', responses: 'bridged' },
       id: 'openrouter-a1',
       models: ['stealth/ox-alpha'],
-      subscriptionProviderId: 'openrouter',
     });
     const request: Parameters<PiAiGatewayClient['createResponsesStream']>[1] = {
       include: ['reasoning.encrypted_content'],
@@ -3048,12 +3072,14 @@ describe('PiAiGatewayClient', () => {
       stream: true,
       tools: [],
     };
-    const client = new PiAiGatewayClient();
+    const client = new PiAiGatewayClient({ models });
 
     const stream = await client.createResponsesStream(
       resolvedProvider,
       request,
-      (usage) => observedUsage.push(usage),
+      (usage) => {
+        observedUsage.push(usage);
+      },
       {},
       models
     );
@@ -3095,7 +3121,9 @@ describe('PiAiGatewayClient', () => {
     const missingCapsuleStream = await client.createResponsesStream(
       resolvedProvider,
       request,
-      (usage) => missingCapsuleUsage.push(usage),
+      (usage) => {
+        missingCapsuleUsage.push(usage);
+      },
       {},
       models
     );
@@ -3127,7 +3155,7 @@ describe('PiAiGatewayClient', () => {
       },
     ]);
 
-    const response = await new PiAiGatewayClient().createResponses(
+    const response = await new PiAiGatewayClient({ models }).createResponses(
       providerConfig({
         adapterId: 'openrouter',
         apiKey: 'openrouter-secret',
@@ -3135,7 +3163,6 @@ describe('PiAiGatewayClient', () => {
         gatewayCapabilities: { chatCompletions: 'native', responses: 'bridged' },
         id: 'openrouter-a1',
         models: ['stealth/ox-alpha'],
-        subscriptionProviderId: 'openrouter',
       }),
       {
         input: [
@@ -3397,7 +3424,9 @@ describe('PiAiGatewayClient', () => {
           tool_choice: 'auto',
           tools: [],
         },
-        (usage) => observedUsage.push(usage),
+        (usage) => {
+          observedUsage.push(usage);
+        },
         {
           codexTurnState: 'previous-turn-state',
           onCodexTurnState: (value) => observedTurnStates.push(value),
@@ -3590,7 +3619,9 @@ describe('PiAiGatewayClient', () => {
         prompt_cache_key: 'private-cache-key',
         prompt_cache_retention: 'long',
       },
-      (usage: unknown) => observed.push(usage)
+      (usage: unknown) => {
+        observed.push(usage);
+      }
     );
 
     expect(observed).toEqual([
@@ -3643,7 +3674,9 @@ describe('PiAiGatewayClient', () => {
         prompt_cache_retention: 'long',
         stream: true,
       },
-      (usage: unknown) => observed.push(usage)
+      (usage: unknown) => {
+        observed.push(usage);
+      }
     );
 
     await expect(new Response(stream).text()).rejects.toThrow(testCase.message);

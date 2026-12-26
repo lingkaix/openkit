@@ -216,7 +216,7 @@ describe('resolveLogicalModelCatalog', () => {
   });
 
   it('projects complete effective model parameters without filtering modalities or replacing false', () => {
-    const metadata = {
+    const metadata: NonNullable<ProviderProfile['modelMetadata']>[string] = {
       limit: { context: 128_000, output: 16_000 },
       modalities: { input: ['text', 'image', 'audio', 'video', 'pdf'] },
       reasoning: false,
@@ -263,7 +263,7 @@ describe('resolveLogicalModelCatalog', () => {
     },
     {
       label: 'conflicting modalities',
-      overlay: { modalities: { input: ['text', 'image'] } },
+      overlay: { modalities: { input: ['text', 'image'] as Array<'text' | 'image'> } },
       projected: true,
     },
     { label: 'conflicting reasoning', overlay: { reasoning: true }, projected: true },
@@ -273,7 +273,7 @@ describe('resolveLogicalModelCatalog', () => {
   ])(
     'projects only coherent model parameters across authored routes: $label',
     ({ label, overlay, projected }) => {
-      const metadata = {
+      const metadata: NonNullable<ProviderProfile['modelMetadata']>[string] = {
         family: 'local-model',
         limit: { context: 128_000, output: 16_000 },
         modalities: { input: ['text'] },
@@ -911,7 +911,7 @@ describe('resolveLogicalModelCatalog', () => {
               },
             },
             models: ['handwritten/local-flash'],
-            readiness: { status: 'disabled', detail: 'Unavailable for dispatch.' },
+            readiness: { status: 'disabled', message: 'Unavailable for dispatch.' },
           }),
         ])
       )
@@ -1051,7 +1051,15 @@ describe('resolveLogicalModelCatalog', () => {
 });
 
 describe('reasoning effort levels', () => {
-  it.each([
+  type ReasoningOptions = NonNullable<
+    ProviderProfile['modelMetadata']
+  >[string]['reasoning_options'];
+  it.each<{
+    label: string;
+    reasoning: boolean | undefined;
+    options: ReasoningOptions;
+    levels: string[] | undefined;
+  }>([
     { label: 'toggle', reasoning: true, options: [{ type: 'toggle' }], levels: ['none'] },
     {
       label: 'effort order and deduplication',
@@ -1112,7 +1120,7 @@ describe('reasoning effort levels', () => {
     else expect(model).toHaveProperty('reasoningEffortLevels', levels);
   });
 
-  it.each([
+  it.each<{ options: ReasoningOptions; levels: string[] }>([
     { options: undefined, levels: [] },
     { options: [], levels: [] },
     { options: [{ type: 'effort', values: ['high', 'medium'] }], levels: ['medium', 'high'] },

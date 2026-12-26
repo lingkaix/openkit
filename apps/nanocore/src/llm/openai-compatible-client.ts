@@ -8,6 +8,8 @@ export interface OpenAICompatibleChatMessage {
   readonly content: string | unknown[] | null;
   /** Readable assistant reasoning; opaque provider signatures are not public Chat content. */
   readonly reasoning_content?: string;
+  /** Optional assistant tool-call list for tool-calling chat history. */
+  readonly tool_calls?: readonly unknown[];
   /** Optional tool-call identifier for tool result messages. */
   readonly tool_call_id?: string;
 }

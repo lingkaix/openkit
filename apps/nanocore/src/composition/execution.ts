@@ -1014,6 +1014,7 @@ export function createExecutionModule(
       ...createAutomationOperationImplementations({
         automationStore,
         dataRoot,
+        access: admission,
       }),
       ...createExternalTriggerOperationImplementations({
         dataRoot,

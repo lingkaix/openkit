@@ -569,7 +569,10 @@ function RunEntryBody({
                           >
                             {renderItem(item, 'ok-step')}
                             {runLens === 'full' && item.type === 'tool-call' ? (
-                              <PolicyBadge policy={recordedPolicy(entry, item.id)} />
+                              <PolicyBadge
+                                policy={recordedPolicy(entry, item.id)}
+                                workspaceId={factsScope?.workspaceId ?? null}
+                              />
                             ) : null}
                             {previewNodes('step', item.id)}
                           </div>
@@ -586,7 +589,10 @@ function RunEntryBody({
                   >
                     {renderItem(group.items[0]!, 'ok-step')}
                     {runLens === 'full' && group.items[0]!.type === 'tool-call' ? (
-                      <PolicyBadge policy={recordedPolicy(entry, group.items[0]!.id)} />
+                      <PolicyBadge
+                        policy={recordedPolicy(entry, group.items[0]!.id)}
+                        workspaceId={factsScope?.workspaceId ?? null}
+                      />
                     ) : null}
                     {previewNodes('step', group.items[0]!.id)}
                   </li>

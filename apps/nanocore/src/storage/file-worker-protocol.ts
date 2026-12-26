@@ -196,6 +196,8 @@ export type FileWorkerRequest =
       readonly scopeSchemaText: string;
       /** Digest of each Source that this memory registers. Pages may cite only these. */
       readonly sourceDigests: ReadonlyMap<string, string>;
+      /** Verified personal-conversation Item ids this candidate may cite as `item:<id>`. */
+      readonly allowedItemIds?: readonly string[] | undefined;
       readonly suppressedPageIds?: readonly string[] | undefined;
     }
   | {
@@ -559,6 +561,7 @@ export type FileWorkerRequest =
       readonly workspaceId: string;
       readonly databasePath: string;
       readonly threadIds?: readonly string[] | undefined;
+      readonly turnId?: string | undefined;
     }
   | {
       readonly id: number;

@@ -137,7 +137,7 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
         ) : (
           listed.data.map((record) => (
             <AutomationRow
-              key={record.id}
+              key={`${record.id}:${record.detailsHidden === true}`}
               record={record}
               disconnected={connection.failed}
               onRefresh={async () => !(await listed.refetch()).error}
@@ -227,6 +227,8 @@ function AutomationRow({
   const [formRevision, setFormRevision] = useState(record.revision);
   const [fields, setFields] = useState<Fields>(() => fieldsFor(record));
   const [scheduledAt, setScheduledAt] = useState('');
+  const isHidden = record.detailsHidden === true;
+  const label = isHidden ? `Schedule ${record.id}` : record.name;
   const [showHistory, setShowHistory] = useState(false);
   const [result, setResult] = useState('');
   const blocked =
@@ -240,44 +242,58 @@ function AutomationRow({
     <Card className="flex flex-col gap-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="break-words text-sm font-bold text-fg-strong">{record.name}</h2>
+          <h2 className="break-words text-sm font-bold text-fg-strong">{label}</h2>
           <p className="text-xs text-fg-muted">
             {cadenceLabel(record)} · revision {record.revision}
           </p>
           <p className="break-words text-xs text-fg-muted">
-            Responsible user: {record.responsibleUserId}
+            Responsible user: {record.responsibleUserId} · Runs for:{' '}
+            {record.runsForUserId ?? 'Paused'}
           </p>
         </div>
         <StatusLight tone={record.status === 'active' ? 'positive' : 'neutral'}>
           {record.status}
         </StatusLight>
       </div>
-      <p className="whitespace-pre-wrap break-words text-sm text-fg">{record.prompt}</p>
-      <p className="break-words text-xs text-fg-muted">Target Thread: {record.threadId}</p>
+      {isHidden ? (
+        <p className="text-sm text-fg-muted">
+          Schedule name, instruction, and Thread details are hidden because you cannot read its
+          Thread.
+        </p>
+      ) : (
+        <>
+          <p className="whitespace-pre-wrap break-words text-sm text-fg">{record.prompt}</p>
+          <p className="break-words text-xs text-fg-muted">Target Thread: {record.threadId}</p>
+        </>
+      )}
       {record.status === 'deleted' ? (
         <p className="text-xs text-fg-muted">
           Deleted definition. Retained history remains; accepted work continues.
         </p>
       ) : null}
-      <Link
-        className="text-xs text-accent-content underline"
-        to={threadPath(record.workspaceId, record.threadId)}
-      >
-        View target Thread
-      </Link>
+      {!isHidden ? (
+        <Link
+          className="text-xs text-accent-content underline"
+          to={threadPath(record.workspaceId, record.threadId)}
+        >
+          View target Thread
+        </Link>
+      ) : null}
       {record.nextScheduledAt ? (
         <p className="text-xs text-fg-muted">Next nominal instant: {record.nextScheduledAt}</p>
       ) : null}
-      <p className="break-words text-xs text-fg-muted">
-        Requested Agent: {record.agentId ?? 'Not specified'} · profile:{' '}
-        {record.profileId ?? 'Not specified'} · model: {record.modelId ?? 'Not specified'}
-      </p>
+      {!isHidden ? (
+        <p className="break-words text-xs text-fg-muted">
+          Requested Agent: {record.agentId ?? 'Not specified'} · profile:{' '}
+          {record.profileId ?? 'Not specified'} · model: {record.modelId ?? 'Not specified'}
+        </p>
+      ) : null}
       <div className="flex flex-wrap gap-2">
         {record.status === 'active' ? (
           <Button
             size="sm"
             variant="secondary"
-            aria-label={`Pause ${record.name}`}
+            aria-label={`Pause ${label}`}
             isDisabled={blocked}
             onPress={() =>
               submit(
@@ -297,24 +313,26 @@ function AutomationRow({
           </Button>
         ) : record.status === 'paused' ? (
           <>
-            <Button
-              size="sm"
-              variant="secondary"
-              aria-label={`Resume ${record.name}`}
-              isDisabled={blocked}
-              onPress={() => {
-                setFormRevision(record.revision);
-                setFields(fieldsFor(record));
-                setScheduledAt('');
-                setMode('resume');
-              }}
-            >
-              Resume
-            </Button>
+            {!isHidden ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                aria-label={`Resume ${label}`}
+                isDisabled={blocked}
+                onPress={() => {
+                  setFormRevision(record.revision);
+                  setFields(fieldsFor(record));
+                  setScheduledAt('');
+                  setMode('resume');
+                }}
+              >
+                Resume
+              </Button>
+            ) : null}
             <ActionButton
               size="sm"
               isQuiet
-              aria-label={`Edit ${record.name}`}
+              aria-label={`Edit ${label}`}
               isDisabled={blocked}
               onPress={() => {
                 setFormRevision(record.revision);
@@ -322,19 +340,21 @@ function AutomationRow({
                 setMode('edit');
               }}
             >
-              Edit
+              {isHidden ? 'Edit times' : 'Edit'}
             </ActionButton>
           </>
         ) : null}
-        <ActionButton
-          size="sm"
-          isQuiet
-          aria-label={`History ${record.name}`}
-          aria-expanded={showHistory}
-          onPress={() => setShowHistory(!showHistory)}
-        >
-          {showHistory ? 'Hide history' : 'History'}
-        </ActionButton>
+        {!isHidden ? (
+          <ActionButton
+            size="sm"
+            isQuiet
+            aria-label={`History ${label}`}
+            aria-expanded={showHistory}
+            onPress={() => setShowHistory(!showHistory)}
+          >
+            {showHistory ? 'Hide history' : 'History'}
+          </ActionButton>
+        ) : null}
         {record.status !== 'deleted' ? (
           <Modal
             trigger={
@@ -342,7 +362,7 @@ function AutomationRow({
                 size="sm"
                 variant="negative"
                 fillStyle="outline"
-                aria-label={`Delete ${record.name}`}
+                aria-label={`Delete ${label}`}
                 isDisabled={blocked}
               >
                 Delete
@@ -378,31 +398,44 @@ function AutomationRow({
       </div>
       {mode === 'edit' && record.status === 'paused' ? (
         <div className="flex flex-col gap-3">
-          <DefinitionFields
-            fields={fields}
-            setFields={setFields}
-            targets={targets}
-            disabled={blocked}
-            editing
-          />
+          {isHidden ? (
+            <CadenceFields fields={fields} setFields={setFields} disabled={blocked} editing />
+          ) : (
+            <DefinitionFields
+              fields={fields}
+              setFields={setFields}
+              targets={targets}
+              disabled={blocked}
+              editing
+            />
+          )}
           <div className="flex gap-2">
             <Button
               variant="secondary"
               isDisabled={
-                blocked || !validFields(fields) || !targets.some((t) => t.id === fields.threadId)
+                blocked ||
+                (isHidden
+                  ? !validTiming(fields)
+                  : !validFields(fields) || !targets.some((t) => t.id === fields.threadId))
               }
               onPress={() =>
                 submit(
                   {
                     kind: 'update',
-                    input: {
-                      automationId: record.id,
-                      expectedRevision: formRevision,
-                      ...authoredFields(fields),
-                      agentId: fields.agentId.trim() || null,
-                      profileId: fields.profileId.trim() || null,
-                      modelId: fields.modelId.trim() || null,
-                    },
+                    input: isHidden
+                      ? {
+                          automationId: record.id,
+                          expectedRevision: formRevision,
+                          ...cadenceInput(fields),
+                        }
+                      : {
+                          automationId: record.id,
+                          expectedRevision: formRevision,
+                          ...authoredFields(fields),
+                          agentId: fields.agentId.trim() || null,
+                          profileId: fields.profileId.trim() || null,
+                          modelId: fields.modelId.trim() || null,
+                        },
                   },
                   'Automation updated.'
                 )
@@ -416,8 +449,12 @@ function AutomationRow({
           </div>
         </div>
       ) : null}
-      {mode === 'resume' && record.status === 'paused' ? (
+      {mode === 'resume' && record.status === 'paused' && !isHidden ? (
         <div className="flex flex-col gap-3">
+          <p className="text-xs text-fg-muted">
+            Starting this schedule makes you the person it runs for. Its runs use your ordinary
+            Workspace rights.
+          </p>
           <TextField
             label="Next nominal instant (UTC)"
             value={scheduledAt}
@@ -476,7 +513,9 @@ function AutomationRow({
           Refresh definition before another action
         </Button>
       ) : null}
-      {showHistory ? <History workspaceId={record.workspaceId} automationId={record.id} /> : null}
+      {!isHidden && showHistory ? (
+        <History workspaceId={record.workspaceId} automationId={record.id} />
+      ) : null}
     </Card>
   );
 }
@@ -516,6 +555,52 @@ function DefinitionFields({
         </Label>
         <TextArea className="min-h-24 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg" />
       </AriaTextField>
+      <CadenceFields fields={fields} setFields={setFields} disabled={disabled} editing={editing} />
+      <Picker
+        label={editing ? 'Edit target Thread' : 'Target Thread'}
+        items={targets}
+        selectedKey={fields.threadId || null}
+        onSelectionChange={(key) => change('threadId', key === null ? '' : String(key))}
+        isDisabled={disabled}
+      />
+      <TextField
+        label={editing ? 'Edit Agent ID (optional)' : 'Agent ID (optional)'}
+        value={fields.agentId}
+        onChange={(v) => change('agentId', v)}
+        isDisabled={disabled}
+      />
+      <TextField
+        label={editing ? 'Edit profile ID (optional)' : 'Profile ID (optional)'}
+        value={fields.profileId}
+        onChange={(v) => change('profileId', v)}
+        isDisabled={disabled}
+      />
+      <TextField
+        label={editing ? 'Edit model ID (optional)' : 'Model ID (optional)'}
+        value={fields.modelId}
+        onChange={(v) => change('modelId', v)}
+        isDisabled={disabled}
+      />
+    </>
+  );
+}
+
+/** Cadence controls shared between full edits and timing-only edits of hidden-Thread schedules. */
+function CadenceFields({
+  fields,
+  setFields,
+  disabled,
+  editing = false,
+}: {
+  fields: Fields;
+  setFields: (value: Fields) => void;
+  disabled: boolean;
+  editing?: boolean;
+}) {
+  const change = <K extends keyof Fields>(key: K, value: Fields[K]) =>
+    setFields({ ...fields, [key]: value });
+  return (
+    <>
       <Picker
         label={editing ? 'Edit cadence' : 'Cadence'}
         items={[
@@ -556,31 +641,6 @@ function DefinitionFields({
           isDisabled={disabled}
         />
       )}
-      <Picker
-        label={editing ? 'Edit target Thread' : 'Target Thread'}
-        items={targets}
-        selectedKey={fields.threadId || null}
-        onSelectionChange={(key) => change('threadId', key === null ? '' : String(key))}
-        isDisabled={disabled}
-      />
-      <TextField
-        label={editing ? 'Edit Agent ID (optional)' : 'Agent ID (optional)'}
-        value={fields.agentId}
-        onChange={(v) => change('agentId', v)}
-        isDisabled={disabled}
-      />
-      <TextField
-        label={editing ? 'Edit profile ID (optional)' : 'Profile ID (optional)'}
-        value={fields.profileId}
-        onChange={(v) => change('profileId', v)}
-        isDisabled={disabled}
-      />
-      <TextField
-        label={editing ? 'Edit model ID (optional)' : 'Model ID (optional)'}
-        value={fields.modelId}
-        onChange={(v) => change('modelId', v)}
-        isDisabled={disabled}
-      />
     </>
   );
 }
@@ -670,6 +730,7 @@ function OccurrenceHistoryRow({
         Nominal: {record.scheduledAt} · deadline: {record.deadline}
       </p>
       <p>Definition revision {record.definitionRevision}</p>
+      <p>Trigger: {record.source === 'event' ? 'Event' : 'Scheduled time'}</p>
       <p>Scheduler: {record.schedulerStatus ?? 'No accepted queue entry'}</p>
       {record.resolvedSelection ? (
         <p className="break-words">
@@ -746,23 +807,26 @@ function OccurrenceHistoryRow({
   );
 }
 
+function cadenceInput(fields: Fields) {
+  return fields.cadence === 'monthly'
+    ? {
+        monthlyUtc: {
+          zone: 'UTC' as const,
+          dayOfMonth: Number(fields.monthlyDay),
+          hour: Number(fields.monthlyTime.slice(0, 2)),
+          minute: Number(fields.monthlyTime.slice(3, 5)),
+          second: Number(fields.monthlyTime.slice(6, 8)),
+        },
+      }
+    : { intervalSeconds: Number(fields.interval) };
+}
 /** Preserve optional selection intent; empty edit values are explicitly cleared by the caller. */
 function authoredFields(fields: Fields) {
   return {
     name: fields.name.trim(),
     prompt: fields.prompt,
     threadId: fields.threadId,
-    ...(fields.cadence === 'monthly'
-      ? {
-          monthlyUtc: {
-            zone: 'UTC' as const,
-            dayOfMonth: Number(fields.monthlyDay),
-            hour: Number(fields.monthlyTime.slice(0, 2)),
-            minute: Number(fields.monthlyTime.slice(3, 5)),
-            second: Number(fields.monthlyTime.slice(6, 8)),
-          },
-        }
-      : { intervalSeconds: Number(fields.interval) }),
+    ...cadenceInput(fields),
     ...(fields.agentId.trim() ? { agentId: fields.agentId.trim() } : {}),
     ...(fields.profileId.trim() ? { profileId: fields.profileId.trim() } : {}),
     ...(fields.modelId.trim() ? { modelId: fields.modelId.trim() } : {}),
@@ -770,29 +834,33 @@ function authoredFields(fields: Fields) {
 }
 /** Creates an ephemeral draft from the current server definition only when editing opens. */
 function fieldsFor(record: Automation): Fields {
+  const hidden = record.detailsHidden === true;
   return {
-    name: record.name,
-    prompt: record.prompt,
-    threadId: record.threadId,
+    name: hidden ? '' : record.name,
+    prompt: hidden ? '' : record.prompt,
+    threadId: hidden ? '' : record.threadId,
     interval: String(record.intervalSeconds ?? 60),
     cadence: record.monthlyUtc ? 'monthly' : 'fixed',
     monthlyDay: String(record.monthlyUtc?.dayOfMonth ?? 1),
     monthlyTime: record.monthlyUtc ? monthlyTime(record.monthlyUtc) : '00:00:00',
-    agentId: record.agentId ?? '',
-    profileId: record.profileId ?? '',
-    modelId: record.modelId ?? '',
+    agentId: hidden ? '' : (record.agentId ?? ''),
+    profileId: hidden ? '' : (record.profileId ?? ''),
+    modelId: hidden ? '' : (record.modelId ?? ''),
   };
 }
-/** Rejects incomplete cadence inputs before the server validates the exact rule. */
-function validFields(fields: Fields) {
-  const timingValid =
-    fields.cadence === 'monthly'
-      ? /^\d{1,2}$/.test(fields.monthlyDay) &&
+function validTiming(fields: Fields) {
+  return fields.cadence === 'monthly'
+    ? /^\d{1,2}$/.test(fields.monthlyDay) &&
         Number(fields.monthlyDay) >= 1 &&
         Number(fields.monthlyDay) <= 28 &&
         /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(fields.monthlyTime)
-      : Number.isSafeInteger(Number(fields.interval)) && Number(fields.interval) >= 5;
-  return Boolean(fields.name.trim() && fields.prompt.trim() && fields.threadId && timingValid);
+    : Number.isSafeInteger(Number(fields.interval)) && Number(fields.interval) >= 5;
+}
+/** Rejects incomplete cadence inputs before the server validates the exact rule. */
+function validFields(fields: Fields) {
+  return Boolean(
+    fields.name.trim() && fields.prompt.trim() && fields.threadId && validTiming(fields)
+  );
 }
 /** Displays the recorded UTC fields without local timezone conversion. */
 function monthlyTime(rule: NonNullable<Automation['monthlyUtc']>) {

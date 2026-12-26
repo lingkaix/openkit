@@ -81,7 +81,7 @@ describe('#644 Workspace Turn-outcome SSE stream contract', () => {
     const outsiderController = new AbortController();
     const outsiderRes = await openOutcomeStream(
       baseUrl,
-      outsider.session.cookie,
+      outsider.session.cookie!,
       outsiderController.signal
     );
     expect(outsiderRes.status).toBe(403);
@@ -92,12 +92,12 @@ describe('#644 Workspace Turn-outcome SSE stream contract', () => {
     const memberController = new AbortController();
     const ownerStream = await openOutcomeStream(
       baseUrl,
-      owner.session.cookie,
+      owner.session.cookie!,
       ownerController.signal
     );
     const memberStream = await openOutcomeStream(
       baseUrl,
-      member.session.cookie,
+      member.session.cookie!,
       memberController.signal
     );
     expect(ownerStream.status).toBe(200);
@@ -160,7 +160,7 @@ describe('#644 Workspace Turn-outcome SSE stream contract', () => {
     const ownerReplayCtrl = new AbortController();
     const ownerReplay = await openOutcomeStream(
       `${baseUrl}?since=${primeCursor}`,
-      owner.session.cookie,
+      owner.session.cookie!,
       ownerReplayCtrl.signal
     );
     const replay1 = await ownerReplay.nextEvent();
@@ -197,7 +197,7 @@ describe('#644 Workspace Turn-outcome SSE stream contract', () => {
       )
     );
     const revokedCtrl = new AbortController();
-    const revokedRes = await openOutcomeStream(baseUrl, member.session.cookie, revokedCtrl.signal);
+    const revokedRes = await openOutcomeStream(baseUrl, member.session.cookie!, revokedCtrl.signal);
     expect(revokedRes.status).toBe(403);
     revokedCtrl.abort();
 

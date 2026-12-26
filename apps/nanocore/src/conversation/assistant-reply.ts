@@ -20,6 +20,7 @@ import type {
 } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
+import { prepareAssistantNavigationOverview } from '../knowledge/assistant-overview.js';
 import { openGivenKnowledge, recordGivenPages } from '../knowledge/knowledge-given.js';
 import { OVERVIEW_PAGE_ID } from '../knowledge/notebook-pages.js';
 import { admitRequest, workspaceAuthority } from '../operation-admission.js';
@@ -140,6 +141,15 @@ export function createAssistantReplies(
         invoke: (id, value, callSignal) => invoke(id, value, asPerson(callSignal)),
       },
     });
+    const overview = await prepareAssistantNavigationOverview({
+      services,
+      actor,
+      actorRef,
+      history,
+      thread,
+      turnId: turn.id,
+      signal,
+    });
     const outcome = await answerWithModel(services, gateway, run, {
       name: NAME,
       actorRef,
@@ -153,6 +163,7 @@ export function createAssistantReplies(
       reasoningEffort: request.reasoningEffort,
       systemPrompt: assembleBuiltInSystemPrompt('quick-chat'),
       text: await messageText({ ...history, signal }, request, turn),
+      prefixMessages: overview.prefixMessages,
       tools: assistant.tools.map(
         (tool): AgentTool => ({
           ...tool,
@@ -165,6 +176,7 @@ export function createAssistantReplies(
         (assistant.proposedHandoff() ? 'I propose this work. It starts when you confirm it.' : ''),
       assertCurrent: async () => {
         await requireConversation(actor, await getThread(history, thread.id));
+        await overview.assertCurrent(signal);
         if (!(await assistant.mayStillUseHistory(signal)))
           throw new OperationError(
             'context_permission_denied',
@@ -201,7 +213,8 @@ export function createAssistantReplies(
         return [...known].map(([turnId, given]) => ({ turnId, ...given }));
       },
       refusalOf: (error) =>
-        error instanceof OperationError && error.code === 'context_permission_denied'
+        error instanceof OperationError &&
+        (error.code === 'context_permission_denied' || error.code === 'knowledge_changed')
           ? refused(error.code, error.message)
           : null,
       usage: {

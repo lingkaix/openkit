@@ -19,6 +19,7 @@ import { goalWakeOperations } from '../runtime/goal-wake-operations.js';
 import { historySearchOperations } from '../runtime/history-message-search.js';
 import { historyReadOperations } from '../runtime/history-operations.js';
 import { historyWriteOperations } from '../runtime/history-write-operations.js';
+import { knowledgeLearningReadOperations } from '../runtime/knowledge-learning-read.js';
 import { knowledgeWorkOperations } from '../runtime/knowledge-work-operations.js';
 import { readableCountOperations } from '../runtime/readable-counts.js';
 import { sourceLineageOperations } from '../runtime/source-lineage-read.js';
@@ -59,6 +60,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   historySearchOperations,
   historyWriteOperations,
   presentationWrites,
+  knowledgeLearningReadOperations,
   knowledgeWorkOperations,
   readableCountOperations,
   sourceLineageOperations,
