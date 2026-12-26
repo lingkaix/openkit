@@ -270,8 +270,16 @@ function setRc7Journal(sqlite: Database.Database, timestamps: readonly number[])
   }
 }
 
-/** Drops delegated_by_json from audit_events so the DB matches exact rc.7 schema. */
+/** Drops post-rc.7 columns and scope-owner triggers so the DB matches exact rc.7 schema. */
 function dropAuditDelegatedBy(sqlite: Database.Database): void {
+  const triggerRows = sqlite
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'trigger' AND (name LIKE '%_owner_insert' OR name LIKE '%_owner_update' OR name LIKE '%_owner_id_immutable')`
+    )
+    .all() as Array<{ name: string }>;
+  for (const row of triggerRows) {
+    sqlite.exec(`DROP TRIGGER IF EXISTS "${row.name}"`);
+  }
   const cols = sqlite.pragma('table_info(audit_events)') as Array<{ name: string }>;
   if (!cols.some((col) => col.name === 'delegated_by_json')) return;
   sqlite.pragma('foreign_keys = OFF');
@@ -619,6 +627,11 @@ describe('offline rc.7 -> v0.2.0 Data Root conversion (a1-format-conversion-1224
           DROP TABLE IF EXISTS notebook_decisions;
           DROP TABLE IF EXISTS notebook_proposals;
           DROP TABLE IF EXISTS notebook_heads;
+          CREATE TABLE IF NOT EXISTS backend_workspace_handles (
+            workspace_id text NOT NULL,
+            handle_id text NOT NULL,
+            PRIMARY KEY (workspace_id, handle_id)
+          );
           CREATE TABLE knowledge_notebook_heads (
             workspace_id text NOT NULL,
             knowledge_base_id text NOT NULL,
@@ -635,6 +648,11 @@ describe('offline rc.7 -> v0.2.0 Data Root conversion (a1-format-conversion-1224
           );
         `);
         if (wsId === workspaceId) {
+          wsDb
+            .prepare(
+              'INSERT INTO backend_workspace_handles (workspace_id, handle_id) VALUES (?, ?)'
+            )
+            .run(workspaceId, 'legacy_handle_001');
           const headRecordJson = JSON.stringify({
             schemaVersion: 1,
             requiredFeatures: [],
@@ -988,6 +1006,7 @@ describe('offline rc.7 -> v0.2.0 Data Root conversion (a1-format-conversion-1224
     expect(report.databases.workspaces).toBeGreaterThanOrEqual(1);
     expect(report.notebooks.converted).toBe(3);
     expect(report.notebooks.suppressionsMigrated).toBe(1);
+    expect(report.omittedTables.backend_workspace_handles).toBe(1);
     expect(report.omittedOldBackups).toBeGreaterThanOrEqual(1);
     expect(existsSync(join(targetDir, 'server', 'backups'))).toBe(false);
     expect(report.omittedRebuildableIndexes).toBeGreaterThanOrEqual(1);
