@@ -59,7 +59,8 @@ describe('timeline object resolver', () => {
       { kind: 'material', workspaceId: WS, threadId: THREAD, materialId: 'mat_1' },
       { kind: 'connection', workspaceId: WS, connectionRef: 'github' },
       { kind: 'gateway', logicalModelId: 'model_1' },
-      { kind: 'environment', workspaceId: WS, turnId: TURN },
+      { kind: 'environment', workspaceId: WS, threadId: THREAD, turnId: TURN },
+      { kind: 'decision', workspaceId: WS, decisionId: 'pd_1' },
       { kind: 'goal-card', workspaceId: WS, threadId: THREAD, cardId: 'card_1' },
     ];
     for (const ref of refs) {
@@ -242,6 +243,25 @@ describe('timeline object resolver', () => {
     expect(referenceTitle(denied, 'Secret thread')).toBeNull();
   });
 
+  it('opens the environment of a run beside its Thread, and only for a Thread that can be read', () => {
+    const ref: ObjectRef = {
+      kind: 'environment',
+      workspaceId: WS,
+      threadId: THREAD,
+      turnId: TURN,
+    };
+    expect(hrefOf(resolve(ref))).toBe('/w/ws_1/t/th_1/runs/tu_1/environment');
+    expect(resolve(ref, threads(false))).toEqual({
+      unavailable: timelineNotices.sourceNotAvailable,
+    });
+  });
+
+  it('opens the page of one permission decision', () => {
+    expect(hrefOf(resolve({ kind: 'decision', workspaceId: WS, decisionId: 'pd_1' }))).toBe(
+      '/w/ws_1/decisions/pd_1'
+    );
+  });
+
   it('degrades extended surfaces without a dead link', () => {
     expect(resolve({ kind: 'connection', workspaceId: WS, connectionRef: 'github' })).toEqual({
       unavailable: timelineNotices.connectionUnavailable,
@@ -249,9 +269,6 @@ describe('timeline object resolver', () => {
     expect(
       hrefOf(resolve({ kind: 'connection', workspaceId: WS, connectionRef: 'github' }))
     ).toBeNull();
-    expect(resolve({ kind: 'environment', workspaceId: WS, turnId: TURN })).toEqual({
-      unavailable: timelineNotices.inspectorOnly,
-    });
     expect(resolve({ kind: 'gateway', logicalModelId: 'model_1' })).toMatchObject({
       path: '/settings/gateway',
       search: 'model=model_1',

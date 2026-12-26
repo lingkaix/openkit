@@ -81,6 +81,47 @@ function renderScreen(client: CoreClient) {
 }
 
 describe('Access tokens administration', () => {
+  it.each([0, 1])(
+    'identifies and revokes only integration %i when both were issued in the same second',
+    async (index) => {
+      const user = userEvent.setup();
+      const items = [100, 240].map((offset) => {
+        const id = `tok_${crypto.randomUUID()}`;
+        return {
+          kind: 'access-token',
+          id,
+          integrationId: id,
+          record: {
+            ...RECORD,
+            tokenId: id,
+            scope: 'workspace-readonly',
+            workspaceIds: ['project'],
+            issuedAt: new Date(Date.parse(TIMESTAMP) + offset).toISOString(),
+            expiresAt: new Date(Date.now() + 3600000).toISOString(),
+          },
+        };
+      });
+      const client = makeClient({
+        'credential.list': vi.fn().mockResolvedValue({ canManageServerCredentials: false, items }),
+      });
+      renderScreen(client);
+      const id = items[index]!.id;
+      const row = await screen.findByRole('heading', { name: new RegExp(id) });
+      expect(screen.getByRole('heading', { name: new RegExp(items[1 - index]!.id) })).toBeVisible();
+      await user.click(within(row.parentElement!).getByRole('button', { name: 'Revoke' }));
+      const dialog = screen.getByRole('dialog');
+      expect(dialog).toHaveTextContent(id);
+      expect(dialog).not.toHaveTextContent(items[1 - index]!.id);
+      expect(client.operations['credential.revoke']).not.toHaveBeenCalled();
+      await user.click(within(dialog).getByRole('button', { name: 'Confirm revocation' }));
+      await screen.findByText('Token revoked.');
+      expect(client.operations['credential.revoke']).toHaveBeenCalledExactlyOnceWith({
+        kind: 'access-token',
+        id,
+      });
+    }
+  );
+
   it('lists redacted tokens and issues one to an exact owner without caching the secret', async () => {
     const user = userEvent.setup();
     const client = makeClient();

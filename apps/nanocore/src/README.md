@@ -16,6 +16,8 @@
 
 ## Entry for outside agents
 
+`mcp-oauth.ts` serves discovery, signed client registration and the authorization code exchange. The two browser operations preview a connection and record the person’s decision in a short-lived code. Identity issues and revokes the resulting Token.
+
 `remote-mcp-routes.ts` serves `/mcp` for the agent that a person connects with a Token, after bearer authentication. `remote-mcp-tools.ts` makes the Tool list, the search and the contracts from the operation definitions, `remote-mcp-guide.ts` holds what an agent reads about working here, `remote-mcp-work-context.ts` adds what its Workspace holds, and `remote-mcp-audit.ts` records each request. `callableOperations` in `operation-admission.ts` decides what an agent finds, with the decision that a call gets. Every call goes through the same admission as any other call, so this entry has no authority of its own.
 
 ## Behaviour that crosses directories

@@ -1,0 +1,94 @@
+import { expect, test } from '@playwright/test';
+import { accepted, toolResult } from '../../nanocore/src/test-support/outside-host.js';
+import { expectNoSeriousAxeViolations } from './_lib/axe.js';
+import { expectNoHorizontalOverflow, ownerOperations } from './_lib/person-operations.js';
+import {
+  bindTeamEcho,
+  type IsolatedWebStack,
+  signInStandInOwner,
+  startWorkerWebStack,
+} from './_lib/servers.js';
+
+let stack: IsolatedWebStack | null = null;
+let echo: { close(): Promise<void> } | null = null;
+test.afterEach(async () => {
+  await echo?.close();
+  echo = null;
+  await stack?.stop();
+  stack = null;
+});
+
+test('a person goes from a Tool call to why it was allowed and back, on a desktop and a phone', async ({
+  page,
+}) => {
+  test.setTimeout(240_000);
+  stack = await startWorkerWebStack();
+  const { demo, host, owner } = stack;
+  if (!demo || !host || !owner) throw new Error('Expected Demo Workspace, Host and owner.');
+  const { workspaceId, threadId } = demo;
+  echo = await bindTeamEcho(stack.coreUrl, workspaceId, owner.token);
+  const operation = ownerOperations(stack);
+  await signInStandInOwner(stack, page);
+  host.worker = async (turn) => {
+    await turn.start();
+    toolResult(await turn.tool('echo', 'echo', { message: 'hello' }));
+    turn.say('The work is done.');
+    accepted(await turn.finish());
+  };
+  const { turn } = (await operation('task.start', {
+    workspaceId,
+    threadId,
+    input: 'Check the notes.',
+  })) as { turn: { id: string } };
+  await expect
+    .poll(
+      async () => {
+        if (host.failure) throw host.failure;
+        return (await operation('turn.read', { workspaceId, threadId, turnId: turn.id })).status;
+      },
+      { timeout: 30_000 }
+    )
+    .toBe('completed');
+
+  const run = `${stack.webUrl}/w/${workspaceId}/t/${threadId}?turn=${turn.id}&turnId=${turn.id}`;
+  for (const viewport of [
+    { width: 1280, height: 800 },
+    { width: 390, height: 844 },
+  ]) {
+    await page.setViewportSize(viewport);
+    await page.goto(run);
+    await page.getByRole('button', { name: 'All activity' }).last().click();
+    await page.getByRole('link', { name: 'Allowed by policy' }).click({ timeout: 20_000 });
+
+    await expect(
+      page.getByRole('heading', { level: 1, name: 'Permission decision' })
+    ).toBeVisible();
+    const decision = page.getByRole('region', { name: 'Decision' });
+    await expect(decision.getByText('Allowed', { exact: true })).toBeVisible();
+    await expect(
+      decision.getByText('The role of the person in the Workspace allows it.')
+    ).toBeVisible();
+    await expect(decision.getByText('echo (echo)')).toBeVisible();
+    // The owner asked for the run directly, and also answers for the Agent.
+    await expect(decision.getByText('Browser owner')).toHaveCount(2);
+    await expectNoHorizontalOverflow(page);
+    await expectNoSeriousAxeViolations(page, `permission decision ${viewport.width}`);
+    await page.screenshot({
+      path: test.info().outputPath(`permission-decision-${viewport.width}.png`),
+      fullPage: true,
+    });
+
+    await page.getByRole('link', { name: /^From: / }).click();
+    await expect(page).toHaveURL(run);
+  }
+
+  // The list of the Workspace leads to the same page.
+  await page.goto(`${stack.webUrl}/workspace/usage`);
+  await page.getByRole('button', { name: 'Records' }).click();
+  await page.getByRole('link', { name: 'tool.use' }).first().click({ timeout: 20_000 });
+  await expect(page.getByRole('heading', { level: 1, name: 'Permission decision' })).toBeVisible();
+
+  // A decision that does not exist says nothing about itself.
+  await page.goto(page.url().replace(/.$/, (last) => (last === '0' ? '1' : '0')));
+  await expect(page.getByText("This decision can't be shown")).toBeVisible();
+});

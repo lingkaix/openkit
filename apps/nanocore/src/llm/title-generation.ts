@@ -19,7 +19,7 @@ import { getThread, workspaceHistory } from '../runtime/work-history.js';
 import { updateThread } from '../runtime/work-history-writes.js';
 import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { dispatchLogicalModel } from './gateway-routes.js';
+import { bindGatewayProvider, dispatchLogicalModel } from './gateway-routes.js';
 import { recordInternalLlmGatewayUsage } from './gateway-usage.js';
 import { resolveLogicalModel } from './logical-models.js';
 import {
@@ -111,7 +111,8 @@ export function createThreadNames(
     | 'providerCredentialConfigured'
     | 'providerSubscriptionAccountManager'
     | 'resolveGatewayProvider'
-  >
+  > &
+    Partial<Pick<GatewayModule, 'providerCredentialAuthority'>>
 ): NameNewThread {
   const { admission, dataRoot, runtimeConfig } = services;
   const isPaused = () => runtimeConfig.current().openKitConfig.security?.pauseAgentWork;
@@ -212,8 +213,14 @@ export function createThreadNames(
         ledger: { workspaceDb, call },
         logicalModel,
         signal,
-        resolveGatewayProvider: (id, model, context) =>
-          gateway.resolveGatewayProvider(id, model, context, providerRegistry),
+        ...(gateway.providerCredentialAuthority
+          ? { providerCredentialAuthority: gateway.providerCredentialAuthority }
+          : {}),
+        ...bindGatewayProvider(
+          providerRegistry,
+          gateway.resolveGatewayProvider,
+          () => runtimeConfig.current().providerRegistry
+        ),
         providerSubscriptionAccountManager,
         attempt: async ({ provider, providerModel, subscriptionModels, execution }) => {
           const request: OpenAICompatibleChatCompletionRequest = {
@@ -246,6 +253,7 @@ export function createThreadNames(
               signal,
               finalRequestAdmission: async () => {
                 assertMayStart();
+                await execution.assertAuthority?.();
                 if (!executionStarted && !(await mayUseModel(input))) {
                   const { code, message, status } = WORKSPACE_ACCESS_DENIED;
                   throw new OperationError(code, message, status);
@@ -262,7 +270,14 @@ export function createThreadNames(
             : () => undefined;
           try {
             assertMayStart();
-            return await gateway.dispatcher.createChatCompletion(provider, request, context);
+            const response = await gateway.dispatcher.createChatCompletion(
+              provider,
+              request,
+              context
+            );
+            execution.commit();
+            await execution.assertAuthority?.();
+            return response;
           } finally {
             release();
           }

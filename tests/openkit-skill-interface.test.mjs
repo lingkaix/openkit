@@ -689,6 +689,8 @@ test('one catalog covers the checked App API and public Core projection', async 
       'bootstrap.consume',
       'knowledge.package.export',
       'knowledge.package.import',
+      'mcp.oauth-approve',
+      'mcp.oauth-preview',
       'provider-subscription.login-import',
       'token.create',
       'token.rotate',
@@ -734,6 +736,8 @@ test('one catalog covers the checked App API and public Core projection', async 
   assert.deepEqual(operationExclusions.map(({ source, name }) => `${source}:${name}`).sort(), [
     'app-api:knowledge.package.export',
     'app-api:knowledge.package.import',
+    'app-api:mcp.oauth-approve',
+    'app-api:mcp.oauth-preview',
     'core-projection:meta',
     'core-projection:subscribeTurnEvents',
     'core-projection:subscribeWorkspaceTurnOutcomes',

@@ -507,6 +507,20 @@ const archiveBindings = {
 export const operationExclusions = [
   {
     source: 'app-api',
+    name: 'mcp.oauth-preview',
+    reason:
+      'Only the signed-in person’s browser page receives the request to review. It contains no Token.',
+    owner: 'packages/app-api-schemas/src/mcp-oauth-operations.ts',
+  },
+  {
+    source: 'app-api',
+    name: 'mcp.oauth-approve',
+    reason:
+      'Only the signed-in person’s browser page receives the return address after a decision. It contains no Token.',
+    owner: 'packages/app-api-schemas/src/mcp-oauth-operations.ts',
+  },
+  {
+    source: 'app-api',
     name: 'knowledge.package.export',
     reason:
       'Knowledge package streams have a native HTTP binding; the CLI has no package file sink.',

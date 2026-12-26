@@ -222,6 +222,8 @@ export async function answerWithModel(
           providerCredentialConfigured
         ),
       dispatcher,
+      getLiveProviderRegistry: () => runtimeConfig.current().providerRegistry,
+      providerCredentialAuthority: gateway.providerCredentialAuthority,
       resolveGatewayProvider,
       providerSubscriptionAccountManager,
       promptCacheScope: {

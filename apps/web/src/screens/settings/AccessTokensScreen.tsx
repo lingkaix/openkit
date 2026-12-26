@@ -32,6 +32,7 @@ import {
   useAccountCredentials,
   useAccountIdentity,
 } from '../account/session';
+import { tokenWorkspaceChoices } from '../account/token-workspaces';
 import { AccountLookup, type NamedAccount } from './AccountLookup';
 import { LongList, matchesLoadedRow } from './LongList';
 
@@ -228,17 +229,9 @@ function Credentials({
   );
   const ownerLabel = admin && lookupOwner ? owner?.name : caller?.name || 'Your account';
   const [reviewId, setReviewId] = useState<string | null>(null);
-  const names = admission.data?.items.map(({ workspace }) => workspace.name.trim()) ?? [];
-  const choices =
-    admission.data?.items.flatMap(({ workspace }, index) => {
-      const label = names[index];
-      return label &&
-        !label.includes('@') &&
-        label !== workspace.id &&
-        names.indexOf(label) === names.lastIndexOf(label)
-        ? [{ id: workspace.id, label }]
-        : [];
-    }) ?? [];
+  const choices = tokenWorkspaceChoices(
+    admission.data?.items.map(({ workspace }) => workspace) ?? []
+  );
   const refresh = async () => {
     await Promise.all([
       cache.invalidateQueries({ queryKey: QUERY_KEY, exact: true }),
@@ -322,7 +315,7 @@ function Credentials({
   }
   function title(item: Token) {
     return [
-      item.integrationId ? 'Integration' : 'Client',
+      item.integrationId ? `Integration · ${item.record.tokenId}` : 'Client',
       localTime(item.record.issuedAt),
       item.record.scope === 'user' && item.record.ownerUserId !== caller?.userId
         ? 'Follow the owner’s Workspace access'
@@ -403,7 +396,7 @@ function Credentials({
               </>
             ) : (
               <>
-                <p>
+                <p className="break-all">
                   {ownerLabel} · {title(selected.item)}
                 </p>
                 {selected.kind === 'delegation' ? (

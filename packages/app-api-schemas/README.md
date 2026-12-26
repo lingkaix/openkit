@@ -17,9 +17,12 @@
 - `src/operation-definitions.ts`: combines the tables into `OPERATION_DEFINITIONS`, and names the HTTP path and the MCP tool of each operation. It fails at load time when an id is duplicated or does not match its metadata in `@openkit/protocol/operations`.
 - The other files in `src/` hold the payload schemas of each family. `src/memory.ts` holds the operations on a user's own Memory.
 - `src/channel-management.ts` defines Channel and connection settings. These are App calls, not the methods a program uses to deliver messages. Only responses that start confirmation or configure a connection can include a one-time code or key. The shared Channel result describes `expiresAt` for waiting, open and paused Channels. Connection writes take standard input in the CLI. The public settings object is empty; it cannot carry credentials. `channel.list.connectionOwners` names the owners for which the caller can add a connection. On each connection, `canManage` expresses current management rights, `ready` says whether a session can serve it now, and `input` is the last agreed input capability or null before the first agreement.
+- `src/mcp-oauth-operations.ts` defines the browser's preview and decision for a desktop connection. Only a local person or a signed-in session can call them.
 - `src/index.ts` is the only entry point.
 
 One family is exported but not part of the running API: the product integrity checks in `src/integrity-operations.ts`.
+
+`src/automation.ts` defines the full schedule and the timing view for a limited Thread. Consumers check `detailsHidden` before reading the instruction or target. Occurrence history exposes only the trigger kind in `source`.
 
 ## Add or change an operation
 
