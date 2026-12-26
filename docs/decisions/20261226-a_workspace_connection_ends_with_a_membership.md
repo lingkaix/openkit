@@ -37,7 +37,7 @@ Each stay of a person in a Workspace has its own identity. The connection keeps 
 ## Effects
 
 - `packages/channels/src/records.ts`, `ConnectionSchema.membership`: the stored value, in the configuration family of `docs/core/retained-format-register.json`. A connection of a person or of the Server has none.
-- `apps/nanocore/src/auth/operation-authorizer.ts`, `currentMembershipId`: the one place that reads the present stay.
+- `apps/nanocore/src/policy/operation-authorizer.ts`, `currentMembershipId`: the one place that reads the present stay.
 
 ## Reasoning
 
