@@ -49,7 +49,7 @@ export function runProgram(file: string, secrets: Readonly<Record<string, string
       initialize: ({ protocolVersion, capabilities }) => ({
         result: { protocolVersion, capabilities, settings: {}, secrets },
       }),
-    } as Record<string, (params: any) => Answer | undefined | Promise<undefined>>,
+    } as Record<string, (params: any) => Answer | undefined | Promise<Answer | undefined>>,
     /** The parameters of the first request that fits, also of one that is still to come. */
     async request(method: string, fits: (params: any) => boolean = () => true): Promise<any> {
       for (;;) {
