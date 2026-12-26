@@ -4,6 +4,7 @@ import { act, cleanup, render, screen, waitFor, within } from '@testing-library/
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DisconnectedBanner } from '../../../app/DisconnectedBanner';
+import { plainApprovalEffect } from '../approval-effect';
 import { ThreadStream } from '../ThreadStream';
 import {
   approval,
@@ -62,7 +63,7 @@ describe('TW57FIX phone decision safety', () => {
         item={item}
         actor="Worker"
         blocking
-        effectText={null}
+        effect={null}
         more={0}
         onSubmitAnswers={submit}
         onClose={() => {}}
@@ -89,7 +90,13 @@ describe('TW57FIX phone decision safety', () => {
         item={item}
         actor="Worker"
         blocking
-        effectText="Post the exact summary once"
+        effect={
+          plainApprovalEffect({
+            status: 'available',
+            summary: 'Post the exact summary once',
+            detail: '{"summary":"Post the exact summary once"}',
+          }) ?? null
+        }
         holdReason={reason}
         more={0}
         onApprove={() => {}}
@@ -205,14 +212,15 @@ describe('TW57FIX sheet admission gates', () => {
     const { tree } = mountSheet('approval');
     render(tree());
     const dialog = await screen.findByRole('dialog', { name: 'Decision' });
-    expect(within(dialog).getByText(/Field "serverId": text "srv_market"/)).toBeInTheDocument();
-    expect(
-      within(dialog).getByText(/Field "toolName": text "send_price_sheet"/)
-    ).toBeInTheDocument();
-    expect(
-      within(dialog).getByText(/Field "recipient": text "customer@example\.com"/)
-    ).toBeInTheDocument();
-    expect(within(dialog).getByText(/Field "sendCopy": boolean yes/)).toBeInTheDocument();
+    const effect = within(dialog).getByRole('region', { name: 'Complete exact effect' });
+    const labels = [...effect.querySelectorAll('dt')].map((node) => node.textContent);
+    expect(labels).toEqual(
+      expect.arrayContaining(['serverId', 'toolName', 'recipient', 'sendCopy'])
+    );
+    expect(within(effect).getByText('srv_market')).toBeInTheDocument();
+    expect(within(effect).getByText('send_price_sheet')).toBeInTheDocument();
+    expect(within(effect).getByText('customer@example.com')).toBeInTheDocument();
+    expect(within(effect).getByText('true')).toBeInTheDocument();
     expect(within(dialog).queryByText(APPROVAL_DETAIL)).not.toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeEnabled();
     expect(within(dialog).getByRole('button', { name: 'Deny' })).toBeEnabled();

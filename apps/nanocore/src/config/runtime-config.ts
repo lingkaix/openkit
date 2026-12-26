@@ -20,6 +20,7 @@ import {
   type ModelCatalog,
   NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS,
   parseWorkspaceDataSourceCatalog,
+  parseWorkspacePolicyDocument,
   type ResourceCatalogDocument,
   resolveProviderSubscriptionFamily,
   type UserConfig,
@@ -57,6 +58,7 @@ import {
   compileServerPolicy,
   registerLoadedServerPolicy,
 } from '../policy/admitted-document.js';
+import { registerCompiledPolicyDocument } from '../policy/compiled-policy.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { type ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
@@ -1708,8 +1710,45 @@ function createRuntimeConfigSnapshot(
 ): RuntimeConfigSnapshot {
   const loadedAt = input.loadedAt ?? new Date().toISOString();
   const compiledServerPolicy = compileServerPolicy(input.openKitConfig.policy?.mediation);
+  const openKitConfig =
+    !compiledServerPolicy.invalidError && input.openKitConfig.policy?.mediation !== undefined
+      ? {
+          ...input.openKitConfig,
+          policy: {
+            ...input.openKitConfig.policy,
+            mediation: compiledServerPolicy.document,
+          },
+        }
+      : input.openKitConfig;
+  const workspaceConfigs = input.workspaceConfigs.map((entry) => {
+    const configured = entry.config.workspace.policy?.mediation;
+    if (configured === undefined) return entry;
+    try {
+      const normalized = registerCompiledPolicyDocument(
+        parseWorkspacePolicyDocument(entry.workspaceId, configured)
+      );
+      if (normalized === configured) return entry;
+      return {
+        ...entry,
+        config: {
+          ...entry.config,
+          workspace: {
+            ...entry.config.workspace,
+            policy: {
+              ...entry.config.workspace.policy,
+              mediation: normalized,
+            },
+          },
+        },
+      };
+    } catch {
+      return entry;
+    }
+  });
   const snapshot = {
     ...input,
+    openKitConfig,
+    workspaceConfigs,
     compiledServerPolicy,
     loadedAt,
     contentHash: '',

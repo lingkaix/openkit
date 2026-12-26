@@ -201,7 +201,7 @@ export function ThreadReadReceipts({
   return (
     <ReadReceiptContext.Provider value={context}>
       {viewerUserId && !disabled ? (
-        <div className="flex min-h-control-md flex-col gap-2">
+        <div className="flex min-h-control-md flex-wrap items-center gap-2">
           {state.isError ? (
             <InlineAlert
               message="Read state is unavailable."
@@ -216,19 +216,6 @@ export function ThreadReadReceipts({
                 if (pending.current.size > 0) void flush();
                 else if (mark.variables) mark.mutate(mark.variables);
               }}
-            />
-          ) : null}
-          {exactUnread != null && exactUnread > 0 ? (
-            <p className="text-xs text-fg-muted">
-              {exactUnread === 1 ? '1 unread reply' : `${exactUnread} unread replies`}
-            </p>
-          ) : null}
-          {exactUnread === 0 ? <p className="text-xs text-fg-muted">All replies read</p> : null}
-          {navigation.isSuccess && exactUnread == null ? (
-            <span
-              aria-hidden
-              data-unread="unknown"
-              className="inline-block size-1.5 rounded-full bg-fg-muted"
             />
           ) : null}
           {unreadIds.size > 0 || exactUnread == null || exactUnread > 0 ? (
@@ -253,6 +240,19 @@ export function ThreadReadReceipts({
                 Mark read
               </ActionButton>
             </div>
+          ) : null}
+          {exactUnread != null && exactUnread > 0 ? (
+            <p className="text-xs text-fg-muted">
+              {exactUnread === 1 ? '1 unread reply' : `${exactUnread} unread replies`}
+            </p>
+          ) : null}
+          {exactUnread === 0 ? <p className="text-xs text-fg-muted">All replies read</p> : null}
+          {navigation.isSuccess && exactUnread == null ? (
+            <span
+              aria-hidden
+              data-unread="unknown"
+              className="inline-block size-1.5 rounded-full bg-fg-muted"
+            />
           ) : null}
         </div>
       ) : null}

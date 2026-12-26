@@ -11,13 +11,18 @@ import {
 import { policyDigest } from '@openkit/protocol/digest';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
+import { comparePermissionDecisionRules } from '../policy/decision-rules.js';
 import { PolicyInterception } from '../policy/interception.js';
 import {
   listWorkspacePermissionDecisionsOffMain,
   readPolicyStatementUseCountOffMain,
 } from '../policy/permission-decisions.js';
 import { type PolicyProposal, selectHumanToolConditions } from '../policy/statements.js';
-import { evaluateGoalTaskAccess, type GoalTaskAccessInput } from '../policy/workspace-access.js';
+import {
+  evaluateGoalTaskAccess,
+  evaluatePolicyKernel,
+  type GoalTaskAccessInput,
+} from '../policy/workspace-access.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { withHumanMcpApproval } from '../test-support/mcp-tool-policy.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
@@ -193,6 +198,7 @@ function fixture(bindings: PolicyDocumentV1['statements'] = []) {
   return {
     workspaceDb: { scope: 'workspace' as const, dataRoot: root, workspaceId },
     document,
+    documentScope: 'server' as const,
     proposal,
     resourceSummary: { serverId: 'issues', toolName: 'read' },
     contextSummary: {
@@ -589,5 +595,256 @@ describe('Goal Task classification at the final Policy interception seam', () =>
         input.authorizationUses[0]!.statement
       )
     ).toBe(1);
+  });
+
+  it('stores NULL evaluatedRules for unregistered kernel decisions, kernel errors, stale evaluations, and mid-evaluation digest conflicts without losing refusals', async () => {
+    const input = fixture();
+    const pipeline = new PolicyInterception();
+    const registeredAllow = evaluatePolicyKernel({
+      facts: {
+        userId: humanId,
+        activeUser: true,
+        administrator: false,
+        credential: { kind: 'session', current: true, workspaceBound: true, readOnly: false },
+      },
+      target: { kind: 'workspace', workspaceId, active: true, membership: 'member' },
+      operation: 'tool.use',
+      mutating: false,
+    });
+
+    // 1. Unregistered PolicyDecision (from raw evaluateAccess, not evaluatePolicyKernel) -> NULL.
+    const unregistered = await pipeline.decide({
+      ...input,
+      finalKernel: () => humanKernel('allow'),
+    });
+    expect(unregistered.evaluatedRules).toBeUndefined();
+
+    // 2. Kernel threw (unreadable Policy / error path) -> refusal recorded with NULL, not [].
+    const errored = await pipeline.decide({
+      ...input,
+      finalKernel: () => {
+        throw new Error('Policy unreadable during evaluation');
+      },
+    });
+    expect(errored.result).toBe('error');
+    expect(errored.evaluatedRules).toBeUndefined();
+
+    // 3. Stale evaluation (!stillCurrent()) -> refusal recorded with NULL even when kernel ran,
+    // and comparing the persisted row stays unknown (rules: null, no rulesTruncated).
+    const stale = await pipeline.decide({
+      ...input,
+      stillCurrent: () => false,
+      finalKernel: () => registeredAllow,
+    });
+    expect(stale.result).toBe('error');
+    expect(stale.evaluatedRules).toBeUndefined();
+    const persistedAfterStale = await listWorkspacePermissionDecisionsOffMain(
+      input.workspaceDb.dataRoot,
+      workspaceId,
+      CORE_CALLER
+    );
+    const staleRow = persistedAfterStale.find((row) => row.decisionId === stale.decisionId)!;
+    expect(staleRow.evaluatedRules).toBeUndefined();
+    const comparedStale = comparePermissionDecisionRules(staleRow, {
+      server: input.document,
+      workspace: null,
+    });
+    expect(comparedStale).toEqual({ rules: null });
+    expect('rulesTruncated' in comparedStale).toBe(false);
+
+    // 3b. Returned kernel diagnostic (missing-operation) -> never registered as [], stored NULL,
+    // and compares as unknown (rules: null, no rulesTruncated).
+    const diagnosticKernel = evaluatePolicyKernel({
+      facts: {
+        userId: humanId,
+        activeUser: true,
+        administrator: false,
+        credential: { kind: 'session', current: true, workspaceBound: true, readOnly: false },
+      },
+      target: { kind: 'workspace', workspaceId, active: true, membership: 'member' },
+      operation: 'unknown.operation',
+      mutating: false,
+    });
+    expect(diagnosticKernel.reasons).toEqual([
+      { code: 'missing-operation', operation: 'unknown.operation' },
+    ]);
+    const diagnosticDecision = await pipeline.decide({
+      ...input,
+      stillCurrent: () => true,
+      finalKernel: () => diagnosticKernel,
+    });
+    expect(diagnosticDecision.result).toBe('error');
+    expect(diagnosticDecision.evaluatedRules).toBeUndefined();
+    const persistedAfterDiagnostic = await listWorkspacePermissionDecisionsOffMain(
+      input.workspaceDb.dataRoot,
+      workspaceId,
+      CORE_CALLER
+    );
+    const diagnosticRow = persistedAfterDiagnostic.find(
+      (row) => row.decisionId === diagnosticDecision.decisionId
+    )!;
+    expect(diagnosticRow.evaluatedRules).toBeUndefined();
+    const comparedDiagnostic = comparePermissionDecisionRules(diagnosticRow, {
+      server: input.document,
+      workspace: null,
+    });
+    expect(comparedDiagnostic).toEqual({ rules: null });
+    expect('rulesTruncated' in comparedDiagnostic).toBe(false);
+
+    // 4. Policy changed between gate and kernel (same document + statementId, two distinct digests) ->
+    // refusal still recorded with NULL instead of throwing and losing the refusal.
+    const conflictGate = { ...binding(), id: 'shared-conflict-rule' };
+    const conflictInput = fixture([conflictGate]);
+    const conflictingProhibitionDoc: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      statements: [
+        {
+          id: 'shared-conflict-rule',
+          kind: 'permission',
+          state: 'active',
+          effect: 'prohibit',
+          author: { kind: 'human', id: humanId },
+          authority: { kind: 'human', userId: humanId },
+          authoredAt: '2026-10-18T00:00:00Z',
+          grant: { kind: 'ordinary' },
+          scope: {
+            subjects: [{ kind: 'human', id: humanId }],
+            actions: ['tool.use'],
+            resources: [
+              {
+                kind: 'container',
+                container: {
+                  owner: { kind: 'workspace', workspaceId },
+                  kind: 'workspace',
+                  id: workspaceId,
+                },
+              },
+            ],
+          },
+          lifetime: {
+            anchor: {
+              owner: { kind: 'workspace', workspaceId },
+              kind: 'workspace',
+              id: workspaceId,
+            },
+          },
+        },
+      ],
+    };
+    const conflictPipeline = new PolicyInterception({
+      id: 'reviewer',
+      version,
+      invoke: async () => ({ decision: 'deny' }),
+    });
+    const conflictDecision = await conflictPipeline.decide({
+      ...conflictInput,
+      stillCurrent: () => true,
+      finalKernel: () =>
+        evaluatePolicyKernel({
+          facts: {
+            userId: humanId,
+            activeUser: true,
+            administrator: false,
+            credential: { kind: 'session', current: true, workspaceBound: true, readOnly: false },
+          },
+          target: { kind: 'workspace', workspaceId, active: true, membership: 'member' },
+          operation: 'tool.use',
+          mutating: true,
+          policy: {
+            document: conflictingProhibitionDoc,
+            documentScope: 'server',
+            subject: {
+              principal: { kind: 'human', id: humanId },
+              onBehalfOf: null,
+              actor: { kind: 'user', id: humanId },
+              process: null,
+              credentialKind: 'session',
+              responsibleHumanId: humanId,
+            },
+            now: Date.now(),
+            authorCurrent: () => true,
+            anchorCurrent: () => true,
+          },
+        }),
+    });
+    expect(conflictDecision.result).toBe('deny');
+    expect(conflictDecision.evaluatedRules).toBeUndefined();
+
+    const rows = await listWorkspacePermissionDecisionsOffMain(
+      input.workspaceDb.dataRoot,
+      workspaceId,
+      CORE_CALLER
+    );
+    for (const id of [unregistered.decisionId, errored.decisionId, stale.decisionId]) {
+      const row = rows.find((entry) => entry.decisionId === id);
+      expect(row, id).toBeDefined();
+      expect(row?.evaluatedRules, id).toBeUndefined();
+    }
+    const conflictRows = await listWorkspacePermissionDecisionsOffMain(
+      conflictInput.workspaceDb.dataRoot,
+      workspaceId,
+      CORE_CALLER
+    );
+    const conflictRow = conflictRows.find(
+      (entry) => entry.decisionId === conflictDecision.decisionId
+    );
+    expect(conflictRow).toBeDefined();
+    expect(conflictRow?.result).toBe('deny');
+    expect(conflictRow?.evaluatedRules).toBeUndefined();
+  });
+
+  it('marks only the refusing active gate as decided and allowing active gates as matched', async () => {
+    const gateAllow = { ...binding(), id: 'gate-allow', order: 0 };
+    const gateDeny = { ...binding(), id: 'gate-deny', order: 1 };
+    const input = fixture([gateAllow, gateDeny]);
+    const pipeline = new PolicyInterception({
+      id: 'reviewer',
+      version,
+      invoke: async ({ binding: currentBinding }) => ({
+        decision: currentBinding.id === 'gate-allow' ? 'allow' : 'deny',
+      }),
+    });
+    const registeredAllow = evaluatePolicyKernel({
+      facts: {
+        userId: humanId,
+        activeUser: true,
+        administrator: false,
+        credential: { kind: 'session', current: true, workspaceBound: true, readOnly: false },
+      },
+      target: { kind: 'workspace', workspaceId, active: true, membership: 'member' },
+      operation: 'tool.use',
+      mutating: false,
+    });
+    const decision = await pipeline.decide({
+      ...input,
+      authorizationUses: [],
+      finalKernel: () => registeredAllow,
+    });
+    expect(decision.result).toBe('deny');
+    expect(decision.evaluatedRules).toEqual({
+      schemaVersion: 1,
+      entries: [
+        {
+          document: 'server',
+          statementId: 'gate-deny',
+          digest: policyDigest(gateDeny),
+          role: 'decided',
+        },
+        {
+          document: 'server',
+          statementId: 'gate-allow',
+          digest: policyDigest(gateAllow),
+          role: 'matched',
+        },
+      ],
+      truncated: false,
+    });
+    const rows = await listWorkspacePermissionDecisionsOffMain(
+      input.workspaceDb.dataRoot,
+      workspaceId,
+      CORE_CALLER
+    );
+    const stored = rows.find((entry) => entry.decisionId === decision.decisionId);
+    expect(stored?.evaluatedRules).toEqual(decision.evaluatedRules);
   });
 });

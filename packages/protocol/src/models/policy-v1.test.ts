@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import * as protocol from '../index.js';
 import {
+  POLICY_DOCUMENT_MAX_GROUP_MEMBERSHIPS,
+  POLICY_GROUP_MAX_MEMBERS,
+  POLICY_MAX_GROUPS,
   POLICY_MODE_CONTRACTS_V1,
   PolicyAgentGateOutputV1Schema,
   PolicyAgentPrincipalV1Schema,
@@ -11,8 +15,11 @@ import {
   PolicyGrantV1Schema,
   PolicyInvocationV1Schema,
   PolicyLifetimeV1Schema,
+  PolicyScopeV1Schema,
   PolicyWriteOutcomeV1Schema,
   PolicyWriteProposalV1Schema,
+  policyGroupMemberSet,
+  WorkspaceResourcePolicyDocumentV1Schema,
 } from './policy-v1.js';
 
 const userId = 'usr_00000000-0000-7000-8000-000000000001';
@@ -559,5 +566,289 @@ describe('retained Policy version-one contracts', () => {
         candidate: { ...outcome.candidate, version: 0 },
       }).success
     ).toBe(false);
+  });
+
+  it('validates Policy groups, document-wide 4,096 membership bound, restrictions-only usage, and fails closed on older readers', () => {
+    const userIdAt = (index: number) =>
+      `usr_00000000-0000-7000-8000-${index.toString(16).padStart(12, '0')}`;
+    const workspaceAnchor = {
+      owner: { kind: 'workspace' as const, workspaceId },
+      kind: 'workspace',
+      id: workspaceId,
+    };
+    const groupProhibit = {
+      id: 'group-prohibit-tool',
+      kind: 'permission' as const,
+      state: 'active' as const,
+      effect: 'prohibit' as const,
+      grant: { kind: 'ordinary' as const },
+      author: principal,
+      authority: { kind: 'human' as const, userId },
+      authoredAt: '2026-12-26T00:00:00Z',
+      lifetime: { anchor: workspaceAnchor },
+      scope: {
+        subjects: [{ kind: 'group' as const, id: 'contractors' }],
+        actions: ['tool.use'],
+        resources: scope.resources,
+      },
+    };
+    // Accepts empty group, populated group, prohibit, and require_approval.
+    expect(
+      PolicyDocumentV1Schema.parse({
+        schemaVersion: 1,
+        groups: [{ id: 'contractors', members: [] }],
+        statements: [groupProhibit],
+      }).groups
+    ).toEqual([{ id: 'contractors', members: [] }]);
+    expect(
+      PolicyDocumentV1Schema.parse({
+        schemaVersion: 1,
+        groups: [{ id: 'contractors', members: [userId] }],
+        statements: [{ ...groupProhibit, effect: 'require_approval' }],
+      }).statements
+    ).toHaveLength(1);
+
+    // Rejects duplicate group IDs, duplicate members, dangling refs, and deleting a referenced group.
+    expect(
+      PolicyDocumentV1Schema.safeParse({
+        schemaVersion: 1,
+        groups: [
+          { id: 'contractors', members: [userId] },
+          { id: 'contractors', members: [] },
+        ],
+        statements: [groupProhibit],
+      }).success
+    ).toBe(false);
+    expect(
+      PolicyDocumentV1Schema.safeParse({
+        schemaVersion: 1,
+        groups: [{ id: 'contractors', members: [userId, userId] }],
+        statements: [groupProhibit],
+      }).success
+    ).toBe(false);
+    expect(
+      PolicyDocumentV1Schema.safeParse({
+        schemaVersion: 1,
+        groups: [],
+        statements: [groupProhibit],
+      }).success
+    ).toBe(false);
+    expect(
+      PolicyDocumentV1Schema.safeParse({
+        schemaVersion: 1,
+        groups: [],
+        statements: [{ ...groupProhibit, state: 'inactive' }],
+      }).success
+    ).toBe(false);
+
+    // Rejects group selectors in allow permissions, gate bindings, observe bindings, delegations, and Workspace allows.
+    expect(
+      PolicyDocumentV1Schema.safeParse({
+        schemaVersion: 1,
+        groups: [{ id: 'contractors', members: [userId] }],
+        statements: [{ ...groupProhibit, effect: 'allow' }],
+      }).success
+    ).toBe(false);
+    expect(
+      PolicyDocumentV1Schema.safeParse({
+        schemaVersion: 1,
+        groups: [{ id: 'contractors', members: [userId] }],
+        statements: [
+          {
+            ...binding,
+            scope: { ...binding.scope, subjects: [{ kind: 'group', id: 'contractors' }] },
+          },
+        ],
+      }).success
+    ).toBe(false);
+    expect(
+      PolicyDocumentV1Schema.safeParse({
+        schemaVersion: 1,
+        groups: [{ id: 'contractors', members: [userId] }],
+        statements: [
+          {
+            ...binding,
+            mode: 'observe',
+            stage: 'completed',
+            inputDisclosure: {
+              ...binding.inputDisclosure,
+              subjects: [{ kind: 'group', id: 'contractors' }],
+            },
+          },
+        ],
+      }).success
+    ).toBe(false);
+    expect(
+      WorkspaceResourcePolicyDocumentV1Schema.safeParse({
+        schemaVersion: 1,
+        groups: [{ id: 'contractors', members: [userId] }],
+        statements: [{ ...groupProhibit, effect: 'allow' }],
+      }).success
+    ).toBe(false);
+
+    // Bounds: max 256 groups, max 1,024 per group, max 4,096 total memberships across a document.
+    expect(
+      PolicyDocumentV1Schema.safeParse({
+        schemaVersion: 1,
+        groups: Array.from({ length: POLICY_MAX_GROUPS + 1 }, (_, index) => ({
+          id: `g-${index}`,
+          members: [],
+        })),
+        statements: [],
+      }).success
+    ).toBe(false);
+    expect(
+      PolicyDocumentV1Schema.safeParse({
+        schemaVersion: 1,
+        groups: [
+          {
+            id: 'too-big',
+            members: Array.from({ length: POLICY_GROUP_MAX_MEMBERS + 1 }, (_, i) =>
+              userIdAt(i + 1)
+            ),
+          },
+        ],
+        statements: [],
+      }).success
+    ).toBe(false);
+    const fullGroups = Array.from({ length: 4 }, (_, groupIdx) => ({
+      id: `tier-${groupIdx}`,
+      members: Array.from({ length: POLICY_GROUP_MAX_MEMBERS }, (_, memberIdx) =>
+        userIdAt(groupIdx * POLICY_GROUP_MAX_MEMBERS + memberIdx + 1)
+      ),
+    }));
+    expect(fullGroups.reduce((sum, group) => sum + group.members.length, 0)).toBe(
+      POLICY_DOCUMENT_MAX_GROUP_MEMBERSHIPS
+    );
+    expect(
+      PolicyDocumentV1Schema.safeParse({
+        schemaVersion: 1,
+        groups: fullGroups,
+        statements: [],
+      }).success
+    ).toBe(true);
+    expect(
+      PolicyDocumentV1Schema.safeParse({
+        schemaVersion: 1,
+        groups: [...fullGroups, { id: 'one-more', members: [userIdAt(99999)] }],
+        statements: [],
+      }).success
+    ).toBe(false);
+
+    // Pre-groups strict reader fails closed on unknown `groups` field and unknown `{ kind: 'group' }` subject.
+    const olderSubjectSchema = z.discriminatedUnion('kind', [
+      z.object({ kind: z.literal('human'), id: z.string() }).strict(),
+      z.object({ kind: z.literal('agent'), id: z.string() }).strict(),
+      z
+        .object({
+          kind: z.literal('process'),
+          workspaceId: z.string(),
+          threadId: z.string(),
+          turnId: z.string(),
+        })
+        .strict(),
+    ]);
+    const olderDocSchema = z
+      .object({
+        schemaVersion: z.literal(1),
+        statements: z.array(
+          z.object({ scope: z.object({ subjects: z.array(olderSubjectSchema) }) })
+        ),
+      })
+      .strict();
+    expect(
+      olderDocSchema.safeParse({
+        schemaVersion: 1,
+        groups: [{ id: 'contractors', members: [userId] }],
+        statements: [],
+      }).success
+    ).toBe(false);
+    expect(olderSubjectSchema.safeParse({ kind: 'group', id: 'contractors' }).success).toBe(false);
+
+    // Q3: WorkspaceResourcePolicyDocumentV1Schema runs group refinement once (1 issue, not 2).
+    const wsDupGroup = WorkspaceResourcePolicyDocumentV1Schema.safeParse({
+      schemaVersion: 1,
+      groups: [
+        { id: 'contractors', members: [userId] },
+        { id: 'contractors', members: [] },
+      ],
+      statements: [groupProhibit],
+    });
+    expect(wsDupGroup.success).toBe(false);
+    if (!wsDupGroup.success) {
+      expect(wsDupGroup.error.issues).toHaveLength(1);
+    }
+    const wsMissingGroup = WorkspaceResourcePolicyDocumentV1Schema.safeParse({
+      schemaVersion: 1,
+      groups: [],
+      statements: [groupProhibit],
+    });
+    expect(wsMissingGroup.success).toBe(false);
+    if (!wsMissingGroup.success) {
+      expect(wsMissingGroup.error.issues).toHaveLength(1);
+    }
+
+    // R2: Standalone scopes (delegations, bindings, agent principals) reject group selectors directly.
+    const groupScope = { ...scope, subjects: [{ kind: 'group', id: 'contractors' }] };
+    expect(PolicyScopeV1Schema.safeParse(groupScope).success).toBe(false);
+    expect(
+      PolicyDelegationV1Schema.safeParse({
+        id: 'goal-domain-with-group',
+        kind: 'delegation',
+        state: 'active',
+        author: principal,
+        authority: { kind: 'human', userId },
+        authoredAt: binding.authoredAt,
+        scope: groupScope,
+        lifetime: { anchor: { owner: { kind: 'workspace', workspaceId }, kind: 'goal', id: 'g1' } },
+        delegate: { kind: 'agent', id: 'goal-coordinator' },
+        purpose: 'goal-domain',
+        source: {
+          workspaceId,
+          goalId: 'g1',
+          planVersionId: 'p1',
+          planDigest: digest,
+          approvalRequestId: 'req_1',
+        },
+      }).success
+    ).toBe(false);
+    expect(PolicyBindingV1Schema.safeParse({ ...binding, scope: groupScope }).success).toBe(false);
+    expect(
+      PolicyBindingV1Schema.safeParse({ ...binding, inputDisclosure: groupScope }).success
+    ).toBe(false);
+    expect(
+      PolicyAgentPrincipalV1Schema.safeParse({
+        id: 'agent-principal-group',
+        kind: 'agent-principal',
+        state: 'active',
+        author: principal,
+        authority: { kind: 'human', userId },
+        authoredAt: binding.authoredAt,
+        scope: groupScope,
+        lifetime: binding.lifetime,
+        agent: { kind: 'agent', id: 'reviewer' },
+        profile: { kind: 'role', id: 'security' },
+      }).success
+    ).toBe(false);
+
+    // O(1) group lookup caches frozen groups and never serves stale results on mutable mutation.
+    const user2 = userIdAt(2);
+    const frozenGroups = Object.freeze([
+      Object.freeze({
+        id: 'contractors',
+        members: Object.freeze([userId]) as unknown as string[],
+      }),
+    ]);
+    const set1 = policyGroupMemberSet(frozenGroups, 'contractors');
+    const set2 = policyGroupMemberSet(frozenGroups, 'contractors');
+    expect(set1).toBe(set2);
+    expect(set1.has(userId)).toBe(true);
+    expect(set1.has(user2)).toBe(false);
+
+    const mutableMembers = [userId];
+    const mutableGroups = [{ id: 'contractors', members: mutableMembers }];
+    expect(policyGroupMemberSet(mutableGroups, 'contractors').has(user2)).toBe(false);
+    mutableMembers.push(user2);
+    expect(policyGroupMemberSet(mutableGroups, 'contractors').has(user2)).toBe(true);
   });
 });

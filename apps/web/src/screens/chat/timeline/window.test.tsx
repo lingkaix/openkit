@@ -7,7 +7,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
-import { CatchUpDivider } from './CatchUpDivider';
+import { CatchUpDivider, EarlierMessages } from './CatchUpDivider';
 import { summaryLine } from './present';
 import type { AgentProfileId } from './profiles';
 import { RunEntry } from './RunEntry';
@@ -447,24 +447,26 @@ describe('catch-up opening', () => {
     const user = userEvent.setup();
     render(
       <MemoryRouter>
-        <CatchUpDivider recorded={{ count: 2, capped: false, oldest: { turnId, itemId } }} />
+        <CatchUpDivider />
+        <EarlierMessages recorded={{ count: 2, capped: false, oldest: { turnId, itemId } }} />
         <ShownSearch />
       </MemoryRouter>
     );
     expect(screen.getByText('New since you were here')).toBeVisible();
     expect(screen.queryByRole('list')).toBeNull();
-    await user.click(screen.getByRole('button', { name: '2 earlier unread ›' }));
+    await user.click(screen.getByRole('link', { name: 'Earlier new messages · Load' }));
     expect(screen.getByLabelText('Current address')).toHaveTextContent(`item=${itemId}`);
   });
 
   it('hides the jump when nothing earlier is unread', () => {
     render(
       <MemoryRouter>
-        <CatchUpDivider recorded={{ count: 0, capped: false, oldest: null }} />
+        <CatchUpDivider />
+        <EarlierMessages recorded={{ count: 0, capped: false, oldest: null }} />
       </MemoryRouter>
     );
     expect(screen.getByText('New since you were here')).toBeVisible();
-    expect(screen.queryByRole('button', { name: /earlier unread/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Earlier new messages · Load' })).toBeNull();
     expect(screen.queryByRole('list')).toBeNull();
   });
 

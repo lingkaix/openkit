@@ -67,6 +67,7 @@ function request(statement?: unknown) {
     mutating: false,
     policy: {
       subject,
+      documentScope: 'server' as const,
       document: validatePolicyDocument({
         schemaVersion: 1,
         statements: statement ? [statement] : [],
@@ -259,8 +260,8 @@ describe('what the names in a recorded kernel trace prove', () => {
   const rulesOf = ({ effect, trace }: Decision) =>
     comparePermissionDecisionRules(
       { result: effect, contextSummary: { kernelTrace: trace } } as StoredPermissionDecisionRecord,
-      null
-    );
+      { server: null, workspace: null }
+    ).rules;
   const names = (statementId: string) => [
     { statementId, role: 'decided', state: 'not_comparable' },
   ];

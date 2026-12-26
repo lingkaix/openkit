@@ -1,18 +1,37 @@
 import type { ThreadTimelineResponse } from '@openkit/app-api-schemas';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ActionButton } from '../../../primitives';
-import { fillCopy, timelineCopy } from './copy';
+import { timelineCopy } from './copy';
 import { digestAnchorLocation, type TimelineDigest, visibleDigest } from './digest';
 import { timelineJump } from './window';
 
-/**
- * The catch-up row at B, plus the server digest under it.
- * The earlier-unread line comes only from the window that renders this divider.
- * A null or omitted server object is unknown. A loaded-window count is not a substitute.
- */
+/** Jump from the top edge to the oldest new message that Core located outside this window. */
+export function EarlierMessages({
+  recorded,
+}: {
+  recorded: ThreadTimelineResponse['earlierUnread'];
+}) {
+  const location = useLocation();
+  if (!recorded?.oldest || recorded.count <= 0) return null;
+  const target = timelineJump({
+    pathname: location.pathname,
+    search: location.search,
+    jump: { kind: 'item', itemId: recorded.oldest.itemId },
+  });
+  return (
+    <Link
+      to={{ pathname: target.pathname, search: target.search }}
+      replace
+      className="inline-flex min-h-control-md items-center self-start text-sm font-medium text-accent-content underline"
+    >
+      Earlier new messages · Load
+    </Link>
+  );
+}
+
+/** One reading boundary and the server digest. Unknown history is not a count. */
 export function CatchUpDivider({
   digest = null,
-  recorded,
   onActivate,
 }: {
   /** Accepted so existing callers still typecheck. It does not paint a count. */
@@ -23,21 +42,16 @@ export function CatchUpDivider({
   digest?: TimelineDigest | null;
   /** Accepted so existing callers still typecheck. Omission is already unknown. */
   earlierUnreadUnresolved?: boolean;
-  /** Server earlier-unread object from the current timeline window. */
-  recorded?: ThreadTimelineResponse['earlierUnread'];
   /** Marks the visible jump so focus lands on this divider after navigation. */
   onActivate?: () => void;
 }) {
   const shown = digest;
   const location = useLocation();
-  const navigate = useNavigate();
-  const source = recorded;
   const catchUp = timelineJump({
     pathname: location.pathname,
     search: location.search,
     jump: { kind: 'catch-up' },
   });
-  const line = earlierUnreadLine(source);
   return (
     <fieldset
       data-catch-up-divider=""
@@ -57,41 +71,9 @@ export function CatchUpDivider({
           {timelineCopy.newSinceHere}
         </Link>
       </p>
-      <div className="ok-earlier-unread">
-        {line?.kind === 'jump' ? (
-          <ActionButton
-            isQuiet
-            size="sm"
-            onPress={() => {
-              const target = timelineJump({
-                pathname: location.pathname,
-                search: location.search,
-                jump: { kind: 'item', itemId: line.itemId },
-              });
-              navigate({ pathname: target.pathname, search: target.search }, { replace: true });
-            }}
-          >
-            {line.text}
-          </ActionButton>
-        ) : line?.kind === 'plain' ? (
-          <p className="ok-meta">{line.text}</p>
-        ) : null}
-      </div>
       {shown ? <DigestLines digest={shown} /> : null}
     </fieldset>
   );
-}
-
-function earlierUnreadLine(
-  source: ThreadTimelineResponse['earlierUnread'] | undefined
-): { kind: 'jump'; text: string; itemId: string } | { kind: 'plain'; text: string } | null {
-  if (source == null) return { kind: 'plain', text: timelineCopy.earlierUnreadUnknown };
-  if (source.count <= 0) return null;
-  const text = source.capped
-    ? timelineCopy.earlierUnreadCapped
-    : fillCopy(timelineCopy.earlierUnread, { count: source.count });
-  if (!source.oldest) return { kind: 'plain', text };
-  return { kind: 'jump', text, itemId: source.oldest.itemId };
 }
 
 function DigestLines({ digest }: { digest: TimelineDigest }) {

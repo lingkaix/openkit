@@ -6,7 +6,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../../app/core-client';
-import { CatchUpDivider } from './CatchUpDivider';
+import { CatchUpDivider, EarlierMessages } from './CatchUpDivider';
 import { timelineCopy } from './copy';
 import { NeedsYouBar } from './NeedsYouBar';
 import { useTimelineWindow } from './use-timeline-window';
@@ -67,18 +67,7 @@ function page(
   } as ThreadTimelineResponse;
 }
 
-function divider(
-  recorded: ThreadTimelineResponse['earlierUnread'],
-  onEarlierUnread = () => {
-    throw new Error('loaded window count');
-  }
-) {
-  return (
-    <MemoryRouter>
-      <CatchUpDivider count={99} onEarlierUnread={onEarlierUnread} recorded={recorded} />
-    </MemoryRouter>
-  );
-}
+const earlierLink = 'Earlier new messages · Load';
 
 afterEach(() => {
   cleanup();
@@ -87,48 +76,42 @@ afterEach(() => {
 
 describe('earlier unread on the catch-up divider', () => {
   it('keeps the honest fallback when the server result is null', () => {
-    render(divider(null));
-    expect(screen.getByText(timelineCopy.earlierUnreadUnknown)).toBeVisible();
-    expect(screen.queryByRole('button', { name: /earlier unread/ })).not.toBeInTheDocument();
+    render(
+      <MemoryRouter>
+        <EarlierMessages recorded={null} />
+      </MemoryRouter>
+    );
+    expect(screen.queryByRole('link', { name: earlierLink })).not.toBeInTheDocument();
+    expect(screen.queryByText(/earlier unread/i)).not.toBeInTheDocument();
   });
 
   it('shows no earlier-unread text for a proved zero', () => {
-    render(divider({ count: 0, capped: false, oldest: null }));
-    expect(screen.queryByText(/earlier unread/i)).not.toBeInTheDocument();
+    render(
+      <MemoryRouter>
+        <CatchUpDivider />
+        <EarlierMessages recorded={{ count: 0, capped: false, oldest: null }} />
+      </MemoryRouter>
+    );
+    expect(screen.queryByRole('link', { name: earlierLink })).not.toBeInTheDocument();
     expect(screen.getByText(timelineCopy.newSinceHere)).toBeVisible();
-  });
-
-  it('shows the server count and the capped label', () => {
-    const view = render(divider({ count: 3, capped: false, oldest }));
-    expect(screen.getByRole('button', { name: '3 earlier unread ›' })).toBeVisible();
-    expect(screen.queryByRole('button', { name: '99 earlier unread ›' })).not.toBeInTheDocument();
-    view.rerender(divider({ count: 100, capped: true, oldest }));
-    expect(screen.getByRole('button', { name: '100+ earlier unread ›' })).toBeVisible();
-    expect(screen.queryByRole('button', { name: '100 earlier unread ›' })).not.toBeInTheDocument();
   });
 
   it('fills the reserved line when the count arrives after the divider', () => {
     const view = render(
       <MemoryRouter>
-        <CatchUpDivider count={0} onEarlierUnread={() => undefined} />
+        <CatchUpDivider />
+        <EarlierMessages recorded={null} />
       </MemoryRouter>
     );
-    const before = screen.getByRole('group', { name: timelineCopy.newSinceHere });
-    const children = before.childElementCount;
-    const height = before.getBoundingClientRect().height;
+    expect(screen.queryByRole('link', { name: earlierLink })).not.toBeInTheDocument();
     view.rerender(
       <MemoryRouter>
-        <CatchUpDivider
-          count={0}
-          onEarlierUnread={() => undefined}
-          recorded={{ count: 3, capped: false, oldest }}
-        />
+        <CatchUpDivider />
+        <EarlierMessages recorded={{ count: 3, capped: false, oldest }} />
       </MemoryRouter>
     );
-    const after = screen.getByRole('group', { name: timelineCopy.newSinceHere });
-    expect(after.childElementCount).toBe(children);
-    expect(after.getBoundingClientRect().height).toBe(height);
-    expect(screen.getByRole('button', { name: '3 earlier unread ›' })).toBeVisible();
+    expect(screen.getByRole('link', { name: earlierLink })).toBeVisible();
+    expect(screen.getByText(timelineCopy.newSinceHere)).toBeVisible();
   });
 
   it('jumps to the oldest unread outside the loaded window', async () => {
@@ -139,7 +122,7 @@ describe('earlier unread on the catch-up divider', () => {
     });
     render(<WindowHarness read={read} />);
     await waitFor(() => expect(screen.getByText('run-nearby')).toBeInTheDocument());
-    await user.click(await screen.findByRole('button', { name: '3 earlier unread ›' }));
+    await user.click(await screen.findByRole('link', { name: earlierLink }));
     await waitFor(() =>
       expect(screen.getByLabelText('Current address')).toHaveTextContent('item=it_outside')
     );
@@ -164,7 +147,7 @@ describe('earlier unread on the catch-up divider', () => {
     });
     render(<WindowHarness read={read} />);
     await waitFor(() => expect(screen.getByText('run-nearby')).toBeInTheDocument());
-    await user.click(await screen.findByRole('button', { name: '1 earlier unread ›' }));
+    await user.click(await screen.findByRole('link', { name: earlierLink }));
     await waitFor(() =>
       expect(screen.getByText(timelineCopy.requestUnavailable)).toBeInTheDocument()
     );
@@ -210,7 +193,7 @@ function AddressedWindow() {
     <>
       <output aria-label="Current address">{location.search}</output>
       <p>{timeline.data?.runs[0]?.id ?? ''}</p>
-      <CatchUpDivider recorded={timeline.data?.earlierUnread} />
+      <EarlierMessages recorded={timeline.data?.earlierUnread} />
       <NeedsYouBar
         rows={[]}
         threadId={threadId}

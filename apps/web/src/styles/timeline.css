@@ -55,10 +55,8 @@
   min-width: 0;
 }
 
-/* The earlier-unread line is reserved on the divider's first paint. */
-.ok-earlier-unread {
-  flex: 1 0 100%;
-  min-height: 44px;
+.ok-timeline :is([tabindex="-1"], summary):focus:not(:focus-visible) {
+  outline: none;
 }
 
 .ok-voice-fact {
@@ -92,13 +90,8 @@
 }
 
 .ok-voice-human {
-  max-width: var(--ok-measure-prose);
-  font-size: 16px;
-  line-height: 1.5;
-}
-
-.ok-voice-human .rounded-ok-xl {
-  background-color: var(--surface-card);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ok-voice-generated {
@@ -116,8 +109,8 @@
   line-height: 1.4;
 }
 
-.ok-run + .ok-run {
-  margin-top: 24px;
+.ok-run {
+  overflow-wrap: anywhere;
 }
 
 .ok-run-skeleton,

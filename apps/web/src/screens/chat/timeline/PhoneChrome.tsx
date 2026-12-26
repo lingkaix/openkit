@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useRef } from 'react';
-import { flushSync } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { usePersistentNavigation } from '../../../app/AppShell';
 import { ActionButton, Icon } from '../../../primitives';
@@ -144,7 +144,8 @@ export function PhoneBar({
   /** The current timeline window kept its body after a missing request or Item anchor. */
   unavailable?: boolean;
 }) {
-  const nowText = now.kind === 'hidden' ? null : now.text;
+  const nowText =
+    now.kind === 'waiting-for-you' && needsCount ? timelineCopy.workIsWaiting : (now.text ?? null);
   const label = phoneBarLabel(nowText, needsCount);
   const notice = <RequestUnavailableNotice unavailable={unavailable} />;
   const className = 'ok-meta flex min-h-control-md w-full items-center gap-2 text-left';
@@ -256,9 +257,10 @@ export function PhoneSheetFrame({
       document.removeEventListener('keydown', onKey);
     };
   }, [covered]);
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-40 flex flex-col"
+      hidden={covered}
       inert={covered || undefined}
       aria-hidden={covered || undefined}
     >
@@ -297,14 +299,13 @@ export function PhoneSheetFrame({
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-4">{children}</div>
         {footer ? (
-          <div
-            className={mode === 'full' ? 'flex min-h-[40%] flex-col gap-3 px-4 pt-3' : 'px-4 pb-4'}
-          >
+          <div className="flex max-h-[50dvh] min-h-[40%] shrink-0 flex-col justify-end-safe gap-3 overflow-y-auto border-t border-separator px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
             {footer}
           </div>
         ) : null}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }
 

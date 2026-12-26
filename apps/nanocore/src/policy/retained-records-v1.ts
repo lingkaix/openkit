@@ -8,8 +8,11 @@ import {
   KernelAuditEvidenceSchema,
   LaunchIdSchema,
   PermissionDecisionIdSchema,
+  POLICY_EVALUATED_RULES_MAX_ENTRIES,
   PolicyDecisionV1Schema,
   PolicyDigestV1Schema,
+  PolicyDocumentScopeV1Schema,
+  PolicyEvaluatedRuleRoleV1Schema,
   PolicyInvocationV1Schema,
   PolicyWriteOutcomeV1Schema,
   RequestIdSchema,
@@ -43,6 +46,42 @@ const historicalDecision = PolicyDecisionV1Schema.safeExtend({
   binding: PolicyInvocationV1Schema.shape.binding.strip().optional(),
   kernel: PolicyDecisionV1Schema.shape.kernel.unwrap().unwrap().strip().nullable().optional(),
 }).strip();
+const historicalEvaluatedRule = z
+  .object({
+    document: PolicyDocumentScopeV1Schema,
+    statementId: z.string().min(1),
+    digest: PolicyDigestV1Schema,
+    role: PolicyEvaluatedRuleRoleV1Schema,
+  })
+  .strip();
+const historicalEvaluatedRules = z
+  .object({
+    schemaVersion: z.literal(1),
+    entries: z.array(historicalEvaluatedRule).max(POLICY_EVALUATED_RULES_MAX_ENTRIES),
+    truncated: z.boolean(),
+  })
+  .strip()
+  .superRefine((value, context) => {
+    if (value.truncated && value.entries.length !== POLICY_EVALUATED_RULES_MAX_ENTRIES) {
+      context.addIssue({
+        code: 'custom',
+        path: ['truncated'],
+        message: `Truncated evaluated rule lists must contain exactly ${POLICY_EVALUATED_RULES_MAX_ENTRIES} entries.`,
+      });
+    }
+    const seen = new Set<string>();
+    for (const [index, entry] of value.entries.entries()) {
+      const key = JSON.stringify([entry.document, entry.statementId]);
+      if (seen.has(key)) {
+        context.addIssue({
+          code: 'custom',
+          path: ['entries', index],
+          message: 'Evaluated rule entries must be unique per document and statementId.',
+        });
+      }
+      seen.add(key);
+    }
+  });
 
 // These retained cores are independent of current wire models. Extend version 1 only
 // additively; a changed required meaning needs its own accepted format transition.
@@ -156,6 +195,7 @@ export const PermissionDecisionRetainedV1Schema = z
     reasonCode: z.string().min(1),
     enforcementPoint: z.string().min(1),
     mediation: historicalDecision.optional(),
+    evaluatedRules: historicalEvaluatedRules.optional(),
     requiredApprovalKind: z.string().min(1).nullable(),
     approvalId: z.string().min(1).nullable(),
     auditEventId: AuditEventIdSchema.nullable(),
@@ -273,6 +313,10 @@ export function readPermissionDecisionRowV1(
       row.mediation_json != null
         ? historicalDecision.parse(JSON.parse(String(row.mediation_json)))
         : undefined;
+    const evaluatedRules =
+      row.evaluated_rules_json != null
+        ? historicalEvaluatedRules.parse(JSON.parse(String(row.evaluated_rules_json)))
+        : undefined;
     return PermissionDecisionRetainedV1Schema.parse({
       decisionId: row.decision_id,
       ownerScope: row.owner_scope,
@@ -291,6 +335,7 @@ export function readPermissionDecisionRowV1(
         ? `${mediation.operation}@${mediation.stage}`
         : row.enforcement_point,
       ...(mediation ? { mediation } : {}),
+      ...(evaluatedRules !== undefined ? { evaluatedRules } : {}),
       requiredApprovalKind: row.required_approval_kind,
       approvalId: row.approval_id,
       auditEventId: row.audit_event_id,

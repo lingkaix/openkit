@@ -19,6 +19,7 @@ import RiGitRepositoryLine from '~icons/ri/git-repository-line';
 import RiHome5Line from '~icons/ri/home-5-line';
 import RiInformationLine from '~icons/ri/information-line';
 import RiKey2Line from '~icons/ri/key-2-line';
+import RiKeyboardLine from '~icons/ri/keyboard-line';
 import RiLoader4Line from '~icons/ri/loader-4-line';
 import RiMicLine from '~icons/ri/mic-line';
 import RiMore2Fill from '~icons/ri/more-2-fill';
@@ -29,6 +30,7 @@ import RiRobot2Line from '~icons/ri/robot-2-line';
 import RiSearchLine from '~icons/ri/search-line';
 import RiSendPlaneFill from '~icons/ri/send-plane-fill';
 import RiSettings3Line from '~icons/ri/settings-3-line';
+import RiSkipDownLine from '~icons/ri/skip-down-line';
 import RiSparkling2Line from '~icons/ri/sparkling-2-line';
 import RiWifiOffLine from '~icons/ri/wifi-off-line';
 
@@ -63,6 +65,8 @@ export type IconName =
   | 'info'
   | 'automations'
   | 'key'
+  | 'keyboard'
+  | 'latest'
   | 'mic'
   | 'more'
   | 'repository'
@@ -97,6 +101,8 @@ const REGISTRY: Record<IconName, ComponentType<SVGProps<SVGSVGElement>>> = {
   info: RiInformationLine,
   automations: RiFlowChart,
   key: RiKey2Line,
+  keyboard: RiKeyboardLine,
+  latest: RiSkipDownLine,
   mic: RiMicLine,
   more: RiMore2Fill,
   repository: RiGitRepositoryLine,

@@ -2,6 +2,7 @@ import { ItemSchema } from '@openkit/protocol';
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { INLINE_OUTPUT_BYTE_CAP } from '../../../primitives/inline-output';
+import { plainApprovalEffect } from '../approval-effect';
 import { DecisionRowSheet, DecisionSheet } from './decision-sheet';
 import { TimelineNowProvider } from './time';
 
@@ -47,6 +48,46 @@ const approval = ItemSchema.parse({
 });
 
 describe('decision sheet', () => {
+  it.each([true, false])(
+    'preserves the exact key and parent of a nested approval value, inline=%s',
+    (inline) => {
+      if (approval.type !== 'approval-request') throw new Error('expected an approval');
+      const decision = (inside: boolean) => {
+        const four = inside
+          ? { group: { recipient: 'A', send: true } }
+          : { group: { recipient: 'A' }, send: true };
+        const detail = JSON.stringify({
+          channel: 'lower',
+          Channel: 'upper',
+          '': 'empty key',
+          '""': 'quoted key',
+          arguments: { one: { two: { three: { four } } } },
+        });
+        return (
+          <DecisionSheet
+            inline={inline}
+            item={approval}
+            actor="Worker"
+            blocking
+            effect={plainApprovalEffect({ status: 'available', summary: 'Send', detail })}
+            more={0}
+            onClose={() => {}}
+          />
+        );
+      };
+      const view = render(decision(true));
+      const value = (name: string) => screen.getByText(name).closest('dt')?.nextElementSibling;
+      expect(value('channel')).toHaveTextContent('lower');
+      expect(value('Channel')).toHaveTextContent('upper');
+      expect(value('""')).toHaveTextContent('empty key');
+      expect(value(JSON.stringify('""'))).toHaveTextContent('quoted key');
+      expect(value('group')).toContainElement(screen.getByText('send'));
+      view.rerender(decision(false));
+      expect(value('group')).not.toContainElement(screen.getByText('send'));
+      expect(value('four')).toContainElement(screen.getByText('send'));
+    }
+  );
+
   it('shows a question once and puts the answer field under it', () => {
     if (question.type !== 'user-input-request') throw new Error('expected a question');
     render(
@@ -55,7 +96,7 @@ describe('decision sheet', () => {
           item={question}
           actor="Worker"
           blocking={false}
-          effectText={null}
+          effect={null}
           more={0}
           onSubmitAnswers={() => {}}
           onClose={() => {}}
@@ -85,7 +126,7 @@ describe('decision sheet', () => {
         item={approval}
         actor="Worker"
         blocking={false}
-        effectText={null}
+        effect={null}
         more={2}
         onNext={() => {}}
         onClose={() => {}}
@@ -107,7 +148,12 @@ describe('decision sheet', () => {
         item={approval}
         actor="Worker"
         blocking={false}
-        effectText={large}
+        effect={{
+          summary: '',
+          notice: null,
+          text: large,
+          fields: [{ position: 0, label: 'message', depth: 0, value: large }],
+        }}
         more={0}
         onClose={() => {}}
       />

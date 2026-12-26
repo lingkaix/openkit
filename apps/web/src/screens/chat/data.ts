@@ -89,8 +89,6 @@ export const chatKeys = {
   conversationTargets: (workspaceId: string, threadId?: string) =>
     ['conversation-targets', workspaceId, threadId ?? 'starter'] as const,
   workerEnvironments: (workspaceId: string) => ['worker-environments', workspaceId] as const,
-  feedback: (workspaceId: string, threadId: string, turnId: string) =>
-    ['turn-feedback', workspaceId, threadId, turnId] as const,
   turnChanges: (workspaceId: string, threadId: string, turnId: string) =>
     ['turn-changes', workspaceId, threadId, turnId] as const,
   submitMutation: ['conversation', 'submit'] as const,
@@ -716,7 +714,7 @@ export function useThreadDashboard(
   workspaceId: string | null,
   threadId: string,
   enabled = true,
-  poll = false
+  poll: ThreadDashboardPoll = false
 ) {
   const client = useOptionalCoreClient();
   return useQuery(threadDashboardQueryOptions(client, workspaceId, threadId, enabled, poll));
@@ -1407,55 +1405,6 @@ export function useSendTurn() {
       void queryClient.invalidateQueries({
         queryKey: chatKeys.threads(response.receivingWorkspaceId),
       });
-    },
-  });
-}
-
-/**
- * Observe the last authoritative feedback response cached for one rendered Turn.
- *
- * @param workspaceId Workspace that owns the Turn.
- * @param threadId Thread that owns the Turn.
- * @param turnId Completed Turn identity, or null when no Turn is feedback-eligible.
- * @returns A disabled query observer updated only by successful feedback submissions.
- */
-export function useTurnFeedback(workspaceId: string, threadId: string, turnId: string | null) {
-  return useQuery<Awaited<ReturnType<CoreClient['operations']['turn.feedback']>>>({
-    queryKey: chatKeys.feedback(workspaceId, threadId, turnId ?? ''),
-    queryFn: skipToken,
-  });
-}
-
-/**
- * Submit exact Turn feedback and cache only its matching authoritative response.
- *
- * @returns A mutation whose variables bind feedback to its original owner tuple.
- */
-export function useSubmitTurnFeedback() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (input: {
-      workspaceId: string;
-      threadId: string;
-      turnId: string;
-      rating: 'good' | 'bad';
-    }) => {
-      const response = await client.operations['turn.feedback']({
-        rating: input.rating,
-        note: null,
-        turnId: input.turnId,
-      });
-      if (response.turnId !== input.turnId) {
-        throw new Error('Turn feedback response owner mismatch.');
-      }
-      return response;
-    },
-    onSuccess: (response, input) => {
-      queryClient.setQueryData(
-        chatKeys.feedback(input.workspaceId, input.threadId, input.turnId),
-        response
-      );
     },
   });
 }

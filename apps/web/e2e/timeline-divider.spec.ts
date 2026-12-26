@@ -209,6 +209,17 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
         userId,
       }),
     ];
+    const outsideTurnId = allocateEntityId('tu');
+    const outsideItemId = allocateEntityId('it');
+    const outsideItem = message({
+      order: 9,
+      turnId: outsideTurnId,
+      itemId: outsideItemId,
+      text: 'Outside unread note',
+      workspaceId,
+      threadId: longThread.id,
+      userId,
+    });
     const longRuns = [
       ...prefix.map((entry) =>
         runEntry({
@@ -226,6 +237,16 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
         status: 'running',
         userId,
       }),
+    ];
+    const anchoredRuns = [
+      runEntry({
+        order: 9,
+        turnId: outsideTurnId,
+        items: [outsideItem],
+        status: 'completed',
+        userId,
+      }),
+      ...longRuns,
     ];
     const earlierRuns = Array.from({ length: 4 }, (_, index) => {
       const turnId = allocateEntityId('tu');
@@ -341,7 +362,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
           earlierUnread: {
             count: 1,
             capped: false,
-            oldest: { turnId: unread.turnId, itemId: unread.itemId },
+            oldest: { turnId: outsideTurnId, itemId: outsideItemId },
           },
           digest: {
             lines: [
@@ -366,7 +387,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
         workspaceId,
         threadId: longThread.id,
         view: 'runs' as const,
-        runs: longRuns,
+        runs: itemAnchor ? anchoredRuns : longRuns,
         items: [],
         beforeCursor: 'earlier-1',
         afterCursor: null,
@@ -377,13 +398,13 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
           afterCursor: itemAnchor ? null : 'tail',
         },
         anchor: itemAnchor
-          ? { turnId: unread.turnId, itemId: unread.itemId }
+          ? { turnId: outsideTurnId, itemId: outsideItemId }
           : { turnId: runningTurnId, itemId: catchUpId },
         catchUpAnchor: { turnId: runningTurnId, itemId: catchUpId },
         earlierUnread: {
           count: 1,
           capped: false,
-          oldest: { turnId: unread.turnId, itemId: unread.itemId },
+          oldest: { turnId: outsideTurnId, itemId: outsideItemId },
         },
         digest: {
           lines: [
@@ -477,7 +498,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
         (node) => node.closest('[data-timeline-entry]')?.getAttribute('data-run-status') ?? ''
       );
       expect(runStatus).toBe('running');
-      const jump = page.getByRole('button', { name: '1 earlier unread ›' });
+      const jump = page.getByRole('link', { name: 'Earlier new messages · Load' });
       await expect(jump).toBeVisible();
       await expect(page.locator('[data-unread="true"]')).toHaveCount(1);
       await page.evaluate(() => {
@@ -540,9 +561,9 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
 
       const historyLength = await page.evaluate(() => history.length);
       await jump.click();
-      await expect(page).toHaveURL(new RegExp(`item=${unread.itemId}`));
+      await expect(page).toHaveURL(new RegExp(`item=${outsideItemId}`));
       expect(await page.evaluate(() => history.length)).toBe(historyLength);
-      await expect(page.getByText('Prefix note 10').first()).toBeVisible();
+      await expect(page.getByText('Outside unread note').first()).toBeVisible();
       await page.screenshot({
         path: join(shotsDir, `${viewport.name}-earlier-unread.png`),
         fullPage: false,

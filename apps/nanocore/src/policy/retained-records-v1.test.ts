@@ -1,4 +1,10 @@
-import { AuditEventSchema, KernelAuditEventSchema } from '@openkit/protocol';
+import {
+  AuditEventSchema,
+  buildPolicyEvaluatedRules,
+  KernelAuditEventSchema,
+  POLICY_EVALUATED_RULES_MAX_ENTRIES,
+  PolicyEvaluatedRulesV1Schema,
+} from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -333,5 +339,148 @@ describe('independent version-one Policy and Audit decoders', () => {
       versionNumber: 2,
     });
     expect(rebased).not.toHaveProperty('additiveField');
+  });
+
+  it('decodes evaluated_rules_json across null, empty, populated, and truncated states and fails closed on damaged values', () => {
+    const digestA = `sha256:${'1'.repeat(64)}`;
+    const digestB = `sha256:${'2'.repeat(64)}`;
+
+    // Older row (NULL) -> evaluatedRules omitted ("not recorded").
+    const legacy = readPermissionDecisionRowV1({ ...decisionRow, evaluated_rules_json: null });
+    expect(legacy.evaluatedRules).toBeUndefined();
+    expect('evaluatedRules' in legacy).toBe(false);
+
+    // Recorded empty list -> distinct from NULL.
+    const empty = readPermissionDecisionRowV1({
+      ...decisionRow,
+      evaluated_rules_json: JSON.stringify({ schemaVersion: 1, entries: [], truncated: false }),
+    });
+    expect(empty.evaluatedRules).toEqual({ schemaVersion: 1, entries: [], truncated: false });
+
+    // Equal statementId across server and workspace documents is valid; additive fields strip.
+    const populated = readPermissionDecisionRowV1({
+      ...decisionRow,
+      evaluated_rules_json: JSON.stringify({
+        schemaVersion: 1,
+        entries: [
+          {
+            document: 'server',
+            statementId: 'shared-rule',
+            digest: digestA,
+            role: 'decided',
+            note: 'strip-me',
+          },
+          {
+            document: 'workspace',
+            statementId: 'shared-rule',
+            digest: digestB,
+            role: 'matched',
+          },
+        ],
+        truncated: false,
+        extraTop: true,
+      }),
+    });
+    expect(populated.evaluatedRules).toEqual({
+      schemaVersion: 1,
+      entries: [
+        { document: 'server', statementId: 'shared-rule', digest: digestA, role: 'decided' },
+        { document: 'workspace', statementId: 'shared-rule', digest: digestB, role: 'matched' },
+      ],
+      truncated: false,
+    });
+
+    // Strict write schema rejects additive fields; 64 entries with truncated: true is valid.
+    const sixtyFour = Array.from({ length: POLICY_EVALUATED_RULES_MAX_ENTRIES }, (_, index) => ({
+      document: 'server' as const,
+      statementId: `rule-${String(index).padStart(2, '0')}`,
+      digest: digestA,
+      role: 'decided' as const,
+    }));
+    const validTruncated = { schemaVersion: 1, entries: sixtyFour, truncated: true };
+    expect(PolicyEvaluatedRulesV1Schema.parse(validTruncated)).toEqual(validTruncated);
+    expect(
+      readPermissionDecisionRowV1({
+        ...decisionRow,
+        evaluated_rules_json: JSON.stringify(validTruncated),
+      }).evaluatedRules
+    ).toEqual(validTruncated);
+
+    // Damaged values fail closed and are never coerced to undefined.
+    const badPayloads = [
+      'not json',
+      JSON.stringify({ schemaVersion: 2, entries: [], truncated: false }),
+      JSON.stringify({ schemaVersion: 1, entries: [], truncated: true }),
+      JSON.stringify({ schemaVersion: 1, entries: sixtyFour.slice(0, 63), truncated: true }),
+      JSON.stringify({
+        schemaVersion: 1,
+        entries: [
+          ...sixtyFour,
+          { document: 'server', statementId: 'rule-64', digest: digestA, role: 'matched' },
+        ],
+        truncated: true,
+      }),
+      JSON.stringify({
+        schemaVersion: 1,
+        entries: [{ document: 'global', statementId: 'r1', digest: digestA, role: 'decided' }],
+        truncated: false,
+      }),
+      JSON.stringify({
+        schemaVersion: 1,
+        entries: [{ document: 'server', statementId: 'r1', digest: digestA, role: 'consumed' }],
+        truncated: false,
+      }),
+      JSON.stringify({
+        schemaVersion: 1,
+        entries: [{ document: 'server', statementId: 'r1', digest: 'bad', role: 'decided' }],
+        truncated: false,
+      }),
+      JSON.stringify({
+        schemaVersion: 1,
+        entries: [
+          { document: 'server', statementId: 'dup', digest: digestA, role: 'decided' },
+          { document: 'server', statementId: 'dup', digest: digestA, role: 'matched' },
+        ],
+        truncated: false,
+      }),
+    ];
+    for (const bad of badPayloads) {
+      expect(() =>
+        readPermissionDecisionRowV1({ ...decisionRow, evaluated_rules_json: bad })
+      ).toThrow();
+    }
+
+    // Builder promotes decided over matched, keeps deciding rules first, and bounds to 64.
+    const mixed = [
+      ...Array.from({ length: 60 }, (_, index) => ({
+        document: 'workspace' as const,
+        statementId: `matched-${String(index).padStart(2, '0')}`,
+        digest: digestB,
+        role: 'matched' as const,
+      })),
+      ...Array.from({ length: 10 }, (_, index) => ({
+        document: 'server' as const,
+        statementId: `decided-${String(index).padStart(2, '0')}`,
+        digest: digestA,
+        role: 'decided' as const,
+      })),
+      {
+        document: 'server' as const,
+        statementId: 'decided-00',
+        digest: digestA,
+        role: 'matched' as const,
+      },
+    ];
+    const built = buildPolicyEvaluatedRules(mixed);
+    expect(built.truncated).toBe(true);
+    expect(built.entries).toHaveLength(POLICY_EVALUATED_RULES_MAX_ENTRIES);
+    expect(built.entries.slice(0, 10).every((entry) => entry.role === 'decided')).toBe(true);
+    expect(built.entries[0]?.statementId).toBe('decided-00');
+    expect(() =>
+      buildPolicyEvaluatedRules([
+        { document: 'server', statementId: 'r1', digest: digestA, role: 'decided' },
+        { document: 'server', statementId: 'r1', digest: digestB, role: 'matched' },
+      ])
+    ).toThrow();
   });
 });

@@ -424,6 +424,7 @@ it('runs dispatch and holdInstruction twice for the same instruction without cha
   const firstRunGate = new Promise<void>((resolve) => {
     releaseFirstRun = resolve;
   });
+  const firstRunDone = Promise.withResolvers<void>();
   let prepareCount = 0;
   let brokerInputDigest = '';
   const steerPromise = broker.sendHarnessCommand(
@@ -445,6 +446,7 @@ it('runs dispatch and holdInstruction twice for the same instruction without cha
         operationId: brokerOpId,
         ...place,
       });
+      if (prepareCount === 1) firstRunDone.resolve();
       return {
         workspaceId,
         threadId: brokerSteerInput.threadId,
@@ -508,7 +510,9 @@ it('runs dispatch and holdInstruction twice for the same instruction without cha
 
   // Release first dispatch+holdInstruction while no poll waits -> writes once, dropped by broker.
   releaseFirstRun();
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await firstRunDone.promise;
+  // Let the broker discard the completed preparation before the next poll.
+  await new Promise<void>((resolve) => setImmediate(resolve));
   const afterBrokerFirst = {
     items: fixture.workspace
       .prepare(

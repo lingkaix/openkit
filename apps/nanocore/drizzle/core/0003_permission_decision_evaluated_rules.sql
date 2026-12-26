@@ -1,0 +1,1 @@
+ALTER TABLE `permission_decisions` ADD COLUMN `evaluated_rules_json` text CHECK (`evaluated_rules_json` IS NULL OR (json_valid(`evaluated_rules_json`) AND json_type(`evaluated_rules_json`) = 'object'));

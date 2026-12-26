@@ -210,7 +210,7 @@ describe('Assistant handoff presentation', () => {
         item={requestItem}
         actor="Assistant"
         blocking={false}
-        effectText={null}
+        effect={null}
         more={0}
         onSubmitAnswers={submit}
         onClose={() => {}}
@@ -226,6 +226,40 @@ describe('Assistant handoff presentation', () => {
     expect(screen.getByRole('radio', { name: 'Do not start' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Submit answers' }));
     expect(submit).toHaveBeenCalledWith('uir_handoff', { handoff: ['Confirm exact handoff'] });
+  });
+
+  it('opens the named Task in place and distinguishes a completed handoff from a running Task', async () => {
+    const user = userEvent.setup();
+    const read = vi.fn(async () => ({
+      thread: { name: 'Compare notebook prices', preview: 'Checking stock' },
+      turns: [{ id: WORKER_TURN, status: 'running', agentId: 'agent_scout' }],
+      participants: [{ kind: 'agent', id: 'agent_scout', displayName: 'Scout' }],
+    }));
+    renderWithQuery(
+      <MemoryRouter>
+        <ItemView item={statusItem} />
+      </MemoryRouter>,
+      {
+        operations: {
+          'thread.list': async () => ({
+            items: [
+              { id: RECEIVING_THREAD, parentThreadId: ORIGIN_THREAD, threadSource: 'worker' },
+            ],
+          }),
+          'turn.read': async () => ({}),
+          'thread.dashboard': read,
+        },
+      }
+    );
+    const title = await screen.findByText('Compare notebook prices · Running');
+    expect(read).toHaveBeenCalledWith({
+      workspaceId: ORIGIN_WORKSPACE,
+      threadId: RECEIVING_THREAD,
+    });
+    await user.click(title);
+    expect(screen.getByText('Scout · Checking stock')).toBeVisible();
+    await user.click(title);
+    expect(screen.getByText('Scout · Checking stock')).not.toBeVisible();
   });
 
   it('links the completed handoff to the exact receiving Thread proved by its first worker Turn', async () => {
@@ -393,7 +427,7 @@ describe('Assistant handoff presentation', () => {
         item={item}
         actor="Assistant"
         blocking={false}
-        effectText={null}
+        effect={null}
         more={0}
         onSubmitAnswers={submit}
         onClose={() => {}}
@@ -516,7 +550,7 @@ describe('Assistant handoff presentation', () => {
               item={item}
               actor="Assistant"
               blocking={false}
-              effectText={null}
+              effect={null}
               more={0}
               onSubmitAnswers={submit}
               onClose={() => {}}
@@ -545,7 +579,7 @@ describe('Assistant handoff presentation', () => {
         item={requestItem}
         actor="Assistant"
         blocking={false}
-        effectText={null}
+        effect={null}
         more={0}
         onSubmitAnswers={submit}
         onClose={() => {}}

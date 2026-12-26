@@ -14,6 +14,7 @@ import type {
   OperationInvocationContext,
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { compiledPolicyDocument } from '../policy/compiled-policy.js';
 import {
   isAuthoritySnapshotUnavailable,
   isCurrentDeploymentAdministrator,
@@ -73,32 +74,18 @@ export function policyAuthorFacts(
       .filter((entry) => !workspaceId || entry.workspaceId === workspaceId)
       .map((entry) => entry.config.workspace.policy?.mediation),
   ];
-  const authors = documents.flatMap((document) =>
-    (document?.statements ?? []).flatMap((statement) =>
-      statement.author.kind === 'human' ? [statement.author.id] : []
-    )
-  );
-  const referencedUsers = [
-    ...new Set([
-      ...authors,
-      ...documents.flatMap((document) =>
-        (document?.statements ?? []).flatMap((statement) => [
-          ...statement.scope.subjects.flatMap((subject) =>
-            subject.kind === 'human' ? [subject.id] : []
-          ),
-          ...statement.scope.resources.flatMap((resource) =>
-            resource.kind === 'container' && resource.container.owner.kind === 'user'
-              ? [resource.container.owner.userId]
-              : []
-          ),
-        ])
-      ),
-    ]),
-  ];
-  return referencedUsers.length
+  const authors = new Set<string>();
+  const referencedUsers = new Set<string>();
+  for (const document of documents) {
+    if (!document) continue;
+    const compiled = compiledPolicyDocument(document);
+    for (const id of compiled.authorIds) authors.add(id);
+    for (const id of compiled.referencedHumanIds) referencedUsers.add(id);
+  }
+  return referencedUsers.size > 0
     ? {
-        extraUserIds: referencedUsers,
-        ...(authors.length ? { includeAdminTokensForUserIds: authors } : {}),
+        extraUserIds: [...referencedUsers],
+        ...(authors.size > 0 ? { includeAdminTokensForUserIds: [...authors] } : {}),
       }
     : {};
 }

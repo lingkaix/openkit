@@ -9,8 +9,9 @@ import {
 } from '../../primitives/inline-output';
 import { useSteerController } from '../../primitives/steer-context';
 import { ArtifactReference } from '../artifacts/ArtifactReference';
+import { ApprovalDetails } from './ApprovalDetails';
 import { availableApprovalEffect } from './approval-effect';
-import { AssistantTaskHandoffLink } from './assistant-handoff';
+import { AgentHandoff, AssistantTaskHandoffLink } from './assistant-handoff';
 import type { ThreadItem } from './data';
 import { GenerativePresentationView } from './GenerativePresentationView';
 import { useDisplayedMessageBody } from './ThreadReadReceipts';
@@ -271,7 +272,7 @@ export function ItemView({
             <p className="ok-prose">{requestObjective}</p>
           )
         : item.actor.kind === 'user'
-          ? capInlineOutput(utf8ByteLength(item.text), <p>{item.text}</p>)
+          ? capInlineOutput(utf8ByteLength(item.text), <p className="ok-prose">{item.text}</p>)
           : capInlineOutput(utf8ByteLength(item.text), item.text);
       const receiptRef = withholdReceipt(shown) ? undefined : bodyRef;
       return item.actor.kind === 'user' ? (
@@ -279,6 +280,7 @@ export function ItemView({
           <UserMessage
             author={authorName ?? item.actor.id}
             isSelf={item.actor.id === viewerUserId}
+            time={<TimelineTime iso={item.createdAt} />}
             bodyRef={receiptRef}
           >
             {body}
@@ -290,6 +292,7 @@ export function ItemView({
           hue="scout"
           initials="AI"
           author={authorName ?? item.actor.id}
+          time={<TimelineTime iso={item.createdAt} />}
           bodyRef={receiptRef}
         >
           {body}
@@ -303,6 +306,7 @@ export function ItemView({
           hue="scout"
           initials="AI"
           author={authorName ?? 'Agent'}
+          time={<TimelineTime iso={item.createdAt} />}
           bodyRef={item.text && withholdReceipt(item.text) ? undefined : bodyRef}
         >
           {item.text ? (
@@ -389,26 +393,24 @@ export function ItemView({
       const { effect: plainEffect, oversized: approvalEffectOversized } =
         availableApprovalEffect(approvalEffect);
       const approvalEffectAvailable = Boolean(plainEffect && !approvalEffectOversized);
+      const open = !resolvedApproval && !endedApproval;
       return (
-        <div aria-live="polite" className="flex flex-col gap-2">
-          <p className="text-xs font-bold text-fg">
-            <span>Needs you</span>
-            <span> · </span>
-            <TimelineTime iso={item.createdAt} />
-          </p>
+        <div aria-live="polite" className="flex flex-col gap-1">
+          {open ? (
+            <p className="text-xs text-fg-muted">
+              <span className="font-bold text-notice-fg">Needs you</span> ·{' '}
+              <TimelineTime iso={item.createdAt} />
+            </p>
+          ) : null}
           <ItemCard
-            decision
+            decision={open}
             kind="notice"
             title={item.title}
             meta={item.description}
             actions={
-              readOnly ||
-              resolvedApproval ||
-              endedApproval ||
-              approvalUnavailableReason ||
-              !onApprovalDecision ? undefined : (
+              readOnly || !open || approvalUnavailableReason || !onApprovalDecision ? undefined : (
                 <ApprovalActions
-                  key={plainEffect?.text}
+                  key={approvalEffect?.status === 'available' ? approvalEffect.detail : undefined}
                   effectName={
                     (approvalEffect?.status === 'available' && approvalEffect.summary.trim()) ||
                     item.title
@@ -448,25 +450,17 @@ export function ItemView({
             ) : approvalUnavailableReason || readOnly ? (
               <p>{approvalUnavailableReason ?? 'Approval actions are unavailable in this view.'}</p>
             ) : null}
-            {!resolvedApproval &&
-              !endedApproval &&
+            {open &&
               !readOnly &&
               !approvalUnavailableReason &&
               (approvalEffect?.status === 'available' && plainEffect && !approvalEffectOversized ? (
-                <section aria-label="Complete exact effect">
-                  <p>
-                    {capInlineOutput(
-                      utf8ByteLength(approvalEffect.summary),
-                      approvalEffect.summary
-                    )}
-                  </p>
-                  {capInlineOutput(
-                    utf8ByteLength(plainEffect.detailText),
-                    <p className="overflow-auto whitespace-pre-wrap break-all">
-                      {plainEffect.detailText}
-                    </p>
-                  )}
-                </section>
+                <ApprovalDetails
+                  effect={plainEffect}
+                  showSummary={
+                    approvalEffect.summary !== item.title &&
+                    approvalEffect.summary !== item.description
+                  }
+                />
               ) : (
                 <p>
                   Exact effect unavailable; approval disabled
@@ -477,15 +471,15 @@ export function ItemView({
                       : ': Complete detail has not been loaded.'}
                 </p>
               ))}
-            {approvalPending && pendingDecision !== 'granted' ? (
+            {open && approvalPending && pendingDecision !== 'granted' ? (
               <p role="status">{timelineCopy.waitForDecision}</p>
             ) : null}
-            {onRefreshRequest && !resolvedApproval && !endedApproval ? (
+            {onRefreshRequest && open ? (
               <Button variant="secondary" onPress={onRefreshRequest}>
                 Refresh
               </Button>
             ) : null}
-            {approvalError && !resolvedApproval && !endedApproval && !approvalUnavailableReason ? (
+            {approvalError && open && !approvalUnavailableReason ? (
               <InlineAlert
                 message="Couldn't submit this decision. Check the request before retrying."
                 onRetry={readOnly || approvalUnavailableReason ? undefined : onRetryApproval}
@@ -550,15 +544,10 @@ export function ItemView({
     }
 
     case 'agent-handoff':
-      return (
-        <ItemCard
-          kind="informative"
-          title={timelineCopy['agent-handoff']}
-          meta={item.reason ?? undefined}
-        />
-      );
+      return <AgentHandoff item={item} name={authorName} />;
 
     case 'status': {
+      if (item.title === 'Task Mode handoff') return <AssistantTaskHandoffLink item={item} />;
       const title = visibleStatusTitle(item.title);
       const summary = visibleStatusSummary(item.summary);
       const revision = item.knowledgeMaintenanceResult?.notebookRevision;
@@ -614,9 +603,7 @@ export function ItemView({
             kind={item.level === 'info' ? 'informative' : 'neutral'}
             title={title}
             meta={summary ?? undefined}
-          >
-            {item.title === 'Task Mode handoff' ? <AssistantTaskHandoffLink item={item} /> : null}
-          </ItemCard>
+          />
           {revisionLink}
         </>
       );
