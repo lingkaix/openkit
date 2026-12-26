@@ -150,7 +150,7 @@ export async function startModelProvider(
 export type ModelProvider = Awaited<ReturnType<typeof startModelProvider>>;
 
 /**
- * Makes the shipped `smart` logical model use this provider, through the authored configuration of a stopped Core.
+ * Makes the shipped default logical model use this provider, through the authored configuration of a stopped Core.
  *
  * @param credential Authored provider fields that name a credential, when the case needs one.
  */
@@ -176,16 +176,18 @@ export async function useModelProvider(
   );
   const path = join(dataRoot, 'config', 'gateway.jsonc');
   const gateway = JSON.parse(await readFile(path, 'utf8')) as {
+    defaultLogicalModelId?: string;
     logicalModels: { id: string }[];
   };
+  const targetModelId = gateway.defaultLogicalModelId ?? 'core';
   gateway.logicalModels = gateway.logicalModels.map((model) =>
-    model.id === 'smart'
+    model.id === targetModelId || model.id === 'smart'
       ? {
           ...model,
           contextManagement: [{ type: 'compaction', compactThreshold: 150_000 }],
           routes: [
             {
-              id: 'smart-stand-in',
+              id: `${model.id}-stand-in`,
               providerProfileId: 'provider_stand_in',
               providerModel: 'stand-in-model',
             },

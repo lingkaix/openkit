@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { ConversationLoadMore } from '../../app/Sidebar';
 import {
@@ -77,6 +77,12 @@ export function ChatStarter() {
   // Retry the read that prevented authorized Workspace resolution, never navigation with a null ID.
   const recentRead = workspaces.isError ? workspaces : navigation;
   const workspaceUnavailable = !workspaceId && workspaces.isSuccess;
+  const assistantTarget = targets.data?.targets.find((target) => target.kind === 'assistant');
+  const noModelChosen =
+    !disconnected &&
+    assistantTarget?.availability === 'unavailable' &&
+    assistantTarget.logicalModels.length === 0 &&
+    Boolean(assistantTarget.unavailableReason);
 
   useEffect(() => {
     mounted.current = true;
@@ -263,6 +269,21 @@ export function ChatStarter() {
       ) : null}
       {routeFailure?.workspaceId === workspaceId ? (
         <InlineAlert message={routeFailure.message} onRetry={() => void retryClassification()} />
+      ) : null}
+
+      {noModelChosen ? (
+        <InlineAlert
+          variant="notice"
+          message={assistantTarget?.unavailableReason ?? 'No model is chosen yet.'}
+          action={
+            <Link
+              to="/settings/gateway"
+              className="inline-flex items-center text-sm font-bold text-accent-content hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+            >
+              Choose a model
+            </Link>
+          }
+        />
       ) : null}
 
       <Composer

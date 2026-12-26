@@ -2589,4 +2589,49 @@ describe('Round 2 Gateway dependency recovery', () => {
     expect(document.getElementById('guided-subscription-setup')).toHaveFocus();
     expect(scrollIntoView).toHaveBeenCalled();
   });
+
+  it('tells the person no model is chosen yet when only custom or local providers exist and all tiers are empty', async () => {
+    const client = makeClient({
+      operations: {
+        'diagnostics.app': vi.fn().mockResolvedValue({
+          ...GATEWAY_DIAGNOSTICS,
+          gateway: {
+            ...GATEWAY_DIAGNOSTICS.gateway,
+            defaultModelId: 'core',
+            models: [
+              {
+                id: 'core',
+                displayName: 'Core',
+                capabilities: [],
+                modelFamilyId: null,
+                routing: { strategy: 'order' },
+                routes: [],
+              },
+            ],
+          },
+          providers: {
+            ...GATEWAY_DIAGNOSTICS.providers,
+            registry: [
+              {
+                id: 'my-local',
+                displayName: 'My Local Server',
+                kind: 'local',
+                models: ['local-model'],
+                readiness: { status: 'ready' },
+              },
+            ],
+          },
+        }),
+      },
+    });
+    renderScreen(client);
+    expect(
+      await screen.findByText(
+        'No model is chosen yet. Connect a supported provider, or edit a route below to choose a model from your own or local provider.'
+      )
+    ).toBeInTheDocument();
+    const core = screen.getByRole('region', { name: 'Core' });
+    expect(within(core).getByText('No model is chosen yet.')).toBeInTheDocument();
+    expect(within(core).getByRole('button', { name: 'Edit route' })).toBeEnabled();
+  });
 });

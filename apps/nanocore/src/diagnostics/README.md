@@ -7,6 +7,7 @@ This directory shows a deployment administrator the state of the server. `diagno
 - `setup.ts` shows which configuration and which Agents are ready.
 - `process-sample.ts` samples the process. It says nothing about the health of the machine.
 - `release-identity.ts` reads the file with the identity of the release at the start. Without the file the identity is unknown. A build without a tag names its commit and no tag. A broken file stops the start with `invalid_release_identity`.
+- `release-worker-image.ts` reads the digest-pinned Worker image reference from the same release identity file without schema dependencies so fresh Agent templates receive the release image reference on first boot while existing operator files stay untouched.
 
 Diagnostics only show; the owners of configuration, providers, storage and readiness decide. An answer holds no host path and no secret.
 

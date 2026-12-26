@@ -1433,7 +1433,9 @@ function LogicalModelCard({
               );
             })}
           </div>
-        ) : null}
+        ) : (
+          <p className="text-sm text-fg-muted">No model is chosen yet.</p>
+        )}
         <div className="flex flex-col gap-1">
           <p className="text-base text-fg">{strategyCopy.state}</p>
           {strategyCopy.sentence ? (
@@ -1929,6 +1931,13 @@ export function GatewayConfiguration({
       </Card>
       <LocalSpeechCard client={client} disconnected={disconnected} onChanged={onChanged} />
       <LocalSmallLlmCard client={client} disconnected={disconnected} onChanged={onChanged} />
+      {cards.length > 0 &&
+      cards.every(({ model }) => logicalModelAvailability(model) === 'unavailable') ? (
+        <InlineAlert
+          variant="notice"
+          message="No model is chosen yet. Connect a supported provider, or edit a route below to choose a model from your own or local provider."
+        />
+      ) : null}
       {requestedModel && !listed ? (
         <p role="status" className="text-sm text-fg">
           That model is not listed.

@@ -369,26 +369,27 @@ describe('the models of a Worker', () => {
   it('are all that its Agent allows, and no other', async () => {
     const setup: Setup = {
       gateway: (gateway) => {
-        const smart = gateway.logicalModels.find(({ id }: Json) => id === 'smart');
+        const core = gateway.logicalModels.find(({ id }: Json) => id === 'core');
+        gateway.titleLogicalModelId = 'core';
         gateway.logicalModels = [
-          smart,
-          { ...smart, id: 'quick', displayName: 'Quick' },
-          { ...smart, id: 'secret-model', displayName: 'Not for this Agent' },
+          core,
+          { ...core, id: 'quick', displayName: 'Quick' },
+          { ...core, id: 'secret-model', displayName: 'Not for this Agent' },
         ];
       },
-      binding: { allowedLogicalModelIds: ['smart', 'quick'] },
+      binding: { allowedLogicalModelIds: ['core', 'quick'] },
     };
     const { core, host } = await openWorkers(seed, authored(setup));
     host.worker = async () => {};
     const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
     const turn = await workerTurn(host, task);
     await turn.start();
-    expect(turn.package.llm.preferredLogicalModelId).toBe('smart');
+    expect(turn.package.llm.preferredLogicalModelId).toBe('core');
     expect(turn.package.llm.routes.map(({ model }: Json) => model).sort()).toEqual([
+      'core',
       'quick',
-      'smart',
     ]);
-    accepted(await turn.infer('Hello?', 'smart'));
+    accepted(await turn.infer('Hello?', 'core'));
     expect((await turn.infer('Hello?', 'secret-model')).status).toBe(403);
   });
 });

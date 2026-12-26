@@ -503,7 +503,7 @@ describe('Tool schemas and input-error contracts (A-MED-23, A-MED-26, A-MED-39, 
       targetFamily: 'gateway',
       targetId: 'gateway',
       expectedRevision: read.expectedRevision,
-      changes: { defaultLogicalModelId: 'smart' },
+      changes: { defaultLogicalModelId: 'core' },
     }));
     await runProposal({ targetFamily: 'policy', targetId: 'server' }, (read) => {
       const config = read.configuration as { statements: unknown[] };

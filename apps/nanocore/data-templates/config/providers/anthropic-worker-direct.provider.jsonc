@@ -6,7 +6,7 @@
   "displayName": "Anthropic",
   "kind": "direct",
   "baseUrl": "https://api.anthropic.com",
-  "models": ["claude-sonnet-5-5", "claude-opus-5-5"],
-  "defaultModel": "claude-sonnet-5-5",
+  "models": ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"],
+  "defaultModel": "claude-sonnet-5-6",
   "secretRef": "vault://provider_anthropic"
 }

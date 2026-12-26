@@ -58,6 +58,7 @@ import { type ParseError, parse, printParseErrorCode } from 'jsonc-parser';
 import { z } from 'zod';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { recordServerAuditEvent } from '../audit-events.js';
+import { readReleaseWorkerImageReference } from '../diagnostics/release-worker-image.js';
 import { planLogicalModel } from '../llm/gateway-execution.js';
 import { resolveLogicalModelCatalog } from '../llm/logical-models.js';
 import { LISTENER_TLS_PLAN_PATH } from '../native-listener-tls.js';
@@ -1463,7 +1464,7 @@ export class RuntimeConfigFileService {
     "version": "0.169.0",
     "image": {
       "kind": "reference",
-      "ref": "openkit/worker-runtimes:dev",
+      "ref": ${JSON.stringify(readReleaseWorkerImageReference() ?? 'openkit/worker-runtimes:dev')},
       "pullPolicy": "if-not-present"
     },
     "binaries": [
@@ -1485,7 +1486,7 @@ export class RuntimeConfigFileService {
     ]
   },
   "models": {
-    "preferredLogicalModelId": "smart",
+    "preferredLogicalModelId": "core",
     "allowedLogicalModelIds": "all"
   },
   "profiles": [{ "id": "default" }],

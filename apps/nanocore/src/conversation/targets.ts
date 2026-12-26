@@ -12,7 +12,7 @@ import { resolveDefaultAgentId } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { selectRoleModel } from '../internal-agents/assistant-answer.js';
 import { type ResolvedLogicalModel, resolveTranscriptionRoute } from '../llm/logical-models.js';
-import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import type { ConversationPlace } from '../runtime/conversation-turn-operations.js';
 import { KNOWLEDGE_MANAGER_AGENT_ID } from '../runtime/core-run-turns.js';
 import { STEER_REFUSALS, type TurnExecution } from '../runtime/turn-execution.js';
@@ -29,7 +29,8 @@ const WORKSPACE_WORKER = 'warm-worker';
 /** How the reference of the Worker of a Thread begins. The Thread and the Agent follow. */
 const THREAD_WORKER = 'running-worker';
 
-const NO_MODEL = 'No admitted logical model is configured.';
+const NO_MODEL =
+  'No model is chosen yet. Connect a supported provider or choose a model in Models and providers.';
 const NO_WORKER = 'This server cannot run a Worker now.';
 const RESULT_WAITS =
   'The Worker is done. OpenKit stores its result as soon as the storage takes it.';
@@ -254,12 +255,6 @@ export function listConversationTargets(
     description: 'Create a linked Task execution Thread and start a Worker.',
   };
 
-  if (!assistant && newTask.availability !== 'available')
-    throw new OperationError(
-      'conversation_target_not_configured',
-      'No default Assistant or Worker is configured for this Workspace.',
-      409
-    );
   const transcription = resolveTranscriptionRoute(
     snapshot.gatewayConfig,
     snapshot.providerRegistry,
@@ -285,7 +280,10 @@ export function listConversationTargets(
     workspaceId,
     threadId,
     targets: closed ? targets.map((target) => ({ ...target, ...availability(closed) })) : targets,
-    defaultTargetRef: assistant ? ASSISTANT_TARGET_REF : NEW_TASK_TARGET_REF,
+    defaultTargetRef:
+      !assistant && newTask.availability === 'available'
+        ? NEW_TASK_TARGET_REF
+        : ASSISTANT_TARGET_REF,
     ...(transcription.configured ? { transcription: transcriptionSupply(transcription) } : {}),
   };
 }

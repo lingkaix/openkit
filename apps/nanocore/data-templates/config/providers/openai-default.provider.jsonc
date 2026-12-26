@@ -7,6 +7,6 @@
   "displayName": "OpenAI",
   "kind": "direct",
   "baseUrl": "https://api.openai.com/v1",
-  "models": ["gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"],
+  "models": ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"],
   "secretRef": "vault://provider_openai"
 }

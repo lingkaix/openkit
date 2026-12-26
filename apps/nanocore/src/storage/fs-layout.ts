@@ -32,6 +32,7 @@ import {
 } from '@openkit/storage';
 import { assertScopeAdmitted, isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
+import { readReleaseWorkerImageReference } from '../diagnostics/release-worker-image.js';
 import { ensureEncryptedFileVaultStoreDirectory } from '../vault/vault-store-directory.js';
 import {
   ServerOwnerAdmissionError,
@@ -284,7 +285,10 @@ export function ensureLayoutDirectories(root: string): FsLayoutPaths {
  *
  * @param root Data root directory to prepare for config loading.
  */
-export function ensureConfigTemplateSurface(root: string): void {
+export function ensureConfigTemplateSurface(
+  root: string,
+  options?: { readonly releaseIdentityPath?: string | URL | undefined }
+): void {
   const configRoot = resolveDataRootPath(root, 'config');
   const providersRoot = join(configRoot, 'providers');
   const agentsRoot = join(configRoot, 'agents');
@@ -297,7 +301,7 @@ export function ensureConfigTemplateSurface(root: string): void {
 
   copyRootConfigTemplates(configRoot);
   copyConfigTemplates(providersRoot, 'providers', true);
-  copyConfigTemplates(agentsRoot, 'agents', false);
+  copyConfigTemplates(agentsRoot, 'agents', false, options?.releaseIdentityPath);
 }
 
 /**
@@ -1001,13 +1005,17 @@ function copyRootConfigTemplates(configRoot: string): void {
 function copyConfigTemplates(
   targetRoot: string,
   templateKind: 'providers' | 'agents',
-  copyMissingTemplates: boolean
+  copyMissingTemplates: boolean,
+  releaseIdentityPath?: string | URL
 ): void {
   const templateRoot = findConfigTemplateRoot(templateKind);
 
   if (!templateRoot || (!copyMissingTemplates && readdirSync(targetRoot).length > 0)) {
     return;
   }
+
+  const releaseWorkerImage =
+    templateKind === 'agents' ? readReleaseWorkerImageReference(releaseIdentityPath) : null;
 
   for (const fileName of readdirSync(templateRoot).sort()) {
     if (!fileName.endsWith(CONFIG_TEMPLATE_SUFFIXES[templateKind])) {
@@ -1026,14 +1034,20 @@ function copyConfigTemplates(
     }
 
     const template = readFileSync(sourcePath, 'utf8');
-    // Each first-published Provider template retains its own independent Vault candidate.
+    // Each first-published Provider template retains its own independent Vault candidate, and a
+    // release build writes its digest-pinned Worker image into freshly copied Agent templates.
     const content =
       templateKind === 'providers'
         ? template.replace(
             /("secretRef"\s*:\s*)"vault:\/\/[^"\n]+"/,
             (_match, field) => `${field}${JSON.stringify(`vault://${allocateEntityId('vault')}`)}`
           )
-        : template;
+        : releaseWorkerImage
+          ? template.replace(
+              /("ref"\s*:\s*)"openkit\/worker-runtimes:dev"/,
+              (_match, field) => `${field}${JSON.stringify(releaseWorkerImage)}`
+            )
+          : template;
     writeFileSync(targetPath, content, { encoding: 'utf8', flag: 'wx' });
   }
 }

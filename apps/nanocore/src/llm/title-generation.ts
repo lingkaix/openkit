@@ -21,7 +21,7 @@ import { assertAgentWorkNotPaused } from '../security/agent-work-pause.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { dispatchLogicalModel } from './gateway-routes.js';
 import { recordInternalLlmGatewayUsage } from './gateway-usage.js';
-import { resolveLogicalModel } from './logical-models.js';
+import { hasSelectableAvailableLeaf, resolveLogicalModel } from './logical-models.js';
 import {
   type OpenAICompatibleChatCompletionRequest,
   type OpenAICompatibleChatCompletionResponse,
@@ -172,7 +172,7 @@ export function createThreadNames(
       providerSubscriptionAccountManager,
       gateway.providerCredentialConfigured
     );
-    if (!logicalModel) throw new Error('The title model is not available.');
+    if (!logicalModel || !hasSelectableAvailableLeaf(logicalModel)) return null;
     const messages = [
       { role: 'system' as const, content: TITLE_SYSTEM_PROMPT },
       { role: 'user' as const, content: `User: ${titleSource(input.words)}\nTitle:` },

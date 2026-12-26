@@ -52,7 +52,7 @@ interface Answer {
 }
 
 const GROUPS = ['llm-gateway', 'thread', 'mcp', 'discord', 'worker-mcp'];
-const QUESTION = { model: 'smart', messages: [{ role: 'user', content: 'Which harbor?' }] };
+const QUESTION = { model: 'core', messages: [{ role: 'user', content: 'Which harbor?' }] };
 const discord = new DiscordSender();
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -125,7 +125,7 @@ const ENTRIES = {
   'GET /v1/models': [ask('/v1/models'), 'gateway_disabled'],
   'POST /v1/chat/completions': [ask('/v1/chat/completions', QUESTION), 'gateway_disabled'],
   'POST /v1/responses': [
-    ask('/v1/responses', { model: 'smart', input: 'Which harbor?' }),
+    ask('/v1/responses', { model: 'core', input: 'Which harbor?' }),
     'gateway_disabled',
   ],
   'POST /inference/v1/chat/completions': [

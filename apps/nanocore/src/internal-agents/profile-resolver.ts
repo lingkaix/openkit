@@ -6,7 +6,11 @@ import type {
   WorkspaceConfig,
 } from '@openkit/config-schema';
 import type { z } from 'zod';
-import { type ResolvedLogicalModel, resolveLogicalModelCatalog } from '../llm/logical-models.js';
+import {
+  hasSelectableAvailableLeaf,
+  type ResolvedLogicalModel,
+  resolveLogicalModelCatalog,
+} from '../llm/logical-models.js';
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import type { ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 
@@ -68,6 +72,17 @@ export function resolveInternalRoleProfile(input: {
     return null;
   }
 
+  const hasExplicitRoleModel =
+    input.requestedLogicalModelId !== undefined ||
+    userRole?.logicalModelId !== undefined ||
+    workspaceRole?.preferredLogicalModelId !== undefined;
+  const meetsRequiredCapabilities = (
+    model: ResolvedLogicalModel | undefined
+  ): model is ResolvedLogicalModel =>
+    Boolean(model) &&
+    (profile?.requiredLogicalModelCapabilities ?? []).every((capability) =>
+      model?.capabilities.includes(capability)
+    );
   const catalog = resolveLogicalModelCatalog(
     input.gatewayConfig,
     input.providerRegistry,
@@ -80,16 +95,34 @@ export function resolveInternalRoleProfile(input: {
   ];
   const logicalModels = [...new Set(admittedIds)]
     .map((id) => catalog.find((model) => model.id === id))
-    .filter(
-      (model): model is ResolvedLogicalModel =>
-        Boolean(model) &&
-        (profile?.requiredLogicalModelCapabilities ?? []).every((capability) =>
-          model?.capabilities.includes(capability)
-        )
-    );
-  const logicalModel = logicalModels.find(
-    (model) => model.id === (input.requestedLogicalModelId ?? configuredPreferredLogicalModelId)
-  );
+    .filter(meetsRequiredCapabilities);
 
-  return logicalModel ? { logicalModel, logicalModels, profile } : null;
+  if (input.requestedLogicalModelId !== undefined) {
+    const requested = logicalModels.find((model) => model.id === input.requestedLogicalModelId);
+    return requested ? { logicalModel: requested, logicalModels, profile } : null;
+  }
+
+  const preferredModel = logicalModels.find(
+    (model) => model.id === configuredPreferredLogicalModelId
+  );
+  if (preferredModel && hasSelectableAvailableLeaf(preferredModel)) {
+    return { logicalModel: preferredModel, logicalModels, profile };
+  }
+
+  // A role that nobody explicitly pinned takes `core` when its own preset has no available supply.
+  if (!hasExplicitRoleModel && configuredPreferredLogicalModelId !== 'core') {
+    const fallbackCore =
+      logicalModels.find((model) => model.id === 'core') ??
+      (profile === null
+        ? catalog.find((model) => model.id === 'core' && meetsRequiredCapabilities(model))
+        : undefined);
+    if (fallbackCore && hasSelectableAvailableLeaf(fallbackCore)) {
+      const modelsWithFallback = logicalModels.some((model) => model.id === fallbackCore.id)
+        ? logicalModels
+        : [...logicalModels, fallbackCore];
+      return { logicalModel: fallbackCore, logicalModels: modelsWithFallback, profile };
+    }
+  }
+
+  return preferredModel ? { logicalModel: preferredModel, logicalModels, profile } : null;
 }

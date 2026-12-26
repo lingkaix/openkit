@@ -857,7 +857,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
         '/v1/responses',
         {
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ model: 'smart', input: prompt }),
+          body: JSON.stringify({ model: 'core', input: prompt }),
         },
         caller
       );
@@ -866,7 +866,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
         '/v1/chat/completions',
         {
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ model: 'smart', messages: [{ role: 'user', content: prompt }] }),
+          body: JSON.stringify({ model: 'core', messages: [{ role: 'user', content: prompt }] }),
         },
         caller
       );

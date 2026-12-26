@@ -1,13 +1,20 @@
 {
   "schemaVersion": 1,
-  "defaultLogicalModelId": "smart",
+  "defaultLogicalModelId": "core",
   "profiles": [
     {
       "id": "assistant-default",
       "roleId": "assistant",
-      "preferredLogicalModelId": "smart",
-      "compatibleLogicalModelIds": ["free", "flash", "pro"],
+      "preferredLogicalModelId": "core",
+      "compatibleLogicalModelIds": ["pro", "flash", "lite"],
       "requiredLogicalModelCapabilities": ["chat-completions"]
+    },
+    {
+      "id": "knowledge-manager-default",
+      "roleId": "knowledge-manager",
+      "preferredLogicalModelId": "flash",
+      "compatibleLogicalModelIds": ["core"],
+      "requiredLogicalModelCapabilities": ["responses", "tool-calling"]
     }
   ],
   "extensions": {}

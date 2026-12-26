@@ -59,10 +59,7 @@ beforeAll(async () => {
   config.workspace.defaultAgentId = WORKER_AGENT;
   await writeFile(workspace, JSON.stringify(config));
   const gateway = JSON.parse(await readFile(gatewayOf(dataRoot), 'utf8'));
-  await writeFile(
-    gatewayOf(dataRoot),
-    JSON.stringify({ ...gateway, titleLogicalModelId: 'smart' })
-  );
+  await writeFile(gatewayOf(dataRoot), JSON.stringify({ ...gateway, titleLogicalModelId: 'core' }));
 }, 300_000);
 afterAll(async () => {
   await disposeCores();
