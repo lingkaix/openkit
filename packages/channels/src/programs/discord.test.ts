@@ -12,14 +12,20 @@ import { bundleProgram, PROGRAM_ADDRESSES } from './bundle.js';
 
 type Discord = Awaited<ReturnType<typeof imitateDiscord>>;
 
-async function start(discord: Discord) {
+async function start(discord: Discord, gateway = new URL(discord.gateway).origin) {
   const file = join(await mkdtemp(join(tmpdir(), 'channel-program-')), 'discord.mjs');
-  await bundleProgram('discord', file, { DISCORD_API: discord.api });
+  await bundleProgram('discord', file, {
+    DISCORD_API: discord.api,
+    DISCORD_GATEWAY: gateway,
+  });
   return runProgram(file, { token: 'invented-token' });
 }
 
 /** Discord accepts a new login. */
-async function accept(discord: Discord): Promise<GatewayConnection> {
+async function accept(
+  discord: Discord,
+  resumeAt = `${discord.api.replace('http', 'ws')}/resumed`
+): Promise<GatewayConnection> {
   const gateway = await discord.connection();
   await gateway.frame(2);
   gateway.say({
@@ -28,7 +34,7 @@ async function accept(discord: Discord): Promise<GatewayConnection> {
     t: 'READY',
     d: {
       session_id: 'first-session',
-      resume_gateway_url: `${discord.api.replace('http', 'ws')}/resumed`,
+      resume_gateway_url: resumeAt,
       user: { id: '101', username: 'helper' },
     },
   });
@@ -235,11 +241,36 @@ it('ends for good when Discord wants no other attempt', async () => {
   });
 });
 
+it.each(['a new login', 'a resume'])('gives no token to a foreign address for %s', async (use) => {
+  await using discord = await imitateDiscord();
+  await using foreign = await imitateDiscord();
+  const own = new URL(discord.gateway).origin;
+  if (use === 'a new login') discord.gateway = foreign.gateway;
+  await using run = await start(discord, own);
+  if (use === 'a resume') (await accept(discord, foreign.gateway)).say({ op: 7 });
+  expect(await run.exit).toBe('exited');
+  expect(foreign.opened()).toBe(0);
+  expect(run.requests.at(-1)).toMatchObject({
+    params: { state: 'problem', text: 'Discord gave an unknown address' },
+  });
+});
+
+it('hands in a message that holds only a picture with an empty text, so that OpenKit can answer it', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  const gateway = await accept(discord);
+  const attachments = [{ id: '1', filename: 'picture.png' }];
+  gateway.say({ op: 0, s: 2, t: 'MESSAGE_CREATE', d: { ...written, content: '', attachments } });
+  expect(await run.request('message')).toMatchObject({ id: '100:500', text: '' });
+});
+
 it('sends the token of a release only to Discord', async () => {
   const file = join(await mkdtemp(join(tmpdir(), 'channel-program-')), 'discord.mjs');
   await bundleProgram('discord', file);
   const program = await readFile(file, 'utf8');
   expect(PROGRAM_ADDRESSES.discord.DISCORD_API).toBe('https://discord.com/api/v10');
+  expect(PROGRAM_ADDRESSES.discord.DISCORD_GATEWAY).toBe('wss://discord.gg');
   expect(program).toContain('"https://discord.com/api/v10"');
-  expect(program).not.toMatch(/DISCORD_API|127\.0\.0\.1|localhost/);
+  expect(program).toContain('"wss://discord.gg"');
+  expect(program).not.toMatch(/DISCORD_API|DISCORD_GATEWAY|127\.0\.0\.1|localhost/);
 });

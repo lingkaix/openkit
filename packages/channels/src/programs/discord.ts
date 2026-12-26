@@ -3,8 +3,9 @@ import { setTimeout as wait } from 'node:timers/promises';
 import type { ChannelOutcome, ChannelSend } from '@openkit/protocol/channel';
 import { openConnection } from './connection.js';
 
-/** The bundler writes the address into the file, so nothing at run time can send the token elsewhere. */
+/** The bundler writes both addresses into the file, so nothing at run time can send the token elsewhere. */
 declare const DISCORD_API: string;
+declare const DISCORD_GATEWAY: string;
 
 /** 2,000 are permitted. Discord does not say if a character outside the basic range counts twice. */
 const TEXT_LIMIT = 1000;
@@ -175,6 +176,16 @@ function receive(message: Message) {
   });
 }
 
+/** Discord names the address of its Gateway in an answer, and the token goes there. */
+function isGateway(address: string): boolean {
+  const known = new URL(DISCORD_GATEWAY);
+  const named = URL.parse(address);
+  return (
+    named?.protocol === known.protocol &&
+    (named.host === known.host || named.host.endsWith(`.${known.host}`))
+  );
+}
+
 /** Holds one connection to the Gateway until it ends. */
 function holdGateway(url: string): Promise<{ readonly code: number; readonly worked: boolean }> {
   return new Promise((resolve) => {
@@ -236,7 +247,9 @@ function holdGateway(url: string): Promise<{ readonly code: number; readonly wor
 void openkit.sendMessages(send);
 for (const pause = pauses(); ; ) {
   if (!state.resumable) state.sequence = null;
-  const { code, worked } = await holdGateway(state.resumable?.url ?? (await mayLogIn(account.id)));
+  const address = state.resumable?.url ?? (await mayLogIn(account.id));
+  if (!isGateway(address)) await giveUp('Discord gave an unknown address');
+  const { code, worked } = await holdGateway(address);
   if (FINAL_CODES.includes(code))
     await giveUp(code === 4004 ? 'login refused' : `Discord closed for good with code ${code}`);
   if (worked) pause.reset();

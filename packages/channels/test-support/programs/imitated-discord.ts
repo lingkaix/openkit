@@ -94,6 +94,10 @@ export async function imitateDiscord({ interval = 60_000 } = {}) {
     resetAfter: 0,
     posts,
     api: '',
+    /** The address that Discord gives for a new login. */
+    gateway: '',
+    /** How many connections to the Gateway were opened. */
+    opened: () => sockets.size,
     /** Answers one message of the bot. Null closes the connection after Discord has the request. */
     answer: (_post: Post): Answer | null => ({ status: 200, body: { id: '900' } }),
     /** The next connection that the program opens to the Gateway. */
@@ -115,7 +119,7 @@ export async function imitateDiscord({ interval = 60_000 } = {}) {
       response
         .writeHead(status, { 'Content-Type': 'application/json', ...headers })
         .end(JSON.stringify(body));
-    const { authorization = '', host } = request.headers;
+    const { authorization = '' } = request.headers;
     if (authorization !== `Bot ${discord.token}`) return reply({ status: 401 });
     if (request.url === '/api/applications/@me')
       return reply({ status: 200, body: { id: '100', name: 'Test application' } });
@@ -126,7 +130,7 @@ export async function imitateDiscord({ interval = 60_000 } = {}) {
         reset_after: discord.resetAfter,
         max_concurrency: 1,
       };
-      return reply({ status: 200, body: { url: `ws://${host}/first`, session_start_limit } });
+      return reply({ status: 200, body: { url: discord.gateway, session_start_limit } });
     }
     const post = {
       path: request.url!,
@@ -154,6 +158,8 @@ export async function imitateDiscord({ interval = 60_000 } = {}) {
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  discord.api = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
+  const { port } = server.address() as AddressInfo;
+  discord.api = `http://127.0.0.1:${port}/api`;
+  discord.gateway = `ws://127.0.0.1:${port}/first`;
   return discord;
 }

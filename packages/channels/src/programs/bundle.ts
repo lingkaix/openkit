@@ -3,7 +3,11 @@ import { build } from 'esbuild';
 
 /** The official programs, each with the only addresses that it may send a secret to. */
 export const PROGRAM_ADDRESSES = {
-  discord: { DISCORD_API: 'https://discord.com/api/v10' },
+  discord: {
+    DISCORD_API: 'https://discord.com/api/v10',
+    // Discord names the host at run time. It has to be this one or one under it.
+    DISCORD_GATEWAY: 'wss://discord.gg',
+  },
 } as const;
 
 /**
