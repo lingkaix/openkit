@@ -2,9 +2,9 @@
 status: Accepted
 id: drop_retired_discord_and_notification_tables
 date: "2026-12-26"
-level: L1
-decider: sprint-connect primary under accepted Channel cutover decision
-ruling: "20261226-channels_are_clients_of_core; sprint-connect brief channel-removal-and-page-1226"
+level: L2
+decider: Format committee (QUALITY-LEAD format seat and GPT review of REVIEW-ACCESS-CONNECT-KNOWLEDGE) under ENG-FORMAT-GRANT-020-1224
+ruling: "ENG-FORMAT-GRANT-020-1224; 20261226-channels_are_clients_of_core; QUALITY-LEAD format seat YES and REVIEW-ACCESS-CONNECT-KNOWLEDGE GPT review for sprint-connect landing 4"
 discussion: "Channel design, tenth version, sections 5 and 8; sprint-connect.md section 6 landing 4"
 supersedes: none
 ---

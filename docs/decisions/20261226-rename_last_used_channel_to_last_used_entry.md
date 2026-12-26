@@ -2,9 +2,9 @@
 status: Accepted
 id: rename_last_used_channel_to_last_used_entry
 date: "2026-12-26"
-level: L1
-decider: Engineer (Channel design question 9) and sprint-connect primary
-ruling: "20261226-channels_are_clients_of_core; Channel design section 10 answer 9 of 2026-12-25"
+level: L2
+decider: Engineer (Channel design question 9) and Format committee (QUALITY-LEAD format seat and GPT review of REVIEW-ACCESS-CONNECT-KNOWLEDGE) under ENG-FORMAT-GRANT-020-1224
+ruling: "ENG-FORMAT-GRANT-020-1224; 20261226-channels_are_clients_of_core; Channel design section 10 answer 9 of 2026-12-25; QUALITY-LEAD format seat YES and REVIEW-ACCESS-CONNECT-KNOWLEDGE GPT review"
 discussion: "Channel design, tenth version, sections 4, 8 and 10 answer 9"
 supersedes: none
 ---

@@ -31,9 +31,14 @@ afterAll(async () => {
 });
 
 /**
- * Rebuilds `server/db/core.sqlite` at `0000_baseline` only, copying all surviving rows from the
- * seeded database and inserting realistic pre-upgrade rows into all five retired tables,
- * `idempotency_requests` (`channel.inbound` beside surviving rows), and historical `audit_events`.
+ * Rebuilds `server/db/core.sqlite` from all Core journal entries strictly before this unit's first
+ * migration (`*_drop_discord_and_notifications`), copying all surviving rows from the seeded
+ * database and inserting realistic pre-upgrade rows into all five retired tables,
+ * `idempotency_requests` (`channel.inbound` beside surviving permanent, expiring, and
+ * `core-write.receipt` rows), and historical `audit_events`.
+ *
+ * Returns the full pre-upgrade surviving `idempotency_requests` rows (all 13 columns) so the test
+ * can assert byte-exact preservation after the table rebuild.
  */
 function buildPreUpgradeCoreDb(
   dataRoot: string,
@@ -46,30 +51,37 @@ function buildPreUpgradeCoreDb(
     readonly historicAuditId: string;
     readonly survivingPermanentKey: string;
     readonly survivingExpiringKey: string;
+    readonly survivingCoreWriteReceiptKey: string;
     readonly retiredInboundKey: string;
   }
-): void {
+): readonly Record<string, unknown>[] {
   const corePath = join(dataRoot, 'server', 'db', 'core.sqlite');
   const prePath = `${corePath}.pre`;
   const coreDir = fileURLToPath(new URL('../../drizzle/core/', import.meta.url));
   const journal = JSON.parse(readFileSync(join(coreDir, 'meta', '_journal.json'), 'utf8')) as {
     readonly entries: readonly { readonly tag: string; readonly when: number }[];
   };
-  const baseline = journal.entries[0]!;
-  expect(baseline.tag).toBe('0000_baseline');
-  const baselineSql = readFileSync(join(coreDir, '0000_baseline.sql'), 'utf8');
+  const firstUnitIndex = journal.entries.findIndex((entry) =>
+    entry.tag.endsWith('_drop_discord_and_notifications')
+  );
+  expect(firstUnitIndex).toBeGreaterThan(0);
+  const preEntries = journal.entries.slice(0, firstUnitIndex);
 
   const pre = new Database(prePath);
+  let survivingBefore: readonly Record<string, unknown>[];
   try {
     pre.pragma('journal_mode = WAL');
     pre.pragma('foreign_keys = OFF');
     pre.exec(
       `CREATE TABLE "__drizzle_migrations" (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at numeric)`
     );
-    pre.exec(baselineSql);
-    pre
-      .prepare(`INSERT INTO "__drizzle_migrations" (hash, created_at) VALUES (?, ?)`)
-      .run(sha256Hex(baselineSql), baseline.when);
+    for (const entry of preEntries) {
+      const sql = readFileSync(join(coreDir, `${entry.tag}.sql`), 'utf8');
+      pre.exec(sql);
+      pre
+        .prepare(`INSERT INTO "__drizzle_migrations" (hash, created_at) VALUES (?, ?)`)
+        .run(sha256Hex(sql), entry.when);
+    }
 
     pre.exec(`ATTACH DATABASE '${corePath.replace(/'/g, "''")}' AS src`);
     const srcTables = pre
@@ -145,12 +157,14 @@ function buildPreUpgradeCoreDb(
       )
       .run(attentionId, nowIso);
 
-    // 2. Retired channel.inbound receipt beside surviving permanent and expiring idempotency rows.
+    // 2. Retired channel.inbound receipt beside surviving permanent, expiring, and acknowledged
+    //    core-write.receipt rows (with receipt_seq, acknowledged_at, and response_json filled).
     const insertReceipt = pre.prepare(
       `INSERT INTO idempotency_requests (
          request_key, command_name, request_id, scope_json, input_hash,
-         response_kind, response_id, response_json, created_at, expires_at, schema_version
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)`
+         response_kind, response_id, response_json, created_at, expires_at,
+         acknowledged_at, receipt_seq, schema_version
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
     );
     insertReceipt.run(
       ids.retiredInboundKey,
@@ -160,7 +174,10 @@ function buildPreUpgradeCoreDb(
       sha256Hex('inbound-body'),
       'storage-receipt',
       'discord-evt-1',
+      null,
       nowIso,
+      null,
+      null,
       null
     );
     insertReceipt.run(
@@ -171,7 +188,10 @@ function buildPreUpgradeCoreDb(
       sha256Hex('relay-body'),
       'storage-receipt',
       'relay-evt-1',
+      null,
       nowIso,
+      null,
+      null,
       null
     );
     insertReceipt.run(
@@ -182,9 +202,37 @@ function buildPreUpgradeCoreDb(
       sha256Hex('tok-body'),
       'access-token',
       'tok_00000000-0000-7000-8000-000000000001',
+      JSON.stringify({ tokenId: 'tok_00000000-0000-7000-8000-000000000001' }),
       nowIso,
-      laterIso
+      laterIso,
+      null,
+      null
     );
+    insertReceipt.run(
+      ids.survivingCoreWriteReceiptKey,
+      'core-write.receipt',
+      'cw-req-1',
+      JSON.stringify({ owner: 'policy', scope: 'server' }),
+      sha256Hex('core-write-body'),
+      'core-write-result',
+      'cw-res-1',
+      JSON.stringify({ admitted: true, revision: 'rev-1' }),
+      nowIso,
+      laterIso,
+      nowIso,
+      42
+    );
+
+    survivingBefore = pre
+      .prepare(
+        `SELECT * FROM idempotency_requests WHERE request_key IN (?, ?, ?) ORDER BY request_key`
+      )
+      .all(
+        ids.survivingPermanentKey,
+        ids.survivingExpiringKey,
+        ids.survivingCoreWriteReceiptKey
+      ) as readonly Record<string, unknown>[];
+    expect(survivingBefore).toHaveLength(3);
 
     // 3. Historical Audit row with a retired Discord action name.
     pre
@@ -209,6 +257,7 @@ function buildPreUpgradeCoreDb(
   for (const suffix of ['-wal', '-shm']) rmSync(`${corePath}${suffix}`, { force: true });
   renameSync(prePath, corePath);
   for (const suffix of ['-wal', '-shm']) rmSync(`${prePath}${suffix}`, { force: true });
+  return survivingBefore;
 }
 
 describe('pre-upgrade Core database with retired Discord and notification state', () => {
@@ -278,9 +327,10 @@ describe('pre-upgrade Core database with retired Discord and notification state'
     const historicAuditId = allocateEntityId('aud');
     const survivingPermanentKey = `relay-pairing-audit:${randomUUID()}`;
     const survivingExpiringKey = `token.create:${randomUUID()}`;
+    const survivingCoreWriteReceiptKey = `core-write.receipt:${randomUUID()}`;
     const retiredInboundKey = `channel.inbound:${randomUUID()}`;
 
-    buildPreUpgradeCoreDb(dataRoot, {
+    const survivingReceiptsBefore = buildPreUpgradeCoreDb(dataRoot, {
       memberUserId: team.member.userId,
       workspaceId,
       pendingThreadId: pending.desk,
@@ -289,10 +339,11 @@ describe('pre-upgrade Core database with retired Discord and notification state'
       historicAuditId,
       survivingPermanentKey,
       survivingExpiringKey,
+      survivingCoreWriteReceiptKey,
       retiredInboundKey,
     });
 
-    // Boot upgraded Core directly against the pre-upgrade 0000_baseline database + old server.jsonc.
+    // Boot upgraded Core directly against the pre-upgrade database + old server.jsonc.
     const upgraded = await startCore({ dataRoot, mode: 'server' });
     const administrator = await openSession(upgraded, 'administrator');
     const member = await openSession(upgraded, 'member');
@@ -459,21 +510,25 @@ describe('pre-upgrade Core database with retired Discord and notification state'
         .get();
       expect(survivingIndex).toBeDefined();
 
-      const keys = (
-        after
-          .prepare(
-            `SELECT request_key, command_name FROM idempotency_requests WHERE request_key IN (?, ?, ?)`
-          )
-          .all(retiredInboundKey, survivingPermanentKey, survivingExpiringKey) as {
-          readonly request_key: string;
-          readonly command_name: string;
-        }[]
-      ).sort((a, b) => a.request_key.localeCompare(b.request_key));
-      expect(keys).toEqual(
-        [
-          { request_key: survivingPermanentKey, command_name: 'relay-pairing-audit' },
-          { request_key: survivingExpiringKey, command_name: 'token.create' },
-        ].sort((a, b) => a.request_key.localeCompare(b.request_key))
+      const survivingReceiptsAfter = after
+        .prepare(
+          `SELECT * FROM idempotency_requests WHERE request_key IN (?, ?, ?, ?) ORDER BY request_key`
+        )
+        .all(
+          retiredInboundKey,
+          survivingPermanentKey,
+          survivingExpiringKey,
+          survivingCoreWriteReceiptKey
+        ) as readonly Record<string, unknown>[];
+      expect(survivingReceiptsAfter).toEqual(survivingReceiptsBefore);
+      expect(survivingReceiptsAfter).toContainEqual(
+        expect.objectContaining({
+          request_key: survivingCoreWriteReceiptKey,
+          command_name: 'core-write.receipt',
+          receipt_seq: 42,
+          acknowledged_at: expect.any(String),
+          response_json: JSON.stringify({ admitted: true, revision: 'rev-1' }),
+        })
       );
 
       // Rebuilt CHECK constraint refuses new permanent channel.inbound rows.
@@ -499,7 +554,8 @@ describe('pre-upgrade Core database with retired Discord and notification state'
       after.close();
     }
 
-    // 7. NanoHost extension journal upgrades 0000..0003 -> 0004 renaming last_used_channel to last_used_entry.
+    // 7. NanoHost extension journal upgrades from all entries before *_rename_last_used_entry,
+    //    renaming last_used_channel to last_used_entry in place.
     const nhPath = join(dataRoot, 'server', 'extensions', 'nanohost', 'state.sqlite');
     mkdirSync(dirname(nhPath), { recursive: true });
     for (const suffix of ['', '-wal', '-shm']) rmSync(`${nhPath}${suffix}`, { force: true });
@@ -511,6 +567,10 @@ describe('pre-upgrade Core database with retired Discord and notification state'
         readonly when: number;
       }[];
     };
+    const nhFirstUnitIndex = nhJournal.entries.findIndex((entry) =>
+      entry.tag.endsWith('_rename_last_used_entry')
+    );
+    expect(nhFirstUnitIndex).toBeGreaterThan(0);
     const nhDb = new Database(nhPath);
     try {
       nhDb.pragma('journal_mode = WAL');
@@ -518,7 +578,7 @@ describe('pre-upgrade Core database with retired Discord and notification state'
       nhDb.exec(
         `CREATE TABLE "__drizzle_migrations" (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at numeric)`
       );
-      for (const entry of nhJournal.entries.filter((e) => e.idx <= 3)) {
+      for (const entry of nhJournal.entries.slice(0, nhFirstUnitIndex)) {
         const sql = readFileSync(join(nhDir, `${entry.tag}.sql`), 'utf8');
         nhDb.exec(sql);
         nhDb
