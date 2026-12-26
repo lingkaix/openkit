@@ -801,7 +801,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
         expectedCompatibilityKey: sbx.compatKey,
         sharingGroup: SHARING_GROUP_TOKEN,
         exposureDigest: EXPOSURE_DIGEST_SHARED,
-        exposureVersion: '2',
+        exposureVersion: '2' as const,
         launchSpecDigest: LAUNCH_SPEC_DIGEST,
       },
     });
@@ -2062,7 +2062,7 @@ describe('Sprint S8 Node 2 shared-Sandbox storage and lifecycle contracts', () =
         expectedCompatibilityKey: sbx.compatKey,
         sharingGroup: SHARING_GROUP_TOKEN,
         exposureDigest: EXPOSURE_DIGEST_SHARED,
-        exposureVersion: '2',
+        exposureVersion: '2' as const,
         launchSpecDigest: LAUNCH_SPEC_DIGEST,
       },
     };
