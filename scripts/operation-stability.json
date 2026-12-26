@@ -424,6 +424,30 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "channel.close": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.confirm": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.connection-add": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.connection-remove": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.connection-retry": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.connection-update": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "channel.discord.pair": {
       "stability": "release-coupled",
       "state": "active"
@@ -433,6 +457,18 @@
       "state": "retired"
     },
     "channel.discord.status": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.open": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.update": {
       "stability": "release-coupled",
       "state": "active"
     },

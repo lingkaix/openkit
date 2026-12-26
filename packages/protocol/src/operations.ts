@@ -171,6 +171,16 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+const channelRead = {
+  binding: 'json',
+  scope: { kind: 'user' },
+  mutating: false,
+  policyOperation: 'api.call',
+  usesBootstrapSecret: false,
+  exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },
+} as const satisfies ApiOperationMetadata;
+const channelWrite = { ...channelRead, mutating: true } as const;
+
 /** Schema-free static operation metadata shared between App schemas and native policy/vault consumers. */
 export const OPERATION_METADATA = deepFreeze({
   'caller.read': {
@@ -186,6 +196,15 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'caller',
     },
   },
+  'channel.list': channelRead,
+  'channel.open': channelWrite,
+  'channel.confirm': channelWrite,
+  'channel.update': channelWrite,
+  'channel.close': channelWrite,
+  'channel.connection-add': channelWrite,
+  'channel.connection-update': channelWrite,
+  'channel.connection-retry': channelWrite,
+  'channel.connection-remove': channelWrite,
   'channel.discord.status': {
     binding: 'json',
     scope: {
