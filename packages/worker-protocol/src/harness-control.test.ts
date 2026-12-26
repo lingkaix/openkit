@@ -943,6 +943,46 @@ describe('refusal of the configuration of the person', () => {
   });
 });
 
+describe('refusal of supplied Skills', () => {
+  const skillSupply = { entry: 'house-rules', problem: 'runtime_load_failed' };
+  const body = { reasonCode: 'dependency_failed', skillSupply };
+  const refused = (value: Record<string, unknown>) => ({
+    disposition: 'refused' as const,
+    body: value,
+  });
+
+  it.each(['session.open', 'turn.start'] as const)(
+    'carries the Skill entry and closed problem of a refused %s, and may be absent',
+    (operation) => {
+      for (const value of [
+        body,
+        { ...body, skillSupply: { entry: 'house.rules_v1', problem: 'unsupported_entry' } },
+        { ...body, skillSupply: { entry: 'house-rules', problem: 'missing_skill_file' } },
+        { ...body, skillSupply: { entry: 'house-rules', problem: 'digest_mismatch' } },
+        { ...body, skillSupply: { entry: null, problem: 'invalid_supply_list' } },
+        { reasonCode: 'dependency_failed' },
+      ]) {
+        expect(isHarnessResultBodyValid(operation, refused(value))).toBe(true);
+        expect(parseHarnessResultBody(operation, refused(value))).toEqual(value);
+      }
+    }
+  );
+
+  it('refuses another operation, another reason, open text, path traversal, and unbounded names', () => {
+    for (const [operation, value] of [
+      ['session.close', body],
+      ['turn.start', { ...body, reasonCode: 'busy' }],
+      ['session.open', { ...body, skillSupply: { entry: 'house-rules', problem: 'raw error' } }],
+      ['session.open', { ...body, skillSupply: { ...skillSupply, entry: 'a b' } }],
+      ['session.open', { ...body, skillSupply: { ...skillSupply, entry: '../escape' } }],
+      ['session.open', { ...body, skillSupply: { ...skillSupply, entry: 'x'.repeat(129) } }],
+    ] as const) {
+      expect(isHarnessResultBodyValid(operation, refused(value))).toBe(false);
+      expect(() => parseHarnessResultBody(operation, refused(value))).toThrow();
+    }
+  });
+});
+
 describe('private live-steer carriage', () => {
   it('queues references only and materializes bounded exact user text on the live exchange', () => {
     expect(HarnessOperationSchema.safeParse('turn.steer').success).toBe(true);
