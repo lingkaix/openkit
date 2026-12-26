@@ -12,7 +12,8 @@ let handle = '';
 let previous = null;
 let activeId = '';
 let secret = '';
-setInterval(() => {}, 1000);
+// A killed test must not leave this stand-in on the machine; it ends itself after 10 minutes.
+setTimeout(() => process.exit(0), 10 * 60 * 1000);
 
 function send(value) {
   channel.write(`${JSON.stringify(value)}\n`);
