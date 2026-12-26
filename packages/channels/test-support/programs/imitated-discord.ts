@@ -70,6 +70,11 @@ export class GatewayConnection {
     this.write(8, Buffer.from([code >> 8, code & 0xff]));
   }
 
+  /** Ends the connection without a close frame, which the program sees as code 1006. */
+  drop() {
+    this.socket.destroy();
+  }
+
   /** The first frame with this operation, or the one after `skip` earlier ones. */
   async frame(op: number, skip = 0): Promise<any> {
     for (;;) {

@@ -43,8 +43,15 @@ export function openConnection() {
     })
     .on('close', () => process.exit());
 
+  /** Stands from the moment at which the program decides to end. */
+  let ending: Promise<never> | undefined;
+  const stop = new AbortController();
+  const ended: AbortSignal = stop.signal;
+
   async function call(method: string, params: object): Promise<unknown> {
     for (let pause = 1; ; pause = Math.min(pause * 2, 30)) {
+      // A program that ends takes no other message and no other login, also not with a repeated request.
+      if (ending && (method === 'next' || method === 'login')) return ending;
       const id = randomUUID();
       const reply = await new Promise<Reply>((resolve) => {
         waiting.set(id, resolve);
@@ -84,10 +91,10 @@ export function openConnection() {
   /** The last message that this program sent, and the one that it is sending now. */
   let last: Params<'next'> = { after: 0, outcome: null };
   let sending: Promise<void> | undefined;
-  let ending: Promise<never> | undefined;
 
   /** The platform does not work now. The text is fixed, and holds nothing that the platform sent. */
   async function problem(text: string) {
+    if (ending) return ending;
     clearInterval(reminder);
     reminder = setInterval(() => void status({ state: 'problem', text }), REPORT_MS);
     isWorking = false;
@@ -112,6 +119,7 @@ export function openConnection() {
     },
     /** The platform works, under this account. */
     async ready(account: { readonly id: string; readonly name: string }) {
+      if (ending) return;
       clearInterval(reminder);
       const acknowledged = status({ state: 'ready', account });
       const own = report;
@@ -122,6 +130,8 @@ export function openConnection() {
       continueSending();
     },
     problem,
+    /** Aborted when the program decides to end. From then on it opens nothing at its platform. */
+    ended,
     /** Hands in a message of a person. Those of one place keep their order. */
     receive(message: Params<'message'>) {
       const { place } = message;
@@ -165,15 +175,19 @@ export function openConnection() {
     },
     /**
      * Ends the program for a reason that only a person can change. The open message is finished first,
-     * and its result goes out with the last report, so that no other message is handed out for it.
+     * and its result goes out with the last report, so that no other message is handed out for it. The
+     * reason is reported once, however long OpenKit takes to answer.
      */
     end(text: string): Promise<never> {
-      ending ??= (async () => {
+      if (ending) return ending;
+      clearInterval(reminder);
+      ending = (async () => {
         await sending;
-        await problem(text);
+        await status({ state: 'problem', text });
         await status({ state: 'stopped', ...last });
         process.exit();
       })();
+      stop.abort();
       return ending;
     },
   };

@@ -29,7 +29,10 @@ export function runProgram(file: string, secrets: Readonly<Record<string, string
     if (request.method !== 'login') ChannelRequestSchema.parse(request);
     requests.push(request);
     if (request.method === 'next') poll = request;
-    else reply(request, run.answers[request.method]?.(request.params) ?? { result: {} });
+    else
+      void Promise.resolve(run.answers[request.method]?.(request.params)).then((answer) =>
+        reply(request, answer ?? { result: {} })
+      );
     changed.resolve();
     changed = Promise.withResolvers();
   });
@@ -41,12 +44,12 @@ export function runProgram(file: string, secrets: Readonly<Record<string, string
     close: program.close,
     /** All that the program wrote. */
     output: () => output,
-    /** Answers other than an empty result, by method. */
+    /** Answers other than an empty result, by method. A promise lets the program wait for its answer. */
     answers: {
       initialize: ({ protocolVersion, capabilities }) => ({
         result: { protocolVersion, capabilities, settings: {}, secrets },
       }),
-    } as Record<string, (params: any) => Answer | undefined>,
+    } as Record<string, (params: any) => Answer | undefined | Promise<undefined>>,
     /** The parameters of the first request that fits, also of one that is still to come. */
     async request(method: string, fits: (params: any) => boolean = () => true): Promise<any> {
       for (;;) {

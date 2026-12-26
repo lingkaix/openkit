@@ -1,7 +1,8 @@
 // openkit-test-platform: posix
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import { expect, it } from 'vitest';
 import {
   type GatewayConnection,
@@ -11,13 +12,19 @@ import { runProgram } from '../../test-support/programs/run-program.js';
 import { bundleProgram, PROGRAM_ADDRESSES } from './bundle.js';
 
 type Discord = Awaited<ReturnType<typeof imitateDiscord>>;
+type Run = ReturnType<typeof runProgram>;
 
-async function start(discord: Discord, gateway = new URL(discord.gateway).origin) {
+/** Put before a program: its reminder comes after a tenth of a second and not after a minute. */
+const SHORT_REMINDER =
+  'const every = setInterval; globalThis.setInterval = (act, time) => every(act, time / 600);\n';
+
+async function start(discord: Discord, gateway = new URL(discord.gateway).origin, before = '') {
   const file = join(await mkdtemp(join(tmpdir(), 'channel-program-')), 'discord.mjs');
   await bundleProgram('discord', file, {
     DISCORD_API: discord.api,
     DISCORD_GATEWAY: gateway,
   });
+  if (before) await writeFile(file, before + (await readFile(file, 'utf8')));
   return runProgram(file, { token: 'invented-token' });
 }
 
@@ -26,6 +33,16 @@ const endedFor = (text: string, after = 0, outcome: object | null = null) => [
   { method: 'status', params: { state: 'problem', text } },
   { method: 'status', params: { state: 'stopped', after, outcome } },
 ];
+
+/** OpenKit does not answer the reports of a problem until the returned function is called. */
+function holdProblems(run: Run) {
+  const held = Promise.withResolvers<undefined>();
+  run.answers.status = ({ state }) => (state === 'problem' ? held.promise : undefined);
+  return () => held.resolve(undefined);
+}
+
+const count = (run: Run, method: string, state?: string) =>
+  run.requests.filter((one) => one.method === method && one.params.state === state).length;
 
 /** Discord accepts a new login. */
 async function accept(
@@ -171,6 +188,92 @@ it('reports a send whose login was refused, names the problem once, and ends', a
   expect(run.requests.slice(-2)).toMatchObject(endedFor('login refused', 1, notSent));
   expect(run.requests.filter(({ params }) => params.state === 'problem')).toHaveLength(1);
   expect(discord.posts).toHaveLength(1);
+});
+
+it('opens no other connection to Discord while the report of its end waits', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  const gateway = await accept(discord);
+  const answerProblems = holdProblems(run);
+  discord.answer = () => ({ status: 401 });
+  const sent = run.send({ place: '700', text: 'Done', link: null });
+  await run.request('status', ({ state }) => state === 'problem');
+  gateway.drop();
+  await wait(500);
+  expect(discord.opened()).toBe(1);
+  expect(count(run, 'login')).toBe(1);
+  answerProblems();
+  const notSent = { result: 'not-sent', text: null };
+  expect(await sent).toEqual(notSent);
+  expect(await run.exit).toBe('exited');
+  expect(run.requests.slice(-2)).toMatchObject(endedFor('login refused', 1, notSent));
+});
+
+it('repeats a problem that can pass, and names the reason of its end once', async () => {
+  await using discord = await imitateDiscord();
+  discord.remaining = 99;
+  discord.resetAfter = 1500;
+  await using run = await start(discord, undefined, SHORT_REMINDER);
+  await run.request('status', ({ report }) => report === 3);
+  expect(count(run, 'status', 'problem')).toBeGreaterThanOrEqual(3);
+
+  discord.remaining = 1000;
+  const gateway = await accept(discord);
+  await run.request('status', ({ state }) => state === 'ready');
+  const before = count(run, 'status', 'problem');
+  const answerProblems = holdProblems(run);
+  gateway.close(4004);
+  await run.request('status', ({ text }) => text === 'login refused');
+  await wait(500);
+  answerProblems();
+  expect(await run.exit).toBe('exited');
+  expect(count(run, 'status', 'problem')).toBe(before + 1);
+  expect(run.requests.slice(-2)).toMatchObject(endedFor('login refused'));
+});
+
+it('repeats no request for a login or a message after it decided to end', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  const gateway = await accept(discord);
+  await run.request('status', ({ state }) => state === 'ready');
+  const answerProblems = holdProblems(run);
+  const message = { place: '700', text: 'Done', link: null };
+  await run.send(message);
+  // OpenKit wants the next login a second later, and the program asks for a message again after a second.
+  run.answers.login = () => ({
+    error: { code: -32004, message: 'later', data: { retryAfterSeconds: 1 } },
+  });
+  gateway.say({ op: 9, d: false });
+  await expect.poll(() => count(run, 'login')).toBe(2);
+  discord.answer = () => ({ status: 401 });
+  const sent = run.send(message);
+  await run.request('status', ({ state }) => state === 'problem');
+  await wait(1500);
+  expect(count(run, 'login')).toBe(2);
+  expect(count(run, 'next')).toBe(2);
+  expect(discord.opened()).toBe(1);
+  answerProblems();
+  expect(await sent).toEqual({ result: 'not-sent', text: null });
+  expect(await run.exit).toBe('exited');
+});
+
+it('asks for no message after its end when OpenKit had repeated a number', async () => {
+  await using discord = await imitateDiscord();
+  await using run = await start(discord);
+  const gateway = await accept(discord);
+  const message = { place: '700', text: 'Done', link: null };
+  const result = await run.send(message);
+  const answerProblems = holdProblems(run);
+  await run.send(message, 1);
+  gateway.close(4014);
+  await run.request('status', ({ state }) => state === 'problem');
+  await wait(1500);
+  expect(count(run, 'next')).toBe(2);
+  answerProblems();
+  expect(await run.exit).toBe('exited');
+  expect(run.requests.slice(-2)).toMatchObject(
+    endedFor('Discord closed for good with code 4014', 1, result)
+  );
 });
 
 it('reports a message as not sent when there was no connection to Discord', async () => {
