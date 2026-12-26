@@ -1,6 +1,6 @@
 import { ApiCallError } from '@openkit/core-client';
-import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { useQueries, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import {
   ActionButton,
@@ -26,7 +26,6 @@ import {
   accountAdmissionKey,
   accountChannelsKey,
   useAccountAdmission,
-  useAccountCredentials,
   useAccountIdentity,
 } from '../account/session';
 import {
@@ -39,102 +38,167 @@ import {
   OneTimeSecretDialog,
 } from './MyChannelsDialogs';
 import {
+  buildConnectionLabels,
+  buildThreadLabels,
+  buildWorkspaceLabels,
   type ChannelConnectionOwner,
   type ChannelConnectionRecord,
   type ChannelInsideTarget,
   type ChannelInventory,
   type ChannelOneTimeSecret,
+  type ChannelOutsideEnd,
   type ChannelProgramRecord,
   type ChannelRecord,
+  type ChannelThreadOption,
   type ChannelWorkspaceOption,
-  canManageConnection,
+  challengeDraftKey,
   describeChannelActionError,
   describeChannelStatus,
   describeConnectionStatus,
   formatChannelTime,
+  formatConnectionDirection,
   formatConnectionOwner,
   formatInsideTarget,
   formatOutsideEnd,
   isChannelExpiringSoon,
+  isUncertainActionError,
+  programRequiresVaultSetup,
 } from './my-channels-model';
 
-const channelInventoryKey = [...accountChannelsKey, 'list'] as const;
+const MY_CHANNELS_SUBTITLE =
+  'Connect your OpenKit inbox or an agent to chat apps and external programs. Approvals and decisions always stay in OpenKit.';
+
+function isUnauthorizedError(error: unknown): boolean {
+  return error instanceof ApiCallError && error.status === 401;
+}
 
 /**
  * Current person's channels and connections (DESIGN.md §9.11–9.15, §12–13).
  *
- * One-time connection keys, one-time confirmation codes, and entered confirmation codes stay
- * strictly in local component state and are cleared on close, submit, denial, unmount, or account
- * switch; they never enter TanStack Query caches, storage, or URLs.
+ * All displayed inventory, picker reads, in-flight requests, one-time keys/codes, and typed code
+ * drafts belong strictly to one verified account and one live challenge. Changing accounts or
+ * losing authorization immediately discards prior state and late replies.
  */
 export function MyChannelsScreen() {
+  const queries = useQueryClient();
   const identity = useAccountIdentity();
   const admission = useAccountAdmission({ enabled: false });
-  const credentials = useAccountCredentials(true);
   const caller = identity.isSuccess && !identity.isFetching ? identity.data : undefined;
-  const workspaces: ChannelWorkspaceOption[] =
-    admission.data?.items.map(({ workspace }) => ({
-      id: workspace.id,
-      name: workspace.name.trim() || 'Unnamed workspace',
-    })) ?? [];
-  const canManageServer = credentials.inventory.data?.canManageServerCredentials === true;
   const generation = accountGeneration();
-  const [sessionScope, setSessionScope] = useState<{
-    readonly epoch: number;
-    readonly generation: number;
-    readonly userId: string | undefined;
-  }>({
-    epoch: 0,
-    generation,
-    userId: caller?.userId,
-  });
 
-  if (sessionScope.generation !== generation) {
-    setSessionScope({
-      epoch: sessionScope.epoch + 1,
-      generation,
-      userId: caller?.userId,
-    });
-  } else if (
-    sessionScope.userId !== undefined &&
-    caller?.userId !== undefined &&
-    sessionScope.userId !== caller.userId
-  ) {
-    setSessionScope({
-      epoch: sessionScope.epoch + 1,
-      generation,
-      userId: caller.userId,
-    });
-  } else if (sessionScope.userId === undefined && caller?.userId !== undefined) {
-    setSessionScope({
-      epoch: sessionScope.epoch,
-      generation,
-      userId: caller.userId,
-    });
+  const workspaces: ChannelWorkspaceOption[] = useMemo(
+    () =>
+      admission.data?.items.map(({ workspace }) => ({
+        id: workspace.id,
+        name: workspace.name.trim(),
+      })) ?? [],
+    [admission.data]
+  );
+
+  // Drop cached channel/picker entries belonging to any other verified account or generation.
+  useEffect(() => {
+    const activeUserId = caller?.userId;
+    for (const query of queries.getQueryCache().findAll({ queryKey: accountChannelsKey })) {
+      const key = query.queryKey;
+      const matchesCurrent =
+        activeUserId !== undefined && key[3] === generation && key[4] === activeUserId;
+      if (!matchesCurrent) {
+        void queries.cancelQueries({ queryKey: key, exact: true });
+        queries.removeQueries({ queryKey: key, exact: true });
+      }
+    }
+  }, [queries, generation, caller?.userId]);
+
+  useEffect(() => {
+    if (identity.isError && isUnauthorizedError(identity.error)) {
+      void queries.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+    }
+  }, [identity.isError, identity.error, queries]);
+
+  if (identity.isError) {
+    const signedOut = isUnauthorizedError(identity.error);
+    return (
+      <Page>
+        <PageHeader eyebrow="User" title="My channels" subtitle={MY_CHANNELS_SUBTITLE} />
+        {signedOut ? (
+          <EmptyState
+            icon="key"
+            title="Sign in required"
+            hint="Sign in again to view and manage your channels."
+            action={
+              <Button
+                variant="secondary"
+                onPress={() => {
+                  void queries.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+                  void identity.refetch();
+                }}
+              >
+                Try again
+              </Button>
+            }
+          />
+        ) : isObservedAccessDenied(identity.error) ? (
+          <EmptyState
+            icon="key"
+            title="Access denied"
+            hint="My channels requires your current signed-in account."
+            action={
+              <Button variant="secondary" onPress={() => void identity.refetch()}>
+                Try again
+              </Button>
+            }
+          />
+        ) : (
+          <InlineAlert
+            message="Could not verify your signed-in account."
+            onRetry={() => void identity.refetch()}
+          />
+        )}
+      </Page>
+    );
+  }
+
+  if (!caller) {
+    return (
+      <Page>
+        <PageHeader eyebrow="User" title="My channels" subtitle={MY_CHANNELS_SUBTITLE} />
+        <Skeleton lines={5} />
+      </Page>
+    );
   }
 
   return (
     <MyChannelsContent
-      key={sessionScope.epoch}
-      callerUserId={caller?.userId}
+      key={`${generation}:${caller.userId}`}
+      generation={generation}
+      callerUserId={caller.userId}
       workspaces={workspaces}
-      canManageServer={canManageServer}
     />
   );
 }
 
+interface ScopedCodeDraft {
+  readonly challengeKey: string;
+  readonly value: string;
+}
+
 function MyChannelsContent({
+  generation,
   callerUserId,
   workspaces,
-  canManageServer,
 }: {
-  readonly callerUserId: string | undefined;
+  readonly generation: number;
+  readonly callerUserId: string;
   readonly workspaces: readonly ChannelWorkspaceOption[];
-  readonly canManageServer: boolean;
 }) {
   const client = useCoreClient();
   const queries = useQueryClient();
   const { failed: disconnected } = useConnection();
+
+  const channelInventoryKey = useMemo(
+    () => [...accountChannelsKey, 'list', generation, callerUserId] as const,
+    [generation, callerUserId]
+  );
 
   const inventory = useObservedQuery<ChannelInventory>(
     {
@@ -148,9 +212,12 @@ function MyChannelsContent({
     }
   );
 
-  // Guard against stale async responses after unmount or concurrent submissions.
+  // Guard against stale async replies after unmount, denial, or concurrent submissions.
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
+  const inventoryKindRef = useRef(inventory.kind);
+  inventoryKindRef.current = inventory.kind;
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -160,31 +227,123 @@ function MyChannelsContent({
   }, []);
 
   const [busy, setBusy] = useState(false);
+  const [checkingList, setCheckingList] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [listCheckNotice, setListCheckNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
+  const [uncertainDialogError, setUncertainDialogError] = useState<string | null>(null);
   const [oneTimeSecret, setOneTimeSecret] = useState<ChannelOneTimeSecret | null>(null);
   const [channelDialog, setChannelDialog] = useState<ChannelDialogMode | null>(null);
   const [connectionDialog, setConnectionDialog] = useState<ConnectionDialogMode | null>(null);
   const [dangerDialog, setDangerDialog] = useState<ConfirmChannelDangerAction | null>(null);
-  // Outgoing confirmation code drafts stay strictly in local component state, keyed by channel ID.
-  const [codeDrafts, setCodeDrafts] = useState<Record<string, string>>({});
+  // Outgoing confirmation code drafts stay strictly in local state and are bound to one live challenge.
+  const [codeDrafts, setCodeDrafts] = useState<Record<string, ScopedCodeDraft>>({});
+  const [localChallengeSeq, setLocalChallengeSeq] = useState<Record<string, number>>({});
 
+  const data = inventory.kind === 'observed' ? inventory.data : undefined;
+  const hasCurrentAuthority = inventory.kind === 'observed' && !inventory.retained;
+  const channels = data?.channels ?? [];
+  const connections = data?.connections ?? [];
+  const programs = data?.programs ?? [];
+  const connectionOwners = hasCurrentAuthority ? (data?.connectionOwners ?? []) : [];
+
+  const deniedError = inventory.kind === 'denied' ? inventory.error : null;
+
+  // Invalidate every in-flight action and wipe all secrets/drafts/dialogs on authority denial.
   useEffect(() => {
     if (inventory.kind === 'denied') {
+      requestSeqRef.current += 1;
+      setBusy(false);
+      setCheckingList(false);
+      setStatusNotice(null);
+      setListCheckNotice(null);
+      setActionError(null);
+      setDialogError(null);
+      setUncertainDialogError(null);
       setOneTimeSecret(null);
       setCodeDrafts({});
       setChannelDialog(null);
       setConnectionDialog(null);
       setDangerDialog(null);
+      if (isUnauthorizedError(deniedError)) {
+        void queries.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+      }
     }
-  }, [inventory.kind]);
+  }, [inventory.kind, deniedError, queries]);
 
-  const data = inventory.kind === 'observed' ? inventory.data : undefined;
-  const channels = data?.channels ?? [];
-  const connections = data?.connections ?? [];
-  const programs = data?.programs ?? [];
-  const authorizedWorkspaceIds = new Set(workspaces.map((item) => item.id));
+  // Retained observations do not prove current management rights: close open management dialogs.
+  useEffect(() => {
+    if (!hasCurrentAuthority) {
+      setConnectionDialog(null);
+      setDangerDialog((current) => (current && current.kind !== 'close-channel' ? null : current));
+    }
+  }, [hasCurrentAuthority]);
+
+  // Drop any outgoing code draft as soon as its live challenge ends, changes, or disappears.
+  useEffect(() => {
+    if (inventory.kind !== 'observed') {
+      setCodeDrafts((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
+    const validKeyByChannel = new Map<string, string>();
+    for (const channel of channels) {
+      const key = challengeDraftKey(channel, localChallengeSeq[channel.id] ?? 0);
+      if (key) validKeyByChannel.set(channel.id, key);
+    }
+    setCodeDrafts((prev) => {
+      let changed = false;
+      const next: Record<string, ScopedCodeDraft> = {};
+      for (const [channelId, draft] of Object.entries(prev)) {
+        if (validKeyByChannel.get(channelId) === draft.challengeKey) {
+          next[channelId] = draft;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [inventory.kind, channels, localChallengeSeq]);
+
+  // Resolve Thread titles for Agent Channels so every inside destination is recognizable.
+  const agentWorkspaceIds = useMemo(() => {
+    const unique = new Set<string>();
+    for (const item of channels) {
+      if (item.inside.kind === 'agent') unique.add(item.inside.workspace);
+    }
+    return [...unique].sort();
+  }, [channels]);
+
+  const channelThreadQueries = useQueries({
+    queries: agentWorkspaceIds.map((workspaceId) => ({
+      queryKey: [...accountChannelsKey, 'channel-threads', generation, callerUserId, workspaceId],
+      enabled: inventory.kind === 'observed',
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        client.operations['thread.list']({ workspaceId }, { signal }),
+      retry: false,
+    })),
+  });
+
+  const channelThreads: ChannelThreadOption[] = [];
+  for (const query of channelThreadQueries) {
+    if (query.data?.items) {
+      for (const item of query.data.items) {
+        channelThreads.push({
+          id: item.id,
+          name: item.name,
+          preview: item.preview,
+          updatedAt: item.updatedAt,
+        });
+      }
+    }
+  }
+
+  const workspaceLabels = useMemo(() => buildWorkspaceLabels(workspaces), [workspaces]);
+  const threadLabels = buildThreadLabels(channelThreads);
+  const connectionLabels = useMemo(
+    () => buildConnectionLabels(connections, programs, workspaceLabels, callerUserId),
+    [connections, programs, workspaceLabels, callerUserId]
+  );
 
   const connectionById = new Map<string, ChannelConnectionRecord>(
     connections.map((item) => [item.id, item])
@@ -193,9 +352,54 @@ function MyChannelsContent({
     programs.map((item) => [item.id, item])
   );
 
+  const readyConnections = connections.filter(
+    (item) => item.enabled && item.ready && item.input !== null
+  );
+  const connectablePrograms = programs.filter((item) => !programRequiresVaultSetup(item));
+
+  function bumpChallengeSeq(channelId: string) {
+    setLocalChallengeSeq((prev) => ({ ...prev, [channelId]: (prev[channelId] ?? 0) + 1 }));
+    setCodeDrafts((prev) => {
+      if (!(channelId in prev)) return prev;
+      const next = { ...prev };
+      delete next[channelId];
+      return next;
+    });
+  }
+
+  function closeDialogsAndResetErrors() {
+    setChannelDialog(null);
+    setConnectionDialog(null);
+    setDangerDialog(null);
+    setDialogError(null);
+    setUncertainDialogError(null);
+  }
+
   async function refreshInventory() {
     setActionError(null);
+    setListCheckNotice(null);
     await queries.invalidateQueries({ queryKey: channelInventoryKey });
+  }
+
+  async function handleCheckCurrentListFromDialog() {
+    if (checkingList || disconnected) return;
+    setCheckingList(true);
+    try {
+      const result = await inventory.refetch();
+      if (!mountedRef.current || inventoryKindRef.current === 'denied') return;
+      if (result.isError) {
+        setUncertainDialogError(
+          'Could not refresh the current list yet. Try checking again before repeating this action.'
+        );
+        return;
+      }
+      closeDialogsAndResetErrors();
+      setListCheckNotice(
+        'List refreshed. Check whether your previous change is already shown before trying again.'
+      );
+    } finally {
+      if (mountedRef.current) setCheckingList(false);
+    }
   }
 
   async function runAction<T>(
@@ -204,30 +408,52 @@ function MyChannelsContent({
       readonly onSuccess: (result: T) => void;
       readonly fallbackError: string;
       readonly inDialog?: boolean;
+      readonly nonIdempotent?: boolean;
     }
   ): Promise<boolean> {
-    if (busy || disconnected) return false;
+    const isDeniedNow = () => inventoryKindRef.current === 'denied';
+    if (busy || disconnected || isDeniedNow()) return false;
     const seq = ++requestSeqRef.current;
     setBusy(true);
     setStatusNotice(null);
-    if (options.inDialog) setDialogError(null);
-    else setActionError(null);
+    setListCheckNotice(null);
+    if (options.inDialog) {
+      setDialogError(null);
+      setUncertainDialogError(null);
+    } else {
+      setActionError(null);
+    }
 
     try {
       const result = await operation();
-      if (!mountedRef.current || requestSeqRef.current !== seq) return false;
+      if (!mountedRef.current || requestSeqRef.current !== seq || isDeniedNow()) {
+        return false;
+      }
       options.onSuccess(result);
       await queries.invalidateQueries({ queryKey: channelInventoryKey });
       return true;
     } catch (error) {
-      if (!mountedRef.current || requestSeqRef.current !== seq) return false;
-      if (error instanceof ApiCallError && error.status === 401) {
+      if (!mountedRef.current || requestSeqRef.current !== seq || isDeniedNow()) {
+        return false;
+      }
+      if (isUnauthorizedError(error)) {
         void queries.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
       }
+      const isUncertainDialogFailure =
+        Boolean(options.inDialog && options.nonIdempotent) && isUncertainActionError(error);
       const message = describeChannelActionError(error, options.fallbackError);
-      if (options.inDialog) setDialogError(message);
-      else setActionError(message);
-      if (!isObservedAccessDenied(error)) {
+      if (options.inDialog) {
+        if (isUncertainDialogFailure) {
+          setUncertainDialogError(
+            "We couldn't confirm whether that change finished. Check the current list before trying again so you don't create a duplicate."
+          );
+        } else {
+          setDialogError(message);
+        }
+      } else {
+        setActionError(message);
+      }
+      if (!isObservedAccessDenied(error) && !isUncertainDialogFailure) {
         await queries.invalidateQueries({ queryKey: channelInventoryKey });
       }
       return false;
@@ -243,23 +469,23 @@ function MyChannelsContent({
     readonly inside: ChannelInsideTarget;
     readonly place?: string;
   }) {
-    const connName = connectionById.get(input.connection)?.name ?? 'your connection';
+    const connLabel = connectionLabels.get(input.connection) ?? 'your connection';
     await runAction(() => client.operations['channel.open'](input), {
       inDialog: true,
+      nonIdempotent: true,
       fallbackError: 'Could not open this channel.',
       onSuccess: (result) => {
-        setChannelDialog(null);
-        setDialogError(null);
+        closeDialogsAndResetErrors();
         if (result.code) {
           setOneTimeSecret({
             kind: 'channel-code',
-            connectionName: connName,
+            connectionName: connLabel,
             value: result.code,
           });
-          setStatusNotice(`Confirmation started for ${connName}.`);
+          setStatusNotice(`Confirmation started for ${connLabel}.`);
         } else {
           setStatusNotice(
-            `Confirmation code sent through ${connName}. Enter the code below to finish.`
+            `Confirmation started through ${connLabel}. Once the code arrives at your destination, enter it below within 10 minutes.`
           );
         }
       },
@@ -274,8 +500,7 @@ function MyChannelsContent({
         inDialog: true,
         fallbackError: 'Could not update the channel destination.',
         onSuccess: () => {
-          setChannelDialog(null);
-          setDialogError(null);
+          closeDialogsAndResetErrors();
           setStatusNotice('Channel destination updated.');
         },
       }
@@ -283,7 +508,9 @@ function MyChannelsContent({
   }
 
   async function handleChangeOutside(channelId: string, connection: string, place?: string) {
-    const connName = connectionById.get(connection)?.name ?? 'your connection';
+    const connLabel = connectionLabels.get(connection) ?? 'your connection';
+    // Invalidate any typed outgoing code draft immediately when restarting confirmation.
+    bumpChallengeSeq(channelId);
     await runAction(
       () =>
         client.operations['channel.update']({
@@ -296,18 +523,18 @@ function MyChannelsContent({
         }),
       {
         inDialog: true,
+        nonIdempotent: true,
         fallbackError: 'Could not update the outside end of this channel.',
         onSuccess: (result) => {
-          setChannelDialog(null);
-          setDialogError(null);
+          closeDialogsAndResetErrors();
           if (result.code) {
             setOneTimeSecret({
               kind: 'channel-code',
-              connectionName: connName,
+              connectionName: connLabel,
               value: result.code,
             });
           }
-          setStatusNotice(`Confirmation restarted on ${connName}.`);
+          setStatusNotice(`Confirmation restarted on ${connLabel}.`);
         },
       }
     );
@@ -335,7 +562,10 @@ function MyChannelsContent({
   }
 
   async function handleRequestNewCode(channel: ChannelRecord) {
-    const connName = connectionById.get(channel.connection)?.name ?? 'your connection';
+    const connection = connectionById.get(channel.connection);
+    if (!connection?.ready) return;
+    const connLabel = connectionLabels.get(channel.connection) ?? 'your connection';
+    bumpChallengeSeq(channel.id);
     await runAction(
       () =>
         client.operations['channel.update']({
@@ -348,20 +578,20 @@ function MyChannelsContent({
           if (result.code) {
             setOneTimeSecret({
               kind: 'channel-code',
-              connectionName: connName,
+              connectionName: connLabel,
               value: result.code,
             });
           }
-          setStatusNotice(`New confirmation code created for ${connName}.`);
+          setStatusNotice(`New confirmation code created for ${connLabel}.`);
         },
       }
     );
   }
 
-  async function handleConfirmIncoming(channel: ChannelRecord) {
-    if (!channel.outside) return;
-    const answer = channel.outside;
-    await runAction(() => client.operations['channel.confirm']({ id: channel.id, answer }), {
+  async function handleConfirmIncoming(channelId: string, seenOutside: ChannelOutsideEnd) {
+    // Submit the exact { place, sender } that was displayed when the person pressed Confirm.
+    const answer: ChannelOutsideEnd = { place: seenOutside.place, sender: seenOutside.sender };
+    await runAction(() => client.operations['channel.confirm']({ id: channelId, answer }), {
       fallbackError: 'Could not confirm this channel.',
       onSuccess: () => {
         setStatusNotice('Channel confirmed and open.');
@@ -369,8 +599,10 @@ function MyChannelsContent({
     });
   }
 
-  async function handleConfirmOutgoing(channel: ChannelRecord) {
-    const code = (codeDrafts[channel.id] ?? '').trim();
+  async function handleConfirmOutgoing(channel: ChannelRecord, activeChallengeKey: string) {
+    const draft = codeDrafts[channel.id];
+    if (!draft || draft.challengeKey !== activeChallengeKey) return;
+    const code = draft.value.trim();
     if (!code) return;
     // Clear the code input from React state before awaiting the network call so it is not retained.
     setCodeDrafts((prev) => {
@@ -401,10 +633,10 @@ function MyChannelsContent({
         }),
       {
         inDialog: true,
+        nonIdempotent: true,
         fallbackError: 'Could not add this connection.',
         onSuccess: (result) => {
-          setConnectionDialog(null);
-          setDialogError(null);
+          closeDialogsAndResetErrors();
           if (result.key) {
             setOneTimeSecret({
               kind: 'connection-key',
@@ -438,8 +670,7 @@ function MyChannelsContent({
         inDialog: true,
         fallbackError: 'Could not save connection changes.',
         onSuccess: (result) => {
-          setConnectionDialog(null);
-          setDialogError(null);
+          closeDialogsAndResetErrors();
           setStatusNotice(`Connection "${result.connection.name}" updated.`);
         },
       }
@@ -459,17 +690,12 @@ function MyChannelsContent({
     if (!dangerDialog) return;
     const current = dangerDialog;
     if (current.kind === 'close-channel') {
+      bumpChallengeSeq(current.channel.id);
       await runAction(() => client.operations['channel.close']({ id: current.channel.id }), {
         inDialog: true,
         fallbackError: 'Could not close this channel.',
         onSuccess: () => {
-          setDangerDialog(null);
-          setDialogError(null);
-          setCodeDrafts((prev) => {
-            const next = { ...prev };
-            delete next[current.channel.id];
-            return next;
-          });
+          closeDialogsAndResetErrors();
           setStatusNotice('Channel closed and access revoked.');
         },
       });
@@ -482,8 +708,7 @@ function MyChannelsContent({
           inDialog: true,
           fallbackError: 'Could not remove this connection.',
           onSuccess: () => {
-            setDangerDialog(null);
-            setDialogError(null);
+            closeDialogsAndResetErrors();
             setStatusNotice(`Connection "${current.connection.name}" removed.`);
           },
         }
@@ -499,10 +724,10 @@ function MyChannelsContent({
           }),
         {
           inDialog: true,
+          nonIdempotent: true,
           fallbackError: 'Could not replace the connection key.',
           onSuccess: (result) => {
-            setDangerDialog(null);
-            setDialogError(null);
+            closeDialogsAndResetErrors();
             if (result.key) {
               setOneTimeSecret({
                 kind: 'connection-key',
@@ -526,10 +751,9 @@ function MyChannelsContent({
         inDialog: true,
         fallbackError: 'Could not record the account change.',
         onSuccess: (result) => {
-          setDangerDialog(null);
-          setDialogError(null);
+          closeDialogsAndResetErrors();
           setStatusNotice(
-            `Account change recorded for "${result.connection.name}". Channels on it now require confirmation again.`
+            `Account change recorded for "${result.connection.name}". Channels on it now stop until confirmed again.`
           );
         },
       }
@@ -537,20 +761,20 @@ function MyChannelsContent({
   }
 
   const canOpenChannel =
-    !disconnected && !busy && inventory.kind === 'observed' && connections.some((c) => c.enabled);
+    !disconnected && !busy && inventory.kind === 'observed' && readyConnections.length > 0;
   const canAddConnection =
     !disconnected &&
     !busy &&
-    inventory.kind === 'observed' &&
-    programs.length > 0 &&
-    Boolean(callerUserId);
+    hasCurrentAuthority &&
+    connectionOwners.length > 0 &&
+    connectablePrograms.length > 0;
 
   return (
     <Page>
       <PageHeader
         eyebrow="User"
         title="My channels"
-        subtitle="Connect your OpenKit inbox or an agent to chat apps and external programs. Approvals and decisions always stay in OpenKit."
+        subtitle={MY_CHANNELS_SUBTITLE}
         actions={
           <>
             <ActionButton isQuiet isDisabled={busy} onPress={() => void refreshInventory()}>
@@ -562,12 +786,15 @@ function MyChannelsContent({
               title={
                 disconnected
                   ? 'Reconnect to open a channel.'
-                  : !connections.some((c) => c.enabled)
-                    ? 'Add and enable a connection before opening a channel.'
-                    : undefined
+                  : connections.length === 0
+                    ? 'Add a connection and start its program before opening a channel.'
+                    : readyConnections.length === 0
+                      ? 'Start a connection program and wait until it shows Ready before opening a channel.'
+                      : undefined
               }
               onPress={() => {
                 setDialogError(null);
+                setUncertainDialogError(null);
                 setChannelDialog({ kind: 'open' });
               }}
             >
@@ -587,6 +814,8 @@ function MyChannelsContent({
         </div>
       ) : null}
 
+      {listCheckNotice ? <InlineAlert variant="informative" message={listCheckNotice} /> : null}
+
       {actionError ? (
         <InlineAlert message={actionError} onRetry={() => void refreshInventory()} />
       ) : null}
@@ -594,22 +823,42 @@ function MyChannelsContent({
       {inventory.kind === 'loading' ? (
         <Skeleton lines={5} />
       ) : inventory.kind === 'denied' ? (
-        <EmptyState
-          icon="key"
-          title="Access denied"
-          hint="My channels requires your current signed-in account."
-          action={
-            <Button
-              variant="secondary"
-              onPress={() => {
-                setActionError(null);
-                void inventory.refetch();
-              }}
-            >
-              Try again
-            </Button>
-          }
-        />
+        isUnauthorizedError(inventory.error) ? (
+          <EmptyState
+            icon="key"
+            title="Sign in required"
+            hint="Sign in again to view and manage your channels."
+            action={
+              <Button
+                variant="secondary"
+                onPress={() => {
+                  setActionError(null);
+                  void queries.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+                  void inventory.refetch();
+                }}
+              >
+                Try again
+              </Button>
+            }
+          />
+        ) : (
+          <EmptyState
+            icon="key"
+            title="Access denied"
+            hint="My channels requires your current signed-in account."
+            action={
+              <Button
+                variant="secondary"
+                onPress={() => {
+                  setActionError(null);
+                  void inventory.refetch();
+                }}
+              >
+                Try again
+              </Button>
+            }
+          />
+        )
       ) : inventory.kind === 'failed' ? (
         <InlineAlert
           message="Could not load your channels."
@@ -620,7 +869,7 @@ function MyChannelsContent({
           {inventory.retained ? (
             <InlineAlert
               variant="notice"
-              message="Could not refresh your channels. Previous values stay visible below."
+              message="Could not refresh your channels. Previous values stay visible below; connection management is disabled until the list refreshes."
               onRetry={() => void inventory.refetch()}
             />
           ) : null}
@@ -640,17 +889,20 @@ function MyChannelsContent({
                 icon="chat"
                 title="No channels yet"
                 hint={
-                  connections.some((item) => item.enabled)
+                  readyConnections.length > 0
                     ? 'Open a channel to receive notices or talk to an agent from outside OpenKit.'
-                    : 'Add a connection below first, then open a channel.'
+                    : connections.length > 0
+                      ? 'Start your connection program and wait until it shows Ready below, then open a channel.'
+                      : 'Add a connection below, start its program until it shows Ready, then open a channel.'
                 }
                 action={
-                  connections.some((item) => item.enabled) ? (
+                  readyConnections.length > 0 ? (
                     <Button
                       variant="secondary"
                       isDisabled={disconnected || busy}
                       onPress={() => {
                         setDialogError(null);
+                        setUncertainDialogError(null);
                         setChannelDialog({ kind: 'open' });
                       }}
                     >
@@ -664,10 +916,33 @@ function MyChannelsContent({
                 {channels.map((channel) => {
                   const connection = connectionById.get(channel.connection);
                   const program = connection ? programById.get(connection.program) : undefined;
-                  const status = describeChannelStatus(channel, program);
-                  const connectionLabel = connection?.name ?? 'Unavailable connection';
+                  const status = describeChannelStatus(channel, connection);
+                  const connectionLabel =
+                    (connection ? connectionLabels.get(connection.id) : undefined) ??
+                    'Unavailable connection';
+                  const insideLabel = formatInsideTarget(
+                    channel.inside,
+                    workspaceLabels,
+                    threadLabels
+                  );
+                  const outsideLabel = formatOutsideEnd(channel.outside);
                   const expiringSoon = isChannelExpiringSoon(channel.expiresAt);
-                  const isSendOnly = program ? !program.input : false;
+                  const negotiatedInput = connection?.input ?? null;
+                  const isSendOnly = negotiatedInput === false;
+                  const isTwoWay = negotiatedInput === true;
+                  const activeChallengeKey = challengeDraftKey(
+                    channel,
+                    localChallengeSeq[channel.id] ?? 0
+                  );
+                  const activeDraft =
+                    activeChallengeKey &&
+                    codeDrafts[channel.id]?.challengeKey === activeChallengeKey
+                      ? codeDrafts[channel.id]!.value
+                      : '';
+                  const seenIncomingCandidate =
+                    channel.state === 'waiting' && isTwoWay && channel.outside
+                      ? { place: channel.outside.place, sender: channel.outside.sender }
+                      : null;
 
                   return (
                     <Card key={channel.id} className="flex flex-col gap-3">
@@ -679,7 +954,11 @@ function MyChannelsContent({
                           {program ? <Tag>{program.name}</Tag> : null}
                           {connection ? (
                             <Tag>
-                              {formatConnectionOwner(connection.owner, workspaces, callerUserId)}
+                              {formatConnectionOwner(
+                                connection.owner,
+                                workspaceLabels,
+                                callerUserId
+                              )}
                             </Tag>
                           ) : null}
                         </div>
@@ -691,13 +970,11 @@ function MyChannelsContent({
                       <dl className="grid grid-cols-1 gap-2 text-xs text-fg-muted min-[640px]:grid-cols-2">
                         <div className="min-w-0">
                           <dt className="font-bold text-fg">Inside OpenKit</dt>
-                          <dd className="break-words">
-                            {formatInsideTarget(channel.inside, workspaces)}
-                          </dd>
+                          <dd className="break-words">{insideLabel}</dd>
                         </div>
                         <div className="min-w-0">
                           <dt className="font-bold text-fg">Outside place</dt>
-                          <dd className="break-words">{formatOutsideEnd(channel.outside)}</dd>
+                          <dd className="break-words">{outsideLabel}</dd>
                         </div>
                         <div className="min-w-0">
                           <dt className="font-bold text-fg">Updated</dt>
@@ -714,13 +991,19 @@ function MyChannelsContent({
                         ) : null}
                       </dl>
 
-                      {channel.state === 'waiting' && isSendOnly ? (
+                      {channel.state === 'waiting' &&
+                      isSendOnly &&
+                      activeChallengeKey &&
+                      channel.outside ? (
                         <div className="flex flex-wrap items-end gap-2">
                           <TextField
                             label="Confirmation code"
-                            value={codeDrafts[channel.id] ?? ''}
+                            value={activeDraft}
                             onChange={(value) =>
-                              setCodeDrafts((prev) => ({ ...prev, [channel.id]: value }))
+                              setCodeDrafts((prev) => ({
+                                ...prev,
+                                [channel.id]: { challengeKey: activeChallengeKey, value },
+                              }))
                             }
                             autoComplete="off"
                             placeholder="Enter code"
@@ -728,10 +1011,8 @@ function MyChannelsContent({
                             className="min-w-0 flex-1"
                           />
                           <ActionButton
-                            isDisabled={
-                              disconnected || busy || !(codeDrafts[channel.id] ?? '').trim()
-                            }
-                            onPress={() => void handleConfirmOutgoing(channel)}
+                            isDisabled={disconnected || busy || !activeDraft.trim()}
+                            onPress={() => void handleConfirmOutgoing(channel, activeChallengeKey)}
                           >
                             Confirm code
                           </ActionButton>
@@ -739,48 +1020,75 @@ function MyChannelsContent({
                       ) : null}
 
                       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-separator pt-2.5">
-                        <ActionGroup aria-label={`Actions for ${connectionLabel}`}>
-                          {channel.state === 'waiting' && !isSendOnly && channel.outside ? (
-                            <ActionButton
-                              isDisabled={disconnected || busy}
-                              onPress={() => void handleConfirmIncoming(channel)}
-                            >
-                              Confirm account
-                            </ActionButton>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <ActionGroup aria-label={`Actions for ${connectionLabel}`}>
+                            {seenIncomingCandidate ? (
+                              <ActionButton
+                                isDisabled={disconnected || busy}
+                                onPress={() =>
+                                  void handleConfirmIncoming(channel.id, seenIncomingCandidate)
+                                }
+                              >
+                                Confirm account
+                              </ActionButton>
+                            ) : null}
+                            {channel.state === 'waiting' &&
+                            isTwoWay &&
+                            !channel.outside &&
+                            connection?.ready ? (
+                              <ActionButton
+                                isDisabled={disconnected || busy}
+                                onPress={() => void handleRequestNewCode(channel)}
+                              >
+                                Request new code
+                              </ActionButton>
+                            ) : null}
+                            {channel.state === 'waiting' &&
+                            isSendOnly &&
+                            !channel.outside &&
+                            readyConnections.length > 0 ? (
+                              <ActionButton
+                                isDisabled={disconnected || busy}
+                                onPress={() => {
+                                  setDialogError(null);
+                                  setUncertainDialogError(null);
+                                  setChannelDialog({ kind: 'change-outside', channel });
+                                }}
+                              >
+                                Start confirmation
+                              </ActionButton>
+                            ) : null}
+                            {channel.state === 'open' ? (
+                              <ActionButton
+                                isDisabled={disconnected || busy}
+                                onPress={() => void handleSimpleChannelUpdate(channel, 'pause')}
+                              >
+                                Pause
+                              </ActionButton>
+                            ) : null}
+                            {channel.state === 'paused' ? (
+                              <ActionButton
+                                isDisabled={disconnected || busy}
+                                onPress={() => void handleSimpleChannelUpdate(channel, 'resume')}
+                              >
+                                Resume
+                              </ActionButton>
+                            ) : null}
+                            {channel.state !== 'waiting' && expiringSoon ? (
+                              <ActionButton
+                                isDisabled={disconnected || busy}
+                                onPress={() => void handleSimpleChannelUpdate(channel, 'renew')}
+                              >
+                                Renew
+                              </ActionButton>
+                            ) : null}
+                          </ActionGroup>
+                          {seenIncomingCandidate ? (
+                            <span className="text-xs text-fg-muted">
+                              Accept only if this is you.
+                            </span>
                           ) : null}
-                          {channel.state === 'waiting' && !isSendOnly && !channel.outside ? (
-                            <ActionButton
-                              isDisabled={disconnected || busy}
-                              onPress={() => void handleRequestNewCode(channel)}
-                            >
-                              Request new code
-                            </ActionButton>
-                          ) : null}
-                          {channel.state === 'open' ? (
-                            <ActionButton
-                              isDisabled={disconnected || busy}
-                              onPress={() => void handleSimpleChannelUpdate(channel, 'pause')}
-                            >
-                              Pause
-                            </ActionButton>
-                          ) : null}
-                          {channel.state === 'paused' ? (
-                            <ActionButton
-                              isDisabled={disconnected || busy}
-                              onPress={() => void handleSimpleChannelUpdate(channel, 'resume')}
-                            >
-                              Resume
-                            </ActionButton>
-                          ) : null}
-                          {channel.state !== 'waiting' && expiringSoon ? (
-                            <ActionButton
-                              isDisabled={disconnected || busy}
-                              onPress={() => void handleSimpleChannelUpdate(channel, 'renew')}
-                            >
-                              Renew
-                            </ActionButton>
-                          ) : null}
-                        </ActionGroup>
+                        </div>
 
                         <Menu
                           icon="more"
@@ -789,6 +1097,7 @@ function MyChannelsContent({
                             if (disconnected || busy) return;
                             const action = String(key);
                             setDialogError(null);
+                            setUncertainDialogError(null);
                             if (action === 'renew') {
                               void handleSimpleChannelUpdate(channel, 'renew');
                             } else if (action === 'change-inside') {
@@ -799,7 +1108,9 @@ function MyChannelsContent({
                               setDangerDialog({
                                 kind: 'close-channel',
                                 channel,
-                                connectionName: connectionLabel,
+                                connectionLabel,
+                                insideLabel,
+                                outsideLabel,
                               });
                             }
                           }}
@@ -848,12 +1159,17 @@ function MyChannelsContent({
                 title={
                   disconnected
                     ? 'Reconnect to add a connection.'
-                    : programs.length === 0
-                      ? 'No connection programs are available on this server.'
-                      : undefined
+                    : !hasCurrentAuthority
+                      ? 'Refresh your channels before adding a connection.'
+                      : connectionOwners.length === 0
+                        ? 'Your account does not have permission to add a connection.'
+                        : connectablePrograms.length === 0
+                          ? 'No connection program can be added from this page yet.'
+                          : undefined
                 }
                 onPress={() => {
                   setDialogError(null);
+                  setUncertainDialogError(null);
                   setConnectionDialog({ kind: 'add' });
                 }}
               >
@@ -866,9 +1182,11 @@ function MyChannelsContent({
                 icon="connect"
                 title="No connections yet"
                 hint={
-                  programs.length > 0
-                    ? 'Add a connection to link a chat app or your own program to OpenKit.'
-                    : 'No connection programs are enabled on this server.'
+                  canAddConnection
+                    ? 'Add a connection to link your own program or chat app to OpenKit.'
+                    : programs.length > 0 && connectablePrograms.length === 0
+                      ? 'Available programs require credentials stored in the Vault and cannot be added from this page yet.'
+                      : 'No connections are available for your account yet.'
                 }
                 action={
                   canAddConnection ? (
@@ -876,6 +1194,7 @@ function MyChannelsContent({
                       variant="secondary"
                       onPress={() => {
                         setDialogError(null);
+                        setUncertainDialogError(null);
                         setConnectionDialog({ kind: 'add' });
                       }}
                     >
@@ -889,15 +1208,12 @@ function MyChannelsContent({
                 {connections.map((connection) => {
                   const program = programById.get(connection.program);
                   const status = describeConnectionStatus(connection);
-                  const manageable = canManageConnection(
-                    connection,
-                    callerUserId,
-                    canManageServer,
-                    authorizedWorkspaceIds
-                  );
+                  const connectionLabel = connectionLabels.get(connection.id) ?? connection.name;
+                  const manageable = hasCurrentAuthority && connection.canManage;
                   const linkedCount = channels.filter(
                     (item) => item.connection === connection.id
                   ).length;
+                  const supportsKeyReplace = connection.program === 'own';
 
                   return (
                     <ListRow
@@ -907,11 +1223,12 @@ function MyChannelsContent({
                       <div className="flex min-w-0 flex-1 flex-col gap-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-bold text-fg-strong break-words">
-                            {connection.name}
+                            {connectionLabel}
                           </span>
                           <Tag>{program?.name ?? connection.program}</Tag>
+                          <Tag>{formatConnectionDirection(connection.input)}</Tag>
                           <Tag>
-                            {formatConnectionOwner(connection.owner, workspaces, callerUserId)}
+                            {formatConnectionOwner(connection.owner, workspaceLabels, callerUserId)}
                           </Tag>
                           <StatusLight size="sm" tone={status.tone}>
                             {status.label}
@@ -938,21 +1255,31 @@ function MyChannelsContent({
                         {manageable ? (
                           <Menu
                             icon="more"
-                            label={`Connection actions for ${connection.name}`}
+                            label={`Connection actions for ${connectionLabel}`}
                             onAction={(key) => {
                               if (disconnected || busy) return;
                               const action = String(key);
                               setDialogError(null);
+                              setUncertainDialogError(null);
                               if (action === 'edit') {
                                 setConnectionDialog({ kind: 'edit', connection });
-                              } else if (action === 'rotate-key') {
-                                setDangerDialog({ kind: 'rotate-key', connection });
+                              } else if (action === 'rotate-key' && supportsKeyReplace) {
+                                setDangerDialog({
+                                  kind: 'rotate-key',
+                                  connection,
+                                  connectionLabel,
+                                });
                               } else if (action === 'declare-account') {
-                                setDangerDialog({ kind: 'declare-account', connection });
+                                setDangerDialog({
+                                  kind: 'declare-account',
+                                  connection,
+                                  connectionLabel,
+                                });
                               } else if (action === 'remove') {
                                 setDangerDialog({
                                   kind: 'remove-connection',
                                   connection,
+                                  connectionLabel,
                                   affectedChannelCount: linkedCount,
                                 });
                               }
@@ -963,11 +1290,15 @@ function MyChannelsContent({
                                 label: 'Edit settings',
                                 isDisabled: disconnected || busy,
                               },
-                              {
-                                id: 'rotate-key',
-                                label: 'Replace key',
-                                isDisabled: disconnected || busy,
-                              },
+                              ...(supportsKeyReplace
+                                ? [
+                                    {
+                                      id: 'rotate-key',
+                                      label: 'Replace key',
+                                      isDisabled: disconnected || busy,
+                                    },
+                                  ]
+                                : []),
                               {
                                 id: 'declare-account',
                                 label: 'Declare account change',
@@ -998,35 +1329,39 @@ function MyChannelsContent({
       {channelDialog ? (
         <ChannelFormDialog
           mode={channelDialog}
+          generation={generation}
+          callerUserId={callerUserId}
           connections={connections}
           programs={programs}
           workspaces={workspaces}
-          callerUserId={callerUserId}
+          workspaceLabels={workspaceLabels}
+          connectionLabels={connectionLabels}
+          disconnected={disconnected}
           busy={busy}
+          checkingList={checkingList}
           error={dialogError}
-          onCancel={() => {
-            setChannelDialog(null);
-            setDialogError(null);
-          }}
+          uncertainError={uncertainDialogError}
+          onCheckCurrentList={handleCheckCurrentListFromDialog}
+          onCancel={closeDialogsAndResetErrors}
           onSubmitOpen={handleOpenChannel}
           onSubmitInside={handleChangeInside}
           onSubmitOutside={handleChangeOutside}
         />
       ) : null}
 
-      {connectionDialog && callerUserId ? (
+      {connectionDialog && hasCurrentAuthority ? (
         <ConnectionFormDialog
           mode={connectionDialog}
           programs={programs}
-          workspaces={workspaces}
-          callerUserId={callerUserId}
-          canManageServer={canManageServer}
+          connectionOwners={connectionOwners}
+          workspaceLabels={workspaceLabels}
+          disconnected={disconnected}
           busy={busy}
+          checkingList={checkingList}
           error={dialogError}
-          onCancel={() => {
-            setConnectionDialog(null);
-            setDialogError(null);
-          }}
+          uncertainError={uncertainDialogError}
+          onCheckCurrentList={handleCheckCurrentListFromDialog}
+          onCancel={closeDialogsAndResetErrors}
           onSubmitAdd={handleAddConnection}
           onSubmitEdit={handleEditConnection}
         />
@@ -1035,12 +1370,13 @@ function MyChannelsContent({
       {dangerDialog ? (
         <ConfirmDangerDialog
           action={dangerDialog}
+          disconnected={disconnected}
           busy={busy}
+          checkingList={checkingList}
           error={dialogError}
-          onCancel={() => {
-            setDangerDialog(null);
-            setDialogError(null);
-          }}
+          uncertainError={uncertainDialogError}
+          onCheckCurrentList={handleCheckCurrentListFromDialog}
+          onCancel={closeDialogsAndResetErrors}
           onConfirm={handleConfirmDanger}
         />
       ) : null}

@@ -12,7 +12,7 @@ export type ChannelConnectionRecord = ChannelInventory['connections'][number];
 export type ChannelProgramRecord = ChannelInventory['programs'][number];
 /** Inside target union for `channel.open` and `channel.update`. */
 export type ChannelInsideTarget = ChannelRecord['inside'];
-/** Outside end address returned after confirmation or candidate receipt. */
+/** Outside end address returned after confirmation or live challenge receipt. */
 export type ChannelOutsideEnd = NonNullable<ChannelRecord['outside']>;
 /** Connection owner union. */
 export type ChannelConnectionOwner = ChannelConnectionRecord['owner'];
@@ -21,6 +21,20 @@ export type ChannelConnectionOwner = ChannelConnectionRecord['owner'];
 export interface ChannelWorkspaceOption {
   readonly id: string;
   readonly name: string;
+}
+
+/** Thread summary projected for distinguishable labels across cards and pickers. */
+export interface ChannelThreadOption {
+  readonly id: string;
+  readonly name: string | null;
+  readonly preview: string;
+  readonly updatedAt: string;
+}
+
+/** Conversation target option projected for distinguishable agent labels. */
+export interface ChannelTargetOption {
+  readonly targetRef: string;
+  readonly label: string;
 }
 
 /** One-time secret shown once in a dedicated modal and cleared on close. */
@@ -46,6 +60,12 @@ export interface PlainStatusDescription {
 /** Thirty-day window in which a Channel expiry notice is shown. */
 const EXPIRY_SOON_MS = 30 * 24 * 60 * 60 * 1000;
 
+/** Compact trailing disambiguator used when display names collide or are untitled. */
+export function shortIdentifier(id: string): string {
+  const trimmed = id.trim();
+  return trimmed.length <= 6 ? trimmed : trimmed.slice(-6);
+}
+
 /** Formats an ISO timestamp for calm human reading. */
 export function formatChannelTime(iso: string): string {
   const date = new Date(iso);
@@ -53,44 +73,174 @@ export function formatChannelTime(iso: string): string {
   return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 }
 
-/** Resolves a Workspace display name without falling back to a raw identifier. */
-export function workspaceNameFor(
-  workspaceId: string,
+/**
+ * Builds unique human- and screen-reader-distinguishable labels for Workspaces.
+ * Duplicate or empty names include a compact trailing discriminator.
+ */
+export function buildWorkspaceLabels(
   workspaces: readonly ChannelWorkspaceOption[]
+): ReadonlyMap<string, string> {
+  const counts = new Map<string, number>();
+  for (const item of workspaces) {
+    const key = item.name.trim().toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const labels = new Map<string, string>();
+  for (const item of workspaces) {
+    const name = item.name.trim();
+    if (!name) {
+      labels.set(item.id, `Unnamed workspace (${shortIdentifier(item.id)})`);
+    } else if ((counts.get(name.toLowerCase()) ?? 0) > 1) {
+      labels.set(item.id, `${name} (${shortIdentifier(item.id)})`);
+    } else {
+      labels.set(item.id, name);
+    }
+  }
+  return labels;
+}
+
+/** Resolves a distinguishable Workspace display label from the label map. */
+export function workspaceLabelFor(
+  workspaceId: string,
+  workspaceLabels: ReadonlyMap<string, string>
 ): string {
-  const found = workspaces.find((item) => item.id === workspaceId)?.name.trim();
-  return found && found.length > 0 ? found : 'Unnamed workspace';
+  return workspaceLabels.get(workspaceId) ?? `Workspace (${shortIdentifier(workspaceId)})`;
+}
+
+/**
+ * Builds unique labels for Threads.
+ * Untitled Threads and duplicate titles include preview/time and a trailing discriminator
+ * so two Threads are never indistinguishable by eye or screen reader.
+ */
+export function buildThreadLabels(
+  threads: readonly ChannelThreadOption[]
+): ReadonlyMap<string, string> {
+  const baseById = new Map<string, { readonly base: string; readonly untitled: boolean }>();
+  const counts = new Map<string, number>();
+  for (const item of threads) {
+    const named = item.name?.trim() ?? '';
+    if (named.length > 0) {
+      baseById.set(item.id, { base: named, untitled: false });
+      const key = named.toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    } else {
+      const snippet = item.preview.trim().replace(/\s+/g, ' ');
+      const clipped = snippet.length > 40 ? `${snippet.slice(0, 39)}…` : snippet;
+      const base = clipped.length > 0 ? `Untitled · ${clipped}` : 'Untitled Thread';
+      baseById.set(item.id, { base, untitled: true });
+      const key = base.toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+  }
+  const labels = new Map<string, string>();
+  for (const item of threads) {
+    const info = baseById.get(item.id)!;
+    const isDuplicate = (counts.get(info.base.toLowerCase()) ?? 0) > 1;
+    if (info.untitled || isDuplicate) {
+      labels.set(
+        item.id,
+        `${info.base} · ${formatChannelTime(item.updatedAt)} (${shortIdentifier(item.id)})`
+      );
+    } else {
+      labels.set(item.id, info.base);
+    }
+  }
+  return labels;
+}
+
+/** Builds unique labels for conversation targets within one Thread. */
+export function buildTargetLabels(
+  targets: readonly ChannelTargetOption[]
+): ReadonlyMap<string, string> {
+  const counts = new Map<string, number>();
+  for (const item of targets) {
+    const key = item.label.trim().toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const labels = new Map<string, string>();
+  for (const item of targets) {
+    const label = item.label.trim() || item.targetRef;
+    if ((counts.get(label.toLowerCase()) ?? 0) > 1) {
+      labels.set(item.targetRef, `${label} (${item.targetRef})`);
+    } else {
+      labels.set(item.targetRef, label);
+    }
+  }
+  return labels;
 }
 
 /** Describes who runs a connection so people know who can read its messages. */
 export function formatConnectionOwner(
   owner: ChannelConnectionOwner,
-  workspaces: readonly ChannelWorkspaceOption[],
+  workspaceLabels: ReadonlyMap<string, string>,
   callerUserId?: string
 ): string {
   if (owner.kind === 'server') return 'Server connection';
   if (owner.kind === 'workspace') {
-    return `Workspace · ${workspaceNameFor(owner.id, workspaces)}`;
+    return `Workspace · ${workspaceLabelFor(owner.id, workspaceLabels)}`;
   }
   return callerUserId && owner.id === callerUserId ? 'Personal (only you)' : 'Personal connection';
 }
 
-/** Describes the OpenKit destination of a Channel in plain words. */
+/**
+ * Builds unique labels for connections when two connections share the same display name.
+ */
+export function buildConnectionLabels(
+  connections: readonly ChannelConnectionRecord[],
+  programs: readonly ChannelProgramRecord[],
+  workspaceLabels: ReadonlyMap<string, string>,
+  callerUserId?: string
+): ReadonlyMap<string, string> {
+  const programNameById = new Map(programs.map((item) => [item.id, item.name]));
+  const nameCounts = new Map<string, number>();
+  for (const item of connections) {
+    const key = item.name.trim().toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+  }
+  const labels = new Map<string, string>();
+  for (const item of connections) {
+    const name = item.name.trim() || 'Unnamed connection';
+    if ((nameCounts.get(name.toLowerCase()) ?? 0) > 1) {
+      const prog = programNameById.get(item.program) ?? item.program;
+      const owner = formatConnectionOwner(item.owner, workspaceLabels, callerUserId);
+      labels.set(item.id, `${name} · ${prog} · ${owner} (${shortIdentifier(item.id)})`);
+    } else {
+      labels.set(item.id, name);
+    }
+  }
+  return labels;
+}
+
+/** Describes a connection's negotiated direction from Core (`connection.input`). */
+export function formatConnectionDirection(input: boolean | null): string {
+  if (input === true) return 'Two-way';
+  if (input === false) return 'Send only';
+  return 'Direction not known yet';
+}
+
+/** Describes the OpenKit destination of a Channel in plain, distinguishable words. */
 export function formatInsideTarget(
   inside: ChannelInsideTarget,
-  workspaces: readonly ChannelWorkspaceOption[]
+  workspaceLabels: ReadonlyMap<string, string>,
+  threadLabels: ReadonlyMap<string, string>
 ): string {
   if (inside.kind === 'inbox') {
     if (!inside.workspaces || inside.workspaces.length === 0) {
       return 'Inbox · All your Workspaces';
     }
-    const names = inside.workspaces.map((id) => workspaceNameFor(id, workspaces));
+    const names = inside.workspaces.map((id) => workspaceLabelFor(id, workspaceLabels));
     return `Inbox · ${names.join(', ')}`;
   }
-  return `Agent · ${workspaceNameFor(inside.workspace, workspaces)} · ${inside.target}`;
+  const wsLabel = workspaceLabelFor(inside.workspace, workspaceLabels);
+  const threadLabel =
+    threadLabels.get(inside.thread) ?? `Thread (${shortIdentifier(inside.thread)})`;
+  return `Agent · ${wsLabel} · ${threadLabel} · ${inside.target}`;
 }
 
-/** Formats the confirmed or pending outside place and sender without leaking secret patterns. */
+/**
+ * Formats a confirmed or live-challenge outside end without leaking secret patterns.
+ * Send-only destinations (`place === sender`) are displayed once rather than duplicated.
+ */
 export function formatOutsideEnd(outside: ChannelRecord['outside']): string {
   if (!outside) return 'Not confirmed yet';
   const place = redactSecretShapedText(outside.place);
@@ -98,29 +248,74 @@ export function formatOutsideEnd(outside: ChannelRecord['outside']): string {
   return place === sender ? place : `${sender} (${place})`;
 }
 
-/** Describes a Channel's current state using DESIGN.md §4.2 status vocabulary and next step. */
+/**
+ * Computes the unique live-challenge identity key for a waiting Channel's outgoing code draft.
+ * Returns null whenever no live challenge is active on the Channel.
+ */
+export function challengeDraftKey(channel: ChannelRecord, localResetSeq: number): string | null {
+  if (channel.state !== 'waiting' || !channel.outside) return null;
+  return `${channel.id}\0${channel.connection}\0${channel.since}\0${channel.outside.place}\0${channel.outside.sender}\0${localResetSeq}`;
+}
+
+/** True when a program declares a required setup field that cannot be entered yet. */
+export function programRequiresVaultSetup(program: ChannelProgramRecord): boolean {
+  return program.fields.some((field) => field.required);
+}
+
+/** Describes a Channel's current state using DESIGN.md §4.2 vocabulary and exact Core facts. */
 export function describeChannelStatus(
   channel: ChannelRecord,
-  program: ChannelProgramRecord | undefined
+  connection: ChannelConnectionRecord | undefined
 ): PlainStatusDescription {
   const safeProblem = channel.problem ? redactSecretShapedText(channel.problem) : null;
   if (channel.state === 'waiting') {
-    if (program && !program.input) {
+    if (!connection) {
       return {
         tone: 'notice',
         label: 'Needs you',
         guidance:
           safeProblem ??
-          'OpenKit sent a confirmation code to your destination. Enter it below to turn this channel on.',
+          'The connection for this channel is not available right now. Choose another ready connection or close this channel.',
       };
     }
-    if (channel.outside) {
+    if (connection.input === false) {
+      if (channel.outside) {
+        return {
+          tone: 'notice',
+          label: 'Needs you',
+          guidance:
+            safeProblem ??
+            'Confirmation started for the destination below. Once the code arrives there, enter it below within 10 minutes. Codes are cleared if the server restarts.',
+        };
+      }
       return {
         tone: 'notice',
         label: 'Needs you',
         guidance:
           safeProblem ??
-          'A confirmation code arrived from the account below. Check that it belongs to you, then confirm.',
+          (connection.ready
+            ? 'No active confirmation code is waiting for this channel. A code is valid for 10 minutes and is cleared if the server restarts.'
+            : 'No active confirmation code is waiting. Start this connection program and wait until it shows Ready before starting a new confirmation.'),
+      };
+    }
+    if (connection.input === true) {
+      if (channel.outside) {
+        return {
+          tone: 'notice',
+          label: 'Needs you',
+          guidance:
+            safeProblem ??
+            'A confirmation code arrived from the account below. Check both the sender and place, and accept only if this is you.',
+        };
+      }
+      return {
+        tone: 'notice',
+        label: 'Needs you',
+        guidance:
+          safeProblem ??
+          (connection.ready
+            ? 'No confirmation code has arrived yet. A code is valid for 10 minutes and is cleared if the server restarts. Send your code from the outside place, then select Refresh, or request a new code.'
+            : 'Start this connection program and wait until it shows Ready before requesting a new confirmation code.'),
       };
     }
     return {
@@ -128,7 +323,7 @@ export function describeChannelStatus(
       label: 'Needs you',
       guidance:
         safeProblem ??
-        'Send your confirmation code from the outside place, then select Refresh to confirm the account.',
+        'This connection has not reported its capabilities yet. Start the program and wait until it shows Ready before starting confirmation.',
     };
   }
   if (channel.state === 'open') {
@@ -137,6 +332,29 @@ export function describeChannelStatus(
         tone: 'notice',
         label: 'Needs you',
         guidance: safeProblem,
+      };
+    }
+    if (!connection) {
+      return {
+        tone: 'notice',
+        label: 'Blocked',
+        guidance: 'This channel is open, but its connection is unavailable right now.',
+      };
+    }
+    if (!connection.enabled) {
+      return {
+        tone: 'neutral',
+        label: 'Paused',
+        guidance:
+          'This channel is open, but its connection is turned off. Messages will not flow until the connection is enabled and ready.',
+      };
+    }
+    if (!connection.ready) {
+      return {
+        tone: 'notice',
+        label: 'Blocked',
+        guidance:
+          'This channel is open, but its connection program is not ready yet. Start the program and wait until it shows Ready so messages can flow.',
       };
     }
     return {
@@ -153,7 +371,7 @@ export function describeChannelStatus(
   };
 }
 
-/** Describes a connection's current health and next step. */
+/** Describes a connection's current readiness and health strictly from Core facts. */
 export function describeConnectionStatus(
   connection: ChannelConnectionRecord
 ): PlainStatusDescription {
@@ -171,12 +389,20 @@ export function describeConnectionStatus(
       guidance: 'Turned off. Channels on this connection will not send or receive until enabled.',
     };
   }
+  if (!connection.ready) {
+    return {
+      tone: 'neutral',
+      label: 'Stopped',
+      guidance:
+        'Start this connection program and wait until it shows Ready before requesting a confirmation code.',
+    };
+  }
   return {
     tone: 'positive',
     label: 'Ready',
     guidance: connection.account
       ? `Connected as ${redactSecretShapedText(connection.account)}.`
-      : 'Enabled and ready for connection activity.',
+      : 'Connected and ready to exchange messages.',
   };
 }
 
@@ -192,28 +418,23 @@ export function isChannelExpiringSoon(
 }
 
 /**
- * UI-clarity helper deciding whether to offer connection management controls.
- * NanoCore enforces real authorization on every request.
+ * True when an error means the server may or may not have applied the command.
+ * Definite client refusals (400/401/403/404/409/422) are not uncertain.
  */
-export function canManageConnection(
-  connection: ChannelConnectionRecord,
-  callerUserId: string | undefined,
-  canManageServer: boolean,
-  authorizedWorkspaceIds: ReadonlySet<string>
-): boolean {
-  if (connection.owner.kind === 'user') {
-    return Boolean(callerUserId && connection.owner.id === callerUserId);
+export function isUncertainActionError(error: unknown): boolean {
+  if (error instanceof ApiCallError) {
+    return ![400, 401, 403, 404, 409, 422].includes(error.status);
   }
-  if (connection.owner.kind === 'server') {
-    return canManageServer;
-  }
-  return authorizedWorkspaceIds.has(connection.owner.id);
+  return true;
 }
 
 /** Maps a failed mutation error to honest plain-language guidance without leaking internals. */
 export function describeChannelActionError(error: unknown, fallback: string): string {
   if (error instanceof ApiCallError) {
-    if (error.status === 401 || error.status === 403) {
+    if (error.status === 401) {
+      return 'Sign in again to continue managing your channels.';
+    }
+    if (error.status === 403) {
       return 'Access denied. Check your current account permissions and try again.';
     }
     if (error.status === 404) {
@@ -222,11 +443,11 @@ export function describeChannelActionError(error: unknown, fallback: string): st
     if (error.status === 409) {
       return 'That item changed before your request finished. Refresh and check the current state.';
     }
-    if (error.status === 400) {
+    if (error.status === 400 || error.status === 422) {
       const safe = redactSecretShapedText(error.message).trim();
       return safe.length > 0 ? safe : fallback;
     }
-    return "We couldn't confirm whether that change finished. Refresh and check the list before trying again.";
+    return "We couldn't confirm whether that change finished. Check the current list before trying again.";
   }
-  return "We couldn't confirm whether that change finished. Refresh and check the list before trying again.";
+  return "We couldn't confirm whether that change finished. Check the current list before trying again.";
 }
