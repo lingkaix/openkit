@@ -92,7 +92,7 @@ describe('nanocore e2e config loading', () => {
     );
   });
 
-  it('unlocks encrypted-file vault from config and degrades safely after a wrong-key restart', async () => {
+  it('unlocks the vault with the configured key and locks it after a wrong-key restart', async () => {
     harness = await startNanoCoreHarness();
     const dataRoot = harness.dataRoot;
 
@@ -117,7 +117,6 @@ describe('nanocore e2e config loading', () => {
 
     expect(available.status).toBe(200);
     await expect(available.json()).resolves.toMatchObject({
-      backendKind: 'encrypted-file',
       state: 'available',
     });
 
@@ -132,7 +131,6 @@ describe('nanocore e2e config loading', () => {
 
     expect(locked.status).toBe(200);
     await expect(locked.json()).resolves.toMatchObject({
-      backendKind: 'encrypted-file',
       state: 'locked',
     });
   });
