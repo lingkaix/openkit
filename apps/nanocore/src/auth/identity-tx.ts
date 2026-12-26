@@ -43,6 +43,7 @@ import { auditAuthenticationFromActor, resolveDelegatedBy } from './audit-attrib
 import {
   type AuthorityFactReader,
   evaluateWithClientAuthority,
+  isCredentialUsable,
   isDeploymentAdministrator,
   permitsEntry,
   readAccessTokenActor,
@@ -305,6 +306,11 @@ export function isCurrentDeploymentAdministratorInTx(
   now = new Date()
 ): boolean {
   return isDeploymentAdministrator(txAuthorityReader(tx), actor, now);
+}
+
+/** Rechecks presented session or bearer Token usability inside an off-Main storage transaction. */
+export function isCredentialUsableInTx(tx: StorageReadTx, actor: Actor, now = new Date()): boolean {
+  return isCredentialUsable(txAuthorityReader(tx), actor, now);
 }
 
 /** Resolves current access-token actor attribution inside an off-Main storage transaction. */
@@ -810,14 +816,28 @@ export function applyControlAccessTokenLifecycleInTx(
   const isSelfRevoke =
     input.kind === 'revoke' &&
     getOpenKitAccessTokenRecordInTx(tx, input.tokenId)?.ownerUserId === input.actor.userId;
-  const target = isSelfRevoke ? ({ kind: 'user' } as const) : ({ kind: 'server' } as const);
+  // Only the browser exchange supplies this fact. Manual token.create still targets the server.
+  const selfIssue = input.kind === 'issue' && input.selfMcpOAuth;
+  if (
+    selfIssue &&
+    (actor.kind === 'token' ||
+      input.ownerUserId !== actor.userId ||
+      !input.forMcpClient ||
+      (input.scope !== 'workspace' && input.scope !== 'workspace-readonly') ||
+      input.workspaceIds.length === 0 ||
+      Date.parse(input.expiresAt) <= now.getTime())
+  )
+    return { kind: 'denied', code: 'core.auth.scope_forbidden' };
+  const target =
+    isSelfRevoke || selfIssue ? ({ kind: 'user' } as const) : ({ kind: 'server' } as const);
   const appliedServerPolicy = isSelfRevoke ? undefined : options.serverPolicy;
 
   try {
     if (
       evaluateCoreAuthorizationInTx(tx, actor, target, 'api.call', true, now, appliedServerPolicy)
         .effect !== 'allow' ||
-      (appliedServerPolicy !== undefined &&
+      (target.kind === 'server' &&
+        appliedServerPolicy !== undefined &&
         evaluateCoreAuthorizationInTx(
           tx,
           actor,

@@ -83,6 +83,96 @@ export function createVaultProviderCredentialResolver(
   };
 }
 
+/** Non-secret result of checking live authority for one provider credential reference. */
+export type ProviderCredentialAuthorityResult =
+  | { readonly authorized: true }
+  | {
+      readonly authorized: false;
+      readonly code:
+        | 'vault-locked'
+        | 'backend-unavailable'
+        | 'reference-not-found'
+        | 'reference-revoked';
+    };
+
+/** Checks live provider credential authority without decrypting material or recording a VaultUse. */
+export type ProviderCredentialAuthorityChecker = (
+  secretRef: string
+) => Promise<ProviderCredentialAuthorityResult>;
+
+/** Input used to create an uncached, non-decrypting provider credential authority checker. */
+export interface CreateProviderCredentialAuthorityCheckerInput {
+  /** Core data root used to read server Vault reference status off Main. */
+  readonly coreDb: VaultDataRootOwner;
+  /** Returns the current vault backend projection. */
+  readonly vaultBackend: () => VaultBackend;
+  /** Same non-Vault fallback resolver used by dispatch (for example env: references). */
+  readonly fallback?: (secretRef: string) => string | null | Promise<string | null>;
+}
+
+/**
+ * Checks live authority for one provider credential reference without caching, decrypting, or writing a VaultUse row.
+ *
+ * @param input Core storage root, live vault backend accessor, and non-Vault fallback resolver.
+ * @returns Non-secret authority checker safe to run before streaming chunks.
+ */
+export function createProviderCredentialAuthorityChecker(
+  input: CreateProviderCredentialAuthorityCheckerInput
+): ProviderCredentialAuthorityChecker {
+  return async (secretRef) => {
+    if (!secretRef) {
+      return { authorized: false, code: 'reference-not-found' };
+    }
+    if (input.fallback) {
+      const fallbackValue = await input.fallback(secretRef);
+      if (fallbackValue != null) {
+        return fallbackValue.length > 0
+          ? { authorized: true }
+          : { authorized: false, code: 'reference-not-found' };
+      }
+    }
+    const referenceId = readVaultReferenceId(secretRef);
+    if (!referenceId) {
+      return { authorized: false, code: 'reference-not-found' };
+    }
+    const backend = input.vaultBackend();
+    const health = backend.health().state;
+    if (health !== 'available') {
+      return {
+        authorized: false,
+        code: health === 'locked' ? 'vault-locked' : 'backend-unavailable',
+      };
+    }
+    const reference = await getVaultReferenceOffMain(
+      input.coreDb.dataRoot,
+      { ownerScope: 'server' },
+      referenceId
+    );
+    const liveBackend = input.vaultBackend();
+    const liveHealth = liveBackend.health().state;
+    if (liveHealth !== 'available') {
+      return {
+        authorized: false,
+        code: liveHealth === 'locked' ? 'vault-locked' : 'backend-unavailable',
+      };
+    }
+    if (
+      !reference ||
+      reference.referenceId !== referenceId ||
+      reference.ownerScope !== 'server' ||
+      reference.status === 'unbound' ||
+      reference.backendKind !== liveBackend.kind ||
+      reference.backendLocator !== `${liveBackend.kind}://server/vault/${referenceId}`
+    ) {
+      return { authorized: false, code: 'reference-not-found' };
+    }
+    if (reference.status !== 'active') {
+      return { authorized: false, code: 'reference-revoked' };
+    }
+    return { authorized: true };
+  };
+}
+
 /**
  * Creates the live credential-presence predicate without resolving Vault material or recording use.
  * It answers with what a use got when Core last checked the secret, and permits nothing: a use asks the

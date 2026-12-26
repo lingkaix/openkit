@@ -48,6 +48,7 @@ export function readRecurringPortableHistory(
   if (ids.size !== graph.schedules.length) throw new Error('Duplicate schedule.');
   const keys = new Set<string>();
   const intervals = new Map<string, [number, number][]>();
+  const revisionStarters = new Map<string, string>();
   const slots = new Map(
     graph.occurrences
       .filter((r) => r.source.kind === 'slot' && r.outcome?.kind === 'accepted')
@@ -66,13 +67,18 @@ export function readRecurringPortableHistory(
   }
   for (const r of [...graph.occurrences, ...graph.expiredRanges]) {
     const s = schedules.get(r.scheduleId);
+    const starter = r.snapshot.actor.responsibleUserId;
     if (
       !s ||
       ids.has(r.id) ||
       r.workspaceId !== s.workspaceId ||
       r.snapshot.actor.id !== s.id ||
-      r.snapshot.actor.responsibleUserId !== s.responsibleUserId ||
       r.definitionRevision > s.revision ||
+      ('source' in r && r.initiatedBy !== starter) ||
+      (s.status === 'active' &&
+        s.authorization !== null &&
+        r.definitionRevision === s.revision &&
+        starter !== s.authorization.userId) ||
       // A refused event reserves a child id, but a lost poll cannot create the Thread.
       (references &&
         !references.threadIds.has(r.snapshot.threadId) &&
@@ -84,6 +90,11 @@ export function readRecurringPortableHistory(
         ))
     )
       throw new Error('Contradictory occurrence lineage.');
+    const revisionKey = `${s.id}:${r.definitionRevision}`;
+    const existingStarter = revisionStarters.get(revisionKey);
+    if (existingStarter !== undefined && existingStarter !== starter)
+      throw new Error('Contradictory occurrence lineage.');
+    revisionStarters.set(revisionKey, starter);
     ids.add(r.id);
     if ('source' in r) {
       readRecurringOccurrence(JSON.stringify(r));

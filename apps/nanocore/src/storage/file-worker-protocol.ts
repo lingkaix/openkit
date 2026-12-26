@@ -562,6 +562,7 @@ export type FileWorkerRequest =
       readonly workspaceId: string;
       readonly databasePath: string;
       readonly threadIds?: readonly string[] | undefined;
+      readonly turnId?: string | undefined;
     }
   | {
       readonly id: number;

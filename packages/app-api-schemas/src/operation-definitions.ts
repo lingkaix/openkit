@@ -54,6 +54,7 @@ import { KNOWLEDGE_PACKAGE_OPERATION_DEFINITIONS } from './knowledge-package-ope
 import { LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS } from './light-app-definitions.js';
 import { LOCAL_AI_OPERATION_DEFINITIONS } from './local-ai-operations.js';
 import { MATERIAL_OPERATION_DEFINITIONS } from './material-operations.js';
+import { MCP_OAUTH_OPERATION_DEFINITIONS } from './mcp-oauth-operations.js';
 import { MEMORY_OPERATION_DEFINITIONS } from './memory.js';
 import { NANOHOST_OPERATION_DEFINITIONS } from './nanohost-operations.js';
 import {
@@ -266,11 +267,13 @@ export const PRODUCT_OPERATION_DEFINITIONS: typeof CALLER_OPERATION_DEFINITIONS 
 const API_OPERATION_DEFINITIONS: typeof PRODUCT_OPERATION_DEFINITIONS &
   typeof ADMINISTRATION_OPERATION_DEFINITIONS &
   typeof ACCESS_TOKEN_OPERATION_DEFINITIONS &
-  typeof INBOUND_CREDENTIAL_OPERATION_DEFINITIONS = composeOperationTables(
+  typeof INBOUND_CREDENTIAL_OPERATION_DEFINITIONS &
+  typeof MCP_OAUTH_OPERATION_DEFINITIONS = composeOperationTables(
   PRODUCT_OPERATION_DEFINITIONS,
   ADMINISTRATION_OPERATION_DEFINITIONS,
   ACCESS_TOKEN_OPERATION_DEFINITIONS,
-  INBOUND_CREDENTIAL_OPERATION_DEFINITIONS
+  INBOUND_CREDENTIAL_OPERATION_DEFINITIONS,
+  MCP_OAUTH_OPERATION_DEFINITIONS
 );
 /** Native selection names a Task; the Goal owner restores all current authority and lineage. */
 export const GoalTaskPolicyWriteInputSchema = z

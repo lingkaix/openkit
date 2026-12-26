@@ -42,6 +42,44 @@ import {
   WORKSPACE_MEMBER_OPERATIONS,
 } from './default-policy.js';
 
+/**
+ * The allowances that Core makes itself from the role or the credential of a person. No Policy
+ * statement is behind them. Stored decisions keep these names, so a changed name stays here too.
+ */
+const CORE_ASSOCIATIONS = [
+  'assoc:credential-current',
+  'assoc:credential-writable',
+  'assoc:invitation-administrator',
+  'assoc:invitation-invitee',
+  'assoc:user-administrator',
+  'assoc:user-authenticated',
+  'assoc:user-core-confirmed-login-quarantine',
+  'assoc:workspace-active-member',
+  'assoc:workspace-administrator',
+  'assoc:workspace-deletion-administrator',
+  'assoc:workspace-deletion-owner',
+  'assoc:workspace-owner-withdraw',
+] as const;
+type CoreAssociation = (typeof CORE_ASSOCIATIONS)[number];
+
+/**
+ * What a match in the kernel trace of a stored Workspace decision proves about Policy statements: null
+ * when Core made the rule itself, and `statementId: null` when the name does not prove its origin. The
+ * ID of a statement can be any text, so the beginning of a name proves nothing.
+ */
+export function policyStatementOfKernelMatch(
+  match: string,
+  kind: 'association' | 'prohibition'
+): { readonly statementId: string | null } | null {
+  if (kind === 'association') {
+    if (CORE_ASSOCIATIONS.some((name) => name === match)) return null;
+    // The allowance of a Goal domain gives one association for each resource, with the index behind.
+    return { statementId: /^([^:]+):\d+$/.exec(match)?.[1] ?? null };
+  }
+  // Each prohibition that Core names itself has a colon in its name.
+  return { statementId: match.includes(':') ? null : match };
+}
+
 export { WORKSPACE_MEMBER_OPERATIONS };
 
 /**
@@ -986,7 +1024,15 @@ export function compilePolicyGraph(
       { child: authenticated, parent: credentialClass },
       { child: writable, parent: credentialClass },
     ];
-    const bind = (attribute: string, operations: readonly ProductOperation[], id: string) => {
+    const bind = (
+      attribute: string,
+      operations: readonly ProductOperation[],
+      // An allowance that an administrator wrote is behind the second name.
+      id:
+        | CoreAssociation
+        | 'assoc:workspace-delegated-refresh'
+        | `assoc:server-administrator:${string}`
+    ) => {
       policy.assignments = [...policy.assignments, { child: user, parent: attribute }];
       policy.associations = [
         ...policy.associations,
@@ -1104,7 +1150,7 @@ export function compilePolicyGraph(
       ...(!primary.mutating
         ? [
             {
-              id: 'assoc:credential-current',
+              id: 'assoc:credential-current' satisfies CoreAssociation,
               userAttribute: authenticated,
               targetAttribute: credentialObjects,
               accessRights: credentialRights,
@@ -1112,7 +1158,7 @@ export function compilePolicyGraph(
           ]
         : []),
       {
-        id: 'assoc:credential-writable',
+        id: 'assoc:credential-writable' satisfies CoreAssociation,
         userAttribute: writable,
         targetAttribute: credentialObjects,
         accessRights: credentialRights,

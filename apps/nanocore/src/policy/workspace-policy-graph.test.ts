@@ -1,6 +1,8 @@
 import { allocateEntityId, type PolicyDocumentV1, PolicySubjectV1Schema } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
+import { comparePermissionDecisionRules } from './decision-rules.js';
 import { filterPolicyByAuthorAuthority } from './default-policy.js';
+import type { StoredPermissionDecisionRecord } from './policy-storage.js';
 import { validatePolicyDocument } from './statements.js';
 import { evaluatePolicyKernel } from './workspace-access.js';
 
@@ -249,5 +251,78 @@ describe('shared primary graph restriction composition', () => {
         expect.objectContaining({ code: 'invalid-policy' })
       );
     }
+  });
+});
+
+describe('what the names in a recorded kernel trace prove', () => {
+  type Decision = ReturnType<typeof evaluatePolicyKernel>;
+  const rulesOf = ({ effect, trace }: Decision) =>
+    comparePermissionDecisionRules(
+      { result: effect, contextSummary: { kernelTrace: trace } } as StoredPermissionDecisionRecord,
+      null
+    );
+  const names = (statementId: string) => [
+    { statementId, role: 'decided', state: 'not_comparable' },
+  ];
+
+  it('names an authored prohibition only when its ID cannot be the name of another rule', () => {
+    expect(rulesOf(evaluatePolicyKernel(request(prohibition)))).toEqual(names(prohibition.id));
+    for (const id of ['deny:export', 'assoc:release', 'server-prohibit:billing', 'later-kind:7']) {
+      const decision = evaluatePolicyKernel(request({ ...prohibition, id }));
+      expect(decision).toMatchObject({ effect: 'deny', trace: { matchedProhibitions: [id] } });
+      expect(rulesOf(decision), id).toBeNull();
+    }
+  });
+
+  it('names an authored allowance of a Goal only when its ID cannot be the name of another rule', () => {
+    const allowedBy = (id: string) => {
+      const { subjects, resources } = {
+        subjects: [subject.principal],
+        resources: [{ kind: 'container' as const, container: workspace }],
+      };
+      return evaluatePolicyKernel({
+        subject,
+        operation: 'tool.use',
+        resource: resources[0]!,
+        domain: { id, scope: { subjects, actions: ['tool.use'], resources } },
+      });
+    };
+    expect(rulesOf(allowedBy('goal-allowance'))).toEqual(names('goal-allowance'));
+    for (const id of ['assoc:release', 'assoc:workspace-active-member', 'later-kind:7']) {
+      const decision = allowedBy(id);
+      expect(decision).toMatchObject({
+        effect: 'allow',
+        trace: { matchedAssociations: [`${id}:0`] },
+      });
+      expect(rulesOf(decision), id).toBeNull();
+    }
+  });
+
+  it('proves that no statement took part when only the role and the credential of a person decided', () => {
+    const { facts, target, ...rest } = request();
+    for (const membership of ['member', 'owner', null] as const)
+      for (const administrator of [false, true])
+        for (const mutating of [false, true])
+          for (const operation of ['tool.use', 'vault.withdraw', 'workspace.lifecycle']) {
+            const decision = evaluatePolicyKernel({
+              ...rest,
+              facts: { ...facts, administrator },
+              target: { ...target, membership },
+              operation,
+              mutating,
+            });
+            const { matchedAssociations } = decision.trace;
+            expect(rulesOf(decision), matchedAssociations.join()).toEqual([]);
+          }
+  });
+
+  it('does not claim that no statement took part when an allowance of an administrator did', () => {
+    const decision = evaluatePolicyKernel({
+      ...request(),
+      operation: 'vault.delegate-refresh',
+      delegatedRefresh: { allows: () => true },
+    });
+    expect(decision.trace.matchedAssociations).toContain('assoc:workspace-delegated-refresh');
+    expect(rulesOf(decision)).toBeNull();
   });
 });
