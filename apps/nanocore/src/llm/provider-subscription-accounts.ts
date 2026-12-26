@@ -1368,7 +1368,8 @@ export class ProviderSubscriptionAccountManager {
   ): Promise<ProviderSubscriptionAccountLifecycleSnapshot> {
     const exactPair = this.requirePair(pair);
     const admitted = await this.withPairFence(exactPair, async () => {
-      this.requireExistingOrdinaryInspection(await this.inspectPair(exactPair));
+      const inspection = await this.inspectPair(exactPair, true);
+      if (inspection.kind !== 'ended') this.requireExistingOrdinaryInspection(inspection);
       const state = await this.pairHandleInsideFence(exactPair);
       const login = state.login;
       if (!login) {

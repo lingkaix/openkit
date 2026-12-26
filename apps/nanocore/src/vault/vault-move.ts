@@ -103,9 +103,14 @@ export async function openVault(
         if (archived) await client.closeDb(target.dbKey);
       }
       if (result.attention) attention = true;
-      if (result.clean.length) {
-        await fileWorkerVault({ kind: 'erase', dataRoot, ids: result.clean, owner });
-        for (const id of result.clean) files.delete(id);
+      for (const id of result.clean) {
+        try {
+          await fileWorkerVault({ kind: 'erase', dataRoot, ids: [id], owner });
+          files.delete(id);
+        } catch (error) {
+          attention = true;
+          report(error, id);
+        }
       }
     } catch (error) {
       complete = false;

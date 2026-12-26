@@ -4,6 +4,7 @@ import {
   chmodSync,
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -17,6 +18,7 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { removeSecretsOfWorkspaces } from '../vault/legacy-vault.js';
 import {
   advanceVaultReferenceOffMain,
@@ -102,6 +104,81 @@ it('waits for the right key and carries committed bytes and both active and with
     inventory.find((row) => row.reference.referenceId === active.input.referenceId)
       ?.providerSubscriptionAccount
   ).toEqual(pair);
+});
+
+it('keeps a waiting credential on cancellation and ends it on a completed direct sign-in', async () => {
+  const item = oldSecret(
+    fixture.core,
+    dataRoot,
+    masterKey,
+    { ...server, providerSubscriptionAccount: pair },
+    { second: 'ahead' }
+  );
+  const dir = join(
+    dataRoot,
+    'server/files/provider-subscriptions',
+    pair.subscriptionProviderId,
+    'accounts',
+    pair.accountSlotId
+  );
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(
+    join(dir, 'account.json'),
+    JSON.stringify({
+      ...pair,
+      schemaVersion: 1,
+      createdAt: now,
+      updatedAt: now,
+      status: 'logged_in',
+      vaultReferenceId: item.input.referenceId,
+    }),
+    { mode: 0o600 }
+  );
+  await unlock();
+  const accounts = new ProviderSubscriptionAccountManager({
+    coreDb: { dataRoot },
+    vaultBackend: () => state.backend(),
+    onReferenceRevoked: async () => {},
+  });
+  const handle = await accounts.getPairHandle(pair);
+  const oauth = handle.models.getProvider(pair.subscriptionProviderId)!.auth.oauth!;
+  let cancel = true;
+  vi.spyOn(oauth, 'login').mockImplementation(async (interaction) => {
+    interaction.notify({
+      type: 'device_code',
+      userCode: 'TEST-CODE',
+      verificationUri: 'https://auth.example.invalid/device',
+    });
+    if (cancel)
+      await new Promise<void>((resolve) =>
+        interaction.signal!.addEventListener('abort', () => resolve(), { once: true })
+      );
+    // Even if the provider finishes after cancellation, Core must ignore its answer.
+    return {
+      type: 'oauth' as const,
+      access: 'synthetic-new',
+      refresh: 'synthetic-refresh',
+      expires: Date.now() + 3600000,
+      accountId: pair.accountSlotId,
+    };
+  });
+  const started = await accounts.startLogin(pair);
+  const cancelled = await accounts.cancelLogin(pair, started.interaction!.interactionId);
+  expect(cancelled.status).toBe('unavailable');
+  expect(await status(item)).toBe('active');
+  expect(existsSync(item.file)).toBe(true);
+
+  cancel = false;
+  await accounts.startLogin(pair);
+  await vi.waitFor(async () => expect((await accounts.getStatus(pair)).status).toBe('logged_in'), {
+    timeout: 10000,
+  });
+  expect(await status(item)).toBe('revoked');
+  expect(existsSync(item.dir)).toBe(false);
+  expect(await handle.credentials.read(pair.subscriptionProviderId)).toMatchObject({
+    type: 'oauth',
+    access: 'synthetic-new',
+  });
 });
 
 it('keeps a held owner intact while another moves and completes it on the next unlock', async () => {
@@ -222,12 +299,15 @@ it('leaves an old entry of another owner alone when cleaning up a completed move
   cpSync(item.root, previous, { recursive: true });
   await unlock();
   expect(await opens(item)).toBe(true);
-  renameSync(previous, item.root);
+  const withdrawn = old();
+  await revokeVaultReferenceOffMain(dataRoot, { ...withdrawn.input, actor });
+  cpSync(previous, item.root, { recursive: true });
   row.metadata = server;
   writeFileSync(path, JSON.stringify(row));
   await unlock();
   expect(state.backend().health().diagnostic).toContain('inspection');
   expect(existsSync(item.file)).toBe(true);
+  expect(existsSync(withdrawn.dir)).toBe(false);
   expect(await opens(item)).toBe(true);
 });
 
