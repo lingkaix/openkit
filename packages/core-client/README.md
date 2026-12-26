@@ -2,6 +2,8 @@
 
 `@openkit/core-client` is the typed HTTP and event-stream client of NanoCore. The Web app, the administrator CLI and the integration tests use it.
 
+Vault status, references and use history follow the shared Vault schemas and expose no storage backend.
+
 ## Boundaries
 
 - The client owns transport, request identity, response validation and the event stream. It defines no payloads: Core records come from [`@openkit/protocol`](../protocol/README.md) and App API payloads from [`@openkit/app-api-schemas`](../app-api-schemas/README.md).

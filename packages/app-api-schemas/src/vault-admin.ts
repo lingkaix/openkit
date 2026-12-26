@@ -29,16 +29,12 @@ export function providerRevocationUrlForSecretKind(secretKind: string): string |
   return null;
 }
 
-/** Vault admin backend kinds exposed through the App API. */
-export const VaultAdminBackendKindSchema = z.enum(['encrypted-file']);
-
 /** Vault admin backend health states exposed through the App API. */
 export const VaultAdminHealthStateSchema = z.enum(['available', 'locked', 'unavailable']);
 
 /** Redacted vault admin status response payload. */
 export const VaultAdminStatusResponseSchema = z
   .object({
-    backendKind: VaultAdminBackendKindSchema,
     state: VaultAdminHealthStateSchema,
     diagnostic: z.string().min(1),
   })
@@ -93,7 +89,6 @@ export const VaultAdminRebindWorkspaceReferenceRequestSchema = z
 /** Vault admin workspace reference rebind response payload. */
 export const VaultAdminRebindWorkspaceReferenceResponseSchema = z
   .object({
-    backendKind: VaultAdminBackendKindSchema,
     currentVersion: z.number().int().positive(),
     ownerScope: z.literal('workspace'),
     referenceId: VaultReferenceIdSchema,
@@ -109,7 +104,6 @@ export const VaultAdminRebindWorkspaceReferenceResponseSchema = z
 /** Redacted workspace vault reference payload. */
 export const VaultAdminWorkspaceReferenceSchema = z
   .object({
-    backendKind: VaultAdminBackendKindSchema,
     currentVersion: z.number().int().nonnegative(),
     ownerScope: z.literal('workspace'),
     referenceId: VaultReferenceIdSchema,
@@ -264,8 +258,6 @@ export const VaultAdminLockResponseSchema = VaultAdminStatusResponseSchema;
 /** Vault admin unlock response payload. */
 export const VaultAdminUnlockResponseSchema = VaultAdminStatusResponseSchema;
 
-/** Vault admin backend kind. */
-export type VaultAdminBackendKind = z.infer<typeof VaultAdminBackendKindSchema>;
 /** Vault admin health state. */
 export type VaultAdminHealthState = z.infer<typeof VaultAdminHealthStateSchema>;
 /** Redacted vault admin status response. */

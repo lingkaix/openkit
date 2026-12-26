@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomBytes } from 'node:crypto';
-import { readdir, readFile, rename, rm } from 'node:fs/promises';
+import { readdir, readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { OPERATION_REGISTRY } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -244,12 +244,7 @@ describe('a stored secret', () => {
         administrator.session
       )
     );
-    // Simulate a restored Workspace whose server Vault does not yet hold material for this reference.
     await core.stop();
-    await rm(join(core.dataRoot, 'server', 'vault', 'entries', referenceId), {
-      recursive: true,
-      force: true,
-    });
     core = await start(core.dataRoot);
     const beforeRebind = ok(
       await core.call('vault.reference-list', { workspaceId }, administrator.session)

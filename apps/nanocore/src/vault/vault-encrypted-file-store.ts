@@ -1,24 +1,6 @@
-import {
-  createCipheriv,
-  createDecipheriv,
-  randomBytes as nodeRandomBytes,
-  randomUUID,
-} from 'node:crypto';
-import {
-  closeSync,
-  constants,
-  existsSync,
-  fchmodSync,
-  fstatSync,
-  fsyncSync,
-  lstatSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { createDecipheriv } from 'node:crypto';
+import { closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   isEntityId,
   type RETAINED_FORMAT_VERSION,
@@ -31,11 +13,7 @@ import {
   VaultBackendError,
   type VaultEntryMetadata,
 } from './vault-backend.js';
-import {
-  assertEncryptedFileVaultDirectory,
-  ensureEncryptedFileVaultChildDirectory,
-  ensureEncryptedFileVaultStoreDirectory,
-} from './vault-store-directory.js';
+import { assertEncryptedFileVaultDirectory } from './vault-store-directory.js';
 
 /** Required mode for encrypted-file vault store files. */
 const REQUIRED_STORE_FILE_MODE = 0o600;
@@ -54,9 +32,6 @@ const REQUIRED_TAG_BYTES = 16;
 
 /** Safe reference id characters for encrypted-file store paths. */
 const SAFE_REFERENCE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
-
-/** Random byte source used by encrypted-file seal operations. */
-type RandomBytes = (size: number) => Buffer;
 
 /** Durable encrypted-file vault store header. */
 interface EncryptedFileVaultStoreHeader {
@@ -129,30 +104,6 @@ export interface EncryptedFileVaultEntry {
   readonly createdAt: string;
 }
 
-/** Input used to write one encrypted-file vault entry envelope. */
-export interface WriteEncryptedFileVaultEntryInput {
-  /** Absolute encrypted-file vault store directory. */
-  readonly storeDir: string;
-  /** Vault reference id. */
-  readonly referenceId: string;
-  /** Material version. */
-  readonly version: number;
-  /** Non-secret ownership metadata. */
-  readonly metadata: EncryptedFileVaultEntryMetadata;
-  /** Entry nonce. */
-  readonly nonce: string;
-  /** Entry ciphertext. */
-  readonly ciphertext: string;
-  /** Entry authentication tag. */
-  readonly tag: string;
-  /** Wrapped data-key metadata. */
-  readonly dataKey: EncryptedFileVaultEntryDataKey;
-  /** ISO timestamp for entry creation. */
-  readonly createdAt: string;
-  /** Immutable expiry snapshot known when this entry was sealed. */
-  readonly versionExpirations?: Record<string, string>;
-}
-
 /** Input used to read one encrypted-file vault entry envelope. */
 export interface ReadEncryptedFileVaultEntryInput {
   /** Absolute encrypted-file vault store directory. */
@@ -165,106 +116,6 @@ export interface ReadEncryptedFileVaultEntryInput {
   readonly sourceFileName?: string;
 }
 
-/** Input used to seal one encrypted-file vault entry. */
-export interface SealEncryptedFileVaultEntryInput {
-  /** Absolute encrypted-file vault store directory. */
-  readonly storeDir: string;
-  /** Vault reference id. */
-  readonly referenceId: string;
-  /** Material version. */
-  readonly version: number;
-  /** Non-secret ownership metadata. */
-  readonly metadata: EncryptedFileVaultEntryMetadata;
-  /** Secret material to seal. */
-  readonly material: string | Uint8Array;
-  /** Raw 32-byte master key used to wrap the per-entry data key. */
-  readonly masterKey: Uint8Array;
-  /** ISO timestamp for entry creation. */
-  readonly createdAt: string;
-  /** Immutable expiry snapshot known when this entry was sealed. */
-  readonly versionExpirations?: Record<string, string>;
-  /** Optional deterministic byte source for tests. */
-  readonly randomBytes?: RandomBytes;
-}
-
-/** Input used to open one encrypted-file vault entry. */
-export interface OpenEncryptedFileVaultEntryInput {
-  /** Absolute encrypted-file vault store directory. */
-  readonly storeDir: string;
-  /** Vault reference id. */
-  readonly referenceId: string;
-  /** Material version. */
-  readonly version: number;
-  /** Raw 32-byte master key used to unwrap the per-entry data key. */
-  readonly masterKey: Uint8Array;
-}
-
-/**
- * Initializes or verifies the encrypted-file store master-key header.
- *
- * @param input Store directory and owned master key.
- * @returns Canonical validated store directory retained by the backend.
- * @throws VaultBackendError when the store is unsafe, malformed, or authenticated by another key.
- */
-export function initializeOrVerifyEncryptedFileVaultStore(input: {
-  readonly masterKey: Uint8Array;
-  readonly storeDir: string;
-}): string {
-  assertMasterKey(input.masterKey);
-  const ensured = ensureEncryptedFileVaultStoreDirectory({ storeDir: input.storeDir });
-  const canonicalStoreDir = assertEncryptedFileVaultDirectory(ensured.storeDir);
-  syncEncryptedFileVaultDirectory(dirname(canonicalStoreDir));
-  const path = headerPath(canonicalStoreDir);
-
-  if (!existsSync(path)) {
-    if (readdirSync(canonicalStoreDir).length > 0) {
-      throw invalidStoreFormatError(
-        'Encrypted-file vault header is missing from a non-empty store.'
-      );
-    }
-
-    const createdAt = new Date().toISOString();
-    const nonce = nodeRandomBytes(REQUIRED_NONCE_BYTES);
-
-    try {
-      const verification = encryptAesGcm(
-        Buffer.alloc(0),
-        input.masterKey,
-        nonce,
-        headerAssociatedDataBuffer(createdAt)
-      );
-      const header = writeRetainedV1<Omit<EncryptedFileVaultStoreHeader, 'schemaVersion'>>({
-        createdAt,
-        kdf: { kind: 'raw-key-file' },
-        masterKeyVerification: {
-          algorithm: ENCRYPTED_FILE_AEAD_ALGORITHM,
-          nonce: nonce.toString('base64'),
-          tag: verification.tag,
-        },
-      });
-
-      writeEncryptedFileVaultJsonAtomically(path, header);
-    } catch (error) {
-      if (error instanceof VaultBackendError) {
-        throw error;
-      }
-
-      throw invalidStoreFormatError('Encrypted-file vault header could not be initialized.', {
-        cause: error,
-      });
-    } finally {
-      nonce.fill(0);
-    }
-    return canonicalStoreDir;
-  }
-
-  verifyEncryptedFileVaultKey(canonicalStoreDir, input.masterKey);
-  // Authentication alone does not commit a header left visible by a failed rename acknowledgement.
-  syncEncryptedFileVaultDirectory(canonicalStoreDir);
-  return canonicalStoreDir;
-}
-
-/** Authenticate an existing store without creating it or changing its lock state. */
 export function verifyEncryptedFileVaultKey(storeDir: string, masterKey: Uint8Array): void {
   const header = readEncryptedFileVaultStoreHeader(
     headerPath(assertEncryptedFileVaultDirectory(storeDir))
@@ -286,67 +137,6 @@ export function verifyEncryptedFileVaultKey(storeDir: string, masterKey: Uint8Ar
   }
 }
 
-/**
- * Writes one encrypted-file vault entry envelope.
- *
- * @param input Entry envelope fields and store directory.
- * @returns Written entry envelope.
- */
-export function writeEncryptedFileVaultEntry(
-  input: WriteEncryptedFileVaultEntryInput
-): EncryptedFileVaultEntry {
-  const canonicalStoreDir = assertEncryptedFileVaultDirectory(input.storeDir);
-  assertSafeReferenceId(input.referenceId);
-  assertPositiveVersion(input.version);
-  assertCanonicalTimestamp(input.createdAt);
-  assertVaultEntryMetadata(input.metadata);
-  const versionExpirations = validateVersionExpirations(input.versionExpirations ?? {});
-
-  const entry = writeRetainedV1<Omit<EncryptedFileVaultEntry, 'schemaVersion'>>({
-    algorithm: ENCRYPTED_FILE_AEAD_ALGORITHM,
-    associatedData: {
-      createdAt: input.createdAt,
-      metadata: input.metadata,
-      referenceId: input.referenceId,
-      version: input.version,
-      versionExpirations,
-    },
-    ciphertext: input.ciphertext,
-    createdAt: input.createdAt,
-    dataKey: input.dataKey,
-    metadata: input.metadata,
-    nonce: input.nonce,
-    referenceId: input.referenceId,
-    tag: input.tag,
-    version: input.version,
-  });
-  const entriesDir = ensureEncryptedFileVaultChildDirectory({
-    childName: 'entries',
-    parentDir: canonicalStoreDir,
-  });
-  const referenceDirectory = ensureEncryptedFileVaultChildDirectory({
-    childName: input.referenceId,
-    parentDir: entriesDir,
-  });
-  const path = join(referenceDirectory, `${input.version}.enc`);
-
-  if (existsSync(path)) {
-    throw invalidStoreFormatError('Encrypted-file vault entry version already exists.');
-  }
-
-  writeEncryptedFileVaultJsonAtomically(path, entry);
-  syncEncryptedFileVaultDirectory(entriesDir);
-  syncEncryptedFileVaultDirectory(canonicalStoreDir);
-  return entry;
-}
-
-/**
- * Reads one encrypted-file vault entry envelope.
- *
- * @param input Entry identity and store directory.
- * @returns Parsed entry envelope.
- * @throws VaultBackendError when the envelope is invalid or not bound to the requested identity.
- */
 export function readEncryptedFileVaultEntry(
   input: ReadEncryptedFileVaultEntryInput
 ): EncryptedFileVaultEntry {
@@ -354,14 +144,11 @@ export function readEncryptedFileVaultEntry(
   assertPositiveVersion(input.version);
   const path = entrySourcePath(input);
 
-  let value: unknown;
+  return parseEntry(input, readEncryptedFileVaultText(path));
+}
 
-  try {
-    value = readRetainedV1(JSON.parse(readEncryptedFileVaultText(path)), (record) => record);
-  } catch (cause) {
-    throw invalidStoreFormatError('Encrypted-file vault entry is invalid.', { cause });
-  }
-
+function parseEntry(input: ReadEncryptedFileVaultEntryInput, text: string) {
+  const value: unknown = readRetainedV1(JSON.parse(text), (record) => record);
   if (
     !isRecord(value) ||
     !hasExactKeys(value, [
@@ -436,83 +223,17 @@ export function readEncryptedFileVaultEntry(
   return entry;
 }
 
-/**
- * Seals one secret material value into an encrypted-file vault entry.
- *
- * @param input Secret material, master key, metadata, and target identity.
- * @returns Written encrypted entry envelope.
- * @throws VaultBackendError when key material or entry identity is invalid.
- */
-export function sealEncryptedFileVaultEntry(
-  input: SealEncryptedFileVaultEntryInput
-): EncryptedFileVaultEntry {
-  assertMasterKey(input.masterKey);
-
-  const randomBytes = input.randomBytes ?? nodeRandomBytes;
-  const dataKey = randomBytes(REQUIRED_KEY_BYTES);
-  const material = Buffer.from(input.material);
-  let entryNonce: Buffer | undefined;
-  let wrapNonce: Buffer | undefined;
-
-  try {
-    entryNonce = randomBytes(REQUIRED_NONCE_BYTES);
-    wrapNonce = randomBytes(REQUIRED_NONCE_BYTES);
-    const associatedData = entryAssociatedDataBuffer({
-      createdAt: input.createdAt,
-      metadata: input.metadata,
-      referenceId: input.referenceId,
-      version: input.version,
-      versionExpirations: input.versionExpirations ?? {},
-    });
-    const sealed = encryptAesGcm(material, dataKey, entryNonce, associatedData);
-    const wrapped = encryptAesGcm(
-      dataKey,
-      input.masterKey,
-      wrapNonce,
-      dataKeyAssociatedDataBuffer(input.referenceId, input.version)
-    );
-
-    return writeEncryptedFileVaultEntry({
-      ciphertext: sealed.ciphertext,
-      createdAt: input.createdAt,
-      dataKey: {
-        algorithm: ENCRYPTED_FILE_AEAD_ALGORITHM,
-        nonce: wrapNonce.toString('base64'),
-        tag: wrapped.tag,
-        wrapped: wrapped.ciphertext,
-      },
-      metadata: input.metadata,
-      nonce: entryNonce.toString('base64'),
-      referenceId: input.referenceId,
-      storeDir: input.storeDir,
-      tag: sealed.tag,
-      version: input.version,
-      versionExpirations: input.versionExpirations ?? {},
-    });
-  } finally {
-    dataKey.fill(0);
-    material.fill(0);
-    entryNonce?.fill(0);
-    wrapNonce?.fill(0);
-  }
-}
-
-/**
- * Opens one encrypted-file vault entry into secret material bytes.
- *
- * @param input Entry identity, store directory, and master key.
- * @returns Secret material bytes.
- * @throws VaultBackendError when authentication fails or key material is invalid.
- */
-export function openEncryptedFileVaultEntry(input: OpenEncryptedFileVaultEntryInput): Uint8Array {
-  assertMasterKey(input.masterKey);
+export function openEncryptedFileVaultEntry(
+  entry: EncryptedFileVaultEntry,
+  masterKey: Uint8Array
+): Uint8Array {
+  assertMasterKey(masterKey);
   let dataKey: Buffer | undefined;
 
   try {
-    const entry = readEncryptedFileVaultEntry(input);
     dataKey = decryptAesGcm({
       ciphertext: entry.dataKey.wrapped,
-      key: input.masterKey,
+      key: masterKey,
       nonce: entry.dataKey.nonce,
       associatedData: dataKeyAssociatedDataBuffer(entry.referenceId, entry.version),
       tag: entry.dataKey.tag,
@@ -624,12 +345,6 @@ function entrySourcePath(input: ReadEncryptedFileVaultEntryInput): string {
   return join(referenceDirectory, sourceFileName);
 }
 
-/**
- * Builds fixed associated data for master-key verification.
- *
- * @param createdAt Authenticated header creation timestamp.
- * @returns Stable non-secret header metadata bytes.
- */
 function headerAssociatedDataBuffer(createdAt: string): Buffer {
   return Buffer.from(
     JSON.stringify(
@@ -641,58 +356,6 @@ function headerAssociatedDataBuffer(createdAt: string): Buffer {
     ),
     'utf8'
   );
-}
-
-/**
- * Writes one JSON file through a same-directory temp file and atomic rename.
- *
- * @param path Target path.
- * @param value JSON-serializable value.
- */
-export function writeEncryptedFileVaultJsonAtomically(path: string, value: unknown): void {
-  // A fresh nonce prevents a restarted process from colliding with its earlier temporary.
-  const tempPath = join(dirname(path), `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
-  let fileDescriptor: number | undefined;
-
-  try {
-    assertEncryptedFileVaultDirectory(dirname(path));
-    if (pathExistsWithoutFollowing(path)) {
-      assertEncryptedFileVaultRegularFile(path);
-    }
-    if (typeof constants.O_NOFOLLOW !== 'number' || constants.O_NOFOLLOW === 0) {
-      throw invalidStoreFormatError(
-        'Encrypted-file vault writes are unavailable on this platform.'
-      );
-    }
-
-    fileDescriptor = openSync(
-      tempPath,
-      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-      REQUIRED_STORE_FILE_MODE
-    );
-    fchmodSync(fileDescriptor, REQUIRED_STORE_FILE_MODE);
-    writeFileSync(fileDescriptor, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-    fsyncSync(fileDescriptor);
-    closeSync(fileDescriptor);
-    fileDescriptor = undefined;
-    renameSync(tempPath, path);
-    syncEncryptedFileVaultDirectory(dirname(path));
-  } catch (error) {
-    if (error instanceof VaultBackendError) {
-      throw error;
-    }
-    throw invalidStoreFormatError('Encrypted-file vault file could not be written securely.', {
-      cause: error,
-    });
-  } finally {
-    if (fileDescriptor !== undefined) {
-      try {
-        closeSync(fileDescriptor);
-      } catch {
-        // Every exposed failure remains redacted and the owned temp stays fail-closed.
-      }
-    }
-  }
 }
 
 /** Commits a Vault directory entry without following a link or exposing native errors. */
@@ -720,58 +383,18 @@ export function syncEncryptedFileVaultDirectory(path: string): void {
  *
  * @param path File path beneath already validated Vault directories.
  * @returns UTF-8 file contents.
- * @throws VaultBackendError when the file is a symlink, wrong node type, or not mode 0600.
+ * @throws When a file cannot be read safely. The owner waits for a later unlock.
  */
 export function readEncryptedFileVaultText(path: string): string {
   let fileDescriptor: number | undefined;
 
   try {
     if (typeof constants.O_NOFOLLOW !== 'number' || constants.O_NOFOLLOW === 0) {
-      throw invalidStoreFormatError('Encrypted-file vault reads are unavailable on this platform.');
+      throw new Error('Encrypted-file vault reads are unavailable on this platform.');
     }
     fileDescriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     assertEncryptedFileVaultDescriptor(fileDescriptor);
     return readFileSync(fileDescriptor, 'utf8');
-  } catch (error) {
-    if (error instanceof VaultBackendError) {
-      throw error;
-    }
-    throw invalidStoreFormatError('Encrypted-file vault file could not be read securely.', {
-      cause: error,
-    });
-  } finally {
-    if (fileDescriptor !== undefined) {
-      try {
-        closeSync(fileDescriptor);
-      } catch {
-        // Every exposed failure remains redacted.
-      }
-    }
-  }
-}
-
-/**
- * Validates one exact owner-only regular Vault file without following a leaf symlink.
- *
- * @param path File path beneath already validated Vault directories.
- * @throws VaultBackendError when the file is a symlink, wrong node type, or not mode 0600.
- */
-export function assertEncryptedFileVaultRegularFile(path: string): void {
-  let fileDescriptor: number | undefined;
-
-  try {
-    if (typeof constants.O_NOFOLLOW !== 'number' || constants.O_NOFOLLOW === 0) {
-      throw invalidStoreFormatError('Encrypted-file vault reads are unavailable on this platform.');
-    }
-    fileDescriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    assertEncryptedFileVaultDescriptor(fileDescriptor);
-  } catch (error) {
-    if (error instanceof VaultBackendError) {
-      throw error;
-    }
-    throw invalidStoreFormatError('Encrypted-file vault file could not be validated securely.', {
-      cause: error,
-    });
   } finally {
     if (fileDescriptor !== undefined) {
       try {
@@ -787,81 +410,16 @@ export function assertEncryptedFileVaultRegularFile(path: string): void {
  * Validates the node type and exact mode for one already opened Vault file.
  *
  * @param fileDescriptor Open no-follow descriptor.
- * @throws VaultBackendError when the descriptor is not an exact 0600 regular file.
+ * @throws When the descriptor is not an exact 0600 regular file.
  */
 function assertEncryptedFileVaultDescriptor(fileDescriptor: number): void {
   const stats = fstatSync(fileDescriptor);
 
   if (!stats.isFile() || (stats.mode & 0o777) !== REQUIRED_STORE_FILE_MODE) {
-    throw invalidStoreFormatError('Encrypted-file vault file must be a regular 0600 file.');
+    throw new Error('A legacy Vault file requires a regular owner-only file.');
   }
 }
 
-/**
- * Checks path existence without following a leaf symlink.
- *
- * @param path Candidate path.
- * @returns True when any filesystem node occupies the path.
- */
-function pathExistsWithoutFollowing(path: string): boolean {
-  try {
-    lstatSync(path);
-    return true;
-  } catch (error) {
-    if (isMissingPathError(error)) {
-      return false;
-    }
-    throw error;
-  }
-}
-
-/**
- * Checks whether one filesystem failure reports a missing path.
- *
- * @param error Candidate filesystem failure.
- * @returns True only for ENOENT failures.
- */
-function isMissingPathError(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { readonly code?: unknown }).code === 'ENOENT'
-  );
-}
-
-/**
- * Encrypts one value with AES-256-GCM.
- *
- * @param plaintext Plaintext bytes.
- * @param key Raw 32-byte key.
- * @param nonce Raw nonce bytes.
- * @param associatedData AEAD associated data.
- * @returns Base64 ciphertext and tag.
- */
-function encryptAesGcm(
-  plaintext: Uint8Array,
-  key: Uint8Array,
-  nonce: Uint8Array,
-  associatedData: Uint8Array
-): { ciphertext: string; tag: string } {
-  const cipher = createCipheriv(ENCRYPTED_FILE_AEAD_ALGORITHM, key, nonce);
-  cipher.setAAD(associatedData);
-
-  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-
-  return {
-    ciphertext: ciphertext.toString('base64'),
-    tag: cipher.getAuthTag().toString('base64'),
-  };
-}
-
-/**
- * Decrypts one AES-256-GCM value.
- *
- * @param input Base64 ciphertext, key, nonce, associated data, and tag.
- * @returns Plaintext bytes.
- */
 function decryptAesGcm(input: {
   readonly ciphertext: string;
   readonly key: Uint8Array;

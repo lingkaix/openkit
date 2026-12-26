@@ -9,7 +9,7 @@ import {
   vaultSecretMaterialToString,
 } from '../vault/vault-backend.js';
 import { revokeVaultReference } from '../vault/vault-references.js';
-import { getVaultReferenceOffMain } from '../vault/vault-storage.js';
+import { getVaultReferenceOffMain, readVaultItem } from '../vault/vault-storage.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import type { ProviderCredentialConfigured, ProviderCredentialResolver } from './registry.js';
 
@@ -143,11 +143,7 @@ export function createProviderCredentialAuthorityChecker(
         code: health === 'locked' ? 'vault-locked' : 'backend-unavailable',
       };
     }
-    const reference = await getVaultReferenceOffMain(
-      input.coreDb.dataRoot,
-      { ownerScope: 'server' },
-      referenceId
-    );
+    const item = await readVaultItem(input.coreDb.dataRoot, { ownerScope: 'server' }, referenceId);
     const liveBackend = input.vaultBackend();
     const liveHealth = liveBackend.health().state;
     if (liveHealth !== 'available') {
@@ -156,18 +152,20 @@ export function createProviderCredentialAuthorityChecker(
         code: liveHealth === 'locked' ? 'vault-locked' : 'backend-unavailable',
       };
     }
+    const reference = item?.reference;
     if (
       !reference ||
       reference.referenceId !== referenceId ||
       reference.ownerScope !== 'server' ||
-      reference.status === 'unbound' ||
-      reference.backendKind !== liveBackend.kind ||
-      reference.backendLocator !== `${liveBackend.kind}://server/vault/${referenceId}`
+      reference.status === 'unbound'
     ) {
       return { authorized: false, code: 'reference-not-found' };
     }
     if (reference.status !== 'active') {
       return { authorized: false, code: 'reference-revoked' };
+    }
+    if (!item.sealed || item.materialVersion !== reference.currentVersion) {
+      return { authorized: false, code: 'backend-unavailable' };
     }
     return { authorized: true };
   };
@@ -225,16 +223,13 @@ export function readVaultReferenceId(secretRef: string): string | null {
 /** Whether Core knows this reference as a server key in this backend. A removal can be repeated. */
 async function isServerProviderKey(
   { dataRoot }: VaultDataRootOwner,
-  backend: VaultBackend,
   referenceId: string
 ): Promise<boolean> {
   const reference = await getVaultReferenceOffMain(dataRoot, { ownerScope: 'server' }, referenceId);
   return (
     reference?.ownerScope === 'server' &&
     reference.status !== 'unbound' &&
-    reference.secretKind === 'provider-api-key' &&
-    reference.backendKind === backend.kind &&
-    reference.backendLocator === `${backend.kind}://server/vault/${referenceId}`
+    reference.secretKind === 'provider-api-key'
   );
 }
 
@@ -248,7 +243,8 @@ async function isServerProviderKey(
  */
 export async function revokeVaultProviderCredential(
   input: Pick<CreateVaultProviderCredentialResolverInput, 'coreDb' | 'vaultBackend'>,
-  secretRef: string
+  secretRef: string,
+  actor: import('@openkit/protocol').ActorRef
 ): Promise<void> {
   const referenceId = readVaultReferenceId(secretRef);
   if (!referenceId)
@@ -257,17 +253,11 @@ export async function revokeVaultProviderCredential(
       'Provider secret reference cannot be revoked through Vault.'
     );
   const backend = input.vaultBackend();
-  const health = backend.health().state;
-  if (health !== 'available')
-    throw new VaultBackendError(
-      health === 'locked' ? 'vault-locked' : 'backend-unavailable',
-      'Vault backend is not available.'
-    );
   try {
-    if (!(await isServerProviderKey(input.coreDb, backend, referenceId))) {
+    if (!(await isServerProviderKey(input.coreDb, referenceId))) {
       throw new Error('Vault storage requires inspection.');
     }
-    await revokeVaultReference(input.coreDb, { referenceId });
+    await revokeVaultReference(input.coreDb, { referenceId, actor });
   } catch (cause) {
     if (isUnknownVaultEnd(cause)) throw new VaultChangeUnknownError({ cause });
     throw new VaultBackendError(

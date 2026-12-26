@@ -71,7 +71,7 @@ export function isServerMcpReference(
 
 /**
  * Whether Core has an active shared tool credential for this open Vault. It says nothing of its secret:
- * `isUsableSecret` and each use ask the files for that.
+ * `isUsableSecret` and each use ask the Vault for that.
  */
 export const isActiveServerMcpReference = (
   backend: VaultBackend,
@@ -79,9 +79,7 @@ export const isActiveServerMcpReference = (
 ): boolean =>
   backend.health().state === 'available' &&
   isServerMcpReference(reference) &&
-  reference.status === 'active' &&
-  reference.backendKind === backend.kind &&
-  reference.backendLocator === `${backend.kind}://server/vault/${reference.referenceId}`;
+  reference.status === 'active';
 
 /** Classifies the existing Server Gateway grant partition without strengthening revocation to active-only. */
 export function isServerMcpGrant(value: VaultGrantRecord | null): value is VaultGrantRecord & {

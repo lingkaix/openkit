@@ -248,7 +248,6 @@ async function createKeyHandoverHarness(baseUrl: string, routes = [leaf('primary
   const fixture = await createWorkspaceFixture([userId]);
   const { dataRoot, workspaceId } = fixture;
   const vault = createVaultUnlockState({
-    backendKind: 'encrypted-file',
     dataRoot,
     now: () => new Date().toISOString(),
   });
@@ -258,19 +257,20 @@ async function createKeyHandoverHarness(baseUrl: string, routes = [leaf('primary
     await fixture.close();
   });
 
+  const vaultActor = { kind: 'system', id: 'core', responsibleUserId: null } as const;
   const storeServerKey = async (material: string): Promise<VaultReferenceRecord> => {
     const referenceId = allocateEntityId('vault');
     let record!: VaultReferenceRecord;
     await vault
       .backend()
-      .store({ referenceId, material, metadata: { ownerScope: 'server' } }, async () => {
+      .store({ referenceId, material, metadata: { ownerScope: 'server' } }, async (_v, sealed) => {
         const { reference } = await createVaultReferenceOffMain(dataRoot, {
           referenceId,
           ownerScope: 'server',
           displayName: 'Provider API key',
           secretKind: 'provider-api-key',
-          backendKind: 'encrypted-file',
-          backendLocator: `encrypted-file://server/vault/${referenceId}`,
+          sealed,
+          actor: vaultActor,
         });
         record = reference;
         return reference;
@@ -284,11 +284,12 @@ async function createKeyHandoverHarness(baseUrl: string, routes = [leaf('primary
     material: string
   ): Promise<VaultReferenceRecord> => {
     let updated!: VaultReferenceRecord;
-    await vault.backend().rotate({ reference, material }, async (currentVersion) => {
+    await vault.backend().rotate({ reference, material }, async (currentVersion, sealed) => {
       updated = await advanceVaultReferenceOffMain(dataRoot, {
         referenceId: reference.referenceId,
         currentVersion,
         expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
+        sealed,
       });
       return updated;
     });
@@ -297,7 +298,7 @@ async function createKeyHandoverHarness(baseUrl: string, routes = [leaf('primary
   };
 
   const revokeServerKey = async (referenceId: string): Promise<void> => {
-    await revokeVaultReference({ dataRoot }, { referenceId });
+    await revokeVaultReference({ dataRoot }, { referenceId, actor: vaultActor });
   };
 
   const initialRef = await storeServerKey(`fixture-provider-key-old-${randomUUID()}`);

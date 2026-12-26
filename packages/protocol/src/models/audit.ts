@@ -151,7 +151,9 @@ export const KernelAuditEvidenceSchema = z.discriminatedUnion('kind', [
       .max(128),
     contentDigests: z.array(PolicyDigestV1Schema).max(8),
   }),
-  z.object({ kind: z.literal('vault.admin'), backendKind: z.literal('encrypted-file') }).strict(),
+  z
+    .object({ kind: z.literal('vault.admin'), backendKind: z.literal('encrypted-file').optional() })
+    .strict(),
 ]);
 
 const AuditEventBaseSchema = z

@@ -30,6 +30,7 @@ import { vaultCopy } from '../vault/vault-copy.js';
 import { controlStoreFor } from './control-store.js';
 import { coreDbPath } from './fs-layout.js';
 import { applyNativeScopeMigrations, SPLIT_STORAGE_DB_PATHS } from './migrate.js';
+import { rewindSqliteDatabaseToMigration } from './test-support/drizzle-rewind.js';
 import { restoreWorkspaceRecords } from './workspace-copy.js';
 
 /*
@@ -1496,21 +1497,14 @@ describe('durable emergency withdrawal stop wishes', () => {
     await core.stop();
     await host.disconnect();
 
-    // Rewind the archived Workspace database to pre-0002 (no stop_requested_at column or partial index).
+    // Rewind the archived Workspace database strictly before `vault_use_stop_requested_at`
+    // using the shared SQL-comparing helper so later migrations never require manual updates here.
     const archivedDbPath = activeWorkspaceDbPath(core.dataRoot, archivedWs.id);
-    const rewindDb = new Database(archivedDbPath);
-    try {
-      rewindDb.pragma('busy_timeout = 5000');
-      rewindDb.exec('BEGIN');
-      rewindDb.exec('DROP INDEX IF EXISTS `vault_use_records_open_stop_wish_idx`');
-      rewindDb.exec('ALTER TABLE `vault_use_records` DROP COLUMN `stop_requested_at`');
-      rewindDb.exec('ALTER TABLE `permission_decisions` DROP COLUMN `evaluated_rules_json`');
-      rewindDb.exec('DELETE FROM __drizzle_migrations WHERE created_at >= 1798350000000');
-      rewindDb.exec('COMMIT');
-      rewindDb.pragma('wal_checkpoint(TRUNCATE)');
-    } finally {
-      rewindDb.close();
-    }
+    rewindSqliteDatabaseToMigration(archivedDbPath, {
+      scope: 'workspace',
+      beforeTagSuffix: 'vault_use_stop_requested_at',
+      droppedColumnDefaults: { backend_kind: 'encrypted-file' },
+    });
 
     const beforeCheck = new Database(archivedDbPath, { readonly: true });
     try {

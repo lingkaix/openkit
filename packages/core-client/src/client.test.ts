@@ -806,7 +806,6 @@ function accessTokenRecord(overrides: Record<string, unknown> = {}) {
 /** Returns one redacted vault admin status fixture. */
 function vaultAdminStatus(state = 'available') {
   return {
-    backendKind: 'encrypted-file',
     diagnostic: `Vault backend is ${state}.`,
     state,
   };
@@ -1085,7 +1084,6 @@ function workspaceVaultUseRecordsResponse() {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         vaultReferenceId: 'vault_00000000-0000-7f73-bffa-d96a61ee4d70',
         materialVersion: 1,
-        backendKind: 'encrypted-file',
         resolvingPath: 'grant',
         grantId: 'grant_00000000-0000-7fe9-9377-b84721e910b4',
         planId: null,
@@ -1187,7 +1185,6 @@ function serverVaultUseRecordsResponse() {
         workspaceId: null,
         vaultReferenceId: 'vault_00000000-0000-7c76-ac2c-1aa2ef4a94c5',
         materialVersion: 1,
-        backendKind: 'encrypted-file',
         resolvingPath: 'provider',
         grantId: null,
         planId: null,
@@ -2876,7 +2873,6 @@ describe('createCoreClient', () => {
       'POST /api/app/operations/workspace.export': { body: workspaceExportResponse() },
       'POST /api/app/operations/vault.reference-rebind': {
         body: {
-          backendKind: 'encrypted-file',
           currentVersion: 1,
           ownerScope: 'workspace',
           referenceId: 'vault_00000000-0000-7f9a-ae09-1112bc878c49',
@@ -2889,7 +2885,6 @@ describe('createCoreClient', () => {
         body: {
           items: [
             {
-              backendKind: 'encrypted-file',
               currentVersion: 0,
               ownerScope: 'workspace',
               referenceId: 'vault_00000000-0000-7f9a-ae09-1112bc878c49',
@@ -3970,7 +3965,6 @@ describe('createCoreClient', () => {
     });
 
     await expect(client.operations['vault.status']({})).resolves.toMatchObject({
-      backendKind: 'encrypted-file',
       state: 'locked',
     });
     await expect(client.operations['vault.unlock']({})).resolves.toMatchObject({
@@ -5664,7 +5658,6 @@ describe('createCoreClient', () => {
 describe('workspace secret client', () => {
   it('posts secret input only in request bodies and validates redacted lifecycle results', async () => {
     const reference = {
-      backendKind: 'encrypted-file',
       currentVersion: 1,
       ownerScope: 'workspace',
       referenceId: 'vault_00000000-0000-7be8-b8c8-3d3005ec3f3c',

@@ -29,9 +29,7 @@ import {
   isUnknownVaultEnd,
   type VaultBackend,
   VaultBackendError,
-  VaultChangeUnpublishedError,
   type VaultReferenceInventoryEntry,
-  VaultUnlockRequiredError,
 } from '../vault/vault-backend.js';
 import { vaultCredentialWriterOf } from '../vault/vault-native-codecs.js';
 import {
@@ -40,7 +38,6 @@ import {
   revokeVaultReference,
   type VaultReferenceRecord,
 } from '../vault/vault-references.js';
-import { getVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 
 import {
@@ -150,8 +147,7 @@ type ProviderSubscriptionAccountErrorCode =
   | 'provider_subscription_projection_failed'
   | 'provider_subscription_codex_request_invalid'
   | 'provider_subscription_reset_conflict'
-  | 'recovery_required'
-  | 'vault_unlock_required';
+  | 'recovery_required';
 
 /** Stable provider and account-slot identity. */
 export interface ProviderSubscriptionAccountPair {
@@ -326,8 +322,6 @@ type PairInspection =
       readonly kind: 'live';
       /** Durable account authority. */
       readonly record: ProviderSubscriptionAccountRecord;
-      /** Exact live backend inventory row. */
-      readonly entry: VaultReferenceInventoryEntry;
       /** Exact active Core reference row. */
       readonly coreReference: VaultReferenceRecord;
     }
@@ -336,8 +330,6 @@ type PairInspection =
       readonly kind: 'ended';
       /** Durable account authority. */
       readonly record: ProviderSubscriptionAccountRecord;
-      /** What the files say about it. */
-      readonly entry: VaultReferenceInventoryEntry;
       /** Exact active-or-revoked Core reference row. */
       readonly coreReference: VaultReferenceRecord;
     }
@@ -346,8 +338,6 @@ type PairInspection =
       readonly kind: 'unpublished';
       /** Durable account authority. */
       readonly record: ProviderSubscriptionAccountRecord;
-      /** Exact live material or a tombstone awaiting Core revocation. */
-      readonly entry: VaultReferenceInventoryEntry;
       /** Exact active Core reference row. */
       readonly coreReference: VaultReferenceRecord;
     }
@@ -356,15 +346,8 @@ type PairInspection =
       readonly kind: 'missing-material';
       /** Durable account authority. */
       readonly record: ProviderSubscriptionAccountRecord;
-      /** Exact Core row when the legacy publisher reached Core insertion. */
-      readonly coreReference: VaultReferenceRecord | null;
+      readonly coreReference: null;
     };
-
-/** What the files and Core say about one credential of an account. */
-interface AccountEntry {
-  readonly entry: VaultReferenceInventoryEntry;
-  readonly coreReference: VaultReferenceRecord;
-}
 
 /** Cached pair runtime generation used to invalidate released handles. */
 interface PairHandleState {
@@ -1176,15 +1159,10 @@ export class ProviderSubscriptionAccountManager {
           inventory
         ).catch(() => null);
         // A change of this account can run beside this list. Behind it, the account must agree.
-        if (!inspection || !isListed(inspection))
+        if (!inspection || inspection.kind === 'ended' || inspection.kind === 'missing-material')
           inspection = await this.withPairFence(pair, () => this.inspectPair(pair, true));
-        if (!isListed(inspection)) {
-          const failure = normalizeAccountError(await this.closedAccountError(inspection));
-          const record = await this.readAccount(pair);
-          // An account that only waits for an unlock hides no other one.
-          if (failure.code !== 'vault_unlock_required' || !record) throw failure;
-          accounts.push(unavailableAccount(record, failure.message));
-        } else if (inspection.kind !== 'absent') accounts.push(this.accountSnapshot(inspection));
+        if (inspection.kind === 'missing-material') throw await this.closedAccountError(inspection);
+        if (inspection.kind !== 'absent') accounts.push(this.accountSnapshot(inspection));
       }
 
       return accounts;
@@ -1353,7 +1331,7 @@ export class ProviderSubscriptionAccountManager {
             }
           });
         })
-        .catch(async (error: unknown) => {
+        .catch(async () => {
           if (!login.interaction) {
             await this.clearPreAcceptLogin(exactPair, state, login);
             return;
@@ -1361,11 +1339,7 @@ export class ProviderSubscriptionAccountManager {
           await this.withPairFence(exactPair, async () => {
             if (state.login === login && !login.settling) {
               state.login = null;
-              // A sign-in that is stored did not fail. The account itself says what it waits for.
-              state.loginError =
-                normalizeAccountError(error).code === 'vault_unlock_required'
-                  ? null
-                  : 'Provider subscription login failed.';
+              state.loginError = 'Provider subscription login failed.';
             }
           });
         });
@@ -1394,7 +1368,8 @@ export class ProviderSubscriptionAccountManager {
   ): Promise<ProviderSubscriptionAccountLifecycleSnapshot> {
     const exactPair = this.requirePair(pair);
     const admitted = await this.withPairFence(exactPair, async () => {
-      this.requireExistingOrdinaryInspection(await this.inspectPair(exactPair));
+      const inspection = await this.inspectPair(exactPair, true);
+      if (inspection.kind !== 'ended') this.requireExistingOrdinaryInspection(inspection);
       const state = await this.pairHandleInsideFence(exactPair);
       const login = state.login;
       if (!login) {
@@ -1443,8 +1418,7 @@ export class ProviderSubscriptionAccountManager {
           const failure = normalizeAccountError(error);
           if (
             failure.code !== 'provider_subscription_vault_locked' &&
-            failure.code !== 'provider_subscription_vault_unavailable' &&
-            failure.code !== 'vault_unlock_required'
+            failure.code !== 'provider_subscription_vault_unavailable'
           ) {
             throw error;
           }
@@ -1622,7 +1596,11 @@ export class ProviderSubscriptionAccountManager {
           throw persistenceError();
         }
 
-        const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(pair));
+        const classified = await this.inspectPair(pair, isLogin && !!state.login);
+        const inspection =
+          classified.kind === 'ended'
+            ? classified
+            : this.requireExistingOrdinaryInspection(classified);
         const current =
           inspection.kind === 'live'
             ? versionedCredential(
@@ -1651,8 +1629,9 @@ export class ProviderSubscriptionAccountManager {
               () =>
                 this.currentBackend().rotate(
                   { reference: coreReference, material: serializeOAuthCredential(credential) },
-                  (currentVersion) =>
+                  (currentVersion, sealed) =>
                     advanceActiveVaultReferenceVersion(this.coreDb, {
+                      sealed,
                       currentVersion,
                       expectedWriterGeneration: vaultCredentialWriterOf(coreReference).generation,
                       now: this.now,
@@ -1668,6 +1647,8 @@ export class ProviderSubscriptionAccountManager {
           }
         }
 
+        // Keep a waiting value until the replacement sign-in has actually succeeded.
+        if (inspection.kind === 'ended') await this.removeCredential(pair, inspection, true);
         return this.withLifecycleAudit('provider_subscription.credential.store', pair, async () => {
           const referenceId = this.createReferenceId();
           if (!isEntityId('vault', referenceId))
@@ -1676,19 +1657,21 @@ export class ProviderSubscriptionAccountManager {
             throw persistenceError();
           }
 
-          // The account names a credential that is stored, also when its files could not follow.
-          let unpublished: VaultChangeUnpublishedError | undefined;
           try {
-            const stored = this.currentBackend().store(
+            const reference = await this.currentBackend().store(
               {
                 material: serializeOAuthCredential(credential),
                 metadata: { ownerScope: 'server', providerSubscriptionAccount: pair },
                 referenceId,
               },
-              async () => {
+              async (_version, sealed) => {
                 const created = await createVaultReferenceWithInsertEvidence(this.coreDb, {
-                  backendKind: 'encrypted-file',
-                  backendLocator: `encrypted-file://server/vault/${referenceId}`,
+                  sealed,
+                  actor: this.credentialAudit.getStore()?.actor ?? {
+                    kind: 'system',
+                    id: 'core',
+                    responsibleUserId: null,
+                  },
                   displayName: VAULT_REFERENCE_DISPLAY_NAME,
                   now: this.now,
                   ownerScope: 'server',
@@ -1700,16 +1683,10 @@ export class ProviderSubscriptionAccountManager {
                 return created.reference;
               }
             );
-            const reference = await stored.catch((error: unknown) => {
-              if (!(error instanceof VaultChangeUnpublishedError)) throw error;
-              unpublished = error;
-              return error.reference;
-            });
             await this.writeLoggedInProjection({
               ...inspection.record,
               vaultReferenceId: referenceId,
             });
-            if (unpublished) throw unpublished;
             return versionedCredential(credential, reference);
           } finally {
             if (isLogin) this.advanceLoginGeneration(pair);
@@ -2020,7 +1997,7 @@ export class ProviderSubscriptionAccountManager {
    * @returns Sanitized account with observations only for its exact live material version.
    */
   private accountSnapshot(
-    inspection: Extract<PairInspection, { kind: 'live' | 'unbound' | 'unpublished' }>,
+    inspection: Extract<PairInspection, { kind: 'live' | 'unbound' | 'unpublished' | 'ended' }>,
     record = inspection.record
   ): ProviderSubscriptionAccountSnapshot {
     const state = this.handles.get(pairKey(record));
@@ -2029,6 +2006,11 @@ export class ProviderSubscriptionAccountManager {
         ? `${inspection.coreReference.referenceId}:${inspection.coreReference.currentVersion}`
         : undefined;
     if (state?.observation && state.observation.version !== version) state.observation = undefined;
+    if (inspection.kind === 'ended')
+      return unavailableAccount(
+        record,
+        'The stored credential is unavailable. Sign in again or remove the account.'
+      );
     const account = snapshot(record, inspection.kind === 'live' ? 'logged_in' : 'logged_out');
     if (!state?.observation) return account;
     const { version: _version, ...observation } = state.observation;
@@ -2056,8 +2038,8 @@ export class ProviderSubscriptionAccountManager {
     pair: ProviderSubscriptionAccountPair,
     allowUnpublished = false
   ): Promise<ProviderSubscriptionAccountSnapshot> {
-    const classified = await this.inspectPair(pair, allowUnpublished);
-    if (allowUnpublished && classified.kind === 'unpublished') {
+    const classified = await this.inspectPair(pair, true);
+    if (classified.kind === 'ended' || (allowUnpublished && classified.kind === 'unpublished')) {
       return this.accountSnapshot(classified);
     }
     const inspection = this.requireExistingOrdinaryInspection(classified);
@@ -2108,10 +2090,16 @@ export class ProviderSubscriptionAccountManager {
         const { currentVersion, referenceId } = coreReference;
         await endUsesAfter(
           async () => {
-            const revoked =
-              coreReference.status === 'active'
-                ? await revokeVaultReference(this.coreDb, { now: this.now, referenceId })
-                : coreReference;
+            const revoked = await revokeVaultReference(this.coreDb, {
+              now: this.now,
+              referenceId,
+              providerSubscriptionAccount: pair,
+              actor: this.credentialAudit.getStore()?.actor ?? {
+                kind: 'system',
+                id: 'core',
+                responsibleUserId: null,
+              },
+            });
             if (
               revoked.status !== 'revoked' ||
               revoked.currentVersion !== currentVersion ||
@@ -2156,14 +2144,14 @@ export class ProviderSubscriptionAccountManager {
       !allowRemovalState &&
       inspection.kind !== 'absent' &&
       inspection.kind !== 'unbound' &&
-      (inspection.kind !== 'live' || isBehind(inspection))
+      inspection.kind !== 'live'
     ) {
       throw await this.closedAccountError(inspection);
     }
     return inspection;
   }
 
-  /** Why nobody can use this account: its files did not follow a change yet, or they are wrong. */
+  /** What the Vault can prove about an incomplete sign-in or a withdrawn account. */
   private async closedAccountError(inspection: PairInspection): Promise<Error> {
     const reference = 'coreReference' in inspection ? inspection.coreReference : null;
     if (reference?.status !== 'active' || inspection.kind === 'ended') return persistenceError();
@@ -2186,84 +2174,50 @@ export class ProviderSubscriptionAccountManager {
     record: ProviderSubscriptionAccountRecord | null,
     inventory: readonly VaultReferenceInventoryEntry[]
   ): Promise<PairInspection> {
-    const entries: AccountEntry[] = [];
-    for (const entry of inventory)
-      if (samePair(entry.providerSubscriptionAccount, pair))
-        entries.push({
-          entry,
-          coreReference: await this.requireExactCoreReference(entry.referenceId),
-        });
+    const entries: VaultReferenceRecord[] = [];
+    for (const { reference, providerSubscriptionAccount } of inventory) {
+      if (!samePair(providerSubscriptionAccount, pair)) continue;
+      if (!isExactCoreReference(reference, reference.referenceId)) throw persistenceError();
+      entries.push(reference);
+    }
 
     if (!record) {
       this.assertCompletedHistory(entries);
       return { kind: 'absent' };
     }
 
-    if (!record.vaultReferenceId) {
-      return this.classifyUnboundPair(record, entries, inventory);
-    }
-
-    const [current, ...repeated] = entries.filter(
-      ({ entry }) => entry.referenceId === record.vaultReferenceId
-    );
-    if (repeated.length > 0) throw persistenceError();
-    this.assertCompletedHistory(entries.filter((entry) => entry !== current));
-    if (current) {
-      const { coreReference, entry } = current;
-      // Core decides. Files that are ahead of it hold a version that nobody can prove.
-      const isLive =
-        coreReference.status === 'active' &&
-        !entry.revoked &&
-        entry.currentVersion <= coreReference.currentVersion;
-      return { ...current, kind: isLive ? 'live' : 'ended', record };
-    }
-
-    // Whole inventory can omit R only when the backend proves its physical absence.
     const referenceId = record.vaultReferenceId;
-    if (!inventory.some((entry) => entry.referenceId === referenceId)) {
-      await this.assertNoCompetingBinding(pair, referenceId);
-      const coreReference = await getVaultReferenceOffMain(
-        this.coreDb.dataRoot,
-        { ownerScope: 'server' },
-        referenceId
-      );
-      if (
-        coreReference &&
-        (!isExactCoreReference(coreReference, referenceId) ||
-          coreReference.currentVersion !== 1 ||
-          (coreReference.status !== 'active' && coreReference.status !== 'revoked'))
-      ) {
+    if (!referenceId) {
+      // A sign-in can stop after creating the credential and before naming it in the account.
+      const [first, ...others] = entries.filter((reference) => reference.status !== 'revoked');
+      if (!first) return { kind: 'unbound', record };
+      if (others.length || first.status !== 'active' || first.currentVersion !== 1)
         throw persistenceError();
-      }
-      return { coreReference, kind: 'missing-material', record };
+      await this.assertNoCompetingBinding(pair, first.referenceId);
+      return { kind: 'unpublished', coreReference: first, record };
     }
 
-    throw persistenceError();
-  }
+    const current = entries.find((reference) => reference.referenceId === referenceId);
+    this.assertCompletedHistory(entries.filter((reference) => reference !== current));
+    if (current)
+      return {
+        coreReference: current,
+        kind: current.status === 'active' ? 'live' : 'ended',
+        record,
+      };
 
-  /** Joins an unbound account to completed history and at most one unpublished first version. */
-  private async classifyUnboundPair(
-    record: ProviderSubscriptionAccountRecord,
-    entries: readonly AccountEntry[],
-    inventory: readonly VaultReferenceInventoryEntry[]
-  ): Promise<Extract<PairInspection, { kind: 'unbound' | 'unpublished' }>> {
-    let unpublished: Extract<PairInspection, { kind: 'unpublished' }> | undefined;
-    for (const { entry, coreReference } of entries) {
-      const { referenceId } = entry;
-      if (coreReference.status === 'revoked') continue;
-      if (
-        unpublished ||
-        coreReference.status !== 'active' ||
-        coreReference.currentVersion !== entry.currentVersion ||
-        !isExactInitialEntry(entry, referenceId, record) ||
-        inventory.some((candidate) => candidate !== entry && candidate.referenceId === referenceId)
-      ) {
-        throw persistenceError();
-      }
-      await this.assertNoCompetingBinding(record, referenceId);
-      unpublished = { coreReference, entry, kind: 'unpublished', record };
-    }
-    return unpublished ?? { kind: 'unbound', record };
+    // Before the value moves, only the account record may know the slot. It proves
+    // which unavailable credential can be withdrawn, never which value to open.
+    const earlier = inventory.find(({ reference }) => reference.referenceId === referenceId);
+    if (
+      earlier &&
+      (earlier.providerSubscriptionAccount || !isExactCoreReference(earlier.reference, referenceId))
+    )
+      throw persistenceError();
+    await this.assertNoCompetingBinding(pair, referenceId);
+    return earlier
+      ? { coreReference: earlier.reference, kind: 'ended', record }
+      : { coreReference: null, kind: 'missing-material', record };
   }
 
   /** Refuses recovery when any other account can claim the same reference. */
@@ -2282,28 +2236,9 @@ export class ProviderSubscriptionAccountManager {
     }
   }
 
-  /** Requires that Core has withdrawn every earlier credential. The files are only erased after that. */
-  private assertCompletedHistory(entries: readonly AccountEntry[]): void {
-    if (entries.some(({ coreReference }) => coreReference.status !== 'revoked'))
-      throw persistenceError();
-  }
-
-  /**
-   * Reads the exact Core reference and validates all provider-subscription fields.
-   *
-   * @param referenceId Internal Vault reference id.
-   * @returns Exact Core reference row.
-   */
-  private async requireExactCoreReference(referenceId: string): Promise<VaultReferenceRecord> {
-    const reference = await getVaultReferenceOffMain(
-      this.coreDb.dataRoot,
-      { ownerScope: 'server' },
-      referenceId
-    );
-    if (!reference || !isExactCoreReference(reference, referenceId)) {
-      throw persistenceError();
-    }
-    return reference;
+  /** Every earlier credential of this pair must have ended. */
+  private assertCompletedHistory(entries: readonly VaultReferenceRecord[]): void {
+    if (entries.some((reference) => reference.status !== 'revoked')) throw persistenceError();
   }
 
   /**
@@ -2352,17 +2287,8 @@ export class ProviderSubscriptionAccountManager {
     return this.currentBackend().listReferences();
   }
 
-  /**
-   * Returns the current backend after verifying its supported concrete kind.
-   *
-   * @returns Current dynamic encrypted-file backend.
-   */
   private currentBackend(): VaultBackend {
-    const backend = this.vaultBackend();
-    if (backend.kind !== 'encrypted-file') {
-      throw persistenceError();
-    }
-    return backend;
+    return this.vaultBackend();
   }
 
   /**
@@ -2427,7 +2353,7 @@ export class ProviderSubscriptionAccountManager {
    */
   private async recordRefreshFailure(
     pair: ProviderSubscriptionAccountPair,
-    inspection: Extract<PairInspection, { kind: 'unbound' | 'live' }>,
+    inspection: Extract<PairInspection, { kind: 'unbound' | 'live' | 'ended' }>,
     state: PairHandleState,
     errorClass: ProviderSubscriptionRefreshErrorClass
   ): Promise<void> {
@@ -2971,27 +2897,7 @@ function isExactCoreReference(reference: VaultReferenceRecord, referenceId: stri
     reference.workspaceId === null &&
     reference.userId === null &&
     reference.displayName === VAULT_REFERENCE_DISPLAY_NAME &&
-    reference.secretKind === VAULT_REFERENCE_SECRET_KIND &&
-    reference.backendKind === 'encrypted-file' &&
-    reference.backendLocator === `encrypted-file://server/vault/${referenceId}`
-  );
-}
-
-/** Checks authenticated inventory for a first-version server credential or its tombstone. */
-function isExactInitialEntry(
-  entry: VaultReferenceInventoryEntry,
-  referenceId: string,
-  pair: ProviderSubscriptionAccountPair
-): boolean {
-  return (
-    entry.referenceId === referenceId &&
-    entry.backendKind === 'encrypted-file' &&
-    entry.ownerScope === 'server' &&
-    entry.userId === undefined &&
-    entry.workspaceId === undefined &&
-    entry.currentVersion === 1 &&
-    entry.versionCount === 1 &&
-    samePair(entry.providerSubscriptionAccount, pair)
+    reference.secretKind === VAULT_REFERENCE_SECRET_KIND
   );
 }
 
@@ -3018,18 +2924,6 @@ function samePair(
 function pairKey(pair: ProviderSubscriptionAccountPair): string {
   return `${pair.subscriptionProviderId}\0${pair.accountSlotId}`;
 }
-
-/** Tells whether Core stored a later version than the files publish. */
-const isBehind = ({ entry, coreReference }: AccountEntry): boolean =>
-  entry.currentVersion < coreReference.currentVersion;
-
-/** Tells whether the state of an account is what a person sees of it. An absent one is left out. */
-const isListed = (
-  inspection: PairInspection
-): inspection is Exclude<PairInspection, { kind: 'ended' | 'missing-material' }> =>
-  inspection.kind !== 'ended' &&
-  inspection.kind !== 'missing-material' &&
-  !(inspection.kind === 'live' && isBehind(inspection));
 
 /** An account whose credential nobody can use now, with the reason. */
 const unavailableAccount = (
@@ -3173,15 +3067,6 @@ function normalizeAccountError(error: unknown): ProviderSubscriptionAccountError
       { cause: error }
     );
   }
-  if (
-    error instanceof VaultUnlockRequiredError ||
-    (error instanceof VaultBackendError && error.code === 'unlock-required')
-  )
-    return new ProviderSubscriptionAccountError(
-      'vault_unlock_required',
-      'The credential of this account can be used after the Vault is unlocked again.',
-      { cause: error }
-    );
   if (error instanceof VaultBackendError) {
     if (error.code === 'vault-locked') {
       return vaultLockedError();

@@ -61,8 +61,23 @@ export const vaultGrants = sqliteTable(
     createdAt: text('created_at').notNull(),
     /** ISO timestamp when the grant expires. */
     expiresAt: text('expires_at'),
+    field: text('field'),
+    destination: text('destination'),
+    connectionId: text('connection_id'),
+    shareId: text('share_id'),
+    endedAt: text('ended_at'),
+    endedByJson: text('ended_by_json'),
+    endedReason: text('ended_reason'),
   },
   (table) => [
+    check(
+      'grants_endedBy_json',
+      sql`${table.endedByJson} IS NULL OR json_valid(${table.endedByJson})`
+    ),
+    check(
+      'grants_ending',
+      sql`(${table.endedAt} IS NULL) = (${table.endedByJson} IS NULL) AND (${table.endedAt} IS NULL) = (${table.endedReason} IS NULL)`
+    ),
     check('vault_grants_issuance_check', sql`${table.issuance} IN ('target', 'imported-history')`),
     index('vault_grants_reference_idx').on(table.vaultReferenceId, table.status),
     index('vault_grants_owner_idx').on(

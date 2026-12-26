@@ -10,7 +10,6 @@ import { surfaceById, surfacesInGroup } from '../../app/surfaces';
 const KEY = 'dGVzdC1vbmx5LW1hc3Rlci1rZXktbXVzdC1ub3QtbGVhaw==';
 const POISON = 'okt_FAKE_ce9b';
 const STATUS = {
-  backendKind: 'encrypted-file' as const,
   state: 'locked' as const,
   diagnostic: 'Vault is locked.',
   secret: POISON,
@@ -73,10 +72,10 @@ function expectSafeCaches(queryClient: QueryClient) {
   expect(bytes).not.toContain(POISON);
 }
 
-describe('Vault backend administration', () => {
+describe('Vault administration', () => {
   it('registers a Tier-A Settings Administration surface', () => {
     expect(surfaceById('vault-admin')).toMatchObject({
-      title: 'Vault backend',
+      title: 'Vault administration',
       path: '/settings/vault-admin',
       tier: 'A',
       nav: 'settings-admin',
@@ -110,7 +109,6 @@ describe('Vault backend administration', () => {
     expect(container.innerHTML).not.toContain(POISON);
     expectSafeCaches(queryClient);
     expect(queryClient.getQueryData(['settings', 'vault-admin'])).toEqual({
-      backendKind: 'encrypted-file',
       state: 'locked',
       diagnostic: 'Vault is locked.',
     });
@@ -353,7 +351,7 @@ it('keeps retained Vault status marked with the original fetch time after failur
   status.mockRejectedValueOnce(new ApiCallError(500, 'private'));
   await userEvent.click(screen.getByRole('button', { name: 'Refresh status' }));
   expect(
-    await screen.findByText("Couldn't refresh Vault backend status.", { exact: false })
+    await screen.findByText("Couldn't refresh Vault status.", { exact: false })
   ).toBeInTheDocument();
   expect(screen.getByText('Vault is locked.')).toBeInTheDocument();
   expect(within(page).getByText('Retained')).toBeInTheDocument();

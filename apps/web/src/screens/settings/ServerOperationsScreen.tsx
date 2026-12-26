@@ -21,7 +21,7 @@ const MAINTENANCE = [
   },
   {
     path: '/settings/vault-admin',
-    title: 'Vault backend and secrets',
+    title: 'Vault administration',
     hint: 'Inspect backend state and manage secrets for the selected Workspace.',
   },
   {

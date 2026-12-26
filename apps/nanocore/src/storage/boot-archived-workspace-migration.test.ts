@@ -30,6 +30,7 @@ import {
   workspaceRestorePredecessorDir,
 } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { rewindSqliteDatabaseToMigration } from './test-support/drizzle-rewind.js';
 import { coreTarget } from './workspace-target.js';
 
 const cleanupPaths: string[] = [];
@@ -73,55 +74,16 @@ const WORKSPACE_0001_DROPPED_TABLES = [
   'backend_workspace_handles',
 ] as const;
 
-function baselineCreateTableSql(tableName: string): string {
-  const baselineSql = readFileSync(join(WORKSPACE_DRIZZLE_DIR, '0000_baseline.sql'), 'utf8');
-  const statements = baselineSql.split('--> statement-breakpoint');
-  const found = statements.find((statement) =>
-    new RegExp(`CREATE\\s+TABLE\\s+[\\\`"]?${tableName}[\\\`"]?\\s*\\(`, 'i').test(statement)
-  );
-  if (!found) {
-    throw new Error(`Could not find baseline CREATE TABLE statement for ${tableName}.`);
-  }
-  return found.trim();
-}
-
 /**
  * Rewinds one stopped Workspace database from the current journal back to `0000_baseline`
- * while preserving all live rows, and checkpoints cleanly into the main SQLite file.
+ * by comparing against the real shipped SQL files while preserving all live rows.
  */
 function rewindWorkspaceDbToBaseline(dbPath: string): void {
-  const baselineWhen = WORKSPACE_JOURNAL.entries[0]!.when;
-  const db = new Database(dbPath, { fileMustExist: true });
-  try {
-    db.pragma('foreign_keys = OFF');
-    db.exec('BEGIN');
-    for (const trigger of WORKSPACE_0001_TRIGGERS) {
-      db.exec(`DROP TRIGGER IF EXISTS \`${trigger}\``);
-    }
-    for (const table of WORKSPACE_0001_DROPPED_TABLES) {
-      db.exec(baselineCreateTableSql(table));
-    }
-    db.exec('DROP INDEX IF EXISTS `vault_use_records_open_stop_wish_idx`');
-    const useColumns = db.prepare('PRAGMA table_info(`vault_use_records`)').all() as Array<{
-      readonly name: string;
-    }>;
-    if (useColumns.some((column) => column.name === 'stop_requested_at')) {
-      db.exec('ALTER TABLE `vault_use_records` DROP COLUMN `stop_requested_at`');
-    }
-    const evaluatedRules = db
-      .prepare(
-        "SELECT 1 FROM pragma_table_info('permission_decisions') WHERE name = 'evaluated_rules_json'"
-      )
-      .get();
-    if (evaluatedRules) {
-      db.exec('ALTER TABLE `permission_decisions` DROP COLUMN `evaluated_rules_json`');
-    }
-    db.prepare('DELETE FROM __drizzle_migrations WHERE created_at > ?').run(baselineWhen);
-    db.exec('COMMIT');
-    db.pragma('wal_checkpoint(TRUNCATE)');
-  } finally {
-    db.close();
-  }
+  rewindSqliteDatabaseToMigration(dbPath, {
+    scope: 'workspace',
+    throughTag: '0000_baseline',
+    droppedColumnDefaults: { backend_kind: 'encrypted-file' },
+  });
 }
 
 function readWorkspaceMigrationState(dbPath: string): {
@@ -129,6 +91,8 @@ function readWorkspaceMigrationState(dbPath: string): {
   readonly triggerNames: string[];
   readonly droppedTablesPresent: string[];
   readonly hasStopRequestedAt: boolean;
+  readonly hasVaultMaterial: boolean;
+  readonly hasMembershipId: boolean;
 } {
   const db = new Database(dbPath, { fileMustExist: true, readonly: true });
   try {
@@ -147,7 +111,19 @@ function readWorkspaceMigrationState(dbPath: string): {
       readonly name: string;
     }>;
     const hasStopRequestedAt = useColumns.some((column) => column.name === 'stop_requested_at');
-    return { migrationCount, triggerNames, droppedTablesPresent, hasStopRequestedAt };
+    const hasVaultMaterial = tables.has('vault_material');
+    const memberColumns = db.prepare('PRAGMA table_info(`workspace_members`)').all() as Array<{
+      readonly name: string;
+    }>;
+    const hasMembershipId = memberColumns.some((column) => column.name === 'membership_id');
+    return {
+      migrationCount,
+      triggerNames,
+      droppedTablesPresent,
+      hasStopRequestedAt,
+      hasVaultMaterial,
+      hasMembershipId,
+    };
   } finally {
     db.close();
   }
@@ -285,6 +261,8 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
     expect(beforeUpgrade.migrationCount).toBe(1);
     expect(beforeUpgrade.triggerNames).not.toContain('control_workspaces_single_owner_insert');
     expect(beforeUpgrade.droppedTablesPresent).toEqual([...WORKSPACE_0001_DROPPED_TABLES]);
+    expect(beforeUpgrade.hasVaultMaterial).toBe(false);
+    expect(beforeUpgrade.hasMembershipId).toBe(false);
 
     // Restart Core: boot preparation must migrate the archived Workspace and leave it clean at rest.
     core = await startCore({ dataRoot, mode: 'server', identified: true });
@@ -303,6 +281,8 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
       expect(afterUpgrade.triggerNames).toContain(trigger);
     }
     expect(afterUpgrade.droppedTablesPresent).toEqual([]);
+    expect(afterUpgrade.hasVaultMaterial).toBe(true);
+    expect(afterUpgrade.hasMembershipId).toBe(true);
 
     // Read while still archived.
     const listedWhileArchived = ok(

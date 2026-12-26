@@ -253,7 +253,7 @@ export function createVaultOperationImplementations(dependencies: {
   readonly stopWorkersOf?: StopWorkersOf | undefined;
   readonly replaceSecretFile?: ReplaceSecretFile | undefined;
   readonly vaultUnlockState?: VaultUnlockState | undefined;
-  readonly runtimeConfigManager?: RuntimeConfigManager | undefined;
+  readonly runtimeConfigManager: RuntimeConfigManager;
   readonly policyInterception?: PolicyInterception | undefined;
   readonly readRuntimePolicy?: (() => PolicyDocumentV1 | undefined) | undefined;
   readonly closeMcpCredentialGrants?: ((grantIds: readonly string[]) => Promise<void>) | undefined;
@@ -279,18 +279,9 @@ export function createVaultOperationImplementations(dependencies: {
     if (vaultUnlockState) administrationStates.set(vaultUnlockState, administrationState);
   }
   const { vaultUnlockFailuresByActor, providerApiKeyWrites } = administrationState;
-  const failClosedRuntimeConfig: Pick<RuntimeConfigManager, 'current'> = {
-    current: () =>
-      ({
-        openKitConfig: {},
-        workspaceConfigs: [],
-        agentManifests: [],
-      }) as unknown as ReturnType<RuntimeConfigManager['current']>,
-  };
-
   const viewerOf = (context: AdmittedOperationContext): CredentialHolderViewer => ({
     context,
-    runtimeConfig: dependencies.runtimeConfigManager ?? failClosedRuntimeConfig,
+    runtimeConfig: dependencies.runtimeConfigManager,
   });
 
   type HoldersAuditScope =
@@ -719,12 +710,16 @@ export function createVaultOperationImplementations(dependencies: {
         : undefined);
     switch (kind) {
       case 'reference-create':
-        return createVaultReferenceOffMain(coreDb!.dataRoot, record as CreateVaultReferenceInput);
+        return createVaultReferenceOffMain(coreDb!.dataRoot, {
+          ...(record as CreateVaultReferenceInput),
+          actor: context.actorRef,
+        });
       case 'reference-advance': {
         const input = record as ControlVaultMainInputMap['reference-advance'];
         return advanceVaultReferenceOffMain(coreDb!.dataRoot, {
           referenceId: input.referenceId,
           currentVersion: input.currentVersion,
+          sealed: input.sealed,
           expectedWriterGeneration: input.expectedWriterGeneration,
           ...(ownerHint ? { owner: ownerHint } : {}),
         });
@@ -741,6 +736,7 @@ export function createVaultOperationImplementations(dependencies: {
           readonly onStopWishMarkFailed?: ((error: unknown) => void) | undefined;
         };
         return revokeVaultReferenceOffMain(coreDb!.dataRoot, {
+          actor: context.actorRef,
           referenceId: input.referenceId,
           ...(ownerHint ? { owner: ownerHint } : {}),
           ...(input.markStopRequestedAt !== undefined
@@ -767,6 +763,7 @@ export function createVaultOperationImplementations(dependencies: {
       case 'grant-revoke': {
         const input = record as ControlVaultMainInputMap['grant-revoke'];
         return revokeVaultGrantOffMain(coreDb!.dataRoot, {
+          actor: context.actorRef,
           grantId: input.grantId,
           ...(ownerHint ? { owner: ownerHint } : {}),
         });
@@ -847,8 +844,7 @@ export function createVaultOperationImplementations(dependencies: {
   function vaultAdminStatus() {
     if (!vaultUnlockState) {
       return {
-        backendKind: 'encrypted-file' as const,
-        diagnostic: 'Vault backend is not configured.',
+        diagnostic: 'Vault is not configured.',
         state: 'unavailable' as const,
       };
     }
@@ -856,7 +852,6 @@ export function createVaultOperationImplementations(dependencies: {
     const health = vaultUnlockState.backend().health();
 
     return {
-      backendKind: health.kind,
       diagnostic: health.diagnostic,
       state: health.state,
     };
@@ -868,7 +863,7 @@ export function createVaultOperationImplementations(dependencies: {
    * @throws OperationError with the fixed unavailable refusal.
    */
   function vaultAdminUnavailableError(): never {
-    return vaultFailure('Vault backend is not configured.', 'vault_backend_unavailable', 503);
+    return vaultFailure('Vault is not configured.', 'vault_backend_unavailable', 503);
   }
 
   /**
@@ -954,7 +949,6 @@ export function createVaultOperationImplementations(dependencies: {
     await recordVaultAdminAuditEvent({
       action: input.action,
       actor: publicOperationActor(c),
-      backendKind: vaultUnlockState?.backend().kind ?? 'encrypted-file',
       coreDb: coreDb,
       errorCode: input.errorCode ?? null,
       outcome: input.outcome,
@@ -1277,7 +1271,8 @@ export function createVaultOperationImplementations(dependencies: {
         const owner = { ownerScope: 'workspace', workspaceId } as const;
         const { value } = await withdrawOrdinary(
           { grantId, workspaceId },
-          () => revokeVaultGrantOffMain(coreDb!.dataRoot, { grantId, owner }),
+          () =>
+            revokeVaultGrantOffMain(coreDb!.dataRoot, { grantId, owner, actor: context.actorRef }),
           { viewer: viewerOf(context) }
         );
         return value as WorkspaceVaultGrant;
@@ -1534,7 +1529,6 @@ export function createVaultOperationImplementations(dependencies: {
         coreDb,
         actor: publicOperationActor(c),
         action: `vault.workspace_${action}`,
-        backendKind: backend.kind,
         outcome,
         errorCode: outcome === 'unknown' ? 'recovery_required' : null,
         summary: {
@@ -1571,17 +1565,16 @@ export function createVaultOperationImplementations(dependencies: {
             material: input.material!,
             metadata: { ownerScope: 'workspace', workspaceId },
           },
-          async () => {
+          async (_version, sealed) => {
             const { inserted, reference } = await publicMutation(
               'reference-create',
               {
+                sealed,
                 referenceId,
                 ownerScope: 'workspace',
                 workspaceId,
                 secretKind: input.secretKind!,
                 displayName: input.secretKind!,
-                backendKind: backend.kind,
-                backendLocator: `${backend.kind}://workspace/${workspaceId}/vault/${referenceId}`,
               },
               c
             );
@@ -1672,10 +1665,11 @@ export function createVaultOperationImplementations(dependencies: {
       assertCoreMayRotateCredentialFamily(reference);
       const result = await backend.rotate(
         { reference, material: input.material! },
-        (currentVersion) =>
+        (currentVersion, sealed) =>
           publicMutation(
             'reference-advance',
             {
+              sealed,
               referenceId,
               currentVersion,
               expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
@@ -1868,27 +1862,22 @@ export function createVaultOperationImplementations(dependencies: {
         }
 
         const reference = await findVaultReferenceOffMain(coreDb.dataRoot, referenceId);
-        const [inventory] = await backend.listReferences({ ownerScope: 'server', referenceId });
-
-        // Files that Core has no reference for are not written over.
-        if (inventory && !reference) {
+        // A profile can name an existing ID. An earlier entry without its record stays for inspection.
+        if (!reference && backend.hasUnclaimedEntry(referenceId))
           return providerApiKeyError(
             c,
             'Provider API-key storage requires recovery.',
             'provider_api_key_recovery_required',
             409
           );
-        }
-
         if (!reference) {
           await backend.store(
             { material: input.apiKey, metadata: { ownerScope: 'server' }, referenceId },
-            async () => {
+            async (_version, sealed) => {
               const created = await publicMutation(
                 'reference-create',
                 {
-                  backendKind: backend.kind,
-                  backendLocator: `${backend.kind}://server/vault/${referenceId}`,
+                  sealed,
                   displayName: 'Provider API key',
                   ownerScope: 'server',
                   referenceId,
@@ -1909,10 +1898,8 @@ export function createVaultOperationImplementations(dependencies: {
           reference.userId === null &&
           reference.displayName === 'Provider API key' &&
           reference.secretKind === 'provider-api-key' &&
-          reference.backendKind === backend.kind &&
-          reference.backendLocator === `${backend.kind}://server/vault/${referenceId}` &&
           reference.status === 'active';
-        if (!isExactReference || inventory?.revoked)
+        if (!isExactReference)
           return providerApiKeyError(
             c,
             'Provider API-key storage requires recovery.',
@@ -1920,10 +1907,11 @@ export function createVaultOperationImplementations(dependencies: {
             409
           );
         assertCoreMayRotateCredentialFamily(reference);
-        await backend.rotate({ reference, material: input.apiKey }, (currentVersion) =>
+        await backend.rotate({ reference, material: input.apiKey }, (currentVersion, sealed) =>
           publicMutation(
             'reference-advance',
             {
+              sealed,
               currentVersion,
               expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
               referenceId,
@@ -2009,7 +1997,7 @@ export function createVaultOperationImplementations(dependencies: {
       rememberVaultUnlockFailure(c);
       try {
         const keyFilePath =
-          dependencies.runtimeConfigManager?.current().openKitConfig.vault?.encryptedFile
+          dependencies.runtimeConfigManager.current().openKitConfig.vault?.encryptedFile
             ?.keyFilePath;
         if (!keyFilePath) throw new Error('Vault unlock source is unavailable.');
         await unlockState.unlock({ keyFilePath });
@@ -2030,7 +2018,12 @@ export function createVaultOperationImplementations(dependencies: {
           summary: 'Vault unlock failed.',
         });
 
-        return vaultFailure('Vault unlock failed.', 'vault_unlock_failed', 400, error);
+        return vaultFailure(
+          error instanceof VaultBackendError ? error.reason : 'Vault unlock failed.',
+          'vault_unlock_failed',
+          400,
+          error
+        );
       }
     },
     'vault.bootstrap-codex-auth': async (input, c) => {
@@ -2095,16 +2088,16 @@ export function createVaultOperationImplementations(dependencies: {
               referenceId,
               metadata: { ownerScope: 'user', userId: actor.userId },
             },
-            async () => {
+            async (_version, sealed) => {
               await beforeSubmit();
               const result = await createVaultReferenceOffMain(coreDb!.dataRoot, {
+                sealed,
                 referenceId,
                 ownerScope: 'user',
                 userId: actor.userId,
+                actor: c.actorRef,
                 displayName: 'Codex harness Login',
                 secretKind: 'codex-auth-json',
-                backendKind: backend.kind,
-                backendLocator: `${backend.kind}://user/${actor.userId}/vault/${referenceId}`,
                 login: { provider: 'codex', accountId, quarantined: false },
               });
               return result.reference;
@@ -2174,12 +2167,11 @@ export function createVaultOperationImplementations(dependencies: {
             metadata: { ownerScope: 'workspace', workspaceId },
             referenceId,
           },
-          (currentVersion) =>
+          (currentVersion, sealed) =>
             publicMutation(
               'reference-rebind',
               {
-                backendKind: backend.kind,
-                backendLocator: `${backend.kind}://workspace/${workspaceId}/vault/${referenceId}`,
+                sealed,
                 currentVersion,
                 referenceId,
                 workspaceId,
@@ -2208,7 +2200,6 @@ export function createVaultOperationImplementations(dependencies: {
       try {
         const rebound = await recordVaultChange(rebind, record, { isUnrecorded: isVaultRefusal });
         return {
-          backendKind: rebound.backendKind,
           currentVersion: rebound.currentVersion,
           ownerScope: rebound.ownerScope,
           referenceId: rebound.referenceId,
@@ -2238,7 +2229,6 @@ export function createVaultOperationImplementations(dependencies: {
           workspaceId,
         })
       ).map((reference) => ({
-        backendKind: reference.backendKind,
         currentVersion: reference.currentVersion,
         ownerScope: reference.ownerScope,
         referenceId: reference.referenceId,
@@ -2533,7 +2523,6 @@ export function createVaultOperationImplementations(dependencies: {
         const evidence = prepareVaultAdminAudit({
           actor,
           action: 'vault.workspace_narrow-grant',
-          backendKind: vaultUnlockState.backend().kind,
           outcome: 'succeeded',
           summary:
             'Workspace Vault grant narrowed through replacement. Explicit binding update is required.',
@@ -2592,10 +2581,8 @@ function projectLogin(reference: VaultReferenceRecord): VaultLoginView {
 
 /** Select public metadata explicitly, excluding backend locators and display content; native Workspace creation and ownership checks establish the narrower type, and shared framing validates it. */
 function projectReference(reference: VaultReferenceRecord) {
-  const { backendKind, currentVersion, ownerScope, referenceId, secretKind, status, workspaceId } =
-    reference;
+  const { currentVersion, ownerScope, referenceId, secretKind, status, workspaceId } = reference;
   return {
-    backendKind,
     currentVersion,
     ownerScope,
     referenceId,

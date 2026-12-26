@@ -19,7 +19,7 @@ All provider calls go through the library pi-ai (`PiAiGatewayClient`), whose ver
 - Provider-native payloads remain private while public responses preserve the documented OpenAI-compatible contract and redaction rules.
 - `provider-subscription-account-store.ts` holds what Core last read of each account record, and `provider-subscription-account-steps.ts` uses the files on the file worker. The held records only answer whether an account can serve now; each use of an account reads its record again. A change waits while a copy of the whole deployment is made, and a change that failed is read again before Core says anything about it.
 
-- A credential of an account is stored, refreshed and removed through the Vault, where the commit of the Core reference decides (`../vault/README.md`). The account record follows it. When nobody knows whether a refreshed credential is stored, its Audit event says `unknown`.
+- A credential of an account is stored, refreshed and removed through the Vault, where the commit of the Core reference decides (`../vault/README.md`). The account record follows it. When the old value cannot move, the account record identifies the credential for withdrawal. Only that account appears unavailable. The operator can sign out, sign in again or remove it. When nobody knows whether a refreshed credential is stored, its Audit event says `unknown`.
 
 - Every five minutes the Gateway uses a limit reset that expires soon. One pass runs at a time, and an account that fails does not stop the pass. The Gateway ends only after a running pass, for at most 1.5 seconds; a reset that is cut there keeps an unknown outcome in the Audit.
 

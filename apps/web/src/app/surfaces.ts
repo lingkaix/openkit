@@ -430,7 +430,7 @@ export const SURFACES: Surface[] = [
   {
     id: 'vault-admin',
     accountSection: 'vault-admin',
-    title: 'Vault backend',
+    title: 'Vault administration',
     path: '/settings/vault-admin',
     tier: 'A',
     nav: 'settings-admin',

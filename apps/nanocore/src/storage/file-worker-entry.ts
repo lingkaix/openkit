@@ -106,7 +106,7 @@ import {
 } from '../runtime/agent-environment-snapshot-errors.js';
 import { readWorkerTranscript } from '../runtime/worker-transcript-reading.js';
 import { containsQueryInFields, parseSearchQuery } from '../search-text.js';
-import { removeSecretsOfWorkspaces } from '../vault/vault-encrypted-file-backend.js';
+import { removeSecretsOfWorkspaces } from '../vault/legacy-vault.js';
 import { runVaultStep, type VaultStepAnswer } from '../vault/vault-steps.js';
 import {
   sealDataRootBackup,

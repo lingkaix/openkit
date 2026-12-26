@@ -215,7 +215,6 @@ export async function previewMcpDiscovery(
           (grant.targetCapabilityId !== null && grant.targetCapabilityId !== 'mcp.list-tools') ||
           grant.allowedInjectionPaths.length !== 1 ||
           grant.allowedInjectionPaths[0] !== 'gateway-only' ||
-          reference.backendKind !== backend.kind ||
           (scope.kind === 'server' && !isActiveServerMcpReference(backend, reference))
         ) {
           throw new OperationError(

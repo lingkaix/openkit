@@ -51,7 +51,7 @@ describe('the use of limit resets that expire soon', () => {
   let vault: VaultUnlockState;
   let stopping: AbortController;
   let calls: ProviderCall[];
-  let intact: string;
+  let intact: Buffer;
 
   /** What the Audit says of one reset request. */
   const auditOf = async (account: string, redeemRequestId: string) => {
@@ -115,7 +115,7 @@ describe('the use of limit resets that expire soon', () => {
     });
     // Only the clock of the job stands still. All other waiting is real.
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
+    vault = createVaultUnlockState({ dataRoot });
     await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
     gateway = createGatewayModule({
       dataRoot,
@@ -136,7 +136,7 @@ describe('the use of limit resets that expire soon', () => {
         accountId: accountSlotId,
       }));
     }
-    intact = readFileSync(join(dataRoot, DAMAGED, 'account.json'), 'utf8');
+    intact = readFileSync(join(dataRoot, DAMAGED, 'account.json'));
     writeFileSync(join(dataRoot, DAMAGED, 'account.json'), '{"broken":true}\n');
   });
   afterEach(async () => {
@@ -237,83 +237,61 @@ describe('the use of limit resets that expire soon', () => {
       ({ action }) => action === 'provider_subscription.credential.rotate'
     );
     expect(rotations).toMatchObject([{ outcome: 'unknown', errorCode: 'recovery_required' }]);
-    // It was stored, so nobody gets the old one, and the next use after an unlock has it.
-    await expect(credentials.read(PROVIDER)).rejects.toMatchObject({
-      code: 'vault_unlock_required',
-    });
-    await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
+    // A lost reply cannot postpone a committed replacement.
     expect(await credentials.read(PROVIDER)).toMatchObject({ access: 'FAKE-refreshed' });
   });
 
-  // The anchors are A-VLT-7 and A-VLT-15 in docs/core/vault.md.
-  it.each(['store', 'rotate'] as const)(
-    'names the unlock after a credential is made with %s and its files cannot follow',
-    async (kind) => {
-      const accountSlotId = kind === 'store' ? 'd-new' : 'b-first';
-      const pair = { subscriptionProviderId: PROVIDER, accountSlotId } as const;
-      const accounts = gateway.providerSubscriptionAccountManager;
-      const damaged = join(fixture.dataRoot, DAMAGED, 'account.json');
-      writeFileSync(damaged, intact);
-      if (kind === 'store') {
-        await accounts.createAccount(pair);
-      }
-      const { credentials } = await accounts.getPairHandle(pair);
-      const { fileWorkerVault: ask } = await vi.importActual<
-        typeof import('../storage/file-worker-client.js')
-      >('../storage/file-worker-client.js');
-      vi.mocked(fileWorkerVault).mockImplementation(async (request, secrets) => {
-        if (request.kind !== 'publish') return ask(request, secrets);
-        throw new FileWorkerError('recovery_required', 'The file cannot be written.');
-      });
-      const waits = { code: 'vault_unlock_required' };
-      const change = credentials.modify(PROVIDER, async () => ({
-        type: 'oauth',
-        access: 'FAKE-new',
-        refresh: 'FAKE-refresh',
-        expires: Date.now() + 60 * 60_000,
-        accountId: accountSlotId,
-      }));
-      await expect(change).rejects.toMatchObject(waits);
-      vi.mocked(fileWorkerVault).mockReset();
-      const changes = (await listServerAuditEvents(fixture.dataRoot, CORE_CALLER)).filter(
-        ({ action, resource }) =>
-          action === `provider_subscription.credential.${kind}` && resource?.endsWith(accountSlotId)
+  // A-VLT-2. A stop after the credential commit can leave the earlier unbound account file.
+  it('finds an unfinished sign-in by provider and slot without choosing it for another account', async () => {
+    const { dataRoot } = fixture;
+    writeFileSync(join(dataRoot, DAMAGED, 'account.json'), intact);
+    const pair = { subscriptionProviderId: PROVIDER, accountSlotId: 'unfinished' } as const;
+    const accounts = gateway.providerSubscriptionAccountManager;
+    await accounts.createAccount(pair);
+    const path = join(
+      dataRoot,
+      'server/files/provider-subscriptions',
+      PROVIDER,
+      'accounts',
+      pair.accountSlotId,
+      'account.json'
+    );
+    const unbound = readFileSync(path);
+    const { credentials } = await accounts.getPairHandle(pair);
+    await credentials.modify(PROVIDER, async () => ({
+      type: 'oauth',
+      access: 'fixture-login',
+      refresh: 'fixture-refresh',
+      expires: Date.now() + 60 * 60_000,
+      accountId: pair.accountSlotId,
+    }));
+    writeFileSync(path, unbound);
+    vault.lock();
+    await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
+    const reopened = new ProviderSubscriptionAccountManager({
+      coreDb: { dataRoot },
+      vaultBackend: () => vault.backend(),
+      onReferenceRevoked: async () => {},
+    });
+    const entries = async () =>
+      (await vault.backend().listReferences()).filter(
+        (row) => row.providerSubscriptionAccount?.accountSlotId === pair.accountSlotId
       );
-      expect(changes).toMatchObject([{ outcome: 'succeeded' }]);
-      await expect(credentials.read(PROVIDER)).rejects.toMatchObject(waits);
-      await expect(credentials.list()).rejects.toMatchObject(waits);
-      // The list says the same as the account itself, and every other account stays as it was.
-      const listed = async () =>
-        Object.fromEntries(
-          (await accounts.listAccounts(PROVIDER)).map((account) => [account.accountSlotId, account])
-        );
-      const supplied = async () =>
-        (await gateway.observeSupply()).subscriptionAccounts.gatewayUnavailableReason(pair);
-      expect(await supplied()).toBe('subscription_vault_unavailable');
-      const { [accountSlotId]: waiting, ...others } = await listed();
-      expect(waiting).toMatchObject({
-        status: 'unavailable',
-        message: expect.stringContaining('unlocked again'),
-      });
-      expect(await accounts.getStatus(pair)).toEqual(waiting);
-      expect(Object.values(others)).toContainEqual(
-        expect.objectContaining({ status: 'logged_in' })
-      );
-      await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
-      expect(await credentials.read(PROVIDER)).toMatchObject({ access: 'FAKE-new' });
-      expect(await accounts.getStatus(pair)).toMatchObject({ status: 'logged_in' });
-      expect(await supplied()).toBeNull();
-      const { [accountSlotId]: usable, ...unchanged } = await listed();
-      expect(usable).toMatchObject({ status: 'logged_in' });
-      expect(unchanged).toEqual(others);
-      expect(await credentials.list()).toHaveLength(1);
-      // An account that contradicts itself is no waiting one, so it still closes the list.
-      writeFileSync(damaged, '{"broken":true}\n');
-      await expect(accounts.listAccounts(PROVIDER)).rejects.toMatchObject({
-        code: 'provider_subscription_persistence_failed',
-      });
-    }
-  );
+    const [live] = await entries();
+    expect(live).toMatchObject({
+      providerSubscriptionAccount: pair,
+      reference: { status: 'active' },
+    });
+    await reopened.deleteAccount(pair);
+    expect(await entries()).toMatchObject([
+      {
+        reference: { referenceId: live!.reference.referenceId, status: 'revoked' },
+        providerSubscriptionAccount: pair,
+      },
+    ]);
+    const other = await reopened.getPairHandle({ ...pair, accountSlotId: 'c-second' });
+    expect(await other.credentials.read(PROVIDER)).toMatchObject({ accountId: 'c-second' });
+  });
 
   // The anchor is A-VLT-13 in docs/core/vault.md.
   it.each(['file', 'record'] as const)(
@@ -352,8 +330,10 @@ describe('the use of limit resets that expire soon', () => {
         code: 'provider_subscription_account_not_found',
       });
       await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
-      const revoked = (await vault.backend().listReferences()).filter((one) => one.revoked);
-      expect(revoked.map(({ referenceId }) => referenceId)).toEqual([ended[0]]);
+      const revoked = (await vault.backend().listReferences()).filter(
+        (one) => one.reference.status === 'revoked'
+      );
+      expect(revoked.map(({ reference }) => reference.referenceId)).toEqual([ended[0]]);
     }
   );
 });

@@ -2,6 +2,7 @@ import type {
   AgentNativeEnvironmentResponse,
   RUNTIME_CONFIG_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
+import type { ActorRef } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
 import { INVALID_NATIVE_TLS_PAIR, LISTENER_TLS_PLAN_PATH } from '../native-listener-tls.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
@@ -22,7 +23,8 @@ export interface AgentNativeEnvironmentAdminService {
 /** Existing configuration owners; authority and request cancellation come from admitted context. */
 interface RuntimeConfigOperationServices {
   readonly filesForActor: (
-    actor: Actor
+    actor: Actor,
+    removalActor?: ActorRef
   ) => RuntimeConfigFileService | AsyncRuntimeConfigFileService;
   readonly manager: RuntimeConfigManager;
   readonly nativeEnvironment?: AgentNativeEnvironmentAdminService | undefined;
@@ -86,7 +88,9 @@ export function createRuntimeConfigOperationImplementations(
       }),
     'runtime.file-delete': (input, context) =>
       runConfigOperation(async () => {
-        await owner().filesForActor(publicOperationActor(context)).deleteFile(input);
+        await owner()
+          .filesForActor(publicOperationActor(context), context.actorRef)
+          .deleteFile(input);
         return null;
       }),
     'runtime.schemas': (_input, context) =>

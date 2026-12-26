@@ -1,11 +1,8 @@
 import { sql } from 'drizzle-orm';
-import { index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /** Durable vault reference ownership scopes. */
 export type VaultReferenceOwnerScope = 'server' | 'user' | 'workspace';
-
-/** Durable vault reference backend kinds. */
-export type VaultReferenceBackendKind = 'encrypted-file';
 
 /** Durable vault reference lifecycle statuses. */
 export type VaultReferenceStatus = 'active' | 'revoked' | 'unbound';
@@ -28,8 +25,6 @@ export const vaultReferences = sqliteTable(
     displayName: text('display_name').notNull(),
     /** Non-secret secret kind, such as provider-api-key or repository-token. */
     secretKind: text('secret_kind').notNull(),
-    /** Backend that owns the secret material. */
-    backendKind: text('backend_kind').$type<VaultReferenceBackendKind>().notNull(),
     /** Redacted backend locator, when a backend needs one. */
     backendLocator: text('backend_locator'),
     /** Reference lifecycle status. */
@@ -50,8 +45,36 @@ export const vaultReferences = sqliteTable(
     createdAt: text('created_at').notNull(),
     /** ISO timestamp for latest metadata update. */
     updatedAt: text('updated_at').notNull(),
+    fieldsJson: text('fields_json').notNull().default('[{"id":"value","type":"concealed"}]'),
+    workersMayHold: integer('workers_may_hold', { mode: 'boolean' }).notNull(),
+    peopleMaySee: integer('people_may_see', { mode: 'boolean' }).notNull().default(false),
+    destinationsJson: text('destinations_json'),
+    expiresAt: text('expires_at'),
+    createdByJson: text('created_by_json'),
+    endedAt: text('ended_at'),
+    endedByJson: text('ended_by_json'),
+    endedReason: text('ended_reason'),
+    subscriptionProviderId: text('subscription_provider_id'),
+    subscriptionAccountSlotId: text('subscription_account_slot_id'),
   },
   (table) => [
+    check('references_fields_json', sql`json_valid(${table.fieldsJson})`),
+    check(
+      'references_destinations_json',
+      sql`${table.destinationsJson} IS NULL OR json_valid(${table.destinationsJson})`
+    ),
+    check(
+      'references_createdBy_json',
+      sql`${table.createdByJson} IS NULL OR json_valid(${table.createdByJson})`
+    ),
+    check(
+      'references_endedBy_json',
+      sql`${table.endedByJson} IS NULL OR json_valid(${table.endedByJson})`
+    ),
+    check(
+      'references_ending',
+      sql`(${table.endedAt} IS NULL) = (${table.endedByJson} IS NULL) AND (${table.endedAt} IS NULL) = (${table.endedReason} IS NULL)`
+    ),
     index('vault_references_writer_idx')
       .on(table.referenceId)
       .where(sql`${table.credentialWriterJson} IS NOT NULL`),
@@ -61,6 +84,5 @@ export const vaultReferences = sqliteTable(
       table.userId,
       table.status
     ),
-    index('vault_references_backend_idx').on(table.backendKind, table.status),
   ]
 );

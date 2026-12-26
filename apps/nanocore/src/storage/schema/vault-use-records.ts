@@ -1,13 +1,8 @@
 import { sql } from 'drizzle-orm';
-import { index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
-
-import type { VaultReferenceBackendKind } from './vault-references.js';
+import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 /** Durable vault use ownership scopes. */
 export type VaultUseOwnerScope = 'server' | 'workspace';
-
-/** Durable vault use backend kinds. */
-export type VaultUseBackendKind = VaultReferenceBackendKind;
 
 /** Durable vault use resolution paths. */
 export type VaultUseResolvingPath = 'grant' | 'plan' | 'admin' | 'provider';
@@ -31,8 +26,6 @@ export const vaultUseRecords = sqliteTable(
     vaultReferenceId: text('vault_reference_id').notNull(),
     /** Secret material version resolved when known. */
     materialVersion: integer('material_version'),
-    /** Backend that resolved or attempted the use. */
-    backendKind: text('backend_kind').$type<VaultUseBackendKind>().notNull(),
     /** Path that triggered resolution. */
     resolvingPath: text('resolving_path').$type<VaultUseResolvingPath>().notNull(),
     /** Vault grant id when grant-based. */
@@ -55,8 +48,30 @@ export const vaultUseRecords = sqliteTable(
     usedAt: text('used_at').notNull(),
     /** ISO timestamp when emergency withdrawal requested stopping this holder; cleared once stop is proved. */
     stopRequestedAt: text('stop_requested_at'),
+    consumerWorkspaceId: text('consumer_workspace_id'),
+    shareId: text('share_id'),
+    field: text('field'),
+    injectionPath: text('injection_path'),
+    target: text('target'),
+    connectionId: text('connection_id'),
+    holderKind: text('holder_kind', { enum: ['worker', 'program', 'unknown'] }),
+    holderId: text('holder_id'),
+    holderPlaceJson: text('holder_place_json'),
+    deliveredAt: text('delivered_at'),
+    deliveryProofJson: text('delivery_proof_json'),
+    valueExpiresAt: text('value_expires_at'),
+    holderEndedAt: text('holder_ended_at'),
+    holderEndProof: text('holder_end_proof'),
   },
   (table) => [
+    check(
+      'use_records_holderPlace_json',
+      sql`${table.holderPlaceJson} IS NULL OR json_valid(${table.holderPlaceJson})`
+    ),
+    check(
+      'use_records_deliveryProof_json',
+      sql`${table.deliveryProofJson} IS NULL OR json_valid(${table.deliveryProofJson})`
+    ),
     index('vault_use_records_owner_idx').on(table.ownerScope, table.workspaceId, table.outcome),
     index('vault_use_records_reference_idx').on(
       table.vaultReferenceId,

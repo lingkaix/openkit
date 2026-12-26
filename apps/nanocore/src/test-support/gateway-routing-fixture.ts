@@ -110,7 +110,6 @@ export async function subscriptions(now = () => new Date().toISOString()) {
   const fixture = await createWorkspaceFixture([allocateEntityId('usr')]);
   const dataRoot = fixture.dataRoot;
   const vault = createVaultUnlockState({
-    backendKind: 'encrypted-file',
     dataRoot,
     now,
   });

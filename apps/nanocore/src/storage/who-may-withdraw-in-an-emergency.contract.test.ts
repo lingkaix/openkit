@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { PolicyInterception } from '../policy/interception.js';
@@ -47,7 +48,7 @@ beforeEach(async () => {
   fixture = await createLocalWorkspaceFixture();
   const { dataRoot, workspaceId, memberIds } = fixture;
   ensureConfigTemplateSurface(dataRoot);
-  vault = createVaultUnlockState({ backendKind: 'encrypted-file', dataRoot });
+  vault = createVaultUnlockState({ dataRoot });
   await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
   tokenId = allocateEntityId('tok');
   inServer(
@@ -63,16 +64,16 @@ beforeEach(async () => {
   const backend = vault.backend();
   await backend.store(
     { referenceId, material: 'FAKE-value', metadata: { ownerScope: 'workspace', workspaceId } },
-    async () =>
+    async (_version, sealed) =>
       (
         await createVaultReferenceOffMain(dataRoot, {
           referenceId,
           ownerScope: 'workspace',
           workspaceId,
+          actor: { kind: 'user', id: memberIds[0]! },
           displayName: 'Stored token',
           secretKind: 'github-token',
-          backendKind: backend.kind,
-          backendLocator: `${backend.kind}://workspace/${workspaceId}/vault/${referenceId}`,
+          sealed,
         })
       ).reference
   );
@@ -94,6 +95,7 @@ function withdraw(entry: OperationInvocationContext) {
   const { dataRoot, workspaceId } = fixture;
   const invoke = createOperationEngine(
     createVaultOperationImplementations({
+      runtimeConfigManager: createRuntimeConfigManager({ dataRoot }),
       coreDb: { dataRoot },
       dataRoot,
       vaultUnlockState: vault,

@@ -173,6 +173,8 @@ export const workspaceInvitations = sqliteTable(
 export const workspaceMembers = sqliteTable(
   'workspace_members',
   {
+    /** A new identity on each admission, including a return after removal. */
+    membershipId: text('membership_id').notNull().default(sql`(lower(hex(randomblob(16))))`),
     /** Workspace id for the membership edge. */
     workspaceId: text('workspace_id').notNull(),
     /** Canonical user id attached to the workspace. */

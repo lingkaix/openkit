@@ -105,7 +105,6 @@ const EXPORT_RESULT = WorkspaceExportResponseSchema.parse({
 });
 
 const UNBOUND_REFERENCE = {
-  backendKind: 'encrypted-file' as const,
   currentVersion: 0,
   ownerScope: 'workspace' as const,
   referenceId: 'vault_00000000-0000-767a-8491-216d8363929d',
@@ -151,7 +150,6 @@ const REBOUND_LIST = VaultAdminListWorkspaceReferencesResponseSchema.parse({
 });
 
 const REBIND_MUTATION = VaultAdminRebindWorkspaceReferenceResponseSchema.parse({
-  backendKind: 'encrypted-file',
   currentVersion: 1,
   ownerScope: 'workspace',
   referenceId: UNBOUND_REFERENCE.referenceId,

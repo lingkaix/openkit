@@ -2,6 +2,8 @@
 
 `@openkit/app-api-schemas` defines the App API of NanoCore: the request and response schemas and the one table of operations. NanoCore, the [Core Client](../core-client/README.md), the Web app, the administrator CLI, the remote MCP endpoint and the OpenAPI document all derive from it.
 
+Vault operations report lock state, references and use history without a backend identifier.
+
 ## Boundaries
 
 - Stable Core records, commands, events, errors and retained formats belong to [`@openkit/protocol`](../protocol/README.md). This package composes them into requests and read models and never defines a second copy.

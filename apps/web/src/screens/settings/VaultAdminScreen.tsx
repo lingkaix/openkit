@@ -21,7 +21,7 @@ import { VaultSecretsPanel } from './VaultSecretsPanel';
 function vaultRequestError(error: unknown) {
   return new ApiCallError(
     error instanceof ApiCallError ? error.status : 0,
-    'Vault backend request failed.'
+    'Vault request failed.'
   );
 }
 
@@ -34,8 +34,8 @@ export function VaultAdminScreen() {
       queryKey: ['settings', 'vault-admin'],
       queryFn: async () => {
         try {
-          const { backendKind, state, diagnostic } = await client.operations['vault.status']({});
-          return { backendKind, state, diagnostic: redactSecretShapedText(diagnostic) };
+          const { state, diagnostic } = await client.operations['vault.status']({});
+          return { state, diagnostic: redactSecretShapedText(diagnostic) };
         } catch (error) {
           throw vaultRequestError(error);
         }
@@ -82,7 +82,7 @@ export function VaultAdminScreen() {
     <Page>
       <PageHeader
         eyebrow="Administration"
-        title="Vault backend"
+        title="Vault administration"
         subtitle="Inspect and control the deployment Vault. Locking makes Vault-dependent operations unavailable until unlocked."
       />
       {status.kind === 'loading' || (status.isFetching && !operation.isPending && !vault) ? (
@@ -99,7 +99,7 @@ export function VaultAdminScreen() {
           }
         />
       ) : status.kind === 'failed' ? (
-        <InlineAlert message="Couldn't load Vault backend status." onRetry={retry} />
+        <InlineAlert message="Couldn't load Vault status." onRetry={retry} />
       ) : (
         <>
           {operation.isError ? (
@@ -110,7 +110,7 @@ export function VaultAdminScreen() {
           ) : null}
           {statusRetained ? (
             <InlineAlert
-              message="Couldn't refresh Vault backend status. Retained values stay visible below."
+              message="Couldn't refresh Vault status. Retained values stay visible below."
               onRetry={retry}
             />
           ) : null}
@@ -124,8 +124,6 @@ export function VaultAdminScreen() {
                 />
               ) : null}
               <dl className="grid grid-cols-2 gap-2 text-sm text-fg">
-                <dt>Backend kind</dt>
-                <dd>{vault.backendKind}</dd>
                 <dt>State</dt>
                 <dd>{vault.state}</dd>
                 <dt>Diagnostic</dt>
@@ -171,7 +169,7 @@ export function VaultAdminScreen() {
           ) : null}
           {operation.isPending ? (
             <p role="status" className="text-sm text-fg-muted">
-              Updating Vault backend…
+              Updating Vault…
             </p>
           ) : null}
         </>

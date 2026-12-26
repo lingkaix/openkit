@@ -4,6 +4,8 @@
 
 Read [`AGENTS.md`](./AGENTS.md) for the rules under this path and [`DESIGN.md`](../../DESIGN.md) for layout, visual language, components, system states, accessibility and which surfaces are published. What Workspaces, Threads, Turns, Items and work mean is in [Core](../../docs/core/README.md).
 
+Vault administration shows lock state and diagnostics. Vault references and use history identify the owner and item without naming a storage backend.
+
 ## Boundaries
 
 - The app reaches the server only through [`@openkit/core-client`](../../packages/core-client/README.md). Request and response shapes come from [`@openkit/app-api-schemas`](../../packages/app-api-schemas/README.md). `src/app/core-client.tsx` wires both.

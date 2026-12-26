@@ -54,12 +54,16 @@ describe('storage layout report', () => {
         'workspace_0001_scope_owner_guards_and_drop_unused',
         'workspace_0002_vault_use_stop_requested_at',
         'workspace_0003_permission_decision_evaluated_rules',
+        'workspace_0004_vault_owner_records',
+        'workspace_0005_vault_owner_values',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
         'core_0001_scope_owner_guards',
         'core_0002_vault_use_stop_requested_at',
         'core_0003_permission_decision_evaluated_rules',
+        'core_0004_vault_owner_records',
+        'core_0005_vault_owner_values',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(report.serverDb.appliedMigrations).not.toContain(
@@ -94,6 +98,8 @@ describe('storage layout report', () => {
         'core_0001_scope_owner_guards',
         'core_0002_vault_use_stop_requested_at',
         'core_0003_permission_decision_evaluated_rules',
+        'core_0004_vault_owner_records',
+        'core_0005_vault_owner_values',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
@@ -105,6 +111,8 @@ describe('storage layout report', () => {
                 'user_0000_baseline',
                 'user_0001_scope_owner_guards',
                 'user_0002_permission_decision_evaluated_rules',
+                'user_0003_vault_owner_records',
+                'user_0004_vault_owner_values',
               ],
             }),
           },
@@ -121,6 +129,8 @@ describe('storage layout report', () => {
               'workspace_0001_scope_owner_guards_and_drop_unused',
               'workspace_0002_vault_use_stop_requested_at',
               'workspace_0003_permission_decision_evaluated_rules',
+              'workspace_0004_vault_owner_records',
+              'workspace_0005_vault_owner_values',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

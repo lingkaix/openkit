@@ -4,6 +4,8 @@
 
 What the records mean is defined in [Protocol](../../docs/core/protocol.md) and [Core Concepts](../../docs/core/core-concepts.md). When the format of retained data may change is defined in [Contract Evolution](../../docs/core/contract-evolution.md).
 
+The Vault administration evidence of an older Audit event can include its file backend. New events retain the evidence kind alone.
+
 ## Boundaries
 
 - The Zod schemas are the authority for the exact shape. The JSON Schema files in `generated/` come from them. JSON Schema cannot express every rule between fields, so a consumer that needs full validation uses the Zod schema.

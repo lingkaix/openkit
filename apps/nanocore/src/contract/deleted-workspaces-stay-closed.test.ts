@@ -1,9 +1,10 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { watch } from 'node:fs';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   type Caller,
   type Core,
@@ -24,11 +25,13 @@ import {
   type RegisteredTool,
   registerTool,
 } from '../test-support/stored-credentials.js';
+import { storedBytes } from '../test-support/vault-values.js';
 import {
   type ContentRead,
   writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
+import { readVaultItem } from '../vault/vault-storage.js';
 
 /** Codes with which Core says that another storage operation holds the Workspace for a moment. */
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];
@@ -37,7 +40,12 @@ let team: Awaited<ReturnType<typeof seedTeam>>;
 let upstream: McpHttpStub;
 let operator: Caller;
 /** A tool of the Workspace, and the grant by which it gets the stored secret of the Workspace. */
-let secret: () => { readonly tool: RegisteredTool; readonly grantId: string };
+let secret: () => {
+  readonly tool: RegisteredTool;
+  readonly grantId: string;
+  readonly referenceId: string;
+};
+let storedValue: () => Uint8Array;
 /** The deployment with an archived Workspace that has content, a Token and a stored secret. */
 let archived: string;
 /** The registry revision that a person sees when a case begins. */
@@ -132,21 +140,6 @@ async function access(core: Core, reads = content): Promise<'open' | 'closed'> {
   return seen.has('open') ? 'open' : 'closed';
 }
 
-/** The stored secrets of the deployment: every file of its Vault, with whose it is in clear text. */
-async function storedSecrets(dataRoot: string): Promise<ReadonlyMap<string, string>> {
-  const vault = join(dataRoot, 'server', 'vault');
-  const entries = await readdir(vault, { recursive: true, withFileTypes: true });
-  const files = entries.filter((entry) => entry.isFile());
-  const read = async ({ parentPath, name }: (typeof files)[number]) => {
-    const path = join(parentPath, name);
-    return [path.slice(vault.length), await readFile(path, 'utf8')] as const;
-  };
-  return new Map(await Promise.all(files.map(read)));
-}
-
-const secretsOf = async (dataRoot: string, workspaceId: string) =>
-  [...(await storedSecrets(dataRoot))].filter(([, text]) => text.includes(workspaceId));
-
 beforeAll(async () => {
   team = await seedTeam();
   await placeVaultKey(team.dataRoot);
@@ -189,10 +182,24 @@ beforeAll(async () => {
     const { reply, presented } = await presentCredential(core, operator, upstream, tool, grantId);
     ok(reply);
     expect(presented).toContain('Bearer fixture-workspace-secret');
-    return { tool, grantId };
+    return { tool, grantId, referenceId };
   });
   await core.stop();
 
+  // Ask the Vault of the stopped deployment for the bytes to look for after deletion.
+  storedValue = await partOfSetup(async () => {
+    try {
+      const previous = await readVaultItem(
+        team.dataRoot,
+        { ownerScope: 'workspace', workspaceId },
+        secret().referenceId
+      );
+      if (!previous?.sealed) throw new Error('The original Workspace has no saved value.');
+      return previous.sealed.ciphertext;
+    } finally {
+      await shutdownCoreStorageClient(team.dataRoot);
+    }
+  });
   core = await start(team.dataRoot);
   // An archive can be accepted first and complete later; the same request then tells its state.
   const archive = () => core.call('workspace.archive', { workspaceId }, owner.session);
@@ -253,30 +260,38 @@ describe('a deleted Workspace', () => {
 
   it('takes its stored secrets along, and none of another Workspace', async () => {
     // A-STO-101; ENG-DELETED-FINAL-1223
-    const { workspaceId, owner } = team;
+    const { owner } = team;
     const core = await resume();
     const other = ok(await call(core, 'workspace.create', { name: 'Other team' }, owner.session));
     const kept = { secretKind: 'mcp-credential', material: 'fixture-other-secret' };
-    ok(await call(core, 'vault.secret-create', { workspaceId: other.id, ...kept }, operator));
-    const before = await storedSecrets(core.dataRoot);
-    const own = await secretsOf(core.dataRoot, workspaceId);
-    expect(own).not.toEqual([]);
+    const { referenceId } = ok(
+      await call(core, 'vault.secret-create', { workspaceId: other.id, ...kept }, operator)
+    );
+    expect((await storedBytes(core)).includes(storedValue())).toBe(true);
     ok(await remove(core, owner.session));
-    const others = [...before].filter(([, text]) => !text.includes(workspaceId));
-    expect([...(await storedSecrets(core.dataRoot))].sort()).toEqual(others.sort());
+    expect((await storedBytes(core)).includes(storedValue())).toBe(false);
+    // Issuing this grant requires the current value of the other Workspace to open.
+    ok(
+      await call(
+        core,
+        'vault.grant-create',
+        { workspaceId: other.id, referenceId, injectionPath: 'gateway-only' },
+        operator
+      )
+    );
   });
 
   it('takes its stored secrets along while nobody can open the Vault', async () => {
     // A-STO-101; ENG-DELETED-FINAL-1223
-    const { workspaceId, owner } = team;
+    const { owner } = team;
     const dataRoot = await copyRoot(archived);
     const path = join(dataRoot, 'config', 'server.jsonc');
     const { vault: _key, ...locked } = JSON.parse(await readFile(path, 'utf8'));
     await writeFile(path, JSON.stringify(locked));
     const core = await resume(dataRoot);
-    expect(await secretsOf(dataRoot, workspaceId)).not.toEqual([]);
+    expect((await storedBytes(core)).includes(storedValue())).toBe(true);
     ok(await remove(core, owner.session));
-    expect(await secretsOf(dataRoot, workspaceId)).toEqual([]);
+    expect((await storedBytes(core)).includes(storedValue())).toBe(false);
   });
 
   it('gives nobody its Knowledge, also after a crash', async () => {
@@ -353,7 +368,7 @@ describe('a deleted Workspace', () => {
       const settled = await remove(core, team.owner.session, requestId);
       expect(settled.status, `after change ${last} of a deletion: ${settled.raw}`).toBe(200);
       expect(await access(core)).toBe('closed');
-      expect(await secretsOf(core.dataRoot, team.workspaceId)).toEqual([]);
+      expect((await storedBytes(core)).includes(storedValue())).toBe(false);
       await core.stop();
     }
     expect(interrupted).toBeGreaterThan(0);
