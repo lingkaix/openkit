@@ -54,7 +54,7 @@ import {
 } from '../chat/data';
 import { ThreadStream } from '../chat/ThreadStream';
 import { timelineCopy } from '../chat/timeline/copy';
-import { OwnerRunError } from '../chat/timeline/owner-error';
+import { OwnerRunError, recordedFailureText } from '../chat/timeline/owner-error';
 import { selectAgentProfile } from '../chat/timeline/profiles';
 import { useWorkspaceStore } from '../workspace-store';
 import {
@@ -86,6 +86,7 @@ interface PreparedCandidate {
 
 interface RecoverableCandidate {
   kind: 'authored';
+  origin: { turnId: string; requestId: string };
   details: WorkerEnvironmentAuthoredCandidateArtifact;
   recoverFrom: WorkerEnvironmentCandidateRef;
 }
@@ -817,8 +818,9 @@ function EnvironmentPreparation({
           target: { agentId: source.agentId, kind: 'agent' },
         })
       : null;
+  const mutationKey = ['settings', 'administration', 'prepare-worker-environment'];
   const prepare = useMutation({
-    mutationKey: ['settings', 'administration', 'prepare-worker-environment'],
+    mutationKey,
     mutationFn: async (input: CandidateInput) => {
       if (input.mode === 'prepare') {
         const { mode: _mode, ...request } = input;
@@ -838,33 +840,39 @@ function EnvironmentPreparation({
       }
     },
   });
-  const previousPreparation = useMutationState({
-    filters: {
-      exact: true,
-      mutationKey: ['settings', 'administration', 'prepare-worker-environment'],
-    },
+  const attempts = useMutationState({
+    filters: { exact: true, mutationKey },
     select: (mutation) => mutation.state.variables as CandidateInput | undefined,
-  }).findLast(
+  });
+  const previousPreparation = attempts.findLast(
     (attempt) =>
       attempt?.mode === 'prepare' &&
       prepareInput !== null &&
       samePrepareInput(attempt, prepareInput)
   );
-  const recoveryInputs = useMutationState({
-    filters: {
-      exact: true,
-      mutationKey: ['settings', 'administration', 'prepare-worker-environment'],
-    },
-    select: (mutation) => mutation.state.variables as CandidateInput | undefined,
-  });
   const currentAttempt =
     prepare.variables?.administrationThreadId === administrationThreadId &&
     administrationVisible &&
     !candidateHidden;
-  const accepted =
+  // A new receipt can arrive before the Thread lists the new candidate. On reload or after
+  // result-only recovery, the authorized Artifact identifies the original Turn instead.
+  const receipt =
     currentAttempt && prepare.data?.accepted?.workspaceId === administrationWorkspaceId
       ? prepare.data?.accepted
       : undefined;
+  const recovered = currentAttempt ? prepare.data?.recovered : undefined;
+  const authored =
+    administrationVisible && !candidateHidden && candidate?.kind === 'authored' && !recovered
+      ? candidate
+      : null;
+  const accepted =
+    receipt ??
+    (authored && administrationWorkspaceId
+      ? { workspaceId: administrationWorkspaceId, turnId: authored.origin.turnId }
+      : undefined);
+  const requestId = receipt ? prepare.variables?.requestId : authored?.origin.requestId;
+  const expectedCandidate =
+    authored?.origin.turnId === accepted?.turnId ? authored?.recoverFrom : undefined;
   const observation = useQuery({
     queryKey: [
       'settings',
@@ -873,6 +881,7 @@ function EnvironmentPreparation({
       accepted?.workspaceId,
       administrationThreadId,
       accepted?.turnId,
+      expectedCandidate,
     ],
     enabled: !!accepted && !!administrationThreadId && !disconnected,
     queryFn: async ({ signal }) => {
@@ -887,79 +896,99 @@ function EnvironmentPreparation({
         turn.threadId !== administrationThreadId ||
         turn.owner.kind !== 'workspace' ||
         turn.owner.workspaceId !== accepted.workspaceId ||
-        !turn.preparation ||
-        (turn.preparation.state === 'resolved' &&
+        (receipt && !turn.preparation) ||
+        (turn.preparation?.state === 'resolved' &&
           (turn.status !== 'completed' ||
-            turn.preparation.result.requestId !== prepare.variables?.requestId))
+            turn.preparation.result.requestId !== requestId ||
+            (expectedCandidate &&
+              !sameCandidateRef(expectedCandidate, turn.preparation.result.authoredCandidate)))) ||
+        (expectedCandidate &&
+          turn.preparation?.state === 'recovery-required' &&
+          !sameCandidateRef(expectedCandidate, turn.preparation.authoredCandidate))
       )
         throw new Error('Preparation observation unavailable.');
-      return turn.preparation;
+      return {
+        preparation: turn.preparation,
+        running: !isSealedTurnTerminal(turn.status) || turn.preparation?.state === 'pending',
+        failureText: recordedFailureText(turn.error, null),
+      };
     },
     retry: false,
+    refetchOnMount: 'always',
     refetchInterval: (query) =>
-      query.state.status === 'success' && query.state.data?.state === 'pending' ? 1000 : false,
+      query.state.status === 'success' && query.state.data?.running ? 1000 : false,
   });
-  const observed = accepted && !observation.isError ? observation.data : undefined;
+  const preparationTurn =
+    accepted && observation.isSuccess && observation.isFetchedAfterMount
+      ? observation.data
+      : undefined;
+  const observed = preparationTurn?.preparation;
   const preparing =
     prepare.isPending ||
-    Boolean(accepted && (observation.isPending || observed?.state === 'pending'));
-  const resolved =
-    observed?.state === 'resolved'
-      ? observed.result
-      : currentAttempt
-        ? prepare.data?.recovered
-        : undefined;
+    Boolean(accepted && (preparationTurn?.running || (!preparationTurn && !observation.isError)));
+  const resolved = observed?.state === 'resolved' ? observed.result : recovered;
   const displayedCandidate = resolved
     ? preparedCandidateFromResponse(resolved)
-    : accepted
-      ? observed?.state === 'recovery-required' &&
-        candidate?.kind === 'authored' &&
-        sameCandidateRef(candidate.recoverFrom, observed.authoredCandidate)
-        ? candidate
-        : null
-      : candidate;
+    : observed?.state === 'recovery-required' &&
+        authored &&
+        sameCandidateRef(authored.recoverFrom, observed.authoredCandidate)
+      ? authored
+      : receipt || observed
+        ? null
+        : candidate;
   useEffect(() => {
-    if (accepted && administrationThreadId && observed && observed.state !== 'pending') {
+    if (
+      administrationWorkspaceId &&
+      administrationThreadId &&
+      observed &&
+      !preparationTurn?.running
+    ) {
       void queryClient.invalidateQueries({
-        queryKey: chatKeys.items(accepted.workspaceId, administrationThreadId),
+        queryKey: chatKeys.items(administrationWorkspaceId, administrationThreadId),
       });
     }
-  }, [accepted, administrationThreadId, observed, queryClient]);
+  }, [
+    administrationWorkspaceId,
+    administrationThreadId,
+    observed,
+    preparationTurn?.running,
+    queryClient,
+  ]);
   const sameSource =
-    displayedCandidate && prepareInput
-      ? candidateMatchesInput(displayedCandidate, prepareInput)
-      : false;
-  const preparationAttempted = previousPreparation !== undefined;
+    candidate && prepareInput ? candidateMatchesInput(candidate, prepareInput) : false;
+  // An authored candidate alone does not prove that its preparation Turn has ended.
+  const canPrepareAgain =
+    preparationTurn &&
+    !preparationTurn.running &&
+    (observed?.state === 'failed' || observed?.state === 'recovery-required') &&
+    (previousPreparation ? previousPreparation.requestId === requestId : !receipt && sameSource);
+  const actionsBlocked = candidateBlocked || candidateHidden || disconnected || preparing;
+  const prepareDisabled =
+    actionsBlocked ||
+    Boolean(accepted && !preparationTurn) ||
+    !prepareInput ||
+    (!canPrepareAgain && (sameSource || previousPreparation !== undefined)) ||
+    (replaceMode === 'now' && !replaceNow);
   const recoveryAttempted =
     displayedCandidate?.kind === 'authored' &&
-    recoveryInputs.some(
+    attempts.some(
       (input) =>
         input?.mode === 'recover' &&
         input.administrationThreadId === administrationThreadId &&
         sameCandidateRef(input.recoverFrom, displayedCandidate.recoverFrom)
     );
 
+  const recoveryDisabled =
+    actionsBlocked || !preparationTurn || !administrationThreadId || recoveryAttempted;
+
   function submitPrepare() {
-    if (
-      candidateBlocked ||
-      candidateHidden ||
-      !prepareInput ||
-      preparing ||
-      sameSource ||
-      preparationAttempted
-    )
-      return;
+    // TanStack records pending mutations synchronously, before React disables either button.
+    if (prepareDisabled || !prepareInput || queryClient.isMutating({ mutationKey })) return;
     prepare.mutate({ ...prepareInput, requestId: createRequestId() });
   }
 
   function submitRecovery(recoverable: RecoverableCandidate) {
-    if (
-      candidateBlocked ||
-      candidateHidden ||
-      recoveryAttempted ||
-      !administrationThreadId ||
-      preparing
-    )
+    if (recoveryDisabled || !administrationThreadId || queryClient.isMutating({ mutationKey }))
       return;
     prepare.mutate({
       administrationThreadId,
@@ -1068,34 +1097,36 @@ function EnvironmentPreparation({
               Start the private administration conversation before preparing an environment.
             </p>
           ) : null}
-          {prepare.isError || (accepted && observation.isError) ? (
+          {currentAttempt && prepare.isError && prepare.variables?.mode === 'recover' ? (
+            <InlineAlert message="Could not recover the original result." />
+          ) : null}
+          {prepare.isPending ? null : (prepare.isError && prepare.variables?.mode === 'prepare') ||
+            (accepted && observation.isError) ? (
             <InlineAlert
-              message="Preparation outcome unavailable. Inspect the private Thread before taking another action."
-              {...(accepted ? { onRetry: () => void observation.refetch() } : {})}
+              message={
+                accepted && observation.isError
+                  ? 'Preparation outcome unavailable. Could not read the preparation Turn.'
+                  : 'Preparation outcome unavailable. Inspect the private Thread before taking another action.'
+              }
+              {...(accepted && observation.isError
+                ? { onRetry: () => void observation.refetch() }
+                : {})}
             />
-          ) : observed?.state === 'failed' ? (
-            <InlineAlert message="Worker environment preparation failed. Inspect the private Turn." />
-          ) : observed?.state === 'recovery-required' && !displayedCandidate ? (
+          ) : preparationTurn?.running ? (
+            <p role="status" className="text-sm text-fg-muted">
+              Preparation is still running.
+            </p>
+          ) : observed?.state === 'failed' || observed?.state === 'recovery-required' ? (
             <InlineAlert
-              message="Preparation requires recovery. Inspect the original authored candidate."
-              onRetry={onRetryCandidate}
+              message={
+                preparationTurn?.failureText ??
+                'No preparation result is available. Inspect the private Turn.'
+              }
             />
           ) : null}
           <div className="flex justify-end">
-            <Button
-              isDisabled={
-                candidateBlocked ||
-                candidateHidden ||
-                disconnected ||
-                preparing ||
-                !prepareInput ||
-                sameSource ||
-                preparationAttempted ||
-                (replaceMode === 'now' && !replaceNow)
-              }
-              onPress={submitPrepare}
-            >
-              {preparing ? 'Preparing…' : 'Prepare candidate'}
+            <Button isDisabled={prepareDisabled} onPress={submitPrepare}>
+              {preparing ? 'Preparing…' : canPrepareAgain ? 'Prepare again' : 'Prepare candidate'}
             </Button>
           </div>
         </>
@@ -1133,13 +1164,7 @@ function EnvironmentPreparation({
         candidateHidden ? null : (
           <RecoverableCandidateCard
             candidate={displayedCandidate}
-            disabled={
-              candidateBlocked ||
-              disconnected ||
-              preparing ||
-              !administrationThreadId ||
-              recoveryAttempted
-            }
+            disabled={recoveryDisabled}
             onRecover={() => submitRecovery(displayedCandidate)}
           />
         )
@@ -1660,7 +1685,12 @@ async function discoverAdministrationCandidates(
     }
     const authored = WorkerEnvironmentAuthoredCandidateArtifactSchema.safeParse(content);
     if (authored.success) {
-      candidates.push({ details: authored.data, kind: 'authored', recoverFrom: artifactRef });
+      candidates.push({
+        details: authored.data,
+        kind: 'authored',
+        origin: artifact.origin,
+        recoverFrom: artifactRef,
+      });
       continue;
     }
     const catalog = ConfigurationCandidateArtifactSchema.safeParse(content);

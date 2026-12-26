@@ -1204,6 +1204,304 @@ describe('Administration', () => {
     expect(await screen.findByText('Prepared environment change')).toBeInTheDocument();
   });
 
+  describe('preparing the same Worker environment again', () => {
+    const secondTurnId = 'tu_00000000-0000-71df-9e29-90f5b5578e47';
+    const file = {
+      exists: true,
+      id: AUTHORED_PAYLOAD.configuration.fileId,
+      kind: 'agent',
+      path: AUTHORED_PAYLOAD.configuration.fileId,
+      revision: CONFIG_REVISION,
+      updatedAt: TIMESTAMP,
+    };
+    const firstTurn = {
+      id: AUTHORED_ITEM.turnId,
+      owner: AUTHORED_ITEM.owner,
+      threadId: ADMIN_THREAD.id,
+    };
+
+    async function mount(readTurn: CoreClient['operations']['turn.read'], afterReload: boolean) {
+      const user = userEvent.setup();
+      const prepare = vi.fn();
+      if (!afterReload)
+        prepare.mockResolvedValueOnce({ workspaceId: QUICK_CHAT.id, turnId: firstTurn.id });
+      prepare.mockResolvedValue({ workspaceId: QUICK_CHAT.id, turnId: secondTurnId });
+      const recover = vi.fn();
+      const client = makeClient({
+        'worker-environment.prepare': prepare,
+        'worker-environment.recover': recover,
+        'turn.read': readTurn,
+        'thread.list': vi.fn().mockResolvedValue({ items: [ADMIN_THREAD] }),
+        'thread.items': vi.fn().mockImplementation(async () => ({
+          items: afterReload || prepare.mock.calls.length ? [AUTHORED_ITEM] : [],
+        })),
+        'artifact.read': vi.fn().mockImplementation(async () => ({
+          ...AUTHORED_ARTIFACT,
+          origin: {
+            ...AUTHORED_ARTIFACT.origin,
+            requestId: afterReload
+              ? AUTHORED_ARTIFACT.origin.requestId
+              : prepare.mock.calls[0]?.[0].requestId,
+          },
+          content: {
+            format: 'json',
+            body: JSON.stringify({ ...AUTHORED_PAYLOAD, affectedStorage: [], replaceNow: null }),
+          },
+        })),
+        'runtime.file-list': vi.fn().mockResolvedValue({ files: [file] }),
+        'runtime.file-read': vi.fn().mockResolvedValue({
+          file,
+          content: JSON.stringify({
+            id: 'codex',
+            runtime: { image: AUTHORED_PAYLOAD.declaration },
+          }),
+        }),
+      });
+      renderScreen(client);
+      await screen.findByText('Agent codex');
+      return { user, prepare, recover };
+    }
+
+    async function start(readTurn: CoreClient['operations']['turn.read']) {
+      const { user, prepare, recover } = await mount(readTurn, false);
+      const button = screen.getByRole('button', { name: 'Prepare candidate' });
+      await waitFor(() => expect(button).toBeEnabled());
+      await user.click(button);
+      await waitFor(() => expect(readTurn).toHaveBeenCalled());
+      return { user, prepare, recover };
+    }
+
+    it.each(['failed', 'recovery-required'])(
+      'starts one new request after a %s Turn',
+      async (state) => {
+        const summary = `The Worker image could not be prepared: ${state}.`;
+        const readTurn = vi.fn().mockImplementation(async ({ turnId }) =>
+          turnId === firstTurn.id
+            ? {
+                ...firstTurn,
+                status: 'failed',
+                error: { message: 'Retained message', presentation: { summary } },
+                preparation:
+                  state === 'failed' ? { state } : { state, authoredCandidate: AUTHORED_CANDIDATE },
+              }
+            : { ...firstTurn, id: turnId, status: 'running', preparation: { state: 'pending' } }
+        );
+        const { user, prepare, recover } = await start(readTurn);
+        if (state === 'recovery-required')
+          await screen.findByText('Authored candidate needs recovery');
+        expect(await screen.findByText(summary)).toBeVisible();
+        const again = screen.getByRole('button', { name: 'Prepare again' });
+        await waitFor(() => expect(again).toBeEnabled());
+        await user.dblClick(again);
+        await waitFor(() =>
+          expect(readTurn).toHaveBeenCalledWith({
+            threadId: ADMIN_THREAD.id,
+            turnId: secondTurnId,
+            workspaceId: QUICK_CHAT.id,
+          })
+        );
+        expect(prepare).toHaveBeenCalledTimes(2);
+        const [first, next] = prepare.mock.calls.map(([request]) => request);
+        expect(next.requestId).toEqual(expect.any(String));
+        expect(next.requestId).not.toBe(first.requestId);
+        expect(next).toEqual({ ...first, requestId: next.requestId });
+        expect(recover).not.toHaveBeenCalled();
+        expect(screen.getByRole('button', { name: 'Preparing…' })).toBeDisabled();
+        expect(screen.queryByText(summary)).not.toBeInTheDocument();
+      }
+    );
+
+    const lostHost = {
+      ...firstTurn,
+      status: 'failed',
+      error: { presentation: { summary: 'The original Host disconnected.' } },
+      preparation: { state: 'recovery-required', authoredCandidate: AUTHORED_CANDIDATE },
+    };
+
+    it.each(['failed', 'recovery-required'])(
+      'reads a stored %s Turn on a fresh page',
+      async (state) => {
+        const readTurn = vi
+          .fn()
+          .mockImplementation(async ({ turnId }) =>
+            turnId === firstTurn.id
+              ? { ...lostHost, preparation: state === 'failed' ? { state } : lostHost.preparation }
+              : { ...firstTurn, id: turnId, status: 'running', preparation: { state: 'pending' } }
+          );
+        const { user, prepare, recover } = await mount(readTurn, true);
+        await screen.findByText(lostHost.error.presentation.summary);
+        expect(readTurn).toHaveBeenCalledWith({
+          workspaceId: QUICK_CHAT.id,
+          threadId: ADMIN_THREAD.id,
+          turnId: AUTHORED_ARTIFACT.origin.turnId,
+        });
+        const again = screen.getByRole('button', { name: 'Prepare again' });
+        await waitFor(() => expect(again).toBeEnabled());
+        await user.click(again);
+        await waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
+        expect(prepare).toHaveBeenCalledWith({
+          administrationThreadId: ADMIN_THREAD.id,
+          configuration: AUTHORED_PAYLOAD.configuration,
+          declaration: AUTHORED_PAYLOAD.declaration,
+          replaceNow: null,
+          requestId: expect.any(String),
+          target: AUTHORED_PAYLOAD.target,
+        });
+        expect(prepare.mock.calls[0]?.[0].requestId).not.toBe(AUTHORED_ARTIFACT.origin.requestId);
+        expect(recover).not.toHaveBeenCalled();
+        await screen.findByRole('button', { name: 'Preparing…' });
+      }
+    );
+
+    it.each(['prepare', 'recover'])(
+      'reserves both actions on the first %s press before React renders',
+      async (first) => {
+        const readTurn = vi.fn().mockResolvedValue(lostHost);
+        const { prepare, recover } = await start(readTurn);
+        const again = await screen.findByRole('button', { name: 'Prepare again' });
+        const recovery = await screen.findByRole('button', { name: 'Recover result' });
+        await waitFor(() => {
+          expect(again).toBeEnabled();
+          expect(recovery).toBeEnabled();
+        });
+        let refuse!: (error: Error) => void;
+        const pending = new Promise<never>((_, reject) => {
+          refuse = reject;
+        });
+        prepare.mockReturnValue(pending);
+        recover.mockReturnValue(pending);
+        const [action, other] = first === 'prepare' ? [again, recovery] : [recovery, again];
+        await act(async () => {
+          action.click();
+          action.click();
+          other.click();
+        });
+        expect(prepare).toHaveBeenCalledTimes(first === 'prepare' ? 2 : 1);
+        expect(recover).toHaveBeenCalledTimes(first === 'recover' ? 1 : 0);
+        expect(await screen.findByRole('button', { name: 'Preparing…' })).toBeDisabled();
+        await act(async () => refuse(new Error('Request ended')));
+      }
+    );
+
+    it('keeps observing a running recovery-required Turn after reload until it ends', async () => {
+      let running = true;
+      const readTurn = vi
+        .fn()
+        .mockImplementation(async () =>
+          running
+            ? { ...firstTurn, status: 'running', preparation: lostHost.preparation }
+            : lostHost
+        );
+      const { prepare } = await mount(readTurn, true);
+      await screen.findByText('Preparation is still running.');
+      expect(screen.getByRole('button', { name: 'Preparing…' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Recover result' })).toBeDisabled();
+      expect(screen.queryByRole('button', { name: 'Prepare again' })).not.toBeInTheDocument();
+      running = false;
+      await screen.findByText(lostHost.error.presentation.summary, {}, { timeout: 3000 });
+      await waitFor(() =>
+        expect(screen.getByRole('button', { name: 'Prepare again' })).toBeEnabled()
+      );
+      expect(prepare).not.toHaveBeenCalled();
+    });
+
+    it.each(['unreadable', 'wrong Turn', 'wrong candidate'])(
+      'blocks a new preparation on reload when the observation is %s',
+      async (problem) => {
+        const readTurn = vi.fn().mockImplementation(async () => {
+          if (problem === 'unreadable') throw new Error('Unavailable');
+          if (problem === 'wrong Turn') return { ...lostHost, id: secondTurnId };
+          return {
+            ...lostHost,
+            preparation: { ...lostHost.preparation, authoredCandidate: RESOLVED_CANDIDATE },
+          };
+        });
+        const { prepare, recover } = await mount(readTurn, true);
+        await screen.findByText(/Preparation outcome unavailable/);
+        expect(screen.getByRole('button', { name: 'Prepare candidate' })).toBeDisabled();
+        expect(screen.getByRole('button', { name: 'Recover result' })).toBeDisabled();
+        expect(screen.queryByText(lostHost.error.presentation.summary)).not.toBeInTheDocument();
+        expect(prepare).not.toHaveBeenCalled();
+        expect(recover).not.toHaveBeenCalled();
+      }
+    );
+
+    it('keeps both actions blocked after a failed poll until a new read proves the Turn ended', async () => {
+      const readTurn = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ...firstTurn,
+          status: 'running',
+          preparation: lostHost.preparation,
+        })
+        .mockRejectedValueOnce(new Error('Unavailable'))
+        .mockResolvedValue(lostHost);
+      const { user, prepare, recover } = await mount(readTurn, true);
+      await screen.findByText('Preparation is still running.');
+      const problem = await screen.findByText(
+        /Preparation outcome unavailable/,
+        {},
+        { timeout: 3000 }
+      );
+      expect(screen.getByRole('button', { name: 'Prepare candidate' })).toBeDisabled();
+      const recovery = screen.getByRole('button', { name: 'Recover result' });
+      expect(recovery).toBeDisabled();
+      await user.click(recovery);
+      await user.click(
+        within(problem.closest('[role="alert"]') as HTMLElement).getByRole('button', {
+          name: 'Try again',
+        })
+      );
+      await screen.findByText(lostHost.error.presentation.summary);
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Prepare again' })).toBeEnabled();
+        expect(screen.getByRole('button', { name: 'Recover result' })).toBeEnabled();
+      });
+      expect(readTurn).toHaveBeenCalledTimes(3);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(recover).not.toHaveBeenCalled();
+    });
+
+    it('returns to the original Turn after Recover result fails without starting another build', async () => {
+      const readTurn = vi.fn().mockResolvedValue(lostHost);
+      const { user, prepare, recover } = await start(readTurn);
+      recover.mockRejectedValueOnce(new Error('No result'));
+      const recoverButton = await screen.findByRole('button', { name: 'Recover result' });
+      await waitFor(() => expect(recoverButton).toBeEnabled());
+      await user.click(recoverButton);
+      await screen.findByText('Could not recover the original result.');
+      expect(recover).toHaveBeenCalledTimes(1);
+      expect(prepare).toHaveBeenCalledTimes(1);
+      await screen.findByText(lostHost.error.presentation.summary);
+      const again = screen.getByRole('button', { name: 'Prepare again' });
+      await waitFor(() => expect(again).toBeEnabled());
+      await user.click(again);
+      await waitFor(() => expect(prepare).toHaveBeenCalledTimes(2));
+      expect(prepare.mock.calls[1]?.[0].requestId).not.toBe(prepare.mock.calls[0]?.[0].requestId);
+    });
+
+    it('does not start a new request when the accepted Turn cannot be read', async () => {
+      const readTurn = vi.fn().mockRejectedValue(new Error('Unavailable'));
+      const { prepare } = await start(readTurn);
+      await screen.findByText(/Preparation outcome unavailable/);
+      expect(screen.queryByRole('button', { name: 'Prepare again' })).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Prepare candidate' })).toBeDisabled();
+      expect(prepare).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not treat a recovery-required observation as proof that a running Turn ended', async () => {
+      const readTurn = vi.fn().mockResolvedValue({
+        ...firstTurn,
+        status: 'running',
+        preparation: { state: 'recovery-required', authoredCandidate: AUTHORED_CANDIDATE },
+      });
+      const { prepare } = await start(readTurn);
+      await screen.findByText('Authored candidate needs recovery');
+      expect(screen.queryByRole('button', { name: 'Prepare again' })).not.toBeInTheDocument();
+      expect(prepare).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('recovers only from the exact authored candidate Artifact in the private Thread', async () => {
     const user = userEvent.setup();
     const prepareWorkerEnvironment = vi.fn().mockImplementation((input) =>
@@ -1230,6 +1528,13 @@ describe('Administration', () => {
     const client = makeClient(
       { 'worker-environment.recover': prepareWorkerEnvironment },
       {
+        'turn.read': vi.fn().mockResolvedValue({
+          id: AUTHORED_ARTIFACT.origin.turnId,
+          threadId: ADMIN_THREAD.id,
+          owner: AUTHORED_ITEM.owner,
+          status: 'completed',
+          error: null,
+        }),
         'artifact.read': vi.fn().mockResolvedValue(AUTHORED_ARTIFACT),
         'thread.items': vi.fn().mockResolvedValue({ items: [AUTHORED_ITEM] }),
         'thread.list': vi.fn().mockResolvedValue({ items: [ADMIN_THREAD] }),
