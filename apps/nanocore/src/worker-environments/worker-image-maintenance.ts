@@ -2,6 +2,7 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { PairedWorkerImage } from '../diagnostics/release-identity.js';
 import type { WorkerMaintenanceDecision } from '../policy/worker-environment-maintenance.js';
 import type { workerImageSelections } from './worker-environment-storage-ops.js';
+import { distributionSource, workerImageChoice } from './worker-image-choice.js';
 
 type Permission = Extract<WorkerMaintenanceDecision, { effect: 'allow' }>;
 interface ImageFacts {
@@ -106,18 +107,10 @@ async function selectImage(
   needsJudgment: (outcome: WorkerImageJudgment) => void
 ): Promise<WorkerImageNotice | null> {
   const { agentId, reference, release, history } = input;
-  if (!reference) return imageNotice('custom_image');
-  const [repository, index] = release.reference.split('@');
-  if (
-    reference === release.reference ||
-    reference === index ||
-    release.platforms.some((p) => p.digest === reference)
-  )
-    return null;
-  const fromDistribution = (ref: string) =>
-    ref.startsWith(`${repository}@sha256:`) || ref.startsWith(`${repository}:`);
-  if (!/^sha256:[a-f0-9]{64}$/.test(reference) && !fromDistribution(reference))
-    return imageNotice('custom_image');
+  const choice = workerImageChoice(reference, release);
+  if (!reference || choice.kind === 'custom') return imageNotice('custom_image');
+  if (choice.kind !== 'candidate') return null;
+  const [repository] = release.reference.split('@');
   let present = reference;
   let refusal: WorkerImageNotice | undefined;
   try {
@@ -125,14 +118,15 @@ async function selectImage(
     if (!selected) return imageNotice('custom_image');
     present = selected;
     const sources = await history.sources(selected);
-    if (!sources.length || !sources.every(fromDistribution)) return imageNotice('custom_image');
+    if (!sources.length || !sources.every((ref) => distributionSource(ref, release)))
+      return imageNotice('custom_image');
     const active = await input.active(selected);
     if (!active) return imageNotice('custom_image');
     if (active.digest !== selected) return imageFailure(present);
     const target = release.platforms.find((p) => p.platform === active.platform);
     if (!target) return imageFailure(present);
     const { digest } = target;
-    if (present === digest || present === index) return null;
+    if (workerImageChoice(present, release).kind !== 'candidate') return null;
     if (!isNewer(release.releaseTag, active.releaseTag)) return null;
     try {
       if (await history.has(agentId, digest)) return imageNotice('already_selected_previously');
@@ -178,6 +172,9 @@ async function selectImage(
     }
     const write = await input.plan(permission.responsibleUserId, digest);
     try {
+      // A person may have selected the target and restored the original file during preparation.
+      if (await history.has(agentId, digest)) return imageNotice('already_selected_previously');
+      if ((await input.selected()) !== present) return null;
       await history.record(agentId, present);
     } catch {
       return imageNotice('history_unavailable');

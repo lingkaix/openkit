@@ -198,6 +198,17 @@ describe('Worker image selection', () => {
     expect(f.history.audit).not.toHaveBeenCalled();
   });
 
+  it('keeps the file unchanged when the post-plan history check cannot complete', async () => {
+    const f = fixture();
+    f.history.has.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('unavailable'));
+    expect(await maintainWorkerImage(f.input)).toMatchObject({
+      code: 'worker_image_update_history_unavailable',
+    });
+    expect(f.prepared.admit).not.toHaveBeenCalled();
+    expect(f.write).not.toHaveBeenCalled();
+    expect(f.history.audit).not.toHaveBeenCalled();
+  });
+
   it('does not report a history read failure as a previous selection', async () => {
     const f = fixture();
     f.history.has.mockRejectedValue(new Error('unknown version'));

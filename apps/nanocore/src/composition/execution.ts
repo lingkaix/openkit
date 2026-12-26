@@ -691,11 +691,12 @@ export function createExecutionModule(
     return [{ ...expected, disposition }];
   };
 
+  const release = pairedWorkerImage(services.releaseIdentity);
   const imageUpkeep = createWorkerImageUpkeep({
     dataRoot,
     runtimeConfig,
     shutdown,
-    release: pairedWorkerImage(services.releaseIdentity),
+    release,
     files: configFilesForUser,
     exchange: hosts.objectExchange,
     effects: workerEnvironmentRuntimeEffects,
@@ -704,6 +705,7 @@ export function createExecutionModule(
   let selection: Promise<void> | undefined;
   const workerEnvironmentActivation = createWorkerEnvironmentActivation({
     dataRoot,
+    release,
     admission,
     runtimeEffects: workerEnvironmentRuntimeEffects,
     configFilesForActor: (actor) => configFilesForUser(actor.userId, actor),
