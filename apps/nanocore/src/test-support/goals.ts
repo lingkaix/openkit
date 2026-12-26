@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect } from 'vitest';
-import { disposeCores, ok, seedTeam, startCore } from './core-process.js';
+import { copyRoot, disposeCores, ok, seedTeam, startCore } from './core-process.js';
 import {
   lastToolResult,
   type ModelReply,
@@ -22,9 +22,18 @@ export const recordOf = ({ body }: ModelRequest) => {
   return JSON.parse(last.content.map(({ text }: { text: string }) => text).join(''));
 };
 
+let stoppedTeam: ReturnType<typeof seedTeam> | undefined;
+
+/** Seed one stopped Team on first use in this file. Each case changes its own copy. */
+export async function copyGoalTeam() {
+  stoppedTeam ??= seedTeam();
+  const team = await stoppedTeam;
+  return { ...team, dataRoot: await copyRoot(team.dataRoot) };
+}
+
 /** A Core whose Goals have a model, and one Workspace of a person. */
 export async function arrangeGoals(answer: (request: ModelRequest) => ModelReply) {
-  const team = await seedTeam();
+  const team = await copyGoalTeam();
   const provider = await startModelProvider(answer);
   providers.push(provider);
   await useModelProvider(team.dataRoot, provider);
