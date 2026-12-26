@@ -97,6 +97,16 @@ it('shows at once that a change was not finished if the record changed after the
   expect(await list()).toMatchObject({ state: 'open', problem: null });
 });
 
+it('a damaged Token stops only its Channel, and a renewal ends it', async () => {
+  const { list, renew } = setup();
+  await renew();
+  fixture.core.prepare("UPDATE openkit_access_tokens SET workspace_ids_json = 'damaged'").run();
+  expect(await list()).toMatchObject({ state: 'paused', expiresAt: null });
+  await renew();
+  expect(tokens()).toEqual(['revoked', 'active']);
+  expect(await list()).toMatchObject({ state: 'open', problem: null });
+});
+
 it('gives no Token to a person who left while the extension prepared the change', async () => {
   const { renew, manage, commit } = setup();
   const answer = manage.getMockImplementation()!;

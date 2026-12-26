@@ -72,7 +72,7 @@ const BOOTSTRAP_AUTHORITY_SQL = `SELECT t.token_id AS tokenId, t.owner_user_id A
   WHERE a.action = 'auth.bootstrap.consume' AND a.outcome = 'succeeded' AND t.scope = 'server-admin'
   LIMIT 2`;
 
-interface OpenKitAccessTokenRow {
+export interface OpenKitAccessTokenRow {
   schemaVersion: unknown;
   token_id: string;
   token_hash: string;
@@ -160,7 +160,7 @@ function checkChannelPrincipal(
     throw new Error('Invalid Channel Token principal.');
 }
 
-function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTokenRecord {
+export function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTokenRecord {
   const record = readRetainedV1(row, () => {
     const principalRef =
       row.principal_ref_json === null

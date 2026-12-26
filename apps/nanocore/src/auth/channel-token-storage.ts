@@ -8,7 +8,7 @@ import type { Actor } from './identity.js';
 import { identityStorageOps } from './identity-storage.js';
 import { presentControlFacts } from './identity-tx.js';
 
-/** Reads the Tokens of one person's Channel, the newest first. No other Token is decoded. */
+/** Reads the active Tokens of one person's Channel and its last one, the newest first. */
 export async function readChannelTokens(
   dataRoot: string,
   input: { readonly owner: string; readonly channel: string }

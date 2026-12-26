@@ -11,10 +11,11 @@ import type { Actor } from './identity.js';
 import {
   endAccessTokenRowInTx,
   evaluateCoreAuthorizationInTx,
-  getOpenKitAccessTokenRecordInTx,
   insertOpenKitAccessTokenRecordInTx,
+  type OpenKitAccessTokenRow,
   permitsNativeEntryInTx,
   presentControlFacts,
+  readOpenKitAccessTokenRow,
   recordTokenLifecycleAuditInTx,
 } from './identity-tx.js';
 
@@ -55,20 +56,28 @@ export type ChannelTokensQuery = z.infer<typeof ChannelTokensQuerySchema>;
 const NAMED = (member: 'id' | 'ends') =>
   `CASE WHEN json_valid(principal_ref_json) THEN json_extract(principal_ref_json, '$.channel.${member}') END`;
 
-/** Reads the Tokens of one Channel of one person, the newest first. */
+/**
+ * Reads the active Tokens of one Channel of one person and the last one that it had, the newest first.
+ * A row that cannot be read leaves the Channel without any authority, until its owner renews it.
+ */
 export function listChannelTokensInTx(
   tx: StorageReadTx,
   { owner, channel }: ChannelTokensQuery
 ): OpenKitAccessTokenRecord[] {
-  return tx
-    .all<{ readonly tokenId: string }>(
-      `SELECT token_id AS tokenId FROM openkit_access_tokens
-       WHERE owner_user_id = ? AND ${NAMED('id')} = ?
-       ORDER BY issued_at DESC, token_id DESC`,
-      owner,
-      channel
-    )
-    .map(({ tokenId }) => getOpenKitAccessTokenRecordInTx(tx, tokenId)!);
+  const rows = tx.all<OpenKitAccessTokenRow>(
+    `SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens
+     WHERE owner_user_id = ? AND ${NAMED('id')} = ?
+     ORDER BY issued_at DESC, token_id DESC`,
+    owner,
+    channel
+  );
+  try {
+    return rows
+      .filter(({ status }, index) => index === 0 || status === 'active')
+      .map(readOpenKitAccessTokenRow);
+  } catch {
+    return [];
+  }
 }
 
 /**

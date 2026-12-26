@@ -137,6 +137,34 @@ describe('a person manages the Channels to their own inbox', () => {
     expect(left).toHaveLength(before);
   });
 
+  it('cannot act after its Token was ended in the list of credentials, and nobody can replace it there', async () => {
+    const core = await start();
+    const { member, administrator } = team;
+    const tokenIds = async (): Promise<string[]> =>
+      ok(await core.call('credential.list', {}, member.session))
+        .items.filter(({ kind }: { kind: string }) => kind === 'access-token')
+        .map((item: { id: string }) => item.id);
+    const earlier = new Set(await tokenIds());
+    const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const id = await openChannel(core, member, own);
+    const [tokenId] = (await tokenIds()).filter((item) => !earlier.has(item));
+    const rotated = await core.call(
+      'token.rotate',
+      { tokenId, graceSeconds: 0 },
+      administrator.session
+    );
+    expect(rotated.status, rotated.raw).toBe(404);
+    expect((await channelOf(core, member, id))?.state).toBe('open');
+
+    ok(await core.call('credential.revoke', { kind: 'access-token', id: tokenId }, member.session));
+    expect(await channelOf(core, member, id)).toMatchObject({
+      ...{ state: 'paused', expiresAt: null },
+      problem: 'The access of this Channel was ended. Resume the Channel to use it again.',
+    });
+    const resumed = ok(await update(core, member, id, { kind: 'resume' }));
+    expect(resumed.channel).toMatchObject({ state: 'open', problem: null });
+  });
+
   it('needs the confirmation of the exact place and sender that the code came from', async () => {
     const core = await start();
     const { member } = team;
