@@ -759,6 +759,7 @@ struct SessionControlLoop {
     review_tick: tokio::time::Interval,
     cleanup_tasks: tokio::task::JoinSet<()>,
     gateway_health: epoch_runtime::GatewayHealthSignals,
+    resource_pressure: epoch_runtime::HostResourcePressureSignals,
     #[cfg(test)]
     test_transfer_client: Option<Arc<dyn workers::SandboxTransferClient>>,
 }
@@ -767,6 +768,7 @@ impl SessionControlLoop {
     #[allow(clippy::too_many_arguments)]
     fn new(
         configured_slots: usize,
+        max_lane_slots: usize,
         owner_bridge: workers::OwnerControlBridge,
         owner_rx: mpsc::UnboundedReceiver<workers::ControlPublicationMsg>,
         sandbox_deps: workers::SandboxWorkerDeps,
@@ -774,6 +776,7 @@ impl SessionControlLoop {
         shared_receipts: SharedReceiptStore,
         clock: Arc<SystemClock>,
         gateway_health: epoch_runtime::GatewayHealthSignals,
+        resource_pressure: epoch_runtime::HostResourcePressureSignals,
     ) -> Self {
         // U6 / U8 / R2-2: share the single Epoch permit and read-only ArcSwap receipt root.
         let epoch_cancel = worker_env.epoch_cancel.clone();
@@ -787,8 +790,9 @@ impl SessionControlLoop {
         if let Some(mint_key) = control.take_stop_verifier_key() {
             epoch_runtime::StopContainers::install_mint_key(mint_key);
         }
+        let lane_slots = max_lane_slots.max(configured_slots).max(1);
         let (attempt_runtime, attempt_done_rx, reaper_rx) =
-            AttemptRuntime::new(LaneConfig::new(configured_slots, 1));
+            AttemptRuntime::new(LaneConfig::new(lane_slots, 1));
         attempt_runtime.spawn_reaper(reaper_rx);
         let mut review_tick = tokio::time::interval(OBJECT_EXCHANGE_TICK_INTERVAL);
         review_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -808,8 +812,16 @@ impl SessionControlLoop {
             review_tick,
             cleanup_tasks: tokio::task::JoinSet::new(),
             gateway_health,
+            resource_pressure,
             #[cfg(test)]
             test_transfer_client: None,
+        }
+    }
+
+    fn set_max_sandbox_slots(&mut self, slots: usize) {
+        let actions = self.control.set_max_sandbox_slots(slots, self.clock.now());
+        if !actions.is_empty() {
+            let _ = self.apply_control_actions(actions, None, None);
         }
     }
 
@@ -820,9 +832,13 @@ impl SessionControlLoop {
     ) -> Result<bool, OuterSessionFailure> {
         self.gateway_health
             .set_active_work(self.control.has_active_gateway_work());
-        let actions = self
+        let mut actions = self
             .control
             .set_gateway_health_suspected(self.gateway_health.is_suspected(), self.clock.now());
+        actions.extend(
+            self.control
+                .set_host_resource_pressure(self.resource_pressure.pressure(), self.clock.now()),
+        );
         if actions.is_empty() {
             Ok(false)
         } else {
@@ -2496,8 +2512,21 @@ async fn run_sessions(
 ) -> Result<(), NanoHostRunFailure> {
     #[cfg(test)]
     exec_core::test_points::record_driver_task_id();
-    // r15: advertise the same two slots that Create admits on this Epoch.
-    coordinator.set_max_slots(2);
+    let capacity_paths = coordinator.storage_capacity_paths();
+    let probe_paths = capacity_paths.clone();
+    let machine_capacity =
+        AttemptRuntime::spawn_epoch_blocking("probe-machine-capacity", move || {
+            epoch_runtime::probe_machine_sandbox_capacity(&probe_paths)
+        })
+        .await
+        .unwrap_or_else(|_| epoch_runtime::probe_machine_sandbox_capacity(&capacity_paths));
+    coordinator.set_slot_capacity(machine_capacity.default_slots, machine_capacity.max_slots);
+    let resource_pressure = epoch_runtime::HostResourcePressureSignals::new();
+    let _resource_monitor_task = epoch_runtime::spawn_host_resource_monitor(
+        coordinator.epoch_cancel_token(),
+        capacity_paths,
+        resource_pressure.clone(),
+    );
     let physical_epoch = coordinator.physical_epoch().to_string();
     let receipt_store_id = receipt_store.instance_id().to_owned();
     let route_projection = coordinator.outer_route_projection();
@@ -2552,7 +2581,8 @@ async fn run_sessions(
     };
     let clock = Arc::new(SystemClock::new());
     let mut session_loop = SessionControlLoop::new(
-        2,
+        machine_capacity.default_slots,
+        machine_capacity.max_slots,
         owner_bridge,
         owner_rx,
         sandbox_deps,
@@ -2560,6 +2590,7 @@ async fn run_sessions(
         shared_receipts.clone(),
         Arc::clone(&clock),
         coordinator.gateway_health_signals(),
+        resource_pressure,
     );
     let selection_context = session_inputs.selection_context.clone();
     let mut reconnect_after = None;
@@ -2983,6 +3014,8 @@ async fn run_sessions(
                     };
                     #[cfg(test)]
                     crate::exec_core::test_points::hit_handshake_after_recv_async().await;
+                    coordinator.set_max_slots(established.effective_slot_count);
+                    session_loop.set_max_sandbox_slots(established.effective_slot_count);
                     let generation = established.generation;
                     let authority = session_inputs.rendezvous_url.as_str();
 
@@ -4242,8 +4275,12 @@ mod tests {
                         let receipt_store = body["receiptStoreId"].as_str().unwrap();
                         let physical_epoch = body["physicalEpoch"].as_str().unwrap();
                         let host_sequence = body["hostSequence"].as_u64().unwrap();
+                        let slot_count = body["slotCount"].as_u64().unwrap();
+                        let machine_max = body["machineMaxSandboxes"].as_u64().unwrap();
                         assert!(crate::contract::Contract::hex_id(receipt_store));
                         assert!(host_sequence > 0);
+                        assert!(slot_count >= 1 && slot_count <= machine_max);
+                        assert!(machine_max <= crate::contract::Contract::MAX_SANDBOX_SLOTS as u64);
                         assert_eq!(
                             body,
                             serde_json::json!({
@@ -4254,6 +4291,8 @@ mod tests {
                                 "ready": true,
                                 "deleteRepeat": true,
                                 "hostSequence": host_sequence,
+                                "slotCount": slot_count,
+                                "machineMaxSandboxes": machine_max,
                                 "liveSandboxes": [],
                                 "liveMounts": [],
                             })

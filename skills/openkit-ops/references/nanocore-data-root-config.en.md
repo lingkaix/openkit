@@ -90,6 +90,7 @@ Each owner validates its file and journal. An unavailable service or extension b
 | `vault.encryptedFile.keyFilePath` | Absolute path to the exact 32-byte `0600` Vault key file. To move it, keep the same key, validate the new path and reload. This does not unlock a locked Vault. |
 | `nanohost` | Optional private NanoHost HTTP/2 identity, bind, rendezvous, credential reference, and two file-backed rotation slots. |
 | `nanohost.deploymentId` | Optional assertion of `deploymentId` from `DATA_ROOT/server/layout.json`. Omit it to use the Data Root identity directly. Enrollment refuses a conflicting assertion before writing any enrollment state. |
+| `nanohost.maxSandboxes` | Optional positive integer limit on concurrent Sandboxes on the configured NanoHost. Omit it to use the Host's machine-size default. Values above the Host machine ceiling are capped at the machine limit. Reload takes effect on the next NanoHost connection without restarting NanoCore. |
 
 Server mode requires a `BETTER_AUTH_SECRET` of at least 32 characters. The encrypted Vault store lives under `DATA_ROOT/server/vault/`, while its key file should live outside `DATA_ROOT` and must never be regenerated for an existing store.
 

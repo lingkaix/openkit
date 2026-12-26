@@ -104,6 +104,8 @@ fn native_session(
                             "ready": true,
                             "deleteRepeat": true,
                             "hostSequence": sequence,
+                            "slotCount": 1,
+                            "machineMaxSandboxes": 1,
                             "liveSandboxes": [],
                             "liveMounts": [],
                         }));

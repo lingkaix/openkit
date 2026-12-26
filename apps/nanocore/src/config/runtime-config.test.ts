@@ -987,6 +987,93 @@ describe('runtime config loading and reload planning', () => {
       }
     });
 
+    it('tracks nanohost.maxSandboxes without restart and names the machine ceiling when exceeded', async () => {
+      const dataRoot = createDataRoot();
+      try {
+        writeConfiguredServer(
+          dataRoot,
+          'openai/gpt-5.1',
+          `, "nanohost": ${JSON.stringify(initialHost)}`
+        );
+        let live: { readonly effective: number; readonly machineMax: number } | null = {
+          effective: 4,
+          machineMax: 8,
+        };
+        const manager = createRuntimeConfigManager({
+          dataRoot,
+          readNanoHostSandboxCapacity: () => live,
+        });
+        expect(manager.status().nanoHostSandboxCapacity).toEqual({
+          desired: null,
+          effective: 4,
+          machineMax: 8,
+        });
+
+        const writeSandboxes = (maxSandboxes?: number) =>
+          writeConfiguredServer(
+            dataRoot,
+            'openai/gpt-5.1',
+            `, "nanohost": ${JSON.stringify(
+              maxSandboxes === undefined ? initialHost : { ...initialHost, maxSandboxes }
+            )}`
+          );
+
+        writeSandboxes(4);
+        const matched = await manager.reload({ mode: 'strict', dryRun: false });
+        expect(matched.status).toBe('applied');
+        expect(matched.plan.requiresRestart).toEqual([]);
+        expect(matched.plan.applied).toContainEqual(
+          expect.objectContaining({ path: 'nanohost.maxSandboxes' })
+        );
+        expect(manager.status().nanoHostSandboxCapacity).toEqual({
+          desired: 4,
+          effective: 4,
+          machineMax: 8,
+        });
+
+        writeSandboxes(6);
+        const nextConnect = await manager.reload({ mode: 'safe', dryRun: false });
+        expect(nextConnect.plan.requiresRestart).toEqual([]);
+        expect(nextConnect.plan.deferred).toContainEqual(
+          expect.objectContaining({
+            path: 'nanohost.maxSandboxes',
+            summary: expect.stringContaining('next NanoHost connection'),
+          })
+        );
+        expect(manager.status().nanoHostSandboxCapacity).toEqual({
+          desired: 6,
+          effective: 4,
+          machineMax: 8,
+        });
+
+        writeSandboxes(16);
+        const capped = await manager.reload({ mode: 'safe', dryRun: false });
+        expect(capped.plan.deferred).toContainEqual(
+          expect.objectContaining({
+            path: 'nanohost.maxSandboxes',
+            summary: expect.stringContaining('machine limit of 8'),
+          })
+        );
+
+        live = null;
+        writeSandboxes(undefined);
+        const cleared = await manager.reload({ mode: 'safe', dryRun: false });
+        expect(cleared.plan.deferred).toContainEqual(
+          expect.objectContaining({
+            path: 'nanohost.maxSandboxes',
+            summary: expect.stringContaining('The Host is not connected.'),
+          })
+        );
+        expect(manager.status().nanoHostSandboxCapacity).toEqual({
+          desired: null,
+          effective: null,
+          machineMax: null,
+        });
+      } finally {
+        rmSync(dataRoot, { recursive: true, force: true });
+      }
+    });
+
     it('defers an increase when its transport change fences the comparable resident', async () => {
       const dataRoot = createDataRoot();
       try {

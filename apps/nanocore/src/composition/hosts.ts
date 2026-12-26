@@ -558,6 +558,12 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
         storagePurgeListeners.delete(listener);
       };
     },
+    facts: {
+      readNanoHostSandboxCapacity: () => {
+        const live = readinessController?.readCurrentReadiness();
+        return live ? { effective: live.slotCount, machineMax: live.machineMaxSandboxes } : null;
+      },
+    },
     operations: createNanoHostOperationImplementations({
       coreDb: { dataRoot },
       mode,
@@ -571,10 +577,13 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       administratorTransport,
     }),
     selfAuthenticatedRoutes: (app) => {
+      const readConfiguredMaxSandboxes = () =>
+        runtimeConfig.current().openKitConfig.nanohost?.maxSandboxes;
       registerNanoHostTransportAdmissionRoutes({
         app,
         nativeStorage,
         ...(nanoHostConfig ? { nanoHostConfig } : {}),
+        readConfiguredMaxSandboxes,
         sessionAuthority,
         calls,
       });
@@ -583,6 +592,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
         dataRoot,
         nativeStorage: nativeStorage.value,
         ...(nanoHostConfig ? { nanoHostConfig } : {}),
+        readConfiguredMaxSandboxes,
         sessionAuthority,
       });
       registerNanoHostTransportObjectRoutes({

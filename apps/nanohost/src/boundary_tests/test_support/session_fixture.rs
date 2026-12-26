@@ -629,6 +629,7 @@ pub(crate) fn session_with_store(
     );
     let mut session = SessionControlLoop::new(
         2,
+        2,
         bridge,
         rx,
         deps,
@@ -636,6 +637,7 @@ pub(crate) fn session_with_store(
         receipts,
         Arc::new(SystemClock::new()),
         host.gateway_health_signals(),
+        crate::epoch_runtime::HostResourcePressureSignals::new(),
     );
     session.control.step(
         ControlEvent::SessionConnected {

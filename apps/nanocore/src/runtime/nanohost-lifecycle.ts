@@ -50,7 +50,7 @@ export const ControlRuntimeTargetInputSchema = z.discriminatedUnion('kind', [
       physicalEpoch: NanoHostPhysicalEpochSchema,
       receiptStoreId: z.string().regex(/^[0-9a-f]{64}$/),
       hostSequence: z.number().int().positive().safe(),
-      slotCount: z.union([z.literal(1), z.literal(2)]).optional(),
+      slotCount: z.number().int().positive().safe().optional(),
       liveSandboxes: z.array(id).optional(),
       liveMounts: z.array(id).optional(),
     })
@@ -131,7 +131,7 @@ export interface NanoHostRuntimeTargetRecord {
   readonly receiptStoreId: string | null;
   /** Timestamp of the current readiness observation. */
   readonly observedAt: string;
-  /** Admitted Host capacity; an older readiness announcement grants one slot. */
+  /** Admitted Host Sandbox capacity reported at readiness. */
   readonly slotCount: number;
 }
 
@@ -159,8 +159,8 @@ export interface UpsertNanoHostRuntimeTargetInput {
   readonly observedAt: string;
   /** Required Host-reported strictly monotonic readiness sequence per store and boot Epoch. */
   readonly hostSequence: number;
-  /** Optional capacity carried with this readiness observation. */
-  readonly slotCount?: 1 | 2 | undefined;
+  /** Capacity carried with this readiness observation. */
+  readonly slotCount?: number | undefined;
   /** Optional Host-reported live Sandbox locators for reattach reconciliation. */
   readonly liveSandboxes?: readonly string[] | undefined;
   /** Optional Host-reported live mount volume refs for reattach reconciliation. */

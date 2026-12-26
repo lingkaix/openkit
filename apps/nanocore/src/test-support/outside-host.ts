@@ -37,7 +37,7 @@ import { placeVaultKey } from './stored-credentials.js';
 /** The shipped agent whose Workers the stand-in Host runs. */
 export const WORKER_AGENT = 'agent_codex_host';
 const AGENT_FILE = 'agents/codex.agent.jsonc';
-const TRANSPORT_REVISION = '5';
+const TRANSPORT_REVISION = '6';
 const IMAGE_DIGEST = `sha256:${'d'.repeat(64)}`;
 /** The identity of the build that Core names when it starts as an identified build. */
 const RELEASE = { sourceCommit: '0'.repeat(40), releaseTag: null };
@@ -472,8 +472,8 @@ export class OutsideHost {
   answersStorage = true;
   /** Whether the Host answers after it removed a storage. Otherwise it removes it, and says nothing. */
   reportsRemovals = true;
-  /** How many Sandboxes this Host says it can run at a time. */
-  capacity: 1 | 2 = 1;
+  /** How many Sandboxes this Host machine can run at a time. */
+  capacity = 1;
   /** What the Worker software in the image says it can do. */
   report: Json = LIVE_REPORT;
   /** Whether the native conversation of a Worker exists as soon as its Turn started, and not only later. */
@@ -609,16 +609,25 @@ export class OutsideHost {
       await this.disconnect();
       throw new Error(`Core did not admit the Host: ${admitted.status} ${admitted.text}`);
     }
-    this.#generation = JSON.parse(admitted.text).connectionGeneration;
+    const admittedBody = JSON.parse(admitted.text) as {
+      readonly connectionGeneration: number;
+      readonly maxSandboxes?: number;
+    };
+    this.#generation = admittedBody.connectionGeneration;
     if (!this.reportsReady) return;
     this.#readiness += 1;
     const live = [...this.#sandboxes.values()].map(({ sandboxId }) => sandboxId);
+    const effectiveSlots =
+      typeof admittedBody.maxSandboxes === 'number' && admittedBody.maxSandboxes >= 1
+        ? Math.min(admittedBody.maxSandboxes, this.capacity)
+        : this.capacity;
     const ready = await this.#post('/api/nanohost/transport/session/readiness', {
       physicalEpoch: this.#epoch,
       receiptStoreId: this.#receiptStoreId,
       predecessorFenced: true,
       ready: true,
-      slotCount: this.capacity,
+      slotCount: effectiveSlots,
+      machineMaxSandboxes: this.capacity,
       freshEmpty: live.length === 0,
       hostSequence: this.#readiness,
       liveSandboxes: live,

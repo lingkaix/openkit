@@ -242,7 +242,7 @@ it('refuses the decision for a Host that still runs, whatever Core answers to it
   const view = await untilRefusalIs(core, undefined);
 
   // It is of another release, so Core refuses it, and it has all that it had.
-  host.transportRevision = '4';
+  host.transportRevision = '5';
   await expect(host.connect()).rejects.toThrow('nanohost_protocol_mismatch');
   expect(await fence(core, view)).toMatchObject(refusal('nanohost_not_silent'));
   const called = await untilRefusalIs(core, undefined);
@@ -250,7 +250,7 @@ it('refuses the decision for a Host that still runs, whatever Core answers to it
   expect(await fence(core, view)).toMatchObject(refusal('revision_conflict'));
 
   // It has a connection and did not say yet what it has. Its silence there is no silence of the Host.
-  host.transportRevision = '5';
+  host.transportRevision = '6';
   host.reportsReady = false;
   await host.connect();
   await new Promise((resolve) => setTimeout(resolve, 12_000));
@@ -294,7 +294,7 @@ it('waits also after its Tokens were withdrawn, but not for what that machine ca
   await host.disconnect();
   const { lastContactAt } = await untilRefusalIs(core, undefined);
   // It calls once more. Core refuses it for its release, and the administrator withdraws its Tokens.
-  host.transportRevision = '4';
+  host.transportRevision = '5';
   await expect(host.connect()).rejects.toThrow('nanohost_protocol_mismatch');
   ok(await core.call('nanohost.decommission', { hostId: HOST }, administrator.session));
   const withdrawn = await read(core);

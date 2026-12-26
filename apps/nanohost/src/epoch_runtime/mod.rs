@@ -13,6 +13,7 @@ mod epoch_evidence;
 mod fault;
 #[cfg(test)]
 mod fixtures;
+mod machine_capacity;
 mod mount_ops;
 mod openshell_client;
 mod route_projection;
@@ -46,6 +47,10 @@ pub(crate) use fixtures::{VaultHoldGuard, hold_session_vault};
 pub(crate) use epoch_coordinator::{EpochCoordinator, EpochPlan, GatewayHealthSignals};
 #[cfg(test)]
 pub(crate) use epoch_coordinator::{GatewayHealthWatchConfig, RuntimeBackend, configured_backend};
+
+pub(crate) use machine_capacity::{
+    HostResourcePressureSignals, probe_machine_sandbox_capacity, spawn_host_resource_monitor,
+};
 
 pub(crate) use epoch_evidence::observe_recovery_at;
 #[cfg(test)]

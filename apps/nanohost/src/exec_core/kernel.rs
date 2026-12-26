@@ -774,6 +774,13 @@ impl ManagedObject {
     }
 }
 
+/// Host-level memory and disk pressure flags sampled off-loop to gate only new Sandbox starts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HostResourcePressure {
+    pub(crate) memory_full: bool,
+    pub(crate) disk_full: bool,
+}
+
 /// Pure, in-memory NanoHost control kernel surviving across outer-session reconnects.
 #[derive(Clone, Debug)]
 pub(super) struct HostKernel {
@@ -803,6 +810,9 @@ pub(super) struct HostKernel {
     /// True while `EpochMemberMonitor` suspects the OpenShell Gateway after consecutive failed
     /// health probes; holds back only new Sandbox starts (`waitsFor: ["gateway:health"]`).
     gateway_health_suspected: bool,
+    /// Machine memory/disk headroom pressure sampled off-loop; holds back only new Sandbox starts
+    /// (`waitsFor: ["host:memory"]` / `["host:disk"]`) while running Sandboxes and cleanup go on.
+    host_resource_pressure: HostResourcePressure,
 }
 
 impl HostKernel {
@@ -829,7 +839,47 @@ impl HostKernel {
             generation_ended: false,
             request_id_owners: BTreeMap::new(),
             gateway_health_suspected: false,
+            host_resource_pressure: HostResourcePressure::default(),
         }
+    }
+
+    /// Updates effective Sandbox slot capacity and reschedules queued work immediately.
+    pub(super) fn set_max_sandbox_slots(
+        &mut self,
+        max_sandbox_slots: usize,
+        now_ms: u64,
+        receipt_index: &impl SettledStopLookup,
+    ) -> Vec<KernelAction> {
+        let clamped = max_sandbox_slots.max(1);
+        if self.max_sandbox_slots == clamped {
+            return Vec::new();
+        }
+        self.max_sandbox_slots = clamped;
+        let mut actions = Vec::new();
+        self.schedule(now_ms, receipt_index, &mut actions);
+        if self.dirty && self.connected && !self.exchange_in_flight {
+            actions.push(KernelAction::SendExchange);
+        }
+        actions
+    }
+
+    /// Updates machine memory/disk pressure and reschedules queued Sandboxes immediately.
+    pub(super) fn set_host_resource_pressure(
+        &mut self,
+        pressure: HostResourcePressure,
+        now_ms: u64,
+        receipt_index: &impl SettledStopLookup,
+    ) -> Vec<KernelAction> {
+        if self.host_resource_pressure == pressure {
+            return Vec::new();
+        }
+        self.host_resource_pressure = pressure;
+        let mut actions = Vec::new();
+        self.schedule(now_ms, receipt_index, &mut actions);
+        if self.dirty && self.connected && !self.exchange_in_flight {
+            actions.push(KernelAction::SendExchange);
+        }
+        actions
     }
 
     /// Updates Gateway health suspicion and reschedules queued Sandboxes immediately.
@@ -1446,11 +1496,27 @@ impl HostKernel {
         for (id, deadline_ms) in expired {
             let exec_id = self.allocate_exec_id(&id);
             if let Some(obj) = self.objects.get_mut(&id) {
+                let pressure_waits: Vec<String> = match &obj.phase {
+                    ObjectPhaseState::Queued { waits_for, .. } => waits_for
+                        .iter()
+                        .filter(|reason| *reason == "host:memory" || *reason == "host:disk")
+                        .cloned()
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let detail = if pressure_waits.is_empty() {
+                    serde_json::json!({ "neverStarted": true })
+                } else {
+                    serde_json::json!({
+                        "neverStarted": true,
+                        "waitsFor": pressure_waits,
+                    })
+                };
                 obj.phase = ObjectPhaseState::Failed {
                     attempt: exec_id,
                     cause: T24_DEADLINE_BEFORE_START_CAUSE.to_owned(),
                     residue: FailureResidue::None,
-                    detail: Some(serde_json::json!({ "neverStarted": true })),
+                    detail: Some(detail),
                 };
                 if obj.kind == HostObjectKind::Sandbox {
                     obj.lineage = SandboxLineage::NeverStarted;
@@ -3282,8 +3348,16 @@ impl HostKernel {
             if active_executors >= aggregate_limit {
                 busy.push("exec:aggregate".to_string());
             }
-            if kind == HostObjectKind::Sandbox && self.gateway_health_suspected {
-                busy.push("gateway:health".to_string());
+            if kind == HostObjectKind::Sandbox {
+                if self.gateway_health_suspected {
+                    busy.push("gateway:health".to_string());
+                }
+                if self.host_resource_pressure.memory_full {
+                    busy.push("host:memory".to_string());
+                }
+                if self.host_resource_pressure.disk_full {
+                    busy.push("host:disk".to_string());
+                }
             }
             if !busy.is_empty() {
                 if let Some(obj) = self.objects.get_mut(&id)
@@ -3369,7 +3443,7 @@ impl HostKernel {
         if pool == "slot:sandbox" {
             self.max_sandbox_slots
         } else if pool == "exec:transfer" {
-            2
+            self.max_sandbox_slots.clamp(2, 8)
         } else if pool.starts_with("vol-read:") {
             usize::MAX
         } else {
@@ -5807,5 +5881,251 @@ mod tests {
                 .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbx-2")),
             "lifting suspicion must release queued Sandbox immediately"
         );
+    }
+
+    fn transfer_export(id: &str, incarnation: &str, want: HostObjectWant) -> HostDesiredObject {
+        HostDesiredObject {
+            id: id.to_string(),
+            kind: HostObjectKind::Transfer,
+            want,
+            spec: serde_json::json!({
+                "operation": "export",
+                "incarnationId": incarnation,
+                "sandboxId": incarnation,
+                "slot": "session",
+                "relativePath": "events.jsonl",
+                "presence": "required",
+                "purpose": "terminal",
+                "maxByteLength": 65536
+            }),
+        }
+    }
+
+    fn connected_kernel_with_slots(max_sandbox_slots: usize, now_ms: u64) -> HostKernel {
+        let mut kernel = HostKernel::new(max_sandbox_slots, now_ms);
+        let actions = kernel.decide(
+            KernelEvent::SessionConnected {
+                physical_epoch: TEST_EPOCH.to_string(),
+                connection_generation: 1,
+                receipt_store_id: TEST_STORE.to_string(),
+            },
+            now_ms,
+        );
+        assert_eq!(actions, vec![KernelAction::SendExchange]);
+        kernel.note_exchange_sent(now_ms);
+        kernel
+    }
+
+    #[test]
+    fn many_sandboxes_run_up_to_configured_slots_and_scale_transfer_pool() {
+        let mut k = connected_kernel_with_slots(6, 0);
+        let desired: Vec<HostDesiredObject> = (1..=7)
+            .map(|idx| {
+                sandbox_obj(
+                    &format!("sbx-{idx}"),
+                    &format!("vol-{idx}"),
+                    HostObjectWant::Run,
+                )
+            })
+            .collect();
+        let actions = k.decide(desired_event(1, desired.clone()), 10);
+        let started: Vec<String> = actions
+            .iter()
+            .filter_map(|a| match a {
+                KernelAction::StartObject { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            started.len(),
+            6,
+            "all 6 Sandbox slots must start concurrently"
+        );
+
+        let inv = k.snapshot_inventory(10).unwrap();
+        assert!(inv.objects.iter().any(|o| matches!(
+            o,
+            HostObjectStatus::Queued { id, waits_for, .. }
+                if id == "sbx-7" && waits_for.iter().any(|p| p == "slot:sandbox")
+        )));
+
+        // Raising slot limit dynamically dispatches queued sbx-7 immediately.
+        let raised = k.set_max_sandbox_slots(7, 20, &EmptySettledStopLookup);
+        assert!(
+            raised
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbx-7")),
+            "raising max_sandbox_slots must release queued Sandbox immediately"
+        );
+
+        // exec:transfer scales with clamp(configured_slots, 2, 8).
+        let mut transfers = connected_kernel_with_slots(4, 0);
+        let xfers: Vec<HostDesiredObject> = (1..=5)
+            .map(|idx| {
+                transfer_export(
+                    &format!("tr-{idx}"),
+                    &format!("sbx-{idx}"),
+                    HostObjectWant::Run,
+                )
+            })
+            .collect();
+        let xfer_actions = transfers.decide(desired_event(1, xfers), 10);
+        let started_xfers = xfer_actions
+            .iter()
+            .filter(|a| matches!(a, KernelAction::StartObject { .. }))
+            .count();
+        assert_eq!(
+            started_xfers, 4,
+            "exec:transfer pool must scale to 4 when configured_slots is 4"
+        );
+        let xfer_inv = transfers.snapshot_inventory(10).unwrap();
+        assert!(xfer_inv.objects.iter().any(|o| matches!(
+            o,
+            HostObjectStatus::Queued { id, waits_for, .. }
+                if id == "tr-5" && waits_for.iter().any(|p| p == "exec:transfer")
+        )));
+    }
+
+    #[test]
+    fn full_machine_pressure_holds_new_sandboxes_while_running_work_and_transfers_proceed() {
+        let mut k = connected_kernel_with_slots(4, 0);
+        let sbx1 = sandbox_obj("sbx-1", "vol-1", HostObjectWant::Run);
+        let actions = k.decide(desired_event(1, vec![sbx1.clone()]), 10);
+        let exec1 = start_exec_id(&actions, "sbx-1");
+        k.decide(
+            KernelEvent::ExecutorRunning {
+                id: "sbx-1".to_owned(),
+                attempt: exec1,
+                facts: serde_json::json!({"sandboxId": "native-1"}),
+            },
+            20,
+        );
+
+        // Engage memory and disk pressure: new Sandboxes wait with explicit host reasons, while
+        // running Sandbox 1 and transfers for it continue without interruption.
+        let _ = k.set_host_resource_pressure(
+            HostResourcePressure {
+                memory_full: true,
+                disk_full: true,
+            },
+            30,
+            &EmptySettledStopLookup,
+        );
+        let sbx2 = sandbox_obj("sbx-2", "vol-2", HostObjectWant::Run);
+        let tr1 = transfer_export("tr-1", "sbx-1", HostObjectWant::Run);
+        let during_pressure = k.decide(
+            desired_event(2, vec![sbx1.clone(), sbx2.clone(), tr1.clone()]),
+            40,
+        );
+        assert!(
+            !during_pressure
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbx-2")),
+            "new Sandbox must wait when machine memory/disk is full"
+        );
+        assert!(
+            during_pressure
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "tr-1")),
+            "transfers for running Sandbox must not be blocked by full-machine pressure"
+        );
+        let inv = k.snapshot_inventory(40).unwrap();
+        assert!(inv.objects.iter().any(|o| matches!(
+            o,
+            HostObjectStatus::Queued { id, waits_for, .. }
+                if id == "sbx-2"
+                    && waits_for.iter().any(|p| p == "host:memory")
+                    && waits_for.iter().any(|p| p == "host:disk")
+        )));
+
+        // Clearing pressure releases queued sbx-2 immediately.
+        let cleared = k.set_host_resource_pressure(
+            HostResourcePressure::default(),
+            50,
+            &EmptySettledStopLookup,
+        );
+        assert!(
+            cleared
+                .iter()
+                .any(|a| matches!(a, KernelAction::StartObject { id, .. } if id == "sbx-2")),
+            "clearing resource pressure must release queued Sandbox immediately"
+        );
+
+        // If pressure stays active past T24 queued-start deadline, failure detail records waitsFor.
+        let _ = k.set_host_resource_pressure(
+            HostResourcePressure {
+                memory_full: true,
+                disk_full: false,
+            },
+            60,
+            &EmptySettledStopLookup,
+        );
+        let sbx3 = sandbox_obj("sbx-3", "vol-3", HostObjectWant::Run);
+        let run_deadline_ms =
+            crate::contract::Contract::class_deadline_ms(HostObjectKind::Sandbox, &sbx3.spec);
+        let _ = k.decide(desired_event(3, vec![sbx1, sbx2, tr1, sbx3]), 70);
+        let _ = k.decide(KernelEvent::Tick, 70 + run_deadline_ms + 1);
+        let expired_inv = k.snapshot_inventory(70 + run_deadline_ms + 1).unwrap();
+        assert!(expired_inv.objects.iter().any(|o| matches!(
+            o,
+            HostObjectStatus::Failed {
+                id,
+                cause,
+                detail: Some(detail),
+                ..
+            } if id == "sbx-3"
+                && cause == T24_DEADLINE_BEFORE_START_CAUSE
+                && detail["waitsFor"] == serde_json::json!(["host:memory"])
+        )));
+    }
+
+    #[test]
+    fn desired_set_accepts_exact_max_objects_and_refuses_one_above() {
+        assert_eq!(MAX_OBJECTS, 256);
+        assert_eq!(crate::contract::Contract::MAX_SNAPSHOT_BYTES, 1_048_576);
+        assert_eq!(
+            crate::contract::Contract::MAX_SANDBOX_SLOTS,
+            MAX_OBJECTS / crate::contract::OBJECTS_PER_SANDBOX_BUDGET
+        );
+
+        let make_inspects = |count: usize| -> Vec<HostDesiredObject> {
+            (0..count)
+                .map(|idx| HostDesiredObject {
+                    id: format!("img-inspect-{idx}"),
+                    kind: HostObjectKind::Image,
+                    want: HostObjectWant::Run,
+                    spec: serde_json::json!({
+                        "operation": "inspect",
+                        "imageDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }),
+                })
+                .collect()
+        };
+
+        let mut at_bound = connected_kernel_with_slots(4, 0);
+        let accepted = at_bound.decide(desired_event(1, make_inspects(MAX_OBJECTS)), 10);
+        let started_count = accepted
+            .iter()
+            .filter(|a| matches!(a, KernelAction::StartObject { .. }))
+            .count();
+        assert_eq!(
+            at_bound.objects.len(),
+            MAX_OBJECTS,
+            "exact MAX_OBJECTS desired set must be accepted into kernel state"
+        );
+        assert_eq!(
+            started_count, 6,
+            "concurrent inspections obey the aggregate slots + 2 bound (4 + 2 = 6)"
+        );
+        assert_eq!(at_bound.applied_revision, 1);
+
+        let mut above_bound = connected_kernel_with_slots(4, 0);
+        let rejected = above_bound.decide(desired_event(1, make_inspects(MAX_OBJECTS + 1)), 10);
+        assert!(
+            rejected.is_empty(),
+            "MAX_OBJECTS + 1 desired set must be refused with zero actions"
+        );
+        assert_eq!(above_bound.applied_revision, 0);
+        assert!(above_bound.objects.is_empty());
     }
 }

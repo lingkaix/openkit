@@ -266,6 +266,10 @@ interface RuntimeConfigManagerOptions {
   initialSnapshot?: RuntimeConfigSnapshot;
   /** Reports the current resident's exact comparable aggregate bound, when available. */
   readNanoHostResidentTurnLimit?: (() => number | null) | undefined;
+  /** Reports the connected NanoHost's effective and machine Sandbox limits, when available. */
+  readNanoHostSandboxCapacity?:
+    | (() => { readonly effective: number; readonly machineMax: number } | null)
+    | undefined;
   /** Live API-key presence, inspected without resolving Vault material. */
   providerCredentialConfigured?: ProviderCredentialConfigured | undefined;
   /** Live subscription owner reused at initial load and candidate reload. */
@@ -972,17 +976,19 @@ export function createRuntimeConfigManager(
         // Latch before native readiness I/O. A failed acknowledgement must leave admission closed.
         if (fence) nanoHostTransportFenced = true;
         const residentTurnLimit = readResidentTurnLimit();
+        const sandboxCapacity = readSandboxCapacity();
         const responsePlan = capacityChange
           ? reportCandidateCapacity(
               plan,
               capacityChange.previous,
               capacityChange.next,
-              residentTurnLimit
+              residentTurnLimit,
+              sandboxCapacity
             )
           : plan;
         const response = {
           status,
-          runtimeConfig: createRuntimeConfigStatus(residentTurnLimit),
+          runtimeConfig: createRuntimeConfigStatus(residentTurnLimit, sandboxCapacity),
           plan: reportCurrentRestart(responsePlan),
         };
         return fence ? fence().then(() => response) : response;
@@ -1177,6 +1183,14 @@ export function createRuntimeConfigManager(
     return nanoHostTransportFenced ? null : (options.readNanoHostResidentTurnLimit?.() ?? null);
   }
 
+  /** Reads the live Host Sandbox capacity only while transport admission stays open. */
+  function readSandboxCapacity(): {
+    readonly effective: number;
+    readonly machineMax: number;
+  } | null {
+    return nanoHostTransportFenced ? null : (options.readNanoHostSandboxCapacity?.() ?? null);
+  }
+
   /** Combines the observed resident bound with the supplied admission setting. */
   function observeNanoHostTurnCapacity(desired: number, resident: number | null) {
     return { desired, effective: resident === null ? null : Math.min(desired, resident) };
@@ -1187,43 +1201,107 @@ export function createRuntimeConfigManager(
     plan: RuntimeConfigReloadPlan,
     previous: RuntimeConfigSnapshot,
     next: RuntimeConfigSnapshot,
-    residentTurnLimit = readResidentTurnLimit()
+    residentTurnLimit = readResidentTurnLimit(),
+    sandboxCapacity = readSandboxCapacity()
   ): RuntimeConfigReloadPlan {
+    let updatedPlan = plan;
     const before = configuredNanoHostTurnLimit(previous);
     const desired = configuredNanoHostTurnLimit(next);
-    if (before === undefined || desired === undefined || before === desired) return plan;
-
-    const { effective } = observeNanoHostTurnCapacity(
-      desired,
-      hasNanoHostRestartChange(plan) ? null : residentTurnLimit
-    );
-    const summary =
-      effective === null
-        ? `The configured NanoHost active Turn limit is ${desired}. The resident bound is unavailable.`
-        : `The configured NanoHost active Turn limit is ${desired}. The effective bound is ${effective}.`;
-    if (desired < before || effective === desired) {
-      return {
-        ...plan,
-        applied: [
-          ...plan.applied,
-          change('nanohost.maxActiveTurnsPerSandbox', 'hot-swappable', 'applied', summary),
-        ],
-      };
+    if (before !== undefined && desired !== undefined && before !== desired) {
+      const { effective } = observeNanoHostTurnCapacity(
+        desired,
+        hasNanoHostRestartChange(updatedPlan) ? null : residentTurnLimit
+      );
+      const summary =
+        effective === null
+          ? `The configured NanoHost active Turn limit is ${desired}. The resident bound is unavailable.`
+          : `The configured NanoHost active Turn limit is ${desired}. The effective bound is ${effective}.`;
+      if (desired < before || effective === desired) {
+        updatedPlan = {
+          ...updatedPlan,
+          applied: [
+            ...updatedPlan.applied,
+            change('nanohost.maxActiveTurnsPerSandbox', 'hot-swappable', 'applied', summary),
+          ],
+        };
+      } else {
+        updatedPlan = {
+          ...updatedPlan,
+          deferred: [
+            ...updatedPlan.deferred,
+            change('nanohost.maxActiveTurnsPerSandbox', 'hot-swappable', 'deferred', summary),
+          ],
+        };
+      }
     }
-    return {
-      ...plan,
-      deferred: [
-        ...plan.deferred,
-        change('nanohost.maxActiveTurnsPerSandbox', 'hot-swappable', 'deferred', summary),
-      ],
-    };
+
+    const prevHost = previous.openKitConfig.nanohost;
+    const nextHost = next.openKitConfig.nanohost;
+    if (prevHost && nextHost && prevHost.maxSandboxes !== nextHost.maxSandboxes) {
+      const desiredSandboxes = nextHost.maxSandboxes ?? null;
+      const live = hasNanoHostRestartChange(updatedPlan) ? null : sandboxCapacity;
+      if (desiredSandboxes !== null && live !== null && desiredSandboxes > live.machineMax) {
+        updatedPlan = {
+          ...updatedPlan,
+          deferred: [
+            ...updatedPlan.deferred,
+            change(
+              'nanohost.maxSandboxes',
+              'hot-swappable',
+              'deferred',
+              `The configured NanoHost Sandbox limit is ${desiredSandboxes}, which exceeds the Host machine limit of ${live.machineMax}. Effective capacity stays capped at ${live.machineMax} on the next NanoHost connection.`
+            ),
+          ],
+        };
+      } else if (
+        desiredSandboxes !== null &&
+        live !== null &&
+        desiredSandboxes === live.effective
+      ) {
+        updatedPlan = {
+          ...updatedPlan,
+          applied: [
+            ...updatedPlan.applied,
+            change(
+              'nanohost.maxSandboxes',
+              'hot-swappable',
+              'applied',
+              `The configured NanoHost Sandbox limit is ${desiredSandboxes}. The effective bound is ${live.effective}.`
+            ),
+          ],
+        };
+      } else {
+        const targetText =
+          desiredSandboxes === null ? 'the Host machine default' : String(desiredSandboxes);
+        const liveText =
+          live === null
+            ? 'The Host is not connected.'
+            : `Currently effective: ${live.effective} (machine limit: ${live.machineMax}).`;
+        updatedPlan = {
+          ...updatedPlan,
+          deferred: [
+            ...updatedPlan.deferred,
+            change(
+              'nanohost.maxSandboxes',
+              'hot-swappable',
+              'deferred',
+              `The configured NanoHost Sandbox limit is ${targetText}. It takes effect on the next NanoHost connection. ${liveText}`
+            ),
+          ],
+        };
+      }
+    }
+
+    return updatedPlan;
   }
 
   /** Creates status from the active snapshot, reload outcomes, and current restart reasons. */
   function createRuntimeConfigStatus(
-    residentTurnLimit = readResidentTurnLimit()
+    residentTurnLimit = readResidentTurnLimit(),
+    sandboxCapacity = readSandboxCapacity()
   ): SetupDiagnosticsResponse['runtimeConfig'] {
     const desired = configuredNanoHostTurnLimit(current);
+    const host = current.openKitConfig.nanohost;
     return {
       currentVersion: current.version,
       loadedAt: current.loadedAt,
@@ -1233,6 +1311,15 @@ export function createRuntimeConfigManager(
       ...(desired === undefined
         ? {}
         : { nanoHostTurnCapacity: observeNanoHostTurnCapacity(desired, residentTurnLimit) }),
+      ...(host === undefined
+        ? {}
+        : {
+            nanoHostSandboxCapacity: {
+              desired: host.maxSandboxes ?? null,
+              effective: sandboxCapacity?.effective ?? null,
+              machineMax: sandboxCapacity?.machineMax ?? null,
+            },
+          }),
     };
   }
 }

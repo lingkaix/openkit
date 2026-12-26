@@ -16,6 +16,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { HostDesiredSetSchema } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
+import transportRevision from '../auth/nanohost-transport-revision.json' with { type: 'json' };
 import {
   configuredCorePorts,
   disposeCores,
@@ -259,7 +260,7 @@ describe('Core prepares the NanoHost extension database at boot', () => {
         {},
         {
           authorization: `Bearer ${secret}`,
-          'x-openkit-nanohost-transport-revision': '5',
+          'x-openkit-nanohost-transport-revision': String(transportRevision),
         }
       );
       expect(admitted.status).toBe(200);
@@ -283,6 +284,8 @@ describe('Core prepares the NanoHost extension database at boot', () => {
         receiptStoreId,
         predecessorFenced: true,
         ready: true,
+        slotCount: 4,
+        machineMaxSandboxes: 8,
         freshEmpty: true,
         hostSequence: 1,
         liveSandboxes: [],
@@ -296,6 +299,8 @@ describe('Core prepares the NanoHost extension database at boot', () => {
         receiptStoreId,
         predecessorFenced: true,
         ready: true,
+        slotCount: 4,
+        machineMaxSandboxes: 8,
         freshEmpty: true,
         hostSequence: 2,
         liveSandboxes: [],

@@ -282,7 +282,7 @@ export interface CoreWriteEntryCaps {
 /** System ceiling for pre-copy entry caps; caller overrides may only tighten these bounds. */
 export const DEFAULT_CORE_WRITE_ENTRY_CAPS: CoreWriteEntryCaps = Object.freeze({
   maxDepth: 24,
-  maxKeys: 4_096,
+  maxKeys: 16_384,
   maxArrayLength: 4_096,
   maxStringBytes: 512 * 1024,
   maxByteLength: 4 * 1024 * 1024,

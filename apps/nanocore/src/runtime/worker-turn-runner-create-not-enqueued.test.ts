@@ -142,7 +142,7 @@ async function runCreateFailureCase(mode: 'not-enqueued' | 'uncertain-error'): P
     physicalEpoch,
     receiptStoreId,
     connectionGeneration,
-    transportRevision: 5,
+    transportRevision: 6,
     readySince: now,
     maxSlots: 2,
     supportedFeatures: [],

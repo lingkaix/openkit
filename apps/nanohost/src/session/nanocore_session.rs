@@ -1356,6 +1356,7 @@ pub fn format_h2_driver_close(result: &Result<(), h2::Error>) -> String {
 /// acknowledgement so the resident control driver can remain independent of I/O waits (U8 / R2-4).
 pub struct EstablishedOuterSession {
     pub generation: u64,
+    pub effective_slot_count: usize,
     sender: h2::client::SendRequest<Bytes>,
     _admission_request: h2::SendStream<Bytes>,
     _admission_response: h2::RecvStream,
@@ -2685,6 +2686,7 @@ where
         Some(crate::observe::ReadinessInventory {
             host_sequence: reconnect_after.map_or(1, |g| g + 1),
             slot_count: 1,
+            machine_max_sandboxes: 1,
             ..Default::default()
         })
     });
@@ -2697,22 +2699,6 @@ where
         )
         .with_reconnect_after(reconnect_after)
     })?;
-    let mut readiness = serde_json::json!({
-        "physicalEpoch": physical_epoch,
-        "receiptStoreId": receipt_store_id,
-        "freshEmpty": inventory.live_sandboxes.is_empty() && inventory.live_mounts.is_empty(),
-        "predecessorFenced": true,
-        "ready": true,
-        "deleteRepeat": true,
-        "hostSequence": inventory.host_sequence,
-        "liveSandboxes": inventory.live_sandboxes,
-        "liveMounts": inventory.live_mounts,
-    });
-    // Core treats an omitted slot count as the original single-slot capacity.
-    if inventory.slot_count > 1 {
-        readiness["slotCount"] = serde_json::json!(inventory.slot_count);
-    }
-    let readiness_body = Bytes::from(readiness.to_string());
     let authorization_secret = match presentation {
         CredentialPresentationOutcome::Presented { secret, .. } if secret.starts_with("okt_") => {
             secret
@@ -3021,6 +3007,35 @@ where
                 .with_reconnect_after(Some(connection_generation)));
             }
             exchange_generation.store(connection_generation, Ordering::Release);
+            let configured_max_sandboxes = admission
+                .get("maxSandboxes")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value >= 1);
+            let machine_max_sandboxes = inventory
+                .machine_max_sandboxes
+                .max(inventory.slot_count)
+                .max(1);
+            let effective_slot_count = configured_max_sandboxes.map_or_else(
+                || inventory.slot_count.clamp(1, machine_max_sandboxes),
+                |configured| configured.clamp(1, machine_max_sandboxes),
+            );
+            let readiness_body = Bytes::from(
+                serde_json::json!({
+                    "physicalEpoch": physical_epoch,
+                    "receiptStoreId": receipt_store_id,
+                    "freshEmpty": inventory.live_sandboxes.is_empty() && inventory.live_mounts.is_empty(),
+                    "predecessorFenced": true,
+                    "ready": true,
+                    "deleteRepeat": true,
+                    "hostSequence": inventory.host_sequence,
+                    "slotCount": effective_slot_count,
+                    "machineMaxSandboxes": machine_max_sandboxes,
+                    "liveSandboxes": inventory.live_sandboxes,
+                    "liveMounts": inventory.live_mounts,
+                })
+                .to_string(),
+            );
 
             let mut sender = sender.ready().await.map_err(|_| {
                 OuterSessionFailure::reconnect(
@@ -3165,10 +3180,22 @@ where
             if tokio::time::Instant::now() > startup_deadline {
                 return Err(startup_failure().with_reconnect_after(Some(connection_generation)));
             }
-            Ok((connection_generation, sender, request_body, response_body))
+            Ok((
+                connection_generation,
+                effective_slot_count,
+                sender,
+                request_body,
+                response_body,
+            ))
         };
         tokio::pin!(pre_dispatch);
-        let (connection_generation, sender, _admission_request, _admission_response) = tokio::select! {
+        let (
+            connection_generation,
+            effective_slot_count,
+            sender,
+            _admission_request,
+            _admission_response,
+        ) = tokio::select! {
             biased;
             () = member_failure_cancelled() => {
                 return Err(member_failure_terminal(reconnect_after));
@@ -3193,6 +3220,7 @@ where
         let _ = startup_ready.send(());
         Ok((
             connection_generation,
+            effective_slot_count,
             sender,
             _admission_request,
             _admission_response,
@@ -3305,19 +3333,26 @@ where
             ))
         }
     };
-    let (generation, sender, admission_request, admission_response, inspection_lifetime) =
-        match outcome {
-            Ok(parts) => {
-                scope_guard.completed = true;
-                parts
-            }
-            Err(err) => {
-                scope_guard.fail_with(err.clone());
-                return Err(err);
-            }
-        };
+    let (
+        generation,
+        effective_slot_count,
+        sender,
+        admission_request,
+        admission_response,
+        inspection_lifetime,
+    ) = match outcome {
+        Ok(parts) => {
+            scope_guard.completed = true;
+            parts
+        }
+        Err(err) => {
+            scope_guard.fail_with(err.clone());
+            return Err(err);
+        }
+    };
     Ok(EstablishedOuterSession {
         generation,
+        effective_slot_count,
         sender,
         _admission_request: admission_request,
         _admission_response: admission_response,
@@ -7211,6 +7246,8 @@ mod tests {
                             "ready": true,
                             "deleteRepeat": true,
                             "hostSequence": sequence,
+                            "slotCount": 1,
+                            "machineMaxSandboxes": 1,
                             "liveSandboxes": [],
                             "liveMounts": [],
                         })

@@ -1,6 +1,7 @@
 import type { OpenKitNanoHostConfig } from '@openkit/config-schema';
 import { isEntityId } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { NANOHOST_MAX_SANDBOX_SLOTS } from '@openkit/worker-protocol';
 import type { Hono } from 'hono';
 import { asApiError } from '../api-errors.js';
 import type { AuthVariables } from '../auth/middleware.js';
@@ -47,6 +48,8 @@ export interface NanoHostLiveReadiness {
   readonly receiptStoreId: string;
   readonly connectionGeneration: number;
   readonly connectionId?: string | undefined;
+  readonly slotCount: number;
+  readonly machineMaxSandboxes: number;
   readonly deleteRepeatSupported: boolean;
   readonly liveSandboxes: readonly string[];
   readonly liveMounts: readonly string[];
@@ -103,6 +106,7 @@ export function registerNanoHostTransportReadinessRoute(input: {
   readonly dataRoot: string;
   readonly nativeStorage: AdmittedNanoHostTransportStorage;
   readonly nanoHostConfig?: OpenKitNanoHostConfig;
+  readonly readConfiguredMaxSandboxes?: () => number | undefined;
   readonly sessionAuthority: NanoHostTransportSessionAuthority;
   readonly hostLeaseTtlMs?: number;
 }): NanoHostTransportReadinessController {
@@ -348,13 +352,39 @@ export function registerNanoHostTransportReadinessRoute(input: {
         );
       }
       const advertisedSlots = readiness.slotCount;
-      if (advertisedSlots !== undefined && advertisedSlots !== 1 && advertisedSlots !== 2) {
+      if (
+        typeof advertisedSlots !== 'number' ||
+        !Number.isSafeInteger(advertisedSlots) ||
+        advertisedSlots < 1 ||
+        advertisedSlots > NANOHOST_MAX_SANDBOX_SLOTS
+      ) {
         throw new ReadinessRouteError(
           409,
           'nanohost_readiness_rejected',
-          'NanoHost readiness slotCount must be 1 or 2.'
+          `NanoHost readiness slotCount must be an integer between 1 and ${NANOHOST_MAX_SANDBOX_SLOTS}.`
         );
       }
+      const rawMachineMax = readiness.machineMaxSandboxes;
+      if (
+        rawMachineMax !== undefined &&
+        (typeof rawMachineMax !== 'number' ||
+          !Number.isSafeInteger(rawMachineMax) ||
+          rawMachineMax < advertisedSlots ||
+          rawMachineMax > NANOHOST_MAX_SANDBOX_SLOTS)
+      ) {
+        throw new ReadinessRouteError(
+          409,
+          'nanohost_readiness_rejected',
+          `NanoHost readiness machineMaxSandboxes must be an integer between slotCount and ${NANOHOST_MAX_SANDBOX_SLOTS}.`
+        );
+      }
+      const machineMaxSandboxes = rawMachineMax ?? advertisedSlots;
+      const configuredMaxSandboxes =
+        input.readConfiguredMaxSandboxes?.() ?? input.nanoHostConfig.maxSandboxes;
+      const effectiveSlotCount =
+        configuredMaxSandboxes !== undefined
+          ? Math.min(configuredMaxSandboxes, advertisedSlots, NANOHOST_MAX_SANDBOX_SLOTS)
+          : Math.min(advertisedSlots, NANOHOST_MAX_SANDBOX_SLOTS);
       if (claimedReadyConnections.has(physicalConnection)) {
         throw new ReadinessRouteError(
           409,
@@ -379,7 +409,7 @@ export function registerNanoHostTransportReadinessRoute(input: {
         {
           kind: 'ready',
           connectionGeneration,
-          slotCount: advertisedSlots === 2 ? 2 : 1,
+          slotCount: effectiveSlotCount,
           deploymentId,
           freshEmpty: readiness.freshEmpty,
           identityId,
@@ -426,6 +456,8 @@ export function registerNanoHostTransportReadinessRoute(input: {
         receiptStoreId,
         connectionGeneration,
         ...(connectionId ? { connectionId } : {}),
+        slotCount: effectiveSlotCount,
+        machineMaxSandboxes,
         deleteRepeatSupported: readiness.deleteRepeat === true,
         liveSandboxes: readiness.liveSandboxes,
         liveMounts: readiness.liveMounts,

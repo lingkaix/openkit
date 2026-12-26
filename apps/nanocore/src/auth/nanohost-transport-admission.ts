@@ -483,12 +483,14 @@ export function registerNanoHostTransportAdmissionRoutes({
   app,
   nativeStorage,
   nanoHostConfig,
+  readConfiguredMaxSandboxes,
   sessionAuthority,
   calls,
 }: {
   readonly app: Hono<{ Variables: AuthVariables }>;
   readonly nativeStorage?: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
   readonly nanoHostConfig?: OpenKitNanoHostConfig;
+  readonly readConfiguredMaxSandboxes?: () => number | undefined;
   readonly sessionAuthority: NanoHostTransportSessionAuthority;
   readonly calls: NanoHostCalls;
 }): void {
@@ -605,6 +607,7 @@ export function registerNanoHostTransportAdmissionRoutes({
       });
     }
 
+    const configuredMaxSandboxes = readConfiguredMaxSandboxes?.() ?? nanoHostConfig?.maxSandboxes;
     c.header('x-openkit-nanohost-transport-revision', String(transportRevision));
     return c.json({
       tokenId: admitted.tokenId,
@@ -613,6 +616,7 @@ export function registerNanoHostTransportAdmissionRoutes({
       connectionGeneration: admitted.connectionGeneration,
       role: 'authoritative',
       mayCarryWork: true,
+      ...(configuredMaxSandboxes !== undefined ? { maxSandboxes: configuredMaxSandboxes } : {}),
     });
   });
 }

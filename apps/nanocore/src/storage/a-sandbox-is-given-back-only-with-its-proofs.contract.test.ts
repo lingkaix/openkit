@@ -799,12 +799,10 @@ describe('the end of a Sandbox', () => {
     const again = await restart(core);
     await host.connect();
     await expect
-      .poll(
-        () =>
-          host.desiredObjects.find(({ id }) => id === priorSandboxId)?.spec?.deleteRequestId ??
-          null,
-        PATIENCE
-      )
+      .poll(() => {
+        const entry = host.desiredObjects.find(({ id }) => id === priorSandboxId);
+        return entry?.kind === 'sandbox' ? entry.spec.deleteRequestId : null;
+      }, PATIENCE)
       .toBe(beforeRestart.stopRequestId);
     const afterRestart = readStopRecord(again);
     expect(afterRestart).toEqual(beforeRestart);
