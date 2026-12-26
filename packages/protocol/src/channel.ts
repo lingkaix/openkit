@@ -9,7 +9,15 @@ export const CHANNEL_TEXT_LIMIT = 4000;
 function textUpTo(maxLength: number) {
   return z
     .string()
-    .refine((value) => Array.from(value).length <= maxLength)
+    .superRefine((value, context) => {
+      if (Array.from(value).length > maxLength)
+        context.addIssue({
+          code: 'too_big',
+          origin: 'string',
+          maximum: maxLength,
+          inclusive: true,
+        });
+    })
     .meta({ maxLength });
 }
 
