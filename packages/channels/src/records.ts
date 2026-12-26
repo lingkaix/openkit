@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 
 const id = z.string().min(1);
@@ -166,3 +167,12 @@ export const HistoryEntrySchema = z.union([
 
 export type HistoryEntry = z.infer<typeof HistoryEntrySchema>;
 export type HistoryHeader = z.infer<typeof HistoryHeaderSchema>;
+
+/**
+ * Starts the confirmation of a Channel again. While a Channel waits, `since` stands for this one
+ * confirmation, so it is always later than before, also within one tick of the clock.
+ */
+export function waitAgain(channel: Channel, now: number): Channel {
+  const since = new Date(Math.max(now, Date.parse(channel.since) + 1)).toISOString();
+  return { ...channel, binding: randomUUID(), outside: null, state: 'waiting', since };
+}

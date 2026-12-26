@@ -252,6 +252,46 @@ it('another account makes every Channel of the connection wait for a new confirm
   expect(stored(untouched)?.state).toBe('open');
 });
 
+it('a new inside end goes on with the same confirmation, its start and its code', async () => {
+  const { context, manage, connect, openWaiting, confirmations, stored } = setup();
+  const { connection } = await connect();
+  const { id, code } = await openWaiting(connection);
+  const { since } = stored(id)!;
+  const change = { kind: 'inside', inside: { kind: 'inbox', workspaces: ['space'] } } as const;
+  Object.assign(context, { now: () => now + 60_000 });
+  const step = await manage('prepare', { id, owner, change });
+  if ('refused' in step) throw new Error(step.refused);
+  const { current, next } = step;
+  expect(await manage('commit', { current, next, account: null })).toBe(true);
+  expect(stored(id)).toMatchObject({ inside: change.inside, state: 'waiting', since });
+  expect(confirmations.receive(connection, person, code, now)).toBe(true);
+});
+
+it('each new confirmation starts later than the one before, also in one tick of the clock', async () => {
+  const { manage, connect, open, stored, sessions, files } = setup();
+  const { connection } = await connect();
+  const id = await open(connection);
+  const starts = [stored(id)!.since];
+  const session = files.history.last.get(connection)!.start.session;
+  for (const again of [
+    () => manage('move', { id, owner, connection }),
+    () => manage('move', { id, owner, connection }),
+    async () =>
+      sessions.status(
+        connection,
+        { session, report: 1, state: 'ready', account: { id: 'one', name: 'One' } },
+        now
+      ),
+    () => manage('connection-account', { id: connection }),
+  ]) {
+    await again();
+    expect(stored(id)?.state).toBe('waiting');
+    starts.push(stored(id)!.since);
+  }
+  expect(new Set(starts).size).toBe(5);
+  expect([...starts].sort()).toEqual(starts);
+});
+
 it('a removed connection takes its Channels, their codes and its session with it', async () => {
   const { manage, connect, open, openWaiting, confirmations, files, isRunning } = setup();
   const { connection } = await connect();

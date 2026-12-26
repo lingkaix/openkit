@@ -144,6 +144,16 @@ describe('a person manages the Channels to their own inbox', () => {
     const { channel, code } = ok(
       await core.call('channel.open', { connection: own.id, inside: inbox }, member.session)
     );
+    // The end of the code is the same in every answer, and a new inside end changes nothing about it.
+    const { since, expiresAt } = channel;
+    expect(Date.parse(expiresAt!) - Date.parse(since)).toBeGreaterThan(9 * 60_000);
+    expect(Date.parse(expiresAt!) - Date.parse(since)).toBeLessThan(11 * 60_000);
+    const inside = { kind: 'inbox', workspaces: [team.workspaceId] };
+    for (const end of [inside, inbox]) {
+      const updated = ok(await update(core, member, channel.id, { kind: 'inside', inside: end }));
+      expect(updated.channel).toMatchObject({ inside: end, since, expiresAt, state: 'waiting' });
+      expect(await channelOf(core, member, channel.id)).toEqual(updated.channel);
+    }
     const confirm = (answer: object | string, person = member) =>
       core.call('channel.confirm', { id: channel.id, answer }, person.session);
     expect((await confirm({ place, sender: 'someone' })).status).toBe(400);

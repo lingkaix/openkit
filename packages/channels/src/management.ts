@@ -3,7 +3,7 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { channelList } from './channel-list.js';
 import type { Confirmations } from './confirmation.js';
 import type { ChannelFiles } from './files.js';
-import type { Channel, Configuration, Connection } from './records.js';
+import { type Channel, type Configuration, type Connection, waitAgain } from './records.js';
 import type { Sessions } from './sessions.js';
 
 type Inside = Channel['inside'];
@@ -284,9 +284,9 @@ const commands: Commands = {
     if (!connection) return refuse('not-found');
     if (change.inside.kind === 'agent' && sessions.availability(connection, now()).input === false)
       return refuse('send-only');
-    // Nothing is confirmed yet while a Channel waits, so its code stays valid for the new inside.
-    const binding = channel.state === 'waiting' ? channel.binding : randomUUID();
-    return prepared(context, channel, { ...channel, inside: change.inside, binding, since });
+    // Nothing is confirmed yet while a Channel waits, so the same confirmation goes on.
+    const begun = channel.state === 'waiting' ? {} : { binding: randomUUID(), since };
+    return prepared(context, channel, { ...channel, inside: change.inside, ...begun });
   },
   commit: (context, { current, next, account }) => {
     const { files } = context;
@@ -301,14 +301,7 @@ const commands: Commands = {
   move: (context, { connection, place, ...owned }) => {
     const channel = channelOf(context, owned);
     if (!channel) return refuse('not-found');
-    const next: Channel = {
-      ...channel,
-      connection,
-      binding: randomUUID(),
-      outside: null,
-      state: 'waiting',
-      since: timestamp(context.now()),
-    };
+    const next = waitAgain({ ...channel, connection }, context.now());
     return start(context, next, place, () => replaceChannel(context, next));
   },
   pause: (context, owned) => {
@@ -361,7 +354,6 @@ const commands: Commands = {
     await context.stop(id);
     const { files, confirmations, now } = context;
     const config = files.configuration;
-    const since = timestamp(now());
     files.configure(
       {
         ...config,
@@ -371,7 +363,7 @@ const commands: Commands = {
         channels: config.channels.map((c) => {
           if (c.connection !== id) return c;
           confirmations.cancel(c.id);
-          return { ...c, binding: randomUUID(), outside: null, state: 'waiting', since };
+          return waitAgain(c, now());
         }),
       },
       now(),

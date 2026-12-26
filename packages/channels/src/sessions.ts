@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import {
   CHANNEL_PROTOCOL_VERSION,
   CHANNEL_TEXT_LIMIT,
@@ -9,7 +8,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { ChannelFiles } from './files.js';
 import type { Session } from './history.js';
 import { terminalProblem } from './programs/terminal-problem.js';
-import type { Connection } from './records.js';
+import { type Connection, waitAgain } from './records.js';
 
 type Params<M extends ChannelRequest['method']> = Extract<ChannelRequest, { method: M }>['params'];
 const timestamp = (now: number) => new Date(now).toISOString();
@@ -197,17 +196,7 @@ export class Sessions {
       {
         ...config,
         connections: config.connections.map((c) => (c.id === id ? { ...c, account } : c)),
-        channels: config.channels.map((c) =>
-          c.connection === id
-            ? {
-                ...c,
-                binding: randomUUID(),
-                outside: null,
-                state: 'waiting',
-                since: timestamp(now),
-              }
-            : c
-        ),
+        channels: config.channels.map((c) => (c.connection === id ? waitAgain(c, now) : c)),
       },
       now
     );
